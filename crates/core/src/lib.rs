@@ -1,0 +1,7 @@
+//! Shared domain types and application logic.
+
+pub mod desktop_activation;
+pub mod desktop_ipc;
+pub mod orchestration;
+pub mod runtime;
+pub mod workspace;

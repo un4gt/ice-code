@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cli",
+    "crates/core",
+    "crates/desktop",
+    "crates/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+actix-web = "4.20.0"
+clap = "4.6.9"
+clap_complete = "4.6.12"
+iced = { version = "=0.14.0", default-features = false }
+tokio = "1"
+url = "2.5.9"

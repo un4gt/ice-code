@@ -1,0 +1,28 @@
+//! Application components for the ice code server.
+
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+use serde_json::Value;
+use url::Url;
+
+mod auth;
+mod orchestration;
+mod rpc;
+mod web_app;
+
+pub mod launch;
+pub mod local;
+pub mod provider;
+
+struct ServerState {
+    address: SocketAddr,
+    web_dir: Option<PathBuf>,
+    dev_url: Option<Url>,
+    auth: auth::BrowserAuth,
+    environment: Value,
+    config: Value,
+    lifecycle: Vec<Value>,
+    cwd: PathBuf,
+    orchestration: Arc<orchestration::Orchestration>,
+    log_websocket_events: bool,
+}

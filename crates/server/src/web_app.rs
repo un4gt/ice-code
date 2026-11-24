@@ -1,0 +1,83 @@
+use std::path::{Component, PathBuf};
+
+use actix_files::NamedFile;
+use actix_web::{Error, HttpRequest, HttpResponse, http::header, web};
+
+use crate::ServerState;
+
+pub(super) async fn file(
+    request: HttpRequest,
+    path: web::Path<String>,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    let relative = PathBuf::from(path.into_inner());
+    if !relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+        || ["api", "oauth", "ws", ".well-known", "mcp"]
+            .iter()
+            .any(|prefix| relative.starts_with(prefix))
+    {
+        return Ok(HttpResponse::NotFound().finish());
+    }
+
+    let accepts_html = request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| {
+            accept
+                .split(',')
+                .any(|value| value.trim().starts_with("text/html"))
+        });
+    let use_index = relative.as_os_str().is_empty()
+        || (accepts_html && !relative.starts_with("assets") && relative.extension().is_none());
+    if let Some(dev_url) = &state.dev_url
+        && use_index
+    {
+        let mut redirect = dev_url.clone();
+        redirect.set_path(request.path());
+        redirect.set_query(request.uri().query());
+        return Ok(HttpResponse::TemporaryRedirect()
+            .insert_header((header::LOCATION, redirect.as_str()))
+            .finish());
+    }
+    let file = web::block(move || {
+        let Some(web_dir) = &state.web_dir else {
+            return Ok(None);
+        };
+        let path = match web_dir.join(relative).canonicalize() {
+            Ok(path) if path.is_file() => Some(path),
+            _ if use_index => web_dir.join("index.html").canonicalize().ok(),
+            _ => None,
+        };
+        path.filter(|path| path.starts_with(web_dir))
+            .map(NamedFile::open)
+            .transpose()
+    })
+    .await??;
+    let Some(file) = file else {
+        return Ok(HttpResponse::NotFound().finish());
+    };
+    let is_html = file
+        .path()
+        .extension()
+        .is_some_and(|extension| extension == "html");
+    let mut response = file.into_response(&request);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    if is_html {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+    }
+    Ok(response)
+}

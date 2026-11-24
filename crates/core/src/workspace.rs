@@ -1,0 +1,93 @@
+//! Directory operations for the server and desktop clients.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use crate::runtime::resolve_path;
+
+#[derive(Clone, Debug)]
+pub struct DirectoryListing {
+    pub parent: PathBuf,
+    pub directories: Vec<PathBuf>,
+}
+
+/// Resolve a directory selected on this host. Canonical paths identify projects.
+pub fn open_directory(path: &Path, cwd: &Path, create: bool) -> io::Result<PathBuf> {
+    let path = resolve_from(path, cwd)?;
+    if create {
+        fs::create_dir_all(&path)?;
+    }
+    let directory = path.canonicalize()?;
+    if !directory.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("Not a directory: {}", path.display()),
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(directory) = directory.to_str() {
+        if let Some(unc) = directory.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{unc}")));
+        }
+        if let Some(disk) = directory.strip_prefix(r"\\?\")
+            && disk.as_bytes().get(1) == Some(&b':')
+        {
+            return Ok(PathBuf::from(disk));
+        }
+    }
+    Ok(directory)
+}
+
+/// A trailing separator opens a directory. Otherwise complete the final segment.
+pub fn browse(partial_path: &str, cwd: &Path) -> io::Result<DirectoryListing> {
+    let path = resolve_from(Path::new(partial_path), cwd)?;
+    let opens_directory = partial_path.ends_with('/')
+        || (cfg!(windows) && partial_path.ends_with('\\'))
+        || matches!(partial_path, "~" | "." | "..");
+    let (parent, prefix) = if opens_directory || path.parent().is_none() {
+        (path.as_path(), String::new())
+    } else {
+        (
+            path.parent().expect("checked parent"),
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase(),
+        )
+    };
+    let mut directories = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.to_lowercase().starts_with(&prefix)
+            && (opens_directory || prefix.starts_with('.') || !name.starts_with('.'))
+        {
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir()) {
+                directories.push(entry.path());
+            }
+        }
+    }
+    directories.sort_unstable();
+    Ok(DirectoryListing {
+        parent: parent.to_owned(),
+        directories,
+    })
+}
+
+fn resolve_from(path: &Path, cwd: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Enter a directory path",
+        ));
+    }
+    if path.is_absolute() || path.starts_with("~") {
+        resolve_path(path)
+    } else {
+        resolve_path(&cwd.join(path))
+    }
+}

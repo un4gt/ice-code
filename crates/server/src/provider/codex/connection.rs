@@ -1,0 +1,255 @@
+use std::{collections::VecDeque, ffi::OsStr, io, process::Stdio, time::Duration};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::timeout,
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_QUEUED_NOTIFICATIONS: usize = 1024;
+
+pub(super) struct Connection {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    pending_write: Option<io::Cursor<Vec<u8>>>,
+    notifications: VecDeque<Notification>,
+    next_id: i64,
+    incomplete_request: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Notification {
+    pub(super) method: String,
+    #[serde(default)]
+    pub(super) params: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Message {
+    ServerRequest { id: RequestId, method: String },
+    Success { id: RequestId, result: Value },
+    Failure { id: RequestId, error: ResponseError },
+    Notification(Notification),
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum RequestId {
+    Number(i64),
+    String(String),
+}
+
+#[derive(Deserialize)]
+struct ResponseError {
+    code: i64,
+    message: String,
+}
+
+impl Connection {
+    pub(super) async fn connect(program: &OsStr) -> io::Result<Self> {
+        let child = spawn(program);
+        #[cfg(target_os = "windows")]
+        let child = match child {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && program == OsStr::new("codex") =>
+            {
+                spawn(OsStr::new("codex.cmd"))
+            }
+            result => result,
+        };
+        let mut child = child?;
+        let stdin = child.stdin.take().expect("configured piped stdin");
+        let stdout = child.stdout.take().expect("configured piped stdout");
+        let mut connection = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+            pending_write: None,
+            notifications: VecDeque::new(),
+            next_id: 1,
+            incomplete_request: false,
+        };
+
+        if let Err(error) = connection.initialize().await {
+            let _ = connection.shutdown().await;
+            return Err(error);
+        }
+        Ok(connection)
+    }
+
+    async fn initialize(&mut self) -> io::Result<()> {
+        let _: Value = self
+            .request(
+                "initialize",
+                json!({"clientInfo": {
+                    "name": "ice_code",
+                    "title": "ice code",
+                    "version": env!("CARGO_PKG_VERSION")
+                }}),
+            )
+            .await?;
+        self.write_message(json!({"method": "initialized"})).await
+    }
+
+    pub(super) async fn request<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> io::Result<T> {
+        self.ensure_usable()?;
+        let id = RequestId::Number(self.next_id);
+        self.next_id += 1;
+        // A timed-out or dropped request can already have changed the native thread.
+        self.incomplete_request = true;
+        let reply = timeout(REQUEST_TIMEOUT, self.exchange(&id, method, params))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Codex app-server did not reply to {method}. The request outcome is unknown."),
+                )
+            })??;
+        let result = match reply {
+            Ok(result) => Ok(serde_json::from_value(result)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?),
+            Err(error) => Err(io::Error::other(format!(
+                "Codex app-server {method} failed ({}): {}",
+                error.code, error.message
+            ))),
+        };
+        self.incomplete_request = false;
+        result
+    }
+
+    async fn exchange(
+        &mut self,
+        id: &RequestId,
+        method: &str,
+        params: Value,
+    ) -> io::Result<Result<Value, ResponseError>> {
+        self.write_message(json!({"id": id, "method": method, "params": params}))
+            .await?;
+        loop {
+            match self.read_message().await? {
+                Message::Success { id: reply, result } if reply == *id => return Ok(Ok(result)),
+                Message::Failure { id: reply, error } if reply == *id => return Ok(Err(error)),
+                Message::Notification(notification) => {
+                    if self.notifications.len() == MAX_QUEUED_NOTIFICATIONS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Codex app-server sent too many notifications before replying",
+                        ));
+                    }
+                    self.notifications.push_back(notification);
+                }
+                _ => (),
+            }
+        }
+    }
+
+    pub(super) async fn next_notification(&mut self) -> io::Result<Notification> {
+        self.ensure_usable()?;
+        if let Some(notification) = self.notifications.pop_front() {
+            return Ok(notification);
+        }
+        loop {
+            if let Message::Notification(notification) = self.read_message().await? {
+                return Ok(notification);
+            }
+        }
+    }
+
+    async fn read_message(&mut self) -> io::Result<Message> {
+        self.flush_pending_write().await?;
+        loop {
+            let line = self.stdout.next_line().await?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Codex app-server closed stdout",
+                )
+            })?;
+            let message = serde_json::from_str(&line)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if let Message::ServerRequest { id, method } = message {
+                self.write_message(json!({
+                    "id": id,
+                    "error": {"code": -32601, "message": format!("Unsupported client method: {method}")}
+                }))
+                .await?;
+            } else {
+                return Ok(message);
+            }
+        }
+    }
+
+    async fn write_message(&mut self, message: Value) -> io::Result<()> {
+        self.flush_pending_write().await?;
+        let mut line = serde_json::to_vec(&message)?;
+        line.push(b'\n');
+        self.pending_write = Some(io::Cursor::new(line));
+        self.flush_pending_write().await
+    }
+
+    async fn flush_pending_write(&mut self) -> io::Result<()> {
+        if let Some(line) = &mut self.pending_write {
+            // Keep the write position if the caller stops waiting for events to interrupt a turn.
+            timeout(REQUEST_TIMEOUT, self.stdin.write_all_buf(line))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "Codex app-server stdin stalled")
+                })??;
+            self.pending_write = None;
+        }
+        Ok(())
+    }
+
+    fn ensure_usable(&self) -> io::Result<()> {
+        if self.incomplete_request {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Reconnect to Codex app-server after an incomplete request",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn shutdown(self) -> io::Result<()> {
+        let Self {
+            mut child,
+            stdin,
+            stdout,
+            ..
+        } = self;
+        drop(stdin);
+        drop(stdout);
+        match timeout(SHUTDOWN_TIMEOUT, child.wait()).await {
+            Ok(status) => {
+                let status = status?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!(
+                        "Codex app-server exited with {status}"
+                    )))
+                }
+            }
+            Err(_) => child.kill().await,
+        }
+    }
+}
+
+fn spawn(program: &OsStr) -> io::Result<Child> {
+    Command::new(program)
+        .args(["app-server", "--listen", "stdio://"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+}

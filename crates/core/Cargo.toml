@@ -1,0 +1,25 @@
+[package]
+name = "t3coder-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { workspace = true, features = ["io-util", "time"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+sha2 = "0.11"
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt"] }

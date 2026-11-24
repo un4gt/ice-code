@@ -1,0 +1,389 @@
+use std::{collections::HashMap, io, time::Duration};
+
+use actix_web::{
+    Error, HttpRequest, HttpResponse, error::ErrorInternalServerError, http::header, web,
+};
+use actix_ws::{AggregatedMessage, Session};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use t3coder_core::orchestration::timestamp;
+use time::OffsetDateTime;
+use tokio::time::sleep;
+
+use crate::{ServerState, auth};
+
+const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
+mod commands;
+mod projection;
+
+#[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(untagged)]
+enum RequestId {
+    Text(String),
+    Number(u64),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "_tag", rename_all_fields = "camelCase")]
+enum ClientMessage {
+    Request {
+        id: RequestId,
+        tag: String,
+        #[serde(default)]
+        payload: Value,
+        #[serde(default)]
+        is_notification: bool,
+    },
+    Ping,
+    Ack,
+    Interrupt {
+        request_id: RequestId,
+    },
+    Eof,
+}
+
+pub(super) async fn shell_snapshot(
+    request: HttpRequest,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    if let Some(error) = snapshot_access(&state, &request)? {
+        return Ok(error);
+    }
+    let snapshot = state
+        .orchestration
+        .read(projection::shell)
+        .map_err(ErrorInternalServerError)?;
+    Ok(snapshot_response(snapshot))
+}
+
+pub(super) async fn thread_snapshot(
+    request: HttpRequest,
+    thread_id: web::Path<String>,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    serve_thread_snapshot(request, &thread_id, &state, false)
+}
+
+pub(super) async fn bounded_thread_snapshot(
+    request: HttpRequest,
+    thread_id: web::Path<String>,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    serve_thread_snapshot(request, &thread_id, &state, true)
+}
+
+fn serve_thread_snapshot(
+    request: HttpRequest,
+    thread_id: &str,
+    state: &ServerState,
+    bounded: bool,
+) -> Result<HttpResponse, Error> {
+    if let Some(error) = snapshot_access(state, &request)? {
+        return Ok(error);
+    }
+    match thread_view(state, thread_id) {
+        Ok(mut snapshot) => {
+            if bounded {
+                snapshot["historyCursor"] = Value::Null;
+                snapshot["hasMoreHistory"] = json!(false);
+                snapshot["latestLocalTurnOrdinal"] = snapshot["projection"]["turnItems"]
+                    .as_array()
+                    .and_then(|items| items.last())
+                    .map_or(Value::Null, |item| item["ordinal"].clone());
+            }
+            Ok(snapshot_response(snapshot))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(HttpResponse::NotFound().finish())
+        }
+        Err(error) => Err(ErrorInternalServerError(error)),
+    }
+}
+
+fn snapshot_access(
+    state: &ServerState,
+    request: &HttpRequest,
+) -> Result<Option<HttpResponse>, Error> {
+    if state.auth.session_expiry(request)?.is_none() {
+        return Ok(Some(auth::unauthorized("missing_credential")));
+    }
+    Ok((!request
+        .headers()
+        .get("x-t3-orchestration-protocol")
+        .is_some_and(|value| value == "2"))
+    .then(|| HttpResponse::BadRequest().body("Orchestration protocol version 2 is required")))
+}
+
+fn snapshot_response(snapshot: Value) -> HttpResponse {
+    HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .json(snapshot)
+}
+
+fn thread_view(state: &ServerState, thread_id: &str) -> io::Result<Value> {
+    state
+        .orchestration
+        .read(|workspace| {
+            workspace.threads.get(thread_id).map(|thread| json!({
+        "snapshotSequence": workspace.sequence, "projection": projection::thread_projection(thread),
+    }))
+        })?
+        .ok_or_else(|| commands::missing("Thread"))
+}
+
+pub(super) async fn upgrade(
+    request: HttpRequest,
+    body: web::Payload,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    let Some(expires_at) = state.auth.session_expiry(&request)? else {
+        return Ok(auth::unauthorized("missing_credential"));
+    };
+    let (response, mut session, input) = actix_ws::handle(&request, body)?;
+    let mut messages = input
+        .max_frame_size(MAX_MESSAGE_BYTES)
+        .aggregate_continuations()
+        .max_continuation_size(MAX_MESSAGE_BYTES);
+    actix_web::rt::spawn(async move {
+        let mut subscriptions = HashMap::new();
+        let mut changes = state.orchestration.subscribe();
+        let mut catalog = state.orchestration.catalog.subscribe();
+        let expiry =
+            sleep(Duration::try_from(expires_at - OffsetDateTime::now_utc()).unwrap_or_default());
+        tokio::pin!(expiry);
+        loop {
+            let message = tokio::select! {
+                _ = &mut expiry => break,
+                Ok(()) = changes.changed() => {
+                    if !push_changes(&mut session, &state, &subscriptions, false).await { return; }
+                    continue;
+                }
+                Ok(()) = catalog.changed() => {
+                    if !push_changes(&mut session, &state, &subscriptions, true).await { return; }
+                    continue;
+                }
+                message = messages.next() => match message {
+                    Some(Ok(message)) => message,
+                    _ => break,
+                },
+            };
+            match message {
+                AggregatedMessage::Text(text) => {
+                    let Ok(frame) = serde_json::from_str::<ClientMessage>(&text) else {
+                        break;
+                    };
+                    if matches!(frame, ClientMessage::Eof) {
+                        break;
+                    }
+                    if let Some(reply) = reply(frame, &state, &mut subscriptions).await
+                        && !send(&mut session, &state, reply).await
+                    {
+                        return;
+                    }
+                }
+                AggregatedMessage::Ping(bytes) => {
+                    if session.pong(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                AggregatedMessage::Pong(_) => {}
+                AggregatedMessage::Close(reason) => {
+                    let _ = session.close(reason).await;
+                    return;
+                }
+                AggregatedMessage::Binary(_) => break,
+            }
+        }
+        let _ = session.close(None).await;
+    });
+    Ok(response)
+}
+
+enum Subscription {
+    Config,
+    Shell,
+    Thread(String),
+}
+
+fn config(state: &ServerState) -> Value {
+    let mut config = state.config.clone();
+    config["providers"] = projection::providers(&state.orchestration.catalog.borrow());
+    config
+}
+
+fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Value> {
+    match subscription {
+        Subscription::Config => {
+            Ok(json!({ "version": 1, "type": "snapshot", "config": config(state) }))
+        }
+        Subscription::Shell => Ok(json!({
+            "kind": "snapshot", "snapshot": state.orchestration.read(projection::shell)?,
+        })),
+        Subscription::Thread(thread_id) => {
+            let mut view = thread_view(state, thread_id)?;
+            view["kind"] = json!("snapshot");
+            Ok(view)
+        }
+    }
+}
+
+async fn send(session: &mut Session, state: &ServerState, reply: Value) -> bool {
+    let text = reply.to_string();
+    if state.log_websocket_events {
+        eprintln!(
+            "ice code: outbound WebSocket text frame ({} bytes)",
+            text.len()
+        );
+    }
+    session.text(text).await.is_ok()
+}
+
+async fn push_changes(
+    session: &mut Session,
+    state: &ServerState,
+    subscriptions: &HashMap<RequestId, Subscription>,
+    catalog: bool,
+) -> bool {
+    for (id, subscription) in subscriptions {
+        if matches!(subscription, Subscription::Config) == catalog {
+            let update = if catalog {
+                Ok(json!({
+                    "version": 1, "type": "providerStatuses",
+                    "payload": { "providers": projection::providers(&state.orchestration.catalog.borrow()) },
+                }))
+            } else {
+                snapshot(state, subscription)
+            };
+            if let Ok(update) = update
+                && !send(session, state, chunk(id.clone(), [update])).await
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn reply(
+    frame: ClientMessage,
+    state: &ServerState,
+    subscriptions: &mut HashMap<RequestId, Subscription>,
+) -> Option<Value> {
+    match frame {
+        ClientMessage::Ping => Some(json!({ "_tag": "Pong" })),
+        ClientMessage::Ack | ClientMessage::Eof => None,
+        ClientMessage::Interrupt { request_id } => {
+            subscriptions.remove(&request_id);
+            Some(failure(
+                request_id,
+                json!({ "_tag": "Interrupt", "fiberId": null }),
+            ))
+        }
+        ClientMessage::Request {
+            id,
+            tag,
+            payload,
+            is_notification,
+        } => {
+            if is_notification {
+                return None;
+            }
+            let subscription = match tag.as_str() {
+                "subscribeServerConfig" => Some(Subscription::Config),
+                "orchestration.subscribeShell" => Some(Subscription::Shell),
+                "orchestration.subscribeThread" => match payload["threadId"].as_str() {
+                    Some(thread_id) => Some(Subscription::Thread(thread_id.to_owned())),
+                    None => return Some(defect(id, "A thread ID is required")),
+                },
+                _ => None,
+            };
+            if let Some(subscription) = subscription {
+                let view = match snapshot(state, &subscription) {
+                    Ok(view) => view,
+                    Err(error) => return Some(defect(id, error)),
+                };
+                subscriptions.insert(id.clone(), subscription);
+                let mut values = vec![view];
+                if payload["requestCompletionMarker"].as_bool() == Some(true) {
+                    values.push(json!({ "kind": "synchronized" }));
+                }
+                return Some(chunk(id, values));
+            }
+            let result = match tag.as_str() {
+                "server.probe" => Ok(json!({})),
+                "server.getConfig" => Ok(config(state)),
+                "server.getSettings" => Ok(state.config["settings"].clone()),
+                "server.refreshProviders" => {
+                    state.orchestration.refresh_catalog().await;
+                    let providers = projection::providers(&state.orchestration.catalog.borrow());
+                    Ok(json!({ "providers": providers }))
+                }
+                "server.reportClientActivity" => Ok(Value::Null),
+                "agentSessions.scan" => Ok(json!({ "candidates": [], "scannedAt": timestamp() })),
+                "server.discoverSourceControl" => Ok(json!({
+                    "versionControlSystems": [], "sourceControlProviders": [],
+                })),
+                "subscribeProjectClones" => return Some(chunk(id, [json!([])])),
+                "filesystem.browse" => commands::browse(state, payload).await,
+                "projects.mutate" => commands::project(state, payload).await,
+                "orchestration.launchThread" => commands::launch(state, payload),
+                "orchestration.dispatchCommand" => commands::dispatch(state, payload),
+                "orchestration.getThreadProjection" => payload["threadId"]
+                    .as_str()
+                    .ok_or_else(|| commands::missing("Thread ID"))
+                    .and_then(|id| thread_view(state, id))
+                    .map(|mut view| view["projection"].take()),
+                "orchestration.getArchivedShellSnapshot" => state.orchestration.read(|workspace| {
+                    let projects: Vec<_> = workspace.projects.values().map(projection::project).collect();
+                    json!({ "schemaVersion": 1, "snapshotSequence": workspace.sequence, "projects": projects, "threads": [] })
+                }),
+                "subscribeServerLifecycle" => return Some(chunk(id, &state.lifecycle)),
+                "subscribeDeviceState" => {
+                    return Some(chunk(
+                        id,
+                        [json!({
+                            "hostStatus": "disabled", "hostStatuses": {}, "hosts": [],
+                            "devices": [], "sessions": [], "onboardingCompleted": false,
+                            "agentAccessEnabled": false, "hubBasePath": "/api/device-hub", "revision": 0
+                        })],
+                    ));
+                }
+                _ => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("This operation is not available on ice-server: {tag}"),
+                )),
+            };
+            Some(match result {
+                Ok(value) => success(id, value),
+                Err(error) => defect(id, error),
+            })
+        }
+    }
+}
+
+fn success(request_id: RequestId, value: Value) -> Value {
+    json!({
+        "_tag": "Exit", "requestId": request_id,
+        "exit": { "_tag": "Success", "value": value }
+    })
+}
+
+fn chunk(request_id: RequestId, values: impl Serialize) -> Value {
+    json!({ "_tag": "Chunk", "requestId": request_id, "values": values })
+}
+
+fn failure(request_id: RequestId, cause: Value) -> Value {
+    json!({
+        "_tag": "Exit", "requestId": request_id,
+        "exit": { "_tag": "Failure", "cause": [cause] }
+    })
+}
+
+fn defect(request_id: RequestId, error: impl std::fmt::Display) -> Value {
+    failure(
+        request_id,
+        json!({ "_tag": "Die", "defect": error.to_string() }),
+    )
+}

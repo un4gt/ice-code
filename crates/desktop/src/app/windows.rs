@@ -1,0 +1,212 @@
+use iced::{
+    Event, Point, Size, Subscription, Task, event,
+    keyboard::{self, Key, Modifiers, key::Named},
+    window,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Workbench,
+    Settings,
+    Usage,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Message {
+    CloseRequested(window::Id),
+    Closed(window::Id),
+    Resized(window::Id, Size),
+    Shortcut(window::Id, Shortcut),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Shortcut {
+    Search,
+    NewThread,
+    OpenFolder,
+    Settings,
+    Usage,
+    Back,
+    Forward,
+    Escape,
+}
+
+pub(super) enum Action {
+    Task(Task<Message>),
+    Shortcut(Shortcut),
+    Quit,
+}
+
+pub(super) struct Windows {
+    main: window::Id,
+    settings: Option<window::Id>,
+    usage: Option<window::Id>,
+    pub(super) main_size: Size,
+}
+
+impl Windows {
+    pub(super) fn open_main() -> (Self, Task<Message>) {
+        let main_size = Kind::Workbench.settings().size;
+        let (main, open) = Kind::Workbench.open();
+        (
+            Self {
+                main,
+                settings: None,
+                usage: None,
+                main_size,
+            },
+            open,
+        )
+    }
+
+    pub(super) fn subscription() -> Subscription<Message> {
+        Subscription::batch([
+            window::close_requests().map(Message::CloseRequested),
+            window::close_events().map(Message::Closed),
+            window::resize_events().map(|(id, size)| Message::Resized(id, size)),
+            event::listen_with(|event, _status, id| {
+                let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
+                else {
+                    return None;
+                };
+                Shortcut::from_key(&key, modifiers).map(|shortcut| Message::Shortcut(id, shortcut))
+            }),
+        ])
+    }
+
+    pub(super) fn kind(&self, id: window::Id) -> Option<Kind> {
+        if id == self.main {
+            Some(Kind::Workbench)
+        } else if self.settings == Some(id) {
+            Some(Kind::Settings)
+        } else if self.usage == Some(id) {
+            Some(Kind::Usage)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn show(&mut self, kind: Kind) -> Task<Message> {
+        let slot = match kind {
+            Kind::Workbench => return focus(self.main),
+            Kind::Settings => &mut self.settings,
+            Kind::Usage => &mut self.usage,
+        };
+        if let Some(id) = *slot {
+            return focus(id);
+        }
+        let (id, open) = kind.open();
+        *slot = Some(id);
+        open
+    }
+
+    pub(super) fn close(&self, kind: Kind) -> Task<Message> {
+        let id = match kind {
+            Kind::Workbench => Some(self.main),
+            Kind::Settings => self.settings,
+            Kind::Usage => self.usage,
+        };
+        id.map_or_else(Task::none, window::close)
+    }
+
+    pub(super) fn update(&mut self, message: Message) -> Action {
+        match message {
+            Message::CloseRequested(id) | Message::Closed(id) if id == self.main => Action::Quit,
+            Message::CloseRequested(id) => Action::Task(window::close(id)),
+            Message::Closed(id) => {
+                match self.kind(id) {
+                    Some(Kind::Settings) => self.settings = None,
+                    Some(Kind::Usage) => self.usage = None,
+                    _ => {}
+                }
+                Action::Task(Task::none())
+            }
+            Message::Resized(id, size) => {
+                if id == self.main {
+                    self.main_size = size;
+                }
+                Action::Task(Task::none())
+            }
+            Message::Shortcut(id, shortcut) if id == self.main => Action::Shortcut(shortcut),
+            Message::Shortcut(id, Shortcut::Escape) => Action::Task(window::close(id)),
+            Message::Shortcut(..) => Action::Task(Task::none()),
+        }
+    }
+}
+
+impl Shortcut {
+    fn from_key(key: &Key, modifiers: Modifiers) -> Option<Self> {
+        if modifiers.command() && !modifiers.alt() {
+            return match (key.as_ref(), modifiers.shift()) {
+                (Key::Character("f"), false) => Some(Self::Search),
+                (Key::Character("n"), false) => Some(Self::NewThread),
+                (Key::Character("o"), false) => Some(Self::OpenFolder),
+                (Key::Character(","), false) => Some(Self::Settings),
+                (Key::Character("u" | "U"), true) => Some(Self::Usage),
+                _ => None,
+            };
+        }
+        match (key.as_ref(), modifiers.alt()) {
+            (Key::Named(Named::ArrowLeft), true) => Some(Self::Back),
+            (Key::Named(Named::ArrowRight), true) => Some(Self::Forward),
+            (Key::Named(Named::Escape), false) => Some(Self::Escape),
+            _ => None,
+        }
+    }
+}
+
+impl Kind {
+    fn open(self) -> (window::Id, Task<Message>) {
+        let settings = self.settings();
+        let preferred = settings.size;
+        let (id, open) = window::open(settings);
+        let open = open.then(move |id| {
+            window::monitor_size(id).then(move |monitor| {
+                let size = monitor.map_or(preferred, |monitor| fit_to_monitor(preferred, monitor));
+                let resize = if size == preferred {
+                    Task::none()
+                } else {
+                    window::resize(id, size)
+                };
+                resize.chain(window::set_mode(id, window::Mode::Windowed))
+            })
+        });
+        (id, open)
+    }
+
+    fn settings(self) -> window::Settings {
+        let (size, min_size) = match self {
+            Self::Workbench => (Size::new(1440.0, 860.0), Size::new(850.0, 545.0)),
+            Self::Settings => (Size::new(1000.0, 720.0), Size::new(700.0, 480.0)),
+            Self::Usage => (Size::new(1080.0, 740.0), Size::new(710.0, 480.0)),
+        };
+        window::Settings {
+            size,
+            min_size: Some(min_size),
+            position: window::Position::SpecificWith(initial_position),
+            visible: false,
+            exit_on_close_request: false,
+            ..Default::default()
+        }
+    }
+}
+
+fn fit_to_monitor(preferred: Size, monitor: Size) -> Size {
+    // Monitor dimensions include the area occupied by native chrome and the taskbar.
+    Size::new(
+        preferred.width.min((monitor.width - 32.0).max(1.0)),
+        preferred.height.min((monitor.height - 80.0).max(1.0)),
+    )
+}
+
+fn initial_position(preferred: Size, monitor: Size) -> Point {
+    let size = fit_to_monitor(preferred, monitor);
+    Point::new(
+        ((monitor.width - size.width) / 2.0).max(0.0),
+        ((monitor.height - size.height - 36.0) / 2.0).max(0.0),
+    )
+}
+
+fn focus(id: window::Id) -> Task<Message> {
+    window::minimize(id, false).chain(window::gain_focus(id))
+}
