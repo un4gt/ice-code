@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">ice code 1A.2 缺角</title>
+  <path fill="#4c97c8" d="
+    M22 76.33 L158 20 L207 48.29 L170 85.29 L230 110.14 L230 173.57 L94 229.9 L22 188.33 Z
+  "/>
+  <path fill="#86bfdf" d="
+    M22 76.33 L94 117.9 L94 229.9 L22 188.33 Z
+    M170 85.29 L230 110.14 L186 128.37 Z
+  "/>
+  <path fill="#c3e4f5" d="M22 76.33 L158 20 L207 48.29 L170 85.29 L94 117.9 Z"/>
+</svg>

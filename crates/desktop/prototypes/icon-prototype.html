@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ice 图标原型</title>
+  <!-- Explore how Ice can become part of the cube and the stack, at app-icon and titlebar sizes. -->
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding-bottom: 8px;
+      color: var(--foreground, #172537);
+      font: 14px/1.45 var(--font-sans, "Segoe UI", system-ui, sans-serif);
+    }
+    main { max-width: 880px; margin-inline: auto; }
+    h1 { font-size: 20px; margin: 0; }
+    button { font: inherit; color: inherit; cursor: pointer; }
+    button:focus-visible { outline: 2px solid var(--ring, #4388bd); outline-offset: 3px; }
+    canvas { display: block; max-width: 100%; height: auto; }
+    .heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+    #collection {
+      padding: 3px 8px;
+      background: var(--card, #f5f8fc);
+      border: 1px solid var(--border, #d6dfe9);
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .options { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+    .options.refined { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .option {
+      display: grid;
+      justify-items: center;
+      gap: 3px;
+      min-width: 0;
+      padding: 7px 3px;
+      background: var(--card, #f5f8fc);
+      border: 1px solid var(--border, #d6dfe9);
+      border-radius: 9px;
+      font-size: 12px;
+    }
+    .option:hover { background: var(--secondary, #e9f3fc); }
+    .option[aria-pressed="true"] {
+      background: var(--accent-surface, #e4f3ff);
+      border-color: var(--ring, #579ac9);
+    }
+    .sample {
+      display: grid;
+      grid-template-columns: 124px minmax(0, 1fr);
+      gap: 13px;
+      margin-top: 12px;
+      padding: 12px;
+      background: var(--card, #f5f8fc);
+      border: 1px solid var(--border, #d6dfe9);
+      border-radius: 12px;
+    }
+    h2 { font-size: 16px; margin: 0 0 3px; }
+    #description { margin: 0 0 8px; font-size: 13px; }
+    .applications { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .titlebar, .sizes {
+      display: flex;
+      align-items: center;
+      min-width: 0;
+      gap: 6px;
+      padding: 5px 9px;
+      border-radius: 6px;
+    }
+    .titlebar { gap: 7px; white-space: nowrap; }
+    .titlebar b { font-size: 15px; letter-spacing: 0.01em; }
+    .warm { background: linear-gradient(105deg, #32130e, #a2654a); color: #fff7f1; }
+    .graphite { background: #233148; color: #edf7ff; }
+    .sizes { grid-column: 1 / -1; flex-wrap: wrap; gap: 15px; padding-inline: 0; }
+    .size { display: flex; align-items: center; gap: 3px; }
+    .size small { font-size: 11px; opacity: 0.78; }
+    .switcher {
+      position: sticky;
+      z-index: 1;
+      bottom: 8px;
+      width: fit-content;
+      margin: 12px auto 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px;
+      border-radius: 24px;
+      background: #162839;
+      color: #f6fbff;
+      box-shadow: 0 2px 7px #13233745;
+    }
+    .switcher button { width: 31px; height: 31px; border: 0; border-radius: 50%; background: #36516b; }
+    .switcher button:hover { background: #4b6f8e; }
+    #selection { min-width: 117px; text-align: center; white-space: nowrap; }
+    @media (max-width: 555px) {
+      .options { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .sample { grid-template-columns: 67px minmax(0, 1fr); gap: 7px; }
+      .applications { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 345px) {
+      .options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 430px) {
+      .options.refined { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="heading">
+      <h1 id="heading">Ice 图标细化</h1>
+      <button id="collection" type="button">查看初稿</button>
+    </header>
+    <div class="options" id="options" aria-label="图标候选"></div>
+    <section class="sample" aria-label="当前图标预览">
+      <canvas data-mark="124" aria-hidden="true"></canvas>
+      <div>
+        <h2 id="name" aria-live="polite"></h2>
+        <p id="description"></p>
+        <div class="applications">
+          <div class="titlebar warm"><canvas data-mark="18" aria-hidden="true"></canvas><b data-wordmark>Ice</b></div>
+          <div class="titlebar graphite"><canvas data-mark="18" aria-hidden="true"></canvas><b data-wordmark>Ice</b></div>
+          <div class="sizes" aria-label="小尺寸预览">
+            <div class="size"><canvas data-mark="16" aria-hidden="true"></canvas><small>16 px</small></div>
+            <div class="size"><canvas data-mark="24" aria-hidden="true"></canvas><small>24 px</small></div>
+            <div class="size"><canvas data-mark="32" aria-hidden="true"></canvas><small>32 px</small></div>
+            <div class="size"><canvas data-mark="48" aria-hidden="true"></canvas><small>48 px</small></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <nav class="switcher" aria-label="切换候选图标">
+    <button id="previous" type="button" aria-label="上一款">←</button>
+    <span id="selection"></span>
+    <button id="next" type="button" aria-label="下一款">→</button>
+  </nav>
+  <script>
+    const ink = "#112d4d";
+    const snow = "#ebfdff";
+    const clear = "#aedffd";
+    const cyan = "#6ce7ed";
+    const ice = "#5bb9f3";
+    const blue = "#347dda";
+    const deep = "#204a91";
+
+    function points(ctx, coordinates) {
+      ctx.beginPath();
+      ctx.moveTo(coordinates[0], coordinates[1]);
+      for (let index = 2; index < coordinates.length; index += 2) {
+        ctx.lineTo(coordinates[index], coordinates[index + 1]);
+      }
+    }
+
+    function polygon(ctx, coordinates, fill, edge, width = 2.8) {
+      points(ctx, coordinates);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      if (edge) {
+        ctx.strokeStyle = edge;
+        ctx.lineWidth = width;
+        ctx.stroke();
+      }
+    }
+
+    function line(ctx, coordinates, stroke, width = 4) {
+      points(ctx, coordinates);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = width;
+      ctx.stroke();
+    }
+
+    function dot(ctx, x, y, radius, color) {
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+    }
+
+    function plate(ctx, x, y, width, height, radius, fill, edge) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, width, height, radius);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      if (edge) {
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = edge;
+        ctx.stroke();
+      }
+    }
+
+    function prompt(ctx, x, y, scale = 1, stroke = snow) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(scale, scale);
+      line(ctx, [0, 0, 10, 8, 0, 16], stroke, 4.8);
+      line(ctx, [16, 16, 28, 16], stroke, 4.8);
+      ctx.restore();
+    }
+
+    const originals = [
+      {
+        id: "ice-core", name: "冰核代理", description: "六角冰块的正面嵌入命令提示符，冰面用三种明度区分。",
+        paint(ctx) {
+          polygon(ctx, [48, 7, 83, 27, 83, 68, 48, 88, 13, 68, 13, 27], deep, ink);
+          polygon(ctx, [48, 7, 83, 27, 48, 46, 13, 27], snow);
+          polygon(ctx, [13, 27, 48, 46, 48, 88, 13, 68], ice);
+          polygon(ctx, [48, 7, 69, 28, 48, 39, 24, 26], clear);
+          line(ctx, [48, 44, 48, 86], cyan, 2);
+          line(ctx, [16, 33, 37, 44], snow, 2.4);
+          prompt(ctx, 53, 49, 0.82);
+        },
+      },
+      {
+        id: "snow-code", name: "雪晶代码", description: "六向雪晶围着一对代码尖括号。轮廓以雪花为主。",
+        paint(ctx) {
+          ctx.save();
+          ctx.translate(48, 48);
+          for (let arm = 0; arm < 6; arm += 1) {
+            ctx.rotate(Math.PI / 3);
+            line(ctx, [0, -8, 0, -39], deep, 7);
+            line(ctx, [-12, -29, 0, -19, 12, -29], deep, 7);
+            line(ctx, [0, -12, 0, -39], clear, 3);
+            line(ctx, [-12, -29, 0, -19, 12, -29], clear, 3);
+          }
+          ctx.restore();
+          polygon(ctx, [48, 29, 65, 38, 65, 58, 48, 67, 31, 58, 31, 38], ink, ice, 3);
+          line(ctx, [44, 42, 37, 48, 44, 54], snow, 3.4);
+          line(ctx, [52, 42, 59, 48, 52, 54], snow, 3.4);
+        },
+      },
+      {
+        id: "glacier-cursor", name: "冰刃光标", description: "指针从冰片中切出，短轨迹表现代理在编辑器中移动。",
+        paint(ctx) {
+          polygon(ctx, [24, 8, 81, 53, 58, 56, 67, 77, 54, 86, 41, 63, 24, 75], blue, ink, 3.2);
+          polygon(ctx, [24, 8, 81, 53, 51, 46], snow);
+          polygon(ctx, [24, 8, 51, 46, 41, 63, 24, 75], ice);
+          line(ctx, [37, 31, 37, 46, 50, 52], deep, 4);
+          dot(ctx, 14, 50, 3.4, blue);
+          dot(ctx, 12, 64, 3.8, ice);
+          dot(ctx, 19, 85, 4.2, deep);
+        },
+      },
+      {
+        id: "frozen-terminal", name: "冻结终端", description: "带冰层切边的终端窗口，命令行是图标的主体。",
+        paint(ctx) {
+          plate(ctx, 9, 16, 78, 66, 16, ink, blue);
+          polygon(ctx, [16, 22, 30, 11, 49, 16, 78, 20, 86, 32, 11, 32], clear);
+          polygon(ctx, [49, 16, 62, 23, 78, 20, 86, 32, 54, 32], ice);
+          dot(ctx, 24, 26, 3, deep);
+          dot(ctx, 35, 26, 3, deep);
+          prompt(ctx, 28, 47, 1.3);
+          line(ctx, [65, 72, 78, 60], ice, 2.7);
+        },
+      },
+      {
+        id: "snow-agent", name: "雪地探员", description: "两只代码形眼睛和一根雪晶天线，把代理角色放在中心。",
+        paint(ctx) {
+          line(ctx, [48, 25, 48, 13], deep, 4.5);
+          polygon(ctx, [48, 5, 55, 13, 48, 20, 41, 13], cyan, ink);
+          plate(ctx, 8, 41, 14, 22, 6, blue, ink);
+          plate(ctx, 74, 41, 14, 22, 6, blue, ink);
+          plate(ctx, 16, 25, 64, 53, 16, clear, ink);
+          plate(ctx, 23, 37, 50, 30, 10, ink);
+          line(ctx, [35, 47, 29, 52, 35, 57], cyan, 3.8);
+          line(ctx, [61, 47, 67, 52, 61, 57], cyan, 3.8);
+          line(ctx, [40, 70, 56, 70], blue, 2.6);
+          line(ctx, [26, 31, 43, 31], snow, 3);
+        },
+      },
+      {
+        id: "crystal-brackets", name: "冰川括号", description: "两片互相咬合的冰川切面组成代码括号，中间是一颗冰晶。",
+        paint(ctx) {
+          polygon(ctx, [39, 11, 9, 40, 9, 57, 39, 85, 43, 65, 25, 48, 43, 27], blue, ink);
+          polygon(ctx, [39, 11, 9, 40, 25, 48, 43, 27], clear);
+          polygon(ctx, [57, 11, 87, 40, 87, 57, 57, 85, 53, 65, 71, 48, 53, 27], ice, ink);
+          polygon(ctx, [57, 11, 87, 40, 71, 48, 53, 27], snow);
+          polygon(ctx, [48, 35, 59, 48, 48, 61, 37, 48], cyan, deep, 2.7);
+        },
+      },
+      {
+        id: "ice-branch", name: "结晶分支", description: "冰晶节点沿版本树分开，形状来自代码仓库的分支。",
+        paint(ctx) {
+          ctx.beginPath();
+          ctx.moveTo(24, 76);
+          ctx.lineTo(24, 25);
+          ctx.moveTo(24, 54);
+          ctx.bezierCurveTo(24, 42, 68, 52, 68, 30);
+          ctx.strokeStyle = ink;
+          ctx.lineWidth = 8;
+          ctx.stroke();
+          ctx.strokeStyle = "#5adacb";
+          ctx.lineWidth = 3.5;
+          ctx.stroke();
+          polygon(ctx, [24, 7, 36, 14, 36, 28, 24, 35, 12, 28, 12, 14], clear, ink);
+          polygon(ctx, [68, 13, 82, 21, 82, 36, 68, 44, 54, 36, 54, 21], cyan, ink);
+          polygon(ctx, [24, 62, 40, 71, 40, 83, 24, 92, 8, 83, 8, 71], ice, ink);
+          dot(ctx, 68, 28, 4.2, ink);
+          dot(ctx, 24, 77, 4.2, snow);
+        },
+      },
+      {
+        id: "ice-stack", name: "冰层堆栈", description: "三层冰板表现代理的工作栈，顶面保留一行简短命令。",
+        paint(ctx) {
+          polygon(ctx, [48, 46, 85, 63, 85, 70, 48, 88, 11, 70, 11, 63], deep, ink);
+          polygon(ctx, [48, 32, 85, 49, 85, 57, 48, 74, 11, 57, 11, 49], ice, ink);
+          polygon(ctx, [48, 9, 85, 28, 85, 40, 48, 58, 11, 40, 11, 28], blue, ink);
+          polygon(ctx, [48, 9, 85, 28, 48, 46, 11, 28], clear);
+          line(ctx, [15, 41, 48, 57, 80, 42], snow, 2.8);
+          prompt(ctx, 34, 21, 0.86, ink);
+        },
+      },
+      {
+        id: "frost-loop", name: "霜环回路", description: "一道未闭合的冰环和方形光标，取自代理反复执行的回路。",
+        paint(ctx) {
+          const arc = (color, width) => {
+            ctx.beginPath();
+            ctx.arc(48, 48, 30, 0.35, Math.PI * 1.82);
+            ctx.strokeStyle = color;
+            ctx.lineWidth = width;
+            ctx.stroke();
+          };
+          arc(ink, 17);
+          arc(ice, 11);
+          ctx.beginPath();
+          ctx.arc(48, 48, 30, Math.PI, Math.PI * 1.75);
+          ctx.lineWidth = 4;
+          ctx.strokeStyle = snow;
+          ctx.stroke();
+          polygon(ctx, [70, 13, 87, 17, 84, 35, 67, 30], cyan, ink, 2.8);
+          plate(ctx, 38, 38, 20, 20, 4, deep, ink);
+          dot(ctx, 48, 48, 4, snow);
+        },
+      },
+      {
+        id: "polar-send", name: "冷锋信使", description: "横向飞行的折冰纸飞机，对应向代理发送指令。",
+        paint(ctx) {
+          polygon(ctx, [8, 43, 88, 15, 69, 79, 45, 64, 29, 76, 28, 53], ice, ink, 3.2);
+          polygon(ctx, [8, 43, 88, 15, 50, 48, 28, 53], snow);
+          polygon(ctx, [88, 15, 45, 64, 69, 79], blue);
+          polygon(ctx, [88, 15, 50, 48, 29, 76, 45, 64], deep);
+          line(ctx, [12, 64, 21, 64], blue, 3.2);
+          line(ctx, [8, 74, 17, 74], ice, 2.8);
+          line(ctx, [22, 86, 37, 82], deep, 3.2);
+        },
+      },
+      {
+        id: "arctic-chip", name: "冰芯处理器", description: "切角芯片、四方向引脚和中心指令，突出本地运行的代码代理。",
+        paint(ctx) {
+          for (const at of [34, 48, 62]) {
+            line(ctx, [at, 9, at, 24], deep, 4.2);
+            line(ctx, [at, 72, at, 87], deep, 4.2);
+            line(ctx, [9, at, 24, at], deep, 4.2);
+            line(ctx, [72, at, 87, at], deep, 4.2);
+          }
+          polygon(ctx, [31, 19, 65, 19, 77, 31, 77, 65, 65, 77, 31, 77, 19, 65, 19, 31], ink, blue, 3.2);
+          polygon(ctx, [31, 19, 65, 19, 77, 31, 70, 34, 61, 25, 34, 25, 25, 34, 19, 31], clear);
+          plate(ctx, 28, 33, 40, 32, 8, deep, ice);
+          prompt(ctx, 35, 41, 0.92, cyan);
+        },
+      },
+      {
+        id: "north-eye", name: "北极之眼", description: "极地罗盘的外形围住单眼，取自代理查看工作区的动作。",
+        paint(ctx) {
+          polygon(ctx, [48, 6, 88, 48, 48, 89, 8, 48], blue, ink);
+          polygon(ctx, [48, 6, 64, 38, 48, 33, 32, 38], snow);
+          polygon(ctx, [8, 48, 32, 38, 48, 33, 37, 55], ice);
+          polygon(ctx, [88, 48, 64, 38, 48, 33, 58, 56], clear);
+          polygon(ctx, [48, 89, 27, 62, 48, 68, 70, 62], deep);
+          ctx.beginPath();
+          ctx.moveTo(17, 48);
+          ctx.quadraticCurveTo(48, 18, 79, 48);
+          ctx.quadraticCurveTo(48, 78, 17, 48);
+          ctx.fillStyle = ink;
+          ctx.fill();
+          dot(ctx, 48, 48, 13, cyan);
+          dot(ctx, 48, 48, 7, deep);
+          dot(ctx, 52, 44, 3, snow);
+        },
+      },
+    ];
+
+    function iceInitial(ctx, color) {
+      line(ctx, [1, 1, 11, 1], color, 3.2);
+      line(ctx, [6, 1, 6, 19], color, 3.2);
+      line(ctx, [1, 19, 11, 19], color, 3.2);
+    }
+
+    function iceWord(ctx, color) {
+      iceInitial(ctx, color);
+      ctx.beginPath();
+      ctx.moveTo(26, 8);
+      ctx.bezierCurveTo(21, 4, 16, 7, 16, 13);
+      ctx.bezierCurveTo(16, 19, 22, 21, 26, 17);
+      ctx.moveTo(31, 13);
+      ctx.lineTo(43, 13);
+      ctx.bezierCurveTo(43, 4, 31, 4, 31, 13);
+      ctx.bezierCurveTo(31, 19, 37, 21, 42, 17);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+
+    const refinements = [
+      {
+        id: "ice-core-engraving",
+        name: "1A 冰核刻字",
+        description: "把 Ice 刻在较宽的冰面上，命令提示符落在另一侧。",
+        paint(ctx, size) {
+          polygon(ctx, [58, 7, 88, 26, 88, 68, 35, 89, 9, 70, 9, 27], deep, ink, 3);
+          polygon(ctx, [58, 7, 88, 26, 35, 46, 9, 27], clear);
+          polygon(ctx, [9, 27, 35, 46, 35, 89, 9, 70], ice);
+          polygon(ctx, [58, 7, 70, 15, 27, 34, 16, 26], snow);
+          line(ctx, [35, 46, 35, 85], cyan, 2);
+          line(ctx, [40, 45, 84, 29], "#507fb8", 1.6);
+
+          ctx.save();
+          if (size >= 48) {
+            ctx.transform(1, -0.38, 0, 1, 40, 57);
+            iceWord(ctx, snow);
+          } else {
+            ctx.transform(1.65, -0.63, 0, 1.35, 51, 56);
+            iceInitial(ctx, snow);
+          }
+          ctx.restore();
+
+          if (size >= 48) {
+            ctx.save();
+            ctx.transform(0.9, 0.62, 0, 1, 12, 47);
+            prompt(ctx, 0, 0, 0.75, ink);
+            ctx.restore();
+          }
+        },
+      },
+      {
+        id: "ice-core-i",
+        name: "1B 冰核字形",
+        description: "冰核正面的晶体切口形成一个 I，标题栏与 Ice 字标组合。",
+        paint(ctx) {
+          polygon(ctx, [48, 6, 84, 27, 84, 69, 48, 90, 12, 69, 12, 27], ink, ink, 3.2);
+          polygon(ctx, [48, 6, 84, 27, 48, 48, 12, 27], snow);
+          polygon(ctx, [48, 14, 70, 27, 48, 40, 26, 27], clear);
+          polygon(ctx, [12, 27, 48, 48, 48, 90, 12, 69], blue);
+          polygon(ctx, [12, 27, 48, 48, 12, 54], ice);
+          polygon(ctx, [53, 51, 78, 37, 78, 46, 70, 51, 70, 66, 78, 62, 78, 71, 53, 85, 53, 76, 61, 71, 61, 55, 53, 60], cyan);
+          polygon(ctx, [53, 51, 78, 37, 78, 42, 53, 56], snow);
+          line(ctx, [16, 34, 29, 42], clear, 2.3);
+        },
+      },
+      {
+        id: "ice-stack-engraving",
+        name: "8A 冰栈刻字",
+        description: "Ice 写入三层冰板的顶面，底部仍能看到层与层之间的断面。",
+        paint(ctx, size) {
+          polygon(ctx, [48, 47, 87, 65, 87, 73, 48, 91, 9, 73, 9, 65], deep, ink, 3);
+          polygon(ctx, [48, 33, 87, 51, 87, 59, 48, 77, 9, 59, 9, 51], blue, ink, 3);
+          polygon(ctx, [48, 7, 88, 30, 88, 39, 48, 61, 8, 39, 8, 30], ice, ink, 3);
+          polygon(ctx, [48, 7, 88, 30, 48, 51, 8, 30], clear);
+          polygon(ctx, [48, 7, 62, 15, 21, 36, 8, 30], snow);
+          line(ctx, [14, 42, 48, 60, 82, 42], cyan, 2);
+          ctx.save();
+          if (size >= 48) {
+            ctx.transform(1.01, -0.12, 0, 0.76, 27, 24);
+            iceWord(ctx, ink);
+          } else {
+            ctx.transform(1.45, -0.2, 0, 0.94, 39, 22);
+            iceInitial(ctx, ink);
+          }
+          ctx.restore();
+        },
+      },
+      {
+        id: "ice-stack-i",
+        name: "8B 冰栈字形",
+        description: "用宽冰板和窄冰芯构成 I。顶面保留代码提示符。",
+        paint(ctx, size) {
+          polygon(ctx, [48, 61, 82, 75, 82, 82, 48, 95, 14, 82, 14, 75], deep, ink, 3);
+          polygon(ctx, [48, 61, 82, 75, 48, 88, 14, 75], ice);
+          polygon(ctx, [48, 25, 62, 32, 62, 74, 48, 81, 34, 74, 34, 32], blue, ink, 3);
+          polygon(ctx, [34, 32, 48, 39, 48, 81, 34, 74], clear);
+          polygon(ctx, [48, 50, 62, 43, 62, 50, 48, 57, 34, 50, 34, 43], "#56cae6");
+          polygon(ctx, [48, 4, 82, 17, 82, 25, 48, 39, 14, 25, 14, 17], ice, ink, 3);
+          polygon(ctx, [48, 4, 82, 17, 48, 31, 14, 17], snow);
+          if (size >= 48) {
+            prompt(ctx, 37, 12, 0.72, ink);
+          }
+        },
+      },
+    ];
+
+    function paint(canvas, variant, size) {
+      const pixels = Math.round(size * (window.devicePixelRatio || 1));
+      canvas.width = pixels;
+      canvas.height = pixels;
+      canvas.style.width = size + "px";
+      const ctx = canvas.getContext("2d");
+      ctx.scale(pixels / 96, pixels / 96);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      variant.paint(ctx, size);
+    }
+
+    const options = document.querySelector("#options");
+    const previews = document.querySelectorAll("[data-mark]");
+    const collectionToggle = document.querySelector("#collection");
+    let variants;
+    let buttons;
+    let selected = 0;
+
+    function showCollection(collection) {
+      if (variants === collection) return;
+      variants = collection;
+      const refined = collection === refinements;
+      options.classList.toggle("refined", refined);
+      document.querySelector("#heading").textContent = refined ? "Ice 图标细化" : "ice code 图标初稿";
+      collectionToggle.textContent = refined ? "查看初稿" : "返回细化";
+      for (const wordmark of document.querySelectorAll("[data-wordmark]")) {
+        wordmark.textContent = refined ? "Ice" : "ice code";
+      }
+
+      buttons = variants.map((variant, index) => {
+        const button = document.createElement("button");
+        const mark = document.createElement("canvas");
+        const name = document.createElement("span");
+        button.type = "button";
+        button.className = "option";
+        mark.setAttribute("aria-hidden", "true");
+        name.textContent = variant.name;
+        button.append(mark, name);
+        paint(mark, variant, refined ? 72 : 56);
+        button.addEventListener("click", () => select(index));
+        return button;
+      });
+      options.replaceChildren(...buttons);
+    }
+
+    function select(index, updateUrl = true) {
+      selected = (index + variants.length) % variants.length;
+      const variant = variants[selected];
+      document.querySelector("#name").textContent = variant.name;
+      document.querySelector("#description").textContent = variant.description;
+      document.querySelector("#selection").textContent = (selected + 1) + " / " + variants.length + " · " + variant.name;
+      for (const canvas of previews) paint(canvas, variant, Number(canvas.dataset.mark));
+      for (const [position, button] of buttons.entries()) {
+        button.setAttribute("aria-pressed", String(position === selected));
+      }
+      if (updateUrl) {
+        const url = new URL(window.location.href);
+        url.searchParams.set("variant", variant.id);
+        try { window.history.replaceState(null, "", url); } catch { /* Embedded preview. */ }
+      }
+    }
+
+    function fromUrl() {
+      const key = new URLSearchParams(window.location.search).get("variant");
+      showCollection(originals.some(variant => variant.id === key) ? originals : refinements);
+      select(Math.max(0, variants.findIndex(variant => variant.id === key)), false);
+    }
+
+    collectionToggle.addEventListener("click", () => {
+      showCollection(variants === originals ? refinements : originals);
+      select(0);
+    });
+    document.querySelector("#previous").addEventListener("click", () => select(selected - 1));
+    document.querySelector("#next").addEventListener("click", () => select(selected + 1));
+    window.addEventListener("popstate", fromUrl);
+    document.addEventListener("keydown", event => {
+      if (event.target.closest?.("input, textarea, [contenteditable]") || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        select(selected + (event.key === "ArrowLeft" ? -1 : 1));
+      }
+    });
+    fromUrl();
+  </script>
+</body>
+</html>

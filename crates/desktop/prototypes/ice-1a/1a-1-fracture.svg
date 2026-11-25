@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">ice code 1A.1 晶缝</title>
+  <path fill="#4c97c8" d="
+    M22 76.33 L54 63.08 L126 104.65 L162.5 141.15 L116.69 220.5 L94 229.9 L22 188.33 Z
+    M82 51.48 L158 20 L230 61.57 L230 173.57 L159.18 202.9 L197.5 136.55 L154 93.05 Z
+  "/>
+  <path fill="#86bfdf" d="M22 76.33 L94 117.9 L94 229.9 L22 188.33 Z"/>
+  <path fill="#c3e4f5" d="
+    M22 76.33 L54 63.08 L126 104.65 L94 117.9 Z
+    M82 51.48 L158 20 L230 61.57 L154 93.05 Z
+  "/>
+</svg>

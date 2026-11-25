@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">ice code 1A.3 阶缝</title>
+  <path fill="#4c97c8" d="
+    M22 76.33 L76.74 53.66 L110 111.27 L110 134.27 L130 125.99 L130 191.99 L110 200.27 L110 223.27 L94 229.9 L22 188.33 Z
+    M102 43.2 L158 20 L230 61.57 L230 173.57 L174 196.77 L174 173.77 L155 181.64 L155 115.64 L174 107.77 L174 84.77 Z
+  "/>
+  <path fill="#86bfdf" d="M22 76.33 L94 117.9 L94 229.9 L22 188.33 Z"/>
+  <path fill="#c3e4f5" d="
+    M22 76.33 L76.74 53.66 L110 111.27 L94 117.9 Z
+    M102 43.2 L158 20 L230 61.57 L174 84.77 Z
+  "/>
+</svg>

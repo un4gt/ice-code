@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>ice code · 图标对比</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      color: var(--foreground, #152423);
+      font: 14px/1.45 var(--font-sans, Inter), "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    }
+    svg { display: block; fill: currentColor; flex: none; }
+    .definitions { position: absolute; }
+    .comparison {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .comparison .context {
+      --shard: #76f2d9;
+      background: #13201f;
+      color: #edf7f2;
+      min-height: 166px;
+    }
+    .comparison svg {
+      width: min(100%, 138px);
+      height: auto;
+    }
+    .applications {
+      display: grid;
+      grid-template-columns: minmax(0, .75fr) minmax(0, 1.25fr);
+      gap: 12px;
+      margin-top: 12px;
+    }
+    figure { min-width: 0; margin: 0; }
+    figcaption { margin: 7px 2px 0; font-size: 12px; }
+    .context {
+      display: grid;
+      place-items: center;
+      min-height: 136px;
+      padding: 14px;
+      border-radius: var(--radius, 12px);
+    }
+    .icon-stage { background: #edf3ef; }
+    .tile {
+      --shard: #76f2d9;
+      display: grid;
+      place-items: center;
+      width: 78px;
+      height: 78px;
+      color: #edf7f2;
+      background: #13201f;
+      border-radius: 18px;
+      box-shadow: 0 8px 18px #13201f24, inset 0 0 0 1px #ffffff19;
+    }
+    .desktop-stage { background: #edf0f4; }
+    .window {
+      width: 100%;
+      max-width: 340px;
+      overflow: hidden;
+      color: #fff6f1;
+      background: #252e3d;
+      border-radius: 7px;
+      box-shadow: 0 5px 14px #13201f25;
+    }
+    .caption {
+      --shard: #76f2d9;
+      display: flex;
+      align-items: center;
+      height: 52px;
+      gap: 6px;
+      padding: 0 10px;
+      background: linear-gradient(105deg, #171c26, #34485e 67%, #638199);
+    }
+    .window-controls {
+      display: flex;
+      align-items: center;
+      margin-inline-start: auto;
+      gap: 10px;
+    }
+    .window-body { min-height: 14px; border-top: 1px solid #ffffff1f; }
+    .proof {
+      width: 100%;
+      margin-top: 17px;
+      table-layout: fixed;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .proof th, .proof td {
+      text-align: center;
+      padding: 4px 0;
+      border-bottom: 1px solid var(--border, #dae2de);
+    }
+    .proof thead th { font-weight: 500; }
+    .proof th:first-child {
+      width: 37%;
+      text-align: left;
+      padding-inline-start: 2px;
+    }
+    .proof td svg { margin-inline: auto; }
+    @media (max-width: 420px) {
+      .comparison, .applications { gap: 8px; }
+      .context { padding: 9px; }
+      .caption { padding: 0 7px; gap: 4px; }
+      .window-controls { gap: 5px; }
+    }
+    @media (max-width: 318px) {
+      .applications { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <svg class="definitions" width="0" height="0" aria-hidden="true">
+    <defs>
+      <symbol id="ice-symbol" viewBox="0 0 256 256">
+        <path fill="var(--shard, currentColor)" d="M83 26H168.37L194 51.63 62 87V47Z"/>
+        <path d="M62 115 194 79.63V194L158 230H86L62 206Z"/>
+      </symbol>
+      <symbol id="previous-symbol" viewBox="0 0 256 256">
+        <path fill="var(--shard, currentColor)" d="M104 26H149.34L179 55.66 83 81.38V47Z"/>
+        <path d="M62 115 194 79.63V194L158 230H86L62 206Z"/>
+      </symbol>
+    <symbol id="ice-wordmark" viewBox="0 0 500 128">
+  <defs>
+    <path id="c" d="M57.8 57.4 48.8 66.4C45.2 61 39.9 58.4 33.9 58.4 22 58.4 13 67.2 13 80 13 92.8 22 101.6 33.9 101.6 40 101.6 45.4 99 49.5 93.9L58.6 102.6C52.8 109.5 44.1 114 33.7 114 14.2 114 0 99.5 0 80 0 60.5 14.2 46 33.7 46 43.7 46 52.2 50.3 57.8 57.4Z" />
+    <path id="e" fill-rule="evenodd" d="M65 85H13.6C15.8 95.8 23.5 102.2 35.4 102.2 43.2 102.2 49.8 99.3 54.6 94.2L62.6 102.8C55.8 109.8 46.5 114 35.1 114 14.3 114 0 99.6 0 80 0 60.5 13.6 46 33.6 46 52.9 46 66 59.4 66 78.5 66 81 65.6 83 65 85ZM13.9 74H52.9C51 64 44.2 57.7 33.6 57.7 23.2 57.7 16.1 64 13.9 74Z" />
+  </defs>
+  <g transform="translate(13.5)">
+    <path id="dot" d="M4 24H11L16 29V33L0 37.29V28Z" fill="var(--shard, currentColor)" />
+    <path d="M0 50.29 16 46V106L10 112H3L0 109Z" />
+    <use href="#c" x="27" />
+    <use href="#e" x="93" />
+    <use href="#c" x="186" />
+    <path fill-rule="evenodd" d="M286 46C305.4 46 320 60.6 320 80 320 99.4 305.4 114 286 114 266.6 114 252 99.4 252 80 252 60.6 266.6 46 286 46ZM286 58C274 58 265 67 265 80 265 93 274 102 286 102 298 102 307 93 307 80 307 67 298 58 286 58Z" />
+    <path fill-rule="evenodd" d="M385 22.48 398 19V112H385V102C379.6 109.8 371.6 114 361 114 342.5 114 330 99.5 330 80 330 60.5 342.5 46 361 46 371.6 46 379.6 50.2 385 58ZM364 58C352 58 343 67 343 80 343 93 352 102 364 102 376 102 385 93 385 80 385 67 376 58 364 58Z" />
+    <use href="#e" x="407" />
+  </g>
+</symbol>
+    </defs>
+  </svg>
+  <main>
+    <section class="comparison" aria-label="图标修改前后对比">
+      <figure>
+        <div class="context">
+          <svg viewBox="0 0 256 256" aria-hidden="true"><use href="#previous-symbol"/></svg>
+        </div>
+        <figcaption>原图标</figcaption>
+      </figure>
+      <figure>
+        <div class="context">
+          <svg viewBox="0 0 256 256" aria-hidden="true"><use href="#ice-symbol"/></svg>
+        </div>
+        <figcaption>上方加宽</figcaption>
+      </figure>
+    </section>
+
+    <section class="applications" aria-label="桌面应用场景">
+      <figure>
+        <div class="context icon-stage">
+          <div class="tile"><svg width="60" height="60" aria-hidden="true"><use href="#ice-symbol"/></svg></div>
+        </div>
+        <figcaption>应用图标</figcaption>
+      </figure>
+      <figure>
+        <div class="context desktop-stage">
+          <div class="window">
+            <div class="caption">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="1.5" y="2" width="13" height="12" rx="2" fill="none" stroke="currentColor"/>
+                <path d="M5.5 2v12" stroke="currentColor"/>
+              </svg>
+              <svg width="18" height="18" aria-hidden="true"><use href="#ice-symbol"/></svg>
+              <svg width="69" height="18" aria-hidden="true"><use href="#ice-wordmark"/></svg>
+              <div class="window-controls" aria-hidden="true">
+                <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 5h7" stroke="currentColor"/></svg>
+                <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor"/></svg>
+                <svg width="10" height="10" viewBox="0 0 10 10"><path d="m2 2 6 6m0-6L2 8" stroke="currentColor"/></svg>
+              </div>
+            </div>
+            <div class="window-body"></div>
+          </div>
+        </div>
+        <figcaption>Iced 标题栏 · 18 px</figcaption>
+      </figure>
+    </section>
+
+    <table class="proof" aria-label="单色图形的实际尺寸对比">
+      <thead>
+        <tr><th scope="col">单色对比</th><th scope="col">16 px</th><th scope="col">24 px</th><th scope="col">32 px</th></tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">原图标</th><td><svg width="16" height="16" aria-hidden="true"><use href="#previous-symbol"/></svg></td><td><svg width="24" height="24" aria-hidden="true"><use href="#previous-symbol"/></svg></td><td><svg width="32" height="32" aria-hidden="true"><use href="#previous-symbol"/></svg></td></tr>
+        <tr><th scope="row">上方加宽</th><td><svg width="16" height="16" aria-hidden="true"><use href="#ice-symbol"/></svg></td><td><svg width="24" height="24" aria-hidden="true"><use href="#ice-symbol"/></svg></td><td><svg width="32" height="32" aria-hidden="true"><use href="#ice-symbol"/></svg></td></tr>
+      </tbody>
+    </table>
+  </main>
+</body>
+</html>

@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>ice code · 1A 图标细化</title>
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: #f0f2f5;
+      color: #17212c;
+      font: 14px/1.5 Inter, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    }
+
+    main {
+      max-width: 1320px;
+      margin: auto;
+      padding: 32px;
+    }
+
+    header, .card-heading {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    header {
+      align-items: end;
+      margin-bottom: 20px;
+    }
+
+    h1, h2, p, figure { margin: 0; }
+    h1 { font-size: 29px; line-height: 1.25; }
+    h2 { font-size: 16px; font-weight: 650; }
+    header p { margin-bottom: 4px; color: #4e5c6b; font-weight: 600; }
+    a { color: #365874; text-underline-offset: 3px; }
+    a:focus-visible { outline: 2px solid #365874; outline-offset: 4px; }
+    img { display: block; }
+
+    .comparison {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .card, .color-study {
+      padding: 14px;
+      border: 1px solid #d6dce3;
+      border-radius: 10px;
+      background: #fff;
+    }
+
+    .card {
+      display: grid;
+      grid-template-rows: auto auto 1fr auto auto;
+      gap: 10px;
+    }
+
+    .card-heading a { font-size: 12px; }
+    .card p { color: #4e5c6b; }
+
+    .artwork {
+      display: grid;
+      place-items: center;
+      min-height: 168px;
+      border-radius: 6px;
+      background: #f4f6f8;
+    }
+
+    .artwork img {
+      width: min(100%, 154px);
+      height: auto;
+      filter: grayscale(1);
+    }
+
+    .scale img { filter: brightness(0); }
+    .reference .scale img { filter: grayscale(1); }
+
+    .scale {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      align-items: end;
+      gap: 6px;
+      padding-top: 8px;
+      border-top: 1px solid #e4e9ed;
+      text-align: center;
+    }
+
+    .scale figure {
+      display: grid;
+      justify-items: center;
+      align-content: end;
+      gap: 4px;
+      min-height: 56px;
+      color: #4e5c6b;
+      font-size: 12px;
+    }
+
+    .titlebar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 52px;
+      padding: 0 14px;
+      border-radius: 6px;
+      background: #252e3d;
+      color: #fff6f1;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .titlebar small {
+      margin-inline-start: auto;
+      color: inherit;
+      font-size: 11px;
+      font-weight: 400;
+      opacity: .8;
+    }
+
+    .reversed { filter: brightness(0) invert(1); }
+
+    .color-study {
+      display: grid;
+      grid-template-columns: minmax(148px, auto) 1fr;
+      align-items: center;
+      gap: 18px;
+      margin-top: 14px;
+    }
+
+    .color-label { display: flex; align-items: center; gap: 8px; }
+    .color-study p { margin-top: 3px; color: #4e5c6b; font-size: 12px; }
+
+    .themes {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .warm { background: linear-gradient(105deg, #32130e, #894327 67%, #c78b6d); }
+    .forest { background: linear-gradient(105deg, #152720, #315c4a 67%, #628a72); }
+    .graphite { background: linear-gradient(105deg, #171c26, #34485e 67%, #638199); }
+
+    @media (max-width: 960px) {
+      .comparison { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .color-study { grid-template-columns: 1fr; gap: 10px; }
+    }
+
+    @media (max-width: 560px) {
+      main { padding: 16px; }
+      .comparison, .themes { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <p>ice code</p>
+        <h1>1A 图标细化</h1>
+      </div>
+      <a href="../icon-prototype.html?variant=ice-core-engraving">查看原始原型</a>
+    </header>
+
+    <section class="comparison" aria-label="原稿与三款细化方案">
+      <article class="card reference">
+        <div class="card-heading">
+          <h2>1A 原稿</h2>
+        </div>
+        <div class="artwork">
+          <img src="1a-original.png" width="154" height="154" alt="宽冰面刻有 Ice 的斜切冰块">
+        </div>
+        <p>宽冰面上刻着 Ice，小尺寸保留字母 I。</p>
+        <div class="scale" aria-label="实际尺寸">
+          <figure><img src="1a-original-small.png" width="16" height="16" alt=""><figcaption>16 px</figcaption></figure>
+          <figure><img src="1a-original-small.png" width="24" height="24" alt=""><figcaption>24 px</figcaption></figure>
+          <figure><img src="1a-original-small.png" width="32" height="32" alt=""><figcaption>32 px</figcaption></figure>
+        </div>
+        <div class="titlebar">
+          <img src="1a-original-small.png" width="18" height="18" alt="">ice code<small>18 px</small>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-heading">
+          <h2>1A.1 晶缝</h2>
+          <a href="1a-1-fracture.svg" aria-label="打开晶缝 SVG">SVG</a>
+        </div>
+        <div class="artwork">
+          <img src="1a-1-fracture.svg" width="154" height="154" alt="折缝从冰块的顶面贯穿正面">
+        </div>
+        <p>冰面的折缝形成终端提示符 <b>&gt;</b>。</p>
+        <div class="scale" aria-label="实际尺寸">
+          <figure><img src="1a-1-fracture.svg" width="16" height="16" alt=""><figcaption>16 px</figcaption></figure>
+          <figure><img src="1a-1-fracture.svg" width="24" height="24" alt=""><figcaption>24 px</figcaption></figure>
+          <figure><img src="1a-1-fracture.svg" width="32" height="32" alt=""><figcaption>32 px</figcaption></figure>
+        </div>
+        <div class="titlebar">
+          <img class="reversed" src="1a-1-fracture.svg" width="18" height="18" alt="">ice code<small>18 px</small>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-heading">
+          <h2>1A.2 缺角</h2>
+          <a href="1a-2-notch.svg" aria-label="打开缺角 SVG">SVG</a>
+        </div>
+        <div class="artwork">
+          <img src="1a-2-notch.svg" width="154" height="154" alt="右肩削去一角的冰块剪影">
+        </div>
+        <p>冰块右上沿削去一角，折角融入外轮廓。</p>
+        <div class="scale" aria-label="实际尺寸">
+          <figure><img src="1a-2-notch.svg" width="16" height="16" alt=""><figcaption>16 px</figcaption></figure>
+          <figure><img src="1a-2-notch.svg" width="24" height="24" alt=""><figcaption>24 px</figcaption></figure>
+          <figure><img src="1a-2-notch.svg" width="32" height="32" alt=""><figcaption>32 px</figcaption></figure>
+        </div>
+        <div class="titlebar">
+          <img class="reversed" src="1a-2-notch.svg" width="18" height="18" alt="">ice code<small>18 px</small>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-heading">
+          <h2>1A.3 阶缝</h2>
+          <a href="1a-3-step.svg" aria-label="打开阶缝 SVG">SVG</a>
+        </div>
+        <div class="artwork">
+          <img src="1a-3-step.svg" width="154" height="154" alt="两个冰面之间留出 I 形缝隙">
+        </div>
+        <p>两侧切面错开，缝隙带出一个斜切的 <b>I</b>。</p>
+        <div class="scale" aria-label="实际尺寸">
+          <figure><img src="1a-3-step.svg" width="16" height="16" alt=""><figcaption>16 px</figcaption></figure>
+          <figure><img src="1a-3-step.svg" width="24" height="24" alt=""><figcaption>24 px</figcaption></figure>
+          <figure><img src="1a-3-step.svg" width="32" height="32" alt=""><figcaption>32 px</figcaption></figure>
+        </div>
+        <div class="titlebar">
+          <img class="reversed" src="1a-3-step.svg" width="18" height="18" alt="">ice code<small>18 px</small>
+        </div>
+      </article>
+    </section>
+
+    <section class="color-study">
+      <div class="color-label">
+        <img src="1a-1-fracture.svg" width="44" height="44" alt="">
+        <div>
+          <h2>1A.1 冰蓝试色</h2>
+          <p>18 px Iced 标题栏预览</p>
+        </div>
+      </div>
+      <div class="themes">
+        <div class="titlebar warm">
+          <img src="1a-1-fracture.svg" width="18" height="18" alt="">ice code<small>浅色</small>
+        </div>
+        <div class="titlebar forest">
+          <img src="1a-1-fracture.svg" width="18" height="18" alt="">ice code<small>森林</small>
+        </div>
+        <div class="titlebar graphite">
+          <img src="1a-1-fracture.svg" width="18" height="18" alt="">ice code<small>石墨</small>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
