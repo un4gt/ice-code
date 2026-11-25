@@ -1,18 +1,23 @@
 //! Adapter for the Codex app-server stdio protocol.
 
-use std::{ffi::OsStr, io, path};
+use std::{
+    ffi::OsStr,
+    io,
+    path::{self, Path},
+};
 
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3coder_core::orchestration::{
-    ModelSpeed, PermissionMode, ProviderModel, Subagent, TokenUsage,
+    ModelSpeed, PermissionMode, ProviderModel, SideChat, Subagent, TokenUsage,
 };
 
 use super::{Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus};
 
 mod approval;
 mod connection;
+mod side_chat;
 mod subagents;
 
 use connection::{Connection, Event, Notification};
@@ -21,6 +26,7 @@ use connection::{Connection, Event, Notification};
 pub struct Codex {
     connection: Connection,
     approvals: approval::Approvals,
+    side_chat: Option<side_chat::SideChatSession>,
 }
 
 impl Codex {
@@ -31,6 +37,25 @@ impl Codex {
         Ok(Self {
             connection,
             approvals: approval::Approvals::default(),
+            side_chat: None,
+        })
+    }
+
+    pub(crate) async fn check_side_chat(program: &OsStr, data: &Path) -> io::Result<()> {
+        side_chat::check(program, data).await
+    }
+
+    pub(crate) async fn connect_side_chat(
+        program: &OsStr,
+        data: &Path,
+        workspace: &Path,
+        context: SideChat,
+    ) -> io::Result<Self> {
+        let connection = side_chat::connect(program, data, workspace).await?;
+        Ok(Self {
+            connection,
+            approvals: approval::Approvals::default(),
+            side_chat: Some(side_chat::SideChatSession::new(workspace, context)),
         })
     }
 
@@ -164,7 +189,7 @@ impl Provider for Codex {
         request: ThreadRequest<'a>,
     ) -> BoxFuture<'a, io::Result<String>> {
         Box::pin(async move {
-            let (method, params) = match request {
+            let (method, mut params) = match request {
                 ThreadRequest::New { cwd, model } => {
                     let cwd = path::absolute(cwd)?;
                     let cwd = cwd.to_str().ok_or_else(|| {
@@ -177,6 +202,19 @@ impl Provider for Codex {
                     json!({ "threadId": thread_id, "excludeTurns": true }),
                 ),
             };
+            if self.side_chat.is_some() {
+                let expected_id = params["threadId"].as_str().map(str::to_owned);
+                side_chat::thread_params(method, &mut params);
+                let reply: Value = self.connection.request(method, params).await?;
+                let id = side_chat::verify_thread(&reply)?;
+                if expected_id.is_some_and(|expected| expected != id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Codex resumed a different side chat thread",
+                    ));
+                }
+                return Ok(id);
+            }
             let reply: ThreadResponse = self.connection.request(method, params).await?;
             Ok(reply.thread.id)
         })
@@ -184,14 +222,19 @@ impl Provider for Codex {
 
     fn start_turn<'a>(&'a mut self, request: TurnRequest<'a>) -> BoxFuture<'a, io::Result<Turn>> {
         Box::pin(async move {
-            let reply: TurnResponse = self
-                .connection
-                .request("turn/start", turn_params(&request))
-                .await?;
-            Ok(Turn {
+            let mut params = turn_params(&request);
+            if let Some(side_chat) = &self.side_chat {
+                side_chat.turn_params(&mut params);
+            }
+            let reply: TurnResponse = self.connection.request("turn/start", params).await?;
+            let turn = Turn {
                 thread_id: request.thread_id.to_owned(),
                 turn_id: reply.turn.id,
-            })
+            };
+            if let Some(side_chat) = &mut self.side_chat {
+                side_chat.turn = Some(turn.clone());
+            }
+            Ok(turn)
         })
     }
 
@@ -214,6 +257,12 @@ impl Provider for Codex {
         approved: bool,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
+            if approved && self.side_chat.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Side chat cannot approve actions",
+                ));
+            }
             let decision = self.approvals.decision(id, approved)?;
             self.connection
                 .respond(id, json!({ "decision": decision }))
@@ -225,6 +274,14 @@ impl Provider for Codex {
         Box::pin(async move {
             loop {
                 match self.connection.next_event().await? {
+                    Event::Request(request) if request.method == "item/tool/call" => {
+                        let side_chat = self
+                            .side_chat
+                            .as_ref()
+                            .expect("only side chat accepts tools");
+                        let result = side_chat.tool_result(request.params).await;
+                        self.connection.respond(&request.id, result).await?;
+                    }
                     Event::Request(request) => return self.approvals.request(request),
                     Event::Notification(notification) => {
                         if let Some(event) = self.approvals.observe(&notification)? {

@@ -127,9 +127,16 @@ fn thread_view(state: &ServerState, thread_id: &str) -> io::Result<Value> {
     state
         .orchestration
         .read(|workspace| {
-            workspace.threads.get(thread_id).map(|thread| json!({
-        "snapshotSequence": workspace.sequence, "projection": projection::thread_projection(thread),
-    }))
+            workspace
+                .threads
+                .get(thread_id)
+                .filter(|thread| !thread.is_side_chat())
+                .map(|thread| {
+                    json!({
+                        "snapshotSequence": workspace.sequence,
+                        "projection": projection::thread_projection(thread),
+                    })
+                })
         })?
         .ok_or_else(|| commands::missing("Thread"))
 }

@@ -211,9 +211,11 @@ pub(super) fn dispatch(state: &ServerState, payload: Value) -> io::Result<Value>
             service.validate_model(&model_selection)?;
             service
                 .edit(|workspace| {
-                    workspace
-                        .thread_mut(&thread_id)?
-                        .select_model(model_selection)
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Err(missing("Thread"));
+                    }
+                    thread.select_model(model_selection)
                 })?
                 .1
         }
@@ -222,6 +224,7 @@ pub(super) fn dispatch(state: &ServerState, payload: Value) -> io::Result<Value>
                 workspace
                     .threads
                     .get(&thread_id)
+                    .filter(|thread| !thread.is_side_chat())
                     .map(|_| workspace.sequence)
             })?
             .ok_or_else(|| missing("Thread"))?,

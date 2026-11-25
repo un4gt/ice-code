@@ -39,7 +39,7 @@ pub(in crate::app) enum Message {
         project: String,
         result: Result<(), String>,
     },
-    ToggleChanges,
+    OpenDiff,
 }
 
 #[derive(Clone, Debug)]
@@ -59,7 +59,6 @@ pub(super) struct Pane {
     request: u64,
     reading: bool,
     pending: HashSet<String>,
-    changes: bool,
     commit: Option<CommitForm>,
     read_error: Option<String>,
     action_error: Option<String>,
@@ -90,7 +89,6 @@ impl Pane {
             self.request += 1;
             self.reading = false;
             self.snapshot = None;
-            self.changes = false;
             self.commit = None;
             self.read_error = None;
             self.action_error = None;
@@ -156,12 +154,7 @@ impl Pane {
                     return self.refresh(session);
                 }
             }
-            Message::ToggleChanges => {
-                self.changes = !self.changes;
-                if self.changes {
-                    return self.refresh(session);
-                }
-            }
+            Message::OpenDiff => {}
         }
         Task::none()
     }
@@ -251,25 +244,7 @@ impl Pane {
             body = body
                 .push(branch_picker(repo, self.busy(), cs))
                 .push(self.commit_row(repo, cs))
-                .push(changes_row(&repo.comparison, self.changes, cs));
-            if self.changes && !repo.comparison.files.is_empty() {
-                let files = column(repo.comparison.files.iter().map(|file| {
-                    let counts = match file.lines {
-                        Some((added, removed)) => counts(added, removed, cs),
-                        None => text("Binary").size(11).color(cs.muted).into(),
-                    };
-                    row![label(&file.path, 23), counts]
-                        .height(24)
-                        .padding([0, 8])
-                        .spacing(6)
-                        .align_y(Center)
-                        .into()
-                }));
-                body = body.push(
-                    scroll_area(files)
-                        .height((repo.comparison.files.len() as f32 * 24.0).min(160.0)),
-                );
-            }
+                .push(changes_row(&repo.comparison, cs));
         }
         body = body.push(placeholder(lucide::PLUS, "Other repositories…", cs));
         if let Some(error) = self.action_error.as_deref().or(self.read_error.as_deref())
@@ -408,7 +383,7 @@ fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Messa
     .into()
 }
 
-fn changes_row(comparison: &Comparison, open: bool, cs: Colors) -> Element<'_, Message> {
+fn changes_row(comparison: &Comparison, cs: Colors) -> Element<'_, Message> {
     let name = comparison
         .base
         .as_deref()
@@ -416,14 +391,12 @@ fn changes_row(comparison: &Comparison, open: bool, cs: Colors) -> Element<'_, M
     let row = row![
         lucide::FILE_DIFF.sized(15).color(cs.muted),
         label(&name, 24),
-        counts(comparison.added, comparison.removed, cs)
+        counts(comparison.added, comparison.removed, cs),
+        lucide::CHEVRON_RIGHT.sized(12).color(cs.muted),
     ]
     .align_y(Center)
     .spacing(8);
-    control(row)
-        .expanded(open)
-        .on_press_maybe((!comparison.files.is_empty()).then_some(Message::ToggleChanges))
-        .into()
+    control(row).on_press(Message::OpenDiff).into()
 }
 
 fn counts<'a>(added: u64, removed: u64, cs: Colors) -> Element<'a, Message> {

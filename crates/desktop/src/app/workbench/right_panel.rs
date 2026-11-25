@@ -1,0 +1,728 @@
+use std::{collections::BTreeMap, path::PathBuf};
+
+use iced::{
+    Center, Element, Fill, Task,
+    widget::{Space, column, container, row, scrollable, text},
+};
+use serde::{Deserialize, Serialize};
+use shadcn_iced::{
+    Icon,
+    button::Size,
+    dropdown_menu::dropdown_menu,
+    icon::lucide,
+    kbd::kbd,
+    menu::{item, menu},
+    primitive::Align,
+    separator::separator,
+};
+use t3coder_core::orchestration::Workspace;
+use t3coder_server::local::Session;
+use uuid::Uuid;
+
+use crate::app::{
+    backend,
+    style::{self, ButtonStyle, Colors},
+};
+
+mod diff;
+mod files;
+mod patch;
+mod pull_request;
+mod side_chat;
+
+const MIN_CONVERSATION_WIDTH: f32 = 252.0;
+const MIN_PANEL_WIDTH: f32 = 312.0;
+const LAUNCHER_WIDTH: f32 = 322.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Layout {
+    #[default]
+    Closed,
+    Split,
+    Expanded,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::app) enum Surface {
+    Terminal,
+    Files,
+    Diff,
+    PullRequest,
+    SideChat,
+}
+
+impl Surface {
+    pub(in crate::app) fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "t" => Some(Self::Terminal),
+            "f" => Some(Self::Files),
+            "d" => Some(Self::Diff),
+            "p" => Some(Self::PullRequest),
+            "s" => Some(Self::SideChat),
+            _ => None,
+        }
+    }
+
+    fn presentation(self) -> (&'static str, Icon) {
+        match self {
+            Self::Terminal => ("Terminal", lucide::SQUARE_TERMINAL),
+            Self::Files => ("Files", lucide::FILES),
+            Self::Diff => ("Diff", lucide::FILE_DIFF),
+            Self::PullRequest => ("Pull request", lucide::GIT_PULL_REQUEST),
+            Self::SideChat => ("Side chat", lucide::MESSAGES_SQUARE),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::app) struct Scope {
+    environment: Uuid,
+    project: String,
+    thread: String,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum Message {
+    Toggle,
+    Expand,
+    Resize(f32),
+    Open(Surface),
+    Select(Surface),
+    Close(Surface),
+    RestoreActive(Scope),
+    CheckoutChecked {
+        request: u64,
+        result: Result<bool, String>,
+    },
+    Surface(Scope, SurfaceMessage),
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum SurfaceMessage {
+    Files(files::Message),
+    Diff(diff::Message),
+    PullRequest(pull_request::Message),
+    SideChat(side_chat::Message),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Availability {
+    pub(super) terminal: bool,
+    pub(super) files: bool,
+    pub(super) git: bool,
+    pub(super) side_chat: bool,
+}
+
+impl Availability {
+    pub(super) fn allows(self, surface: Surface) -> bool {
+        match surface {
+            Surface::Terminal => self.terminal,
+            Surface::Files => self.files,
+            Surface::Diff | Surface::PullRequest => self.git,
+            Surface::SideChat => self.side_chat,
+        }
+    }
+}
+
+pub(super) enum TerminalAction {
+    Show,
+    Hide,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+struct Tabs {
+    opened: Vec<Surface>,
+    active: Option<Surface>,
+}
+
+impl Tabs {
+    fn activate(&mut self, surface: Surface) {
+        if !self.opened.contains(&surface) {
+            self.opened.push(surface);
+        }
+        self.active = Some(surface);
+    }
+
+    fn close(&mut self, surface: Surface) -> bool {
+        let Some(index) = self.opened.iter().position(|tab| *tab == surface) else {
+            return false;
+        };
+        self.opened.remove(index);
+        if self.active == Some(surface) {
+            self.active = self
+                .opened
+                .get(index)
+                .or_else(|| self.opened.last())
+                .copied();
+        }
+        true
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(in crate::app) struct SavedPanel {
+    scope: Scope,
+    tabs: Tabs,
+}
+
+#[derive(Default)]
+struct Surfaces {
+    tabs: Tabs,
+    files: files::Panel,
+    diff: diff::Panel,
+    pull_request: pull_request::Panel,
+    side_chat: side_chat::Panel,
+}
+
+struct Checkout {
+    environment: Uuid,
+    project: String,
+    result: Option<Result<bool, String>>,
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    layout: Layout,
+    ratio: Option<f32>,
+    scope: Option<Scope>,
+    surfaces: BTreeMap<Scope, Surfaces>,
+    checkout: Option<Checkout>,
+    checkout_request: u64,
+}
+
+impl Panel {
+    pub(super) fn restore(&mut self, saved: Vec<SavedPanel>) {
+        for SavedPanel { scope, tabs } in saved {
+            let mut restored = Tabs::default();
+            for surface in tabs.opened {
+                if !restored.opened.contains(&surface) {
+                    restored.opened.push(surface);
+                }
+            }
+            restored.active = tabs
+                .active
+                .filter(|active| restored.opened.contains(active))
+                .or_else(|| restored.opened.first().copied());
+            self.surfaces.entry(scope).or_default().tabs = restored;
+        }
+    }
+
+    pub(super) fn saved(&self, workspace: &Workspace) -> Vec<SavedPanel> {
+        self.surfaces
+            .iter()
+            .filter(|(scope, state)| {
+                !state.tabs.opened.is_empty()
+                    && workspace
+                        .threads
+                        .get(&scope.thread)
+                        .is_some_and(|thread| thread.project_id == scope.project)
+            })
+            .map(|(scope, state)| SavedPanel {
+                scope: scope.clone(),
+                tabs: state.tabs.clone(),
+            })
+            .collect()
+    }
+
+    pub(super) fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    pub(super) fn active(&self) -> Option<Surface> {
+        self.current()?.tabs.active
+    }
+
+    fn current(&self) -> Option<&Surfaces> {
+        self.surfaces.get(self.scope.as_ref()?)
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Surfaces> {
+        self.surfaces.get_mut(self.scope.as_ref()?)
+    }
+
+    pub(super) fn git_available(&self) -> bool {
+        self.checkout
+            .as_ref()
+            .and_then(|checkout| checkout.result.as_ref())
+            .is_some_and(|result| matches!(result, Ok(true)))
+    }
+
+    pub(super) fn split(&self, width: f32, sidebar: f32) -> (f32, f32, f32) {
+        let width = width.max(sidebar + MIN_CONVERSATION_WIDTH + MIN_PANEL_WIDTH);
+        let lower = (sidebar + MIN_CONVERSATION_WIDTH) / width;
+        let upper = ((width - MIN_PANEL_WIDTH) / width).max(lower);
+        let initial = (sidebar + (width - sidebar) * 0.57) / width;
+        (
+            self.ratio.unwrap_or(initial).clamp(lower, upper),
+            lower,
+            upper,
+        )
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        target: Option<(&str, &str)>,
+        session: Option<&Session>,
+        workspace: &Workspace,
+    ) -> Task<Message> {
+        let next = target
+            .zip(session)
+            .map(|((project, thread), session)| Scope {
+                environment: session.environment().id,
+                project: project.to_owned(),
+                thread: thread.to_owned(),
+            });
+        let switched = self.scope != next;
+        if switched
+            && let Some(previous) = self.current_mut()
+            && previous.tabs.opened.contains(&Surface::PullRequest)
+        {
+            previous.pull_request.close();
+        }
+        self.scope = next;
+        let Some(scope) = &self.scope else {
+            self.checkout = None;
+            return Task::none();
+        };
+        let view = self.surfaces.entry(scope.clone()).or_default();
+        let side_chat = if view.tabs.opened.contains(&Surface::SideChat) {
+            let scope = scope.clone();
+            view.side_chat
+                .sync(&scope.thread, workspace)
+                .map(move |message| {
+                    Message::Surface(scope.clone(), SurfaceMessage::SideChat(message))
+                })
+        } else {
+            Task::none()
+        };
+        let restore = if switched && self.layout != Layout::Closed && view.tabs.active.is_some() {
+            Task::done(Message::RestoreActive(scope.clone()))
+        } else {
+            Task::none()
+        };
+        Task::batch([side_chat, restore, self.probe(session, false)])
+    }
+
+    fn probe(&mut self, session: Option<&Session>, refresh: bool) -> Task<Message> {
+        let (Some(scope), Some(session)) = (self.scope.as_ref(), session.cloned()) else {
+            return Task::none();
+        };
+        let same = self.checkout.as_ref().is_some_and(|checkout| {
+            checkout.environment == scope.environment && checkout.project == scope.project
+        });
+        if same && !refresh {
+            return Task::none();
+        }
+        if !same {
+            self.checkout = Some(Checkout {
+                environment: scope.environment,
+                project: scope.project.clone(),
+                result: None,
+            });
+        }
+        self.checkout_request = self.checkout_request.wrapping_add(1);
+        let request = self.checkout_request;
+        let project = scope.project.clone();
+        Task::perform(
+            backend::blocking(move || session.has_git_checkout(&project)),
+            move |result| Message::CheckoutChecked { request, result },
+        )
+    }
+
+    pub(super) fn update(
+        &mut self,
+        message: Message,
+        session: Option<&Session>,
+        workspace: &Workspace,
+    ) -> (Task<Message>, Option<TerminalAction>) {
+        match message {
+            Message::Toggle if self.layout == Layout::Closed => {
+                self.layout = Layout::Split;
+                let (task, terminal) = self.load_active(session, workspace);
+                return (Task::batch([task, self.probe(session, true)]), terminal);
+            }
+            Message::Toggle => {
+                self.layout = Layout::Closed;
+                if let Some(view) = self.current_mut()
+                    && view.tabs.opened.contains(&Surface::PullRequest)
+                {
+                    view.pull_request.close();
+                }
+            }
+            Message::Expand => {
+                self.layout = match self.layout {
+                    Layout::Closed => Layout::Closed,
+                    Layout::Split => Layout::Expanded,
+                    Layout::Expanded => Layout::Split,
+                };
+            }
+            Message::Resize(ratio) => self.ratio = Some(ratio),
+            Message::Open(surface) => {
+                if let Some(scope) = &self.scope {
+                    self.surfaces
+                        .entry(scope.clone())
+                        .or_default()
+                        .tabs
+                        .activate(surface);
+                    if self.layout == Layout::Closed {
+                        self.layout = Layout::Split;
+                    }
+                    return self.load_active(session, workspace);
+                }
+            }
+            Message::Select(surface) => {
+                if let Some(view) = self
+                    .scope
+                    .as_ref()
+                    .and_then(|scope| self.surfaces.get_mut(scope))
+                    && view.tabs.opened.contains(&surface)
+                    && view.tabs.active != Some(surface)
+                {
+                    view.tabs.active = Some(surface);
+                    return self.load_active(session, workspace);
+                }
+            }
+            Message::Close(surface) => return self.close(surface, session, workspace),
+            Message::RestoreActive(scope)
+                if self.scope.as_ref() == Some(&scope) && self.layout != Layout::Closed =>
+            {
+                return self.load_active(session, workspace);
+            }
+            Message::CheckoutChecked { request, result } if request == self.checkout_request => {
+                if let Some(checkout) = &mut self.checkout {
+                    checkout.result = Some(result);
+                }
+            }
+            Message::Surface(scope, message) => {
+                if let Some(session) =
+                    session.filter(|session| session.environment().id == scope.environment)
+                {
+                    return (
+                        self.update_surface(scope, message, session, workspace),
+                        None,
+                    );
+                }
+            }
+            Message::RestoreActive(_) | Message::CheckoutChecked { .. } => {}
+        }
+        (Task::none(), None)
+    }
+
+    pub(super) fn close(
+        &mut self,
+        surface: Surface,
+        session: Option<&Session>,
+        workspace: &Workspace,
+    ) -> (Task<Message>, Option<TerminalAction>) {
+        let Some(view) = self
+            .scope
+            .as_ref()
+            .and_then(|scope| self.surfaces.get_mut(scope))
+        else {
+            return (Task::none(), None);
+        };
+        let active = view.tabs.active == Some(surface);
+        if !view.tabs.close(surface) {
+            return (Task::none(), None);
+        }
+        if surface == Surface::PullRequest {
+            view.pull_request.close();
+        }
+        let (task, terminal) = if active {
+            self.load_active(session, workspace)
+        } else {
+            (Task::none(), None)
+        };
+        (
+            task,
+            if surface == Surface::Terminal {
+                Some(TerminalAction::Hide)
+            } else {
+                terminal
+            },
+        )
+    }
+
+    fn load_active(
+        &mut self,
+        session: Option<&Session>,
+        workspace: &Workspace,
+    ) -> (Task<Message>, Option<TerminalAction>) {
+        let (Some(scope), Some(session)) = (self.scope.clone(), session) else {
+            return (Task::none(), None);
+        };
+        let Some(view) = self.surfaces.get_mut(&scope) else {
+            return (Task::none(), None);
+        };
+        let task = match view.tabs.active {
+            Some(Surface::Terminal) => return (Task::none(), Some(TerminalAction::Show)),
+            Some(Surface::Files) => view
+                .files
+                .open(session, &scope.project)
+                .map(SurfaceMessage::Files),
+            Some(Surface::Diff) => view
+                .diff
+                .open(session, &scope.project)
+                .map(SurfaceMessage::Diff),
+            Some(Surface::PullRequest) => view
+                .pull_request
+                .open(session, &scope.project)
+                .map(SurfaceMessage::PullRequest),
+            Some(Surface::SideChat) => view
+                .side_chat
+                .open(session, &scope.thread, workspace)
+                .map(SurfaceMessage::SideChat),
+            None => Task::none(),
+        };
+        (
+            task.map(move |message| Message::Surface(scope.clone(), message)),
+            None,
+        )
+    }
+
+    fn update_surface(
+        &mut self,
+        scope: Scope,
+        message: SurfaceMessage,
+        session: &Session,
+        workspace: &Workspace,
+    ) -> Task<Message> {
+        let Some(view) = self.surfaces.get_mut(&scope) else {
+            return Task::none();
+        };
+        let task = match message {
+            SurfaceMessage::Files(message) => view
+                .files
+                .update(message, session, &scope.project)
+                .map(SurfaceMessage::Files),
+            SurfaceMessage::Diff(message) => {
+                match view.diff.update(message, session, &scope.project) {
+                    diff::Action::None => Task::none(),
+                    diff::Action::Task(task) => task.map(SurfaceMessage::Diff),
+                    diff::Action::OpenFile(path)
+                        if self.scope.as_ref() == Some(&scope)
+                            && view.tabs.active == Some(Surface::Diff) =>
+                    {
+                        return show_file(view, scope, path, session);
+                    }
+                    diff::Action::OpenFile(_) => Task::none(),
+                }
+            }
+            SurfaceMessage::PullRequest(message) => view
+                .pull_request
+                .update(message, session, &scope.project)
+                .map(SurfaceMessage::PullRequest),
+            SurfaceMessage::SideChat(message) => view
+                .side_chat
+                .update(message, session, &scope.thread, workspace)
+                .map(SurfaceMessage::SideChat),
+        };
+        task.map(move |message| Message::Surface(scope.clone(), message))
+    }
+
+    pub(super) fn tabs(&self, colors: Colors) -> Option<Element<'_, Message>> {
+        let view = self.current()?;
+        if view.tabs.opened.is_empty() {
+            return None;
+        }
+        let items = row(view.tabs.opened.iter().map(|surface| {
+            let surface = *surface;
+            let (name, icon) = surface.presentation();
+            let selected = view.tabs.active == Some(surface);
+            let variant = if selected {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Quiet
+            };
+            let title = style::control_with(
+                row![icon.sized(13), text(name).size(12)]
+                    .spacing(5)
+                    .align_y(Center),
+                variant,
+            )
+            .size(Size::Sm)
+            .padding_x(7.0)
+            .on_press(Message::Select(surface));
+            let close =
+                style::icon_control(lucide::X, ButtonStyle::Quiet, Some(Message::Close(surface)));
+            row![
+                title,
+                shadcn_iced::tooltip::tooltip(close, format!("Close {name}"))
+            ]
+            .align_y(Center)
+            .into()
+        }))
+        .spacing(5)
+        .padding([3, 7]);
+        let strip = scrollable(items)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(3),
+            ))
+            .width(Fill);
+        Some(
+            column![
+                container(strip).style(move |_| container::Style {
+                    background: Some(colors.background.into()),
+                    ..Default::default()
+                }),
+                separator()
+            ]
+            .into(),
+        )
+    }
+
+    pub(super) fn view<'a>(
+        &'a self,
+        workspace: &'a Workspace,
+        available: Availability,
+        colors: Colors,
+    ) -> Element<'a, Message> {
+        if let Some((scope, view)) = self.scope.as_ref().zip(self.current()) {
+            let child = match view.tabs.active {
+                Some(Surface::Files) => Some(view.files.view(colors).map(SurfaceMessage::Files)),
+                Some(Surface::Diff) => Some(view.diff.view(colors).map(SurfaceMessage::Diff)),
+                Some(Surface::PullRequest) => Some(
+                    view.pull_request
+                        .view(colors)
+                        .map(SurfaceMessage::PullRequest),
+                ),
+                Some(Surface::SideChat) => Some(
+                    view.side_chat
+                        .view(&scope.thread, workspace, colors)
+                        .map(SurfaceMessage::SideChat),
+                ),
+                Some(Surface::Terminal) => {
+                    return container(text("Opening terminal…").size(13).color(colors.muted))
+                        .center(Fill)
+                        .into();
+                }
+                None => None,
+            };
+            if let Some(child) = child {
+                return child.map(|message| Message::Surface(scope.clone(), message));
+            }
+        }
+        let git_error = self
+            .checkout
+            .as_ref()
+            .and_then(|checkout| checkout.result.as_ref())
+            .and_then(|result| result.as_ref().err());
+        launcher(available, git_error.map(String::as_str), colors)
+    }
+}
+
+fn show_file(view: &mut Surfaces, scope: Scope, path: PathBuf, session: &Session) -> Task<Message> {
+    view.tabs.activate(Surface::Files);
+    view.files
+        .open_file(session, &scope.project, path)
+        .map(move |message| Message::Surface(scope.clone(), SurfaceMessage::Files(message)))
+}
+
+fn launcher(
+    available: Availability,
+    git_error: Option<&str>,
+    colors: Colors,
+) -> Element<'_, Message> {
+    let body = column![
+        text("Open a surface")
+            .size(14)
+            .font(shadcn_iced::font::semibold())
+            .color(colors.text),
+        column(
+            surfaces(available)
+                .into_iter()
+                .map(|(label, icon, key, surface)| {
+                    surface_row(label, icon, key, surface, colors)
+                })
+        )
+        .spacing(3)
+        .width(Fill),
+        git_error.map(
+            |error| text(format!("Could not read the Git checkout: {error}"))
+                .size(12)
+                .color(colors.danger)
+        ),
+    ]
+    .align_x(Center)
+    .spacing(13);
+    container(
+        container(body)
+            .max_width(LAUNCHER_WIDTH)
+            .padding([0, 12])
+            .width(Fill),
+    )
+    .center(Fill)
+    .into()
+}
+
+pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
+    let trigger =
+        style::control_with(lucide::PLUS.sized(15), ButtonStyle::Quiet).size(Size::IconSm);
+    let mut options = menu().width(260.0);
+    for (label, icon, key, surface) in surfaces(available) {
+        let mut option = item(label).icon(icon).shortcut(key);
+        if let Some(surface) = surface {
+            option = option.on_select(Message::Open(surface));
+        }
+        options = options.item(option);
+    }
+    dropdown_menu(trigger, options)
+        .align(Align::Start)
+        .animate(false)
+        .into()
+}
+
+type SurfaceEntry = (&'static str, Icon, &'static str, Option<Surface>);
+
+fn surfaces(available: Availability) -> [SurfaceEntry; 8] {
+    let entry = |surface: Surface, key| {
+        let (label, icon) = surface.presentation();
+        (
+            label,
+            icon,
+            key,
+            available.allows(surface).then_some(surface),
+        )
+    };
+    [
+        ("Browser", lucide::EARTH, "B", None),
+        entry(Surface::Terminal, "T"),
+        entry(Surface::Files, "F"),
+        entry(Surface::Diff, "D"),
+        entry(Surface::PullRequest, "P"),
+        ("Linked items", lucide::LINK_2, "L", None),
+        ("Device", lucide::SMARTPHONE, "M", None),
+        entry(Surface::SideChat, "S"),
+    ]
+}
+
+fn surface_row(
+    label: &'static str,
+    icon: Icon,
+    key: &'static str,
+    surface: Option<Surface>,
+    colors: Colors,
+) -> Element<'static, Message> {
+    let tone = if surface.is_some() {
+        colors.text
+    } else {
+        colors.muted.scale_alpha(0.68)
+    };
+    let content = row![
+        icon.sized(15).color(tone),
+        text(label).size(14).color(tone),
+        Space::new().width(Fill),
+        (key == "B").then(|| lucide::CHEVRON_DOWN.sized(12).color(tone)),
+        kbd(key),
+    ]
+    .align_y(Center)
+    .spacing(9);
+    style::control_with(content, ButtonStyle::Plain)
+        .size(Size::Sm)
+        .padding_x(9.0)
+        .width(Fill)
+        .disabled(surface.is_none())
+        .on_press_maybe(surface.map(Message::Open))
+        .into()
+}

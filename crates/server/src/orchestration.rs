@@ -14,8 +14,8 @@ use std::{
 use t3coder_core::{
     environment::{EnvironmentIdentity, EnvironmentSource},
     orchestration::{
-        ModelSelection, ModelSpeed, PendingApproval, ProviderModel, RunStatus, Subagent, Thread,
-        TokenUsage, TurnOptions, Workspace, record_subagents, timestamp,
+        ModelSelection, ModelSpeed, PendingApproval, ProviderModel, RunStatus, SideChat, Subagent,
+        Thread, TokenUsage, TurnOptions, Workspace, record_subagents, timestamp,
     },
     terminal::Key,
     workspace,
@@ -34,7 +34,10 @@ use crate::{
     terminal::{self, Launch, OpenMode, Opened},
 };
 
+mod side_chat;
 mod title;
+
+pub use side_chat::SideChatDraft;
 
 pub(super) const CODEX_INSTANCE: &str = "codex";
 pub(super) const RUNTIME_MODE: &str = "auto-accept-edits";
@@ -102,6 +105,7 @@ struct Job {
     model: String,
     text: String,
     options: TurnOptions,
+    side_chat: Option<SideChat>,
 }
 
 impl Orchestration {
@@ -168,6 +172,7 @@ impl Orchestration {
         history_limit: usize,
     ) -> io::Result<Option<Opened>> {
         let thread = key.thread_id.clone();
+        self.read(|workspace| side_chat::main_thread_only(workspace, &thread))??;
         self.terminals
             .open(key, launch, mode, history_limit, |requested| {
                 self.terminal_directory(&thread, requested)
@@ -259,7 +264,9 @@ impl Orchestration {
             workspace
                 .threads
                 .get(thread_id)
-                .filter(|thread| thread.model.instance_id == CODEX_INSTANCE)
+                .filter(|thread| {
+                    !thread.is_side_chat() && thread.model.instance_id == CODEX_INSTANCE
+                })
                 .and_then(|thread| thread.native_id.clone())
         })?;
         let Some(native) = native else {
@@ -341,6 +348,7 @@ impl Orchestration {
         self.validate_model(&thread.model)?;
         let mut store = self.lock()?;
         let mut draft = store.workspace.clone();
+        side_chat::main_thread_only(&draft, &thread.id)?;
         let created = !draft.threads.contains_key(&thread.id);
         draft.open_thread(
             thread.id.clone(),
@@ -356,6 +364,7 @@ impl Orchestration {
 
     pub(super) fn send(self: &Arc<Self>, thread_id: &str, prompt: Prompt) -> io::Result<u64> {
         let mut store = self.lock()?;
+        side_chat::main_thread_only(&store.workspace, thread_id)?;
         let draft = store.workspace.clone();
         self.apply_prompt(&mut store, draft, thread_id, Some(prompt))
             .map(|(_, sequence)| sequence)
@@ -394,6 +403,7 @@ impl Orchestration {
                 model: run.model.model.clone(),
                 text: run.prompt.clone(),
                 options: run.options.clone(),
+                side_chat: thread.side_chat.clone(),
             }
         });
         let sequence = self.commit(store, draft)?;
@@ -410,6 +420,11 @@ impl Orchestration {
 
     pub(super) fn interrupt(&self, thread_id: &str, id: Uuid) -> io::Result<u64> {
         let store = self.lock()?;
+        side_chat::main_thread_only(&store.workspace, thread_id)?;
+        Self::interrupt_run(&store, thread_id, id)
+    }
+
+    fn interrupt_run(store: &Store, thread_id: &str, id: Uuid) -> io::Result<u64> {
         let thread = store
             .workspace
             .threads
@@ -431,6 +446,7 @@ impl Orchestration {
         approved: bool,
     ) -> io::Result<()> {
         let mut store = self.lock()?;
+        side_chat::main_thread_only(&store.workspace, thread_id)?;
         let resolved = || {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -499,7 +515,18 @@ impl Orchestration {
         let outcome = if *stop.borrow() {
             Ok(TurnStatus::Interrupted)
         } else {
-            match Codex::connect(&self.codex).await {
+            let connection = if let Some(context) = &job.side_chat {
+                Codex::connect_side_chat(
+                    &self.codex,
+                    self.path.parent().expect("workspace data directory"),
+                    &job.directory,
+                    context.clone(),
+                )
+                .await
+            } else {
+                Codex::connect(&self.codex).await
+            };
+            match connection {
                 Ok(mut codex) => {
                     let outcome = self.run(&mut codex, &job, &mut stop, &mut responses).await;
                     let _ = codex.shutdown().await;
@@ -613,7 +640,7 @@ impl Orchestration {
             if let ProviderEvent::ApprovalRequested {
                 turn: current, id, ..
             } = &event
-                && (current != &turn || interrupted)
+                && (current != &turn || interrupted || job.side_chat.is_some())
             {
                 provider.respond_to_approval(id, false).await?;
                 continue;
@@ -650,8 +677,9 @@ impl Orchestration {
                     parent,
                     agents,
                     discover,
-                } if parent == turn.thread_id
-                    || thread.subagents.iter().any(|agent| agent.id == parent) =>
+                } if job.side_chat.is_none()
+                    && (parent == turn.thread_id
+                        || thread.subagents.iter().any(|agent| agent.id == parent)) =>
                 {
                     if !record_subagents(&mut thread.subagents, agents, discover) {
                         continue;

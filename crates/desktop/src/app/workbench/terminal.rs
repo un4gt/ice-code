@@ -7,7 +7,7 @@ use iced::{
     Center, Element, Fill, Task,
     widget::{Space, column, container, row, scrollable, text},
 };
-use shadcn_iced::icon::lucide;
+use shadcn_iced::{icon::lucide, tooltip::tooltip};
 use t3coder_core::terminal::{
     DEFAULT_ID, Event, EventKind, Key, MAX_WRITE_BYTES, Size, Snapshot, Status,
 };
@@ -29,6 +29,8 @@ use paint::{Metrics, Palette};
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Toggle,
+    OpenRight,
+    Hide,
     Add,
     Select(u32),
     Close,
@@ -37,6 +39,12 @@ pub(in crate::app) enum Message {
     Split(f32),
     Viewport(viewport::Message),
     Connection(connection::Message),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Dock {
+    Bottom,
+    Right,
 }
 
 #[derive(Default)]
@@ -51,7 +59,7 @@ pub(super) struct Panel {
 }
 
 struct Tabs {
-    visible: bool,
+    dock: Option<Dock>,
     selected: u32,
     next: u32,
     entries: Vec<Tab>,
@@ -72,8 +80,12 @@ struct Active {
 }
 
 impl Panel {
-    pub(super) fn visible(&self) -> bool {
-        self.current_tabs().is_some_and(|tabs| tabs.visible)
+    pub(super) fn dock(&self) -> Option<Dock> {
+        self.current_tabs().and_then(|tabs| tabs.dock)
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.project_thread.is_some()
     }
 
     pub(super) fn split(&self) -> f32 {
@@ -105,12 +117,11 @@ impl Panel {
     ) -> Task<Message> {
         match message {
             Message::Toggle => {
-                if let Some((thread, _)) = &self.project_thread {
-                    let tabs = self.tabs.entry(thread.clone()).or_insert_with(Tabs::new);
-                    tabs.visible = !tabs.visible;
-                    return self.connect(session, false);
-                }
+                let dock = (self.dock() != Some(Dock::Bottom)).then_some(Dock::Bottom);
+                return self.set_dock(dock, session);
             }
+            Message::OpenRight => return self.set_dock(Some(Dock::Right), session),
+            Message::Hide => return self.set_dock(None, session),
             Message::Add => {
                 if let Some(tabs) = self.current_tabs_mut() {
                     let number = tabs.next;
@@ -165,10 +176,23 @@ impl Panel {
         self.tabs.get_mut(&self.project_thread.as_ref()?.0)
     }
 
+    fn set_dock(&mut self, dock: Option<Dock>, session: Option<&Session>) -> Task<Message> {
+        let Some((thread, _)) = &self.project_thread else {
+            return Task::none();
+        };
+        let tabs = self.tabs.entry(thread.clone()).or_insert_with(Tabs::new);
+        let previous = std::mem::replace(&mut tabs.dock, dock);
+        match (previous, dock) {
+            (None, None) => Task::none(),
+            (Some(_), Some(_)) => viewport::focus(),
+            _ => self.connect(session, false),
+        }
+    }
+
     fn connect(&mut self, session: Option<&Session>, restart: bool) -> Task<Message> {
         let target = self
             .current_tabs()
-            .filter(|tabs| tabs.visible)
+            .filter(|tabs| tabs.dock.is_some())
             .and_then(Tabs::selected)
             .filter(|tab| !tab.closing)
             .and_then(|tab| {
@@ -454,8 +478,10 @@ impl Panel {
             }
         };
         let restart = matches!(active.status, Status::Exited | Status::Error) && !closing;
+        let on_right = tabs.dock == Some(Dock::Right);
+        let terminal_icon = tooltip(lucide::TERMINAL.sized(15).color(cs.muted), status.clone());
         let tools = row![
-            text(status).size(12).color(cs.muted),
+            (!on_right).then(|| text(status).size(12).color(cs.muted)),
             style::icon_button(
                 lucide::PLUS,
                 "New terminal",
@@ -481,10 +507,18 @@ impl Panel {
                 (!closing).then_some(Message::Close)
             ),
             style::icon_button(
-                lucide::CHEVRON_DOWN,
-                "Hide terminal (Ctrl+J)",
+                if on_right {
+                    lucide::CHEVRON_LEFT
+                } else {
+                    lucide::CHEVRON_DOWN
+                },
+                if on_right {
+                    "Back to surfaces"
+                } else {
+                    "Hide terminal (Ctrl+J)"
+                },
                 ButtonStyle::Quiet,
-                Some(Message::Toggle)
+                Some(Message::Hide)
             ),
         ]
         .spacing(3)
@@ -493,15 +527,10 @@ impl Panel {
             scrollable::Scrollbar::new().width(0).scroller_width(0),
         ));
         let mut panel = column![
-            row![
-                lucide::TERMINAL.sized(15).color(cs.muted),
-                tabs,
-                Space::new().width(Fill),
-                tools
-            ]
-            .padding([2, 8])
-            .spacing(7)
-            .align_y(Center)
+            row![terminal_icon, tabs, Space::new().width(Fill), tools]
+                .padding([2, 8])
+                .spacing(7)
+                .align_y(Center)
         ];
         if let Some(error) = active.error.as_deref() {
             panel = panel.push(container(text(error).size(12).color(cs.danger)).padding([2, 8]));
@@ -519,7 +548,7 @@ impl Panel {
 impl Tabs {
     fn new() -> Self {
         Self {
-            visible: false,
+            dock: None,
             selected: 1,
             next: 2,
             entries: vec![Tab {

@@ -19,13 +19,19 @@ use crate::orchestration::{CODEX_INSTANCE, NewThread, Orchestration, Prompt};
 
 pub use crate::orchestration::ProviderCatalog;
 
+pub mod diff;
 mod editors;
+pub mod files;
+mod git_repository;
+pub mod pull_request;
 mod repository;
+mod side_chat;
 mod terminal;
 
 pub use crate::terminal::Attachment as TerminalAttachment;
 pub use editors::{Editor, installed_editors};
 pub use repository::{Branch, Comparison, FileChange, Repository, RepositoryAction};
+pub use side_chat::{SideChatDraft, SideChatTarget};
 
 pub struct MessageTarget {
     pub project_id: String,
@@ -224,39 +230,21 @@ impl Session {
         let mut changes = self.workspace_changes();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let active_run = self.0.read(|workspace| {
-                workspace.threads.get(thread_id).map(|thread| {
-                    thread
-                        .runs
-                        .last()
-                        .filter(|run| run.status.is_active())
-                        .map(|run| run.id)
+            if !self.0.stop_thread_for_deletion(thread_id)? {
+                let session = self.clone();
+                let id = thread_id.to_owned();
+                let result = tokio::task::spawn_blocking(move || {
+                    session.mutate_thread(&id, ThreadMutation::Delete)
                 })
-            })?;
-            match active_run {
-                Some(Some(run)) => self.interrupt(thread_id, run)?,
-                Some(None) => {
-                    let session = self.clone();
-                    let id = thread_id.to_owned();
-                    let result = tokio::task::spawn_blocking(move || {
-                        session.mutate_thread(&id, ThreadMutation::Delete)
-                    })
-                    .await
-                    .map_err(io::Error::other)?;
-                    if result
-                        .as_ref()
-                        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-                    {
-                        continue;
-                    }
-                    return result;
+                .await
+                .map_err(io::Error::other)?;
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                {
+                    continue;
                 }
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "Thread does not exist",
-                    ));
-                }
+                return result;
             }
             tokio::time::timeout_at(deadline, changes.changed())
                 .await

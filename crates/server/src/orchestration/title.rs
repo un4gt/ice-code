@@ -76,6 +76,9 @@ impl Orchestration {
     fn reserve_title(&self, thread_id: &str, kind: TitleKind) -> io::Result<TitleRequest> {
         let (request, _) = self.edit(|workspace| {
             let thread = workspace.thread_mut(thread_id)?;
+            if thread.is_side_chat() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "Thread does not exist"));
+            }
             if matches!(kind, TitleKind::Initial) && thread.title_revision != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,

@@ -53,12 +53,15 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
     let boot = move || {
         let userdata = paths.userdata_dir();
         let (windows, main_window) = Windows::open_main();
+        let settings = Settings::load(&userdata);
+        let mut workbench = Workbench::default();
+        workbench.restore_right_panel(settings.right_panel_tabs());
         let mut desktop = Desktop {
-            settings: Settings::load(&userdata),
+            settings,
             userdata,
             activation_errors: activation_errors.clone(),
             backend: Backend::default(),
-            workbench: Workbench::default(),
+            workbench,
             usage: Usage::default(),
             windows,
             closing: false,
@@ -215,7 +218,7 @@ impl Desktop {
             windows::Action::Task(task) => task.map(Message::Window),
             windows::Action::Shortcut(shortcut) => self
                 .workbench
-                .shortcut(shortcut)
+                .shortcut(shortcut, &self.backend)
                 .map_or_else(Task::none, |message| {
                     Task::done(Message::Workbench(message))
                 }),
@@ -225,6 +228,12 @@ impl Desktop {
 
     fn shutdown(&mut self) -> Task<Message> {
         self.closing = true;
+        if self.backend.session.is_some() {
+            let tabs = self.workbench.saved_right_panel(&self.backend.workspace);
+            if let Err(error) = self.settings.save_right_panel_tabs(tabs) {
+                eprintln!("ice code: could not save right panel tabs: {error}");
+            }
+        }
         self.backend.shutdown().map(Message::Backend)
     }
 

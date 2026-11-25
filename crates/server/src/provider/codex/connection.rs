@@ -24,6 +24,7 @@ pub(super) struct Connection {
     events: VecDeque<Event>,
     next_id: i64,
     incomplete_request: bool,
+    dynamic_tools: bool,
 }
 
 #[derive(Deserialize)]
@@ -83,7 +84,10 @@ impl Connection {
             }
             result => result,
         };
-        let mut child = child?;
+        Self::from_child(child?, false).await
+    }
+
+    pub(super) async fn from_child(mut child: Child, dynamic_tools: bool) -> io::Result<Self> {
         let stdin = child.stdin.take().expect("configured piped stdin");
         let stdout = child.stdout.take().expect("configured piped stdout");
         let mut connection = Self {
@@ -94,6 +98,7 @@ impl Connection {
             events: VecDeque::new(),
             next_id: 1,
             incomplete_request: false,
+            dynamic_tools,
         };
 
         if let Err(error) = connection.initialize().await {
@@ -199,6 +204,7 @@ impl Connection {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             if let Message::ServerRequest(request) = &message
                 && approval::kind(&request.method).is_none()
+                && !(self.dynamic_tools && request.method == "item/tool/call")
             {
                 self.write_message(json!({
                     "id": request.id,

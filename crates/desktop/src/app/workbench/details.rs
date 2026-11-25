@@ -32,6 +32,7 @@ pub(super) const WIDTH: f32 = 292.0;
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Toggle,
+    OpenDiff,
     OpenFolder,
     CopyPath,
     FolderOpened(PathBuf, Result<(), String>),
@@ -104,6 +105,7 @@ impl Details {
         session: Option<&Session>,
     ) -> Task<Message> {
         match message {
+            Message::OpenDiff => {}
             Message::Toggle => {
                 let visible = !self.visible(default_visibility);
                 self.visible = Some(visible);
@@ -197,7 +199,10 @@ impl Details {
         let body = column![
             workspace,
             separator(),
-            self.repository.view(cs).map(Message::Repository),
+            self.repository.view(cs).map(|message| match message {
+                repository::Message::OpenDiff => Message::OpenDiff,
+                message => Message::Repository(message),
+            }),
             separator(),
             self.agents.view(thread, cs).map(Message::Agents),
         ]

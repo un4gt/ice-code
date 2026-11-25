@@ -4,7 +4,7 @@ use iced::{
     window,
 };
 
-use super::{brand, titlebar};
+use super::{brand, titlebar, workbench::Surface};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -30,6 +30,7 @@ pub(super) enum Shortcut {
     OpenFolder,
     Details,
     Terminal,
+    Surface(Surface),
     Settings,
     Usage,
     ModelPicker,
@@ -80,7 +81,13 @@ impl Windows {
                 else {
                     return None;
                 };
-                let shortcut = Shortcut::from_key(&key, modifiers)?;
+                let shortcut =
+                    Shortcut::from_key(&key, modifiers).or_else(|| match key.as_ref() {
+                        Key::Character(key) if modifiers.is_empty() => {
+                            Surface::from_key(key).map(Shortcut::Surface)
+                        }
+                        _ => None,
+                    })?;
                 match (shortcut, status) {
                     (shortcut, event::Status::Captured)
                         if !matches!(

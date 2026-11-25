@@ -1,0 +1,855 @@
+use std::collections::BTreeMap;
+
+use iced::{
+    Center, Element, Fill, Task, task,
+    widget::{Space, column, container, row, scrollable, text},
+};
+use shadcn_iced::{button::Size, font};
+use t3coder_server::local::{
+    Session,
+    pull_request::{
+        Candidate, Check, Checkout, Comment, CommitStatus, Error, File, Lookup, Page, PageEnd,
+        Summary, Unavailable,
+    },
+};
+
+use crate::app::style::{self, ButtonStyle, Colors};
+
+use super::patch;
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum Message {
+    Refresh,
+    MoreCandidates,
+    Candidate(u64),
+    ChooseCandidate,
+    Section(Section),
+    More(Section),
+    MoreStatuses,
+    File(usize),
+    BackToFiles,
+    OpenOnGitHub,
+    Received {
+        generation: u64,
+        request: u64,
+        result: Box<Received>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::app) enum Section {
+    #[default]
+    Summary,
+    Discussion,
+    Files,
+    Checks,
+}
+
+impl Section {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Summary => "Summary",
+            Self::Discussion => "Discussion",
+            Self::Files => "Files",
+            Self::Checks => "Checks",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum Received {
+    Candidates(Result<Lookup, Error>),
+    Summary(Result<Summary, Error>),
+    Discussion(Result<Page<Comment>, Error>),
+    Files(Result<Page<File>, Error>),
+    Checks(Result<Page<Check>, Error>),
+    Statuses(Result<Page<CommitStatus>, Error>),
+    Patch(Result<Option<String>, Error>),
+}
+
+impl Received {
+    fn error(&self) -> Option<&Error> {
+        match self {
+            Self::Candidates(result) => result.as_ref().err(),
+            Self::Summary(result) => result.as_ref().err(),
+            Self::Discussion(result) => result.as_ref().err(),
+            Self::Files(result) => result.as_ref().err(),
+            Self::Checks(result) => result.as_ref().err(),
+            Self::Statuses(result) => result.as_ref().err(),
+            Self::Patch(result) => result.as_ref().err(),
+        }
+    }
+}
+
+struct Pages<T> {
+    items: Vec<T>,
+    end: PageEnd,
+    loading: bool,
+    error: Option<Error>,
+}
+
+impl<T> Default for Pages<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            end: PageEnd::More(1),
+            loading: false,
+            error: None,
+        }
+    }
+}
+
+impl<T> Pages<T> {
+    fn begin(&mut self) -> Option<u32> {
+        let PageEnd::More(page) = self.end else {
+            return None;
+        };
+        if self.loading {
+            return None;
+        }
+        self.loading = true;
+        self.error = None;
+        Some(page)
+    }
+
+    fn receive(&mut self, result: Result<Page<T>, Error>) {
+        self.loading = false;
+        match result {
+            Ok(page) => {
+                self.items.extend(page.items);
+                self.end = page.end;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn footer(&self, empty: &'static str, next: Message, colors: Colors) -> Element<'_, Message> {
+        let mut content = column![].spacing(6);
+        if self.loading {
+            content = content.push(note("Loading…", colors));
+        } else if let Some(error) = &self.error {
+            content = content.push(problem(error, colors)).push(button(
+                "Retry",
+                next,
+                ButtonStyle::Quiet,
+            ));
+        } else {
+            content = match self.end {
+                PageEnd::More(_) => content.push(button("Load more", next, ButtonStyle::Quiet)),
+                PageEnd::Limited => content.push(note(
+                    "The list is incomplete. Open GitHub for all results.",
+                    colors,
+                )),
+                PageEnd::Complete if self.items.is_empty() => content.push(note(empty, colors)),
+                PageEnd::Complete => content,
+            };
+        }
+        content.into()
+    }
+}
+
+#[derive(Default)]
+struct Detail {
+    candidate: Option<u64>,
+    summary: Option<Result<Summary, Error>>,
+    discussion: Pages<Comment>,
+    files: Pages<File>,
+    checks: Pages<Check>,
+    statuses: Pages<CommitStatus>,
+    file: Option<usize>,
+    patch: Option<Result<Option<String>, Error>>,
+    patch_request: Option<u64>,
+    browser_error: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    generation: u64,
+    project: String,
+    checkout: Option<Checkout>,
+    unavailable: Option<Unavailable>,
+    candidates: Pages<Candidate>,
+    section: Section,
+    detail: Detail,
+    request_id: u64,
+    work: BTreeMap<u64, task::Handle>,
+}
+
+impl Panel {
+    pub(super) fn close(&mut self) {
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn open(&mut self, session: &Session, project_id: &str) -> Task<Message> {
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            project: project_id.to_owned(),
+            ..Self::default()
+        };
+        self.load_candidates(session)
+    }
+
+    pub(super) fn update(
+        &mut self,
+        message: Message,
+        session: &Session,
+        project_id: &str,
+    ) -> Task<Message> {
+        if self.project != project_id {
+            return Task::none();
+        }
+        match message {
+            Message::Refresh => {
+                let section = self.section;
+                let task = self.open(session, project_id);
+                self.section = section;
+                task
+            }
+            Message::MoreCandidates => self.load_candidates(session),
+            Message::Candidate(number) => self.select_candidate(session, number),
+            Message::ChooseCandidate => {
+                self.generation = self.generation.wrapping_add(1);
+                self.work.clear();
+                self.detail = Detail::default();
+                Task::none()
+            }
+            Message::Section(section) => {
+                self.section = section;
+                self.load_section(session, section, false)
+            }
+            Message::More(section) => self.load_section(session, section, true),
+            Message::MoreStatuses => self.load_statuses(session),
+            Message::File(index) => self.load_patch(session, index),
+            Message::BackToFiles => {
+                self.cancel_patch();
+                self.detail.file = None;
+                self.detail.patch = None;
+                Task::none()
+            }
+            Message::OpenOnGitHub => {
+                if let Some((checkout, summary)) = self.current() {
+                    self.detail.browser_error = open::that_detached(summary.url(checkout)).is_err();
+                }
+                Task::none()
+            }
+            Message::Received {
+                generation,
+                request,
+                result,
+            } if generation == self.generation && self.work.remove(&request).is_some() => {
+                self.receive(session, *result)
+            }
+            Message::Received { .. } => Task::none(),
+        }
+    }
+
+    fn receive(&mut self, session: &Session, result: Received) -> Task<Message> {
+        if let Some(error @ (Error::CheckoutChanged | Error::PullChanged)) = result.error() {
+            self.generation = self.generation.wrapping_add(1);
+            self.work.clear();
+            self.checkout = None;
+            self.detail = Detail::default();
+            self.candidates = Pages::default();
+            self.candidates.receive(Err(error.clone()));
+            self.candidates.end = PageEnd::Complete;
+            return Task::none();
+        }
+        match result {
+            Received::Candidates(Ok(Lookup::Unavailable(reason))) => {
+                self.candidates.loading = false;
+                self.unavailable = Some(reason);
+            }
+            Received::Candidates(Ok(Lookup::Published(checkout, mut page))) => {
+                self.checkout = Some(*checkout);
+                page.items.retain(|candidate| {
+                    !self
+                        .candidates
+                        .items
+                        .iter()
+                        .any(|item| item.number == candidate.number)
+                });
+                self.candidates.receive(Ok(page));
+                if let [candidate] = self.candidates.items.as_slice()
+                    && self.candidates.end == PageEnd::Complete
+                {
+                    return self.select_candidate(session, candidate.number);
+                }
+            }
+            Received::Candidates(Err(error)) => self.candidates.receive(Err(error)),
+            Received::Summary(result) => {
+                let loaded = result.is_ok();
+                self.detail.summary = Some(result);
+                if loaded {
+                    return self.load_section(session, self.section, false);
+                }
+            }
+            Received::Discussion(result) => self.detail.discussion.receive(result),
+            Received::Files(result) => self.detail.files.receive(result),
+            Received::Checks(result) => self.detail.checks.receive(result),
+            Received::Statuses(result) => self.detail.statuses.receive(result),
+            Received::Patch(result) => {
+                self.detail.patch_request = None;
+                self.detail.patch = Some(result);
+            }
+        }
+        Task::none()
+    }
+
+    fn load_candidates(&mut self, session: &Session) -> Task<Message> {
+        let Some(page) = self.candidates.begin() else {
+            return Task::none();
+        };
+        let checkout = self.checkout.clone();
+        self.request(session, move |session, project| async move {
+            Received::Candidates(
+                session
+                    .pull_request_candidates(
+                        &project,
+                        checkout.as_ref().map(|checkout| (checkout, page)),
+                    )
+                    .await,
+            )
+        })
+    }
+
+    fn select_candidate(&mut self, session: &Session, number: u64) -> Task<Message> {
+        if self.candidates.loading {
+            return Task::none();
+        }
+        let (Some(checkout), Some(candidate)) = (
+            self.checkout.clone(),
+            self.candidates
+                .items
+                .iter()
+                .find(|candidate| candidate.number == number)
+                .cloned(),
+        ) else {
+            return Task::none();
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.work.clear();
+        self.detail = Detail {
+            candidate: Some(number),
+            ..Detail::default()
+        };
+        self.request(session, move |session, project| async move {
+            Received::Summary(
+                session
+                    .pull_request_summary(&project, &checkout, &candidate)
+                    .await,
+            )
+        })
+    }
+
+    fn current(&self) -> Option<(&Checkout, &Summary)> {
+        Some((
+            self.checkout.as_ref()?,
+            self.detail.summary.as_ref()?.as_ref().ok()?,
+        ))
+    }
+
+    fn load_section(&mut self, session: &Session, section: Section, more: bool) -> Task<Message> {
+        let Some((checkout, summary)) = self
+            .current()
+            .map(|(checkout, summary)| (checkout.clone(), summary.clone()))
+        else {
+            return Task::none();
+        };
+        let mut statuses = Task::none();
+        let end = match section {
+            Section::Summary => return Task::none(),
+            Section::Discussion => self.detail.discussion.end,
+            Section::Files => self.detail.files.end,
+            Section::Checks => {
+                if !more
+                    && self.detail.statuses.end == PageEnd::More(1)
+                    && self.detail.statuses.error.is_none()
+                {
+                    statuses = self.load_statuses(session);
+                }
+                self.detail.checks.end
+            }
+        };
+        if !more && end != PageEnd::More(1) {
+            return statuses;
+        }
+        let page = match section {
+            Section::Summary => None,
+            Section::Discussion if more || self.detail.discussion.error.is_none() => {
+                self.detail.discussion.begin()
+            }
+            Section::Files if more || self.detail.files.error.is_none() => {
+                self.detail.files.begin()
+            }
+            Section::Checks if more || self.detail.checks.error.is_none() => {
+                self.detail.checks.begin()
+            }
+            _ => None,
+        };
+        let Some(page) = page else { return statuses };
+        let task = self.request(session, move |session, project| async move {
+            match section {
+                Section::Summary => unreachable!("summary is loaded separately"),
+                Section::Discussion => Received::Discussion(
+                    session
+                        .pull_request_comments(&project, &checkout, &summary, page)
+                        .await,
+                ),
+                Section::Files => Received::Files(
+                    session
+                        .pull_request_files(&project, &checkout, &summary, page)
+                        .await,
+                ),
+                Section::Checks => Received::Checks(
+                    session
+                        .pull_request_checks(&project, &checkout, &summary, page)
+                        .await,
+                ),
+            }
+        });
+        Task::batch([task, statuses])
+    }
+
+    fn load_statuses(&mut self, session: &Session) -> Task<Message> {
+        let Some((checkout, summary)) = self
+            .current()
+            .map(|(checkout, summary)| (checkout.clone(), summary.clone()))
+        else {
+            return Task::none();
+        };
+        let Some(page) = self.detail.statuses.begin() else {
+            return Task::none();
+        };
+        self.request(session, move |session, project| async move {
+            Received::Statuses(
+                session
+                    .pull_request_statuses(&project, &checkout, &summary, page)
+                    .await,
+            )
+        })
+    }
+
+    fn load_patch(&mut self, session: &Session, index: usize) -> Task<Message> {
+        let Some((checkout, summary)) = self
+            .current()
+            .map(|(checkout, summary)| (checkout.clone(), summary.clone()))
+        else {
+            return Task::none();
+        };
+        let Some(file) = self.detail.files.items.get(index).cloned() else {
+            return Task::none();
+        };
+        self.detail.file = Some(index);
+        self.detail.patch = None;
+        self.cancel_patch();
+        if !file.has_patch {
+            self.detail.patch = Some(Ok(None));
+            return Task::none();
+        }
+        let task = self.request(session, move |session, project| async move {
+            Received::Patch(
+                session
+                    .pull_request_patch(&project, &checkout, &summary, &file)
+                    .await,
+            )
+        });
+        self.detail.patch_request = Some(self.request_id);
+        task
+    }
+
+    fn cancel_patch(&mut self) {
+        if let Some(request) = self.detail.patch_request.take() {
+            self.work.remove(&request);
+        }
+    }
+
+    fn request<F>(
+        &mut self,
+        session: &Session,
+        work: impl FnOnce(Session, String) -> F,
+    ) -> Task<Message>
+    where
+        F: Future<Output = Received> + Send + 'static,
+    {
+        let generation = self.generation;
+        self.request_id = self.request_id.wrapping_add(1);
+        let request = self.request_id;
+        let (task, handle) =
+            Task::perform(work(session.clone(), self.project.clone()), move |result| {
+                Message::Received {
+                    generation,
+                    request,
+                    result: Box::new(result),
+                }
+            })
+            .abortable();
+        self.work.insert(request, handle.abort_on_drop());
+        task
+    }
+
+    pub(super) fn view(&self, colors: Colors) -> Element<'_, Message> {
+        let header = row![
+            self.checkout
+                .as_ref()
+                .map(|checkout| note(format!("Branch: {}", checkout.branch()), colors)),
+            Space::new().width(Fill),
+            button("Refresh", Message::Refresh, ButtonStyle::Quiet),
+        ]
+        .spacing(6)
+        .align_y(Center);
+        let body = match self.detail.candidate {
+            Some(number) => self.detail_view(number, colors),
+            None => scrolled(self.candidates_view(colors)),
+        };
+        container(column![header, body].spacing(8).height(Fill))
+            .padding(12)
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn candidates_view(&self, colors: Colors) -> Element<'_, Message> {
+        if let Some(reason) = &self.unavailable {
+            return note(reason.to_string(), colors).into();
+        }
+        let mut content = column![].spacing(8).width(Fill);
+        if !self.candidates.items.is_empty() {
+            content = content.push(
+                text("Select a pull request")
+                    .size(14)
+                    .font(font::semibold())
+                    .color(colors.text),
+            );
+        }
+        for candidate in &self.candidates.items {
+            content = content.push(
+                style::control_with(
+                    column![
+                        text(format!("#{} {}", candidate.number, candidate.title))
+                            .size(13)
+                            .color(colors.text),
+                        note(format!("Into {}", candidate.base_ref), colors),
+                    ]
+                    .spacing(3),
+                    ButtonStyle::Plain,
+                )
+                .width(Fill)
+                .disabled(self.candidates.loading)
+                .on_press_maybe(
+                    (!self.candidates.loading).then_some(Message::Candidate(candidate.number)),
+                ),
+            );
+        }
+        let next = if self.candidates.end == PageEnd::Complete {
+            Message::Refresh
+        } else {
+            Message::MoreCandidates
+        };
+        content
+            .push(self.candidates.footer(
+                "No open pull requests match the published branch.",
+                next,
+                colors,
+            ))
+            .into()
+    }
+
+    fn detail_view(&self, number: u64, colors: Colors) -> Element<'_, Message> {
+        let choose = (self.candidates.items.len() != 1 || self.candidates.end != PageEnd::Complete)
+            .then(|| {
+                button(
+                    "Pull requests",
+                    Message::ChooseCandidate,
+                    ButtonStyle::Quiet,
+                )
+            });
+        let Some(result) = self.detail.summary.as_ref() else {
+            return column![
+                choose,
+                note(format!("Loading pull request #{number}…"), colors)
+            ]
+            .spacing(8)
+            .into();
+        };
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) => {
+                return column![
+                    choose,
+                    problem(error, colors),
+                    button("Retry", Message::Candidate(number), ButtonStyle::Quiet)
+                ]
+                .spacing(8)
+                .into();
+            }
+        };
+        let tabs = row([
+            Section::Summary,
+            Section::Discussion,
+            Section::Files,
+            Section::Checks,
+        ]
+        .into_iter()
+        .map(|section| {
+            let variant = if self.section == section {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Quiet
+            };
+            button(section.label(), Message::Section(section), variant)
+        }))
+        .spacing(2);
+        let body = match self.section {
+            Section::Summary => scrolled(self.summary_view(summary, colors)),
+            Section::Discussion => scrolled(self.discussion_view(colors)),
+            Section::Files => self.files_view(summary, colors),
+            Section::Checks => scrolled(self.checks_view(summary, colors)),
+        };
+        column![
+            choose,
+            text(format!("#{number} {}", summary.title))
+                .size(16)
+                .font(font::semibold())
+                .color(colors.text),
+            tabs,
+            body,
+        ]
+        .spacing(9)
+        .height(Fill)
+        .into()
+    }
+
+    fn summary_view<'a>(&'a self, summary: &'a Summary, colors: Colors) -> Element<'a, Message> {
+        let branches = self.checkout.as_ref().map(|checkout| {
+            format!(
+                "{} → {}",
+                checkout.published_branch(),
+                checkout.target_branch(&summary.base_ref)
+            )
+        });
+        column![
+            text(if summary.draft { "Open draft" } else { "Open" })
+                .size(13)
+                .color(colors.success),
+            branches.map(|branches| note(branches, colors)),
+            note(
+                format!(
+                    "{} · Updated {}",
+                    summary.author.as_deref().unwrap_or("Unknown author"),
+                    summary.updated_at
+                ),
+                colors
+            ),
+            note(format!("Head {}", summary.head_sha), colors),
+            button("Open on GitHub", Message::OpenOnGitHub, ButtonStyle::Quiet),
+            self.detail
+                .browser_error
+                .then(|| text("Could not open GitHub in the browser.")
+                    .size(13)
+                    .color(colors.danger)),
+            summary
+                .body
+                .as_deref()
+                .filter(|body| !body.is_empty())
+                .map(|body| text(body).size(14).color(colors.text)),
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    fn discussion_view(&self, colors: Colors) -> Element<'_, Message> {
+        let mut content = column![].spacing(12);
+        for comment in &self.detail.discussion.items {
+            content = content.push(
+                column![
+                    note(
+                        format!(
+                            "{} · {}",
+                            comment.author.as_deref().unwrap_or("Unknown author"),
+                            comment.created_at
+                        ),
+                        colors
+                    ),
+                    text(&comment.body).size(14).color(colors.text),
+                ]
+                .spacing(4),
+            );
+        }
+        content
+            .push(self.detail.discussion.footer(
+                "No discussion comments.",
+                Message::More(Section::Discussion),
+                colors,
+            ))
+            .into()
+    }
+
+    fn files_view<'a>(&'a self, summary: &'a Summary, colors: Colors) -> Element<'a, Message> {
+        if let Some(index) = self.detail.file
+            && let Some(file) = self.detail.files.items.get(index)
+        {
+            let body: Element<'_, _> = match &self.detail.patch {
+                None => note("Loading patch…", colors).into(),
+                Some(Ok(Some(contents))) => patch::view(contents, colors),
+                Some(Ok(None)) => column![
+                    note(
+                        "GitHub omitted the patch or it exceeds the display limit.",
+                        colors
+                    ),
+                    button("Open on GitHub", Message::OpenOnGitHub, ButtonStyle::Quiet),
+                    self.detail.browser_error.then(|| text(
+                        "Could not open GitHub in the browser."
+                    )
+                    .size(13)
+                    .color(colors.danger)),
+                ]
+                .spacing(8)
+                .into(),
+                Some(Err(error)) => column![
+                    problem(error, colors),
+                    button("Retry", Message::File(index), ButtonStyle::Quiet)
+                ]
+                .spacing(8)
+                .into(),
+            };
+            return column![
+                button("Back to files", Message::BackToFiles, ButtonStyle::Quiet),
+                text(&file.path).size(13),
+                body
+            ]
+            .spacing(7)
+            .height(Fill)
+            .into();
+        }
+        let mut content = column![note(
+            format!("{} changed files", summary.changed_files),
+            colors
+        )]
+        .spacing(5);
+        for (index, file) in self.detail.files.items.iter().enumerate() {
+            let name = match &file.previous_path {
+                Some(previous) => format!("{previous} → {}", file.path),
+                None => file.path.clone(),
+            };
+            content = content.push(
+                style::control_with(
+                    column![
+                        text(name).size(13).color(colors.text),
+                        note(
+                            format!("{}  +{}  −{}", file.status, file.additions, file.deletions),
+                            colors
+                        ),
+                    ]
+                    .spacing(3),
+                    ButtonStyle::Plain,
+                )
+                .width(Fill)
+                .on_press(Message::File(index)),
+            );
+        }
+        content = content.push(self.detail.files.footer(
+            "No changed files.",
+            Message::More(Section::Files),
+            colors,
+        ));
+        if self.detail.files.end == PageEnd::Limited {
+            content = content.push(button(
+                "Open on GitHub",
+                Message::OpenOnGitHub,
+                ButtonStyle::Quiet,
+            ));
+        }
+        scrolled(content.into())
+    }
+
+    fn checks_view<'a>(&'a self, summary: &'a Summary, colors: Colors) -> Element<'a, Message> {
+        let mut content = column![
+            note(format!("Head {}", summary.head_sha), colors),
+            text("Check runs")
+                .size(14)
+                .font(font::semibold())
+                .color(colors.text),
+        ]
+        .spacing(8);
+        for check in &self.detail.checks.items {
+            content = content.push(check_line(
+                &check.name,
+                check.conclusion.as_deref().unwrap_or(&check.status),
+                colors,
+            ));
+        }
+        content = content
+            .push(self.detail.checks.footer(
+                "No check runs.",
+                Message::More(Section::Checks),
+                colors,
+            ))
+            .push(
+                text("Commit statuses")
+                    .size(14)
+                    .font(font::semibold())
+                    .color(colors.text),
+            );
+        for status in &self.detail.statuses.items {
+            content = content.push(
+                column![
+                    check_line(&status.context, &status.state, colors),
+                    status
+                        .description
+                        .as_deref()
+                        .map(|details| note(details, colors)),
+                ]
+                .spacing(3),
+            );
+        }
+        content
+            .push(
+                self.detail
+                    .statuses
+                    .footer("No commit statuses.", Message::MoreStatuses, colors),
+            )
+            .into()
+    }
+}
+
+fn scrolled(content: Element<'_, Message>) -> Element<'_, Message> {
+    scrollable(content).width(Fill).height(Fill).into()
+}
+
+fn button<'a>(label: &'static str, action: Message, variant: ButtonStyle) -> Element<'a, Message> {
+    style::control(label, variant)
+        .size(Size::Sm)
+        .text_size(12.0)
+        .padding_x(6.0)
+        .on_press(action)
+        .into()
+}
+
+fn note<'a>(
+    label: impl iced::widget::text::IntoFragment<'a>,
+    colors: Colors,
+) -> iced::widget::Text<'a> {
+    text(label).size(12).color(colors.muted)
+}
+
+fn problem(error: &Error, colors: Colors) -> iced::widget::Text<'static> {
+    text(error.to_string()).size(13).color(colors.danger)
+}
+
+fn check_line<'a>(name: &'a str, state: &str, colors: Colors) -> Element<'a, Message> {
+    let tone = match state {
+        "success" => colors.success,
+        "failure" | "error" | "action_required" | "timed_out" | "startup_failure" => colors.danger,
+        "pending" | "queued" | "in_progress" | "waiting" | "requested" => colors.accent,
+        _ => colors.muted,
+    };
+    row![
+        text(name).size(13).color(colors.text).width(Fill),
+        text(state.replace('_', " ")).size(12).color(tone),
+    ]
+    .spacing(7)
+    .into()
+}

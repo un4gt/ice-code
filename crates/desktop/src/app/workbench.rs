@@ -10,7 +10,9 @@ use shadcn_iced::{
     icon::lucide,
     resizable::{Axis, resizable},
 };
-use t3coder_core::orchestration::{ModelSelection, Project, Thread, ThreadMutation, ThreadSection};
+use t3coder_core::orchestration::{
+    ModelSelection, Project, Thread, ThreadMutation, ThreadSection, Workspace,
+};
 use time::OffsetDateTime;
 
 use super::{
@@ -25,10 +27,13 @@ mod composer;
 mod details;
 mod navigation;
 mod picker;
+mod right_panel;
 mod sidebar;
 mod terminal;
 mod thread_actions;
 mod transcript;
+
+pub(super) use right_panel::{SavedPanel, Surface};
 
 const CONVERSATION_WIDTH: f32 = 736.0;
 const CONTENT_GUTTER: f32 = 16.0;
@@ -42,6 +47,7 @@ pub(super) enum Message {
     Composer(composer::Message),
     Transcript(transcript::Message),
     Details(details::Message),
+    RightPanel(right_panel::Message),
     Terminal(terminal::Message),
     ThreadActions(thread_actions::Message),
     Titlebar(titlebar::Message),
@@ -69,6 +75,7 @@ pub(super) struct Workbench {
     composer: composer::Composer,
     transcript: transcript::Transcript,
     details: details::Details,
+    right_panel: right_panel::Panel,
     terminal: terminal::Panel,
     history: navigation::History,
     thread_actions: thread_actions::ThreadActions,
@@ -79,6 +86,14 @@ pub(super) struct Workbench {
 }
 
 impl Workbench {
+    pub(super) fn restore_right_panel(&mut self, saved: Vec<SavedPanel>) {
+        self.right_panel.restore(saved);
+    }
+
+    pub(super) fn saved_right_panel(&self, workspace: &Workspace) -> Vec<SavedPanel> {
+        self.right_panel.saved(workspace)
+    }
+
     pub(super) fn subscription(
         &self,
         state: &Backend,
@@ -120,6 +135,9 @@ impl Workbench {
             self.terminal
                 .sync(None, backend.session.as_ref())
                 .map(Message::Terminal),
+            self.right_panel
+                .sync(None, backend.session.as_ref(), &backend.workspace)
+                .map(Message::RightPanel),
             self.connect(backend),
         ])
     }
@@ -144,10 +162,11 @@ impl Workbench {
                 .threads
                 .values()
                 .filter(|thread| {
-                    !matches!(
-                        thread.section(now, false),
-                        ThreadSection::Archived | ThreadSection::Snoozed
-                    )
+                    !thread.is_side_chat()
+                        && !matches!(
+                            thread.section(now, false),
+                            ThreadSection::Archived | ThreadSection::Snoozed
+                        )
                 })
                 .max_by_key(|thread| thread.activity_at(now));
             self.project = active
@@ -171,6 +190,11 @@ impl Workbench {
             .as_ref()
             .zip(self.composer.thread_id())
             .map(|(project, thread)| (thread, project.root.as_path()));
+        let surface_target = self
+            .project
+            .as_ref()
+            .zip(self.composer.thread_id())
+            .map(|(project, thread)| (project.id.as_str(), thread));
         Task::batch([
             self.transcript.sync(thread).map(Message::Transcript),
             self.details
@@ -179,6 +203,9 @@ impl Workbench {
             self.terminal
                 .sync(terminal_target, state.session.as_ref())
                 .map(Message::Terminal),
+            self.right_panel
+                .sync(surface_target, state.session.as_ref(), &state.workspace)
+                .map(Message::RightPanel),
         ])
     }
 
@@ -186,7 +213,7 @@ impl Workbench {
         self.details.use_preference();
     }
 
-    pub(super) fn shortcut(&self, shortcut: Shortcut) -> Option<Message> {
+    pub(super) fn shortcut(&self, shortcut: Shortcut, state: &Backend) -> Option<Message> {
         let sidebar = match shortcut {
             Shortcut::Search => sidebar::Message::FocusSearch,
             Shortcut::NewThread => sidebar::Message::NewThread,
@@ -203,6 +230,14 @@ impl Workbench {
                 return Some(Message::Terminal(terminal::Message::Toggle));
             }
             Shortcut::Terminal => return None,
+            Shortcut::Surface(surface)
+                if self.right_panel.layout() != right_panel::Layout::Closed
+                    && self.right_panel.active().is_none()
+                    && self.right_panel_availability(state).allows(surface) =>
+            {
+                return Some(Message::RightPanel(right_panel::Message::Open(surface)));
+            }
+            Shortcut::Surface(_) => return None,
             Shortcut::ModelPicker | Shortcut::ModelPickerJump(_) | Shortcut::ModelPickerStep(_) => {
                 if self.picker.is_some() {
                     return None;
@@ -322,7 +357,11 @@ impl Workbench {
                         .workspace
                         .threads
                         .values()
-                        .filter(|thread| thread.project_id == project.id && thread.id != leaving)
+                        .filter(|thread| {
+                            !thread.is_side_chat()
+                                && thread.project_id == project.id
+                                && thread.id != leaving
+                        })
                         .filter(|thread| {
                             matches!(
                                 thread.section(now, settings.preferences.auto_settle_threads),
@@ -345,6 +384,11 @@ impl Workbench {
             Message::Transcript(message) => {
                 self.transcript.update(message).map(Message::Transcript)
             }
+            Message::Details(details::Message::OpenDiff) => self.update_right_panel(
+                right_panel::Message::Open(Surface::Diff),
+                state,
+                settings.preferences.appearance,
+            ),
             Message::Details(message) => self
                 .details
                 .update(
@@ -353,6 +397,9 @@ impl Workbench {
                     state.session.as_ref(),
                 )
                 .map(Message::Details),
+            Message::RightPanel(message) => {
+                self.update_right_panel(message, state, settings.preferences.appearance)
+            }
             Message::Terminal(message) => {
                 if matches!(message, terminal::Message::Toggle) && self.picker.is_some() {
                     return Action::Task(Task::none());
@@ -360,13 +407,27 @@ impl Workbench {
                 if matches!(message, terminal::Message::Toggle) {
                     self.composer.close_picker();
                 }
-                self.terminal
+                let previous_dock = self.terminal.dock();
+                let task = self
+                    .terminal
                     .update(
                         message,
                         state.session.as_ref(),
                         settings.preferences.appearance,
                     )
-                    .map(Message::Terminal)
+                    .map(Message::Terminal);
+                if previous_dock == Some(terminal::Dock::Right)
+                    && self.terminal.dock() != Some(terminal::Dock::Right)
+                {
+                    let (panel, _) = self.right_panel.close(
+                        Surface::Terminal,
+                        state.session.as_ref(),
+                        &state.workspace,
+                    );
+                    Task::batch([task, panel.map(Message::RightPanel)])
+                } else {
+                    task
+                }
             }
             Message::Titlebar(message) => return Action::Titlebar(message),
             Message::ProjectOpened { path, result } if self.requested.as_ref() == Some(&path) => {
@@ -378,7 +439,8 @@ impl Workbench {
                             .threads
                             .values()
                             .filter(|thread| {
-                                thread.project_id == project.id
+                                !thread.is_side_chat()
+                                    && thread.project_id == project.id
                                     && !matches!(
                                         thread.section(now, false),
                                         ThreadSection::Archived | ThreadSection::Snoozed
@@ -462,6 +524,40 @@ impl Workbench {
         self.composer.show_error(error);
     }
 
+    fn update_right_panel(
+        &mut self,
+        message: right_panel::Message,
+        state: &Backend,
+        appearance: Appearance,
+    ) -> Task<Message> {
+        if matches!(
+            message,
+            right_panel::Message::Open(_) | right_panel::Message::Select(_)
+        ) {
+            self.composer.close_picker();
+        }
+        let (panel, terminal) =
+            self.right_panel
+                .update(message, state.session.as_ref(), &state.workspace);
+        let dock = self.terminal.dock();
+        let right = Some(terminal::Dock::Right);
+        let action = match terminal {
+            Some(right_panel::TerminalAction::Show) if dock != right => {
+                Some(terminal::Message::OpenRight)
+            }
+            Some(right_panel::TerminalAction::Hide) if dock == right => {
+                Some(terminal::Message::Hide)
+            }
+            _ => None,
+        };
+        let terminal = action.map_or_else(Task::none, |message| {
+            self.terminal
+                .update(message, state.session.as_ref(), appearance)
+                .map(Message::Terminal)
+        });
+        Task::batch([panel.map(Message::RightPanel), terminal])
+    }
+
     fn update_composer(
         &mut self,
         message: composer::Message,
@@ -505,53 +601,99 @@ impl Workbench {
             .thread
             .as_ref()
             .and_then(|id| state.workspace.threads.get(id));
-        let show_details = self.details.visible(preferences.show_details);
-        let sidebar = self
-            .sidebar
-            .view(
-                sidebar::View {
-                    workspace: &state.workspace,
-                    project: project.map(|project| project.id.as_str()),
-                    thread: self.thread.as_deref(),
-                    group_threads: preferences.group_threads,
-                    project_order: preferences.project_order,
-                    working_section: preferences.working_section,
-                    environment: state.session.as_ref().map(|session| session.environment()),
-                    auto_settle: preferences.auto_settle_threads,
-                    branches: &self.thread_actions.branches,
-                    regenerating: &self.thread_actions.regenerating,
-                },
-                cs,
-            )
-            .map(Message::Sidebar);
-        let header = self.header(
-            project,
-            thread,
-            show_details,
-            preferences.appearance,
-            maximized,
-        );
-        let body = if let Some(picker) = &self.picker {
-            picker.view(cs).map(Message::Picker)
-        } else if project.is_some() {
-            self.conversation(
-                state,
-                settings,
-                thread,
-                show_details,
-                width - self.sidebar.width(),
+        let sidebar_width = self.sidebar.width();
+        let layout = self.right_panel.layout();
+        let surfaces = self.right_panel_availability(state);
+        let (ratio, lower, upper) = self.right_panel.split(width, sidebar_width);
+        let workspace_width = if layout == right_panel::Layout::Split {
+            width * ratio
+        } else {
+            width
+        };
+        let conversation_width = workspace_width - sidebar_width;
+        let details_fit = layout == right_panel::Layout::Closed
+            || conversation_width
+                >= details::WIDTH + DETAILS_INSET + DETAILS_GAP + 220.0 + CONTENT_GUTTER;
+        let show_details = (details_fit && self.current_path().is_some())
+            .then(|| self.details.visible(preferences.show_details));
+        let (header, body): (Element<'a, Message>, Element<'a, Message>) = if layout
+            == right_panel::Layout::Expanded
+        {
+            (
+                self.right_header(maximized, surfaces),
+                self.with_bottom_terminal(
+                    self.right_surface(state, surfaces, preferences.appearance),
+                    preferences.appearance,
+                ),
             )
         } else {
-            self.empty(state, cs)
+            let sidebar = self
+                .sidebar
+                .view(
+                    sidebar::View {
+                        workspace: &state.workspace,
+                        project: project.map(|project| project.id.as_str()),
+                        thread: self.thread.as_deref(),
+                        group_threads: preferences.group_threads,
+                        project_order: preferences.project_order,
+                        working_section: preferences.working_section,
+                        environment: state.session.as_ref().map(|session| session.environment()),
+                        auto_settle: preferences.auto_settle_threads,
+                        branches: &self.thread_actions.branches,
+                        regenerating: &self.thread_actions.regenerating,
+                    },
+                    cs,
+                )
+                .map(Message::Sidebar);
+            let header = self.header(
+                project,
+                thread,
+                show_details,
+                preferences.appearance,
+                maximized,
+            );
+            let body = if let Some(picker) = &self.picker {
+                picker.view(cs).map(Message::Picker)
+            } else if project.is_some() {
+                self.conversation(
+                    state,
+                    settings,
+                    thread,
+                    show_details.unwrap_or(false),
+                    conversation_width,
+                )
+            } else {
+                self.empty(state, cs)
+            };
+            let left = column![
+                self.thread_actions
+                    .error(cs)
+                    .map(|notice| notice.map(Message::ThreadActions)),
+                row![sidebar, body].width(Fill).height(Fill),
+            ]
+            .height(Fill)
+            .width(Fill);
+            if layout == right_panel::Layout::Split {
+                let header = row![
+                    container(header).width(workspace_width),
+                    self.right_header(maximized, surfaces),
+                ]
+                .width(Fill);
+                let body = resizable(
+                    left,
+                    self.right_surface(state, surfaces, preferences.appearance),
+                )
+                .axis(Axis::Horizontal)
+                .ratio(ratio)
+                .limits(lower, upper)
+                .grip(true)
+                .on_resize(|ratio| Message::RightPanel(right_panel::Message::Resize(ratio)));
+                (header.into(), body.into())
+            } else {
+                (header, left.into())
+            }
         };
-        let content = column![
-            header,
-            self.thread_actions
-                .error(cs)
-                .map(|notice| notice.map(Message::ThreadActions)),
-            row![sidebar, body].width(Fill).height(Fill),
-        ]
-        .height(Fill);
+        let content = column![header, body].width(Fill).height(Fill);
         let mut layers = Stack::new().push(content);
         if !maximized {
             layers = layers.push(titlebar::resize_border().map(Message::Titlebar));
@@ -563,7 +705,7 @@ impl Workbench {
         &'a self,
         project: Option<&'a Project>,
         thread: Option<&'a Thread>,
-        show_details: bool,
+        show_details: Option<bool>,
         appearance: Appearance,
         maximized: bool,
     ) -> Element<'a, Message> {
@@ -583,7 +725,10 @@ impl Workbench {
             .map(|name| name.to_string_lossy().into_owned());
         let project_name = project.map(|project| project.title.clone()).or(path_name);
         let mut trail = breadcrumb().separator(lucide::SLASH);
-        if let Some(project_name) = project_name {
+        let compact_trail = self.right_panel.layout() == right_panel::Layout::Split
+            && show_details.is_none()
+            && thread.is_some();
+        if let Some(project_name) = project_name.filter(|_| !compact_trail) {
             trail = trail.item(
                 row![
                     style::project_icon(&project_name),
@@ -607,47 +752,153 @@ impl Workbench {
             Message::Titlebar,
         );
         let mut panels = row![].spacing(4).align_y(Center);
-        if self.current_path().is_some() {
+        if let Some(show_details) = show_details {
             let (label, variant) = if show_details {
                 ("Hide thread details (Ctrl+Shift+B)", ButtonStyle::Selected)
             } else {
                 ("Show thread details (Ctrl+Shift+B)", ButtonStyle::Quiet)
             };
-            let (terminal_label, terminal_style) = if self.terminal.visible() {
-                ("Hide terminal (Ctrl+J)", ButtonStyle::Selected)
-            } else {
-                ("Show terminal (Ctrl+J)", ButtonStyle::Quiet)
-            };
+            panels = panels.push(titlebar::panel_button(
+                lucide::SQUARE_MENU,
+                label,
+                variant,
+                Some(Message::Details(details::Message::Toggle)),
+            ));
+        }
+        let window_controls = self.right_panel.layout() == right_panel::Layout::Closed;
+        if window_controls {
             panels = panels
-                .push(titlebar::panel_button(
-                    lucide::SQUARE_MENU,
-                    label,
-                    variant,
-                    Some(Message::Details(details::Message::Toggle)),
-                ))
-                .push(titlebar::panel_button(
-                    lucide::PANEL_BOTTOM,
-                    terminal_label,
-                    terminal_style,
-                    (project.is_some() && self.picker.is_none())
-                        .then_some(Message::Terminal(terminal::Message::Toggle)),
-                ))
-                .push(titlebar::panel_button(
-                    lucide::PANEL_RIGHT,
-                    "Preview panel unavailable",
-                    ButtonStyle::Quiet,
-                    None,
-                ));
+                .push(self.terminal_toggle())
+                .push(self.right_panel_toggle());
         }
         row![
             brand,
             trail,
             panels.padding([0, 10]),
+            window_controls.then(|| titlebar::window_buttons(maximized).map(Message::Titlebar)),
+        ]
+        .align_y(Center)
+        .height(titlebar::HEIGHT)
+        .width(Fill)
+        .into()
+    }
+
+    fn terminal_available(&self) -> bool {
+        self.picker.is_none() && self.terminal.available()
+    }
+
+    fn right_panel_availability(&self, state: &Backend) -> right_panel::Availability {
+        let workspace_ready =
+            self.picker.is_none() && self.project.is_some() && state.session.is_some();
+        let side_chat = self
+            .thread
+            .as_deref()
+            .and_then(|id| state.workspace.threads.get(id))
+            .is_some_and(|thread| {
+                !thread.is_side_chat()
+                    && state.providers.as_ref().is_some_and(|catalog| {
+                        catalog.available && catalog.instance_id == thread.model.instance_id
+                    })
+            });
+        right_panel::Availability {
+            terminal: self.terminal_available(),
+            files: workspace_ready,
+            git: workspace_ready && self.right_panel.git_available(),
+            side_chat: workspace_ready && side_chat,
+        }
+    }
+
+    fn terminal_toggle(&self) -> Element<'static, Message> {
+        let (label, style) = if self.terminal.dock() == Some(terminal::Dock::Bottom) {
+            ("Hide terminal (Ctrl+J)", ButtonStyle::Selected)
+        } else {
+            ("Show bottom terminal (Ctrl+J)", ButtonStyle::Quiet)
+        };
+        titlebar::panel_button(
+            lucide::PANEL_BOTTOM,
+            label,
+            style,
+            self.terminal_available()
+                .then_some(Message::Terminal(terminal::Message::Toggle)),
+        )
+    }
+
+    fn right_panel_toggle(&self) -> Element<'static, Message> {
+        let (label, style) = if self.right_panel.layout() == right_panel::Layout::Closed {
+            ("Show right panel", ButtonStyle::Quiet)
+        } else {
+            ("Hide right panel", ButtonStyle::Selected)
+        };
+        titlebar::panel_button(
+            lucide::PANEL_RIGHT,
+            label,
+            style,
+            Some(Message::RightPanel(right_panel::Message::Toggle)),
+        )
+    }
+
+    fn right_header(
+        &self,
+        maximized: bool,
+        available: right_panel::Availability,
+    ) -> Element<'static, Message> {
+        let expanded = self.right_panel.layout() == right_panel::Layout::Expanded;
+        let (expand_icon, expand_label) = if expanded {
+            (lucide::MINIMIZE_2, "Restore split view")
+        } else {
+            (lucide::MAXIMIZE_2, "Expand right panel")
+        };
+        let panels = row![
+            titlebar::panel_button(
+                expand_icon,
+                expand_label,
+                ButtonStyle::Quiet,
+                Some(Message::RightPanel(right_panel::Message::Expand)),
+            ),
+            self.terminal_toggle(),
+            self.right_panel_toggle(),
+        ]
+        .align_y(Center)
+        .spacing(4)
+        .padding([0, 10]);
+        let filler =
+            titlebar::drag_region(Space::new().width(Fill).height(Fill), Message::Titlebar);
+        row![
+            container(right_panel::add_button(available).map(Message::RightPanel)).padding([0, 4]),
+            filler,
+            panels,
             titlebar::window_buttons(maximized).map(Message::Titlebar),
         ]
         .align_y(Center)
         .height(titlebar::HEIGHT)
         .width(Fill)
+        .into()
+    }
+
+    fn right_surface<'a>(
+        &'a self,
+        state: &'a Backend,
+        available: right_panel::Availability,
+        appearance: Appearance,
+    ) -> Element<'a, Message> {
+        let colors = appearance.colors();
+        let active = if self.right_panel.active() == Some(Surface::Terminal)
+            && self.terminal.dock() == Some(terminal::Dock::Right)
+        {
+            self.terminal.view(appearance).map(Message::Terminal)
+        } else {
+            self.right_panel
+                .view(&state.workspace, available, colors)
+                .map(Message::RightPanel)
+        };
+        column![
+            self.right_panel
+                .tabs(colors)
+                .map(|tabs| tabs.map(Message::RightPanel)),
+            container(active).width(Fill).height(Fill),
+        ]
+        .width(Fill)
+        .height(Fill)
         .into()
     }
 
@@ -719,12 +970,18 @@ impl Workbench {
         } else {
             chat.into()
         };
-        if self.terminal.visible() {
+        self.with_bottom_terminal(conversation, preferences.appearance)
+    }
+
+    fn with_bottom_terminal<'a>(
+        &'a self,
+        content: Element<'a, Message>,
+        appearance: Appearance,
+    ) -> Element<'a, Message> {
+        if self.terminal.dock() == Some(terminal::Dock::Bottom) {
             resizable(
-                conversation,
-                self.terminal
-                    .view(preferences.appearance)
-                    .map(Message::Terminal),
+                content,
+                self.terminal.view(appearance).map(Message::Terminal),
             )
             .axis(Axis::Vertical)
             .ratio(self.terminal.split())
@@ -733,7 +990,7 @@ impl Workbench {
             .on_resize(|ratio| Message::Terminal(terminal::Message::Split(ratio)))
             .into()
         } else {
-            conversation
+            content
         }
     }
 

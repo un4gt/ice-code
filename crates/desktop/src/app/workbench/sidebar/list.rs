@@ -55,6 +55,9 @@ impl Sidebar {
             .and_then(|id| view.workspace.projects.get(id));
         let mut entries: [Vec<Entry<'a>>; 5] = std::array::from_fn(|_| Vec::new());
         for thread in view.workspace.threads.values() {
+            if thread.is_side_chat() {
+                continue;
+            }
             let Some(project) = view.workspace.projects.get(&thread.project_id) else {
                 continue;
             };
@@ -270,7 +273,12 @@ fn ordered_projects<'a>(view: &View<'a>, now: OffsetDateTime) -> Vec<&'a Project
         ProjectOrder::Name => projects.sort_by_cached_key(|project| project.title.to_lowercase()),
         ProjectOrder::RecentActivity => {
             let mut activity = BTreeMap::<&str, OffsetDateTime>::new();
-            for thread in view.workspace.threads.values() {
+            for thread in view
+                .workspace
+                .threads
+                .values()
+                .filter(|thread| !thread.is_side_chat())
+            {
                 let recent = thread.activity_at(now);
                 let last = activity.entry(&thread.project_id).or_insert(recent);
                 *last = (*last).max(recent);

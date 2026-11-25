@@ -27,6 +27,7 @@ use t3coder_server::local::ProviderCatalog;
 use super::{
     style::{self, Appearance, ButtonStyle, Colors},
     windows::Shortcut,
+    workbench::SavedPanel,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -123,6 +124,7 @@ pub(super) struct Settings {
     pub preferences: Preferences,
     pub favorite_models: Vec<ModelSelection>,
     pub title_model: Option<String>,
+    right_panel_tabs: Vec<SavedPanel>,
     page: Page,
     file: PathBuf,
     error: Option<String>,
@@ -135,6 +137,7 @@ struct SavedSettings {
     preferences: Preferences,
     favorite_models: Vec<ModelSelection>,
     title_model: Option<String>,
+    right_panel_tabs: Vec<SavedPanel>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -168,6 +171,7 @@ impl Settings {
             preferences: saved.preferences,
             favorite_models: saved.favorite_models,
             title_model: saved.title_model,
+            right_panel_tabs: saved.right_panel_tabs,
             page: Page::General,
             file,
             error,
@@ -183,6 +187,18 @@ impl Settings {
         }
         self.save_with_favorites(&favorites)?;
         self.favorite_models = favorites;
+        Ok(())
+    }
+
+    pub(super) fn right_panel_tabs(&self) -> Vec<SavedPanel> {
+        self.right_panel_tabs.clone()
+    }
+
+    pub(super) fn save_right_panel_tabs(&mut self, tabs: Vec<SavedPanel>) -> io::Result<()> {
+        if self.right_panel_tabs != tabs {
+            self.right_panel_tabs = tabs;
+            self.save()?;
+        }
         Ok(())
     }
 
@@ -227,6 +243,8 @@ impl Settings {
             favorite_models: &'a [ModelSelection],
             #[serde(skip_serializing_if = "Option::is_none")]
             title_model: Option<&'a str>,
+            #[serde(skip_serializing_if = "<[SavedPanel]>::is_empty")]
+            right_panel_tabs: &'a [SavedPanel],
         }
 
         let directory = self.file.parent().expect("settings directory");
@@ -238,6 +256,7 @@ impl Settings {
                 preferences: self.preferences,
                 favorite_models: favorites,
                 title_model: self.title_model.as_deref(),
+                right_panel_tabs: &self.right_panel_tabs,
             },
         )?;
         file.as_file().sync_all()?;

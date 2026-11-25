@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+mod side_chat;
 mod subagents;
 mod threads;
 
+pub use side_chat::SideChat;
 pub use subagents::{Subagent, SubagentStatus, record_subagents};
 pub use threads::{ThreadMetadata, ThreadMutation, ThreadSection};
 
@@ -104,6 +106,8 @@ pub struct Thread {
     pub branch: Option<String>,
     #[serde(default)]
     pub title_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat: Option<SideChat>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -235,7 +239,7 @@ impl Workspace {
             ));
         }
         if let Some(thread) = self.threads.get(&id) {
-            return if thread.project_id == project_id {
+            return if thread.project_id == project_id && !thread.is_side_chat() {
                 Ok(())
             } else {
                 Err(io::Error::new(
@@ -260,6 +264,7 @@ impl Workspace {
                 metadata: ThreadMetadata::default(),
                 branch: None,
                 title_revision: 0,
+                side_chat: None,
             },
         );
         Ok(())

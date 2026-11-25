@@ -102,7 +102,12 @@ fn thread_shell(thread: &Thread) -> Value {
 
 pub(super) fn shell(workspace: &Workspace) -> Value {
     let projects: Vec<_> = workspace.projects.values().map(project).collect();
-    let threads: Vec<_> = workspace.threads.values().map(thread_shell).collect();
+    let threads: Vec<_> = workspace
+        .threads
+        .values()
+        .filter(|thread| !thread.is_side_chat())
+        .map(thread_shell)
+        .collect();
     json!({
         "schemaVersion": 1, "snapshotSequence": workspace.sequence,
         "projects": projects, "threads": threads, "archivedThreads": [],

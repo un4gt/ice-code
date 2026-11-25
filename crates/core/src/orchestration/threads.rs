@@ -111,13 +111,19 @@ impl Workspace {
             }
             ThreadMutation::Archive(false) => thread.metadata.archived_at = None,
             ThreadMutation::Delete => {
-                if thread.has_active_run() {
+                if thread.has_active_run()
+                    || self
+                        .threads
+                        .values()
+                        .any(|child| child.is_side_chat_of(id) && child.has_active_run())
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "Stop the active run before deleting the thread",
                     ));
                 }
-                self.threads.remove(id);
+                self.threads
+                    .retain(|key, thread| key != id && !thread.is_side_chat_of(id));
             }
         }
         Ok(())
