@@ -3,7 +3,8 @@
 use std::{io, path::Path};
 
 use futures_util::future::BoxFuture;
-use t3coder_core::orchestration::TokenUsage;
+use serde::{Deserialize, Serialize};
+use t3coder_core::orchestration::{ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
 
 mod codex;
 
@@ -21,6 +22,12 @@ pub trait Provider: Send {
 
     fn interrupt_turn<'a>(&'a mut self, turn: &'a Turn) -> BoxFuture<'a, io::Result<()>>;
 
+    fn respond_to_approval<'a>(
+        &'a mut self,
+        id: &'a RequestId,
+        approved: bool,
+    ) -> BoxFuture<'a, io::Result<()>>;
+
     /// Read the next event in arrival order. A caller can cancel the wait
     /// before interrupting an active turn.
     fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>>;
@@ -31,8 +38,15 @@ pub struct TurnRequest<'a> {
     pub thread_id: &'a str,
     pub text: &'a str,
     pub model: Option<&'a str>,
-    /// Apply the workspace-write policy when the caller supplies a project directory.
     pub workspace: Option<&'a Path>,
+    pub options: &'a TurnOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(untagged)]
+pub enum RequestId {
+    Number(i64),
+    String(String),
 }
 
 #[derive(Debug)]
@@ -70,6 +84,17 @@ pub enum ProviderEvent {
         total: TokenUsage,
         last: TokenUsage,
     },
+    Subagents {
+        parent: String,
+        agents: Vec<Subagent>,
+        discover: bool,
+    },
+    ApprovalRequested {
+        turn: Turn,
+        id: RequestId,
+        prompt: ApprovalPrompt,
+    },
+    ApprovalResolved(RequestId),
     TurnFinished {
         turn: Turn,
         status: TurnStatus,

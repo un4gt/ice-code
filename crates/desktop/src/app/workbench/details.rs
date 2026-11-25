@@ -1,50 +1,53 @@
-use std::{
-    io,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{path::PathBuf, time::Duration};
 
 use iced::{
-    Center, Element, Fill, Task, clipboard,
-    widget::{Space, column, container, row, scrollable, text},
+    Center, Element, Fill, Subscription, Task, clipboard,
+    widget::{Space, column, container, mouse_area, row, text},
 };
-use t3coder_core::orchestration::{RunStatus, Thread};
+use shadcn_iced::{
+    card::{Size as CardSize, card},
+    icon::lucide,
+    primitive::Side,
+    scroll_area::scroll_area,
+    separator::separator,
+    tooltip,
+};
+use t3coder_core::{
+    environment::EnvironmentIdentity,
+    orchestration::{Project, Thread},
+};
+use t3coder_server::local::Session;
 
 use crate::app::{
     backend,
-    style::{self, ButtonStyle, Colors, Icon},
+    style::{self, ButtonStyle, Colors},
 };
 
+mod agents;
+mod editors;
 mod repository;
 
-use repository::Repository;
-
-pub(super) const WIDTH: f32 = 280.0;
+pub(super) const WIDTH: f32 = 292.0;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Toggle,
-    OpenFolder(PathBuf),
-    OpenEditor(PathBuf),
-    Copy(PathBuf),
-    Opened(Result<(), String>),
-    ToggleChanges,
-    Refresh,
-    Inspected {
-        request: u64,
-        result: Result<Option<Repository>, String>,
-    },
+    OpenFolder,
+    CopyPath,
+    FolderOpened(PathBuf, Result<(), String>),
+    Editors(editors::Message),
+    Repository(repository::Message),
+    Agents(agents::Message),
 }
 
 #[derive(Default)]
 pub(super) struct Details {
     visible: Option<bool>,
     path: Option<PathBuf>,
-    completed_at: Option<String>,
-    repository: Option<Repository>,
-    changes: bool,
-    request: u64,
-    error: Option<String>,
+    folder_error: Option<String>,
+    editors: editors::Pane,
+    repository: repository::Pane,
+    agents: agents::Pane,
 }
 
 impl Details {
@@ -57,241 +60,203 @@ impl Details {
     }
 
     pub(super) fn branch(&self) -> Option<&str> {
-        self.repository.as_ref().map(|repo| repo.branch.as_str())
+        self.repository.branch()
     }
 
-    pub(super) fn sync(&mut self, path: Option<&Path>, thread: Option<&Thread>) -> Task<Message> {
-        let completion = thread
-            .and_then(|thread| thread.runs.last())
-            .and_then(|run| run.completed_at.as_deref());
-        if self.path.as_deref() != path {
-            self.path = path.map(Path::to_owned);
-            self.completed_at = completion.map(str::to_owned);
-            self.repository = None;
-            self.changes = false;
-            self.error = None;
-            return self.inspect();
+    pub(super) fn subscription(&self, default_visibility: bool) -> Subscription<Message> {
+        if self.path.is_some() && self.visible(default_visibility) {
+            iced::time::every(Duration::from_secs(8))
+                .map(|_| Message::Repository(repository::Message::Refresh))
+        } else {
+            Subscription::none()
         }
-        if completion.is_some() && self.completed_at.as_deref() != completion {
-            self.completed_at = completion.map(str::to_owned);
-            return self.inspect();
-        }
-        Task::none()
     }
 
-    fn inspect(&mut self) -> Task<Message> {
-        self.request += 1;
-        let Some(path) = self.path.clone() else {
-            return Task::none();
+    pub(super) fn sync(
+        &mut self,
+        project: Option<&Project>,
+        thread: Option<&Thread>,
+        session: Option<&Session>,
+    ) -> Task<Message> {
+        let next = project.map(|project| project.root.as_path());
+        if self.path.as_deref() != next {
+            self.path = next.map(ToOwned::to_owned);
+            self.folder_error = None;
+            self.editors.clear_error();
+        }
+        self.agents.sync(thread);
+        let git = self
+            .repository
+            .sync(project.map(|project| project.id.as_str()), thread, session)
+            .map(Message::Repository);
+        let editors = if project.is_some() {
+            self.editors.discover().map(Message::Editors)
+        } else {
+            Task::none()
         };
-        let request = self.request;
-        Task::perform(
-            backend::blocking(move || Repository::read(&path)),
-            move |result| Message::Inspected { request, result },
-        )
+        Task::batch([git, editors])
     }
 
-    pub(super) fn update(&mut self, message: Message, default_visibility: bool) -> Task<Message> {
+    pub(super) fn update(
+        &mut self,
+        message: Message,
+        default_visibility: bool,
+        session: Option<&Session>,
+    ) -> Task<Message> {
         match message {
-            Message::Toggle => self.visible = Some(!self.visible(default_visibility)),
-            Message::OpenFolder(path) => {
-                return Task::perform(
-                    backend::blocking(move || open::that_detached(path)),
-                    Message::Opened,
-                );
-            }
-            Message::OpenEditor(path) => {
-                return Task::perform(
-                    backend::blocking(move || open_editor(&path)),
-                    Message::Opened,
-                );
-            }
-            Message::Copy(path) => return clipboard::write(path.to_string_lossy().into_owned()),
-            Message::Opened(result) => self.error = result.err(),
-            Message::ToggleChanges => self.changes = !self.changes,
-            Message::Refresh => return self.inspect(),
-            Message::Inspected { request, result } if request == self.request => match result {
-                Ok(repository) => {
-                    self.repository = repository;
-                    self.error = None;
+            Message::Toggle => {
+                let visible = !self.visible(default_visibility);
+                self.visible = Some(visible);
+                if visible {
+                    return self.repository.refresh(session).map(Message::Repository);
                 }
-                Err(error) => self.error = Some(error),
-            },
-            Message::Inspected { .. } => {}
+            }
+            Message::OpenFolder => {
+                if let Some(path) = &self.path {
+                    let opened = path.clone();
+                    let task = path.clone();
+                    return Task::perform(
+                        backend::blocking(move || open::that_detached(task)),
+                        move |result| Message::FolderOpened(opened, result),
+                    );
+                }
+            }
+            Message::CopyPath => {
+                if let Some(path) = &self.path {
+                    return clipboard::write(path.to_string_lossy().into_owned());
+                }
+            }
+            Message::FolderOpened(path, result) if self.path.as_ref() == Some(&path) => {
+                self.folder_error = result.err()
+            }
+            Message::FolderOpened(..) => {}
+            Message::Editors(message) => {
+                return self
+                    .editors
+                    .update(message, self.path.as_deref())
+                    .map(Message::Editors);
+            }
+            Message::Repository(message) => {
+                return self
+                    .repository
+                    .update(message, session)
+                    .map(Message::Repository);
+            }
+            Message::Agents(message) => {
+                return self.agents.update(message, session).map(Message::Agents);
+            }
         }
         Task::none()
     }
 
     pub(super) fn view<'a>(
         &'a self,
-        path: &'a Path,
-        name: &'a str,
+        environment: Option<&'a EnvironmentIdentity>,
         thread: Option<&'a Thread>,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let header = row![
-            Icon::Monitor.view(cs.muted, 15),
-            text(name).size(14),
-            Space::new().width(Fill),
-            style::icon_button(
-                Icon::Folder,
-                "Open in file manager",
-                cs,
-                ButtonStyle::Quiet,
-                Some(Message::OpenFolder(path.to_owned()))
-            ),
-        ]
-        .align_y(Center)
-        .spacing(8)
-        .padding([3, 9]);
-        let path_row = row![
+        let Some(path) = self.path.as_deref() else {
+            return Space::new().into();
+        };
+        let folder = style::icon_control(
+            lucide::FOLDER,
+            ButtonStyle::Quiet,
+            Some(Message::OpenFolder),
+        );
+        let location = container(
             text(path.to_string_lossy().into_owned())
-                .size(11)
-                .color(cs.muted)
-                .width(Fill),
-            style::icon_button(
-                Icon::Copy,
-                "Copy workspace path",
-                cs,
-                ButtonStyle::Quiet,
-                Some(Message::Copy(path.to_owned()))
-            ),
-        ]
-        .align_y(Center)
-        .spacing(4)
-        .padding([0, 9]);
-        let mut body = column![
-            header,
-            path_row,
-            container(
-                style::control_with(
-                    row![
-                        Icon::Code.view(cs.accent, 15),
-                        text("Open in VS Code").size(14)
-                    ]
-                    .align_y(Center)
-                    .spacing(8),
-                    cs,
-                    ButtonStyle::Plain,
-                )
-                .width(Fill)
-                .padding([6, 9])
-                .on_press(Message::OpenEditor(path.to_owned()))
-            )
-            .padding([0, 6]),
-        ]
-        .width(Fill);
-        if let Some(repository) = &self.repository {
-            body = body
-                .push(style::divider(cs))
-                .push(self.git_summary(repository, cs));
-        }
-        if let Some(thread) = thread {
-            let state = match thread.runs.last().map(|run| run.status) {
-                Some(RunStatus::Starting | RunStatus::Running) => "Working",
-                Some(RunStatus::Completed) => "Completed",
-                Some(RunStatus::Interrupted) => "Stopped",
-                Some(RunStatus::Failed) => "Failed",
-                None => "Ready",
-            };
-            body = body.push(style::divider(cs)).push(
-                row![
-                    Icon::Agent.view(cs.muted, 15),
-                    text(format!("Codex · {}", thread.model.model))
-                        .size(12)
-                        .width(Fill),
-                    text(state).size(11).color(cs.muted),
-                ]
-                .align_y(Center)
-                .spacing(7)
-                .padding([9, 12]),
-            );
-        }
-        if let Some(error) = &self.error {
-            body = body.push(container(text(error).size(12).color(cs.danger)).padding([5, 9]));
-        }
-        style::surface(body, cs.surface, Some(cs.line), 15.0)
-            .clip(true)
-            .width(WIDTH)
-            .into()
-    }
-
-    fn git_summary<'a>(&'a self, repo: &'a Repository, cs: Colors) -> Element<'a, Message> {
-        let branch = row![
-            Icon::Branch.view(cs.muted, 15),
-            text(&repo.branch).size(14),
-            Space::new().width(Fill),
-            style::icon_button(
-                Icon::Refresh,
-                "Refresh Git status",
-                cs,
-                ButtonStyle::Quiet,
-                Some(Message::Refresh)
-            ),
+                .size(12)
+                .wrapping(iced::widget::text::Wrapping::Glyph),
+        )
+        .max_width(WIDTH - 20.0)
+        .max_height(330)
+        .clip(true);
+        let folder = tooltip::custom(
+            mouse_area(folder).on_right_press(Message::CopyPath),
+            location,
+        )
+        .side(Side::Left);
+        let name = environment.map_or("Local environment", |identity| identity.name.as_str());
+        let header = row![
+            lucide::MONITOR.sized(15).color(cs.muted),
+            label(name, 26),
+            folder,
         ]
         .align_y(Center)
         .spacing(8)
         .padding([0, 8]);
-        let indicator = if self.changes { Icon::Up } else { Icon::Down };
-        let changes = row![
-            Icon::Changes.view(cs.muted, 15),
-            text(if repo.changes.is_empty() {
-                "Working tree clean".to_owned()
-            } else {
-                format!("Changes · {}", repo.changes.len())
-            })
-            .size(13),
-            Space::new().width(Fill),
-            text(format!("+{}", repo.added)).size(11).color(cs.success),
-            text(format!("−{}", repo.removed)).size(11).color(cs.danger),
-            indicator.view(cs.muted, 11),
+        let workspace = column![
+            header,
+            self.editors.view(cs).map(Message::Editors),
+            placeholder(lucide::PLUS, "Add project script", cs),
+            self.folder_error
+                .as_deref()
+                .map(|error| error_text(error, cs)),
         ]
-        .align_y(Center)
-        .spacing(5);
-        let mut section = column![
-            branch,
-            style::control_with(changes, cs, ButtonStyle::Plain)
-                .width(Fill)
-                .on_press_maybe((!repo.changes.is_empty()).then_some(Message::ToggleChanges)),
-        ];
-        if self.changes {
-            let entries = column(repo.changes.iter().map(|change| {
-                row![
-                    text(&change.status).size(11).color(cs.accent).width(27),
-                    text(&change.path).size(12).width(Fill),
-                ]
-                .padding([3, 8])
-                .spacing(5)
-                .into()
-            }));
-            section = section
-                .push(scrollable(entries).height((repo.changes.len() as f32 * 22.0).min(147.0)));
-        }
-        section.padding([3, 5]).into()
+        .padding([6, 7]);
+        let body = column![
+            workspace,
+            separator(),
+            self.repository.view(cs).map(Message::Repository),
+            separator(),
+            self.agents.view(thread, cs).map(Message::Agents),
+        ]
+        .width(Fill);
+        card()
+            .size(CardSize::Sm)
+            .content(scroll_area(body).width(Fill))
+            .content_padding(0)
+            .width(WIDTH)
+            .into()
     }
 }
 
-fn open_editor(path: &Path) -> io::Result<()> {
-    #[cfg(target_os = "windows")]
-    let editor = "code.cmd";
-    #[cfg(not(target_os = "windows"))]
-    let editor = "code";
-    let status = match Command::new(editor)
-        .arg("--reuse-window")
-        .arg(path)
-        .status()
-    {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "VS Code's `code` command was not found on this device",
-            ));
-        }
-        result => result?,
-    };
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("VS Code exited with {status}")))
-    }
+fn label<'a, M: 'a>(value: &str, chars: usize) -> Element<'a, M> {
+    container(
+        text(super::sidebar::short(value, chars))
+            .size(14)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .width(Fill)
+    .clip(true)
+    .into()
+}
+
+fn control<'a, M: Clone + 'a>(
+    content: impl Into<Element<'a, M>>,
+) -> shadcn_iced::button::Button<'a, M> {
+    style::control_with(content, ButtonStyle::Plain)
+        .width(Fill)
+        .size(shadcn_iced::button::Size::Sm)
+        .padding_x(8.0)
+}
+
+fn placeholder<'a, M: Clone + 'a>(
+    icon: shadcn_iced::Icon,
+    title: &'static str,
+    cs: Colors,
+) -> Element<'a, M> {
+    row![
+        icon.sized(15).color(cs.muted),
+        text(title).size(14).color(cs.muted)
+    ]
+    .align_y(Center)
+    .spacing(8)
+    .height(28)
+    .padding([0, 8])
+    .width(Fill)
+    .into()
+}
+
+fn error_text<'a, M: 'a>(error: &str, cs: Colors) -> Element<'a, M> {
+    container(
+        text(super::sidebar::short(error, 240))
+            .size(12)
+            .color(cs.danger)
+            .wrapping(iced::widget::text::Wrapping::Glyph),
+    )
+    .padding([3, 8])
+    .width(Fill)
+    .clip(true)
+    .into()
 }

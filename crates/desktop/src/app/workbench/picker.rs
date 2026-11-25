@@ -2,7 +2,12 @@ use std::path::{Path, PathBuf};
 
 use iced::{
     Center, Element, Fill, Task,
-    widget::{Space, column, container, row, scrollable, text, text_input},
+    widget::{Space, column, container, row, text},
+};
+use shadcn_iced::{
+    card::{Size, card},
+    input::input,
+    scroll_area::scroll_area,
 };
 use t3coder_core::workspace::{self, DirectoryListing};
 
@@ -89,27 +94,26 @@ impl Picker {
     }
 
     pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
-        let header = row![
-            text("Open workspace").size(20),
-            Space::new().width(Fill),
-            style::control("Cancel", cs, ButtonStyle::Quiet).on_press(Message::Cancel),
-        ]
-        .align_y(Center);
         let path = row![
-            text_input("Directory path", &self.input)
+            input("Directory path", &self.input)
                 .on_input(Message::Edit)
                 .on_submit(Message::Browse)
-                .padding(9),
-            style::control("Browse", cs, ButtonStyle::Quiet).on_press(Message::Browse),
+                .invalid(self.error.is_some())
+                .width(Fill),
+            style::control("Browse", ButtonStyle::Quiet).on_press(Message::Browse),
         ]
-        .spacing(8);
+        .spacing(8)
+        .align_y(Center);
         let mut list = column![].spacing(3);
         if let Some(listing) = &self.listing {
             if let Some(parent) = listing.parent.parent() {
                 list = list.push(
-                    style::control("↑ Parent folder", cs, ButtonStyle::Quiet)
-                        .width(Fill)
-                        .on_press(Message::Enter(parent.to_owned())),
+                    style::control_with(
+                        text("↑ Parent folder").size(14).width(Fill),
+                        ButtonStyle::Quiet,
+                    )
+                    .width(Fill)
+                    .on_press(Message::Enter(parent.to_owned())),
                 );
             }
             for directory in &listing.directories {
@@ -119,24 +123,27 @@ impl Picker {
                     .to_string_lossy()
                     .into_owned();
                 list = list.push(
-                    style::control(name, cs, ButtonStyle::Quiet)
+                    style::control_with(text(name).size(14).width(Fill), ButtonStyle::Quiet)
                         .width(Fill)
                         .on_press(Message::Enter(directory.clone())),
                 );
             }
         }
-        let mut body = column![header, path].spacing(14);
+        let mut body = column![path].spacing(14);
         if let Some(error) = &self.error {
             body = body.push(text(error).size(13).color(cs.danger));
         }
-        let open = style::control("Use this folder", cs, ButtonStyle::Primary)
-            .on_press_maybe((!self.input.trim().is_empty()).then_some(Message::Open));
-        let body = body
-            .push(scrollable(list).height(Fill))
-            .push(row![Space::new().width(Fill), open]);
-        let panel =
-            style::surface(body.padding(20), cs.background, Some(cs.line), 13.0).max_width(640);
-        container(panel)
+        let open = style::control("Use this folder", ButtonStyle::Primary)
+            .disabled(self.input.trim().is_empty())
+            .on_press(Message::Open);
+        let panel = card()
+            .size(Size::Sm)
+            .title("Open workspace")
+            .action(style::control("Cancel", ButtonStyle::Quiet).on_press(Message::Cancel))
+            .content(body.push(scroll_area(list).height(Fill)))
+            .footer(row![Space::new().width(Fill), open])
+            .width(Fill);
+        container(container(panel).max_width(640))
             .padding(28)
             .center_x(Fill)
             .height(Fill)

@@ -6,12 +6,28 @@ use std::{
 
 use iced::{
     Center, Element, Fill,
-    widget::{Space, column, container, pick_list, row, scrollable, text, toggler},
+    widget::{Space, column, container, row, text},
 };
 use serde::{Deserialize, Serialize};
+use shadcn_iced::{
+    breadcrumb::breadcrumb,
+    card::{Size as CardSize, card},
+    field::{Orientation, field},
+    icon::lucide,
+    kbd::kbd,
+    scroll_area::scroll_area,
+    select::{Size as SelectSize, select},
+    separator::separator,
+    sidebar::{item, sidebar, unlabeled_group},
+    switch::switch,
+};
+use t3coder_core::orchestration::ModelSelection;
 use t3coder_server::local::ProviderCatalog;
 
-use super::style::{self, Appearance, ButtonStyle, Colors, Icon};
+use super::{
+    style::{self, Appearance, ButtonStyle, Colors},
+    windows::Shortcut,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -22,6 +38,7 @@ pub(super) struct Preferences {
     pub group_threads: bool,
     pub project_order: ProjectOrder,
     pub working_section: bool,
+    pub auto_settle_threads: bool,
     pub send_with_enter: bool,
 }
 
@@ -33,6 +50,7 @@ impl Preferences {
         group_threads: false,
         project_order: ProjectOrder::RecentActivity,
         working_section: true,
+        auto_settle_threads: true,
         send_with_enter: true,
     };
 }
@@ -86,8 +104,10 @@ pub(super) enum Message {
     GroupThreads(bool),
     ProjectOrder(ProjectOrder),
     WorkingSection(bool),
+    AutoSettleThreads(bool),
     SendWithEnter(bool),
     Appearance(Appearance),
+    TitleModel(Option<String>),
     RestoreDefaults,
     RefreshProviders,
     Close,
@@ -101,9 +121,32 @@ pub(super) enum Action {
 
 pub(super) struct Settings {
     pub preferences: Preferences,
+    pub favorite_models: Vec<ModelSelection>,
+    pub title_model: Option<String>,
     page: Page,
     file: PathBuf,
     error: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SavedSettings {
+    #[serde(flatten)]
+    preferences: Preferences,
+    favorite_models: Vec<ModelSelection>,
+    title_model: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TitleModelOption {
+    slug: Option<String>,
+    label: String,
+}
+
+impl std::fmt::Display for TitleModelOption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.label)
+    }
 }
 
 impl Settings {
@@ -111,20 +154,36 @@ impl Settings {
         let file = userdata.join("desktop-settings.json");
         let result = File::open(&file)
             .and_then(|file| serde_json::from_reader(file).map_err(io::Error::from));
-        let (preferences, error) = match result {
-            Ok(preferences) => (preferences, None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (Preferences::DEFAULTS, None),
+        let (saved, error) = match result {
+            Ok(saved) => (saved, None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (SavedSettings::default(), None)
+            }
             Err(error) => (
-                Preferences::DEFAULTS,
+                SavedSettings::default(),
                 Some(format!("Could not read desktop settings: {error}")),
             ),
         };
         Self {
-            preferences,
+            preferences: saved.preferences,
+            favorite_models: saved.favorite_models,
+            title_model: saved.title_model,
             page: Page::General,
             file,
             error,
         }
+    }
+
+    pub(super) fn toggle_favorite(&mut self, model: ModelSelection) -> io::Result<()> {
+        let mut favorites = self.favorite_models.clone();
+        if let Some(index) = favorites.iter().position(|favorite| favorite == &model) {
+            favorites.remove(index);
+        } else {
+            favorites.push(model);
+        }
+        self.save_with_favorites(&favorites)?;
+        self.favorite_models = favorites;
+        Ok(())
     }
 
     pub(super) fn update(&mut self, message: Message) -> Action {
@@ -140,9 +199,14 @@ impl Settings {
             Message::GroupThreads(grouped) => self.preferences.group_threads = grouped,
             Message::ProjectOrder(order) => self.preferences.project_order = order,
             Message::WorkingSection(show) => self.preferences.working_section = show,
+            Message::AutoSettleThreads(enabled) => self.preferences.auto_settle_threads = enabled,
             Message::SendWithEnter(enabled) => self.preferences.send_with_enter = enabled,
             Message::Appearance(appearance) => self.preferences.appearance = appearance,
-            Message::RestoreDefaults => self.preferences = Preferences::DEFAULTS,
+            Message::TitleModel(model) => self.title_model = model,
+            Message::RestoreDefaults => {
+                self.preferences = Preferences::DEFAULTS;
+                self.title_model = None;
+            }
         }
         self.error = self
             .save()
@@ -152,10 +216,30 @@ impl Settings {
     }
 
     fn save(&self) -> io::Result<()> {
+        self.save_with_favorites(&self.favorite_models)
+    }
+
+    fn save_with_favorites(&self, favorites: &[ModelSelection]) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct State<'a> {
+            #[serde(flatten)]
+            preferences: Preferences,
+            favorite_models: &'a [ModelSelection],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            title_model: Option<&'a str>,
+        }
+
         let directory = self.file.parent().expect("settings directory");
         std::fs::create_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(file.as_file_mut(), &self.preferences)?;
+        serde_json::to_writer_pretty(
+            file.as_file_mut(),
+            &State {
+                preferences: self.preferences,
+                favorite_models: favorites,
+                title_model: self.title_model.as_deref(),
+            },
+        )?;
         file.as_file().sync_all()?;
         file.persist(&self.file).map_err(|error| error.error)?;
         Ok(())
@@ -166,38 +250,34 @@ impl Settings {
         providers: Option<&'a ProviderCatalog>,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let mut nav = column![text("Settings").size(19)].spacing(8);
+        let mut pages = unlabeled_group();
         for page in [
             Page::General,
             Page::Appearance,
             Page::Keybindings,
             Page::Providers,
         ] {
-            let variant = if page == self.page {
-                ButtonStyle::Selected
-            } else {
-                ButtonStyle::Quiet
-            };
-            nav = nav.push(
-                style::control(page.name(), cs, variant)
-                    .width(Fill)
+            pages = pages.item(
+                item(page.name())
+                    .active(page == self.page)
                     .on_press(Message::Page(page)),
             );
         }
-        let nav = style::surface(nav.padding(16), cs.sidebar, None, 0.0)
-            .width(208)
-            .height(Fill);
+        let nav = sidebar()
+            .header(container(text("Settings").size(19)).padding(8))
+            .group(pages)
+            .width(208.0);
         let header = row![
-            text("Settings").size(14).color(cs.muted),
-            text("/").color(cs.muted),
-            text(self.page.name()).size(15),
+            breadcrumb()
+                .separator(lucide::SLASH)
+                .item(text("Settings").size(14).color(cs.muted))
+                .page(self.page.name()),
             Space::new().width(Fill),
-            style::control("Restore defaults", cs, ButtonStyle::Quiet)
+            style::control("Restore defaults", ButtonStyle::Quiet)
                 .on_press(Message::RestoreDefaults),
             style::icon_button(
-                Icon::Close,
+                lucide::X,
                 "Close Settings",
-                cs,
                 ButtonStyle::Quiet,
                 Some(Message::Close)
             ),
@@ -218,31 +298,34 @@ impl Settings {
                             setting(
                                 "Project grouping",
                                 "Group threads under their workspace.",
-                                toggler(self.preferences.group_threads)
+                                switch(self.preferences.group_threads)
                                     .on_toggle(Message::GroupThreads),
-                                cs,
                             ),
-                            style::divider(cs),
+                            separator(),
                             setting(
                                 "Project order",
                                 "Choose the order of workspaces in the sidebar.",
-                                pick_list(
-                                    [ProjectOrder::RecentActivity, ProjectOrder::Name],
-                                    Some(self.preferences.project_order),
-                                    Message::ProjectOrder
-                                ),
-                                cs,
+                                select(Some(self.preferences.project_order), Message::ProjectOrder)
+                                    .options([ProjectOrder::RecentActivity, ProjectOrder::Name])
+                                    .size(SelectSize::Sm)
+                                    .width(146)
+                                    .align_item_with_trigger(false),
                             ),
-                            style::divider(cs),
+                            separator(),
                             setting(
                                 "Working section",
                                 "Keep active threads together in the recent threads list.",
-                                toggler(self.preferences.working_section)
+                                switch(self.preferences.working_section)
                                     .on_toggle(Message::WorkingSection),
-                                cs,
-                            )
+                            ),
+                            separator(),
+                            setting(
+                                "Automatically settle threads",
+                                "Settle threads after 7 days without activity. Enabled by default.",
+                                switch(self.preferences.auto_settle_threads)
+                                    .on_toggle(Message::AutoSettleThreads),
+                            ),
                         ],
-                        cs,
                     ))
                     .push(group(
                         "Conversation",
@@ -250,28 +333,24 @@ impl Settings {
                             setting(
                                 "Workspace details",
                                 "Show the directory and model beside the conversation.",
-                                toggler(self.preferences.show_details)
+                                switch(self.preferences.show_details)
                                     .on_toggle(Message::ShowDetails),
-                                cs
                             ),
-                            style::divider(cs),
+                            separator(),
                             setting(
                                 "Message timestamps",
                                 "Show the time beside messages in the conversation.",
-                                toggler(self.preferences.show_timestamps)
+                                switch(self.preferences.show_timestamps)
                                     .on_toggle(Message::ShowTimestamps),
-                                cs
                             ),
-                            style::divider(cs),
+                            separator(),
                             setting(
                                 "Send with Enter",
                                 "Use Shift+Enter for a new line. Ctrl+Enter always sends.",
-                                toggler(self.preferences.send_with_enter)
+                                switch(self.preferences.send_with_enter)
                                     .on_toggle(Message::SendWithEnter),
-                                cs,
                             ),
                         ],
-                        cs,
                     ));
             }
             Page::Keybindings => {
@@ -281,6 +360,8 @@ impl Settings {
                     ("Open workspace", "Ctrl+O"),
                     ("Settings", "Ctrl+,"),
                     ("Usage", "Ctrl+Shift+U"),
+                    ("Model picker", Shortcut::MODEL_PICKER_LABEL),
+                    ("Select model in picker", "Ctrl+1–9"),
                     ("Go back", "Alt+Left"),
                     ("Go forward", "Alt+Right"),
                     (
@@ -294,17 +375,13 @@ impl Settings {
                     ("New line", "Shift+Enter"),
                 ];
                 let shortcuts = column(shortcuts.into_iter().map(|(label, key)| {
-                    row![
-                        text(label).size(14).width(Fill),
-                        style::surface(text(key).size(12), cs.surface, Some(cs.line), 5.0)
-                            .padding([4, 7])
-                    ]
-                    .align_y(Center)
-                    .padding([8, 12])
-                    .into()
+                    row![text(label).size(14).width(Fill), kbd(key)]
+                        .align_y(Center)
+                        .padding([8, 12])
+                        .into()
                 }))
                 .spacing(1);
-                body = body.push(group("Desktop shortcuts", shortcuts, cs));
+                body = body.push(group("Desktop shortcuts", shortcuts));
             }
             Page::Appearance => {
                 body = body.push(group(
@@ -312,14 +389,12 @@ impl Settings {
                     setting(
                         "Theme",
                         "Set the colors of this desktop window.",
-                        pick_list(
-                            Appearance::ALL,
-                            Some(self.preferences.appearance),
-                            Message::Appearance,
-                        ),
-                        cs,
+                        select(Some(self.preferences.appearance), Message::Appearance)
+                            .options(Appearance::ALL)
+                            .size(SelectSize::Sm)
+                            .width(146)
+                            .align_item_with_trigger(false),
                     ),
-                    cs,
                 ));
             }
             Page::Providers => {
@@ -333,58 +408,120 @@ impl Settings {
                         .unwrap_or_else(|| "Checking Codex…".into()),
                     None => "Waiting for the local service".into(),
                 };
+                let mut title_models = vec![TitleModelOption {
+                    slug: None,
+                    label: "Follow thread model".into(),
+                }];
+                if let Some(catalog) = providers {
+                    title_models.extend(catalog.models.iter().map(|model| TitleModelOption {
+                        slug: Some(model.slug.clone()),
+                        label: model.name.clone(),
+                    }));
+                }
+                let selected = title_models
+                    .iter()
+                    .find(|option| option.slug == self.title_model)
+                    .cloned()
+                    .or_else(|| {
+                        self.title_model.as_ref().map(|slug| TitleModelOption {
+                            slug: Some(slug.clone()),
+                            label: format!("{slug} (unavailable)"),
+                        })
+                    });
                 body = body.push(group(
-                    "Agents",
-                    setting(
-                        "Codex",
-                        status,
-                        style::control("Refresh", cs, ButtonStyle::Quiet)
-                            .on_press_maybe(providers.map(|_| Message::RefreshProviders)),
-                        cs,
-                    ),
-                    cs,
+                    "Codex",
+                    column![
+                        setting(
+                            "Status",
+                            status,
+                            style::control("Refresh", ButtonStyle::Quiet)
+                                .disabled(providers.is_none())
+                                .on_press(Message::RefreshProviders),
+                        ),
+                        separator(),
+                        setting(
+                            "Thread title model",
+                            "Choose the model Codex uses to generate thread titles.",
+                            select(selected, |option: TitleModelOption| {
+                                Message::TitleModel(option.slug)
+                            })
+                            .options(title_models)
+                            .size(SelectSize::Sm)
+                            .width(220)
+                            .align_item_with_trigger(false),
+                        ),
+                    ],
                 ));
             }
         }
         let content = container(container(body).max_width(845).padding([28, 28])).center_x(Fill);
         row![
             nav,
-            column![header, style::divider(cs), scrollable(content).height(Fill)].width(Fill)
+            column![header, separator(), scroll_area(content).height(Fill)].width(Fill)
         ]
         .into()
     }
 }
 
-fn group<'a>(
-    title: &'a str,
-    content: impl Into<Element<'a, Message>>,
-    cs: Colors,
-) -> Element<'a, Message> {
-    column![
-        text(title).size(17),
-        style::surface(content, cs.background, Some(cs.line), 12.0).width(Fill)
-    ]
-    .spacing(12)
-    .into()
+fn group<'a>(title: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    card()
+        .title(title)
+        .size(CardSize::Sm)
+        .content(content)
+        .content_padding([0, 6])
+        .width(Fill)
+        .into()
 }
 
 fn setting<'a>(
     title: &'a str,
     description: impl Into<String>,
     control: impl Into<Element<'a, Message>>,
-    cs: Colors,
 ) -> Element<'a, Message> {
-    row![
-        column![
-            text(title).size(15),
-            text(description.into()).size(13).color(cs.muted)
-        ]
-        .spacing(5)
-        .width(Fill),
-        control.into(),
-    ]
-    .spacing(20)
-    .padding(16)
-    .align_y(Center)
+    container(
+        field(title, control)
+            .description(description)
+            .orientation(Orientation::Responsive),
+    )
+    .padding([12, 10])
+    .width(Fill)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_preferences_round_trip_with_existing_favorites() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("desktop-settings.json"),
+            r#"{
+                "send_with_enter": false,
+                "favorite_models": [{"instanceId":"codex","model":"favorite"}]
+            }"#,
+        )?;
+        let mut settings = Settings::load(directory.path());
+        assert!(settings.error.is_none());
+        assert!(!settings.preferences.send_with_enter);
+        assert!(settings.preferences.auto_settle_threads);
+        assert!(settings.title_model.is_none());
+
+        settings.update(Message::TitleModel(Some("title-model".into())));
+        settings.update(Message::AutoSettleThreads(false));
+        settings.toggle_favorite(ModelSelection {
+            instance_id: "codex".into(),
+            model: "another-favorite".into(),
+        })?;
+
+        let saved = Settings::load(directory.path());
+        assert!(saved.error.is_none());
+        assert!(!saved.preferences.send_with_enter);
+        assert!(!saved.preferences.auto_settle_threads);
+        assert_eq!(saved.title_model.as_deref(), Some("title-model"));
+        assert_eq!(saved.favorite_models, settings.favorite_models);
+        assert_eq!(saved.favorite_models[0].model, "favorite");
+        Ok(())
+    }
 }

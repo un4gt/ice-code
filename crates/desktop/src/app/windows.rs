@@ -4,6 +4,8 @@ use iced::{
     window,
 };
 
+use super::{brand, titlebar};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Workbench,
@@ -17,6 +19,8 @@ pub(super) enum Message {
     Closed(window::Id),
     Resized(window::Id, Size),
     Shortcut(window::Id, Shortcut),
+    Titlebar(titlebar::Message),
+    MainMaximized(bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -24,8 +28,13 @@ pub(super) enum Shortcut {
     Search,
     NewThread,
     OpenFolder,
+    Details,
+    Terminal,
     Settings,
     Usage,
+    ModelPicker,
+    ModelPickerJump(u8),
+    ModelPickerStep(bool),
     Back,
     Forward,
     Escape,
@@ -42,6 +51,7 @@ pub(super) struct Windows {
     settings: Option<window::Id>,
     usage: Option<window::Id>,
     pub(super) main_size: Size,
+    pub(super) main_maximized: bool,
 }
 
 impl Windows {
@@ -54,6 +64,7 @@ impl Windows {
                 settings: None,
                 usage: None,
                 main_size,
+                main_maximized: false,
             },
             open,
         )
@@ -64,12 +75,23 @@ impl Windows {
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::Closed),
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
-            event::listen_with(|event, _status, id| {
+            event::listen_with(|event, status, id| {
                 let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
                 else {
                     return None;
                 };
-                Shortcut::from_key(&key, modifiers).map(|shortcut| Message::Shortcut(id, shortcut))
+                let shortcut = Shortcut::from_key(&key, modifiers)?;
+                match (shortcut, status) {
+                    (shortcut, event::Status::Captured)
+                        if !matches!(
+                            shortcut,
+                            Shortcut::ModelPickerStep(_) | Shortcut::Terminal
+                        ) =>
+                    {
+                        None
+                    }
+                    _ => Some(Message::Shortcut(id, shortcut)),
+                }
             }),
         ])
     }
@@ -124,31 +146,66 @@ impl Windows {
             Message::Resized(id, size) => {
                 if id == self.main {
                     self.main_size = size;
+                    return Action::Task(window::is_maximized(id).map(Message::MainMaximized));
                 }
                 Action::Task(Task::none())
             }
+            Message::MainMaximized(maximized) => {
+                self.main_maximized = maximized;
+                Action::Task(Task::none())
+            }
+            Message::Titlebar(message) => self.update_titlebar(message),
             Message::Shortcut(id, shortcut) if id == self.main => Action::Shortcut(shortcut),
             Message::Shortcut(id, Shortcut::Escape) => Action::Task(window::close(id)),
             Message::Shortcut(..) => Action::Task(Task::none()),
         }
     }
+
+    fn update_titlebar(&self, message: titlebar::Message) -> Action {
+        use titlebar::Message::*;
+
+        let task = match message {
+            Drag => window::drag(self.main),
+            Resize(direction) => window::drag_resize(self.main, direction),
+            Minimize => window::minimize(self.main, true),
+            ToggleMaximize => window::toggle_maximize(self.main)
+                .chain(window::is_maximized(self.main).map(Message::MainMaximized)),
+            Close => return Action::Quit,
+        };
+        Action::Task(task)
+    }
 }
 
 impl Shortcut {
-    fn from_key(key: &Key, modifiers: Modifiers) -> Option<Self> {
+    pub(in crate::app) const MODEL_PICKER_LABEL: &str = "Ctrl+Shift+M";
+
+    pub(in crate::app) fn from_key(key: &Key, modifiers: Modifiers) -> Option<Self> {
         if modifiers.command() && !modifiers.alt() {
             return match (key.as_ref(), modifiers.shift()) {
                 (Key::Character("f"), false) => Some(Self::Search),
                 (Key::Character("n"), false) => Some(Self::NewThread),
                 (Key::Character("o"), false) => Some(Self::OpenFolder),
+                (Key::Character("j"), false) => Some(Self::Terminal),
+                (Key::Character("b" | "B"), true) => Some(Self::Details),
                 (Key::Character(","), false) => Some(Self::Settings),
                 (Key::Character("u" | "U"), true) => Some(Self::Usage),
+                (Key::Character("m" | "M"), true) => Some(Self::ModelPicker),
+                (
+                    Key::Character(digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")),
+                    false,
+                ) => Some(Self::ModelPickerJump(digit.as_bytes()[0] - b'1')),
                 _ => None,
             };
         }
         match (key.as_ref(), modifiers.alt()) {
             (Key::Named(Named::ArrowLeft), true) => Some(Self::Back),
             (Key::Named(Named::ArrowRight), true) => Some(Self::Forward),
+            (Key::Named(Named::ArrowDown), false) if !modifiers.shift() => {
+                Some(Self::ModelPickerStep(true))
+            }
+            (Key::Named(Named::ArrowUp), false) if !modifiers.shift() => {
+                Some(Self::ModelPickerStep(false))
+            }
             (Key::Named(Named::Escape), false) => Some(Self::Escape),
             _ => None,
         }
@@ -185,7 +242,14 @@ impl Kind {
             min_size: Some(min_size),
             position: window::Position::SpecificWith(initial_position),
             visible: false,
+            decorations: self != Self::Workbench,
+            icon: Some(brand::window_icon()),
             exit_on_close_request: false,
+            #[cfg(target_os = "windows")]
+            platform_specific: window::settings::PlatformSpecific {
+                undecorated_shadow: self == Self::Workbench,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }

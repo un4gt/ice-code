@@ -1,0 +1,551 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+use iced::{
+    Center, Element, Fill, Task,
+    widget::{Space, column, container, row, scrollable, text},
+};
+use shadcn_iced::icon::lucide;
+use t3coder_core::terminal::{
+    DEFAULT_ID, Event, EventKind, Key, MAX_WRITE_BYTES, Size, Snapshot, Status,
+};
+use t3coder_server::local::Session;
+use tokio::sync::mpsc;
+
+use crate::app::style::{self, Appearance, ButtonStyle};
+
+mod connection;
+mod grid;
+mod input;
+mod paint;
+mod viewport;
+
+use connection::{Command, Target};
+use grid::Grid;
+use paint::{Metrics, Palette};
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum Message {
+    Toggle,
+    Add,
+    Select(u32),
+    Close,
+    Clear,
+    Restart,
+    Split(f32),
+    Viewport(viewport::Message),
+    Connection(connection::Message),
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    project_thread: Option<(String, PathBuf)>,
+    tabs: HashMap<String, Tabs>,
+    active: Option<Active>,
+    view: u64,
+    size: Size,
+    split: Option<f32>,
+    driver: Option<mpsc::UnboundedSender<Command>>,
+}
+
+struct Tabs {
+    visible: bool,
+    selected: u32,
+    next: u32,
+    entries: Vec<Tab>,
+}
+
+struct Tab {
+    number: u32,
+    closing: bool,
+}
+
+struct Active {
+    key: Key,
+    grid: Option<Grid>,
+    status: Status,
+    label: String,
+    exit_code: Option<u32>,
+    error: Option<String>,
+}
+
+impl Panel {
+    pub(super) fn visible(&self) -> bool {
+        self.current_tabs().is_some_and(|tabs| tabs.visible)
+    }
+
+    pub(super) fn split(&self) -> f32 {
+        self.split.unwrap_or(0.64)
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        target: Option<(&str, &Path)>,
+        session: Option<&Session>,
+    ) -> Task<Message> {
+        if self
+            .project_thread
+            .as_ref()
+            .map(|(id, cwd)| (id.as_str(), cwd.as_path()))
+            == target
+        {
+            return Task::none();
+        }
+        self.project_thread = target.map(|(id, cwd)| (id.to_owned(), cwd.to_owned()));
+        self.connect(session, false)
+    }
+
+    pub(super) fn update(
+        &mut self,
+        message: Message,
+        session: Option<&Session>,
+        appearance: Appearance,
+    ) -> Task<Message> {
+        match message {
+            Message::Toggle => {
+                if let Some((thread, _)) = &self.project_thread {
+                    let tabs = self.tabs.entry(thread.clone()).or_insert_with(Tabs::new);
+                    tabs.visible = !tabs.visible;
+                    return self.connect(session, false);
+                }
+            }
+            Message::Add => {
+                if let Some(tabs) = self.current_tabs_mut() {
+                    let number = tabs.next;
+                    tabs.next += 1;
+                    tabs.entries.push(Tab {
+                        number,
+                        closing: false,
+                    });
+                    tabs.selected = number;
+                    return self.connect(session, false);
+                }
+            }
+            Message::Select(number) => {
+                if let Some(tabs) = self.current_tabs_mut()
+                    && tabs.selected != number
+                    && tabs
+                        .entries
+                        .iter()
+                        .any(|tab| tab.number == number && !tab.closing)
+                {
+                    tabs.selected = number;
+                    return self.connect(session, false);
+                }
+            }
+            Message::Close => {
+                if let Some(active) = &self.active {
+                    let key = active.key.clone();
+                    if let Some(tab) = self.current_tabs_mut().and_then(Tabs::selected_mut)
+                        && !tab.closing
+                    {
+                        tab.closing = true;
+                        self.command(Command::Close(key));
+                    }
+                }
+            }
+            Message::Clear => self.command(Command::Clear { view: self.view }),
+            Message::Restart => return self.connect(session, true),
+            Message::Split(ratio) => self.split = Some(ratio),
+            Message::Viewport(message) => self.update_viewport(message),
+            Message::Connection(message) => {
+                return self.update_connection(message, session, appearance);
+            }
+        }
+        Task::none()
+    }
+
+    fn current_tabs(&self) -> Option<&Tabs> {
+        self.tabs.get(&self.project_thread.as_ref()?.0)
+    }
+
+    fn current_tabs_mut(&mut self) -> Option<&mut Tabs> {
+        self.tabs.get_mut(&self.project_thread.as_ref()?.0)
+    }
+
+    fn connect(&mut self, session: Option<&Session>, restart: bool) -> Task<Message> {
+        let target = self
+            .current_tabs()
+            .filter(|tabs| tabs.visible)
+            .and_then(Tabs::selected)
+            .filter(|tab| !tab.closing)
+            .and_then(|tab| {
+                self.project_thread.as_ref().map(|(thread, cwd)| Target {
+                    key: Key {
+                        thread_id: thread.clone(),
+                        terminal_id: tab.id(),
+                    },
+                    cwd: cwd.clone(),
+                })
+            });
+        self.view += 1;
+        self.active = target.as_ref().map(|target| Active {
+            key: target.key.clone(),
+            grid: None,
+            status: Status::Starting,
+            label: "Shell".into(),
+            exit_code: None,
+            error: None,
+        });
+        let Some(session) = session else {
+            return Task::none();
+        };
+        let start = if self.driver.is_none() && target.is_some() {
+            let (driver, task) = connection::start(session.clone());
+            self.driver = Some(driver);
+            task.map(Message::Connection)
+        } else {
+            Task::none()
+        };
+        let focus = target
+            .is_some()
+            .then(viewport::focus)
+            .unwrap_or_else(Task::none);
+        self.command(Command::Attach {
+            view: self.view,
+            target,
+            size: self.size,
+            restart,
+        });
+        Task::batch([start, focus])
+    }
+
+    fn command(&mut self, command: Command) {
+        if let Some(driver) = &self.driver
+            && driver.send(command).is_err()
+        {
+            self.driver = None;
+            if let Some(active) = &mut self.active {
+                active.status = Status::Error;
+                active.error = Some("Terminal connection ended".into());
+            }
+        }
+    }
+
+    fn update_viewport(&mut self, message: viewport::Message) {
+        if let viewport::Message::Resize(size) = message {
+            self.size = size;
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.status == Status::Running)
+            {
+                self.command(Command::Resize {
+                    view: self.view,
+                    size,
+                });
+            }
+            return;
+        }
+        if self
+            .current_tabs()
+            .and_then(Tabs::selected)
+            .is_some_and(|tab| tab.closing)
+        {
+            return;
+        }
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let Some(grid) = &mut active.grid else { return };
+        match message {
+            viewport::Message::Input(bytes)
+                if active.status == Status::Running && !bytes.is_empty() =>
+            {
+                if bytes.len() > MAX_WRITE_BYTES {
+                    active.error = Some("Terminal input exceeds 256 KiB".into());
+                    return;
+                }
+                active.error = None;
+                grid.snap_to_bottom();
+                self.command(Command::Write {
+                    view: self.view,
+                    bytes,
+                    reply: false,
+                });
+            }
+            viewport::Message::Select { cell, start } => {
+                grid.select(cell.col, cell.row, cell.side, start)
+            }
+            viewport::Message::Scroll(lines) => grid.scroll(lines),
+            _ => {}
+        }
+    }
+
+    fn update_connection(
+        &mut self,
+        message: connection::Message,
+        session: Option<&Session>,
+        appearance: Appearance,
+    ) -> Task<Message> {
+        match message {
+            connection::Message::Attached { view, snapshot } if view == self.view => {
+                self.apply_snapshot(&snapshot)
+            }
+            connection::Message::Event { view, event } if view == self.view => {
+                if matches!(event.kind, EventKind::Closed) {
+                    return self.closed(&event.key, Ok(()), session);
+                }
+                self.apply_event(&event, appearance);
+            }
+            connection::Message::Failed { view, error } if view == self.view => {
+                if let Some(active) = &mut self.active {
+                    if active.status == Status::Starting {
+                        active.status = Status::Error;
+                    }
+                    active.error = Some(error);
+                }
+            }
+            connection::Message::Closed { key, result } => {
+                return self.closed(&key, result, session);
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn apply_snapshot(&mut self, snapshot: &Snapshot) {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.key == snapshot.key)
+        else {
+            return;
+        };
+        let mut grid = Grid::new(snapshot.size);
+        grid.replay(&snapshot.history);
+        active.grid = Some(grid);
+        active.status = snapshot.status;
+        active.label.clone_from(&snapshot.label);
+        active.exit_code = snapshot.exit_code;
+        active.error.clone_from(&snapshot.error);
+        if active.status == Status::Running && snapshot.size != self.size {
+            self.command(Command::Resize {
+                view: self.view,
+                size: self.size,
+            });
+        }
+    }
+
+    fn apply_event(&mut self, event: &Event, appearance: Appearance) {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.key == event.key)
+        else {
+            return;
+        };
+        match &event.kind {
+            EventKind::Output(text) => {
+                if let Some(grid) = &mut active.grid {
+                    let replies = grid.feed(text, Palette::new(appearance), Metrics::measure());
+                    for bytes in replies {
+                        self.command(Command::Write {
+                            view: self.view,
+                            bytes,
+                            reply: true,
+                        });
+                    }
+                }
+            }
+            EventKind::Resized { size, .. } => {
+                if let Some(grid) = &mut active.grid {
+                    grid.resize(*size);
+                }
+            }
+            EventKind::Restarted(snapshot) => self.apply_snapshot(snapshot),
+            EventKind::Cleared => {
+                if let Some(grid) = &mut active.grid {
+                    grid.replay("\x1b[H\x1b[2J\x1b[3J");
+                }
+            }
+            EventKind::Exited(code) => {
+                active.status = Status::Exited;
+                active.exit_code = *code;
+                active.error = None;
+            }
+            EventKind::Error(error) => {
+                active.status = Status::Error;
+                active.error = Some(error.clone());
+            }
+            EventKind::Closed => {}
+        }
+    }
+
+    fn closed(
+        &mut self,
+        key: &Key,
+        result: Result<(), String>,
+        session: Option<&Session>,
+    ) -> Task<Message> {
+        let Some(tabs) = self.tabs.get_mut(&key.thread_id) else {
+            return Task::none();
+        };
+        let Some(index) = tabs
+            .entries
+            .iter()
+            .position(|tab| tab.id() == key.terminal_id)
+        else {
+            return Task::none();
+        };
+        let selected = tabs.selected == tabs.entries[index].number;
+        if let Err(error) = result {
+            tabs.entries[index].closing = false;
+            if let Some(active) = self.active.as_mut().filter(|active| &active.key == key) {
+                active.error = Some(error);
+            }
+            return Task::none();
+        }
+        tabs.entries.remove(index);
+        if tabs.entries.is_empty() {
+            self.tabs.remove(&key.thread_id);
+        } else if selected {
+            tabs.selected = tabs.entries[index.min(tabs.entries.len() - 1)].number;
+        }
+        if selected
+            && self
+                .project_thread
+                .as_ref()
+                .is_some_and(|(thread, _)| *thread == key.thread_id)
+        {
+            self.connect(session, false)
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn view(&self, appearance: Appearance) -> Element<'_, Message> {
+        let cs = appearance.colors();
+        let (Some(tabs), Some(active)) = (self.current_tabs(), &self.active) else {
+            return container(text("Connecting to terminal…").size(12).color(cs.muted))
+                .center(Fill)
+                .into();
+        };
+        let mut tab_strip = row![].spacing(2).align_y(Center);
+        for tab in &tabs.entries {
+            let selected = tabs.selected == tab.number;
+            let variant = if selected {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Quiet
+            };
+            tab_strip = tab_strip.push(
+                style::control(format!("Terminal {}", tab.number), variant)
+                    .text_size(12.0)
+                    .on_press_maybe(
+                        (!tab.closing && !selected).then_some(Message::Select(tab.number)),
+                    ),
+            );
+        }
+        let closing = tabs.selected().is_some_and(|tab| tab.closing);
+        let running = active.status == Status::Running && !closing;
+        let status = if closing {
+            "Closing…".into()
+        } else {
+            match active.status {
+                Status::Starting => "Starting…".into(),
+                Status::Running => active.label.clone(),
+                Status::Exited => active
+                    .exit_code
+                    .map_or_else(|| "Exited".into(), |code| format!("Exited ({code})")),
+                Status::Error => "Terminal error".into(),
+            }
+        };
+        let restart = matches!(active.status, Status::Exited | Status::Error) && !closing;
+        let tools = row![
+            text(status).size(12).color(cs.muted),
+            style::icon_button(
+                lucide::PLUS,
+                "New terminal",
+                ButtonStyle::Quiet,
+                Some(Message::Add)
+            ),
+            style::icon_button(
+                lucide::ROTATE_CW,
+                "Restart terminal",
+                ButtonStyle::Quiet,
+                restart.then_some(Message::Restart)
+            ),
+            style::icon_button(
+                lucide::ERASER,
+                "Clear terminal",
+                ButtonStyle::Quiet,
+                active.grid.is_some().then_some(Message::Clear)
+            ),
+            style::icon_button(
+                lucide::TRASH_2,
+                "Close terminal",
+                ButtonStyle::Quiet,
+                (!closing).then_some(Message::Close)
+            ),
+            style::icon_button(
+                lucide::CHEVRON_DOWN,
+                "Hide terminal (Ctrl+J)",
+                ButtonStyle::Quiet,
+                Some(Message::Toggle)
+            ),
+        ]
+        .spacing(3)
+        .align_y(Center);
+        let tabs = scrollable(tab_strip).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(0).scroller_width(0),
+        ));
+        let mut panel = column![
+            row![
+                lucide::TERMINAL.sized(15).color(cs.muted),
+                tabs,
+                Space::new().width(Fill),
+                tools
+            ]
+            .padding([2, 8])
+            .spacing(7)
+            .align_y(Center)
+        ];
+        if let Some(error) = active.error.as_deref() {
+            panel = panel.push(container(text(error).size(12).color(cs.danger)).padding([2, 8]));
+        }
+        panel
+            .push(
+                viewport::view(active.grid.as_ref(), Palette::new(appearance), running)
+                    .map(Message::Viewport),
+            )
+            .height(Fill)
+            .into()
+    }
+}
+
+impl Tabs {
+    fn new() -> Self {
+        Self {
+            visible: false,
+            selected: 1,
+            next: 2,
+            entries: vec![Tab {
+                number: 1,
+                closing: false,
+            }],
+        }
+    }
+
+    fn selected(&self) -> Option<&Tab> {
+        self.entries.iter().find(|tab| tab.number == self.selected)
+    }
+
+    fn selected_mut(&mut self) -> Option<&mut Tab> {
+        self.entries
+            .iter_mut()
+            .find(|tab| tab.number == self.selected)
+    }
+}
+
+impl Tab {
+    fn id(&self) -> String {
+        if self.number == 1 {
+            DEFAULT_ID.to_owned()
+        } else {
+            format!("term-{}", self.number)
+        }
+    }
+}

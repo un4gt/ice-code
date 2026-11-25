@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+mod subagents;
+mod threads;
+
+pub use subagents::{Subagent, SubagentStatus, record_subagents};
+pub use threads::{ThreadMetadata, ThreadMutation, ThreadSection};
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
@@ -18,6 +24,55 @@ pub struct ProviderModel {
     pub slug: String,
     pub name: String,
     pub is_default: bool,
+    pub reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub supports_fast: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelSpeed {
+    Standard,
+    Fast,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    #[serde(rename = "approval-required")]
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TurnOptions {
+    pub reasoning_effort: Option<String>,
+    pub speed: Option<ModelSpeed>,
+    pub permissions: Option<PermissionMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalKind {
+    Command,
+    FileChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalPrompt {
+    pub kind: ApprovalKind,
+    pub detail: Option<String>,
+    pub directory: Option<String>,
+    pub reason: Option<String>,
+    pub can_approve: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingApproval {
+    pub id: Uuid,
+    pub prompt: ApprovalPrompt,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -38,15 +93,27 @@ pub struct Thread {
     pub model: ModelSelection,
     /// Native continuation for this thread's provider instance.
     pub native_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<Subagent>,
     pub runs: Vec<Run>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub metadata: ThreadMetadata,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub title_revision: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Run {
     pub id: Uuid,
     pub model: ModelSelection,
+    #[serde(default)]
+    pub options: TurnOptions,
+    #[serde(skip)]
+    pub approvals: Vec<PendingApproval>,
     pub message_id: String,
     pub prompt: String,
     pub replies: Vec<AssistantMessage>,
@@ -186,9 +253,13 @@ impl Workspace {
                 title,
                 model,
                 native_id: None,
+                subagents: Vec::new(),
                 runs: Vec::new(),
                 created_at: now.clone(),
                 updated_at: now,
+                metadata: ThreadMetadata::default(),
+                branch: None,
+                title_revision: 0,
             },
         );
         Ok(())
@@ -234,6 +305,16 @@ impl Thread {
         prompt: String,
         model: Option<ModelSelection>,
     ) -> io::Result<Option<Uuid>> {
+        self.begin_with_options(message_id, prompt, model, TurnOptions::default())
+    }
+
+    pub fn begin_with_options(
+        &mut self,
+        message_id: String,
+        prompt: String,
+        model: Option<ModelSelection>,
+        options: TurnOptions,
+    ) -> io::Result<Option<Uuid>> {
         require_text(&message_id, "Message ID")?;
         if let Some(run) = self.runs.iter().find(|run| run.message_id == message_id) {
             return if run.prompt == prompt {
@@ -265,6 +346,8 @@ impl Thread {
         self.runs.push(Run {
             id,
             model: self.model.clone(),
+            options,
+            approvals: Vec::new(),
             message_id,
             prompt,
             replies: Vec::new(),
@@ -316,6 +399,7 @@ impl Run {
         self.status = status;
         self.error = error;
         self.completed_at = Some(timestamp());
+        self.approvals.clear();
     }
 }
 

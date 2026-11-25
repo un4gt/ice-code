@@ -1,13 +1,17 @@
+use std::sync::LazyLock;
+
 use iced::{
-    Center, Color, Element, Theme, border, color,
-    theme::Palette,
-    widget::{Button, Container, button, container, rule, text, tooltip},
+    Color, Element, Theme, border, color,
+    widget::{Container, container},
 };
 use serde::{Deserialize, Serialize};
-
-mod icons;
-
-pub(super) use icons::Icon;
+use shadcn_iced::{
+    Icon, Mode,
+    avatar::{Avatar, avatar},
+    button::{self, Button, Size, Variant},
+    theme::{self, tokens},
+    tooltip::tooltip,
+};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) enum Appearance {
@@ -29,12 +33,11 @@ impl std::fmt::Display for Appearance {
 
 #[derive(Clone, Copy)]
 pub(super) struct Colors {
-    pub background: Color,
+    pub(super) background: Color,
     pub sidebar: Color,
-    pub surface: Color,
-    pub composer: Color,
-    pub selected: Color,
-    pub line: Color,
+    surface: Color,
+    pub(super) selected: Color,
+    line: Color,
     pub text: Color,
     pub muted: Color,
     pub accent: Color,
@@ -51,7 +54,6 @@ impl Appearance {
                 background: color!(0x192720),
                 sidebar: color!(0x20342a),
                 surface: color!(0x273a30),
-                composer: color!(0x293b32),
                 selected: color!(0x335a46),
                 line: color!(0x3d594b),
                 text: color!(0xeff5ef),
@@ -64,7 +66,6 @@ impl Appearance {
                 background: color!(0x202327),
                 sidebar: color!(0x25292e),
                 surface: color!(0x30353b),
-                composer: color!(0x30353b),
                 selected: color!(0x404b50),
                 line: color!(0x444d54),
                 text: color!(0xf1f3f5),
@@ -77,7 +78,6 @@ impl Appearance {
                 background: color!(0xf9f7f5),
                 sidebar: color!(0xf1e9e5),
                 surface: color!(0xeeeceb),
-                composer: color!(0xf3f0ef),
                 selected: color!(0xebdad1),
                 line: color!(0xe2d9d4),
                 text: color!(0x332831),
@@ -90,33 +90,68 @@ impl Appearance {
     }
 
     pub(super) fn theme(self) -> Theme {
+        static FOREST: LazyLock<Theme> = LazyLock::new(|| Appearance::Forest.build_theme());
+        static GRAPHITE: LazyLock<Theme> = LazyLock::new(|| Appearance::Graphite.build_theme());
+        static LIGHT: LazyLock<Theme> = LazyLock::new(|| Appearance::Light.build_theme());
+
+        match self {
+            Self::Forest => &*FOREST,
+            Self::Graphite => &*GRAPHITE,
+            Self::Light => &*LIGHT,
+        }
+        .clone()
+    }
+
+    fn build_theme(self) -> Theme {
         let cs = self.colors();
-        Theme::custom(
-            self.to_string(),
-            Palette {
-                background: cs.background,
-                text: cs.text,
-                primary: cs.accent,
-                success: cs.success,
-                warning: color!(0xe8bd60),
-                danger: cs.danger,
-            },
-        )
+        let mode = match self {
+            Self::Light => Mode::Light,
+            Self::Forest | Self::Graphite => Mode::Dark,
+        };
+        theme::zinc(mode)
+            .name(format!("ice code {self}"))
+            .radius(9.0)
+            .palette(|palette| {
+                palette.background = cs.background;
+                palette.foreground = cs.text;
+                palette.card = cs.surface;
+                palette.card_foreground = cs.text;
+                palette.popover = cs.background;
+                palette.popover_foreground = cs.text;
+                palette.primary = cs.accent;
+                palette.primary_foreground = cs.background;
+                palette.secondary = cs.selected;
+                palette.secondary_foreground = cs.text;
+                palette.muted = cs.surface;
+                palette.muted_foreground = cs.muted;
+                palette.accent = cs.selected;
+                palette.accent_foreground = cs.text;
+                palette.destructive = cs.danger;
+                palette.border = cs.line;
+                palette.input = cs.line;
+                palette.ring = cs.accent;
+                palette.sidebar = cs.sidebar;
+                palette.sidebar_foreground = cs.text;
+                palette.sidebar_primary = cs.accent;
+                palette.sidebar_primary_foreground = cs.background;
+                palette.sidebar_accent = cs.selected;
+                palette.sidebar_accent_foreground = cs.text;
+                palette.sidebar_border = cs.line;
+                palette.sidebar_ring = cs.accent;
+                palette.chart = [cs.accent, cs.success, cs.muted, cs.text, cs.danger];
+            })
+            .build()
     }
 }
 
 pub(super) fn surface<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     fill: Color,
-    line: Option<Color>,
     radius: f32,
 ) -> Container<'a, M> {
     container(content).style(move |_| container::Style {
         background: Some(fill.into()),
-        border: match line {
-            Some(line) => border::rounded(radius).width(1).color(line),
-            None => border::rounded(radius),
-        },
+        border: border::rounded(radius),
         ..Default::default()
     })
 }
@@ -129,80 +164,55 @@ pub(super) enum ButtonStyle {
     Primary,
 }
 
-pub(super) fn control<'a, M: 'a>(
-    label: impl Into<String>,
-    cs: Colors,
-    variant: ButtonStyle,
-) -> Button<'a, M> {
-    control_with(text(label.into()).size(14), cs, variant)
+impl ButtonStyle {
+    fn apply<'a, M: Clone + 'a>(self, button: Button<'a, M>) -> Button<'a, M> {
+        match self {
+            Self::Quiet => button
+                .variant(Variant::Ghost)
+                .text_color(|theme| tokens(theme).palette.muted_foreground),
+            Self::Plain => button.variant(Variant::Ghost),
+            Self::Selected => button.variant(Variant::Secondary),
+            Self::Primary => button.variant(Variant::Default),
+        }
+    }
 }
 
-pub(super) fn control_with<'a, M: 'a>(
-    content: impl Into<Element<'a, M>>,
-    cs: Colors,
+pub(super) fn control<'a, M: Clone + 'a>(
+    label: impl Into<String>,
     variant: ButtonStyle,
 ) -> Button<'a, M> {
-    button(content).padding([7, 10]).style(move |_, status| {
-        let (background, text_color) = match (status, variant) {
-            (button::Status::Disabled, _) => (None, cs.muted.scale_alpha(0.65)),
-            (button::Status::Pressed, ButtonStyle::Primary) => {
-                (Some(cs.accent.scale_alpha(0.74)), cs.background)
-            }
-            (_, ButtonStyle::Primary) => (Some(cs.accent), cs.background),
-            (button::Status::Hovered | button::Status::Pressed, _) => (Some(cs.selected), cs.text),
-            (_, ButtonStyle::Selected) => (Some(cs.selected), cs.text),
-            (_, ButtonStyle::Quiet) => (None, cs.muted),
-            (_, ButtonStyle::Plain) => (None, cs.text),
-        };
-        button::Style {
-            background: background.map(Into::into),
-            text_color,
-            border: border::rounded(7),
-            ..Default::default()
-        }
-    })
+    variant.apply(button::button(label)).text_size(14.0)
+}
+
+pub(super) fn control_with<'a, M: Clone + 'a>(
+    content: impl Into<Element<'a, M>>,
+    variant: ButtonStyle,
+) -> Button<'a, M> {
+    variant.apply(Button::new(content))
 }
 
 pub(super) fn icon_button<'a, M: Clone + 'a>(
     icon: Icon,
     label: &'a str,
-    cs: Colors,
     variant: ButtonStyle,
     on_press: Option<M>,
 ) -> Element<'a, M> {
-    let color = match (variant, on_press.is_some()) {
-        (_, false) => cs.muted.scale_alpha(0.55),
-        (ButtonStyle::Primary, true) => cs.background,
-        (ButtonStyle::Selected | ButtonStyle::Plain, true) => cs.text,
-        (ButtonStyle::Quiet, true) => cs.muted,
-    };
-    let icon = icon.view(color, 16);
-    let button = control_with(container(icon).align_x(Center).align_y(Center), cs, variant)
-        .padding(7)
-        .on_press_maybe(on_press);
-    tooltip(
-        button,
-        text(label).size(12),
-        tooltip::Position::FollowCursor,
-    )
-    .padding(7)
-    .style(move |_| container::Style {
-        background: Some(cs.background.into()),
-        text_color: Some(cs.text),
-        border: border::rounded(6).width(1).color(cs.line),
-        ..Default::default()
-    })
-    .into()
+    tooltip(icon_control(icon, variant, on_press), label).into()
 }
 
-pub(super) fn divider<'a>(cs: Colors) -> rule::Rule<'a> {
-    rule::horizontal(1).style(move |_| rule::Style {
-        color: cs.line,
-        ..rule::default(&Theme::Light)
-    })
+pub(super) fn icon_control<'a, M: Clone + 'a>(
+    icon: Icon,
+    variant: ButtonStyle,
+    on_press: Option<M>,
+) -> Button<'a, M> {
+    variant
+        .apply(button::icon_button(icon))
+        .size(Size::IconSm)
+        .disabled(on_press.is_none())
+        .on_press_maybe(on_press)
 }
 
-pub(super) fn project_badge<'a, M: 'a>(name: &str, cs: Colors) -> Container<'a, M> {
+pub(super) fn project_icon(name: &str) -> Avatar {
     let initials: String = name
         .chars()
         .filter(|ch| ch.is_alphanumeric())
@@ -214,11 +224,5 @@ pub(super) fn project_badge<'a, M: 'a>(name: &str, cs: Colors) -> Container<'a, 
     } else {
         initials
     };
-    surface(
-        text(initials).size(9).color(cs.accent),
-        cs.selected,
-        None,
-        3.5,
-    )
-    .center(18)
+    avatar(initials).diameter(18.0)
 }

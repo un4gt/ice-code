@@ -15,10 +15,12 @@ use uuid::Uuid;
 use crate::ServerState;
 
 const SESSION_METHOD: &str = "browser-session-cookie";
-const SESSION_SCOPES: [&str; 3] = [
+pub(super) const SESSION_SCOPES: [&str; 5] = [
     "orchestration:read",
     "orchestration:operate",
     "filesystem:read",
+    "terminal:read",
+    "terminal:operate",
 ];
 
 #[derive(Clone, Copy)]

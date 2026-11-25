@@ -124,6 +124,7 @@ pub(super) fn launch(state: &ServerState, payload: Value) -> io::Result<Value> {
             project_id: input.project_id,
             title: input.title,
             model: input.model_selection,
+            branch: None,
         },
         prompt,
     )?;
@@ -170,6 +171,7 @@ impl TextInput {
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             text: self.text,
             model,
+            options: Default::default(),
         })
     }
 }
@@ -190,6 +192,7 @@ pub(super) fn dispatch(state: &ServerState, payload: Value) -> io::Result<Value>
                         project_id,
                         title,
                         model: model_selection,
+                        branch: None,
                     },
                     None,
                 )?

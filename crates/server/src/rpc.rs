@@ -17,6 +17,7 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 mod commands;
 mod projection;
+mod terminal;
 
 #[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -150,6 +151,8 @@ pub(super) async fn upgrade(
         let mut subscriptions = HashMap::new();
         let mut changes = state.orchestration.subscribe();
         let mut catalog = state.orchestration.catalog.subscribe();
+        let mut terminal_events = state.orchestration.terminals.events();
+        let mut terminal_metadata = state.orchestration.terminals.metadata();
         let expiry =
             sleep(Duration::try_from(expires_at - OffsetDateTime::now_utc()).unwrap_or_default());
         tokio::pin!(expiry);
@@ -162,6 +165,20 @@ pub(super) async fn upgrade(
                 }
                 Ok(()) = catalog.changed() => {
                     if !push_changes(&mut session, &state, &subscriptions, true).await { return; }
+                    continue;
+                }
+                event = terminal_events.recv() => {
+                    let sent = match event {
+                        Ok(event) => terminal::push_event(&mut session, &state, &mut subscriptions, &event).await,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =>
+                            terminal::resync(&mut session, &state, &mut subscriptions).await,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if !sent { return; }
+                    continue;
+                }
+                Ok(()) = terminal_metadata.changed() => {
+                    if !terminal::push_metadata(&mut session, &state, &subscriptions).await { return; }
                     continue;
                 }
                 message = messages.next() => match message {
@@ -205,6 +222,8 @@ enum Subscription {
     Config,
     Shell,
     Thread(String),
+    Terminal(terminal::Stream),
+    TerminalMetadata,
 }
 
 fn config(state: &ServerState) -> Value {
@@ -225,6 +244,9 @@ fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Valu
             let mut view = thread_view(state, thread_id)?;
             view["kind"] = json!("snapshot");
             Ok(view)
+        }
+        Subscription::Terminal(_) | Subscription::TerminalMetadata => {
+            unreachable!("terminal subscriptions use terminal snapshots")
         }
     }
 }
@@ -247,7 +269,12 @@ async fn push_changes(
     catalog: bool,
 ) -> bool {
     for (id, subscription) in subscriptions {
-        if matches!(subscription, Subscription::Config) == catalog {
+        let eligible = if catalog {
+            matches!(subscription, Subscription::Config)
+        } else {
+            matches!(subscription, Subscription::Shell | Subscription::Thread(_))
+        };
+        if eligible {
             let update = if catalog {
                 Ok(json!({
                     "version": 1, "type": "providerStatuses",
@@ -289,6 +316,9 @@ async fn reply(
         } => {
             if is_notification {
                 return None;
+            }
+            if let Some(operation) = terminal::Operation::parse(&tag) {
+                return Some(terminal::reply(operation, id, payload, state, subscriptions).await);
             }
             let subscription = match tag.as_str() {
                 "subscribeServerConfig" => Some(Subscription::Config),

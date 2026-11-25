@@ -1,19 +1,38 @@
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use iced::{
-    Center, Element, Fill, Task, border,
-    widget::{Space, column, container, row, scrollable, text, text_input},
+    Center, Element, Fill, Subscription, Task,
+    widget::{Space, column, row, text},
 };
-use t3coder_core::orchestration::{Project, Thread, Workspace};
+use shadcn_iced::{
+    icon::lucide,
+    input::input,
+    scroll_area::scroll_area,
+    separator::{separator, vertical_separator},
+};
+use t3coder_core::{
+    environment::EnvironmentIdentity,
+    orchestration::{ThreadMutation, Workspace},
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::app::{
+    brand,
     settings::ProjectOrder,
-    style::{self, ButtonStyle, Colors, Icon},
+    style::{self, ButtonStyle, Colors},
+    titlebar,
 };
 
+mod dialog;
+mod list;
+mod menu;
+mod snooze;
+mod thread_row;
+
 const SEARCH: &str = "sidebar-search";
-const RECENT: usize = 7;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -23,6 +42,8 @@ pub(in crate::app) enum Message {
     ToggleProjects,
     ToggleWorking,
     ToggleSettled,
+    ToggleSnoozed,
+    ToggleArchived,
     Back,
     Forward,
     OpenFolder,
@@ -31,17 +52,30 @@ pub(in crate::app) enum Message {
     Thread(String),
     Settings,
     Usage,
+    ClearProjectFilter,
+    Menu(menu::Message),
+    Dialog(dialog::Message),
+    Tick,
 }
 
 pub(super) enum Action {
     Task(Task<Message>),
-    History { forward: bool },
+    History {
+        forward: bool,
+    },
     OpenFolder,
     NewThread,
     Project(String),
     Thread(String),
     Settings,
     Usage,
+    ThreadMutation {
+        thread_id: String,
+        mutation: ThreadMutation,
+    },
+    NewThreadForProject(String),
+    RegenerateTitle(String),
+    InspectBranch(String),
 }
 
 pub(super) struct View<'a> {
@@ -51,8 +85,10 @@ pub(super) struct View<'a> {
     pub(super) group_threads: bool,
     pub(super) project_order: ProjectOrder,
     pub(super) working_section: bool,
-    pub(super) can_go_back: bool,
-    pub(super) can_go_forward: bool,
+    pub(super) environment: Option<&'a EnvironmentIdentity>,
+    pub(super) auto_settle: bool,
+    pub(super) branches: &'a BTreeMap<String, Option<String>>,
+    pub(super) regenerating: &'a BTreeSet<String>,
 }
 
 pub(super) struct Sidebar {
@@ -61,6 +97,11 @@ pub(super) struct Sidebar {
     projects: bool,
     working: bool,
     settled: bool,
+    snoozed: bool,
+    archived: bool,
+    filter: Option<String>,
+    menu: Option<String>,
+    dialog: Option<dialog::Dialog>,
 }
 
 impl Default for Sidebar {
@@ -71,6 +112,11 @@ impl Default for Sidebar {
             projects: false,
             working: true,
             settled: false,
+            snoozed: false,
+            archived: false,
+            filter: None,
+            menu: None,
+            dialog: None,
         }
     }
 }
@@ -80,395 +126,256 @@ impl Sidebar {
         if self.collapsed { 46.0 } else { 256.0 }
     }
 
+    pub(super) fn dismiss(&mut self) -> bool {
+        let dialog_open = self.dialog.take().is_some();
+        self.menu.take().is_some() || dialog_open
+    }
+
+    pub(super) fn subscription(&self, workspace: &Workspace) -> Subscription<Message> {
+        if workspace.threads.is_empty() {
+            return Subscription::none();
+        }
+        let running = workspace
+            .threads
+            .values()
+            .any(|thread| thread.runs.last().is_some_and(|run| run.status.is_active()));
+        let cadence = Duration::from_secs(if running { 1 } else { 30 });
+        let now = OffsetDateTime::now_utc();
+        let wake = workspace
+            .threads
+            .values()
+            .filter_map(|thread| thread.metadata.snoozed_until.as_deref())
+            .filter_map(|until| OffsetDateTime::parse(until, &Rfc3339).ok())
+            .filter(|until| *until > now)
+            .min();
+        let tick = iced::time::every(cadence).map(|_| Message::Tick);
+        if let Some(wake) = wake {
+            Subscription::batch([tick, Subscription::run_with(wake, wake_at)])
+        } else {
+            tick
+        }
+    }
+
     pub(super) fn update(&mut self, message: Message) -> Action {
         match message {
             Message::Search(value) => self.search = value,
             Message::FocusSearch => {
+                self.dismiss();
                 self.collapsed = false;
                 return Action::Task(iced::widget::operation::focus(SEARCH));
             }
-            Message::Toggle => self.collapsed = !self.collapsed,
+            Message::Toggle => {
+                self.dismiss();
+                self.collapsed = !self.collapsed;
+            }
             Message::ToggleProjects => self.projects = !self.projects,
             Message::ToggleWorking => self.working = !self.working,
             Message::ToggleSettled => self.settled = !self.settled,
+            Message::ToggleSnoozed => self.snoozed = !self.snoozed,
+            Message::ToggleArchived => self.archived = !self.archived,
             Message::Back => return Action::History { forward: false },
             Message::Forward => return Action::History { forward: true },
             Message::OpenFolder => return Action::OpenFolder,
             Message::NewThread => return Action::NewThread,
             Message::Project(id) => return Action::Project(id),
             Message::Thread(id) => return Action::Thread(id),
-            Message::Settings => return Action::Settings,
-            Message::Usage => return Action::Usage,
+            Message::Settings => {
+                self.dismiss();
+                return Action::Settings;
+            }
+            Message::Usage => {
+                self.dismiss();
+                return Action::Usage;
+            }
+            Message::ClearProjectFilter => self.filter = None,
+            Message::Menu(message) => return self.update_menu(message),
+            Message::Dialog(dialog::Message::Close) => self.dialog = None,
+            Message::Dialog(dialog::Message::Edit(value)) => {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.edit(value);
+                }
+            }
+            Message::Dialog(dialog::Message::Submit) => {
+                let mutation = self
+                    .dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.mutation(OffsetDateTime::now_utc()));
+                if let Some((thread_id, mutation)) = mutation {
+                    let thread_id = thread_id.to_owned();
+                    self.dialog = None;
+                    return Action::ThreadMutation {
+                        thread_id,
+                        mutation,
+                    };
+                }
+            }
+            Message::Tick => {}
         }
         Action::Task(Task::none())
     }
 
+    fn update_menu(&mut self, message: menu::Message) -> Action {
+        if !matches!(
+            &message,
+            menu::Message::Open { .. } | menu::Message::Close(_)
+        ) {
+            self.dismiss();
+        }
+        match message {
+            menu::Message::Open {
+                thread_id,
+                project_id,
+            } => {
+                self.menu = Some(thread_id);
+                return Action::InspectBranch(project_id);
+            }
+            menu::Message::Close(thread_id) => {
+                if self.menu.as_deref() == Some(thread_id.as_str()) {
+                    self.menu = None;
+                }
+            }
+            menu::Message::NewThread(id) => return Action::NewThreadForProject(id),
+            menu::Message::Mutate {
+                thread_id,
+                mutation,
+            } => {
+                if let ThreadMutation::Snooze(until) = &mutation
+                    && *until <= OffsetDateTime::now_utc()
+                {
+                    return Action::Task(Task::none());
+                }
+                return Action::ThreadMutation {
+                    thread_id,
+                    mutation,
+                };
+            }
+            menu::Message::Regenerate(id) => return Action::RegenerateTitle(id),
+            menu::Message::Filter(filter) => self.filter = filter,
+            menu::Message::Copy(value) => return Action::Task(iced::clipboard::write(value)),
+            menu::Message::Dialog(open) => self.dialog = Some(dialog::Dialog::new(open)),
+        }
+        Action::Task(Task::none())
+    }
+
+    pub(super) fn header(
+        &self,
+        can_go_back: bool,
+        can_go_forward: bool,
+    ) -> Element<'static, Message> {
+        let toggle =
+            titlebar::brand_button(lucide::PANEL_LEFT, "Toggle sidebar", Some(Message::Toggle));
+        let mut header = row![toggle].spacing(6).align_y(Center).height(Fill);
+        if self.collapsed {
+            return header.padding([0, 11]).into();
+        }
+        header = header
+            .push(brand::titlebar_icon())
+            .push(
+                text("ice code")
+                    .size(15)
+                    .font(shadcn_iced::font::semibold())
+                    .color(titlebar::BRAND_TEXT),
+            )
+            .push(titlebar::brand_button(
+                lucide::ARROW_LEFT,
+                "Back",
+                can_go_back.then_some(Message::Back),
+            ))
+            .push(titlebar::brand_button(
+                lucide::ARROW_RIGHT,
+                "Forward",
+                can_go_forward.then_some(Message::Forward),
+            ));
+        header.padding([0, 14]).into()
+    }
+
     pub(super) fn view<'a>(&'a self, view: View<'a>, cs: Colors) -> Element<'a, Message> {
+        let now = OffsetDateTime::now_utc();
         let quiet = ButtonStyle::Quiet;
-        let toggle = style::icon_button(
-            Icon::Sidebar,
-            "Toggle sidebar",
-            cs,
-            quiet,
-            Some(Message::Toggle),
-        );
         let open = style::icon_button(
-            Icon::Folder,
+            lucide::FOLDER_OPEN,
             "Open workspace",
-            cs,
             quiet,
             Some(Message::OpenFolder),
         );
         let compose = style::icon_button(
-            Icon::Compose,
+            lucide::SQUARE_PEN,
             "New thread (Ctrl+N)",
-            cs,
             quiet,
             view.project.map(|_| Message::NewThread),
         );
-        let settings = style::icon_button(
-            Icon::Settings,
-            "Settings",
-            cs,
+        let settings =
+            style::icon_button(lucide::SETTINGS, "Settings", quiet, Some(Message::Settings));
+        let usage = style::icon_button(
+            lucide::CHART_NO_AXES_COLUMN,
+            "Usage",
             quiet,
-            Some(Message::Settings),
+            Some(Message::Usage),
         );
-        let usage = style::icon_button(Icon::Usage, "Usage", cs, quiet, Some(Message::Usage));
         let body: Element<_> = if self.collapsed {
-            column![
-                toggle,
-                open,
-                compose,
-                Space::new().height(Fill),
-                settings,
-                usage,
-            ]
-            .padding([7, 8])
-            .spacing(4)
-            .into()
+            column![open, compose, Space::new().height(Fill), settings, usage,]
+                .padding([7, 8])
+                .spacing(4)
+                .into()
         } else {
-            let header = row![
-                toggle,
-                text("ice code").size(15).font(iced::Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..iced::Font::DEFAULT
-                }),
-                style::icon_button(
-                    Icon::Back,
-                    "Back",
-                    cs,
-                    quiet,
-                    view.can_go_back.then_some(Message::Back)
-                ),
-                style::icon_button(
-                    Icon::Forward,
-                    "Forward",
-                    cs,
-                    quiet,
-                    view.can_go_forward.then_some(Message::Forward)
-                ),
-            ]
-            .spacing(3)
-            .height(52)
-            .align_y(Center)
-            .padding([0, 5]);
-            let search = row![
-                Icon::Search.view(cs.muted, 15),
-                text_input("Search", &self.search)
-                    .id(SEARCH)
-                    .on_input(Message::Search)
-                    .padding([6, 4])
-                    .size(14)
-                    .style(move |_, status| text_input::Style {
-                        background: cs.sidebar.into(),
-                        border: if matches!(status, text_input::Status::Focused { .. }) {
-                            border::rounded(5).width(1).color(cs.line)
-                        } else {
-                            border::rounded(5)
-                        },
-                        icon: cs.muted,
-                        placeholder: cs.muted,
-                        value: cs.text,
-                        selection: cs.selected,
-                    }),
-                open,
-                compose,
-            ]
-            .padding([4, 8])
-            .spacing(2)
-            .align_y(Center);
-            let footer = row![
-                settings,
-                usage,
-                Space::new().width(Fill),
-                style::icon_button(
-                    Icon::Monitor,
-                    "Projects",
-                    cs,
-                    quiet,
-                    Some(Message::ToggleProjects)
-                ),
-            ]
-            .align_y(Center)
-            .spacing(4)
-            .padding([3, 6]);
+            let search = input("Search", &self.search)
+                .id(SEARCH)
+                .icon(lucide::SEARCH)
+                .on_input(Message::Search)
+                .chromeless(true)
+                .padding([6, 4])
+                .text_size(14);
+            let projects = style::icon_button(
+                if self.projects {
+                    lucide::FOLDER_OPEN
+                } else {
+                    lucide::FOLDER
+                },
+                "Projects",
+                quiet,
+                Some(Message::ToggleProjects),
+            );
+            let toolbar = row![search.width(Fill), projects, compose]
+                .padding([4, 8])
+                .spacing(3)
+                .align_y(Center);
+            let footer = row![settings, usage]
+                .align_y(Center)
+                .spacing(4)
+                .padding([3, 6]);
             column![
-                header,
-                search,
-                scrollable(self.threads(&view, cs).padding([5, 6]))
+                toolbar,
+                scroll_area(self.list(&view, now, cs).padding([5, 6]))
                     .width(Fill)
                     .height(Fill),
-                style::divider(cs),
+                separator(),
                 footer,
             ]
             .spacing(3)
+            .padding(iced::Padding::ZERO.top(3))
             .into()
         };
-        row![
-            style::surface(body, cs.sidebar, None, 0.0)
+        let base = row![
+            style::surface(body, cs.sidebar, 0.0)
                 .width(self.width() - 1.0)
                 .height(Fill),
-            container(Space::new())
-                .width(1)
-                .height(Fill)
-                .style(move |_| container::Style::default().background(cs.line)),
+            vertical_separator(),
         ]
         .height(Fill)
-        .into()
-    }
-
-    fn threads<'a>(&self, view: &View<'a>, cs: Colors) -> iced::widget::Column<'a, Message> {
-        let query = self.search.trim().to_lowercase();
-        let matches = |title: &str| query.is_empty() || title.to_lowercase().contains(&query);
-        let mut threads = view
-            .workspace
-            .threads
-            .values()
-            .filter_map(|thread| {
-                let project = view.workspace.projects.get(&thread.project_id)?;
-                (matches(&project.title) || matches(&thread.title)).then_some((thread, project))
-            })
-            .collect::<Vec<_>>();
-        threads.sort_by(|left, right| right.0.updated_at.cmp(&left.0.updated_at));
-        let now = OffsetDateTime::now_utc();
-        let mut list = column![].spacing(3).width(Fill);
-        if view.group_threads || self.projects || threads.is_empty() {
-            let mut projects = view.workspace.projects.values().collect::<Vec<_>>();
-            match view.project_order {
-                ProjectOrder::Name => {
-                    projects.sort_by_cached_key(|project| project.title.to_lowercase())
-                }
-                ProjectOrder::RecentActivity => {
-                    let mut activity = HashMap::<&str, &str>::new();
-                    for thread in view.workspace.threads.values() {
-                        let stamp = activity
-                            .entry(&thread.project_id)
-                            .or_insert(&thread.updated_at);
-                        *stamp = (*stamp).max(&thread.updated_at);
-                    }
-                    projects.sort_by(|left, right| {
-                        let left = activity
-                            .get(left.id.as_str())
-                            .copied()
-                            .unwrap_or(&left.updated_at);
-                        let right = activity
-                            .get(right.id.as_str())
-                            .copied()
-                            .unwrap_or(&right.updated_at);
-                        right.cmp(left)
-                    });
-                }
-            }
-            for project in projects {
-                let project_threads = threads.iter().filter(|(_, item)| item.id == project.id);
-                if !matches(&project.title) && project_threads.clone().next().is_none() {
-                    continue;
-                }
-                let selected = view.project == Some(project.id.as_str()) && view.thread.is_none();
-                list = list.push(
-                    style::control_with(
-                        row![
-                            style::project_badge(&project.title, cs),
-                            text(short(&project.title, 26)).size(13),
-                        ]
-                        .align_y(Center)
-                        .spacing(6),
-                        cs,
-                        selected_style(selected),
-                    )
-                    .width(Fill)
-                    .padding([6, 7])
-                    .on_press(Message::Project(project.id.clone())),
-                );
-                if view.group_threads {
-                    for (thread, _) in project_threads {
-                        list = list.push(thread_row(thread, project, view.thread, now, cs));
-                    }
-                }
-            }
-        }
-        if !view.group_threads {
-            let (working, idle): (Vec<_>, Vec<_>) = threads.into_iter().partition(|(thread, _)| {
-                view.working_section && thread.runs.last().is_some_and(|run| run.status.is_active())
-            });
-            let mut older = Vec::new();
-            for (index, (thread, project)) in idle.into_iter().enumerate() {
-                if index < RECENT || view.thread == Some(thread.id.as_str()) || !query.is_empty() {
-                    list = list.push(thread_row(thread, project, view.thread, now, cs));
-                } else {
-                    older.push((thread, project));
-                }
-            }
-            if !working.is_empty() {
-                list = list.push(section(
-                    "Working",
-                    working.len(),
-                    self.working,
-                    Message::ToggleWorking,
-                    cs,
-                ));
-                if self.working || !query.is_empty() {
-                    for (thread, project) in working {
-                        list = list.push(thread_row(thread, project, view.thread, now, cs));
-                    }
-                }
-            }
-            if !older.is_empty() {
-                list = list.push(section(
-                    "Settled",
-                    older.len(),
-                    self.settled,
-                    Message::ToggleSettled,
-                    cs,
-                ));
-                if self.settled {
-                    for (thread, project) in older {
-                        list = list.push(thread_row(thread, project, view.thread, now, cs));
-                    }
-                }
-            }
-        }
-        if view.workspace.projects.is_empty() {
-            list = list.push(
-                container(
-                    text("Open a folder to get started.")
-                        .size(13)
-                        .color(cs.muted),
-                )
-                .padding(7),
-            );
-        } else if !query.is_empty()
-            && !view
-                .workspace
-                .projects
-                .values()
-                .any(|project| matches(&project.title))
-            && !view
-                .workspace
-                .threads
-                .values()
-                .any(|thread| matches(&thread.title))
-        {
-            list = list
-                .push(container(text("No matching threads").size(13).color(cs.muted)).padding(7));
-        }
-        list
+        .into();
+        dialog::view(base, self.dialog.as_ref(), now, cs)
     }
 }
 
-fn section<'a>(
-    label: &'static str,
-    count: usize,
-    expanded: bool,
-    message: Message,
-    cs: Colors,
-) -> Element<'a, Message> {
-    let arrow = if expanded { Icon::Up } else { Icon::Down };
-    style::control_with(
-        row![
-            text(label).size(12),
-            Space::new().width(Fill),
-            text(count.to_string()).size(12),
-            arrow.view(cs.muted, 12)
-        ]
-        .align_y(Center)
-        .spacing(6),
-        cs,
-        ButtonStyle::Quiet,
-    )
-    .width(Fill)
-    .padding([7, 8])
-    .on_press(message)
-    .into()
-}
-
-fn thread_row<'a>(
-    thread: &'a Thread,
-    project: &'a Project,
-    current: Option<&str>,
-    now: OffsetDateTime,
-    cs: Colors,
-) -> Element<'a, Message> {
-    let active = thread.runs.last().is_some_and(|run| run.status.is_active());
-    let hint = if active {
-        "Working".to_owned()
-    } else {
-        age(&thread.updated_at, now)
-    };
-    let header = row![
-        style::project_badge(&project.title, cs),
-        text(short(&project.title, 20)).size(12).color(cs.muted),
-        Space::new().width(Fill),
-        text(hint)
-            .size(11)
-            .color(if active { cs.accent } else { cs.muted }),
-    ]
-    .align_y(Center)
-    .spacing(5);
-    let footer = row![
-        Icon::Monitor.view(cs.muted, 12),
-        text("Local").size(11).color(cs.muted),
-        Space::new().width(Fill),
-        Icon::Agent.view(cs.muted, 13),
-    ]
-    .align_y(Center)
-    .spacing(5);
-    style::control_with(
-        column![
-            header,
-            text(short(&thread.title, 33)).size(14).color(cs.text),
-            footer
-        ]
-        .spacing(4)
-        .width(Fill),
-        cs,
-        selected_style(current == Some(thread.id.as_str())),
-    )
-    .width(Fill)
-    .padding([7, 9])
-    .on_press(Message::Thread(thread.id.clone()))
-    .into()
-}
-
-fn selected_style(selected: bool) -> ButtonStyle {
-    if selected {
-        ButtonStyle::Selected
-    } else {
-        ButtonStyle::Plain
-    }
-}
-
-fn age(value: &str, now: OffsetDateTime) -> String {
-    let Ok(at) = OffsetDateTime::parse(value, &Rfc3339) else {
-        return String::new();
-    };
-    let minutes = (now - at).whole_minutes();
-    match minutes {
-        ..=0 => "Now".into(),
-        1..=59 => format!("{minutes}m"),
-        60..=1439 => format!("{}h", minutes / 60),
-        _ => format!("{}d", minutes / 1440),
-    }
+fn wake_at(deadline: &OffsetDateTime) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let deadline = *deadline;
+    iced::futures::stream::once(async move {
+        let remaining = (deadline - OffsetDateTime::now_utc())
+            .try_into()
+            .unwrap_or_default();
+        tokio::time::sleep(remaining).await;
+        Message::Tick
+    })
 }
 
 pub(super) fn short(label: &str, max: usize) -> String {

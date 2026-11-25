@@ -1,0 +1,34 @@
+diff --git a/apps/web/src/components/ThreadTerminalDrawer.tsx b/apps/web/src/components/ThreadTerminalDrawer.tsx
+--- a/apps/web/src/components/ThreadTerminalDrawer.tsx
++++ b/apps/web/src/components/ThreadTerminalDrawer.tsx
+@@ -799,14 +799,6 @@
+           );
+         }),
+       );
+-      if (
+-        hasTerminalWriteAccess() &&
+-        visibleRef.current &&
+-        mount.contains(document.activeElement)
+-      ) {
+-        terminal.focus();
+-      }
+-
+       const clearSelectionAction = () => {
+         selectionActionRequestIdRef.current += 1;
+       };
+@@ -1122,6 +1114,15 @@
+         void sendTerminalInput(data, m(msg("Terminal write failed")));
+       }
+ 
++      // Focusing the surface can emit a terminal focus report synchronously.
++      if (
++        hasTerminalWriteAccess() &&
++        visibleRef.current &&
++        mount.contains(document.activeElement)
++      ) {
++        terminal.focus();
++      }
++
+       const themeObserver = new MutationObserver(() => {
+         const activeTerminal = terminalRef.current;
+         if (!activeTerminal) return;

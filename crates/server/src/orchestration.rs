@@ -11,13 +11,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-use t3coder_core::orchestration::{
-    ModelSelection, ProviderModel, RunStatus, Thread, TokenUsage, Workspace, timestamp,
+use t3coder_core::{
+    environment::{EnvironmentIdentity, EnvironmentSource},
+    orchestration::{
+        ModelSelection, ModelSpeed, PendingApproval, ProviderModel, RunStatus, Subagent, Thread,
+        TokenUsage, TurnOptions, Workspace, record_subagents, timestamp,
+    },
+    terminal::Key,
+    workspace,
 };
-use tokio::{runtime::Handle, sync::watch, time::timeout};
+use time::OffsetDateTime;
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, watch},
+    time::timeout,
+};
 use uuid::Uuid;
 
-use crate::provider::{Codex, Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus};
+use crate::{
+    environment::LocalEnvironment,
+    provider::{Codex, Provider, ProviderEvent, RequestId, ThreadRequest, TurnRequest, TurnStatus},
+    terminal::{self, Launch, OpenMode, Opened},
+};
+
+mod title;
 
 pub(super) const CODEX_INSTANCE: &str = "codex";
 pub(super) const RUNTIME_MODE: &str = "auto-accept-edits";
@@ -25,9 +42,11 @@ pub(super) const RUNTIME_MODE: &str = "auto-accept-edits";
 pub(super) struct Orchestration {
     path: PathBuf,
     _lock: File,
+    environment: Box<dyn EnvironmentSource>,
     store: Mutex<Store>,
     changes: watch::Sender<u64>,
     pub(super) catalog: watch::Sender<ProviderCatalog>,
+    pub(super) terminals: terminal::Manager,
     codex: OsString,
     last_probe: tokio::sync::Mutex<Option<Instant>>,
     runtime: Handle,
@@ -35,12 +54,24 @@ pub(super) struct Orchestration {
 
 struct Store {
     workspace: Workspace,
-    active: HashMap<Uuid, watch::Sender<bool>>,
+    active: HashMap<Uuid, ActiveRun>,
     shutting_down: bool,
+}
+
+struct ActiveRun {
+    stop: watch::Sender<bool>,
+    approvals: mpsc::UnboundedSender<ApprovalResponse>,
+}
+
+struct ApprovalResponse {
+    id: Uuid,
+    approved: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct ProviderCatalog {
+    pub instance_id: &'static str,
+    pub display_name: &'static str,
     pub models: Vec<ProviderModel>,
     pub installed: bool,
     pub available: bool,
@@ -53,12 +84,14 @@ pub(super) struct NewThread {
     pub(super) project_id: String,
     pub(super) title: String,
     pub(super) model: ModelSelection,
+    pub(super) branch: Option<String>,
 }
 
 pub(super) struct Prompt {
     pub(super) id: String,
     pub(super) text: String,
     pub(super) model: Option<ModelSelection>,
+    pub(super) options: TurnOptions,
 }
 
 struct Job {
@@ -68,6 +101,7 @@ struct Job {
     directory: PathBuf,
     model: String,
     text: String,
+    options: TurnOptions,
 }
 
 impl Orchestration {
@@ -96,13 +130,17 @@ impl Orchestration {
         let result = Arc::new(Self {
             path,
             _lock: lock,
+            environment: Box::new(LocalEnvironment::load(directory)?),
             store: Mutex::new(Store {
                 workspace,
                 active: HashMap::new(),
                 shutting_down: false,
             }),
             changes: watch::Sender::new(sequence),
+            terminals: terminal::Manager::new(),
             catalog: watch::Sender::new(ProviderCatalog {
+                instance_id: CODEX_INSTANCE,
+                display_name: "Codex",
                 models: Vec::new(),
                 installed: false,
                 available: false,
@@ -116,6 +154,65 @@ impl Orchestration {
             runtime: Handle::current(),
         });
         Ok(result)
+    }
+
+    pub(super) fn environment(&self) -> &EnvironmentIdentity {
+        self.environment.identity()
+    }
+
+    pub(super) fn open_terminal(
+        &self,
+        key: Key,
+        launch: Launch,
+        mode: OpenMode,
+        history_limit: usize,
+    ) -> io::Result<Option<Opened>> {
+        let thread = key.thread_id.clone();
+        self.terminals
+            .open(key, launch, mode, history_limit, |requested| {
+                self.terminal_directory(&thread, requested)
+            })
+    }
+
+    fn terminal_directory(&self, id: &str, requested: Option<&Path>) -> io::Result<PathBuf> {
+        let roots = self.read(|workspace| {
+            if let Some(thread) = workspace.threads.get(id) {
+                return Ok(workspace
+                    .projects
+                    .get(&thread.project_id)
+                    .filter(|_| thread.metadata.archived_at.is_none())
+                    .map(|project| vec![project.root.clone()])
+                    .unwrap_or_default());
+            }
+            // The Web and local clients allocate draft IDs before saving a thread.
+            if Uuid::parse_str(id).is_ok() && requested.is_some_and(Path::is_absolute) {
+                Ok(workspace
+                    .projects
+                    .values()
+                    .map(|project| project.root.clone())
+                    .collect())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Terminal thread does not exist",
+                ))
+            }
+        })??;
+        let root = roots.first().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "The terminal has no active workspace",
+            )
+        })?;
+        let cwd = workspace::open_directory(requested.unwrap_or(root), root, false)?;
+        if roots.iter().any(|root| cwd.starts_with(root)) {
+            Ok(cwd)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Terminal directory must be inside its workspace",
+            ))
+        }
     }
 
     pub(super) fn probe(self: &Arc<Self>) {
@@ -135,6 +232,8 @@ impl Orchestration {
                 let _ = codex.shutdown().await;
                 match result {
                     Ok(catalog) => ProviderCatalog {
+                        instance_id: CODEX_INSTANCE,
+                        display_name: "Codex",
                         models: catalog.models,
                         installed: true,
                         available: catalog.available,
@@ -153,6 +252,23 @@ impl Orchestration {
 
     pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    pub(super) async fn previous_subagents(&self, thread_id: &str) -> io::Result<Vec<Subagent>> {
+        let native = self.read(|workspace| {
+            workspace
+                .threads
+                .get(thread_id)
+                .filter(|thread| thread.model.instance_id == CODEX_INSTANCE)
+                .and_then(|thread| thread.native_id.clone())
+        })?;
+        let Some(native) = native else {
+            return Ok(Vec::new());
+        };
+        let mut provider = Codex::connect(&self.codex).await?;
+        let result = provider.read_subagents(&native).await;
+        let _ = provider.shutdown().await;
+        result
     }
 
     pub(super) fn read<T>(&self, read: impl FnOnce(&Workspace) -> T) -> io::Result<T> {
@@ -189,6 +305,34 @@ impl Orchestration {
         Ok(())
     }
 
+    fn validate_options(
+        &self,
+        selection: &ModelSelection,
+        options: &TurnOptions,
+    ) -> io::Result<()> {
+        let catalog = self.catalog.borrow();
+        let model = catalog
+            .models
+            .iter()
+            .find(|model| model.slug == selection.model);
+        if let Some(effort) = &options.reasoning_effort
+            && model.is_none_or(|model| !model.reasoning_efforts.contains(effort))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "This model no longer offers the selected reasoning level",
+            ));
+        }
+        if options.speed == Some(ModelSpeed::Fast) && model.is_none_or(|model| !model.supports_fast)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "This model does not offer Fast",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn open_thread(
         self: &Arc<Self>,
         thread: NewThread,
@@ -197,12 +341,16 @@ impl Orchestration {
         self.validate_model(&thread.model)?;
         let mut store = self.lock()?;
         let mut draft = store.workspace.clone();
+        let created = !draft.threads.contains_key(&thread.id);
         draft.open_thread(
             thread.id.clone(),
             thread.project_id,
             thread.title,
             thread.model,
         )?;
+        if created {
+            draft.thread_mut(&thread.id)?.branch = thread.branch;
+        }
         self.apply_prompt(&mut store, draft, &thread.id, prompt)
     }
 
@@ -228,8 +376,10 @@ impl Orchestration {
         }
         let thread = draft.thread_mut(thread_id)?;
         let run = if let Some(prompt) = prompt {
-            self.validate_model(prompt.model.as_ref().unwrap_or(&thread.model))?;
-            thread.begin(prompt.id, prompt.text, prompt.model)?
+            let model = prompt.model.as_ref().unwrap_or(&thread.model);
+            self.validate_model(model)?;
+            self.validate_options(model, &prompt.options)?;
+            thread.begin_with_options(prompt.id, prompt.text, prompt.model, prompt.options)?
         } else {
             None
         };
@@ -243,15 +393,17 @@ impl Orchestration {
                 directory: draft.projects[&thread.project_id].root.clone(),
                 model: run.model.model.clone(),
                 text: run.prompt.clone(),
+                options: run.options.clone(),
             }
         });
         let sequence = self.commit(store, draft)?;
         if let Some(job) = job {
             let (stop, stopped) = watch::channel(false);
-            store.active.insert(job.id, stop);
+            let (approvals, responses) = mpsc::unbounded_channel();
+            store.active.insert(job.id, ActiveRun { stop, approvals });
             let service = Arc::clone(self);
             self.runtime
-                .spawn(async move { service.execute(job, stopped).await });
+                .spawn(async move { service.execute(job, stopped, responses).await });
         }
         Ok((thread, sequence))
     }
@@ -264,21 +416,69 @@ impl Orchestration {
             .get(thread_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Thread does not exist"))?;
         if thread.runs.last().is_some_and(|run| run.id == id)
-            && let Some(stop) = store.active.get(&id)
+            && let Some(active) = store.active.get(&id)
         {
-            stop.send_replace(true);
+            active.stop.send_replace(true);
         }
         Ok(store.workspace.sequence)
     }
 
-    pub(super) async fn shutdown(&self) {
+    pub(super) fn respond_to_approval(
+        &self,
+        thread_id: &str,
+        run_id: Uuid,
+        id: Uuid,
+        approved: bool,
+    ) -> io::Result<()> {
+        let mut store = self.lock()?;
+        let resolved = || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "This approval is no longer pending",
+            )
+        };
+        let active = store.active.get(&run_id).ok_or_else(resolved)?;
+        if *active.stop.borrow() {
+            return Err(resolved());
+        }
+        let responses = active.approvals.clone();
+        let run = store
+            .workspace
+            .thread_mut(thread_id)?
+            .runs
+            .last_mut()
+            .filter(|run| run.id == run_id && run.status.is_active())
+            .ok_or_else(resolved)?;
+        let index = run
+            .approvals
+            .iter()
+            .position(|approval| approval.id == id)
+            .ok_or_else(resolved)?;
+        if approved && !run.approvals[index].prompt.can_approve {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "This request cannot be approved once",
+            ));
+        }
+        responses
+            .send(ApprovalResponse { id, approved })
+            .map_err(|_| resolved())?;
+        run.approvals.remove(index);
+        store.workspace.sequence += 1;
+        self.changes.send_replace(store.workspace.sequence);
+        Ok(())
+    }
+
+    pub(super) async fn shutdown(self: &Arc<Self>) {
         let mut changes = self.subscribe();
         if let Ok(mut store) = self.lock() {
             store.shutting_down = true;
-            for stop in store.active.values() {
-                stop.send_replace(true);
+            for active in store.active.values() {
+                active.stop.send_replace(true);
             }
         }
+        let service = Arc::clone(self);
+        let terminals = tokio::task::spawn_blocking(move || service.terminals.shutdown());
         let _ = timeout(Duration::from_secs(12), async {
             while self.lock().is_ok_and(|store| !store.active.is_empty()) {
                 if changes.changed().await.is_err() {
@@ -287,15 +487,21 @@ impl Orchestration {
             }
         })
         .await;
+        let _ = terminals.await;
     }
 
-    async fn execute(&self, job: Job, mut stop: watch::Receiver<bool>) {
+    async fn execute(
+        &self,
+        job: Job,
+        mut stop: watch::Receiver<bool>,
+        mut responses: mpsc::UnboundedReceiver<ApprovalResponse>,
+    ) {
         let outcome = if *stop.borrow() {
             Ok(TurnStatus::Interrupted)
         } else {
             match Codex::connect(&self.codex).await {
                 Ok(mut codex) => {
-                    let outcome = self.run(&mut codex, &job, &mut stop).await;
+                    let outcome = self.run(&mut codex, &job, &mut stop, &mut responses).await;
                     let _ = codex.shutdown().await;
                     outcome
                 }
@@ -317,6 +523,9 @@ impl Orchestration {
                 && let Some(run) = thread.runs.last_mut().filter(|run| run.id == job.id)
             {
                 run.finish(status, error);
+                if status == RunStatus::Failed {
+                    thread.wake_for_attention(OffsetDateTime::now_utc());
+                }
                 thread.updated_at = timestamp();
                 draft.sequence = store.workspace.sequence + 1;
                 if let Err(error) = self.persist(&draft) {
@@ -342,6 +551,7 @@ impl Orchestration {
         provider: &mut dyn Provider,
         job: &Job,
         stop: &mut watch::Receiver<bool>,
+        responses: &mut mpsc::UnboundedReceiver<ApprovalResponse>,
     ) -> io::Result<TurnStatus> {
         let request = match &job.native_id {
             Some(thread_id) => ThreadRequest::Resume { thread_id },
@@ -364,17 +574,13 @@ impl Orchestration {
                 text: &job.text,
                 model: Some(&job.model),
                 workspace: Some(&job.directory),
+                options: &job.options,
             })
             .await?;
-        self.edit(|workspace| {
-            let thread = workspace.thread_mut(&job.thread_id)?;
-            let run = thread.runs.last_mut().expect("active run");
-            run.start();
-            thread.updated_at = timestamp();
-            Ok(())
-        })?;
+        self.edit(|workspace| workspace.thread_mut(&job.thread_id)?.start_run())?;
         let mut interrupted = false;
         let mut usage_baseline = None;
+        let mut pending_approvals = HashMap::<RequestId, Uuid>::new();
         loop {
             let event = if interrupted {
                 timeout(Duration::from_secs(8), provider.next_event())
@@ -391,9 +597,27 @@ impl Orchestration {
                         interrupted = true;
                         continue;
                     }
+                    Some(response) = responses.recv() => {
+                        if let Some(id) = pending_approvals.iter()
+                            .find(|(_, id)| **id == response.id)
+                            .map(|(id, _)| id.clone())
+                        {
+                            pending_approvals.remove(&id);
+                            provider.respond_to_approval(&id, response.approved).await?;
+                        }
+                        continue;
+                    }
                     event = provider.next_event() => event?,
                 }
             };
+            if let ProviderEvent::ApprovalRequested {
+                turn: current, id, ..
+            } = &event
+                && (current != &turn || interrupted)
+            {
+                provider.respond_to_approval(id, false).await?;
+                continue;
+            }
             let mut store = self.lock()?;
             let thread = store.workspace.thread_mut(&job.thread_id)?;
             let run = thread.runs.last_mut().expect("active run");
@@ -421,6 +645,32 @@ impl Orchestration {
                         .and_then(|previous| usage_delta(previous, total))
                         .unwrap_or(last);
                     run.token_usage.get_or_insert_default().add(delta);
+                }
+                ProviderEvent::Subagents {
+                    parent,
+                    agents,
+                    discover,
+                } if parent == turn.thread_id
+                    || thread.subagents.iter().any(|agent| agent.id == parent) =>
+                {
+                    if !record_subagents(&mut thread.subagents, agents, discover) {
+                        continue;
+                    }
+                }
+                ProviderEvent::ApprovalRequested { id, prompt, .. } => {
+                    if pending_approvals.contains_key(&id) {
+                        continue;
+                    }
+                    let key = Uuid::new_v4();
+                    pending_approvals.insert(id, key);
+                    run.approvals.push(PendingApproval { id: key, prompt });
+                    thread.wake_for_attention(OffsetDateTime::now_utc());
+                }
+                ProviderEvent::ApprovalResolved(id) => {
+                    let Some(key) = pending_approvals.remove(&id) else {
+                        continue;
+                    };
+                    run.approvals.retain(|approval| approval.id != key);
                 }
                 ProviderEvent::TurnFinished {
                     turn: current,
@@ -478,6 +728,8 @@ fn usage_delta(previous: TokenUsage, current: TokenUsage) -> Option<TokenUsage> 
 impl ProviderCatalog {
     fn failed(installed: bool, error: io::Error) -> Self {
         Self {
+            instance_id: CODEX_INSTANCE,
+            display_name: "Codex",
             models: Vec::new(),
             installed,
             available: false,

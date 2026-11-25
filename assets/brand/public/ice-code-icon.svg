@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>ice code</title>
+  <rect width="256" height="256" rx="59.08" fill="#13201f"/>
+  <g transform="translate(29.54 29.54) scale(.76923)">
+    <path fill="#76f2d9" d="M83 26H168.37L194 51.63 62 87V47Z"/>
+    <path fill="#edf7f2" d="M62 115 194 79.63V194L158 230H86L62 206Z"/>
+  </g>
+</svg>

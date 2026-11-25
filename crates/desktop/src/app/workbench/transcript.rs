@@ -4,10 +4,18 @@ use iced::{
     Element, Fill, Task, clipboard,
     widget::{Space, column, container, markdown, row, scrollable, stack, text},
 };
+use shadcn_iced::{
+    bubble::{Align, Bubble, Variant},
+    empty::empty,
+    icon::lucide,
+    message::message,
+    scroll_area::scroll_area,
+    separator::separator,
+};
 use t3coder_core::orchestration::{Run, RunStatus, Thread};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::app::style::{self, Appearance, ButtonStyle, Colors, Icon};
+use crate::app::style::{self, Appearance, ButtonStyle, Colors};
 
 const SCROLL: &str = "thread-transcript";
 
@@ -83,16 +91,9 @@ impl Transcript {
     ) -> Element<'a, Message> {
         let cs = appearance.colors();
         let Some(thread) = thread.filter(|thread| !thread.runs.is_empty()) else {
-            return container(
-                column![
-                    Icon::Compose.view(cs.accent, 27),
-                    text("New thread").size(22),
-                ]
-                .spacing(8)
-                .align_x(iced::Center),
-            )
-            .center(Fill)
-            .into();
+            return container(empty("New thread").icon(lucide::SQUARE_PEN))
+                .center(Fill)
+                .into();
         };
         let mut turns = column![].spacing(28).width(Fill);
         for run in &thread.runs {
@@ -102,11 +103,10 @@ impl Transcript {
                 prompt = prompt.push(time_label(&run.requested_at, cs));
             }
             content = content.push(
-                container(
-                    style::surface(prompt.padding([10, 13]), cs.selected, None, 16.0)
-                        .max_width(width * 0.84),
-                )
-                .align_right(Fill),
+                Bubble::new(prompt)
+                    .variant(Variant::Secondary)
+                    .align(Align::End)
+                    .max_width(width * 0.84),
             );
             let meta = row![
                 text(activity(run))
@@ -118,42 +118,41 @@ impl Transcript {
                     }),
                 Space::new().width(Fill),
                 style::icon_button(
-                    Icon::Copy,
+                    lucide::COPY,
                     "Copy prompt",
-                    cs,
                     ButtonStyle::Quiet,
                     Some(Message::Copy(run.prompt.clone()))
                 ),
             ]
             .align_y(iced::Center);
-            content = content.push(column![meta, style::divider(cs)].spacing(2));
+            content = content.push(column![meta, separator()].spacing(2));
             for reply in &run.replies {
-                if let Some((_, items)) = self.replies.get(&reply.id.to_string()) {
-                    let md = markdown::view(
+                let body = if let Some((_, items)) = self.replies.get(&reply.id.to_string()) {
+                    markdown::view(
                         items,
                         markdown::Settings::with_text_size(15, appearance.theme().palette()),
                     )
-                    .map(|uri| Message::OpenLink(uri.to_string()));
-                    content = content.push(md);
+                    .map(|uri| Message::OpenLink(uri.to_string()))
                 } else {
-                    content = content.push(text(&reply.text).size(15));
-                }
+                    text(&reply.text).size(15).into()
+                };
                 let reply_details = if timestamps {
                     row![time_label(&reply.created_at, cs)]
                 } else {
                     row![]
                 };
                 content = content.push(
-                    reply_details
-                        .push(Space::new().width(Fill))
-                        .push(style::icon_button(
-                            Icon::Copy,
-                            "Copy reply",
-                            cs,
-                            ButtonStyle::Quiet,
-                            Some(Message::Copy(reply.text.clone())),
-                        ))
-                        .align_y(iced::Center),
+                    message().ghost(true).push(body).footer_content(
+                        reply_details
+                            .push(Space::new().width(Fill))
+                            .push(style::icon_button(
+                                lucide::COPY,
+                                "Copy reply",
+                                ButtonStyle::Quiet,
+                                Some(Message::Copy(reply.text.clone())),
+                            ))
+                            .align_y(iced::Center),
+                    ),
                 );
             }
             if let Some(error) = &run.error {
@@ -162,7 +161,7 @@ impl Transcript {
             turns = turns.push(content);
         }
         let body = container(container(turns).width(width).padding([17, 0])).center_x(Fill);
-        let timeline = scrollable(body)
+        let timeline = scroll_area(body)
             .id(SCROLL)
             .on_scroll(|view| Message::Scrolled(view.relative_offset().y))
             .height(Fill)
@@ -172,12 +171,11 @@ impl Transcript {
         } else {
             let latest = style::control_with(
                 row![
-                    Icon::Down.view(cs.text, 13),
+                    lucide::ARROW_DOWN.sized(13).color(cs.text),
                     text("Jump to latest").size(12)
                 ]
                 .align_y(iced::Center)
                 .spacing(5),
-                cs,
                 ButtonStyle::Selected,
             )
             .on_press(Message::Latest);

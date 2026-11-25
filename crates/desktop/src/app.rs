@@ -1,13 +1,16 @@
 use std::{error::Error, io, path::PathBuf, sync::mpsc};
 
 use iced::{Element, Task, Theme, widget::Space, window};
+use shadcn_iced::{ApplicationExt, primitive::tab_order};
 use t3coder_core::runtime::RuntimePaths;
 
 use crate::activation;
 
 mod backend;
+mod brand;
 mod settings;
 mod style;
+mod titlebar;
 mod usage;
 mod windows;
 mod workbench;
@@ -87,7 +90,16 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
     iced::daemon(boot, Desktop::update, Desktop::view)
         .title(Desktop::title)
         .theme(Desktop::theme)
-        .subscription(|_| Windows::subscription().map(Message::Window))
+        .subscription(|desktop: &Desktop| {
+            iced::Subscription::batch([
+                Windows::subscription().map(Message::Window),
+                desktop
+                    .workbench
+                    .subscription(&desktop.backend, desktop.settings.preferences.show_details)
+                    .map(Message::Workbench),
+            ])
+        })
+        .shadcn_iced()
         .run()?;
     if let Ok(error) = errors.try_recv() {
         return Err(error.into());
@@ -149,13 +161,23 @@ impl Desktop {
             Message::Workbench(message) => {
                 match self
                     .workbench
-                    .update(message, &self.backend, self.settings.preferences)
+                    .update(message, &self.backend, &self.settings)
                 {
                     workbench::Action::Task(task) => task.map(Message::Workbench),
                     workbench::Action::Settings => {
                         self.windows.show(Kind::Settings).map(Message::Window)
                     }
                     workbench::Action::Usage => self.windows.show(Kind::Usage).map(Message::Window),
+                    workbench::Action::Titlebar(message) => {
+                        self.update_window(windows::Message::Titlebar(message))
+                    }
+                    workbench::Action::ToggleFavorite(model) => {
+                        if let Err(error) = self.settings.toggle_favorite(model) {
+                            self.workbench
+                                .show_composer_error(format!("Could not save favorites: {error}"));
+                        }
+                        Task::none()
+                    }
                     workbench::Action::Retry => self
                         .backend
                         .connect(self.userdata.clone())
@@ -184,16 +206,20 @@ impl Desktop {
                 }
                 Task::none()
             }
-            Message::Window(message) => match self.windows.update(message) {
-                windows::Action::Task(task) => task.map(Message::Window),
-                windows::Action::Shortcut(shortcut) => self
-                    .workbench
-                    .shortcut(shortcut)
-                    .map_or_else(Task::none, |message| {
-                        Task::done(Message::Workbench(message))
-                    }),
-                windows::Action::Quit => self.shutdown().chain(iced::exit()),
-            },
+            Message::Window(message) => self.update_window(message),
+        }
+    }
+
+    fn update_window(&mut self, message: windows::Message) -> Task<Message> {
+        match self.windows.update(message) {
+            windows::Action::Task(task) => task.map(Message::Window),
+            windows::Action::Shortcut(shortcut) => self
+                .workbench
+                .shortcut(shortcut)
+                .map_or_else(Task::none, |message| {
+                    Task::done(Message::Workbench(message))
+                }),
+            windows::Action::Quit => self.shutdown().chain(iced::exit()),
         }
     }
 
@@ -205,10 +231,15 @@ impl Desktop {
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         let preferences = self.settings.preferences;
         let colors = preferences.appearance.colors();
-        match self.windows.kind(id) {
+        let content = match self.windows.kind(id) {
             Some(Kind::Workbench) => self
                 .workbench
-                .view(&self.backend, preferences, self.windows.main_size.width)
+                .view(
+                    &self.backend,
+                    &self.settings,
+                    self.windows.main_size.width,
+                    self.windows.main_maximized,
+                )
                 .map(Message::Workbench),
             Some(Kind::Settings) => self
                 .settings
@@ -219,6 +250,7 @@ impl Desktop {
                 .view(&self.backend.workspace, colors)
                 .map(Message::Usage),
             None => Space::new().into(),
-        }
+        };
+        tab_order(content).into()
     }
 }

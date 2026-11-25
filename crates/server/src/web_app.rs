@@ -5,6 +5,8 @@ use actix_web::{Error, HttpRequest, HttpResponse, http::header, web};
 
 use crate::ServerState;
 
+mod brand;
+
 pub(super) async fn file(
     request: HttpRequest,
     path: web::Path<String>,
@@ -19,6 +21,14 @@ pub(super) async fn file(
             .any(|prefix| relative.starts_with(prefix))
     {
         return Ok(HttpResponse::NotFound().finish());
+    }
+
+    if let Some((content_type, bytes)) = brand::asset(&relative) {
+        let mut response = HttpResponse::Ok()
+            .content_type(content_type)
+            .body(web::Bytes::from_static(bytes));
+        set_asset_headers(&mut response);
+        return Ok(response);
     }
 
     let accepts_html = request
@@ -64,6 +74,17 @@ pub(super) async fn file(
         .extension()
         .is_some_and(|extension| extension == "html");
     let mut response = file.into_response(&request);
+    set_asset_headers(&mut response);
+    if is_html {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+    }
+    Ok(response)
+}
+
+fn set_asset_headers(response: &mut HttpResponse) {
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
@@ -73,11 +94,4 @@ pub(super) async fn file(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
     );
-    if is_html {
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            header::HeaderValue::from_static("frame-ancestors 'none'"),
-        );
-    }
-    Ok(response)
 }

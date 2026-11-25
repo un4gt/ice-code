@@ -6,8 +6,10 @@ use serde_json::Value;
 use url::Url;
 
 mod auth;
+mod environment;
 mod orchestration;
 mod rpc;
+mod terminal;
 mod web_app;
 
 pub mod launch;

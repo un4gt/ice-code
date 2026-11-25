@@ -1,6 +1,5 @@
 use std::{
-    env, fs,
-    io::{self, Write},
+    env, fs, io,
     net::{IpAddr, TcpListener},
     path::{Path, PathBuf},
     task::Poll,
@@ -65,10 +64,10 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
     let logs_dir = state_dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
     let orchestration = Orchestration::open(&state_dir)?;
-    let environment_id = load_environment_id(&state_dir)?;
+    let identity = orchestration.environment();
     let environment = json!({
-        "environmentId": environment_id.to_string(),
-        "label": "ice code",
+        "environmentId": identity.id.to_string(),
+        "label": identity.name,
         "platform": { "os": environment_os(), "arch": environment_arch(), "machine": "desktop" },
         "serverVersion": env!("CARGO_PKG_VERSION"),
         "orchestrationProtocolVersion": 2,
@@ -88,7 +87,10 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
         "auth": auth.descriptor(),
         "cwd": cwd.to_string_lossy(),
         "keybindingsConfigPath": state_dir.join("keybindings.json").to_string_lossy(),
-        "keybindings": [],
+        "keybindings": [{
+            "command": "terminal.toggle",
+            "shortcut": { "key": "j", "metaKey": false, "ctrlKey": false, "shiftKey": false, "altKey": false, "modKey": true }
+        }],
         "issues": [],
         "providers": [],
         "availableEditors": [],
@@ -293,29 +295,6 @@ async fn check_origin(
         ));
     }
     next.call(request).await
-}
-
-fn load_environment_id(state_dir: &Path) -> io::Result<Uuid> {
-    let path = state_dir.join("environment-id");
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let identity = Uuid::new_v4();
-            let mut file = tempfile::NamedTempFile::new_in(state_dir)?;
-            writeln!(file, "{identity}")?;
-            file.as_file().sync_all()?;
-            match file.persist_noclobber(&path) {
-                Ok(_) => return Ok(identity),
-                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                    fs::read_to_string(&path)?
-                }
-                Err(error) => return Err(error.error),
-            }
-        }
-        Err(error) => return Err(error),
-    };
-    Uuid::parse_str(contents.trim())
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn environment_os() -> &'static str {

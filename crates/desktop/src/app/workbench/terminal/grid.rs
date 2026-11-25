@@ -1,0 +1,200 @@
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
+
+use alacritty_terminal::{
+    Term,
+    event::{Event, EventListener, WindowSize},
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
+    term::{Config, TermDamage, TermMode},
+    vte::ansi::Processor,
+};
+use t3coder_core::terminal::Size;
+
+use super::paint::{Metrics, Palette};
+
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct Grid {
+    pub term: Term<Events>,
+    parser: Processor,
+    events: mpsc::Receiver<Event>,
+    pub generation: u64,
+    pub lines: Vec<u64>,
+    revision: u64,
+    pub size: Size,
+}
+
+#[derive(Clone)]
+pub(super) struct Events(mpsc::Sender<Event>);
+
+impl EventListener for Events {
+    fn send_event(&self, event: Event) {
+        let _ = self.0.send(event);
+    }
+}
+
+struct DimensionsOf(Size);
+
+impl Dimensions for DimensionsOf {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+
+    fn screen_lines(&self) -> usize {
+        usize::from(self.0.rows)
+    }
+
+    fn columns(&self) -> usize {
+        usize::from(self.0.cols)
+    }
+}
+
+impl Grid {
+    pub(super) fn new(size: Size) -> Self {
+        let (events, receiver) = mpsc::channel();
+        Self {
+            term: Term::new(Config::default(), &DimensionsOf(size), Events(events)),
+            parser: Processor::new(),
+            events: receiver,
+            generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+            lines: vec![1; usize::from(size.rows)],
+            revision: 1,
+            size,
+        }
+    }
+
+    pub(super) fn replay(&mut self, history: &str) {
+        self.parser.advance(&mut self.term, history.as_bytes());
+        self.events.try_iter().for_each(drop);
+        self.damage();
+    }
+
+    pub(super) fn feed(&mut self, text: &str, palette: Palette, pixels: Metrics) -> Vec<Vec<u8>> {
+        self.parser.advance(&mut self.term, text.as_bytes());
+        self.damage();
+        self.events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::PtyWrite(text) => Some(text.into_bytes()),
+                Event::ColorRequest(index, format) => {
+                    let colors = self.term.renderable_content().colors;
+                    Some(format(palette.rgb(colors, index)).into_bytes())
+                }
+                Event::TextAreaSizeRequest(format) => Some(
+                    format(WindowSize {
+                        num_lines: self.size.rows,
+                        num_cols: self.size.cols,
+                        cell_width: pixels.width.round() as u16,
+                        cell_height: pixels.height.round() as u16,
+                    })
+                    .into_bytes(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn resize(&mut self, size: Size) {
+        if self.size != size {
+            self.size = size;
+            self.term.resize(DimensionsOf(size));
+            self.lines.resize(usize::from(size.rows), 0);
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn scroll(&mut self, count: i32) {
+        self.term.scroll_display(Scroll::Delta(count));
+        self.invalidate();
+    }
+
+    pub(super) fn snap_to_bottom(&mut self) {
+        if self.term.grid().display_offset() != 0 {
+            self.term.scroll_display(Scroll::Bottom);
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn select(&mut self, col: usize, row: usize, side: Side, start: bool) {
+        let point = self.point(col, row);
+        if start {
+            self.term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+        } else if let Some(selection) = &mut self.term.selection {
+            selection.update(point, side);
+        }
+        self.invalidate();
+    }
+
+    pub(super) fn selection(&self) -> Option<String> {
+        self.term
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
+    }
+
+    pub(super) fn point(&self, col: usize, row: usize) -> Point {
+        let offset = self.term.grid().display_offset() as i32;
+        Point::new(Line(row as i32 - offset), Column(col))
+    }
+
+    pub(super) fn mode(&self) -> TermMode {
+        *self.term.mode()
+    }
+
+    fn invalidate(&mut self) {
+        self.revision += 1;
+        self.lines.fill(self.revision);
+    }
+
+    fn damage(&mut self) {
+        self.revision += 1;
+        match self.term.damage() {
+            TermDamage::Full => self.lines.fill(self.revision),
+            TermDamage::Partial(lines) => {
+                for damage in lines {
+                    if let Some(line) = self.lines.get_mut(damage.line) {
+                        *line = self.revision;
+                    }
+                }
+            }
+        }
+        self.term.reset_damage();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::style::Appearance;
+
+    #[test]
+    fn color_queries_follow_the_current_theme_and_respect_overrides() {
+        let mut grid = Grid::new(Size::default());
+        let metrics = Metrics {
+            width: 8.0,
+            height: 20.0,
+        };
+        let query = "\x1b]11;?\x07\x1b]4;1;?\x07";
+        let light = grid.feed(query, Palette::new(Appearance::Light), metrics);
+        assert_eq!(
+            light.concat(),
+            b"\x1b]11;rgb:f9f9/f7f7/f5f5\x07\x1b]4;1;rgb:a1a1/3535/2727\x07"
+        );
+
+        let forest = grid.feed(query, Palette::new(Appearance::Forest), metrics);
+        assert_eq!(
+            forest.concat(),
+            b"\x1b]11;rgb:1919/2727/2020\x07\x1b]4;1;rgb:e1e1/6969/7575\x07"
+        );
+
+        let customized = grid.feed(
+            "\x1b]11;#123456\x07\x1b]11;?\x07",
+            Palette::new(Appearance::Graphite),
+            metrics,
+        );
+        assert_eq!(customized.concat(), b"\x1b]11;rgb:1212/3434/5656\x07");
+    }
+}

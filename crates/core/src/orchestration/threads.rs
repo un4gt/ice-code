@@ -1,0 +1,216 @@
+use std::io;
+
+use serde::{Deserialize, Serialize};
+use time::{Duration, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+
+use super::{RunStatus, Thread, Workspace, require_text, timestamp};
+
+const AUTO_SETTLE_AFTER: Duration = Duration::days(7);
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ThreadMetadata {
+    pub pinned_at: Option<String>,
+    pub settled_at: Option<String>,
+    pub snoozed_until: Option<String>,
+    pub archived_at: Option<String>,
+    pub unread: bool,
+    pub activated_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadSection {
+    Pinned,
+    Active,
+    Settled,
+    Snoozed,
+    Archived,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadMutation {
+    Pin(bool),
+    Settle,
+    Activate,
+    Snooze(OffsetDateTime),
+    Wake,
+    Rename(String),
+    SetUnread(bool),
+    Archive(bool),
+    Delete,
+}
+
+impl Workspace {
+    pub fn mutate_thread(
+        &mut self,
+        id: &str,
+        mutation: ThreadMutation,
+        now: OffsetDateTime,
+    ) -> io::Result<()> {
+        let thread = self.thread_mut(id)?;
+        match mutation {
+            ThreadMutation::Pin(true) => {
+                if thread.metadata.pinned_at.is_none() {
+                    thread.metadata.pinned_at = Some(format_date(now)?);
+                }
+                thread.metadata.settled_at = None;
+                thread.metadata.snoozed_until = None;
+            }
+            ThreadMutation::Pin(false) => thread.metadata.pinned_at = None,
+            ThreadMutation::Settle => {
+                if thread.metadata.settled_at.is_none() {
+                    thread.metadata.settled_at = Some(format_date(now)?);
+                }
+                thread.metadata.pinned_at = None;
+                thread.metadata.snoozed_until = None;
+            }
+            ThreadMutation::Activate => {
+                thread.metadata.activated_at = Some(format_date(now)?);
+                thread.metadata.pinned_at = None;
+                thread.metadata.settled_at = None;
+                thread.metadata.snoozed_until = None;
+                thread.metadata.archived_at = None;
+            }
+            ThreadMutation::Snooze(until) => {
+                if until <= now {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Choose a future time to wake the thread",
+                    ));
+                }
+                if thread.runs.last().is_some_and(|run| {
+                    run.status == RunStatus::Starting || !run.approvals.is_empty()
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Wait for the run to start or resolve its approval before snoozing",
+                    ));
+                }
+                thread.metadata.snoozed_until = Some(format_date(until)?);
+                thread.metadata.pinned_at = None;
+                thread.metadata.settled_at = None;
+            }
+            ThreadMutation::Wake => {
+                if thread.metadata.snoozed_until.is_some() {
+                    thread.wake_at(format_date(now)?);
+                }
+            }
+            ThreadMutation::Rename(title) => {
+                require_text(&title, "Thread title")?;
+                thread.title_revision = thread
+                    .title_revision
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("Thread title revision is exhausted"))?;
+                thread.title = title;
+            }
+            ThreadMutation::SetUnread(unread) => thread.metadata.unread = unread,
+            ThreadMutation::Archive(true) => {
+                if thread.metadata.archived_at.is_none() {
+                    thread.metadata.archived_at = Some(format_date(now)?);
+                }
+            }
+            ThreadMutation::Archive(false) => thread.metadata.archived_at = None,
+            ThreadMutation::Delete => {
+                if thread.has_active_run() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Stop the active run before deleting the thread",
+                    ));
+                }
+                self.threads.remove(id);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Thread {
+    pub fn section(&self, now: OffsetDateTime, auto_settle: bool) -> ThreadSection {
+        if self.metadata.archived_at.is_some() {
+            ThreadSection::Archived
+        } else if self.metadata.pinned_at.is_some() {
+            ThreadSection::Pinned
+        } else if self.snooze_deadline().is_some_and(|until| until > now) {
+            ThreadSection::Snoozed
+        } else if self.metadata.settled_at.is_some()
+            || (auto_settle
+                && !self.has_active_run()
+                && now - self.activity_at(now) >= AUTO_SETTLE_AFTER)
+        {
+            ThreadSection::Settled
+        } else {
+            ThreadSection::Active
+        }
+    }
+
+    /// Latest turn activity or activation, including a snooze whose deadline has passed.
+    pub fn activity_at(&self, now: OffsetDateTime) -> OffsetDateTime {
+        let run_activity = self.runs.last().and_then(|run| {
+            [
+                Some(run.requested_at.as_str()),
+                run.started_at.as_deref(),
+                run.completed_at.as_deref(),
+            ]
+            .into_iter()
+            .filter_map(parse_date)
+            .max()
+        });
+        let activity = run_activity
+            .or_else(|| parse_date(Some(&self.updated_at)))
+            .or_else(|| parse_date(Some(&self.created_at)));
+        [
+            activity,
+            parse_date(self.metadata.activated_at.as_deref()),
+            self.snooze_deadline().filter(|until| *until <= now),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(now)
+    }
+
+    /// Record that the provider successfully started the reserved run.
+    pub fn start_run(&mut self) -> io::Result<()> {
+        let run = self
+            .runs
+            .last_mut()
+            .filter(|run| run.status == RunStatus::Starting)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "No run is starting"))?;
+        run.start();
+        self.metadata.settled_at = None;
+        self.updated_at = timestamp();
+        Ok(())
+    }
+
+    /// End a current snooze when a new approval or failure needs attention.
+    pub fn wake_for_attention(&mut self, now: OffsetDateTime) {
+        if self.section(now, false) == ThreadSection::Snoozed
+            && let Ok(at) = format_date(now)
+        {
+            self.wake_at(at);
+        }
+    }
+
+    fn wake_at(&mut self, at: String) {
+        self.metadata.snoozed_until = None;
+        self.metadata.activated_at = Some(at);
+    }
+
+    fn snooze_deadline(&self) -> Option<OffsetDateTime> {
+        parse_date(self.metadata.snoozed_until.as_deref())
+    }
+
+    fn has_active_run(&self) -> bool {
+        self.runs.last().is_some_and(|run| run.status.is_active())
+    }
+}
+
+fn format_date(date: OffsetDateTime) -> io::Result<String> {
+    date.to_offset(UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+fn parse_date(value: Option<&str>) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(value?, &Rfc3339).ok()
+}

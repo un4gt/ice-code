@@ -1,0 +1,404 @@
+use std::sync::LazyLock;
+
+use iced::{
+    Center, Color, Element, Fill, Shadow, Theme, Vector, border,
+    widget::{Column, Space, column, container, row, svg, text},
+};
+use shadcn_iced::{
+    button::Size,
+    icon::lucide,
+    input::input,
+    kbd::kbd,
+    primitive::{Align, Anchored, Side, composition},
+    scroll_area::scroll_area,
+    separator::{separator, vertical_separator},
+    tokens,
+    tooltip::tooltip,
+};
+use t3coder_core::orchestration::{ModelSpeed, ProviderModel, TurnOptions};
+
+use super::{Context, LIST, Message, ModelPicker, ROW_HEIGHT, SEARCH, Selection};
+use crate::app::{
+    style::{self, ButtonStyle, Colors},
+    windows::Shortcut,
+};
+
+const PANEL_WIDTH: f32 = 560.0;
+const PANEL_BODY_HEIGHT: f32 = 352.0;
+
+impl ModelPicker {
+    pub(in crate::app::workbench::composer) fn view<'a>(
+        &'a self,
+        selection: &Selection,
+        context: Option<Context<'a>>,
+        width: f32,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let selected = context.and_then(|context| selection.model(context.catalog, context.thread));
+        let label = selected.map_or("Codex model", |model| model.name.as_str());
+        let compact = width < 300.0;
+        let trigger = style::control_with(
+            row![codex_icon(cs.muted, 16)]
+                .push((!compact).then(|| clipped_label(label, 14, (width - 180.0).min(166.0))))
+                .push(lucide::CHEVRON_DOWN.sized(12))
+                .align_y(Center)
+                .spacing(5),
+            ButtonStyle::Plain,
+        )
+        .size(Size::Default)
+        .padding_x(6.0)
+        .disabled(selected.is_none())
+        .on_press_maybe(selected.map(|_| Message::Toggle));
+
+        let (Some(context), Some(model)) = (context, selected) else {
+            return tooltip(trigger, "Codex models unavailable").into();
+        };
+        let trigger = tooltip(
+            trigger,
+            format!("{label} · {}", Shortcut::MODEL_PICKER_LABEL),
+        );
+        let content = self.panel(selection, context, model, width, cs);
+        Anchored::new(trigger, content)
+            .open(self.open)
+            .on_dismiss(Message::Close)
+            .side(Side::Top)
+            .align(Align::End)
+            .offset(8.0)
+            .modal(true)
+            .focus_ring(|theme| {
+                let tokens = tokens(theme);
+                shadcn_iced::style::focus_visible(&tokens, tokens.radius_lg())
+            })
+            .into()
+    }
+
+    fn panel<'a>(
+        &'a self,
+        selection: &Selection,
+        context: Context<'a>,
+        model: &'a ProviderModel,
+        width: f32,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let width = width.clamp(456.0, PANEL_WIDTH);
+        let reasoning_width = (width * 0.35).round();
+        let options = selection.options_for(model, context.thread);
+        let body = row![
+            self.provider_rail(context, cs),
+            vertical_separator(),
+            self.models(context, model, cs),
+            vertical_separator(),
+            reasoning(model, &options, reasoning_width, cs),
+        ]
+        .height(PANEL_BODY_HEIGHT)
+        .width(Fill);
+
+        let footer = container(
+            row![
+                speed_selector(
+                    options.speed.unwrap_or(ModelSpeed::Standard),
+                    model.supports_fast,
+                    cs
+                ),
+                Space::new().width(Fill),
+                self.permissions
+                    .view(selection.permission_mode(context.thread), cs)
+                    .map(Message::Permissions),
+            ]
+            .align_y(Center),
+        )
+        .padding([6, 10])
+        .width(Fill);
+
+        container(column![body, separator(), footer])
+            .width(width)
+            .style(popover_style)
+            .into()
+    }
+
+    fn provider_rail<'a>(&self, context: Context<'a>, cs: Colors) -> Element<'a, Message> {
+        let favorites = rail_tab(
+            lucide::STAR.sized(19),
+            "Favorites",
+            self.favorites,
+            true,
+            cs,
+        );
+        let provider = rail_tab(
+            codex_icon(cs.text, 19),
+            context.catalog.display_name,
+            !self.favorites,
+            false,
+            cs,
+        );
+        container(column![favorites, separator(), provider].spacing(4))
+            .padding([8, 3])
+            .width(43)
+            .height(Fill)
+            .into()
+    }
+
+    fn models<'a>(
+        &'a self,
+        context: Context<'a>,
+        selected: &'a ProviderModel,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let search = input("Search models", &self.query)
+            .id(SEARCH)
+            .icon(lucide::SEARCH)
+            .chromeless(true)
+            .text_size(14)
+            .width(Fill)
+            .on_input(Message::Search)
+            .on_submit(Message::Submit)
+            .into_text_input()
+            .padding([7, 0]);
+        let header = row![composition(search)]
+            .push((!self.favorites).then(|| kbd(Shortcut::MODEL_PICKER_LABEL)))
+            .align_y(Center)
+            .spacing(5)
+            .height(36);
+        let models = self.visible_models(context);
+        let mut list = Column::new().width(Fill);
+        if models.is_empty() {
+            let message = if self.favorites && self.query.trim().is_empty() {
+                "No favorites yet"
+            } else {
+                "No matching models"
+            };
+            list = list.push(container(text(message).size(13).color(cs.muted)).padding([10, 4]));
+        }
+        for (index, model) in models.into_iter().enumerate() {
+            list = list.push(model_row(
+                model,
+                index,
+                context.is_favorite(model),
+                self.keyboard_row == Some(index),
+                selected.slug == model.slug,
+                cs,
+            ));
+        }
+        column![
+            header,
+            separator(),
+            scroll_area(list).id(LIST).width(Fill).height(Fill),
+        ]
+        .spacing(5)
+        .padding([3, 11])
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+}
+
+fn rail_tab<'a>(
+    icon: impl Into<Element<'a, Message>>,
+    label: &'a str,
+    active: bool,
+    favorites: bool,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let button = style::control_with(icon, selection_style(active))
+        .size(Size::IconSm)
+        .on_press(Message::Favorites(favorites));
+    let marker = style::surface(
+        Space::new().width(2).height(18),
+        if active {
+            cs.accent
+        } else {
+            Color::TRANSPARENT
+        },
+        1.0,
+    );
+    row![tooltip(button, label), marker]
+        .spacing(3)
+        .align_y(Center)
+        .into()
+}
+
+fn model_row<'a>(
+    model: &'a ProviderModel,
+    index: usize,
+    favorite: bool,
+    highlighted: bool,
+    selected: bool,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let name = container(
+        text(&model.name)
+            .size(14)
+            .font(shadcn_iced::font::medium())
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Fill)
+    .clip(true);
+    let label = row![codex_icon(cs.muted, 15), name]
+        .push(selected.then(|| lucide::CHECK.sized(13)))
+        .push((index < 9).then(|| kbd(format!("Ctrl+{}", index + 1))))
+        .align_y(Center)
+        .spacing(7);
+    let model_button = style::control_with(label, selection_style(highlighted || selected))
+        .size(Size::Sm)
+        .padding_x(7.0)
+        .width(Fill)
+        .on_press(Message::Select(model.slug.clone()));
+    let favorite_button = style::icon_button(
+        lucide::STAR,
+        if favorite {
+            "Remove from favorites"
+        } else {
+            "Add to favorites"
+        },
+        if favorite {
+            ButtonStyle::Selected
+        } else {
+            ButtonStyle::Quiet
+        },
+        Some(Message::ToggleFavorite(model.slug.clone())),
+    );
+    row![model_button, favorite_button]
+        .align_y(Center)
+        .spacing(2)
+        .height(ROW_HEIGHT)
+        .into()
+}
+
+fn reasoning<'a>(
+    model: &'a ProviderModel,
+    options: &TurnOptions,
+    width: f32,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let header = row![
+        text("Reasoning").size(14).color(cs.muted),
+        Space::new().width(Fill),
+        clipped_label(&model.name, 12, width - 92.0),
+    ]
+    .height(36)
+    .align_y(Center);
+    let mut list = Column::new().width(Fill).spacing(1);
+    if model.reasoning_efforts.is_empty() {
+        list = list.push(
+            container(text("No reasoning settings").size(12).color(cs.muted)).padding([9, 4]),
+        );
+    }
+    for effort in &model.reasoning_efforts {
+        let selected = options.reasoning_effort.as_ref() == Some(effort);
+        let default = model.default_reasoning_effort.as_ref() == Some(effort);
+        let label = row![
+            text(effort_label(effort)).size(14),
+            Space::new().width(Fill)
+        ]
+        .push(default.then(|| text("Default").size(11).color(cs.muted)))
+        .push(selected.then(|| lucide::CHECK.sized(13)))
+        .align_y(Center)
+        .spacing(5);
+        list = list.push(
+            style::control_with(label, ButtonStyle::Plain)
+                .size(Size::Sm)
+                .padding_x(5.0)
+                .width(Fill)
+                .on_press(Message::Reasoning(effort.clone())),
+        );
+    }
+    column![
+        header,
+        separator(),
+        scroll_area(list).width(Fill).height(Fill)
+    ]
+    .spacing(5)
+    .padding([3, 11])
+    .width(width)
+    .height(Fill)
+    .into()
+}
+
+fn effort_label(effort: &str) -> String {
+    if effort == "xhigh" {
+        return "Extra High".into();
+    }
+    let mut chars = effort.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn speed_selector(speed: ModelSpeed, supports_fast: bool, cs: Colors) -> Element<'static, Message> {
+    let standard = style::control("Standard", selection_style(speed == ModelSpeed::Standard))
+        .size(Size::Sm)
+        .text_size(12.0)
+        .padding_x(7.0)
+        .on_press(Message::Speed(ModelSpeed::Standard));
+    let fast = style::control_with(
+        row![lucide::ZAP.sized(13), text("Fast").size(12)]
+            .align_y(Center)
+            .spacing(4),
+        selection_style(speed == ModelSpeed::Fast),
+    )
+    .size(Size::Sm)
+    .padding_x(7.0)
+    .disabled(!supports_fast)
+    .on_press_maybe(supports_fast.then_some(Message::Speed(ModelSpeed::Fast)));
+    let fast = tooltip(
+        fast,
+        if supports_fast {
+            "Fast"
+        } else {
+            "Fast is unavailable for this model"
+        },
+    );
+    style::surface(row![standard, fast].spacing(1), cs.sidebar, 7.0)
+        .padding(2)
+        .into()
+}
+
+fn selection_style(selected: bool) -> ButtonStyle {
+    if selected {
+        ButtonStyle::Selected
+    } else {
+        ButtonStyle::Plain
+    }
+}
+
+fn clipped_label<Message>(
+    label: &str,
+    size: u32,
+    width: f32,
+) -> container::Container<'static, Message> {
+    container(
+        text(label.to_owned())
+            .size(size)
+            .wrapping(text::Wrapping::None),
+    )
+    .max_width(width)
+    .clip(true)
+}
+
+pub(super) fn popover_style(theme: &Theme) -> container::Style {
+    let palette = tokens(theme).palette;
+    container::Style {
+        background: Some(palette.card.into()),
+        text_color: Some(palette.card_foreground),
+        border: border::rounded(9.0).width(1.0).color(palette.border),
+        shadow: Shadow {
+            color: Color::BLACK.scale_alpha(0.26),
+            offset: Vector::new(0.0, 7.0),
+            blur_radius: 22.0,
+        },
+        ..Default::default()
+    }
+}
+
+fn codex_icon(color: Color, size: u32) -> svg::Svg<'static> {
+    static ICON: LazyLock<svg::Handle> = LazyLock::new(|| {
+        svg::Handle::from_memory(
+            include_bytes!("../../../../../../../assets/providers/codex.svg").as_slice(),
+        )
+    });
+    svg::Svg::new(ICON.clone())
+        .width(size)
+        .height(size)
+        .style(move |_, _| svg::Style { color: Some(color) })
+}

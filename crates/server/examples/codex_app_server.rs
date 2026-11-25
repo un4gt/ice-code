@@ -61,6 +61,7 @@ async fn run(provider: &mut dyn Provider, options: &Options) -> io::Result<()> {
             text: prompt,
             model: options.model.as_deref(),
             workspace: None,
+            options: &Default::default(),
         })
         .await?;
     loop {
@@ -89,6 +90,9 @@ async fn run(provider: &mut dyn Provider, options: &Options) -> io::Result<()> {
                     )),
                     _ => Err(io::Error::other("Unexpected provider turn status")),
                 };
+            }
+            ProviderEvent::ApprovalRequested { id, .. } => {
+                provider.respond_to_approval(&id, false).await?;
             }
             _ => (),
         }

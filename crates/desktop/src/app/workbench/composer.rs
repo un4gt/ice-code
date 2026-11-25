@@ -1,38 +1,15 @@
 use std::collections::HashMap;
 
-use iced::{
-    Center, Element, Fill, Task, border,
-    keyboard::{Key, key::Named},
-    widget::{Space, column, pick_list, row, text, text_editor},
-};
-use t3coder_core::orchestration::{ProviderModel, Thread};
-use t3coder_server::local::{ProviderCatalog, Session};
+use iced::{Task, widget::text_editor};
+use t3coder_core::orchestration::{ModelSelection, Thread};
+use t3coder_server::local::{MessageTarget, ProviderCatalog, Session};
+use uuid::Uuid;
 
-use crate::app::{
-    backend,
-    style::{self, ButtonStyle, Colors, Icon},
-};
+use crate::app::{backend, windows::Shortcut};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::app) struct Model {
-    slug: String,
-    name: String,
-}
-
-impl std::fmt::Display for Model {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.name)
-    }
-}
-
-impl From<&ProviderModel> for Model {
-    fn from(model: &ProviderModel) -> Self {
-        Self {
-            slug: model.slug.clone(),
-            name: model.name.clone(),
-        }
-    }
-}
+mod approval;
+mod model_picker;
+mod view;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(in crate::app) struct Target {
@@ -43,7 +20,8 @@ pub(in crate::app) struct Target {
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Edit(text_editor::Action),
-    Select(Model),
+    ModelPicker(model_picker::Message),
+    Approval(approval::Message),
     Send,
     Stop,
     Sent {
@@ -61,18 +39,28 @@ pub(super) enum Action {
     None,
     Task(Task<Message>),
     Sent(String),
+    ToggleFavorite(ModelSelection),
 }
 
 pub(super) struct Context<'a> {
     pub(super) session: &'a Session,
     pub(super) catalog: Option<&'a ProviderCatalog>,
     pub(super) thread: Option<&'a Thread>,
+    pub(super) favorites: &'a [ModelSelection],
+    pub(super) title_model: Option<&'a str>,
+}
+
+impl<'a> Context<'a> {
+    fn picker(&self) -> Option<model_picker::Context<'a>> {
+        model_picker::Context::available(self.catalog, self.thread, self.favorites)
+    }
 }
 
 #[derive(Default)]
 struct Draft {
+    id: Option<String>,
     text: text_editor::Content,
-    model: Option<Model>,
+    selection: model_picker::Selection,
     sending: bool,
     stopping: bool,
     error: Option<String>,
@@ -83,6 +71,8 @@ pub(super) struct Composer {
     active: Option<Target>,
     drafts: HashMap<Target, Draft>,
     empty: Draft,
+    model_picker: model_picker::ModelPicker,
+    approvals: approval::Panel,
 }
 
 impl Composer {
@@ -97,6 +87,49 @@ impl Composer {
                 project: project.to_owned(),
                 thread: thread.map(str::to_owned),
             });
+            if let Some(target) = &self.active
+                && target.thread.is_none()
+            {
+                self.drafts
+                    .entry(target.clone())
+                    .or_default()
+                    .id
+                    .get_or_insert_with(|| Uuid::new_v4().to_string());
+            }
+            self.model_picker.close();
+            self.approvals = approval::Panel::default();
+        }
+    }
+
+    pub(super) fn thread_id(&self) -> Option<&str> {
+        self.active
+            .as_ref()?
+            .thread
+            .as_deref()
+            .or(self.current().id.as_deref())
+    }
+
+    pub(super) fn close_picker(&mut self) {
+        self.model_picker.close();
+    }
+
+    pub(super) fn shortcut(&self, shortcut: Shortcut) -> Option<Message> {
+        let message = match shortcut {
+            Shortcut::ModelPicker => model_picker::Message::Toggle,
+            Shortcut::ModelPickerJump(index) if self.model_picker.open => {
+                model_picker::Message::Jump(index)
+            }
+            Shortcut::ModelPickerStep(forward) if self.model_picker.open => {
+                model_picker::Message::Step(forward)
+            }
+            _ => return None,
+        };
+        Some(Message::ModelPicker(message))
+    }
+
+    pub(super) fn show_error(&mut self, error: String) {
+        if let Some(draft) = self.edit() {
+            draft.error = Some(error);
         }
     }
 
@@ -118,10 +151,29 @@ impl Composer {
                     draft.text.perform(action);
                 }
             }
-            Message::Select(model) => {
-                if let Some(draft) = self.edit() {
-                    draft.model = Some(model);
-                }
+            Message::ModelPicker(message) => {
+                let Some(picker_context) = context.as_ref().and_then(Context::picker) else {
+                    self.model_picker.close();
+                    return Action::None;
+                };
+                let Some(target) = self.active.clone() else {
+                    return Action::None;
+                };
+                let selection = &mut self.drafts.entry(target).or_default().selection;
+                return match self.model_picker.update(message, selection, picker_context) {
+                    model_picker::Action::None => Action::None,
+                    model_picker::Action::Task(task) => {
+                        Action::Task(task.map(Message::ModelPicker))
+                    }
+                    model_picker::Action::ToggleFavorite(model) => Action::ToggleFavorite(model),
+                };
+            }
+            Message::Approval(message) => {
+                return Action::Task(
+                    self.approvals
+                        .update(message, context.as_ref())
+                        .map(Message::Approval),
+                );
             }
             Message::Send => return context.map_or(Action::None, |context| self.send(context)),
             Message::Stop => return context.map_or(Action::None, |context| self.stop(context)),
@@ -190,19 +242,24 @@ impl Composer {
         if draft.sending || prompt.is_empty() || is_running(context.thread) {
             return Action::None;
         }
-        let Some(model) = selection(draft, context.catalog, context.thread) else {
+        let Some((model, options)) = context
+            .picker()
+            .and_then(|context| draft.selection.request(context))
+        else {
             return Action::None;
         };
         draft.sending = true;
         draft.error = None;
         let session = context.session.clone();
-        let request = (
-            target.project.clone(),
-            target.thread.clone(),
-            prompt.clone(),
-        );
+        let title_model = context.title_model.map(str::to_owned);
+        let request = MessageTarget {
+            project_id: target.project.clone(),
+            thread_id: target.thread.clone(),
+            draft_id: draft.id.clone(),
+        };
+        let text = prompt.clone();
         Action::Task(Task::perform(
-            backend::blocking(move || session.send(request.0, request.1, model.slug, request.2)),
+            backend::blocking(move || session.send_to(request, model, text, options, title_model)),
             move |result| Message::Sent {
                 target,
                 prompt,
@@ -236,6 +293,7 @@ impl Composer {
     }
 
     pub(super) fn sync(&mut self, thread: Option<&Thread>) {
+        self.approvals.sync(thread);
         if let Some(draft) = self
             .active
             .as_ref()
@@ -245,119 +303,6 @@ impl Composer {
             draft.stopping = false;
         }
     }
-
-    pub(super) fn view<'a>(
-        &'a self,
-        catalog: Option<&'a ProviderCatalog>,
-        thread: Option<&'a Thread>,
-        send_with_enter: bool,
-        cs: Colors,
-    ) -> Element<'a, Message> {
-        let draft = self.current();
-        let active = is_running(thread);
-        let chosen = selection(draft, catalog, thread);
-        let models: Vec<Model> = catalog
-            .into_iter()
-            .flat_map(|catalog| &catalog.models)
-            .map(Into::into)
-            .collect();
-        let enabled = chosen.is_some() && !draft.text.text().trim().is_empty() && !draft.sending;
-        let control = if active {
-            style::icon_button(
-                Icon::Stop,
-                if draft.stopping { "Stopping" } else { "Stop" },
-                cs,
-                ButtonStyle::Primary,
-                (!draft.stopping).then_some(Message::Stop),
-            )
-        } else {
-            let label = if draft.sending {
-                "Sending"
-            } else if send_with_enter {
-                "Send (Enter)"
-            } else {
-                "Send (Ctrl+Enter)"
-            };
-            style::icon_button(
-                Icon::Send,
-                label,
-                cs,
-                ButtonStyle::Primary,
-                enabled.then_some(Message::Send),
-            )
-        };
-        let actions = row![
-            Space::new().width(Fill),
-            Icon::Agent.view(cs.muted, 15),
-            pick_list(models, chosen, Message::Select)
-                .placeholder("Codex model")
-                .text_size(13)
-                .padding([5, 7])
-                .style(move |_, _| pick_list::Style {
-                    background: cs.composer.into(),
-                    text_color: cs.text,
-                    placeholder_color: cs.muted,
-                    handle_color: cs.muted,
-                    border: border::rounded(6),
-                }),
-            control,
-        ]
-        .align_y(Center)
-        .spacing(5);
-        let editor = text_editor(&draft.text)
-            .placeholder("Ask Codex about this workspace…")
-            .height((draft.text.line_count() as f32 * 20.0 + 24.0).clamp(64.0, 210.0))
-            .size(15)
-            .padding([9, 6])
-            .on_action(Message::Edit)
-            .style(move |_, _| text_editor::Style {
-                background: cs.composer.into(),
-                border: border::rounded(0),
-                placeholder: cs.muted,
-                value: cs.text,
-                selection: cs.selected,
-            })
-            .key_binding(move |key| {
-                if matches!(key.status, text_editor::Status::Focused { .. })
-                    && key.key == Key::Named(Named::Enter)
-                    && !key.modifiers.shift()
-                    && !key.modifiers.alt()
-                    && (key.modifiers.command() || send_with_enter)
-                {
-                    return Some(text_editor::Binding::Custom(Message::Send));
-                }
-                text_editor::Binding::from_key_press(key)
-            });
-        let mut body = column![editor, actions].spacing(3);
-        let error = draft
-            .error
-            .as_deref()
-            .or_else(|| catalog.and_then(|catalog| catalog.error.as_deref()));
-        if let Some(error) = error {
-            body = body.push(text(error).size(12).color(cs.danger));
-        }
-        style::surface(body.padding([7, 10]), cs.composer, Some(cs.line), 17.0)
-            .width(Fill)
-            .into()
-    }
-}
-
-fn selection(
-    draft: &Draft,
-    catalog: Option<&ProviderCatalog>,
-    thread: Option<&Thread>,
-) -> Option<Model> {
-    let catalog = catalog.filter(|catalog| catalog.available)?;
-    let selected = draft
-        .model
-        .as_ref()
-        .map(|model| model.slug.as_str())
-        .or_else(|| thread.map(|thread| thread.model.model.as_str()));
-    selected
-        .and_then(|slug| catalog.models.iter().find(|model| model.slug == slug))
-        .or_else(|| catalog.models.iter().find(|model| model.is_default))
-        .or(catalog.models.first())
-        .map(Into::into)
 }
 
 fn is_running(thread: Option<&Thread>) -> bool {

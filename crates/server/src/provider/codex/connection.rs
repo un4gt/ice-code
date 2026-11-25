@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, ffi::OsStr, io, process::Stdio, time::Duration};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -8,16 +8,20 @@ use tokio::{
     time::timeout,
 };
 
+use crate::provider::RequestId;
+
+use super::approval;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_QUEUED_NOTIFICATIONS: usize = 1024;
+const MAX_QUEUED_EVENTS: usize = 1024;
 
 pub(super) struct Connection {
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     pending_write: Option<io::Cursor<Vec<u8>>>,
-    notifications: VecDeque<Notification>,
+    events: VecDeque<Event>,
     next_id: i64,
     incomplete_request: bool,
 }
@@ -30,19 +34,35 @@ pub(super) struct Notification {
 }
 
 #[derive(Deserialize)]
+pub(super) struct ServerRequest {
+    pub(super) id: RequestId,
+    pub(super) method: String,
+    #[serde(default)]
+    pub(super) params: Value,
+}
+
+pub(super) enum Event {
+    Notification(Notification),
+    Request(ServerRequest),
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Message {
-    ServerRequest { id: RequestId, method: String },
+    ServerRequest(ServerRequest),
     Success { id: RequestId, result: Value },
     Failure { id: RequestId, error: ResponseError },
     Notification(Notification),
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
-#[serde(untagged)]
-enum RequestId {
-    Number(i64),
-    String(String),
+impl Message {
+    fn into_event(self) -> Option<Event> {
+        match self {
+            Self::Notification(notification) => Some(Event::Notification(notification)),
+            Self::ServerRequest(request) => Some(Event::Request(request)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -71,7 +91,7 @@ impl Connection {
             stdin,
             stdout: BufReader::new(stdout).lines(),
             pending_write: None,
-            notifications: VecDeque::new(),
+            events: VecDeque::new(),
             next_id: 1,
             incomplete_request: false,
         };
@@ -91,7 +111,7 @@ impl Connection {
                     "name": "ice_code",
                     "title": "ice code",
                     "version": env!("CARGO_PKG_VERSION")
-                }}),
+                }, "capabilities": {"experimentalApi": true}}),
             )
             .await?;
         self.write_message(json!({"method": "initialized"})).await
@@ -139,28 +159,29 @@ impl Connection {
             match self.read_message().await? {
                 Message::Success { id: reply, result } if reply == *id => return Ok(Ok(result)),
                 Message::Failure { id: reply, error } if reply == *id => return Ok(Err(error)),
-                Message::Notification(notification) => {
-                    if self.notifications.len() == MAX_QUEUED_NOTIFICATIONS {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Codex app-server sent too many notifications before replying",
-                        ));
+                message => {
+                    if let Some(event) = message.into_event() {
+                        if self.events.len() == MAX_QUEUED_EVENTS {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Codex app-server sent too many events before replying",
+                            ));
+                        }
+                        self.events.push_back(event);
                     }
-                    self.notifications.push_back(notification);
                 }
-                _ => (),
             }
         }
     }
 
-    pub(super) async fn next_notification(&mut self) -> io::Result<Notification> {
+    pub(super) async fn next_event(&mut self) -> io::Result<Event> {
         self.ensure_usable()?;
-        if let Some(notification) = self.notifications.pop_front() {
-            return Ok(notification);
+        if let Some(event) = self.events.pop_front() {
+            return Ok(event);
         }
         loop {
-            if let Message::Notification(notification) = self.read_message().await? {
-                return Ok(notification);
+            if let Some(event) = self.read_message().await?.into_event() {
+                return Ok(event);
             }
         }
     }
@@ -176,16 +197,24 @@ impl Connection {
             })?;
             let message = serde_json::from_str(&line)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            if let Message::ServerRequest { id, method } = message {
+            if let Message::ServerRequest(request) = &message
+                && approval::kind(&request.method).is_none()
+            {
                 self.write_message(json!({
-                    "id": id,
-                    "error": {"code": -32601, "message": format!("Unsupported client method: {method}")}
+                    "id": request.id,
+                    "error": {"code": -32601, "message": format!("Unsupported client method: {}", request.method)}
                 }))
                 .await?;
             } else {
                 return Ok(message);
             }
         }
+    }
+
+    pub(super) async fn respond(&mut self, id: &RequestId, result: Value) -> io::Result<()> {
+        self.ensure_usable()?;
+        self.write_message(json!({"id": id, "result": result}))
+            .await
     }
 
     async fn write_message(&mut self, message: Value) -> io::Result<()> {

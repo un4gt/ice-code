@@ -5,17 +5,22 @@ use std::{ffi::OsStr, io, path};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{ProviderModel, TokenUsage};
+use t3coder_core::orchestration::{
+    ModelSpeed, PermissionMode, ProviderModel, Subagent, TokenUsage,
+};
 
-use super::{Provider, ProviderEvent, ThreadRequest, Turn, TurnRequest, TurnStatus};
+use super::{Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus};
 
+mod approval;
 mod connection;
+mod subagents;
 
-use connection::{Connection, Notification};
+use connection::{Connection, Event, Notification};
 
 /// A connected Codex app-server child process.
 pub struct Codex {
     connection: Connection,
+    approvals: approval::Approvals,
 }
 
 impl Codex {
@@ -23,7 +28,10 @@ impl Codex {
     /// Pass `codex` to use the executable on PATH, or provide its path explicitly.
     pub async fn connect(executable: impl AsRef<OsStr>) -> io::Result<Self> {
         let connection = Connection::connect(executable.as_ref()).await?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            approvals: approval::Approvals::default(),
+        })
     }
 
     /// Close the transport and wait for the child process to exit.
@@ -43,13 +51,13 @@ impl Codex {
                     .connection
                     .request("model/list", json!({ "cursor": cursor }))
                     .await?;
-                models.extend(response.data.into_iter().filter(|model| !model.hidden).map(
-                    |model| ProviderModel {
-                        slug: model.model,
-                        name: model.display_name,
-                        is_default: model.is_default,
-                    },
-                ));
+                models.extend(
+                    response
+                        .data
+                        .into_iter()
+                        .filter(|model| !model.hidden)
+                        .map(ProviderModel::from),
+                );
                 let Some(next) = response.next_cursor else {
                     break;
                 };
@@ -63,6 +71,19 @@ impl Codex {
             }
         }
         Ok(Catalog { available, models })
+    }
+
+    pub(crate) async fn read_subagents(&mut self, native_id: &str) -> io::Result<Vec<Subagent>> {
+        let reply: Value = self
+            .connection
+            .request(
+                "thread/read",
+                json!({
+                    "threadId": native_id, "includeTurns": true,
+                }),
+            )
+            .await?;
+        Ok(subagents::history(native_id, &reply["thread"]))
     }
 }
 
@@ -92,6 +113,49 @@ struct CodexModel {
     display_name: String,
     is_default: bool,
     hidden: bool,
+    default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    supported_reasoning_efforts: Vec<CodexReasoningEffort>,
+    #[serde(default)]
+    service_tiers: Vec<CodexServiceTier>,
+    #[serde(default)]
+    additional_speed_tiers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexReasoningEffort {
+    reasoning_effort: String,
+}
+
+#[derive(Deserialize)]
+struct CodexServiceTier {
+    id: String,
+}
+
+impl From<CodexModel> for ProviderModel {
+    fn from(model: CodexModel) -> Self {
+        let supports_fast = if model.service_tiers.is_empty() {
+            model
+                .additional_speed_tiers
+                .iter()
+                .any(|tier| tier == "fast")
+        } else {
+            model.service_tiers.iter().any(|tier| tier.id == "fast")
+        };
+        Self {
+            slug: model.model,
+            name: model.display_name,
+            is_default: model.is_default,
+            reasoning_efforts: model
+                .supported_reasoning_efforts
+                .into_iter()
+                .map(|option| option.reasoning_effort)
+                .collect(),
+            default_reasoning_effort: model.default_reasoning_effort,
+            supports_fast,
+        }
+    }
 }
 
 impl Provider for Codex {
@@ -120,20 +184,10 @@ impl Provider for Codex {
 
     fn start_turn<'a>(&'a mut self, request: TurnRequest<'a>) -> BoxFuture<'a, io::Result<Turn>> {
         Box::pin(async move {
-            let mut params = json!({
-                "threadId": request.thread_id,
-                "input": [{ "type": "text", "text": request.text }],
-            });
-            if let Some(model) = request.model {
-                params["model"] = json!(model);
-            }
-            if let Some(workspace) = request.workspace {
-                params["cwd"] = json!(workspace);
-                params["approvalPolicy"] = json!("never");
-                params["sandboxPolicy"] =
-                    json!({ "type": "workspaceWrite", "writableRoots": [workspace] });
-            }
-            let reply: TurnResponse = self.connection.request("turn/start", params).await?;
+            let reply: TurnResponse = self
+                .connection
+                .request("turn/start", turn_params(&request))
+                .await?;
             Ok(Turn {
                 thread_id: request.thread_id.to_owned(),
                 turn_id: reply.turn.id,
@@ -154,16 +208,85 @@ impl Provider for Codex {
         })
     }
 
+    fn respond_to_approval<'a>(
+        &'a mut self,
+        id: &'a RequestId,
+        approved: bool,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let decision = self.approvals.decision(id, approved)?;
+            self.connection
+                .respond(id, json!({ "decision": decision }))
+                .await
+        })
+    }
+
     fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>> {
         Box::pin(async move {
             loop {
-                let notification = self.connection.next_notification().await?;
-                if let Some(event) = provider_event(notification)? {
-                    return Ok(event);
+                match self.connection.next_event().await? {
+                    Event::Request(request) => return self.approvals.request(request),
+                    Event::Notification(notification) => {
+                        if let Some(event) = self.approvals.observe(&notification)? {
+                            return Ok(event);
+                        }
+                        if let Some(event) = provider_event(notification)? {
+                            return Ok(event);
+                        }
+                    }
                 }
             }
         })
     }
+}
+
+fn turn_params(request: &TurnRequest<'_>) -> Value {
+    let mut params = json!({
+        "threadId": request.thread_id,
+        "input": [{ "type": "text", "text": request.text }],
+    });
+    if let Some(model) = request.model {
+        params["model"] = json!(model);
+    }
+    if let Some(workspace) = request.workspace {
+        params["cwd"] = json!(workspace);
+    }
+    if let Some(effort) = &request.options.reasoning_effort {
+        params["effort"] = json!(effort);
+    }
+    if let Some(speed) = request.options.speed {
+        let tier = match speed {
+            ModelSpeed::Standard => "default",
+            ModelSpeed::Fast => "fast",
+        };
+        params["serviceTier"] = json!(tier);
+    }
+
+    let workspace_write = || {
+        let mut policy = json!({ "type": "workspaceWrite" });
+        if let Some(workspace) = request.workspace {
+            policy["writableRoots"] = json!([workspace]);
+        }
+        policy
+    };
+    let (policy, reviewer, sandbox) = match request.options.permissions {
+        Some(PermissionMode::Supervised) => ("untrusted", "user", json!({ "type": "readOnly" })),
+        Some(PermissionMode::AutoAcceptEdits) => ("on-request", "user", workspace_write()),
+        Some(PermissionMode::Auto) => ("on-request", "auto_review", workspace_write()),
+        Some(PermissionMode::FullAccess) => {
+            ("never", "user", json!({ "type": "dangerFullAccess" }))
+        }
+        None if request.workspace.is_some() => {
+            params["approvalPolicy"] = json!("never");
+            params["sandboxPolicy"] = workspace_write();
+            return params;
+        }
+        None => return params,
+    };
+    params["approvalPolicy"] = json!(policy);
+    params["approvalsReviewer"] = json!(reviewer);
+    params["sandboxPolicy"] = sandbox;
+    params
 }
 
 fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent>> {
@@ -189,6 +312,9 @@ fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent
                 item_id: message.item.id,
                 text: message.item.text,
             }
+        }
+        "item/started" | "item/completed" => {
+            return Ok(subagents::event(&notification.params));
         }
         "thread/tokenUsage/updated" => {
             let update: UsageUpdate = serde_json::from_value(notification.params)?;
@@ -298,4 +424,63 @@ struct CompletedTurn {
 #[derive(Deserialize)]
 struct TurnError {
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use t3coder_core::orchestration::TurnOptions;
+
+    use super::*;
+
+    #[test]
+    fn explicit_permissions_replace_the_previous_turn_policy() {
+        let cwd = Path::new("workspace");
+        for (permissions, approval, reviewer, sandbox) in [
+            (None, "never", Value::Null, "workspaceWrite"),
+            (
+                Some(PermissionMode::Supervised),
+                "untrusted",
+                json!("user"),
+                "readOnly",
+            ),
+            (
+                Some(PermissionMode::AutoAcceptEdits),
+                "on-request",
+                json!("user"),
+                "workspaceWrite",
+            ),
+            (
+                Some(PermissionMode::Auto),
+                "on-request",
+                json!("auto_review"),
+                "workspaceWrite",
+            ),
+            (
+                Some(PermissionMode::FullAccess),
+                "never",
+                json!("user"),
+                "dangerFullAccess",
+            ),
+        ] {
+            let options = TurnOptions {
+                permissions,
+                ..Default::default()
+            };
+            let params = turn_params(&TurnRequest {
+                thread_id: "resumed-thread",
+                text: "hello",
+                model: None,
+                workspace: Some(cwd),
+                options: &options,
+            });
+            assert_eq!(params["approvalPolicy"], approval);
+            assert_eq!(params["approvalsReviewer"], reviewer);
+            assert_eq!(params["sandboxPolicy"]["type"], sandbox);
+            if sandbox == "workspaceWrite" {
+                assert_eq!(params["sandboxPolicy"]["writableRoots"], json!([cwd]));
+            }
+        }
+    }
 }

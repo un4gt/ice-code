@@ -1,8 +1,18 @@
 use std::collections::BTreeMap;
 
 use iced::{
-    Center, Element, Fill, Length, Point, Rectangle, Renderer, Theme, mouse,
-    widget::{Space, canvas, column, container, row, scrollable, text},
+    Center, Element, Fill, Length, alignment,
+    widget::{Space, column, container, row, text},
+};
+use shadcn_iced::{
+    breadcrumb::breadcrumb,
+    chart::{self, Curve, Series},
+    empty::empty,
+    icon::lucide,
+    scroll_area::scroll_area,
+    table::table,
+    toggle::Size,
+    toggle_group::toggle_group,
 };
 use t3coder_core::orchestration::{TokenUsage, Workspace};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -62,36 +72,31 @@ impl Usage {
     }
 
     pub(super) fn view<'a>(&'a self, workspace: &'a Workspace, cs: Colors) -> Element<'a, Message> {
-        let mut header = row![
-            text("Usage").size(17),
-            text("/").color(cs.muted),
-            text("Tokens").size(14).color(cs.muted),
+        let mut periods = toggle_group(&[self.period], Message::Period)
+            .size(Size::Sm)
+            .spacing(3.0);
+        for period in [Period::Day, Period::Week, Period::Month, Period::Quarter] {
+            periods = periods.label(period, period.label());
+        }
+        let header = row![
+            breadcrumb()
+                .separator(lucide::SLASH)
+                .item(text("Usage").size(17))
+                .page("Tokens"),
             Space::new().width(Fill),
+            periods,
+            style::control("Close", ButtonStyle::Quiet).on_press(Message::Close),
         ]
         .spacing(8)
         .align_y(Center);
-        for period in [Period::Day, Period::Week, Period::Month, Period::Quarter] {
-            let variant = if self.period == period {
-                ButtonStyle::Selected
-            } else {
-                ButtonStyle::Quiet
-            };
-            header = header.push(
-                style::control(period.label(), cs, variant).on_press(Message::Period(period)),
-            );
-        }
-        header =
-            header.push(style::control("Close", cs, ButtonStyle::Quiet).on_press(Message::Close));
         let report = Report::new(workspace, self.period);
         let mut body = column![].spacing(24).width(Fill);
         if report.turns == 0 {
-            body = body
-                .push(text("No token usage in this period").size(25))
-                .push(
-                    text("Codex reports usage as it processes a turn.")
-                        .size(14)
-                        .color(cs.muted),
-                );
+            body = body.push(
+                empty("No token usage in this period")
+                    .icon(lucide::CHART_NO_AXES_COLUMN)
+                    .description("Codex reports usage as it processes a turn."),
+            );
         } else {
             let label = if self.period == Period::Day {
                 "Hourly processed tokens"
@@ -99,14 +104,23 @@ impl Usage {
                 "Processed tokens over time"
             };
             let turns = if report.turns == 1 { "turn" } else { "turns" };
+            let buckets =
+                (0..report.buckets.len()).map(|index| report.bucket_name(index, self.period));
+            let values = report.buckets.iter().map(|&tokens| tokens as f32);
+            let format_tokens = |tokens: f32| number(tokens.round() as u64);
             let chart = column![
                 text(label).size(15),
-                canvas::Canvas::new(Chart {
-                    buckets: report.buckets.clone(),
-                    cs
-                })
-                .height(218)
-                .width(Fill),
+                chart::area(buckets)
+                    .series(Series::new("Processed tokens", values).color(cs.accent))
+                    .height(218.0)
+                    .curve(Curve::Linear)
+                    .fill_opacity(0.16)
+                    .category_axis(false)
+                    .value_axis(true)
+                    .value_ticks(4)
+                    .value_tick_formatter(format_tokens)
+                    .tooltip_formatter(format_tokens)
+                    .legend(false),
                 row![
                     text(self.period.label()).size(12).color(cs.muted),
                     Space::new().width(Fill),
@@ -147,25 +161,21 @@ impl Usage {
                 .spacing(12),
             );
             body = body.push(tokens_by_type(report.total, cached, cs));
-            let variant = |time| {
-                if self.by_time == time {
-                    ButtonStyle::Selected
-                } else {
-                    ButtonStyle::Quiet
-                }
-            };
-            let mut entries = column![
-                row![
-                    text("Breakdown").size(17),
-                    Space::new().width(Fill),
-                    style::control("Model", cs, variant(false))
-                        .on_press(Message::TimeBreakdown(false)),
-                    style::control("Time", cs, variant(true))
-                        .on_press(Message::TimeBreakdown(true)),
-                ]
-                .align_y(Center),
+            let controls = row![
+                text("Breakdown").size(17),
+                Space::new().width(Fill),
+                toggle_group(&[self.by_time], Message::TimeBreakdown)
+                    .size(Size::Sm)
+                    .spacing(3.0)
+                    .label(false, "Model")
+                    .label(true, "Time"),
             ]
-            .spacing(9);
+            .align_y(Center);
+            let dimension = if self.by_time { "Period" } else { "Model" };
+            let mut entries = table([dimension, "Share", "Tokens"])
+                .widths([Fill, Length::Fixed(86.0), Length::Fixed(96.0)])
+                .align(1, alignment::Horizontal::Right)
+                .align(2, alignment::Horizontal::Right);
             if self.by_time {
                 for (index, &tokens) in report
                     .buckets
@@ -174,32 +184,22 @@ impl Usage {
                     .rev()
                     .filter(|(_, value)| **value > 0)
                 {
-                    let age = (report.buckets.len() - 1 - index) as i64 * report.width;
-                    let (divisor, unit) = if self.period == Period::Day {
-                        (3600, "h")
-                    } else {
-                        (86400, "d")
-                    };
-                    let name = if age == 0 {
-                        "Current period".into()
-                    } else {
-                        format!("{}{unit} ago", age / divisor)
-                    };
-                    entries = entries.push(entry(name, tokens, report.total.total(), cs));
+                    let name = report.bucket_name(index, self.period);
+                    entries = entries.row(entry(name, tokens, report.total.total()));
                 }
             } else {
                 let mut models = report.models.into_iter().collect::<Vec<_>>();
                 models.sort_by_key(|(_, tokens)| std::cmp::Reverse(*tokens));
                 for (name, tokens) in models {
-                    entries = entries.push(entry(name, tokens, report.total.total(), cs));
+                    entries = entries.row(entry(name, tokens, report.total.total()));
                 }
             }
-            body = body.push(entries);
+            body = body.push(column![controls, entries].spacing(9));
         }
         let content = container(container(body).max_width(1030).padding([24, 28])).center_x(Fill);
         column![
-            style::surface(header.padding([9, 19]), cs.sidebar, None, 0.0).width(Fill),
-            scrollable(content).height(Fill),
+            style::surface(header.padding([9, 19]), cs.sidebar, 0.0).width(Fill),
+            scroll_area(content).height(Fill),
         ]
         .height(Fill)
         .width(Fill)
@@ -229,16 +229,14 @@ fn tokens_by_type(usage: TokenUsage, cached: u64, cs: Colors) -> Element<'static
         if tokens > 0 {
             let portion = (u128::from(tokens) * 1000 / u128::from(total)).max(1) as u16;
             bar = bar.push(
-                style::surface(Space::new(), color, None, 3.0)
+                style::surface(Space::new(), color, 3.0)
                     .height(7)
                     .width(Length::FillPortion(portion)),
             );
         }
         legend = legend.push(
             row![
-                style::surface(Space::new(), color, None, 2.0)
-                    .width(7)
-                    .height(7),
+                style::surface(Space::new(), color, 2.0).width(7).height(7),
                 text(format!("{label} {}", number(tokens)))
                     .size(13)
                     .color(cs.muted),
@@ -253,27 +251,9 @@ fn tokens_by_type(usage: TokenUsage, cached: u64, cs: Colors) -> Element<'static
         .into()
 }
 
-fn entry(name: String, tokens: u64, total: u64, cs: Colors) -> Element<'static, Message> {
+fn entry(name: String, tokens: u64, total: u64) -> [String; 3] {
     let share = tokens as f64 / total.max(1) as f64 * 100.0;
-    style::surface(
-        row![
-            text(name).size(14),
-            Space::new().width(Fill),
-            text(format!("{share:.1}%"))
-                .size(13)
-                .color(cs.muted)
-                .align_x(iced::Right)
-                .width(65),
-            text(number(tokens)).size(14).align_x(iced::Right).width(80),
-        ]
-        .padding([9, 12])
-        .align_y(Center),
-        cs.surface,
-        None,
-        6.0,
-    )
-    .width(Fill)
-    .into()
+    [name, format!("{share:.1}%"), number(tokens)]
 }
 
 fn number(value: u64) -> String {
@@ -323,70 +303,17 @@ impl Report {
         }
         report
     }
-}
 
-struct Chart {
-    buckets: Vec<u64>,
-    cs: Colors,
-}
-
-impl canvas::Program<Message> for Chart {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &Self::State,
-        renderer: &Renderer,
-        _: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let bottom = (bounds.height - 10.0).max(12.0);
-        let left = 42.0;
-        let width = (bounds.width - left - 6.0).max(1.0);
-        let high = self.buckets.iter().copied().max().unwrap_or(0).max(3);
-        for index in 0..=3 {
-            let y = bottom - (bottom - 14.0) * index as f32 / 3.0;
-            let line = canvas::Path::line(Point::new(left, y), Point::new(left + width, y));
-            frame.stroke(&line, canvas::Stroke::default().with_color(self.cs.line));
-            frame.fill_text(canvas::Text {
-                content: number(high.saturating_mul(index) / 3),
-                position: Point::new(0.0, y - 7.0),
-                color: self.cs.muted,
-                size: 11.into(),
-                ..Default::default()
-            });
+    fn bucket_name(&self, index: usize, period: Period) -> String {
+        let age = (self.buckets.len() - 1 - index) as i64 * self.width;
+        if age == 0 {
+            return "Current period".into();
         }
-        let step = width / (self.buckets.len() - 1) as f32;
-        let points = self.buckets.iter().enumerate().map(|(index, tokens)| {
-            let height = *tokens as f32 / high as f32 * (bottom - 14.0);
-            Point::new(left + index as f32 * step, bottom - height)
-        });
-        let area = canvas::Path::new(|path| {
-            path.move_to(Point::new(left, bottom));
-            for point in points.clone() {
-                path.line_to(point);
-            }
-            path.line_to(Point::new(left + width, bottom));
-            path.close();
-        });
-        let line = canvas::Path::new(|path| {
-            let mut points = points;
-            if let Some(first) = points.next() {
-                path.move_to(first);
-                for point in points {
-                    path.line_to(point);
-                }
-            }
-        });
-        frame.fill(&area, self.cs.accent.scale_alpha(0.16));
-        frame.stroke(
-            &line,
-            canvas::Stroke::default()
-                .with_width(2.0)
-                .with_color(self.cs.accent),
-        );
-        vec![frame.into_geometry()]
+        let (divisor, unit) = if period == Period::Day {
+            (3600, "h")
+        } else {
+            (86400, "d")
+        };
+        format!("{}{unit} ago", age / divisor)
     }
 }

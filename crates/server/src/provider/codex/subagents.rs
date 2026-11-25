@@ -1,0 +1,139 @@
+use serde_json::Value;
+use t3coder_core::orchestration::{Subagent, SubagentStatus, record_subagents};
+
+use crate::provider::ProviderEvent;
+
+pub(super) fn event(params: &Value) -> Option<ProviderEvent> {
+    let parent = params["threadId"].as_str()?;
+    let (discover, agents) = item(parent, &params["item"])?;
+    (!agents.is_empty()).then(|| ProviderEvent::Subagents {
+        parent: parent.to_owned(),
+        agents,
+        discover,
+    })
+}
+
+pub(super) fn history(parent: &str, thread: &Value) -> Vec<Subagent> {
+    let mut agents = Vec::new();
+    if let Some(turns) = thread["turns"].as_array() {
+        for turn in turns {
+            if let Some(items) = turn["items"].as_array() {
+                for entry in items {
+                    if let Some((discover, found)) = item(parent, entry) {
+                        record_subagents(&mut agents, found, discover);
+                    }
+                }
+            }
+        }
+    }
+    agents
+}
+
+fn item(parent: &str, entry: &Value) -> Option<(bool, Vec<Subagent>)> {
+    match entry["type"].as_str()? {
+        "subAgentActivity" => {
+            let id = entry["agentThreadId"]
+                .as_str()
+                .filter(|id| !id.is_empty() && *id != parent)?;
+            let status = match entry["kind"].as_str()? {
+                "started" => SubagentStatus::Running,
+                "interacted" => SubagentStatus::Unknown,
+                "completed" => SubagentStatus::Completed,
+                "interrupted" => SubagentStatus::Interrupted,
+                _ => return None,
+            };
+            let title = label(&entry["agentPath"]);
+            Some((
+                true,
+                vec![Subagent {
+                    id: id.to_owned(),
+                    title,
+                    model: None,
+                    status,
+                }],
+            ))
+        }
+        "collabAgentToolCall" if entry["senderThreadId"].as_str() == Some(parent) => {
+            if entry["tool"] == "spawnAgent" {
+                let receivers = entry["receiverThreadIds"].as_array()?;
+                let title = label(&entry["prompt"]);
+                let model = label(&entry["model"]);
+                let agents = receivers
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| !id.is_empty() && *id != parent)
+                    .map(|id| Subagent {
+                        id: id.to_owned(),
+                        title: title.clone(),
+                        model: model.clone(),
+                        status: status(&entry["agentsStates"][id]["status"]),
+                    })
+                    .collect();
+                Some((true, agents))
+            } else {
+                let states = entry["agentsStates"].as_object()?;
+                let agents = states
+                    .iter()
+                    .filter(|(id, _)| !id.is_empty() && *id != parent)
+                    .map(|(id, state)| Subagent {
+                        id: id.clone(),
+                        title: None,
+                        model: None,
+                        status: status(&state["status"]),
+                    })
+                    .collect();
+                Some((false, agents))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn label(value: &Value) -> Option<String> {
+    let line = value
+        .as_str()?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(line.chars().take(160).collect())
+}
+
+fn status(value: &Value) -> SubagentStatus {
+    match value.as_str() {
+        Some("pendingInit") => SubagentStatus::Pending,
+        Some("running") => SubagentStatus::Running,
+        Some("completed") => SubagentStatus::Completed,
+        Some("interrupted") => SubagentStatus::Interrupted,
+        Some("errored" | "notFound") => SubagentStatus::Failed,
+        Some("shutdown") => SubagentStatus::Closed,
+        _ => SubagentStatus::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn recovers_native_agents_from_both_protocols_and_merges_their_lifecycle() {
+        let thread = json!({"turns": [{"items": [
+            {"type":"collabAgentToolCall", "tool":"spawnAgent", "senderThreadId":"root", "receiverThreadIds":["legacy"], "prompt":"Review the patch", "model":"codex"},
+            {"type":"collabAgentToolCall", "tool":"wait", "senderThreadId":"root", "agentsStates":{"legacy":{"status":"completed"}, "unknown":{"status":"notFound"}}},
+            {"type":"subAgentActivity", "kind":"started", "agentThreadId":"modern", "agentPath":"/root/verify"},
+            {"type":"subAgentActivity", "kind":"completed", "agentThreadId":"modern"},
+            {"type":"subAgentActivity", "kind":"interacted", "agentThreadId":"modern"},
+            {"type":"collabAgentToolCall", "tool":"spawnAgent", "senderThreadId":"unrelated", "receiverThreadIds":["other"]}
+        ]}]} );
+        let agents = history("root", &thread);
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].title.as_deref(), Some("Review the patch"));
+        assert_eq!(agents[1].title.as_deref(), Some("/root/verify"));
+        assert!(
+            agents
+                .iter()
+                .all(|agent| agent.status == SubagentStatus::Completed)
+        );
+    }
+}

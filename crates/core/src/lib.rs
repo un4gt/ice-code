@@ -2,6 +2,8 @@
 
 pub mod desktop_activation;
 pub mod desktop_ipc;
+pub mod environment;
 pub mod orchestration;
 pub mod runtime;
+pub mod terminal;
 pub mod workspace;

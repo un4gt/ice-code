@@ -1,0 +1,177 @@
+use std::{path::PathBuf, sync::Arc};
+
+use iced::{Task, futures::SinkExt, stream};
+use t3coder_core::terminal::{Event, EventKind, Key, Size, Snapshot};
+use t3coder_server::local::{Session, TerminalAttachment};
+use tokio::sync::mpsc;
+
+use crate::app::backend;
+
+pub(super) struct Target {
+    pub key: Key,
+    pub cwd: PathBuf,
+}
+
+pub(super) enum Command {
+    Attach {
+        view: u64,
+        target: Option<Target>,
+        size: Size,
+        restart: bool,
+    },
+    Write {
+        view: u64,
+        bytes: Vec<u8>,
+        reply: bool,
+    },
+    Resize {
+        view: u64,
+        size: Size,
+    },
+    Clear {
+        view: u64,
+    },
+    Close(Key),
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum Message {
+    Attached {
+        view: u64,
+        snapshot: Arc<Snapshot>,
+    },
+    Event {
+        view: u64,
+        event: Arc<Event>,
+    },
+    Failed {
+        view: u64,
+        error: String,
+    },
+    Closed {
+        key: Key,
+        result: Result<(), String>,
+    },
+}
+
+pub(super) fn start(session: Session) -> (mpsc::UnboundedSender<Command>, Task<Message>) {
+    let (commands, mut incoming) = mpsc::unbounded_channel();
+    let events = stream::channel(16, async move |mut out| {
+        let mut connection = Connection {
+            session,
+            view: 0,
+            attachment: None,
+        };
+        loop {
+            let message = tokio::select! {
+                command = incoming.recv() => {
+                    let Some(command) = command else { break };
+                    connection.command(command).await
+                }
+                event = next_event(&mut connection.attachment) => {
+                    if event.as_ref().is_none_or(|event| matches!(event.kind, EventKind::Closed)) {
+                        connection.attachment = None;
+                    }
+                    event.map(|event| Message::Event { view: connection.view, event })
+                }
+            };
+            if let Some(message) = message
+                && out.send(message).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    (commands, Task::run(events, |message| message))
+}
+
+struct Connection {
+    session: Session,
+    view: u64,
+    attachment: Option<TerminalAttachment>,
+}
+
+impl Connection {
+    async fn command(&mut self, command: Command) -> Option<Message> {
+        match command {
+            Command::Attach {
+                view,
+                target,
+                size,
+                restart,
+            } => {
+                self.attachment = None;
+                self.view = view;
+                let target = target?;
+                let session = self.session.clone();
+                match backend::blocking(move || {
+                    session.attach_terminal(target.key, target.cwd, size, restart)
+                })
+                .await
+                {
+                    Ok(attachment) => {
+                        let snapshot = Arc::new(attachment.snapshot.clone());
+                        self.attachment = Some(attachment);
+                        Some(Message::Attached { view, snapshot })
+                    }
+                    Err(error) => Some(Message::Failed { view, error }),
+                }
+            }
+            Command::Write { view, bytes, reply } => {
+                let (key, viewer) = self.active(view)?;
+                let session = self.session.clone();
+                failed(
+                    view,
+                    backend::blocking(move || session.write_terminal(&key, bytes, reply, viewer))
+                        .await,
+                )
+            }
+            Command::Resize { view, size } => {
+                let (key, viewer) = self.active(view)?;
+                let session = self.session.clone();
+                failed(
+                    view,
+                    backend::blocking(move || session.resize_terminal(&key, size, viewer)).await,
+                )
+            }
+            Command::Clear { view } => {
+                let (key, _) = self.active(view)?;
+                let session = self.session.clone();
+                failed(
+                    view,
+                    backend::blocking(move || session.clear_terminal(&key)).await,
+                )
+            }
+            Command::Close(key) => {
+                let session = self.session.clone();
+                let closing = key.clone();
+                let result = backend::blocking(move || session.close_terminal(&closing)).await;
+                if result.is_ok()
+                    && self
+                        .attachment
+                        .as_ref()
+                        .is_some_and(|active| active.snapshot.key == key)
+                {
+                    self.attachment = None;
+                }
+                Some(Message::Closed { key, result })
+            }
+        }
+    }
+
+    fn active(&self, view: u64) -> Option<(Key, u64)> {
+        let attachment = self.attachment.as_ref().filter(|_| self.view == view)?;
+        Some((attachment.snapshot.key.clone(), attachment.viewer()))
+    }
+}
+
+async fn next_event(attachment: &mut Option<TerminalAttachment>) -> Option<Arc<Event>> {
+    match attachment {
+        Some(attachment) => attachment.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn failed(view: u64, result: Result<(), String>) -> Option<Message> {
+    result.err().map(|error| Message::Failed { view, error })
+}
