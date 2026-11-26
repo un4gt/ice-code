@@ -9,6 +9,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use t3coder_core::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
 
+pub(crate) mod acp;
 pub(crate) mod codex;
 
 pub use codex::Codex;

@@ -1,0 +1,502 @@
+use std::{fs, path::PathBuf};
+
+use t3coder_core::orchestration::{ActivityKind, ActivityStatus, TurnOptions};
+
+use super::*;
+
+const SESSION: &str = "acp/mock-session";
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIET: Duration = Duration::from_millis(100);
+
+struct Mock {
+    root: tempfile::TempDir,
+    cwd: PathBuf,
+    config: Config,
+}
+
+impl Mock {
+    fn new(scenario: &str) -> io::Result<Self> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().join("ACP 项目 #1");
+        fs::create_dir(&cwd)?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/acp/mock_agent.py");
+        let config = Config {
+            command: Some(if cfg!(windows) { "python" } else { "python3" }.into()),
+            args: vec![
+                "-I".into(),
+                "-S".into(),
+                "-B".into(),
+                "-u".into(),
+                "-X".into(),
+                "utf8".into(),
+                fixture.to_string_lossy().into_owned(),
+                scenario.into(),
+                cwd.to_string_lossy().into_owned(),
+                "空格 & quoted \"argv\"".into(),
+            ],
+            env: BTreeMap::from([("ICE_ACP_MOCK".into(), "explicit child environment".into())]),
+            ..Config::default()
+        };
+        Ok(Self { root, cwd, config })
+    }
+
+    async fn connect(&self) -> io::Result<Acp> {
+        Acp::connect(&self.config, &self.cwd, self.root.path(), "fixture").await
+    }
+
+    async fn open(&self, acp: &mut Acp) -> io::Result<String> {
+        acp.open_thread(ThreadRequest::New {
+            cwd: &self.cwd,
+            model: None,
+        })
+        .await
+    }
+
+    async fn probe(&self) -> io::Result<Vec<ProviderModel>> {
+        Acp::probe(&self.config, &self.cwd, self.root.path(), "fixture").await
+    }
+}
+
+async fn start(acp: &mut Acp, thread_id: &str, text: &str) -> io::Result<Turn> {
+    acp.start_turn(TurnRequest {
+        thread_id,
+        text,
+        files: &[],
+        model: None,
+        workspace: None,
+        options: &TurnOptions::default(),
+        output_instructions: None,
+        context: &[],
+    })
+    .await
+}
+
+async fn next(acp: &mut Acp) -> io::Result<ProviderEvent> {
+    timeout(TEST_TIMEOUT, acp.next_event()).await?
+}
+
+async fn permission(acp: &mut Acp, expected: &Turn) -> io::Result<RequestId> {
+    match next(acp).await? {
+        ProviderEvent::ApprovalRequested { id, turn, .. } if &turn == expected => Ok(id),
+        other => Err(io::Error::other(format!(
+            "expected permission request, got {other:?}"
+        ))),
+    }
+}
+
+fn finished(turn: &Turn, status: TurnStatus) -> ProviderEvent {
+    ProviderEvent::TurnFinished {
+        turn: turn.clone(),
+        status,
+    }
+}
+
+#[tokio::test]
+async fn unconfigured_and_incompatible_commands_fail() -> io::Result<()> {
+    let mut mock = Mock::new("bad-version")?;
+    let error = mock
+        .connect()
+        .await
+        .err()
+        .ok_or_else(|| io::Error::other("accepted ACP v2"))?;
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("protocol 2"));
+
+    mock.config = serde_json::from_value(json!({}))?;
+    let error = mock
+        .connect()
+        .await
+        .err()
+        .ok_or_else(|| io::Error::other("launched without config"))?;
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_reads_config_in_the_supplied_directory() -> io::Result<()> {
+    let mut mock = Mock::new("happy")?;
+    let models = mock.probe().await?;
+    let [portable, precise] = models.as_slice() else {
+        return Err(io::Error::other("wrong model list"));
+    };
+    assert!(portable.is_default);
+    assert_eq!(portable.slug, "portable");
+    assert_eq!(portable.name, "Portable for ACP 项目 #1");
+    assert_eq!(portable.reasoning_efforts, ["low", "medium"]);
+    assert_eq!(portable.default_reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(precise.slug, "precise");
+    assert!(precise.reasoning_efforts.is_empty());
+    assert!(!precise.is_default);
+
+    mock.config.default_model = Some("precise".into());
+    let models = mock.probe().await?;
+    let default = models
+        .iter()
+        .find(|model| model.is_default)
+        .ok_or_else(|| io::Error::other("no default model"))?;
+    assert_eq!(default.slug, "precise");
+    assert_eq!(default.reasoning_efforts, ["high", "max"]);
+    assert_eq!(default.default_reasoning_effort.as_deref(), Some("high"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_agent_auth_retries_setup_only() -> io::Result<()> {
+    let mut mock = Mock::new("auth")?;
+    for method in [None, Some("mock-terminal"), Some("missing")] {
+        mock.config.auth_method_id = method.map(str::to_owned);
+        let error = mock.probe().await.expect_err("authentication requirement");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!error.to_string().contains("mock credential"));
+    }
+    mock.config.auth_method_id = Some("mock-login".into());
+    assert_eq!(mock.probe().await?.len(), 2);
+
+    let mut mock = Mock::new("auth-on-prompt")?;
+    mock.config.auth_method_id = Some("mock-login".into());
+    let mut acp = mock.connect().await?;
+    let session_id = mock.open(&mut acp).await?;
+    let turn = start(&mut acp, &session_id, "prompt must not retry").await?;
+    assert!(matches!(
+        next(&mut acp).await?,
+        ProviderEvent::TurnFinished { turn: actual, status: TurnStatus::Failed { message: Some(message) } }
+            if actual == turn && message.contains("session/prompt") && message.contains("-32000")
+    ));
+    acp.shutdown().await
+}
+
+#[tokio::test]
+async fn streaming_and_approval_preserve_order_and_cancellable_waits() -> io::Result<()> {
+    let mock = Mock::new("happy")?;
+    let mut acp = mock.connect().await?;
+    let session_id = mock.open(&mut acp).await?;
+    let file = FileInput {
+        path: mock.cwd.join("资料 #1.txt"),
+        image: false,
+    };
+    fs::write(&file.path, "test attachment")?;
+    let options = TurnOptions {
+        reasoning_effort: Some("max".into()),
+        ..TurnOptions::default()
+    };
+    let turn = timeout(
+        TEST_TIMEOUT,
+        acp.start_turn(TurnRequest {
+            thread_id: &session_id,
+            text: "show protocol order",
+            files: &[file],
+            model: Some("precise"),
+            workspace: Some(&mock.cwd),
+            options: &options,
+            output_instructions: None,
+            context: &[],
+        }),
+    )
+    .await??;
+    assert_eq!(turn.thread_id, SESSION);
+
+    let ProviderEvent::Activity { item: thought, .. } = next(&mut acp).await? else {
+        return Err(io::Error::other("missing reasoning activity"));
+    };
+    assert_eq!(thought.kind, ActivityKind::Reasoning);
+    assert_eq!(thought.detail.as_deref(), Some("Thinking step"));
+    assert_eq!(
+        next(&mut acp).await?,
+        ProviderEvent::ActivityDelta {
+            turn: turn.clone(),
+            item_id: thought.id,
+            delta: " by step".into(),
+        }
+    );
+    assert!(
+        matches!(next(&mut acp).await?, ProviderEvent::Activity { item, .. } if item.kind == ActivityKind::Plan)
+    );
+    let ProviderEvent::TextDelta { item_id, delta, .. } = next(&mut acp).await? else {
+        return Err(io::Error::other("missing first text chunk"));
+    };
+    assert_eq!(delta, "first");
+    let ProviderEvent::Activity { item: tool, .. } = next(&mut acp).await? else {
+        return Err(io::Error::other("missing tool activity"));
+    };
+    assert_eq!(tool.kind, ActivityKind::Command);
+    assert_eq!(tool.status, ActivityStatus::Running);
+    assert!(
+        tool.detail
+            .as_deref()
+            .is_some_and(|detail| detail.ends_with("main.rs:5"))
+    );
+
+    let id = permission(&mut acp, &turn).await?;
+    assert!(timeout(QUIET, acp.next_event()).await.is_err());
+    acp.respond_to_approval(&id, true).await?;
+    assert_eq!(next(&mut acp).await?, ProviderEvent::ApprovalResolved(id));
+    assert!(matches!(
+        next(&mut acp).await?,
+        ProviderEvent::Activity { item, .. }
+            if item.id == tool.id && item.status == ActivityStatus::Completed
+                && item.title == tool.title && item.detail == tool.detail
+    ));
+    assert_eq!(
+        next(&mut acp).await?,
+        ProviderEvent::TextDelta {
+            turn: turn.clone(),
+            item_id,
+            delta: " second".into(),
+        }
+    );
+    assert_eq!(
+        next(&mut acp).await?,
+        finished(&turn, TurnStatus::Completed)
+    );
+    assert!(timeout(QUIET, acp.next_event()).await.is_err());
+    acp.shutdown().await?;
+    acp.shutdown().await
+}
+
+#[tokio::test]
+async fn permissions_use_exact_once_options_and_can_be_withdrawn() -> io::Result<()> {
+    let mock = Mock::new("permissions")?;
+    let mut acp = mock.connect().await?;
+    let session_id = mock.open(&mut acp).await?;
+    let mut previous = None;
+    for text in ["reject", "ambiguous", "withdraw", "complete"] {
+        let turn = start(&mut acp, &session_id, text).await?;
+        let ProviderEvent::ApprovalRequested { id, prompt, .. } = next(&mut acp).await? else {
+            return Err(io::Error::other("missing permission request"));
+        };
+        assert_eq!(prompt.can_approve, text != "ambiguous");
+        if let Some(old_id) = previous {
+            assert_ne!(id, old_id);
+            acp.respond_to_approval(&old_id, true).await?;
+        }
+        if matches!(text, "reject" | "ambiguous") {
+            acp.respond_to_approval(&id, text == "ambiguous").await?;
+        }
+        assert_eq!(
+            next(&mut acp).await?,
+            ProviderEvent::ApprovalResolved(id.clone())
+        );
+        if text == "complete" {
+            acp.interrupt_turn(&turn).await?;
+        }
+        assert_eq!(
+            next(&mut acp).await?,
+            finished(&turn, TurnStatus::Completed)
+        );
+        previous = Some(id);
+    }
+    acp.shutdown().await
+}
+
+#[tokio::test]
+async fn same_connection_reuse_and_resume_after_reconnect() -> io::Result<()> {
+    let mock = Mock::new("no-load")?;
+    let models = mock.probe().await?;
+    assert!(matches!(models.as_slice(), [model] if model.slug == "default" && model.is_default));
+    let mut acp = mock.connect().await?;
+    let id = mock.open(&mut acp).await?;
+    assert_eq!(
+        acp.open_thread(ThreadRequest::Resume { thread_id: &id })
+            .await?,
+        id
+    );
+    acp.shutdown().await?;
+    let mut acp = mock.connect().await?;
+    let error = acp
+        .open_thread(ThreadRequest::Resume { thread_id: &id })
+        .await
+        .expect_err("no resume capability");
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    acp.shutdown().await?;
+
+    for scenario in ["resume", "resume-only"] {
+        let mock = Mock::new(scenario)?;
+        let mut acp = mock.connect().await?;
+        let id = mock.open(&mut acp).await?;
+        acp.shutdown().await?;
+        let mut acp = mock.connect().await?;
+        assert_eq!(
+            acp.open_thread(ThreadRequest::Resume { thread_id: &id })
+                .await?,
+            id
+        );
+        let turn = acp
+            .start_turn(TurnRequest {
+                thread_id: &id,
+                text: "after reconnect",
+                files: &[],
+                model: Some("precise"),
+                workspace: None,
+                options: &TurnOptions {
+                    reasoning_effort: Some("max".into()),
+                    ..TurnOptions::default()
+                },
+                output_instructions: None,
+                context: &[],
+            })
+            .await?;
+        assert!(matches!(
+            next(&mut acp).await?,
+            ProviderEvent::TextDelta { turn: actual, delta, .. } if actual == turn && delta == "new turn"
+        ));
+        assert_eq!(
+            next(&mut acp).await?,
+            finished(&turn, TurnStatus::Completed)
+        );
+        acp.shutdown().await?;
+    }
+    let mock = Mock::new("resume")?;
+    let mut acp = mock.connect().await?;
+    let error = acp
+        .open_thread(ThreadRequest::Resume {
+            thread_id: "missing",
+        })
+        .await
+        .expect_err("must keep the missing session binding");
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    acp.shutdown().await
+}
+
+#[tokio::test]
+async fn stop_cancels_every_permission_and_delivers_the_last_update() -> io::Result<()> {
+    let mock = Mock::new("cancel")?;
+    let mut acp = mock.connect().await?;
+    let session_id = mock.open(&mut acp).await?;
+    let turn = start(&mut acp, &session_id, "cancel me").await?;
+    let first = permission(&mut acp, &turn).await?;
+    let second = permission(&mut acp, &turn).await?;
+    acp.interrupt_turn(&turn).await?;
+    acp.interrupt_turn(&turn).await?;
+    assert_eq!(
+        next(&mut acp).await?,
+        ProviderEvent::ApprovalResolved(first)
+    );
+    assert_eq!(
+        next(&mut acp).await?,
+        ProviderEvent::ApprovalResolved(second)
+    );
+    assert!(
+        matches!(next(&mut acp).await?, ProviderEvent::TextDelta { delta, .. } if delta == "last update")
+    );
+    assert_eq!(
+        next(&mut acp).await?,
+        finished(&turn, TurnStatus::Interrupted)
+    );
+    assert!(timeout(QUIET, acp.next_event()).await.is_err());
+    acp.shutdown().await
+}
+
+#[tokio::test]
+async fn protocol_failure_and_disconnect_settle_once_with_partial_output() -> io::Result<()> {
+    for (scenario, diagnostic) in [
+        ("failure", "invalid JSON"),
+        ("exit", "7"),
+        ("oversized", "exceeds 4 MiB"),
+    ] {
+        let mock = Mock::new(scenario)?;
+        let mut acp = mock.connect().await?;
+        let session_id = mock.open(&mut acp).await?;
+        let turn = start(&mut acp, &session_id, "report failure").await?;
+        if scenario != "oversized" {
+            assert!(
+                matches!(next(&mut acp).await?, ProviderEvent::TextDelta { delta, .. } if delta == "partial")
+            );
+        }
+        assert!(matches!(
+            next(&mut acp).await?,
+            ProviderEvent::TurnFinished { turn: actual, status: TurnStatus::Failed { message: Some(message) } }
+                if actual == turn && message.contains(diagnostic) && !message.contains("mock credential")
+        ));
+        assert!(next(&mut acp).await.is_err());
+        acp.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn stop_deadline_reaps_the_windows_process_tree() -> io::Result<()> {
+    let mock = Mock::new("stalled")?;
+    let mut acp = mock.connect().await?;
+    let session_id = mock.open(&mut acp).await?;
+    let turn = start(&mut acp, &session_id, "stall cancellation").await?;
+    let processes = mock_processes(&mut acp).await?;
+
+    acp.interrupt_turn(&turn).await?;
+    let terminal = timeout(CANCEL_TIMEOUT + Duration::from_secs(2), async {
+        loop {
+            if let ProviderEvent::TurnFinished { status, .. } = acp.next_event().await? {
+                return Ok::<_, io::Error>(status);
+            }
+        }
+    })
+    .await??;
+    assert!(matches!(
+        terminal,
+        TurnStatus::Failed { message: Some(message) } if message.contains("before the deadline")
+    ));
+    let error = acp
+        .shutdown()
+        .await
+        .expect_err("ignored EOF requires termination");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_exited(processes);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn launcher_exit_closes_descendant_pipes() -> io::Result<()> {
+    let mock = Mock::new("child-holds-pipes")?;
+    let mut acp = mock.connect().await?;
+    let session_id = mock.open(&mut acp).await?;
+    let turn = start(&mut acp, &session_id, "exit launcher").await?;
+    let processes = mock_processes(&mut acp).await?;
+    let id = permission(&mut acp, &turn).await?;
+    acp.respond_to_approval(&id, false).await?;
+    assert_eq!(next(&mut acp).await?, ProviderEvent::ApprovalResolved(id));
+    assert!(matches!(
+        next(&mut acp).await?,
+        ProviderEvent::TurnFinished { turn: actual, status: TurnStatus::Failed { message: Some(message) } }
+            if actual == turn && message.contains("exit code: 7")
+    ));
+    acp.shutdown().await?;
+    assert_exited(processes);
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn mock_processes(acp: &mut Acp) -> io::Result<Vec<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::OpenProcess;
+
+    let ProviderEvent::TextDelta { delta, .. } = next(acp).await? else {
+        return Err(io::Error::other("missing process ids"));
+    };
+    let mut processes = Vec::new();
+    for pid in delta.split_whitespace() {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let pid = pid.parse().map_err(io::Error::other)?;
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // OpenProcess returned an owned handle for the mock process.
+        processes.push(unsafe { OwnedHandle::from_raw_handle(handle) });
+    }
+    assert_eq!(processes.len(), 2);
+    Ok(processes)
+}
+
+#[cfg(windows)]
+fn assert_exited(processes: Vec<std::os::windows::io::OwnedHandle>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+
+    for handle in processes {
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 500) },
+            WAIT_OBJECT_0
+        );
+    }
+}

@@ -11,6 +11,10 @@ pub(crate) async fn resolve(executable: &OsStr) -> io::Result<Command> {
         return windows::resolve().await;
     }
 
+    configured(executable)
+}
+
+pub(in crate::provider) fn configured(executable: &OsStr) -> io::Result<Command> {
     let path = Path::new(executable);
     // An explicit relative path is relative to ice code, even if the caller sets a child cwd.
     let program = if path.is_absolute() || path.components().count() <= 1 {
