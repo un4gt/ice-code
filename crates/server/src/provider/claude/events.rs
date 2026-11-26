@@ -1,0 +1,300 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use serde_json::Value;
+use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
+
+use crate::provider::{ProviderEvent, Turn, TurnStatus};
+
+const DETAIL_BYTES: usize = 24 * 1024;
+
+#[derive(Default)]
+pub(super) struct Projection {
+    message_id: Option<String>,
+    text: BTreeMap<(String, u64), TextBlock>,
+    tools: BTreeMap<String, Activity>,
+    seen: HashSet<String>,
+    saw_result: bool,
+}
+
+#[derive(Default)]
+struct TextBlock {
+    text: String,
+    completed: bool,
+}
+
+impl Projection {
+    pub(super) fn message(
+        &mut self,
+        turn: &Turn,
+        message: Value,
+        events: &mut VecDeque<ProviderEvent>,
+    ) {
+        if !message["parent_tool_use_id"].is_null()
+            || message["uuid"]
+                .as_str()
+                .is_some_and(|id| !self.seen.insert(id.to_owned()))
+        {
+            return;
+        }
+
+        match message["type"].as_str() {
+            Some("stream_event") => self.stream(turn, &message["event"], events),
+            Some("assistant") => self.assistant(turn, &message, events),
+            Some("user") => self.tool_results(turn, &message["message"]["content"], events),
+            Some("result") if !self.saw_result => {
+                self.saw_result = true;
+                if self.text.is_empty()
+                    && message["subtype"] == "success"
+                    && message["is_error"] != true
+                    && let Some(text) = message["result"].as_str().filter(|text| !text.is_empty())
+                {
+                    events.push_back(ProviderEvent::TextCompleted {
+                        turn: turn.clone(),
+                        item_id: format!("{}:result", turn.turn_id),
+                        text: text.to_owned(),
+                    });
+                }
+                if let Some(usage) = usage(&message["usage"]) {
+                    events.push_back(ProviderEvent::Usage {
+                        turn: turn.clone(),
+                        total: usage,
+                        last: usage,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stream(&mut self, turn: &Turn, event: &Value, events: &mut VecDeque<ProviderEvent>) {
+        let text = match event["type"].as_str() {
+            Some("message_start") => {
+                self.message_id = event["message"]["id"].as_str().map(str::to_owned);
+                return;
+            }
+            Some("content_block_start") if event["content_block"]["type"] == "text" => {
+                &event["content_block"]["text"]
+            }
+            Some("content_block_delta") if event["delta"]["type"] == "text_delta" => {
+                &event["delta"]["text"]
+            }
+            _ => return,
+        };
+        let (Some(message), Some(index), Some(text)) = (
+            self.message_id.as_deref(),
+            event["index"].as_u64(),
+            text.as_str().filter(|text| !text.is_empty()),
+        ) else {
+            return;
+        };
+        let block = self.text.entry((message.to_owned(), index)).or_default();
+        if !block.completed {
+            block.text.push_str(text);
+            events.push_back(ProviderEvent::TextDelta {
+                turn: turn.clone(),
+                item_id: item_id(turn, message, index),
+                delta: text.to_owned(),
+            });
+        }
+    }
+
+    fn assistant(&mut self, turn: &Turn, frame: &Value, events: &mut VecDeque<ProviderEvent>) {
+        let message = &frame["message"];
+        let Some(content) = message["content"].as_array() else {
+            return;
+        };
+        let id = message["id"].as_str().or_else(|| frame["uuid"].as_str());
+        for (index, block) in content.iter().enumerate() {
+            match block["type"].as_str() {
+                Some("text") => {
+                    if let (Some(id), Some(text)) = (id, block["text"].as_str()) {
+                        self.complete_text(
+                            turn,
+                            id,
+                            index as u64,
+                            text,
+                            content.len() == 1,
+                            events,
+                        );
+                    }
+                }
+                Some("tool_use") => {
+                    let (Some(id), Some(tool)) = (block["id"].as_str(), block["name"].as_str())
+                    else {
+                        continue;
+                    };
+                    if self.tools.contains_key(id) {
+                        continue;
+                    }
+                    let item = Activity {
+                        id: format!("{}:{id}", turn.turn_id),
+                        kind: tool_kind(tool),
+                        status: ActivityStatus::Running,
+                        title: tool.to_owned(),
+                        detail: Some(tool_detail(tool, &block["input"])),
+                    };
+                    self.tools.insert(id.to_owned(), item.clone());
+                    events.push_back(ProviderEvent::Activity {
+                        turn: turn.clone(),
+                        item,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn complete_text(
+        &mut self,
+        turn: &Turn,
+        id: &str,
+        index: u64,
+        text: &str,
+        single_block: bool,
+        events: &mut VecDeque<ProviderEvent>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        // Claude sometimes sends one complete block at a time without its stream index.
+        let key = if single_block {
+            self.text
+                .iter()
+                .find(|((message, _), part)| {
+                    message == id && !part.completed && text.starts_with(&part.text)
+                })
+                .or_else(|| {
+                    self.text
+                        .iter()
+                        .find(|((message, _), part)| message == id && part.text == text)
+                })
+                .map(|(key, _)| key.clone())
+                .unwrap_or_else(|| {
+                    let mut key = (id.to_owned(), index);
+                    while self.text.contains_key(&key) {
+                        key.1 += 1;
+                    }
+                    key
+                })
+        } else {
+            (id.to_owned(), index)
+        };
+        let block = self.text.entry(key.clone()).or_default();
+        if !block.completed {
+            block.completed = true;
+            block.text = text.to_owned();
+            events.push_back(ProviderEvent::TextCompleted {
+                turn: turn.clone(),
+                item_id: item_id(turn, &key.0, key.1),
+                text: block.text.clone(),
+            });
+        }
+    }
+
+    fn tool_results(&mut self, turn: &Turn, content: &Value, events: &mut VecDeque<ProviderEvent>) {
+        for block in content.as_array().into_iter().flatten() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let Some(id) = block["tool_use_id"].as_str() else {
+                continue;
+            };
+            let Some(item) = self.tools.get_mut(id) else {
+                continue;
+            };
+            if item.status != ActivityStatus::Running {
+                continue;
+            }
+            item.status = if block["is_error"] == true {
+                ActivityStatus::Failed
+            } else {
+                ActivityStatus::Completed
+            };
+            if let Some(detail) = block["content"].as_str() {
+                item.detail = Some(limited(detail));
+            }
+            events.push_back(ProviderEvent::Activity {
+                turn: turn.clone(),
+                item: item.clone(),
+            });
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        turn: &Turn,
+        status: &TurnStatus,
+        events: &mut VecDeque<ProviderEvent>,
+    ) {
+        for ((message, index), block) in self.text {
+            if !block.completed {
+                events.push_back(ProviderEvent::TextCompleted {
+                    turn: turn.clone(),
+                    item_id: item_id(turn, &message, index),
+                    text: block.text,
+                });
+            }
+        }
+        for mut item in self.tools.into_values() {
+            if item.status == ActivityStatus::Running {
+                item.status = match status {
+                    TurnStatus::Completed => ActivityStatus::Completed,
+                    TurnStatus::Interrupted => ActivityStatus::Interrupted,
+                    TurnStatus::Failed { .. } => ActivityStatus::Failed,
+                };
+                events.push_back(ProviderEvent::Activity {
+                    turn: turn.clone(),
+                    item,
+                });
+            }
+        }
+    }
+}
+
+fn tool_kind(name: &str) -> ActivityKind {
+    match name {
+        "Bash" | "PowerShell" => ActivityKind::Command,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => ActivityKind::Edit,
+        "ExitPlanMode" | "EnterPlanMode" => ActivityKind::Plan,
+        "Agent" | "Task" => ActivityKind::Agent,
+        "Grep" | "Glob" | "WebSearch" => ActivityKind::Search,
+        _ => ActivityKind::Tool,
+    }
+}
+
+fn tool_detail(tool: &str, input: &Value) -> String {
+    let field = match tool {
+        "Bash" | "PowerShell" => "command",
+        "Read" | "Edit" | "MultiEdit" | "Write" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        "Glob" | "Grep" => "pattern",
+        "ExitPlanMode" | "EnterPlanMode" => "plan",
+        _ => "description",
+    };
+    input[field]
+        .as_str()
+        .map_or_else(|| limited(&input.to_string()), limited)
+}
+
+fn limited(text: &str) -> String {
+    text[..text.floor_char_boundary(DETAIL_BYTES.min(text.len()))].to_owned()
+}
+
+fn item_id(turn: &Turn, message: &str, index: u64) -> String {
+    format!("{}:{message}:{index}", turn.turn_id)
+}
+
+fn usage(usage: &Value) -> Option<TokenUsage> {
+    if !usage.is_object() {
+        return None;
+    }
+    let tokens = |field| usage[field].as_u64().unwrap_or_default();
+    let cached = tokens("cache_read_input_tokens");
+    Some(TokenUsage {
+        input_tokens: tokens("input_tokens")
+            .saturating_add(cached)
+            .saturating_add(tokens("cache_creation_input_tokens")),
+        cached_input_tokens: cached,
+        output_tokens: tokens("output_tokens"),
+    })
+}

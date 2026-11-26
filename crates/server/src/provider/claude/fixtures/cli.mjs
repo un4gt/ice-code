@@ -1,0 +1,86 @@
+// Synthetic CLI frames for the public Agent SDK 0.3.321 query API.
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+function option(name) {
+  const assignment = args.find((argument) => argument.startsWith(name + "="));
+  return assignment ? assignment.slice(name.length + 1)
+    : args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+}
+if (args[0] === "--version") {
+  console.log("2.1.321 (Claude Code fixture)");
+} else if (args[0] === "auth") {
+  const loggedIn = !existsSync("unauthenticated");
+  console.log(JSON.stringify({ loggedIn }));
+  process.exitCode = loggedIn ? 0 : 1;
+} else {
+  const resume = option("--resume");
+  const session_id = resume ?? option("--session-id");
+  const transcript = `session-${session_id}`;
+  const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
+  const message = (frame) => send({ uuid: randomUUID(), session_id, ...frame });
+  const answer = (id, response = {}) => send({
+    type: "control_response", response: { subtype: "success", request_id: id, response },
+  });
+  const request = (request_id, tool_name, input) => send({
+    type: "control_request", request_id,
+    request: { subtype: "can_use_tool", tool_name, input, tool_use_id: `tool-${request_id}` },
+  });
+  const result = (text, is_error = false) => message({
+    type: "result", subtype: "success", is_error, result: text, duration_ms: 0, duration_api_ms: 0,
+    num_turns: 1, total_cost_usd: 0, usage: { input_tokens: 3, output_tokens: 1 },
+    modelUsage: {}, permission_denials: [],
+  });
+  const decisions = {};
+  let interrupted = false;
+
+  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    const frame = JSON.parse(line);
+    if (frame.type === "control_request") {
+      if (frame.request.subtype === "initialize") {
+        writeFileSync("fixture-initialize.json", JSON.stringify(args));
+        answer(frame.request_id, {
+          commands: [], output_style: "default", available_output_styles: ["default"],
+          models: [{ value: "sonnet", displayName: "Sonnet", supportsEffort: true, supportedEffortLevels: ["high", "xhigh"] }],
+          account: { apiProvider: "firstParty" },
+        });
+      } else if (frame.request.subtype === "interrupt") {
+        interrupted = true;
+        answer(frame.request_id);
+        result("interrupt acknowledged");
+      } else {
+        answer(frame.request_id);
+      }
+    } else if (frame.type === "user") {
+      writeFileSync("fixture-prompt.json", JSON.stringify(frame));
+      if (resume && !existsSync(transcript)) {
+        result("No conversation found", true);
+        continue;
+      }
+      message({ type: "system", subtype: "init" });
+      const text = frame.message.content.find((block) => block.type === "text")?.text ?? "";
+      appendFileSync(transcript, text + "\n");
+      if (text === "interact" || text === "interrupt") {
+        request("approve", "Bash", { command: "echo fixture" });
+        request("question", "AskUserQuestion", {
+          questions: [{ question: "Choose options", header: "Options", options: [{ label: "A" }, { label: "B" }], multiSelect: true }],
+        });
+      } else if (text === "plan") {
+        request("plan", "ExitPlanMode", { plan: "Implement the fixture" });
+      } else {
+        result(readFileSync(transcript, "utf8").trim().replaceAll("\n", " / "));
+      }
+    } else if (frame.type === "control_response" && !interrupted) {
+      decisions[frame.response.request_id] = frame.response.response;
+      if (decisions.approve && decisions.question) {
+        writeFileSync("fixture-decisions.json", JSON.stringify(decisions));
+        result("decisions received");
+      } else if (decisions.plan) {
+        writeFileSync("fixture-decisions.json", JSON.stringify(decisions));
+        result("plan decision received");
+      }
+    }
+  }
+}
