@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 use t3coder_core::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
 
 pub(crate) mod codex;
+#[allow(
+    dead_code,
+    reason = "The provider registry wires Pi in the integration change"
+)]
+pub(crate) mod pi;
 
 pub use codex::Codex;
 
