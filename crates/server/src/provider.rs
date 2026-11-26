@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use t3coder_core::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
 
 pub(crate) mod codex;
+#[allow(dead_code)] // The provider registry will wire the OpenCode instance owner.
+pub(crate) mod opencode;
 
 pub use codex::Codex;
 

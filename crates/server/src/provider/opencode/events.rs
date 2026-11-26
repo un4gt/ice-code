@@ -1,0 +1,382 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use serde_json::Value;
+use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
+
+use crate::provider::{ProviderEvent, Turn, TurnStatus, codex::activity::DETAIL_BYTES};
+
+use super::stream::Event;
+
+#[derive(Default)]
+pub(super) struct Projection {
+    finished_text: HashSet<String>,
+    activities: HashMap<String, Activity>,
+    snapshot_tools: HashSet<String>,
+    usage_steps: HashSet<String>,
+    usage: TokenUsage,
+}
+
+impl Projection {
+    pub(super) fn event(&mut self, turn: &Turn, event: Event, out: &mut VecDeque<ProviderEvent>) {
+        let data = &event.data;
+        let Some(message) = data["assistantMessageID"].as_str() else {
+            return;
+        };
+        match event.kind.as_str() {
+            "session.text.delta" | "session.text.ended" => {
+                let Some(ordinal) = data["ordinal"].as_u64() else {
+                    return;
+                };
+                let item_id = format!("{message}/text/{ordinal}");
+                if let Some(text) = data["text"].as_str() {
+                    out.push_back(self.text(turn, item_id, text));
+                } else if let Some(delta) = data["delta"].as_str()
+                    && !self.finished_text.contains(&item_id)
+                {
+                    out.push_back(ProviderEvent::TextDelta {
+                        turn: turn.clone(),
+                        item_id,
+                        delta: delta.into(),
+                    });
+                }
+            }
+            "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended" => {
+                let Some(ordinal) = data["ordinal"].as_u64() else {
+                    return;
+                };
+                let id = format!("{message}/reasoning/{ordinal}");
+                if let Some(text) = data["text"].as_str() {
+                    self.activity(
+                        turn,
+                        reasoning(id, Some(text), ActivityStatus::Completed),
+                        out,
+                    );
+                } else {
+                    if !self.activities.contains_key(&id) {
+                        self.activity(
+                            turn,
+                            reasoning(id.clone(), None, ActivityStatus::Running),
+                            out,
+                        );
+                    }
+                    if let Some(delta) = data["delta"].as_str() {
+                        self.delta(turn, id, delta, out);
+                    }
+                }
+            }
+            "session.step.ended" | "session.step.failed" => {
+                self.usage(turn, message, &data["tokens"], out)
+            }
+            kind if kind.starts_with("session.tool.") => {
+                if let Some(id) = data["id"].as_str() {
+                    self.tool_event(turn, format!("{message}/tool/{id}"), kind, data, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// History includes durable replacements for text and reasoning; the
+    /// live deltas that preceded those replacements must not be replayed.
+    pub(super) fn history(
+        &mut self,
+        turn: &Turn,
+        message: &Value,
+        out: &mut VecDeque<ProviderEvent>,
+    ) {
+        let Some(id) = message["id"].as_str() else {
+            return;
+        };
+        let mut texts = 0;
+        let mut thoughts = 0;
+        for part in message["content"].as_array().into_iter().flatten() {
+            match part["type"].as_str() {
+                Some("text") => {
+                    if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+                        out.push_back(self.text(turn, format!("{id}/text/{texts}"), text));
+                    }
+                    texts += 1;
+                }
+                Some("reasoning") => {
+                    let complete = !part["time"]["completed"].is_null()
+                        || !message["time"]["completed"].is_null();
+                    let text = part["text"].as_str().filter(|text| !text.is_empty());
+                    if complete || text.is_some() {
+                        let status = if complete {
+                            ActivityStatus::Completed
+                        } else {
+                            ActivityStatus::Running
+                        };
+                        self.activity(
+                            turn,
+                            reasoning(format!("{id}/reasoning/{thoughts}"), text, status),
+                            out,
+                        );
+                    }
+                    thoughts += 1;
+                }
+                Some("tool") => self.tool_history(turn, id, part, out),
+                _ => {}
+            }
+        }
+        self.usage(turn, id, &message["tokens"], out);
+    }
+
+    fn text(&mut self, turn: &Turn, item_id: String, text: &str) -> ProviderEvent {
+        self.finished_text.insert(item_id.clone());
+        ProviderEvent::TextCompleted {
+            turn: turn.clone(),
+            item_id,
+            text: text.into(),
+        }
+    }
+
+    fn tool_event(
+        &mut self,
+        turn: &Turn,
+        id: String,
+        kind: &str,
+        data: &Value,
+        out: &mut VecDeque<ProviderEvent>,
+    ) {
+        let (status, detail) = match kind {
+            "session.tool.input.started" => (ActivityStatus::Running, None),
+            "session.tool.input.delta" => {
+                if !self.snapshot_tools.contains(&id)
+                    && let Some(delta) = data["delta"].as_str()
+                {
+                    self.delta(turn, id, delta, out);
+                }
+                return;
+            }
+            "session.tool.input.ended" => {
+                (ActivityStatus::Running, data["text"].as_str().map(detail))
+            }
+            "session.tool.called" => (ActivityStatus::Running, tool_input(&data["input"])),
+            "session.tool.progress" => (
+                ActivityStatus::Running,
+                data["metadata"]["output"].as_str().map(detail),
+            ),
+            "session.tool.success" => (ActivityStatus::Completed, tool_output(&data["content"])),
+            "session.tool.failed" => (ActivityStatus::Failed, tool_failure(data)),
+            _ => return,
+        };
+        let previous = self.activities.get(&id);
+        let item = tool(id.clone(), data["name"].as_str(), previous, status, detail);
+        self.activity(turn, item, out);
+    }
+
+    fn tool_history(
+        &mut self,
+        turn: &Turn,
+        message: &str,
+        part: &Value,
+        out: &mut VecDeque<ProviderEvent>,
+    ) {
+        let Some(call_id) = part["id"].as_str() else {
+            return;
+        };
+        let id = format!("{message}/tool/{call_id}");
+        let state = &part["state"];
+        let (status, detail) = match state["status"].as_str() {
+            Some("streaming") => (
+                ActivityStatus::Running,
+                state["input"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(detail),
+            ),
+            Some("running") => (
+                ActivityStatus::Running,
+                state["metadata"]["output"]
+                    .as_str()
+                    .map(detail)
+                    .or_else(|| tool_input(&state["input"])),
+            ),
+            Some("completed") => (ActivityStatus::Completed, tool_output(&state["content"])),
+            Some("error") => (ActivityStatus::Failed, tool_failure(state)),
+            _ => return,
+        };
+        if detail.is_some() {
+            self.snapshot_tools.insert(id.clone());
+        }
+        let item = tool(
+            id.clone(),
+            part["name"].as_str(),
+            self.activities.get(&id),
+            status,
+            detail,
+        );
+        self.activity(turn, item, out);
+    }
+
+    fn activity(&mut self, turn: &Turn, mut item: Activity, out: &mut VecDeque<ProviderEvent>) {
+        if let Some(previous) = self.activities.get(&item.id) {
+            if previous.status != ActivityStatus::Running && item.status == ActivityStatus::Running
+            {
+                return;
+            }
+            if item.detail.is_none() {
+                item.detail.clone_from(&previous.detail);
+            }
+            if *previous == item {
+                return;
+            }
+        }
+        self.activities.insert(item.id.clone(), item.clone());
+        out.push_back(ProviderEvent::Activity {
+            turn: turn.clone(),
+            item,
+        });
+    }
+
+    fn delta(
+        &mut self,
+        turn: &Turn,
+        item_id: String,
+        delta: &str,
+        out: &mut VecDeque<ProviderEvent>,
+    ) {
+        let Some(item) = self.activities.get_mut(&item_id) else {
+            return;
+        };
+        if item.status != ActivityStatus::Running {
+            return;
+        }
+        let detail = item.detail.get_or_insert_with(String::new);
+        let end =
+            delta.floor_char_boundary(DETAIL_BYTES.saturating_sub(detail.len()).min(delta.len()));
+        if end != 0 {
+            let delta = &delta[..end];
+            detail.push_str(delta);
+            out.push_back(ProviderEvent::ActivityDelta {
+                turn: turn.clone(),
+                item_id,
+                delta: delta.into(),
+            });
+        }
+    }
+
+    fn usage(
+        &mut self,
+        turn: &Turn,
+        assistant: &str,
+        tokens: &Value,
+        out: &mut VecDeque<ProviderEvent>,
+    ) {
+        if !tokens.is_object() || !self.usage_steps.insert(assistant.into()) {
+            return;
+        }
+        let cache_read = count(&tokens["cache"]["read"]);
+        let last = TokenUsage {
+            input_tokens: count(&tokens["input"])
+                .saturating_add(cache_read)
+                .saturating_add(count(&tokens["cache"]["write"])),
+            cached_input_tokens: cache_read,
+            output_tokens: count(&tokens["output"]).saturating_add(count(&tokens["reasoning"])),
+        };
+        self.usage.add(last);
+        out.push_back(ProviderEvent::Usage {
+            turn: turn.clone(),
+            last,
+            total: self.usage,
+        });
+    }
+}
+
+pub(super) fn failure(error: &Value) -> TurnStatus {
+    TurnStatus::Failed {
+        message: error["message"].as_str().map(detail),
+    }
+}
+
+fn reasoning(id: String, text: Option<&str>, status: ActivityStatus) -> Activity {
+    Activity {
+        id,
+        kind: ActivityKind::Reasoning,
+        title: "Reasoning".into(),
+        detail: text.map(detail),
+        status,
+    }
+}
+
+fn tool(
+    id: String,
+    name: Option<&str>,
+    previous: Option<&Activity>,
+    status: ActivityStatus,
+    detail: Option<String>,
+) -> Activity {
+    let (title, kind) = match name {
+        Some(name) => {
+            let kind = match name {
+                "bash" => ActivityKind::Command,
+                "edit" | "write" | "apply_patch" => ActivityKind::Edit,
+                "grep" | "glob" | "websearch" => ActivityKind::Search,
+                "subagent" => ActivityKind::Agent,
+                _ => ActivityKind::Tool,
+            };
+            (
+                name[..name.floor_char_boundary(512.min(name.len()))].to_owned(),
+                kind,
+            )
+        }
+        None => previous.map_or_else(
+            || ("Tool".into(), ActivityKind::Tool),
+            |item| (item.title.clone(), item.kind),
+        ),
+    };
+    Activity {
+        id,
+        kind,
+        status,
+        title,
+        detail,
+    }
+}
+
+fn tool_input(input: &Value) -> Option<String> {
+    if let Some(command) = input["command"].as_str() {
+        return Some(detail(command));
+    }
+    input
+        .as_object()
+        .filter(|input| !input.is_empty())
+        .map(|input| detail(&Value::Object(input.clone()).to_string()))
+}
+
+fn tool_output(content: &Value) -> Option<String> {
+    let mut output = String::new();
+    for text in content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+    {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        let end =
+            text.floor_char_boundary(DETAIL_BYTES.saturating_sub(output.len()).min(text.len()));
+        output.push_str(&text[..end]);
+        if output.len() >= DETAIL_BYTES.saturating_sub(3) {
+            break;
+        }
+    }
+    (!output.is_empty()).then_some(output)
+}
+
+fn tool_failure(data: &Value) -> Option<String> {
+    data["error"]["message"]
+        .as_str()
+        .map(detail)
+        .or_else(|| tool_output(&data["content"]))
+}
+
+fn detail(text: &str) -> String {
+    text[..text.floor_char_boundary(DETAIL_BYTES.min(text.len()))].to_owned()
+}
+
+fn count(value: &Value) -> u64 {
+    value.as_u64().unwrap_or_default()
+}
