@@ -14,7 +14,7 @@ use shadcn_iced::{
 };
 use t3coder_core::{
     environment::EnvironmentIdentity,
-    orchestration::{Project, Thread},
+    orchestration::{Project, Subagent, Thread},
 };
 use t3coder_server::local::Session;
 
@@ -23,7 +23,7 @@ use crate::app::{
     style::{self, ButtonStyle, Colors},
 };
 
-mod agents;
+pub(super) mod agents;
 mod editors;
 mod repository;
 
@@ -85,7 +85,7 @@ impl Details {
             self.folder_error = None;
             self.editors.clear_error();
         }
-        self.agents.sync(thread);
+        let agents = self.agents.sync(thread, session).map(Message::Agents);
         let git = self
             .repository
             .sync(project.map(|project| project.id.as_str()), thread, session)
@@ -95,7 +95,7 @@ impl Details {
         } else {
             Task::none()
         };
-        Task::batch([git, editors])
+        Task::batch([git, editors, agents])
     }
 
     pub(super) fn update(
@@ -149,6 +149,13 @@ impl Details {
             }
         }
         Task::none()
+    }
+
+    pub(super) fn known_agents<'a>(
+        &self,
+        thread: Option<&'a Thread>,
+    ) -> std::borrow::Cow<'a, [Subagent]> {
+        self.agents.known(thread)
     }
 
     pub(super) fn view<'a>(
@@ -219,7 +226,7 @@ impl Details {
 fn label<'a, M: 'a>(value: &str, chars: usize) -> Element<'a, M> {
     container(
         text(super::sidebar::short(value, chars))
-            .size(14)
+            .size(style::TEXT_SIZE)
             .wrapping(iced::widget::text::Wrapping::None),
     )
     .width(Fill)
@@ -243,7 +250,7 @@ fn placeholder<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     row![
         icon.sized(15).color(cs.muted),
-        text(title).size(14).color(cs.muted)
+        text(title).size(style::TEXT_SIZE).color(cs.muted)
     ]
     .align_y(Center)
     .spacing(8)

@@ -104,6 +104,48 @@ pub struct FilePatch {
     pub project_path: Option<PathBuf>,
 }
 
+#[derive(Debug)]
+pub struct TurnFile {
+    pub path: String,
+    pub patch: FilePatch,
+}
+
+/// A Codex turn diff is independent of the worktree and can be shown after a branch change.
+pub fn turn_files(contents: &str) -> io::Result<Vec<TurnFile>> {
+    let diff = Diff::from_buffer(contents.as_bytes()).map_err(io::Error::other)?;
+    diff.deltas()
+        .enumerate()
+        .take(MAX_FILES)
+        .map(|(index, delta)| {
+            let path = delta
+                .new_file()
+                .path_bytes()
+                .or_else(|| delta.old_file().path_bytes())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .unwrap_or_else(|| "Changed file".to_owned());
+            let mut patch = FilePatch {
+                kind: PatchKind::Metadata,
+                contents: String::new(),
+                truncated: false,
+                project_path: None,
+            };
+            if delta.old_file().is_binary() || delta.new_file().is_binary() {
+                patch.kind = PatchKind::Binary;
+            } else if let Some(mut source) =
+                Patch::from_diff(&diff, index).map_err(io::Error::other)?
+            {
+                if source.num_hunks() != 0 {
+                    let (_, added, removed) = source.line_stats().map_err(io::Error::other)?;
+                    patch.kind = PatchKind::Text { added, removed };
+                }
+                let buffer = source.to_buf().map_err(io::Error::other)?;
+                (patch.contents, patch.truncated) = bounded_patch(&buffer);
+            }
+            Ok(TurnFile { path, patch })
+        })
+        .collect()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Checkout {
     project_root: PathBuf,

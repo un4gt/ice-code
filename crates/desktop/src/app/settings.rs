@@ -5,29 +5,34 @@ use std::{
 };
 
 use iced::{
-    Center, Element, Fill,
+    Center, Element, Fill, Padding, Size,
     widget::{Space, column, container, row, text},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     breadcrumb::breadcrumb,
+    button::Size as ButtonSize,
     card::{Size as CardSize, card},
+    dialog,
     field::{Orientation, field},
     icon::lucide,
+    input::input,
     kbd::kbd,
+    primitive::{Layer, layer::Animation},
     scroll_area::scroll_area,
     select::{Size as SelectSize, select},
     separator::separator,
-    sidebar::{item, sidebar, unlabeled_group},
     switch::switch,
 };
-use t3coder_core::orchestration::ModelSelection;
+use t3coder_core::orchestration::{ModelSelection, Project};
 use t3coder_server::local::ProviderCatalog;
+use uuid::Uuid;
 
 use super::{
     style::{self, Appearance, ButtonStyle, Colors},
+    usage,
     windows::Shortcut,
-    workbench::SavedPanel,
+    workbench::{self, SavedPanel},
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -84,6 +89,7 @@ pub(super) enum Page {
     Appearance,
     Keybindings,
     Providers,
+    Project,
 }
 
 impl Page {
@@ -93,6 +99,7 @@ impl Page {
             Self::Appearance => "Appearance",
             Self::Keybindings => "Keybindings",
             Self::Providers => "Providers",
+            Self::Project => "Project",
         }
     }
 }
@@ -109,15 +116,27 @@ pub(super) enum Message {
     SendWithEnter(bool),
     Appearance(Appearance),
     TitleModel(Option<String>),
+    ReviewGuides(bool),
     RestoreDefaults,
     RefreshProviders,
+    ProjectName(String),
+    SaveProjectName,
+    ProjectNameSaved {
+        request: Uuid,
+        result: Result<String, String>,
+    },
     Close,
 }
 
 pub(super) enum Action {
     None,
     RefreshProviders,
-    Close,
+    ReviewGuides(bool),
+    RenameProject {
+        id: String,
+        title: String,
+        request: Uuid,
+    },
 }
 
 pub(super) struct Settings {
@@ -125,9 +144,28 @@ pub(super) struct Settings {
     pub favorite_models: Vec<ModelSelection>,
     pub title_model: Option<String>,
     right_panel_tabs: Vec<SavedPanel>,
+    usage: usage::Preferences,
     page: Page,
+    open: bool,
+    project: Option<ProjectSettings>,
     file: PathBuf,
     error: Option<String>,
+}
+
+struct ProjectSettings {
+    id: String,
+    workspace: PathBuf,
+    saved_name: String,
+    name: String,
+    saving: Option<Uuid>,
+    error: Option<String>,
+}
+
+impl ProjectSettings {
+    fn can_save(&self) -> bool {
+        let name = self.name.trim();
+        self.saving.is_none() && !name.is_empty() && name != self.saved_name
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -138,6 +176,7 @@ struct SavedSettings {
     favorite_models: Vec<ModelSelection>,
     title_model: Option<String>,
     right_panel_tabs: Vec<SavedPanel>,
+    usage: usage::Preferences,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -153,6 +192,31 @@ impl std::fmt::Display for TitleModelOption {
 }
 
 impl Settings {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn show(&mut self, project: Option<&Project>) {
+        self.open = true;
+        self.project = project.map(|project| ProjectSettings {
+            id: project.id.clone(),
+            workspace: project.root.clone(),
+            saved_name: project.title.clone(),
+            name: project.title.clone(),
+            saving: None,
+            error: None,
+        });
+        if self.project.is_some() {
+            self.page = Page::Project;
+        } else if self.page == Page::Project {
+            self.page = Page::General;
+        }
+    }
+
+    pub(super) fn set_error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
     pub(super) fn load(userdata: &Path) -> Self {
         let file = userdata.join("desktop-settings.json");
         let result = File::open(&file)
@@ -172,7 +236,10 @@ impl Settings {
             favorite_models: saved.favorite_models,
             title_model: saved.title_model,
             right_panel_tabs: saved.right_panel_tabs,
+            usage: saved.usage,
             page: Page::General,
+            open: false,
+            project: None,
             file,
             error,
         }
@@ -194,6 +261,19 @@ impl Settings {
         self.right_panel_tabs.clone()
     }
 
+    pub(super) fn usage_preferences(&self) -> &usage::Preferences {
+        &self.usage
+    }
+
+    pub(super) fn save_usage_preferences(&mut self, preferences: &usage::Preferences) {
+        if &self.usage != preferences {
+            self.usage = preferences.clone();
+            if let Err(error) = self.save() {
+                self.set_error(format!("Could not save usage preferences: {error}"));
+            }
+        }
+    }
+
     pub(super) fn save_right_panel_tabs(&mut self, tabs: Vec<SavedPanel>) -> io::Result<()> {
         if self.right_panel_tabs != tabs {
             self.right_panel_tabs = tabs;
@@ -204,10 +284,50 @@ impl Settings {
 
     pub(super) fn update(&mut self, message: Message) -> Action {
         match message {
-            Message::Close => return Action::Close,
+            Message::Close => {
+                self.open = false;
+                return Action::None;
+            }
             Message::RefreshProviders => return Action::RefreshProviders,
+            Message::ReviewGuides(enabled) => return Action::ReviewGuides(enabled),
             Message::Page(page) => {
                 self.page = page;
+                return Action::None;
+            }
+            Message::ProjectName(name) => {
+                if let Some(project) = &mut self.project {
+                    project.name = name;
+                    project.error = None;
+                }
+                return Action::None;
+            }
+            Message::SaveProjectName => {
+                if let Some(project) = &mut self.project
+                    && project.can_save()
+                {
+                    let request = Uuid::new_v4();
+                    project.saving = Some(request);
+                    return Action::RenameProject {
+                        id: project.id.clone(),
+                        title: project.name.trim().to_owned(),
+                        request,
+                    };
+                }
+                return Action::None;
+            }
+            Message::ProjectNameSaved { request, result } => {
+                if let Some(project) = &mut self.project
+                    && project.saving == Some(request)
+                {
+                    project.saving = None;
+                    match result {
+                        Ok(name) => {
+                            project.saved_name = name.clone();
+                            project.name = name;
+                        }
+                        Err(error) => project.error = Some(error),
+                    }
+                }
                 return Action::None;
             }
             Message::ShowDetails(show) => self.preferences.show_details = show,
@@ -245,6 +365,7 @@ impl Settings {
             title_model: Option<&'a str>,
             #[serde(skip_serializing_if = "<[SavedPanel]>::is_empty")]
             right_panel_tabs: &'a [SavedPanel],
+            usage: &'a usage::Preferences,
         }
 
         let directory = self.file.parent().expect("settings directory");
@@ -257,6 +378,7 @@ impl Settings {
                 favorite_models: favorites,
                 title_model: self.title_model.as_deref(),
                 right_panel_tabs: &self.right_panel_tabs,
+                usage: &self.usage,
             },
         )?;
         file.as_file().sync_all()?;
@@ -264,36 +386,103 @@ impl Settings {
         Ok(())
     }
 
-    pub(super) fn view<'a>(
+    pub(super) fn overlay<'a>(
+        &'a self,
+        base: Element<'a, workbench::Message>,
+        viewport: Size,
+        providers: Option<&'a ProviderCatalog>,
+        review_guides: bool,
+        cs: Colors,
+    ) -> Element<'a, workbench::Message> {
+        let padding = Padding::from([36, 24]);
+        let panel: Element<'a, Message> = if self.open {
+            let width = (viewport.width - padding.left - padding.right).clamp(1.0, 1040.0);
+            let height = (viewport.height - padding.top - padding.bottom).clamp(1.0, 730.0);
+            container(self.view(providers, review_guides, cs))
+                .width(width)
+                .height(height)
+                .style(move |theme| iced::widget::container::Style {
+                    background: Some(cs.background.into()),
+                    border: iced::border::rounded(10.0)
+                        .color(shadcn_iced::tokens(theme).palette.border)
+                        .width(1),
+                    ..Default::default()
+                })
+                .into()
+        } else {
+            Space::new().into()
+        };
+        Layer::new(base, panel.map(workbench::Message::Settings), self.open)
+            .animation(Animation::None)
+            .padding(padding)
+            .backdrop_with(dialog::backdrop)
+            .on_dismiss(workbench::Message::Settings(Message::Close))
+            .into()
+    }
+
+    fn view<'a>(
         &'a self,
         providers: Option<&'a ProviderCatalog>,
+        review_guides: bool,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let mut pages = unlabeled_group();
-        for page in [
+        let mut pages = column![
+            container(
+                text("Settings")
+                    .size(17)
+                    .font(shadcn_iced::font::semibold())
+            )
+            .padding([8, 10])
+        ]
+        .spacing(5);
+        let general = [
             Page::General,
             Page::Appearance,
             Page::Keybindings,
             Page::Providers,
-        ] {
-            pages = pages.item(
-                item(page.name())
-                    .active(page == self.page)
+        ];
+        for page in self
+            .project
+            .as_ref()
+            .map(|_| Page::Project)
+            .into_iter()
+            .chain(general)
+        {
+            let variant = if page == self.page {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Plain
+            };
+            pages = pages.push(
+                style::control_with(text(page.name()).size(13).width(Fill), variant)
+                    .width(Fill)
+                    .size(ButtonSize::Sm)
+                    .padding_x(10.0)
                     .on_press(Message::Page(page)),
             );
         }
-        let nav = sidebar()
-            .header(container(text("Settings").size(19)).padding(8))
-            .group(pages)
-            .width(208.0);
+        let nav = style::surface(pages.padding([10, 8]), cs.sidebar, 10.0)
+            .width(184.0)
+            .height(Fill);
         let header = row![
             breadcrumb()
                 .separator(lucide::SLASH)
                 .item(text("Settings").size(14).color(cs.muted))
                 .page(self.page.name()),
             Space::new().width(Fill),
-            style::control("Restore defaults", ButtonStyle::Quiet)
-                .on_press(Message::RestoreDefaults),
+            (self.page != Page::Project).then(|| {
+                style::control_with(
+                    row![
+                        lucide::ROTATE_CCW.sized(13),
+                        text("Restore defaults").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                    ButtonStyle::Quiet,
+                )
+                .size(ButtonSize::Sm)
+                .on_press(Message::RestoreDefaults)
+            }),
             style::icon_button(
                 lucide::X,
                 "Close Settings",
@@ -357,8 +546,8 @@ impl Settings {
                             ),
                             separator(),
                             setting(
-                                "Message timestamps",
-                                "Show the time beside messages in the conversation.",
+                                "User message timestamps",
+                                "Show the time beside messages you send.",
                                 switch(self.preferences.show_timestamps)
                                     .on_toggle(Message::ShowTimestamps),
                             ),
@@ -371,6 +560,16 @@ impl Settings {
                             ),
                         ],
                     ));
+                body = body.push(group(
+                    "Source control & issues",
+                    setting(
+                        "Review guides",
+                        "Use the selected project or thread model to write pull request guides.",
+                        switch(review_guides)
+                            .disabled(providers.is_none())
+                            .on_toggle(Message::ReviewGuides),
+                    ),
+                ));
             }
             Page::Keybindings => {
                 let shortcuts = [
@@ -378,7 +577,9 @@ impl Settings {
                     ("New thread", "Ctrl+N"),
                     ("Open workspace", "Ctrl+O"),
                     ("Settings", "Ctrl+,"),
-                    ("Usage", "Ctrl+Shift+U"),
+                    ("Usage", "Ctrl+U"),
+                    ("Usage metrics", "C / T / L"),
+                    ("Usage period", "Ctrl+Shift+1–4"),
                     ("Model picker", Shortcut::MODEL_PICKER_LABEL),
                     ("Select model in picker", "Ctrl+1–9"),
                     ("Go back", "Alt+Left"),
@@ -472,6 +673,57 @@ impl Settings {
                     ],
                 ));
             }
+            Page::Project => {
+                if let Some(project) = &self.project {
+                    let save = project.can_save().then_some(Message::SaveProjectName);
+                    let name = input("Project name", &project.name).width(Fill);
+                    let name = if project.saving.is_some() {
+                        name
+                    } else {
+                        name.on_input(Message::ProjectName)
+                    };
+                    let name = if let Some(save) = &save {
+                        name.on_submit(save.clone())
+                    } else {
+                        name
+                    };
+                    body = body.push(group(
+                        "Project details",
+                        column![
+                            container(
+                                column![
+                                    text("Name").size(13),
+                                    row![
+                                        name,
+                                        style::control("Save", ButtonStyle::Primary)
+                                            .size(ButtonSize::Sm)
+                                            .on_press_maybe(save),
+                                    ]
+                                    .spacing(8)
+                                    .align_y(Center),
+                                    project
+                                        .error
+                                        .as_ref()
+                                        .map(|error| text(error).size(13).color(cs.danger)),
+                                ]
+                                .spacing(8)
+                            )
+                            .padding([12, 10]),
+                            separator(),
+                            container(
+                                column![
+                                    text("Workspace").size(13),
+                                    text(project.workspace.to_string_lossy())
+                                        .size(12)
+                                        .color(cs.muted),
+                                ]
+                                .spacing(6)
+                            )
+                            .padding([12, 10]),
+                        ],
+                    ));
+                }
+            }
         }
         let content = container(container(body).max_width(845).padding([28, 28])).center_x(Fill);
         row![
@@ -526,9 +778,15 @@ mod tests {
         assert!(!settings.preferences.send_with_enter);
         assert!(settings.preferences.auto_settle_threads);
         assert!(settings.title_model.is_none());
+        assert_eq!(settings.usage_preferences(), &usage::Preferences::default());
 
         settings.update(Message::TitleModel(Some("title-model".into())));
         settings.update(Message::AutoSettleThreads(false));
+        let mut usage = usage::Usage::default();
+        let _ = usage.update(usage::Message::Metric(usage::Metric::Tokens));
+        let _ = usage.update(usage::Message::Period(usage::Period::Week));
+        let _ = usage.update(usage::Message::Provider(None));
+        settings.save_usage_preferences(usage.preferences());
         settings.toggle_favorite(ModelSelection {
             instance_id: "codex".into(),
             model: "another-favorite".into(),
@@ -539,6 +797,7 @@ mod tests {
         assert!(!saved.preferences.send_with_enter);
         assert!(!saved.preferences.auto_settle_threads);
         assert_eq!(saved.title_model.as_deref(), Some("title-model"));
+        assert_eq!(saved.usage_preferences(), usage.preferences());
         assert_eq!(saved.favorite_models, settings.favorite_models);
         assert_eq!(saved.favorite_models[0].model, "favorite");
         Ok(())

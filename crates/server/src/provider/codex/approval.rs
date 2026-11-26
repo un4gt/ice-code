@@ -1,6 +1,7 @@
 use std::{collections::HashMap, io};
 
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use t3coder_core::orchestration::{ApprovalKind, ApprovalPrompt};
 
 use super::connection::{Notification, ServerRequest};
@@ -10,6 +11,7 @@ pub(super) fn kind(method: &str) -> Option<ApprovalKind> {
     match method {
         "item/commandExecution/requestApproval" => Some(ApprovalKind::Command),
         "item/fileChange/requestApproval" => Some(ApprovalKind::FileChange),
+        "mcpServer/elicitation/request" => Some(ApprovalKind::McpElicitation),
         _ => None,
     }
 }
@@ -23,6 +25,7 @@ pub(super) struct Approvals {
 struct Decisions {
     can_approve: bool,
     reject: &'static str,
+    mcp_acceptance: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -57,12 +60,14 @@ impl Approvals {
         let detail = match kind {
             ApprovalKind::Command => params.command,
             ApprovalKind::FileChange => self.file_changes.remove(&params.item_id),
+            ApprovalKind::McpElicitation => unreachable!("MCP requests have their own envelope"),
         };
         self.pending.insert(
             request.id.clone(),
             Decisions {
                 can_approve,
                 reject,
+                mcp_acceptance: None,
             },
         );
         Ok(ProviderEvent::ApprovalRequested {
@@ -79,6 +84,33 @@ impl Approvals {
                 can_approve,
             },
         })
+    }
+
+    pub(super) fn mcp_request(
+        &mut self,
+        request: &ServerRequest,
+        turn: &Turn,
+        acceptance: Value,
+    ) -> ProviderEvent {
+        self.pending.insert(
+            request.id.clone(),
+            Decisions {
+                can_approve: true,
+                reject: "decline",
+                mcp_acceptance: Some(acceptance),
+            },
+        );
+        ProviderEvent::ApprovalRequested {
+            turn: turn.clone(),
+            id: request.id.clone(),
+            prompt: ApprovalPrompt {
+                kind: ApprovalKind::McpElicitation,
+                detail: request.params["serverName"].as_str().map(str::to_owned),
+                directory: None,
+                reason: request.params["message"].as_str().map(str::to_owned),
+                can_approve: true,
+            },
+        }
     }
 
     pub(super) fn observe(
@@ -116,7 +148,7 @@ impl Approvals {
         Ok(None)
     }
 
-    pub(super) fn decision(&mut self, id: &RequestId, approved: bool) -> io::Result<&'static str> {
+    pub(super) fn decision(&mut self, id: &RequestId, approved: bool) -> io::Result<Value> {
         let pending = self.pending.get(id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -133,7 +165,90 @@ impl Approvals {
                 ));
             }
         };
-        self.pending.remove(id);
-        Ok(decision)
+        let pending = self.pending.remove(id).expect("approval was pending");
+        Ok(match pending.mcp_acceptance {
+            Some(acceptance) if approved => acceptance,
+            Some(_) => json!({ "action": decision }),
+            None => json!({ "decision": decision }),
+        })
     }
+}
+
+pub(super) fn mcp_acceptance(params: &Value) -> Option<Value> {
+    if params["mode"] != "form" {
+        return None;
+    }
+    let schema = params["requestedSchema"].as_object()?;
+    let mut content = Map::new();
+    if let Some(fields) = schema.get("properties").and_then(Value::as_object) {
+        for (name, field) in fields {
+            let choices = field["oneOf"]
+                .as_array()
+                .map(|choices| {
+                    choices
+                        .iter()
+                        .map(|choice| &choice["const"])
+                        .collect::<Vec<_>>()
+                })
+                .or_else(|| {
+                    field["enum"]
+                        .as_array()
+                        .map(|choices| choices.iter().collect())
+                })
+                .unwrap_or_default();
+            let once = choices.into_iter().find(|choice| {
+                choice.as_str().is_some_and(|value| {
+                    let value = value.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+                    matches!(
+                        value.as_str(),
+                        "once"
+                            | "once only"
+                            | "accept"
+                            | "approve"
+                            | "allow"
+                            | "accept once"
+                            | "approve once"
+                            | "allow once"
+                            | "accept this time"
+                            | "approve this time"
+                            | "allow this time"
+                    )
+                })
+            });
+            let persistent = |text: &str| {
+                let text = text.to_ascii_lowercase();
+                ["persist", "session", "always", "permanent", "forever"]
+                    .iter()
+                    .any(|word| text.contains(word))
+            };
+            if let Some(once) = once {
+                content.insert(name.clone(), once.clone());
+            } else if field["type"] == "boolean"
+                && [
+                    Some(name.as_str()),
+                    field["title"].as_str(),
+                    field["description"].as_str(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(persistent)
+            {
+                content.insert(name.clone(), Value::Bool(false));
+            } else if !field["default"].is_null() {
+                content.insert(name.clone(), field["default"].clone());
+            }
+        }
+    }
+    if schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|required| {
+            required
+                .iter()
+                .any(|key| key.as_str().is_none_or(|key| !content.contains_key(key)))
+        })
+    {
+        return None;
+    }
+    Some(json!({ "action": "accept", "content": content }))
 }

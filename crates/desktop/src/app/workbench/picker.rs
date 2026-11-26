@@ -1,15 +1,22 @@
 use std::path::{Path, PathBuf};
 
 use iced::{
-    Center, Element, Fill, Task,
+    Center, Element, Fill, Padding, Task,
     widget::{Space, column, container, row, text},
 };
 use shadcn_iced::{
     card::{Size, card},
     input::input,
+    primitive::Pressable,
     scroll_area::scroll_area,
+    sidebar::button_style,
 };
-use t3coder_core::workspace::{self, DirectoryListing};
+use t3coder_core::{
+    orchestration::Project,
+    workspace::{self, DirectoryListing},
+};
+use t3coder_server::local::Session;
+use uuid::Uuid;
 
 use crate::app::{
     backend,
@@ -18,12 +25,19 @@ use crate::app::{
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
+    Source(Source),
     Edit(String),
+    Name(String),
+    Remote(String),
     Browse,
     Enter(PathBuf),
     Listed {
         request: String,
         result: Result<DirectoryListing, String>,
+    },
+    Prepared {
+        request: Uuid,
+        result: Result<Box<Project>, String>,
     },
     Open,
     Cancel,
@@ -33,23 +47,59 @@ pub(super) enum Action {
     None,
     Task(Task<Message>),
     Open(PathBuf),
+    Prepared(Box<Project>),
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Source {
+    Local,
+    New,
+    Clone,
+}
+
+impl Source {
+    const ALL: [Self; 3] = [Self::Local, Self::New, Self::Clone];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local folder",
+            Self::New => "New project",
+            Self::Clone => "Repository URL",
+        }
+    }
+
+    fn submit_label(self) -> &'static str {
+        match self {
+            Self::Local => "Use this folder",
+            Self::New => "Create project",
+            Self::Clone => "Clone repository",
+        }
+    }
+}
+
 pub(super) struct Picker {
+    source: Source,
     input: String,
+    name: String,
+    remote: String,
     cwd: PathBuf,
     listing: Option<DirectoryListing>,
     error: Option<String>,
+    preparing: Option<Uuid>,
 }
 
 impl Picker {
     pub(super) fn new(path: &Path, cwd: PathBuf) -> (Self, Task<Message>) {
         let state = Self {
+            source: Source::Local,
             input: directory_input(path),
+            name: String::new(),
+            remote: String::new(),
             cwd,
             listing: None,
             error: None,
+            preparing: None,
         };
         let task = state.browse();
         (state, task)
@@ -64,15 +114,67 @@ impl Picker {
         )
     }
 
-    pub(super) fn update(&mut self, message: Message) -> Action {
+    fn ready(&self) -> bool {
+        !self.input.trim().is_empty()
+            && (self.source == Source::Local || !self.name.trim().is_empty())
+            && (self.source != Source::Clone || !self.remote.trim().is_empty())
+    }
+
+    fn prepare(&mut self, session: Option<&Session>) -> Action {
+        let Some(session) = session.cloned() else {
+            self.error = Some("The workspace service is unavailable".to_owned());
+            return Action::None;
+        };
+        let parent = PathBuf::from(self.input.trim());
+        let name = self.name.trim().to_owned();
+        let remote = (self.source == Source::Clone).then(|| self.remote.trim().to_owned());
+        let cwd = self.cwd.clone();
+        let request = Uuid::new_v4();
+        self.error = None;
+        self.preparing = Some(request);
+        Action::Task(Task::perform(
+            backend::blocking(move || {
+                session
+                    .create_git_project(&parent, &cwd, &name, remote.as_deref())
+                    .map(Box::new)
+            }),
+            move |result| Message::Prepared { request, result },
+        ))
+    }
+
+    pub(super) fn update(&mut self, message: Message, session: Option<&Session>) -> Action {
         match message {
+            Message::Prepared { request, result } => {
+                if self.preparing == Some(request) {
+                    self.preparing = None;
+                    match result {
+                        Ok(project) => return Action::Prepared(project),
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+            }
+            _ if self.preparing.is_some() => {}
+            Message::Source(source) => {
+                self.source = source;
+                self.error = None;
+            }
             Message::Edit(input) => {
                 self.input = input;
+                self.listing = None;
+                self.error = None;
+            }
+            Message::Name(name) => {
+                self.name = name;
+                self.error = None;
+            }
+            Message::Remote(remote) => {
+                self.remote = remote;
                 self.error = None;
             }
             Message::Browse => return Action::Task(self.browse()),
             Message::Enter(path) => {
                 self.input = directory_input(&path);
+                self.listing = None;
                 self.error = None;
                 return Action::Task(self.browse());
             }
@@ -87,34 +189,57 @@ impl Picker {
                 }
             },
             Message::Listed { .. } => {}
-            Message::Open => return Action::Open(PathBuf::from(self.input.trim())),
+            Message::Open if self.ready() => {
+                if self.source == Source::Local {
+                    return Action::Open(PathBuf::from(self.input.trim()));
+                }
+                return self.prepare(session);
+            }
+            Message::Open => {}
             Message::Cancel => return Action::Cancel,
         }
         Action::None
     }
 
     pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+        let busy = self.preparing.is_some();
+        let sources = Source::ALL
+            .into_iter()
+            .fold(row![].spacing(4), |row, source| {
+                let variant = if self.source == source {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Quiet
+                };
+                row.push(
+                    style::control(source.label(), variant)
+                        .on_press_maybe((!busy).then_some(Message::Source(source))),
+                )
+            });
+        let directory_label = if self.source == Source::Local {
+            "Directory path"
+        } else {
+            "Parent folder"
+        };
+        let mut directory = input(directory_label, &self.input)
+            .invalid(self.error.is_some() && self.source == Source::Local)
+            .text_size(style::TEXT_SIZE)
+            .width(Fill);
+        if !busy {
+            directory = directory.on_input(Message::Edit).on_submit(Message::Browse);
+        }
         let path = row![
-            input("Directory path", &self.input)
-                .on_input(Message::Edit)
-                .on_submit(Message::Browse)
-                .invalid(self.error.is_some())
-                .width(Fill),
-            style::control("Browse", ButtonStyle::Quiet).on_press(Message::Browse),
+            (self.source != Source::Local).then(|| text(directory_label).size(style::TEXT_SIZE)),
+            directory,
+            style::control("Browse", ButtonStyle::Quiet)
+                .on_press_maybe((!busy).then_some(Message::Browse)),
         ]
         .spacing(8)
         .align_y(Center);
         let mut list = column![].spacing(3);
         if let Some(listing) = &self.listing {
             if let Some(parent) = listing.parent.parent() {
-                list = list.push(
-                    style::control_with(
-                        text("↑ Parent folder").size(14).width(Fill),
-                        ButtonStyle::Quiet,
-                    )
-                    .width(Fill)
-                    .on_press(Message::Enter(parent.to_owned())),
-                );
+                list = list.push(folder_row("↑ Parent folder", parent, busy));
             }
             for directory in &listing.directories {
                 let name = directory
@@ -122,33 +247,70 @@ impl Picker {
                     .unwrap_or(directory.as_os_str())
                     .to_string_lossy()
                     .into_owned();
-                list = list.push(
-                    style::control_with(text(name).size(14).width(Fill), ButtonStyle::Quiet)
-                        .width(Fill)
-                        .on_press(Message::Enter(directory.clone())),
-                );
+                list = list.push(folder_row(name, directory, busy));
             }
         }
-        let mut body = column![path].spacing(14);
+        let mut body = column![sources].spacing(10);
+        if self.source == Source::Clone {
+            let mut remote = input("Git repository URL", &self.remote).text_size(style::TEXT_SIZE);
+            if !busy {
+                remote = remote.on_input(Message::Remote);
+            }
+            body = body.push(remote);
+        }
+        if self.source != Source::Local {
+            let label = if self.source == Source::New {
+                "Project name"
+            } else {
+                "New folder name"
+            };
+            let mut name = input(label, &self.name).text_size(style::TEXT_SIZE);
+            if !busy {
+                name = name.on_input(Message::Name);
+            }
+            body = body.push(name);
+        }
+        body = body.push(path);
         if let Some(error) = &self.error {
             body = body.push(text(error).size(13).color(cs.danger));
         }
-        let open = style::control("Use this folder", ButtonStyle::Primary)
-            .disabled(self.input.trim().is_empty())
-            .on_press(Message::Open);
-        let panel = card()
-            .size(Size::Sm)
-            .title("Open workspace")
-            .action(style::control("Cancel", ButtonStyle::Quiet).on_press(Message::Cancel))
-            .content(body.push(scroll_area(list).height(Fill)))
-            .footer(row![Space::new().width(Fill), open])
-            .width(Fill);
+        let label = match (busy, self.source) {
+            (true, Source::Clone) => "Cloning…",
+            (true, _) => "Creating…",
+            (false, source) => source.submit_label(),
+        };
+        let open = style::control(label, ButtonStyle::Primary)
+            .on_press_maybe((!busy && self.ready()).then_some(Message::Open));
+        let panel =
+            card()
+                .size(Size::Sm)
+                .title("Add project")
+                .action(
+                    style::control("Cancel", ButtonStyle::Quiet)
+                        .on_press_maybe((!busy).then_some(Message::Cancel)),
+                )
+                .content(body.push(
+                    scroll_area(container(list).padding(Padding::ZERO.right(12.0))).height(Fill),
+                ))
+                .footer(row![Space::new().width(Fill), open])
+                .width(Fill);
         container(container(panel).max_width(640))
             .padding(28)
             .center_x(Fill)
             .height(Fill)
             .into()
     }
+}
+
+fn folder_row(label: impl Into<String>, path: &Path, busy: bool) -> Element<'static, Message> {
+    Pressable::new(text(label.into()).size(style::TEXT_SIZE).width(Fill))
+        .width(Fill)
+        .padding([7, 10])
+        .disabled(busy)
+        .focusable(!busy)
+        .style(|theme, status| button_style(theme, status, false))
+        .on_press_maybe((!busy).then(|| Message::Enter(path.to_owned())))
+        .into()
 }
 
 fn directory_input(path: &Path) -> String {

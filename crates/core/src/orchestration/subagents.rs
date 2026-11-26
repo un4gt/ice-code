@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 pub struct Subagent {
     pub id: String,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub model: Option<String>,
     pub status: SubagentStatus,
 }
@@ -33,6 +37,18 @@ pub fn record_subagents(
                 && agent.title.as_ref() != Some(&title)
             {
                 agent.title = Some(title);
+                changed = true;
+            }
+            if let Some(path) = observation.path
+                && agent.path.as_ref() != Some(&path)
+            {
+                agent.path = Some(path);
+                changed = true;
+            }
+            if let Some(parent) = observation.parent
+                && agent.parent.as_ref() != Some(&parent)
+            {
+                agent.parent = Some(parent);
                 changed = true;
             }
             if let Some(model) = observation.model

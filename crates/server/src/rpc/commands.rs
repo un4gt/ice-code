@@ -170,8 +170,10 @@ impl TextInput {
                 .message_id
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             text: self.text,
+            attachments: Vec::new(),
             model,
             options: Default::default(),
+            output_schema: None,
         })
     }
 }

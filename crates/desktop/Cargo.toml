@@ -14,12 +14,21 @@ embed-resource = "3"
 alacritty_terminal = { version = "0.26", default-features = false }
 cosmic-text = "0.15"
 iced = { workspace = true, features = ["advanced", "tiny-skia", "wgpu", "tokio", "advanced-shaping", "x11", "canvas", "markdown", "svg", "image"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 open = "5"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+resvg = { version = "0.45", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shadcn-iced = { version = "0.3.1", default-features = false, features = ["geist", "lucide"] }
 t3coder-server = { path = "../server" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
-tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

@@ -18,8 +18,7 @@ mod workbench;
 use self::{
     backend::Backend,
     settings::Settings,
-    usage::Usage,
-    windows::{Kind, Windows},
+    windows::{Shortcut, Windows},
     workbench::Workbench,
 };
 
@@ -28,8 +27,6 @@ enum Message {
     Activation(activation::Message),
     Backend(backend::Message),
     Workbench(workbench::Message),
-    Settings(settings::Message),
-    Usage(usage::Message),
     Window(windows::Message),
 }
 
@@ -39,7 +36,6 @@ struct Desktop {
     backend: Backend,
     workbench: Workbench,
     settings: Settings,
-    usage: Usage,
     windows: Windows,
     closing: bool,
 }
@@ -55,14 +51,13 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
         let (windows, main_window) = Windows::open_main();
         let settings = Settings::load(&userdata);
         let mut workbench = Workbench::default();
-        workbench.restore_right_panel(settings.right_panel_tabs());
+        workbench.restore(&settings);
         let mut desktop = Desktop {
             settings,
             userdata,
             activation_errors: activation_errors.clone(),
             backend: Backend::default(),
             workbench,
-            usage: Usage::default(),
             windows,
             closing: false,
         };
@@ -91,11 +86,15 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
         )
     };
     iced::daemon(boot, Desktop::update, Desktop::view)
+        .settings(iced::Settings {
+            default_text_size: iced::Pixels(style::TEXT_SIZE as f32),
+            ..Default::default()
+        })
         .title(Desktop::title)
         .theme(Desktop::theme)
         .subscription(|desktop: &Desktop| {
             iced::Subscription::batch([
-                Windows::subscription().map(Message::Window),
+                Windows::subscription(desktop.workbench.usage_open()).map(Message::Window),
                 desktop
                     .workbench
                     .subscription(&desktop.backend, desktop.settings.preferences.show_details)
@@ -111,19 +110,18 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
 }
 
 impl Desktop {
-    fn title(&self, id: window::Id) -> String {
-        match self.windows.kind(id) {
-            Some(Kind::Settings) => "ice code — Settings".to_owned(),
-            Some(Kind::Usage) => "ice code — Usage".to_owned(),
-            _ => match self.workbench.current_path() {
-                Some(path) => format!("ice code - {}", path.display()),
-                None => "ice code".to_owned(),
-            },
+    fn title(&self, _: window::Id) -> String {
+        match self.workbench.current_path() {
+            Some(path) => format!("ice code - {}", path.display()),
+            None => "ice code".to_owned(),
         }
     }
 
     fn theme(&self, _: window::Id) -> Theme {
-        self.settings.preferences.appearance.theme()
+        self.settings
+            .preferences
+            .appearance
+            .environment_theme(&self.backend.workspace.themes)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -140,10 +138,7 @@ impl Desktop {
                     .open(command.path, &self.backend)
                     .map(Message::Workbench);
                 let _ = command.completed.send(());
-                Task::batch([
-                    open,
-                    self.windows.show(Kind::Workbench).map(Message::Window),
-                ])
+                Task::batch([open, self.windows.focus_main().map(Message::Window)])
             }
             Message::Activation(activation::Message::Failed(error)) => {
                 let _ = self.activation_errors.send(error);
@@ -164,13 +159,10 @@ impl Desktop {
             Message::Workbench(message) => {
                 match self
                     .workbench
-                    .update(message, &self.backend, &self.settings)
+                    .update(message, &self.backend, &mut self.settings)
                 {
                     workbench::Action::Task(task) => task.map(Message::Workbench),
-                    workbench::Action::Settings => {
-                        self.windows.show(Kind::Settings).map(Message::Window)
-                    }
-                    workbench::Action::Usage => self.windows.show(Kind::Usage).map(Message::Window),
+                    workbench::Action::Settings(action) => self.update_settings(action),
                     workbench::Action::Titlebar(message) => {
                         self.update_window(windows::Message::Titlebar(message))
                     }
@@ -187,35 +179,52 @@ impl Desktop {
                         .map(Message::Backend),
                 }
             }
-            Message::Settings(message) => {
-                let before = self.settings.preferences.show_details;
-                let action = self.settings.update(message);
-                if before != self.settings.preferences.show_details {
-                    self.workbench.use_details_preference();
-                }
-                match action {
-                    settings::Action::None => Task::none(),
-                    settings::Action::RefreshProviders => {
-                        self.backend.refresh_providers().map(Message::Backend)
-                    }
-                    settings::Action::Close => {
-                        self.windows.close(Kind::Settings).map(Message::Window)
-                    }
-                }
+            Message::Window(message) => self.update_window(message),
+        }
+    }
+
+    fn update_settings(&mut self, action: settings::Action) -> Task<Message> {
+        match action {
+            settings::Action::None => Task::none(),
+            settings::Action::RefreshProviders => {
+                self.backend.refresh_providers().map(Message::Backend)
             }
-            Message::Usage(message) => {
-                if self.usage.update(message) {
-                    return self.windows.close(Kind::Usage).map(Message::Window);
+            settings::Action::ReviewGuides(enabled) => {
+                if let Some(session) = &self.backend.session
+                    && let Err(error) = session.set_review_guides_enabled(enabled)
+                {
+                    self.settings.set_error(error.to_string());
                 }
                 Task::none()
             }
-            Message::Window(message) => self.update_window(message),
+            settings::Action::RenameProject { id, title, request } => {
+                let session = self.backend.session.clone();
+                Task::perform(
+                    backend::blocking(move || {
+                        let session = session
+                            .ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                        session.rename_project(&id, &title)?;
+                        Ok(title)
+                    }),
+                    move |result| {
+                        Message::Workbench(workbench::Message::Settings(
+                            settings::Message::ProjectNameSaved { request, result },
+                        ))
+                    },
+                )
+            }
         }
     }
 
     fn update_window(&mut self, message: windows::Message) -> Task<Message> {
         match self.windows.update(message) {
             windows::Action::Task(task) => task.map(Message::Window),
+            windows::Action::Shortcut(shortcut) if self.settings.is_open() => {
+                if matches!(shortcut, Shortcut::Escape) {
+                    let _ = self.settings.update(settings::Message::Close);
+                }
+                Task::none()
+            }
             windows::Action::Shortcut(shortcut) => self
                 .workbench
                 .shortcut(shortcut, &self.backend)
@@ -238,28 +247,19 @@ impl Desktop {
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {
-        let preferences = self.settings.preferences;
-        let colors = preferences.appearance.colors();
-        let content = match self.windows.kind(id) {
-            Some(Kind::Workbench) => self
-                .workbench
+        if !self.windows.is_main(id) {
+            return Space::new().into();
+        }
+        tab_order(
+            self.workbench
                 .view(
                     &self.backend,
                     &self.settings,
-                    self.windows.main_size.width,
+                    self.windows.main_size,
                     self.windows.main_maximized,
                 )
                 .map(Message::Workbench),
-            Some(Kind::Settings) => self
-                .settings
-                .view(self.backend.providers.as_ref(), colors)
-                .map(Message::Settings),
-            Some(Kind::Usage) => self
-                .usage
-                .view(&self.backend.workspace, colors)
-                .map(Message::Usage),
-            None => Space::new().into(),
-        };
-        tab_order(content).into()
+        )
+        .into()
     }
 }

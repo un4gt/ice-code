@@ -14,14 +14,14 @@ unsafe extern "system" {
     fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
 }
 
-/// Terminates descendants launched by a Codex command script when the request ends.
-pub(super) struct ProcessTree(OwnedHandle);
+/// Terminates descendants launched by a Codex command script when the connection closes.
+pub(crate) struct ProcessTree(OwnedHandle);
 
 impl ProcessTree {
-    pub(super) fn attach(child: &Child) -> io::Result<Self> {
+    pub(crate) fn attach(child: &Child) -> io::Result<Self> {
         let process = child
             .raw_handle()
-            .ok_or_else(|| io::Error::other("Codex title process has already exited"))?;
+            .ok_or_else(|| io::Error::other("The Codex process has already exited"))?;
         // Null attributes and name create a private, non-inheritable job handle.
         let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if job.is_null() {

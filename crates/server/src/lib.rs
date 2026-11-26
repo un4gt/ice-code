@@ -7,6 +7,7 @@ use url::Url;
 
 mod auth;
 mod environment;
+mod mcp;
 mod orchestration;
 mod rpc;
 mod terminal;

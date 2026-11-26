@@ -6,13 +6,20 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+mod conversation;
+mod scheduled;
 mod side_chat;
 mod subagents;
 mod threads;
 
+pub use conversation::{
+    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, RunItem, SecretDelivery,
+    SecretField, SecretRequest, SecretStatus,
+};
+pub use scheduled::{Schedule, ScheduledRunStatus, ScheduledTask};
 pub use side_chat::SideChat;
 pub use subagents::{Subagent, SubagentStatus, record_subagents};
-pub use threads::{ThreadMetadata, ThreadMutation, ThreadSection};
+pub use threads::{ThreadMetadata, ThreadMutation, ThreadSection, TitleRegeneration};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -48,18 +55,28 @@ pub enum PermissionMode {
     FullAccess,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionMode {
+    #[default]
+    Default,
+    Plan,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TurnOptions {
     pub reasoning_effort: Option<String>,
     pub speed: Option<ModelSpeed>,
     pub permissions: Option<PermissionMode>,
+    pub interaction_mode: InteractionMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalKind {
     Command,
     FileChange,
+    McpElicitation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,12 +94,40 @@ pub struct PendingApproval {
     pub prompt: ApprovalPrompt,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingQuestion {
+    pub id: Uuid,
+    pub questions: Vec<serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Project {
     pub id: String,
     pub root: PathBuf,
     pub title: String,
     pub default_model: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_options: Option<TurnOptions>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tracked_folder_names: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub discovered_folders: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thread_env_mode: Option<crate::environment::ThreadEnvironmentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_icon: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_pull: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -98,6 +143,10 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<Subagent>,
     pub runs: Vec<Run>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<QueuedRun>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cancelled_queue: BTreeMap<Uuid, String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -118,9 +167,27 @@ pub struct Run {
     pub options: TurnOptions,
     #[serde(skip)]
     pub approvals: Vec<PendingApproval>,
+    #[serde(skip)]
+    pub questions: Vec<PendingQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_requests: Vec<SecretRequest>,
     pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_thread_id: Option<String>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub replies: Vec<AssistantMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<Activity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steering: Vec<SteeredMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<RunItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
     pub status: RunStatus,
     pub error: Option<String>,
     pub requested_at: String,
@@ -128,6 +195,44 @@ pub struct Run {
     pub completed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<RunOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<MessageDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_of: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct QueuedRun {
+    pub run: Run,
+    pub fresh_context: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RunOutput {
+    pub value: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SteeredMessage {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDelivery {
+    Started,
+    Queued,
+    Steered,
+    Restarted,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -182,6 +287,53 @@ pub struct Workspace {
     pub sequence: u64,
     pub projects: BTreeMap<String, Project>,
     pub threads: BTreeMap<String, Thread>,
+    #[serde(default)]
+    pub environment_preferences: crate::environment::Preferences,
+    #[serde(default)]
+    pub themes: crate::environment::ThemePreferences,
+    #[serde(default)]
+    pub settings_revision: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delegated_tasks: BTreeMap<Uuid, DelegatedTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_transfers: Vec<ContextTransfer>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scheduled_tasks: BTreeMap<Uuid, ScheduledTask>,
+    #[serde(default)]
+    pub review_guides_enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pull_request_guides: BTreeMap<String, ReviewGuideRecord>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ReviewGuideRecord {
+    pub guide: Option<serde_json::Value>,
+    pub run: Option<serde_json::Value>,
+    pub generation: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ContextTransfer {
+    pub id: Uuid,
+    pub source_thread: String,
+    pub target_thread: String,
+    pub status: String,
+    pub context: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DelegatedTask {
+    pub id: Uuid,
+    pub parent_thread: String,
+    pub child_thread: String,
+    pub parent_run: Uuid,
+    pub wake_parent: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub acknowledged: bool,
+    #[serde(default)]
+    pub delivered: bool,
 }
 
 impl Workspace {
@@ -216,6 +368,17 @@ impl Workspace {
             root,
             title,
             default_model,
+            default_model_options: None,
+            scripts: Vec::new(),
+            tracked_folders: Vec::new(),
+            tracked_folder_names: BTreeMap::new(),
+            discovered_folders: BTreeMap::new(),
+            default_thread_env_mode: None,
+            project_icon: None,
+            favicon_path: None,
+            pinned_at: None,
+            auto_pull: None,
+            archived_at: None,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -259,6 +422,8 @@ impl Workspace {
                 native_id: None,
                 subagents: Vec::new(),
                 runs: Vec::new(),
+                queued: Vec::new(),
+                cancelled_queue: BTreeMap::new(),
                 created_at: now.clone(),
                 updated_at: now,
                 metadata: ThreadMetadata::default(),
@@ -279,6 +444,7 @@ impl Workspace {
     /// Recover a persisted conversation when no provider process survives a server restart.
     pub fn recover_runs(&mut self) {
         for thread in self.threads.values_mut() {
+            thread.metadata.title_regeneration = None;
             if let Some(run) = thread.runs.last_mut().filter(|run| run.status.is_active()) {
                 run.finish(
                     RunStatus::Interrupted,
@@ -291,6 +457,10 @@ impl Workspace {
 }
 
 impl Thread {
+    pub fn local_runs(&self) -> &[Run] {
+        &self.runs[self.metadata.inherited_runs.min(self.runs.len())..]
+    }
+
     pub fn select_model(&mut self, model: ModelSelection) -> io::Result<()> {
         if model.instance_id != self.model.instance_id && self.native_id.is_some() {
             return Err(io::Error::new(
@@ -320,9 +490,20 @@ impl Thread {
         model: Option<ModelSelection>,
         options: TurnOptions,
     ) -> io::Result<Option<Uuid>> {
+        self.begin_with_attachments(message_id, prompt, Vec::new(), model, options)
+    }
+
+    pub fn begin_with_attachments(
+        &mut self,
+        message_id: String,
+        prompt: String,
+        attachments: Vec<Attachment>,
+        model: Option<ModelSelection>,
+        options: TurnOptions,
+    ) -> io::Result<Option<Uuid>> {
         require_text(&message_id, "Message ID")?;
         if let Some(run) = self.runs.iter().find(|run| run.message_id == message_id) {
-            return if run.prompt == prompt {
+            return if run.prompt == prompt && run.attachments == attachments {
                 Ok(None)
             } else {
                 Err(io::Error::new(
@@ -331,10 +512,10 @@ impl Thread {
                 ))
             };
         }
-        if prompt.trim().is_empty() {
+        if prompt.trim().is_empty() && attachments.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Enter a text message",
+                "Enter a message or add an attachment",
             ));
         }
         if self.runs.last().is_some_and(|run| run.status.is_active()) {
@@ -346,29 +527,58 @@ impl Thread {
         if let Some(model) = model {
             self.select_model(model)?;
         }
-        let id = Uuid::new_v4();
-        let now = timestamp();
-        self.runs.push(Run {
-            id,
-            model: self.model.clone(),
-            options,
-            approvals: Vec::new(),
-            message_id,
-            prompt,
-            replies: Vec::new(),
-            status: RunStatus::Starting,
-            error: None,
-            requested_at: now.clone(),
-            started_at: None,
-            completed_at: None,
-            token_usage: None,
-        });
-        self.updated_at = now;
+        let run = Run::new(self.model.clone(), options, message_id, prompt, attachments);
+        let id = run.id;
+        self.updated_at.clone_from(&run.requested_at);
+        self.runs.push(run);
         Ok(Some(id))
     }
 }
 
 impl Run {
+    pub fn new(
+        model: ModelSelection,
+        options: TurnOptions,
+        message_id: String,
+        prompt: String,
+        attachments: Vec<Attachment>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            model,
+            options,
+            approvals: Vec::new(),
+            questions: Vec::new(),
+            secret_requests: Vec::new(),
+            message_id,
+            provider_turn_id: None,
+            provider_thread_id: None,
+            prompt,
+            attachments,
+            replies: Vec::new(),
+            activities: Vec::new(),
+            steering: Vec::new(),
+            items: Vec::new(),
+            diff: None,
+            status: RunStatus::Starting,
+            error: None,
+            requested_at: timestamp(),
+            started_at: None,
+            completed_at: None,
+            token_usage: None,
+            output_schema: None,
+            output: None,
+            delivery: None,
+            restart_of: None,
+            scheduled_task: None,
+        }
+    }
+
+    pub fn record_steering(&mut self, message: SteeredMessage) {
+        self.items.push(RunItem::Steer(message.id.clone()));
+        self.steering.push(message);
+    }
+
     pub fn start(&mut self) {
         self.status = RunStatus::Running;
         self.started_at = Some(timestamp());
@@ -383,8 +593,10 @@ impl Run {
         {
             Some(message) => message,
             None => {
+                let id = Uuid::new_v4();
+                self.items.push(RunItem::Reply(id));
                 self.replies.push(AssistantMessage {
-                    id: Uuid::new_v4(),
+                    id,
                     native_item_id: item_id,
                     text: String::new(),
                     created_at: now.clone(),
@@ -400,11 +612,42 @@ impl Run {
         message.updated_at = now;
     }
 
+    pub fn record_activity(&mut self, mut activity: Activity) {
+        if let Some(existing) = self
+            .activities
+            .iter_mut()
+            .find(|item| item.id == activity.id)
+        {
+            if activity.detail.is_none() {
+                activity.detail = existing.detail.take();
+            }
+            *existing = activity;
+        } else {
+            self.items.push(RunItem::Activity(activity.id.clone()));
+            self.activities.push(activity);
+        }
+    }
+
     pub fn finish(&mut self, status: RunStatus, error: Option<String>) {
+        for activity in &mut self.activities {
+            if activity.status == ActivityStatus::Running {
+                activity.status = match status {
+                    RunStatus::Completed => ActivityStatus::Completed,
+                    RunStatus::Failed => ActivityStatus::Failed,
+                    _ => ActivityStatus::Interrupted,
+                };
+            }
+        }
         self.status = status;
         self.error = error;
         self.completed_at = Some(timestamp());
         self.approvals.clear();
+        self.questions.clear();
+        for request in &mut self.secret_requests {
+            if request.status == SecretStatus::Pending {
+                request.status = SecretStatus::Cancelled;
+            }
+        }
     }
 }
 

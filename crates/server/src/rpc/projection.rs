@@ -1,7 +1,7 @@
 //! Translate local workspace state to the pinned React client's V2 contract.
 
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{Project, Thread, Workspace};
+use t3coder_core::orchestration::{Project, SecretDelivery, SecretStatus, Thread, Workspace};
 
 use crate::orchestration::{CODEX_INSTANCE, ProviderCatalog, RUNTIME_MODE};
 
@@ -42,30 +42,41 @@ pub(super) fn providers(catalog: &ProviderCatalog) -> Value {
 }
 
 pub(super) fn project(project: &Project) -> Value {
-    json!({
-        "id": project.id, "title": project.title, "workspaceRoot": project.root,
-        "defaultModelSelection": project.default_model,
-        "scripts": [], "createdAt": project.created_at, "updatedAt": project.updated_at, "deletedAt": null,
-    })
+    crate::mcp::projects::projection(project)
 }
 
 fn thread_header(thread: &Thread) -> Value {
+    let options = thread
+        .metadata
+        .model_options
+        .as_ref()
+        .or_else(|| thread.local_runs().last().map(|run| &run.options));
+    let runtime = options
+        .and_then(|options| options.permissions)
+        .map_or_else(|| json!(RUNTIME_MODE), |mode| json!(mode));
+    let interaction = options
+        .map(|options| options.interaction_mode)
+        .unwrap_or_default();
+    let parent = thread.metadata.parent_thread.as_deref();
     json!({
-        "createdBy": "user", "creationSource": "web",
+        "createdBy": if thread.metadata.created_by_agent { "agent" } else { "user" },
+        "creationSource": if thread.metadata.created_by_agent { "mcp" } else { "web" },
         "id": thread.id, "projectId": thread.project_id, "title": thread.title,
         "providerInstanceId": thread.model.instance_id, "modelSelection": thread.model,
-        "runtimeMode": RUNTIME_MODE, "interactionMode": "default",
-        "branch": null, "worktreePath": null,
-        "lineage": { "parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread.id },
+        "runtimeMode": runtime, "interactionMode": interaction,
+        "branch": thread.branch, "worktreePath": thread.metadata.worktree_path,
+        "lineage": { "parentThreadId": parent, "relationshipToParent": parent.map(|_| if thread.metadata.delegated_task.is_some() {"subagent"} else {"fork"}),
+            "rootThreadId": parent.unwrap_or(&thread.id) },
         "activeProviderThreadId": null, "forkedFrom": null, "createdAt": thread.created_at,
-        "updatedAt": thread.updated_at, "archivedAt": null, "settledOverride": null,
-        "settledAt": null, "lastVisitedAt": null, "deletedAt": null,
+        "updatedAt": thread.updated_at, "archivedAt": thread.metadata.archived_at, "settledOverride": null,
+        "titleRegeneration":thread.metadata.title_regeneration,
+        "settledAt": thread.metadata.settled_at, "lastVisitedAt": null, "deletedAt": null,
     })
 }
 
 fn thread_shell(thread: &Thread) -> Value {
     let mut shell = thread_header(thread);
-    let run = thread.runs.last();
+    let run = thread.local_runs().last();
     let active = run.filter(|run| run.status.is_active());
     let status = run.map_or_else(|| json!("idle"), |run| json!(run.status));
     let latest = run.map(|run| {
@@ -78,7 +89,7 @@ fn thread_shell(thread: &Thread) -> Value {
     let items = thread
         .runs
         .iter()
-        .map(|run| run.replies.len() + 1)
+        .map(|run| run.replies.len() + run.secret_requests.len() + 1)
         .sum::<usize>();
     shell.as_object_mut().expect("thread header object").extend(
         json!({
@@ -102,15 +113,15 @@ fn thread_shell(thread: &Thread) -> Value {
 
 pub(super) fn shell(workspace: &Workspace) -> Value {
     let projects: Vec<_> = workspace.projects.values().map(project).collect();
-    let threads: Vec<_> = workspace
+    let (threads, archived): (Vec<_>, Vec<_>) = workspace
         .threads
         .values()
         .filter(|thread| !thread.is_side_chat())
-        .map(thread_shell)
-        .collect();
+        .partition(|thread| thread.metadata.archived_at.is_none());
     json!({
         "schemaVersion": 1, "snapshotSequence": workspace.sequence,
-        "projects": projects, "threads": threads, "archivedThreads": [],
+        "projects": projects, "threads": threads.into_iter().map(thread_shell).collect::<Vec<_>>(),
+        "archivedThreads": archived.into_iter().map(thread_shell).collect::<Vec<_>>(),
     })
 }
 
@@ -180,6 +191,36 @@ pub(super) fn thread_projection(thread: &Thread) -> Value {
                 "position": ordinal, "visibility": "local", "sourceThreadId": thread.id,
                 "sourceItemId": item_id, "item": item,
             }));
+        }
+        for request in &run.secret_requests {
+            let ordinal = turns.len();
+            let mut item = json!({
+                "id":request.id,"threadId":thread.id,"runId":run.id,"nodeId":null,
+                "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,
+                "parentItemId":null,"ordinal":ordinal,"title":null,
+                "type":"secret_request","label":request.label,"reason":request.reason,
+                "secretStatus":request.status,
+                "status":if request.status == SecretStatus::Pending { "running" } else { "completed" },
+                "startedAt":request.created_at,"completedAt":run.completed_at,
+                "updatedAt":thread.updated_at,
+            });
+            if let Some(url) = &request.url {
+                item["url"] = json!(url);
+            }
+            if let Some(placeholder) = &request.placeholder {
+                item["placeholder"] = json!(placeholder);
+            }
+            if let Some(fields) = &request.fields {
+                item["fields"] = json!(fields);
+            }
+            if request.delivery == SecretDelivery::File {
+                item["delivery"] = json!("file");
+            }
+            visible.push(json!({
+                "position":ordinal,"visibility":"local","sourceThreadId":thread.id,
+                "sourceItemId":request.id,"item":item,
+            }));
+            turns.push(item);
         }
     }
     json!({

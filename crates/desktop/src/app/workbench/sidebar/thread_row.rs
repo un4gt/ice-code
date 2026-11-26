@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 
 use iced::{
     Center, Element, Fill,
-    widget::{column, container, row, svg, text},
+    widget::{button::Status, column, container, row, svg, text},
 };
 use shadcn_iced::{
     icon::lucide,
@@ -13,7 +13,7 @@ use shadcn_iced::{
 use t3coder_core::orchestration::{Project, Thread};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{Message, View, short};
+use super::{DraftRow, Message, View, short};
 use crate::app::style::{self, Colors};
 
 pub(super) fn view<'a>(
@@ -21,10 +21,13 @@ pub(super) fn view<'a>(
     project: &'a Project,
     context: &View<'a>,
     now: OffsetDateTime,
+    menu_open: bool,
     cs: Colors,
 ) -> Element<'a, Message> {
     let active = thread.runs.last().filter(|run| run.status.is_active());
+    let regenerating = context.regenerating.contains(&thread.id);
     let hint = match active {
+        _ if regenerating => "Regenerating title…".into(),
         Some(run) => {
             let started = run
                 .started_at
@@ -43,16 +46,15 @@ pub(super) fn view<'a>(
         .and_then(|name| name.to_str())
         .unwrap_or(&project.title);
     let header = row![
-        style::project_icon(&project.title).size(shadcn_iced::avatar::Size::Sm),
+        style::project_icon(&project.title),
         label(directory, 12, 20, cs.muted),
-        text(hint)
-            .size(11)
-            .wrapping(text::Wrapping::None)
-            .color(if active.is_some() {
+        text(hint).size(11).wrapping(text::Wrapping::None).color(
+            if active.is_some() || regenerating {
                 cs.accent
             } else {
                 cs.muted
-            }),
+            }
+        ),
     ]
     .align_y(Center)
     .spacing(5);
@@ -68,7 +70,7 @@ pub(super) fn view<'a>(
     .align_y(Center)
     .spacing(5);
     let title = row![
-        label(&thread.title, 14, 33, cs.text),
+        label(&thread.title, style::TEXT_SIZE, 33, cs.text),
         thread
             .metadata
             .unread
@@ -77,11 +79,67 @@ pub(super) fn view<'a>(
     .align_y(Center)
     .spacing(5);
     let selected = context.thread == Some(thread.id.as_str());
-    Pressable::new(column![header, title, footer].spacing(4).width(Fill))
+    pressable(
+        column![header, title, footer].spacing(4).width(Fill),
+        selected,
+        menu_open,
+        cs,
+        Message::Thread(thread.id.clone()),
+    )
+}
+
+pub(super) fn draft<'a>(
+    draft: &DraftRow<'_>,
+    project: &Project,
+    menu_open: bool,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let header = row![
+        lucide::SQUARE_PEN.sized(12).color(cs.muted),
+        style::project_icon(&project.title),
+        label(&project.title, 12, 24, cs.muted),
+    ]
+    .align_y(Center)
+    .spacing(5);
+    pressable(
+        column![
+            header,
+            label(&draft.preview, style::TEXT_SIZE, 33, cs.text),
+            text("Unsent draft").size(11).color(cs.muted),
+        ]
+        .spacing(4)
+        .width(Fill),
+        draft.active,
+        menu_open,
+        cs,
+        Message::Project(project.id.clone()),
+    )
+}
+
+fn pressable<'a>(
+    content: impl Into<Element<'a, Message>>,
+    selected: bool,
+    menu_open: bool,
+    cs: Colors,
+    message: Message,
+) -> Element<'a, Message> {
+    Pressable::new(content)
         .width(Fill)
         .padding([7, 9])
         .focusable(true)
-        .style(move |theme, status| button_style(theme, status, selected))
+        .style(move |theme, status| {
+            let mut style = button_style(theme, status, selected);
+            if menu_open || status == Status::Pressed {
+                style.background = Some(cs.selected.into());
+                let opacity = if status == Status::Pressed {
+                    0.75
+                } else {
+                    0.48
+                };
+                style.border = style.border.color(cs.accent.scale_alpha(opacity)).width(1);
+            }
+            style
+        })
         .ring(|theme, _, focused| {
             let theme = tokens(theme);
             focused.then(|| Ring {
@@ -90,7 +148,7 @@ pub(super) fn view<'a>(
                 radius: theme.radius_md().into(),
             })
         })
-        .on_press(Message::Thread(thread.id.clone()))
+        .on_press(message)
         .into()
 }
 

@@ -16,14 +16,20 @@ use crate::app::style::{self, ButtonStyle, Colors};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
-    Toggle,
-    Close,
+    Toggle(Placement),
+    Close(Placement),
     Select(PermissionMode),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Placement {
+    ModelPicker,
+    Composer,
 }
 
 #[derive(Default)]
 pub(super) struct Permissions {
-    open: bool,
+    open: Option<Placement>,
 }
 
 const OPTIONS: [PermissionMode; 4] = [
@@ -60,35 +66,59 @@ fn option(mode: PermissionMode) -> (&'static str, &'static str, Icon) {
 
 impl Permissions {
     pub(super) fn close(&mut self) {
-        self.open = false;
+        self.open = None;
     }
 
     pub(super) fn update(&mut self, message: Message) -> Option<PermissionMode> {
         match message {
-            Message::Toggle => self.open = !self.open,
-            Message::Close => self.close(),
-            Message::Select(mode) if self.open => return Some(mode),
+            Message::Toggle(placement) => {
+                self.open = (self.open != Some(placement)).then_some(placement);
+            }
+            Message::Close(placement) if self.open == Some(placement) => self.close(),
+            Message::Close(_) => {}
+            Message::Select(mode) if self.open.is_some() => return Some(mode),
             Message::Select(_) => {}
         }
         None
     }
 
-    pub(super) fn view(&self, mode: PermissionMode, cs: Colors) -> Element<'_, Message> {
+    pub(super) fn view(
+        &self,
+        placement: Placement,
+        mode: PermissionMode,
+        cs: Colors,
+    ) -> Element<'static, Message> {
         let (label, description, icon) = option(mode);
-        let chevron = if self.open {
+        let open = self.open == Some(placement);
+        let chevron = if open {
             lucide::CHEVRON_DOWN
         } else {
             lucide::CHEVRON_UP
         };
+        let composer = placement == Placement::Composer;
+        let trigger_label = if composer && mode == PermissionMode::AutoAcceptEdits {
+            "Workspace access"
+        } else {
+            label
+        };
         let trigger = style::control_with(
-            row![icon.sized(13), text(label).size(12), chevron.sized(12)]
-                .align_y(Center)
-                .spacing(5),
-            ButtonStyle::Selected,
+            row![
+                icon.sized(13),
+                text(trigger_label).size(12),
+                chevron.sized(12)
+            ]
+            .align_y(Center)
+            .spacing(5),
+            if composer {
+                ButtonStyle::Quiet
+            } else {
+                ButtonStyle::Selected
+            },
         )
-        .size(Size::Sm)
+        .size(if composer { Size::Xs } else { Size::Sm })
+        .expanded(open)
         .padding_x(8.0)
-        .on_press(Message::Toggle);
+        .on_press(Message::Toggle(placement));
 
         let segments = OPTIONS
             .into_iter()
@@ -123,8 +153,8 @@ impl Permissions {
         .style(popover_style);
 
         Anchored::new(trigger, content)
-            .open(self.open)
-            .on_dismiss(Message::Close)
+            .open(open)
+            .on_dismiss(Message::Close(placement))
             .side(Side::Top)
             .align(Align::End)
             .offset(6.0)

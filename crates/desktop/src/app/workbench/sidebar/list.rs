@@ -1,11 +1,21 @@
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use iced::{
     Center, Element, Fill,
-    widget::{Column, Space, container, row, text},
+    widget::{Column, Space, column, container, row, text},
 };
-use shadcn_iced::{button::Size, icon::lucide};
-use t3coder_core::orchestration::{Project, Thread, ThreadSection};
+use shadcn_iced::{
+    button::Size,
+    dropdown_menu::dropdown_menu,
+    icon::lucide,
+    menu::{item, menu},
+    primitive::Align,
+    tooltip::tooltip,
+};
+use t3coder_core::orchestration::{Project, Thread, ThreadSection, Workspace};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{Message, Sidebar, View, menu, short, thread_row};
@@ -84,13 +94,28 @@ impl Sidebar {
                 });
             }
         }
-        let has_threads = entries.iter().any(|section| !section.is_empty());
+        let mut drafts: Vec<_> = view
+            .drafts
+            .iter()
+            .filter_map(|draft| {
+                let project = view.workspace.projects.get(draft.project)?;
+                (!reference
+                    && !view.workspace.threads.contains_key(draft.id)
+                    && filter.is_none_or(|filtered| filtered.id == project.id)
+                    && (matches(&draft.preview) || project_matches(project)))
+                .then_some((project, draft))
+            })
+            .collect();
+        drafts.sort_by_key(|(project, draft)| (!draft.active, &project.title, &project.id));
+        let projects_with_threads: BTreeSet<_> = entries
+            .iter()
+            .flatten()
+            .map(|entry| entry.project.id.as_str())
+            .chain(drafts.iter().map(|(project, _)| project.id.as_str()))
+            .collect();
+        let has_threads = !projects_with_threads.is_empty();
         let show_projects = self.projects || (!has_threads && !query.is_empty() && !reference);
-        let projects = if show_projects || view.group_threads {
-            ordered_projects(view, now)
-        } else {
-            Vec::new()
-        };
+        let projects = ordered_projects(view.workspace, view.project_order, now);
         let mut list = Column::new().width(Fill).spacing(3);
         if let Some(project) = filter {
             list = list.push(
@@ -109,35 +134,30 @@ impl Sidebar {
                 .on_press(Message::ClearProjectFilter),
             );
         }
-        if show_projects {
-            for &project in &projects {
-                if project_matches(project)
-                    || entries
-                        .iter()
-                        .flatten()
-                        .any(|entry| entry.project.id == project.id)
-                {
-                    list = list.push(project_row(project, view));
-                }
+        for &project in &projects {
+            let has_thread = projects_with_threads.contains(project.id.as_str());
+            let show = if show_projects {
+                project_matches(project) || has_thread
+            } else {
+                query.is_empty()
+                    && !has_thread
+                    && filter.is_none_or(|filter| filter.id == project.id)
+            };
+            if show {
+                list = list.push(project_row(project, view));
             }
         }
-        if self.projects {
-            list = list.push(
-                style::control_with(
-                    row![
-                        lucide::FOLDER_PLUS.sized(15),
-                        text("Open workspace").size(13)
-                    ]
-                    .align_y(Center)
-                    .spacing(6)
-                    .width(Fill),
-                    ButtonStyle::Quiet,
-                )
-                .width(Fill)
-                .size(Size::Sm)
-                .padding_x(7.0)
-                .on_press(Message::OpenFolder),
-            );
+        if !drafts.is_empty() {
+            list = list.push(heading("Drafts", drafts.len(), true, None, cs));
+            for (project, draft) in drafts {
+                let open = self.menu_is_open(draft.id, menu::Origin::Sidebar);
+                let actions = open.then(|| {
+                    let branch = view.branches.get(&project.id).and_then(Option::as_deref);
+                    menu::draft_actions(draft, project, branch)
+                });
+                let row = thread_row::draft(draft, project, open, cs);
+                list = list.push(menu::anchor(row, draft.id, &project.id, actions));
+            }
         }
         for (section, mut entries) in SECTIONS.into_iter().zip(entries) {
             if entries.is_empty() {
@@ -233,7 +253,7 @@ impl Sidebar {
             }
         }
         let empty = if view.workspace.projects.is_empty() {
-            Some("Open a folder to get started.")
+            Some("Add a project to get started.")
         } else if !has_threads
             && !query.is_empty()
             && !projects.iter().any(|project| project_matches(project))
@@ -260,21 +280,81 @@ impl Sidebar {
         let Entry {
             thread, project, ..
         } = *entry;
-        let actions = (self.menu.as_deref() == Some(thread.id.as_str()))
-            .then(|| menu::actions(thread, project, view, self.filter.as_deref(), now));
-        let row = thread_row::view(thread, project, view, now, cs);
-        menu::anchor(row, thread, actions)
+        let open = self.menu_is_open(&thread.id, menu::Origin::Sidebar);
+        let actions =
+            open.then(|| menu::actions(thread, project, view, self.filter.as_deref(), now));
+        let row = thread_row::view(thread, project, view, now, open, cs);
+        menu::anchor(row, &thread.id, &project.id, actions)
     }
 }
 
-fn ordered_projects<'a>(view: &View<'a>, now: OffsetDateTime) -> Vec<&'a Project> {
-    let mut projects = view.workspace.projects.values().collect::<Vec<_>>();
-    match view.project_order {
+pub(in crate::app::workbench) fn draft_heading(
+    project: &Project,
+    workspace: &Workspace,
+    order: ProjectOrder,
+    width: f32,
+    cs: Colors,
+) -> Element<'static, Message> {
+    let inline = width >= 520.0;
+    let name_width = if inline { width - 282.0 } else { width - 28.0 };
+    let title = short(&project.title, if inline { 28 } else { 36 });
+    let label = if inline { format!("{title}?") } else { title };
+    let name = container(
+        text(label)
+            .size(if inline { 22 } else { style::TEXT_SIZE })
+            .font(shadcn_iced::font::medium())
+            .wrapping(text::Wrapping::None),
+    )
+    .max_width(name_width)
+    .clip(true);
+    let trigger = style::control_with(
+        row![name, lucide::CHEVRON_DOWN.sized(13).color(cs.muted)]
+            .align_y(Center)
+            .spacing(5),
+        ButtonStyle::Quiet,
+    )
+    .size(if inline { Size::Default } else { Size::Sm })
+    .padding_x(5.0);
+    let mut choices = menu().width(252.0);
+    for candidate in ordered_projects(workspace, order, OffsetDateTime::now_utc()) {
+        choices = choices.radio(
+            short(&candidate.title, 28),
+            candidate.id == project.id,
+            Message::Project(candidate.id.clone()),
+        );
+    }
+    let choices = choices.separator().item(
+        item("Add project")
+            .icon(lucide::FOLDER_PLUS)
+            .on_select(Message::OpenFolder),
+    );
+    let picker =
+        dropdown_menu(tooltip(trigger, project.title.clone()), choices).align(Align::Center);
+    if inline {
+        row![text("What should we build in").size(22), picker]
+            .align_y(Center)
+            .into()
+    } else {
+        column![
+            text("What should we build?").size(20).align_x(Center),
+            picker,
+        ]
+        .align_x(Center)
+        .into()
+    }
+}
+
+fn ordered_projects(
+    workspace: &Workspace,
+    order: ProjectOrder,
+    now: OffsetDateTime,
+) -> Vec<&Project> {
+    let mut projects = workspace.projects.values().collect::<Vec<_>>();
+    match order {
         ProjectOrder::Name => projects.sort_by_cached_key(|project| project.title.to_lowercase()),
         ProjectOrder::RecentActivity => {
             let mut activity = BTreeMap::<&str, OffsetDateTime>::new();
-            for thread in view
-                .workspace
+            for thread in workspace
                 .threads
                 .values()
                 .filter(|thread| !thread.is_side_chat())
@@ -297,7 +377,9 @@ fn ordered_projects<'a>(view: &View<'a>, now: OffsetDateTime) -> Vec<&'a Project
 }
 
 fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<'a, Message> {
-    let selected = view.project == Some(project.id.as_str()) && view.thread.is_none();
+    let selected = view.project == Some(project.id.as_str())
+        && view.thread.is_none()
+        && !view.drafts.iter().any(|draft| draft.active);
     style::control_with(
         row![
             style::project_icon(&project.title),

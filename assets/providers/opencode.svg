@@ -1,0 +1,5 @@
+<!-- Brand mark from T3 Code packages/provider-opencode/src/client.ts. See LICENSE.t3code. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 40" width="16" height="16">
+  <path fill="#a8a6a5" d="M24 32H8V16H24V32Z" />
+  <path  d="M24 8H8V32H24V8ZM32 40H0V0H32V40Z" />
+</svg>

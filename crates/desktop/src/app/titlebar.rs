@@ -17,7 +17,7 @@ use super::style::{self, Appearance, ButtonStyle};
 mod drag;
 
 pub(super) const HEIGHT: f32 = 52.0;
-const RESIZE_BORDER: f32 = 5.0;
+pub(super) const RESIZE_BORDER: f32 = 5.0;
 pub(super) const BRAND_TEXT: Color = color!(0xfff6f1);
 
 #[derive(Clone, Copy, Debug)]

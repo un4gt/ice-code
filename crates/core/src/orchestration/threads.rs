@@ -1,9 +1,9 @@
-use std::io;
+use std::{collections::BTreeMap, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-use super::{RunStatus, Thread, Workspace, require_text, timestamp};
+use super::{RunStatus, Thread, TurnOptions, Workspace, require_text, timestamp};
 
 const AUTO_SETTLE_AFTER: Duration = Duration::days(7);
 
@@ -16,6 +16,41 @@ pub struct ThreadMetadata {
     pub archived_at: Option<String>,
     pub unread: bool,
     pub activated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_options: Option<TurnOptions>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub created_by_agent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settle_after_run: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queue_held: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_thread: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegated_task: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inherited_runs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_regeneration: Option<TitleRegeneration>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub title_commands: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleRegeneration {
+    pub request_id: String,
+    pub started_at: String,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +137,8 @@ impl Workspace {
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("Thread title revision is exhausted"))?;
                 thread.title = title;
+                thread.metadata.title_regeneration = None;
+                thread.updated_at = format_date(now)?;
             }
             ThreadMutation::SetUnread(unread) => thread.metadata.unread = unread,
             ThreadMutation::Archive(true) => {

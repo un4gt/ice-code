@@ -13,7 +13,7 @@ pub(super) fn event(params: &Value) -> Option<ProviderEvent> {
     })
 }
 
-pub(super) fn history(parent: &str, thread: &Value) -> Vec<Subagent> {
+pub(crate) fn history(parent: &str, thread: &Value) -> Vec<Subagent> {
     let mut agents = Vec::new();
     if let Some(turns) = thread["turns"].as_array() {
         for turn in turns {
@@ -32,6 +32,9 @@ pub(super) fn history(parent: &str, thread: &Value) -> Vec<Subagent> {
 fn item(parent: &str, entry: &Value) -> Option<(bool, Vec<Subagent>)> {
     match entry["type"].as_str()? {
         "subAgentActivity" => {
+            if entry["agentPath"].as_str() == Some("/root") {
+                return None;
+            }
             let id = entry["agentThreadId"]
                 .as_str()
                 .filter(|id| !id.is_empty() && *id != parent)?;
@@ -47,7 +50,9 @@ fn item(parent: &str, entry: &Value) -> Option<(bool, Vec<Subagent>)> {
                 true,
                 vec![Subagent {
                     id: id.to_owned(),
+                    path: title.clone(),
                     title,
+                    parent: Some(parent.to_owned()),
                     model: None,
                     status,
                 }],
@@ -65,6 +70,8 @@ fn item(parent: &str, entry: &Value) -> Option<(bool, Vec<Subagent>)> {
                     .map(|id| Subagent {
                         id: id.to_owned(),
                         title: title.clone(),
+                        path: None,
+                        parent: Some(parent.to_owned()),
                         model: model.clone(),
                         status: status(&entry["agentsStates"][id]["status"]),
                     })
@@ -78,6 +85,8 @@ fn item(parent: &str, entry: &Value) -> Option<(bool, Vec<Subagent>)> {
                     .map(|(id, state)| Subagent {
                         id: id.clone(),
                         title: None,
+                        path: None,
+                        parent: None,
                         model: None,
                         status: status(&state["status"]),
                     })
@@ -124,6 +133,7 @@ mod tests {
             {"type":"subAgentActivity", "kind":"started", "agentThreadId":"modern", "agentPath":"/root/verify"},
             {"type":"subAgentActivity", "kind":"completed", "agentThreadId":"modern"},
             {"type":"subAgentActivity", "kind":"interacted", "agentThreadId":"modern"},
+            {"type":"subAgentActivity", "kind":"interacted", "agentThreadId":"main-session", "agentPath":"/root"},
             {"type":"collabAgentToolCall", "tool":"spawnAgent", "senderThreadId":"unrelated", "receiverThreadIds":["other"]}
         ]}]} );
         let agents = history("root", &thread);

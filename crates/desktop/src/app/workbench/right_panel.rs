@@ -26,7 +26,7 @@ use crate::app::{
 
 mod diff;
 mod files;
-mod patch;
+pub(super) mod patch;
 mod pull_request;
 mod side_chat;
 
@@ -479,6 +479,19 @@ impl Panel {
             task.map(move |message| Message::Surface(scope.clone(), message)),
             None,
         )
+    }
+
+    pub(super) fn show_project_file(&mut self, session: &Session, path: PathBuf) -> Task<Message> {
+        let Some(scope) = self.scope.clone() else {
+            return Task::none();
+        };
+        let Some(view) = self.surfaces.get_mut(&scope) else {
+            return Task::none();
+        };
+        if self.layout == Layout::Closed {
+            self.layout = Layout::Split;
+        }
+        show_file(view, scope, path, session)
     }
 
     fn update_surface(

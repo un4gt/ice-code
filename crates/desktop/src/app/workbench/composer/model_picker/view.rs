@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use iced::{
-    Center, Color, Element, Fill, Shadow, Theme, Vector, border,
+    Center, Color, Element, Fill, Shadow, Size as Viewport, Theme, Vector, border,
     widget::{Column, Space, column, container, row, svg, text},
 };
 use shadcn_iced::{
@@ -24,22 +24,39 @@ use crate::app::{
 };
 
 const PANEL_WIDTH: f32 = 560.0;
-const PANEL_BODY_HEIGHT: f32 = 352.0;
+const MAX_BODY_HEIGHT: f32 = 352.0;
 
 impl ModelPicker {
     pub(in crate::app::workbench::composer) fn view<'a>(
         &'a self,
         selection: &Selection,
         context: Option<Context<'a>>,
-        width: f32,
+        viewport: Viewport,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let selected = context.and_then(|context| selection.model(context.catalog, context.thread));
-        let label = selected.map_or("Codex model", |model| model.name.as_str());
-        let compact = width < 300.0;
+        let width = viewport.width;
+        let selected = context.and_then(|context| {
+            let model = selection.model(context.catalog, context.thread)?;
+            Some((context, model, selection.options_for(model, context)))
+        });
+        let label = selected
+            .as_ref()
+            .map_or("Codex model", |(_, model, _)| model.name.as_str());
+        let effort = selected
+            .as_ref()
+            .and_then(|(_, _, options)| options.reasoning_effort.as_deref())
+            .map(effort_label);
+        let show_effort = width >= 228.0 && effort.is_some();
+        let model_width = (width - if show_effort { 250.0 } else { 180.0 }).min(166.0);
         let trigger = style::control_with(
             row![codex_icon(cs.muted, 16)]
-                .push((!compact).then(|| clipped_label(label, 14, (width - 180.0).min(166.0))))
+                .push((width >= 300.0).then(|| clipped_label(label, style::TEXT_SIZE, model_width)))
+                .push(
+                    effort
+                        .as_ref()
+                        .filter(|_| show_effort)
+                        .map(|label| text(label.clone()).size(style::TEXT_SIZE).color(cs.muted)),
+                )
                 .push(lucide::CHEVRON_DOWN.sized(12))
                 .align_y(Center)
                 .spacing(5),
@@ -48,16 +65,22 @@ impl ModelPicker {
         .size(Size::Default)
         .padding_x(6.0)
         .disabled(selected.is_none())
-        .on_press_maybe(selected.map(|_| Message::Toggle));
+        .on_press_maybe(selected.is_some().then_some(Message::Toggle));
 
-        let (Some(context), Some(model)) = (context, selected) else {
+        let Some((context, model, options)) = selected else {
             return tooltip(trigger, "Codex models unavailable").into();
         };
-        let trigger = tooltip(
-            trigger,
-            format!("{label} · {}", Shortcut::MODEL_PICKER_LABEL),
-        );
-        let content = self.panel(selection, context, model, width, cs);
+        let shortcut = Shortcut::MODEL_PICKER_LABEL;
+        let description = match effort {
+            Some(effort) => format!("{label} {effort} · {shortcut}"),
+            None => format!("{label} · {shortcut}"),
+        };
+        let trigger = tooltip(trigger, description);
+        // A centered draft leaves roughly half the window on either side of the trigger.
+        // Reserve room for the trigger, the popup offset and its footer on short windows.
+        let body_height = (viewport.height / 2.0 - 76.0).clamp(120.0, MAX_BODY_HEIGHT);
+        let panel_size = Viewport::new(width.clamp(456.0, PANEL_WIDTH), body_height);
+        let content = self.panel(selection, context, model, &options, panel_size, cs);
         Anchored::new(trigger, content)
             .open(self.open)
             .on_dismiss(Message::Close)
@@ -77,20 +100,20 @@ impl ModelPicker {
         selection: &Selection,
         context: Context<'a>,
         model: &'a ProviderModel,
-        width: f32,
+        options: &TurnOptions,
+        size: Viewport,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let width = width.clamp(456.0, PANEL_WIDTH);
+        let width = size.width;
         let reasoning_width = (width * 0.35).round();
-        let options = selection.options_for(model, context.thread);
         let body = row![
             self.provider_rail(context, cs),
             vertical_separator(),
             self.models(context, model, cs),
             vertical_separator(),
-            reasoning(model, &options, reasoning_width, cs),
+            reasoning(model, options, reasoning_width, cs),
         ]
-        .height(PANEL_BODY_HEIGHT)
+        .height(size.height)
         .width(Fill);
 
         let footer = container(
@@ -102,7 +125,11 @@ impl ModelPicker {
                 ),
                 Space::new().width(Fill),
                 self.permissions
-                    .view(selection.permission_mode(context.thread), cs)
+                    .view(
+                        super::permissions::Placement::ModelPicker,
+                        selection.permission_mode(context.thread),
+                        cs
+                    )
                     .map(Message::Permissions),
             ]
             .align_y(Center),
@@ -148,7 +175,7 @@ impl ModelPicker {
             .id(SEARCH)
             .icon(lucide::SEARCH)
             .chromeless(true)
-            .text_size(14)
+            .text_size(style::TEXT_SIZE)
             .width(Fill)
             .on_input(Message::Search)
             .on_submit(Message::Submit)
@@ -227,7 +254,7 @@ fn model_row<'a>(
 ) -> Element<'a, Message> {
     let name = container(
         text(&model.name)
-            .size(14)
+            .size(style::TEXT_SIZE)
             .font(shadcn_iced::font::medium())
             .wrapping(text::Wrapping::None),
     )
@@ -271,7 +298,7 @@ fn reasoning<'a>(
     cs: Colors,
 ) -> Element<'a, Message> {
     let header = row![
-        text("Reasoning").size(14).color(cs.muted),
+        text("Reasoning").size(style::TEXT_SIZE).color(cs.muted),
         Space::new().width(Fill),
         clipped_label(&model.name, 12, width - 92.0),
     ]
@@ -287,7 +314,7 @@ fn reasoning<'a>(
         let selected = options.reasoning_effort.as_ref() == Some(effort);
         let default = model.default_reasoning_effort.as_ref() == Some(effort);
         let label = row![
-            text(effort_label(effort)).size(14),
+            text(effort_label(effort)).size(style::TEXT_SIZE),
             Space::new().width(Fill)
         ]
         .push(default.then(|| text("Default").size(11).color(cs.muted)))

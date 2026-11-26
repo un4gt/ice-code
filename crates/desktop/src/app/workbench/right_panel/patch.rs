@@ -9,11 +9,17 @@ const MAX_ROWS: usize = 5_000;
 const MAX_LINE_BYTES: usize = 8_192;
 const LINE_HEIGHT: f32 = 18.0;
 
-pub(super) fn view<'a, M: 'a>(contents: &'a str, colors: Colors) -> Element<'a, M> {
+pub(in crate::app::workbench) fn view<'a, M: 'a>(
+    contents: &'a str,
+    colors: Colors,
+) -> Element<'a, M> {
     let mut numbers = None;
     let mut rendered = column![];
     let mut lines = contents.lines();
     for line in lines.by_ref().take(MAX_ROWS) {
+        if line.starts_with("diff --git ") {
+            numbers = None;
+        }
         let (old, new, color, shaded) = match line.as_bytes().first() {
             Some(b'@') => {
                 numbers = hunk_start(line);

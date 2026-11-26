@@ -1,17 +1,17 @@
 use iced::{
-    Border, Center, Color, Element, Fill, Pixels, Theme, border,
+    Border, Center, Color, Element, Fill, Pixels, Size, Theme, border,
     keyboard::{Key, key::Named},
     widget::{Space, column, container, row, text, text_editor},
 };
 use shadcn_iced::{
     button::{self, Size as ButtonSize, Variant},
     icon::lucide,
-    primitive::{composition, focus},
+    primitive::{composition, composition::is_composing, focus},
     textarea, tokens,
     tooltip::tooltip,
 };
 use t3coder_core::orchestration::{ModelSelection, Thread};
-use t3coder_server::local::ProviderCatalog;
+use t3coder_server::local::{MAX_ATTACHMENTS, ProviderCatalog};
 
 use super::{Composer, Draft, Message, is_running, model_picker};
 use crate::app::{
@@ -19,30 +19,47 @@ use crate::app::{
     windows::Shortcut,
 };
 
+pub(super) const EDITOR: &str = "composer-editor";
+
 impl Composer {
+    pub(in crate::app::workbench) fn workspace_access(
+        &self,
+        cs: Colors,
+    ) -> Element<'static, Message> {
+        self.model_picker
+            .workspace_access(&self.current().selection, cs)
+            .map(Message::ModelPicker)
+    }
+
     pub(in crate::app::workbench) fn view<'a>(
         &'a self,
         catalog: Option<&'a ProviderCatalog>,
         thread: Option<&'a Thread>,
         favorites: &'a [ModelSelection],
         send_with_enter: bool,
-        width: f32,
+        viewport: Size,
         cs: Colors,
     ) -> Element<'a, Message> {
         let draft = self.current();
         let picker_context = model_picker::Context::available(catalog, thread, favorites);
-        let enabled =
-            picker_context.is_some() && !draft.sending && !draft.text.text().trim().is_empty();
+        let enabled = picker_context.is_some()
+            && !draft.sending
+            && !draft.choosing
+            && (!draft.files.is_empty() || !draft.text.text().trim().is_empty());
         let controls = row![
             style::icon_button(
                 lucide::PAPERCLIP,
-                "File attachments unavailable",
+                "Attach files",
                 ButtonStyle::Quiet,
-                None,
+                (self.active.is_some()
+                    && !draft.sending
+                    && !draft.choosing
+                    && draft.files.len() < MAX_ATTACHMENTS)
+                    .then_some(Message::Attach),
             ),
             Space::new().width(Fill),
             self.model_picker
-                .view(&draft.selection, picker_context, width, cs)
+                .view(&draft.selection, picker_context, viewport, cs)
                 .map(Message::ModelPicker),
             style::icon_button(
                 lucide::MIC,
@@ -59,9 +76,36 @@ impl Composer {
             self.approvals
                 .view(thread, cs)
                 .map(|view| view.map(Message::Approval)),
-            editor(draft, send_with_enter),
+            self.questions
+                .view(thread, cs)
+                .map(|view| view.map(Message::Question)),
         ]
         .spacing(5);
+        if !draft.files.is_empty() {
+            let mut files = row![].spacing(5);
+            for (index, file) in draft.files.iter().enumerate() {
+                let name = file
+                    .file_name()
+                    .unwrap_or(file.as_os_str())
+                    .to_string_lossy();
+                let label = super::super::sidebar::short(&name, 30);
+                let chip = row![
+                    lucide::FILE.sized(13).color(cs.muted),
+                    text(label).size(12),
+                    style::icon_button(
+                        lucide::X,
+                        "Remove attachment",
+                        ButtonStyle::Quiet,
+                        (!draft.sending).then_some(Message::RemoveAttachment(index)),
+                    ),
+                ]
+                .align_y(Center)
+                .spacing(5);
+                files = files.push(style::surface(chip, cs.selected, 8.0).padding([0, 5]));
+            }
+            body = body.push(container(files.wrap().vertical_spacing(5)).padding([2, 7]));
+        }
+        body = body.push(editor(draft, send_with_enter));
         let error = draft
             .error
             .as_deref()
@@ -97,17 +141,22 @@ fn shell_style(theme: &Theme, status: focus::Status) -> focus::Style {
 fn editor(draft: &Draft, send_with_enter: bool) -> Element<'_, Message> {
     composition(
         text_editor(&draft.text)
+            .id(EDITOR)
             .placeholder("Ask Codex about this workspace…")
             .min_height(55.0)
             .max_height(194.0)
-            .size(15)
-            .line_height(Pixels(21.0))
+            .size(14)
+            .line_height(Pixels(20.0))
             .padding([8, 8])
             .on_action(Message::Edit)
-            .style(|theme, status| text_editor::Style {
-                background: Color::TRANSPARENT.into(),
-                border: Border::default(),
-                ..textarea::style(theme, status, false)
+            .style(|theme, status| {
+                let mut style = textarea::style(theme, status, false);
+                style.background = Color::TRANSPARENT.into();
+                style.border = Border::default();
+                if is_composing() {
+                    style.placeholder = Color::TRANSPARENT;
+                }
+                style
             })
             .key_binding(move |key| {
                 if matches!(key.status, text_editor::Status::Focused { .. })

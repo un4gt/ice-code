@@ -1,11 +1,13 @@
 use iced::{
-    Task,
+    Element, Task,
     widget::{operation, scrollable::AbsoluteOffset},
 };
 use t3coder_core::orchestration::{
     ModelSelection, ModelSpeed, PermissionMode, ProviderModel, Thread, TurnOptions,
 };
 use t3coder_server::local::ProviderCatalog;
+
+use crate::app::style::Colors;
 
 mod permissions;
 mod view;
@@ -100,26 +102,27 @@ impl Selection {
         let model = self.model(context.catalog, context.thread)?;
         Some((
             context.model_selection(model),
-            self.options_for(model, context.thread),
+            self.options_for(model, context),
         ))
     }
 
-    fn options_for(&self, model: &ProviderModel, thread: Option<&Thread>) -> TurnOptions {
-        let last = thread.and_then(|thread| thread.runs.last());
-        let last_model = last.filter(|run| run.model.model == model.slug);
-        let reasoning_effort = self
-            .options
-            .reasoning_effort
-            .as_ref()
-            .or_else(|| last_model.and_then(|run| run.options.reasoning_effort.as_ref()))
-            .filter(|effort| model.reasoning_efforts.contains(effort))
-            .or_else(|| {
-                model
-                    .default_reasoning_effort
-                    .as_ref()
-                    .filter(|effort| model.reasoning_efforts.contains(effort))
-            })
-            .cloned();
+    fn options_for(&self, model: &ProviderModel, context: Context<'_>) -> TurnOptions {
+        let last_model = context
+            .thread
+            .and_then(|thread| thread.runs.last())
+            .filter(|run| {
+                run.model.instance_id == context.catalog.instance_id
+                    && run.model.model == model.slug
+            });
+        let reasoning_effort = [
+            self.options.reasoning_effort.as_ref(),
+            last_model.and_then(|run| run.options.reasoning_effort.as_ref()),
+            model.default_reasoning_effort.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|effort| model.reasoning_efforts.contains(effort))
+        .cloned();
         let speed = if model.supports_fast {
             self.options
                 .speed
@@ -131,7 +134,9 @@ impl Selection {
         TurnOptions {
             reasoning_effort,
             speed: Some(speed),
-            permissions: Some(self.permission_mode(thread)),
+            permissions: Some(self.permission_mode(context.thread)),
+            interaction_mode: last_model
+                .map_or(Default::default(), |run| run.options.interaction_mode),
         }
     }
 
@@ -165,6 +170,20 @@ pub(super) struct ModelPicker {
 }
 
 impl ModelPicker {
+    pub(super) fn workspace_access(
+        &self,
+        selection: &Selection,
+        cs: Colors,
+    ) -> Element<'static, Message> {
+        self.permissions
+            .view(
+                permissions::Placement::Composer,
+                selection.permission_mode(None),
+                cs,
+            )
+            .map(Message::Permissions)
+    }
+
     pub(super) fn close(&mut self) {
         self.open = false;
         self.permissions.close();
@@ -174,11 +193,22 @@ impl ModelPicker {
         &mut self,
         message: Message,
         selection: &mut Selection,
-        context: Context<'_>,
+        context: Option<Context<'_>>,
     ) -> Action {
+        if let Message::Permissions(message) = message {
+            if let Some(mode) = self.permissions.update(message) {
+                selection.options.permissions = Some(mode);
+            }
+            return Action::None;
+        }
+        let Some(context) = context else {
+            self.close();
+            return Action::None;
+        };
         match message {
             Message::Toggle if self.open => self.close(),
             Message::Toggle => {
+                self.permissions.close();
                 self.open = true;
                 self.favorites = context
                     .catalog
@@ -268,11 +298,7 @@ impl ModelPicker {
                     selection.options.speed = Some(speed);
                 }
             }
-            Message::Permissions(message) => {
-                if let Some(mode) = self.permissions.update(message) {
-                    selection.options.permissions = Some(mode);
-                }
-            }
+            Message::Permissions(_) => {}
         }
         Action::None
     }

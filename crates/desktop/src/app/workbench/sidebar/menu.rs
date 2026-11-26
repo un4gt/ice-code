@@ -1,4 +1,7 @@
-use iced::{Element, widget::mouse_area};
+use iced::{
+    Element,
+    widget::{Space, mouse_area},
+};
 use shadcn_iced::{
     icon::lucide,
     menu::{Kind, Menu, item, menu},
@@ -7,16 +10,31 @@ use shadcn_iced::{
 use t3coder_core::orchestration::{Project, RunStatus, Thread, ThreadMutation, ThreadSection};
 use time::OffsetDateTime;
 
-use super::{Message as SidebarMessage, View, dialog, short, snooze};
+use super::{DraftRow, Message as SidebarMessage, View, dialog, short, snooze};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Origin {
+    Sidebar,
+    Title,
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Open {
         thread_id: String,
         project_id: String,
+        origin: Origin,
     },
-    Close(String),
+    Close {
+        thread_id: String,
+        origin: Origin,
+    },
     NewThread(String),
+    ProjectSettings(String),
+    DiscardDraft {
+        project_id: String,
+        draft_id: String,
+    },
     Mutate {
         thread_id: String,
         mutation: ThreadMutation,
@@ -29,20 +47,45 @@ pub(in crate::app) enum Message {
 
 pub(super) fn anchor<'a>(
     row: Element<'a, SidebarMessage>,
-    thread: &Thread,
+    thread_id: &str,
+    project_id: &str,
     actions: Option<Menu<'a, SidebarMessage>>,
 ) -> Element<'a, SidebarMessage> {
-    let anchor = mouse_area(row).on_right_press(SidebarMessage::Menu(Message::Open {
-        thread_id: thread.id.clone(),
-        project_id: thread.project_id.clone(),
-    }));
-    let Some(actions) = actions else {
-        return anchor.into();
+    let anchor = mouse_area(row).on_right_press(open(thread_id, project_id, Origin::Sidebar));
+    dropdown(anchor.into(), thread_id, actions, Origin::Sidebar)
+}
+
+pub(super) fn open(thread_id: &str, project_id: &str, origin: Origin) -> SidebarMessage {
+    SidebarMessage::Menu(Message::Open {
+        thread_id: thread_id.to_owned(),
+        project_id: project_id.to_owned(),
+        origin,
+    })
+}
+
+pub(super) fn dropdown<'a>(
+    anchor: Element<'a, SidebarMessage>,
+    thread_id: &str,
+    actions: Option<Menu<'a, SidebarMessage>>,
+    origin: Origin,
+) -> Element<'a, SidebarMessage> {
+    let open = actions.is_some();
+    let (side, kind) = match origin {
+        Origin::Sidebar => (Side::Right, Kind::Context),
+        Origin::Title => (Side::Bottom, Kind::Dropdown),
     };
-    Anchored::new(anchor, actions.kind(Kind::Context))
-        .open(true)
-        .on_dismiss(SidebarMessage::Menu(Message::Close(thread.id.clone())))
-        .side(Side::Right)
+    let content: Element<'a, SidebarMessage> = if let Some(actions) = actions {
+        actions.kind(kind).into()
+    } else {
+        Space::new().into()
+    };
+    Anchored::new(anchor, content)
+        .open(open)
+        .on_dismiss(SidebarMessage::Menu(Message::Close {
+            thread_id: thread_id.to_owned(),
+            origin,
+        }))
+        .side(side)
         .align(Align::Start)
         .offset(4.0)
         .outset(1.0)
@@ -51,6 +94,49 @@ pub(super) fn anchor<'a>(
         .menu_keys(true)
         .animate(false)
         .into()
+}
+
+pub(super) fn draft_actions<'a>(
+    draft: &DraftRow<'_>,
+    project: &Project,
+    branch: Option<&str>,
+) -> Menu<'a, SidebarMessage> {
+    let mut copy = menu().item(
+        item("Path")
+            .icon(lucide::FOLDER)
+            .on_select(SidebarMessage::Menu(Message::Copy(
+                project.root.to_string_lossy().into_owned(),
+            ))),
+    );
+    if let Some(branch) = branch {
+        copy = copy.item(
+            item("Branch")
+                .icon(lucide::GIT_BRANCH)
+                .on_select(SidebarMessage::Menu(Message::Copy(branch.to_owned()))),
+        );
+    }
+    let item = item("Discard draft").icon(lucide::TRASH_2).destructive();
+    let discard = if draft.can_discard {
+        item.on_select(SidebarMessage::Menu(Message::DiscardDraft {
+            project_id: project.id.clone(),
+            draft_id: draft.id.to_owned(),
+        }))
+    } else {
+        item
+    };
+    menu()
+        .sub_with_icon(lucide::COPY, "Copy", copy)
+        .item(project_settings(project))
+        .separator()
+        .item(discard)
+}
+
+fn project_settings(project: &Project) -> shadcn_iced::menu::Item<SidebarMessage> {
+    item("Project settings")
+        .icon(lucide::SETTINGS)
+        .on_select(SidebarMessage::Menu(Message::ProjectSettings(
+            project.id.clone(),
+        )))
 }
 
 pub(super) fn actions<'a>(
@@ -191,7 +277,7 @@ pub(super) fn actions<'a>(
             "Copy",
             copy_items(thread, project, view, branch),
         )
-        .item(item("Project settings").icon(lucide::SETTINGS))
+        .item(project_settings(project))
         .separator()
         .item(archive)
         .item(
