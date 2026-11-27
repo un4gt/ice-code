@@ -1,17 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use iced::{
-    Center, Element, Fill, Task,
-    widget::{container, row, text},
-};
-use shadcn_iced::icon::lucide;
+use iced::Task;
 use t3coder_core::orchestration::ThreadMutation;
 use t3coder_server::local::Session;
+use uuid::Uuid;
 
-use crate::app::{
-    backend,
-    style::{self, ButtonStyle, Colors},
-};
+use crate::app::backend;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -28,15 +22,25 @@ pub(in crate::app) enum Message {
         thread_id: String,
         result: Result<(), String>,
     },
-    DismissError,
+    ForkFinished {
+        source: String,
+        result: Result<String, String>,
+    },
+}
+
+pub(super) enum Action {
+    Leave(String),
+    OpenFork { source: String, target: String },
+    TitleRegenerated,
+    Failed { title: &'static str, detail: String },
 }
 
 #[derive(Default)]
 pub(super) struct ThreadActions {
     pub(super) branches: BTreeMap<String, Option<String>>,
     pub(super) regenerating: BTreeSet<String>,
+    pub(super) forking: BTreeSet<String>,
     loading_branches: BTreeSet<String>,
-    error: Option<String>,
 }
 
 impl ThreadActions {
@@ -62,7 +66,6 @@ impl ThreadActions {
         thread_id: String,
         mutation: ThreadMutation,
     ) -> Task<Message> {
-        self.error = None;
         let deleting = matches!(&mutation, ThreadMutation::Delete);
         let leave_thread = matches!(
             &mutation,
@@ -101,7 +104,6 @@ impl ThreadActions {
         if !self.regenerating.insert(thread_id.clone()) {
             return Task::none();
         }
-        self.error = None;
         let session = session.clone();
         let target = thread_id.clone();
         Task::perform(
@@ -115,7 +117,24 @@ impl ThreadActions {
         )
     }
 
-    pub(super) fn update(&mut self, message: Message) -> Option<String> {
+    pub(super) fn fork(&mut self, session: &Session, source: String, run: Uuid) -> Task<Message> {
+        if !self.forking.insert(source.clone()) {
+            return Task::none();
+        }
+        let session = session.clone();
+        let thread_id = source.clone();
+        Task::perform(
+            async move {
+                session
+                    .fork_thread(&thread_id, run)
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+            move |result| Message::ForkFinished { source, result },
+        )
+    }
+
+    pub(super) fn update(&mut self, message: Message) -> Option<Action> {
         match message {
             Message::BranchLoaded { project_id, result } => {
                 self.loading_branches.remove(&project_id);
@@ -126,41 +145,36 @@ impl ThreadActions {
                 leave_thread,
                 result,
             } => match result {
-                Ok(()) if leave_thread => return Some(thread_id),
-                Err(error) => self.error = Some(error),
+                Ok(()) if leave_thread => return Some(Action::Leave(thread_id)),
+                Err(detail) => {
+                    return Some(Action::Failed {
+                        title: "Thread action failed",
+                        detail,
+                    });
+                }
                 _ => {}
             },
             Message::TitleFinished { thread_id, result } => {
                 self.regenerating.remove(&thread_id);
-                if let Err(error) = result {
-                    self.error = Some(format!("Could not regenerate title: {error}"));
-                }
+                return Some(match result {
+                    Ok(()) => Action::TitleRegenerated,
+                    Err(detail) => Action::Failed {
+                        title: "Could not regenerate title",
+                        detail,
+                    },
+                });
             }
-            Message::DismissError => self.error = None,
+            Message::ForkFinished { source, result } => {
+                self.forking.remove(&source);
+                return Some(match result {
+                    Ok(target) => Action::OpenFork { source, target },
+                    Err(detail) => Action::Failed {
+                        title: "Could not fork this response",
+                        detail,
+                    },
+                });
+            }
         }
         None
-    }
-
-    pub(super) fn error(&self, colors: Colors) -> Option<Element<'_, Message>> {
-        let message = self.error.as_deref()?;
-        Some(
-            container(
-                row![
-                    lucide::CIRCLE_ALERT.sized(15).color(colors.danger),
-                    text(message).size(13).color(colors.danger).width(Fill),
-                    style::icon_button(
-                        lucide::X,
-                        "Dismiss",
-                        ButtonStyle::Quiet,
-                        Some(Message::DismissError)
-                    ),
-                ]
-                .spacing(8)
-                .align_y(Center),
-            )
-            .width(Fill)
-            .padding([4, 10])
-            .into(),
-        )
     }
 }

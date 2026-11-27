@@ -15,6 +15,7 @@ use crate::app::style::{self, ButtonStyle, Colors};
 pub(in crate::app) enum Message {
     Toggle,
     Load,
+    Select(String),
     Loaded {
         selection: u64,
         result: Result<Vec<Subagent>, String>,
@@ -33,7 +34,11 @@ pub(super) struct Pane {
 }
 
 impl Pane {
-    pub(super) fn sync(&mut self, thread: Option<&Thread>) {
+    pub(super) fn sync(
+        &mut self,
+        thread: Option<&Thread>,
+        session: Option<&Session>,
+    ) -> Task<Message> {
         let id = thread.map(|thread| thread.id.as_str());
         if self.thread.as_deref() != id {
             self.thread = id.map(ToOwned::to_owned);
@@ -44,6 +49,10 @@ impl Pane {
             self.error = None;
         }
         self.has_native_history = thread.is_some_and(|thread| thread.native_id.is_some());
+        if self.history.is_none() && self.error.is_none() && self.known(thread).is_empty() {
+            return self.load(session);
+        }
+        Task::none()
     }
 
     fn load(&mut self, session: Option<&Session>) -> Task<Message> {
@@ -83,9 +92,32 @@ impl Pane {
                     Err(error) => self.error = Some(error),
                 }
             }
-            Message::Loaded { .. } => {}
+            Message::Loaded { .. } | Message::Select(_) => {}
         }
         Task::none()
+    }
+
+    pub(super) fn known<'a>(&self, thread: Option<&'a Thread>) -> Cow<'a, [Subagent]> {
+        let Some(thread) = thread else {
+            return Cow::Borrowed(&[]);
+        };
+        let mut agents = match &self.history {
+            Some(history) => {
+                let mut agents = history.clone();
+                record_subagents(&mut agents, thread.subagents.clone(), true);
+                Cow::Owned(agents)
+            }
+            None => Cow::Borrowed(thread.subagents.as_slice()),
+        };
+        let is_main = |agent: &Subagent| {
+            agent.id == thread.id
+                || thread.native_id.as_deref() == Some(agent.id.as_str())
+                || agent.path.as_deref() == Some("/root")
+        };
+        if agents.iter().any(is_main) {
+            agents.to_mut().retain(|agent| !is_main(agent));
+        }
+        agents
     }
 
     pub(super) fn view<'a>(
@@ -93,15 +125,7 @@ impl Pane {
         thread: Option<&'a Thread>,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let live = thread.map_or(&[][..], |thread| thread.subagents.as_slice());
-        let agents = match &self.history {
-            Some(history) => {
-                let mut agents = history.clone();
-                record_subagents(&mut agents, live.to_vec(), true);
-                Cow::Owned(agents)
-            }
-            None => Cow::Borrowed(live),
-        };
+        let agents = self.known(thread);
         let caret = if self.open {
             lucide::CHEVRON_DOWN
         } else {
@@ -166,20 +190,23 @@ fn agent_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
         .model
         .as_deref()
         .map_or_else(|| status.to_owned(), |model| format!("{status} · {model}"));
-    row![
-        lucide::BOT.sized(14).color(cs.muted),
-        column![
-            label(title, 31),
-            text(super::super::sidebar::short(&detail, 36))
-                .size(11)
-                .color(tone),
+    control(
+        row![
+            lucide::BOT.sized(14).color(cs.muted),
+            column![
+                label(title, 31),
+                text(super::super::sidebar::short(&detail, 36))
+                    .size(11)
+                    .color(tone),
+            ]
+            .width(Fill)
+            .spacing(2)
         ]
-        .width(Fill)
-        .spacing(2)
-    ]
-    .height(42)
-    .padding([2, 8])
-    .spacing(8)
-    .align_y(Center)
+        .height(42)
+        .padding([2, 8])
+        .spacing(8)
+        .align_y(Center),
+    )
+    .on_press(Message::Select(agent.id.clone()))
     .into()
 }

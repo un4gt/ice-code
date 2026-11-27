@@ -1,14 +1,16 @@
 use std::{borrow::Cow, io, sync::Arc};
 
 use serde::Serialize;
-use serde_json::json;
-use t3coder_core::orchestration::{ModelSelection, Thread, ThreadMutation};
+use serde_json::{Value, json};
+use t3coder_core::orchestration::{
+    ModelSelection, Thread, ThreadMutation, TitleRegeneration, Workspace, timestamp,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{CODEX_INSTANCE, Orchestration};
 
-mod codex;
+pub(super) mod codex;
 
 const MAX_CONTEXT_BYTES: usize = 8_000;
 const MAX_MESSAGE_BYTES: usize = 1_600;
@@ -38,11 +40,118 @@ struct HistoryMessage<'a> {
 }
 
 impl Orchestration {
+    pub(crate) fn update_title(
+        self: &Arc<Self>,
+        thread_id: &str,
+        command: &str,
+        rename: Option<String>,
+        authorize: impl FnOnce(&Workspace) -> io::Result<()>,
+    ) -> io::Result<Value> {
+        let action = if rename.is_some() {
+            "rename"
+        } else {
+            "regenerate_title"
+        };
+        let mut store = self.lock()?;
+        authorize(&store.workspace)?;
+        let existing = &store.workspace.threads[thread_id].metadata.title_commands;
+        if let Some(result) = existing.get(command) {
+            return Ok(result.clone());
+        }
+        let mut draft = store.workspace.clone();
+        let request = if let Some(rename) = rename {
+            draft.mutate_thread(
+                thread_id,
+                ThreadMutation::Rename(rename),
+                OffsetDateTime::now_utc(),
+            )?;
+            None
+        } else {
+            if !self.title_provider_available() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Enable and connect Codex to generate a thread title",
+                ));
+            }
+            let thread = draft.thread_mut(thread_id)?;
+            let request = prepare_title(thread, TitleKind::Regeneration)?;
+            let started_at = timestamp();
+            thread.updated_at.clone_from(&started_at);
+            thread.metadata.title_regeneration = Some(TitleRegeneration {
+                request_id: command.to_owned(),
+                started_at,
+            });
+            Some(request)
+        };
+        let sequence = draft.sequence + 1;
+        let thread = draft.thread_mut(thread_id)?;
+        let result = json!({"threadId":thread_id,"action":action,"commandId":command,"sequence":sequence,
+            "title":thread.title,"titleRegeneration":thread.metadata.title_regeneration,
+            "linkedPullRequest":thread.metadata.pull_requests.first(),"updatedAt":thread.updated_at});
+        thread
+            .metadata
+            .title_commands
+            .insert(command.to_owned(), result.clone());
+        self.commit(&mut store, draft)?;
+        drop(store);
+        if let Some(request) = request {
+            let service = Arc::clone(self);
+            let thread_id = thread_id.to_owned();
+            self.runtime.spawn(async move {
+                let model = service.title_model(None, &request.model);
+                let result = codex::generate(
+                    &service.codex_executable(),
+                    model.as_deref(),
+                    &request.prompt,
+                )
+                .await;
+                if let Err(error) = service.finish_mcp_title(&thread_id, &request, result) {
+                    eprintln!("Could not persist the thread title: {error}");
+                }
+            });
+        }
+        Ok(result)
+    }
+
+    fn finish_mcp_title(
+        &self,
+        thread_id: &str,
+        request: &TitleRequest,
+        result: io::Result<String>,
+    ) -> io::Result<()> {
+        let mut store = self.lock()?;
+        let Some(thread) = store.workspace.threads.get(thread_id) else {
+            return Ok(());
+        };
+        if thread.title_revision != request.revision
+            || thread.runs.first().map(|run| run.id) != Some(request.first_run_id)
+        {
+            return Ok(());
+        }
+        let mut draft = store.workspace.clone();
+        let thread = draft.thread_mut(thread_id)?;
+        thread.metadata.title_regeneration = None;
+        if let Ok(title) = result
+            && thread.title != title
+        {
+            draft.mutate_thread(
+                thread_id,
+                ThreadMutation::Rename(title),
+                OffsetDateTime::now_utc(),
+            )?;
+        }
+        self.commit(&mut store, draft)?;
+        Ok(())
+    }
+
     pub(crate) fn start_initial_title(
         self: &Arc<Self>,
         thread_id: &str,
         title_model: Option<String>,
     ) {
+        if !self.title_provider_available() {
+            return;
+        }
         let service = Arc::clone(self);
         let thread_id = thread_id.to_owned();
         self.runtime.spawn(async move {
@@ -67,52 +176,29 @@ impl Orchestration {
         title_model: Option<String>,
         kind: TitleKind,
     ) -> io::Result<()> {
+        if !self.title_provider_available() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Enable and connect Codex to generate a thread title",
+            ));
+        }
         let request = self.reserve_title(thread_id, kind)?;
         let model = self.title_model(title_model.as_deref(), &request.model);
-        let title = codex::generate(&self.codex, model.as_deref(), &request.prompt).await?;
+        let title =
+            codex::generate(&self.codex_executable(), model.as_deref(), &request.prompt).await?;
         self.complete_title(thread_id, &request, title)
     }
 
+    fn title_provider_available(&self) -> bool {
+        self.catalog
+            .borrow()
+            .get(CODEX_INSTANCE)
+            .is_some_and(|catalog| catalog.available)
+    }
+
     fn reserve_title(&self, thread_id: &str, kind: TitleKind) -> io::Result<TitleRequest> {
-        let (request, _) = self.edit(|workspace| {
-            let thread = workspace.thread_mut(thread_id)?;
-            if thread.is_side_chat() {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "Thread does not exist"));
-            }
-            if matches!(kind, TitleKind::Initial) && thread.title_revision != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "The thread already has a title change",
-                ));
-            }
-            let first_run = thread.runs.first().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "The thread has no messages")
-            })?;
-            let (model, context) = match kind {
-                TitleKind::Initial => (
-                    first_run.model.clone(),
-                    json!({ "user_message": limit_text(first_run.prompt.trim(), MAX_CONTEXT_BYTES) }),
-                ),
-                TitleKind::Regeneration => (
-                    thread.model.clone(),
-                    json!({
-                        "previous_title": limit_text(&thread.title, 240),
-                        "messages": title_history(thread),
-                    }),
-                ),
-            };
-            thread.title_revision = thread
-                .title_revision
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("Thread title revision is exhausted"))?;
-            let prompt = format!("{TITLE_INSTRUCTIONS}\n\n{context}");
-            Ok(TitleRequest {
-                revision: thread.title_revision,
-                first_run_id: first_run.id,
-                model,
-                prompt,
-            })
-        })?;
+        let (request, _) =
+            self.edit(|workspace| prepare_title(workspace.thread_mut(thread_id)?, kind))?;
         Ok(request)
     }
 
@@ -143,7 +229,10 @@ impl Orchestration {
     }
 
     fn title_model(&self, selected: Option<&str>, thread_model: &ModelSelection) -> Option<String> {
-        let catalog = self.catalog.borrow();
+        let catalogs = self.catalog.borrow();
+        let models = catalogs
+            .get(CODEX_INSTANCE)
+            .map_or(&[][..], |catalog| catalog.models.as_slice());
         let thread_model =
             (thread_model.instance_id == CODEX_INSTANCE).then_some(thread_model.model.as_str());
         selected
@@ -152,18 +241,62 @@ impl Orchestration {
             .map(str::trim)
             .find(|slug| {
                 !slug.is_empty()
-                    && (catalog.models.is_empty()
-                        || catalog.models.iter().any(|model| model.slug == *slug))
+                    && (models.is_empty() || models.iter().any(|model| model.slug == *slug))
             })
             .or_else(|| {
-                catalog
-                    .models
+                models
                     .iter()
                     .find(|model| model.is_default)
                     .map(|model| model.slug.as_str())
             })
             .map(str::to_owned)
     }
+}
+
+fn prepare_title(thread: &mut Thread, kind: TitleKind) -> io::Result<TitleRequest> {
+    if thread.is_side_chat() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Thread does not exist",
+        ));
+    }
+    if matches!(kind, TitleKind::Initial) && thread.title_revision != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "The thread already has a title change",
+        ));
+    }
+    let first_run = thread
+        .runs
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "The thread has no messages"))?;
+    let (model, context) = match kind {
+        TitleKind::Initial => (
+            first_run.model.clone(),
+            json!({
+                "user_message":limit_text(first_run.prompt.trim(), MAX_CONTEXT_BYTES),
+                "attachments":first_run.attachments.iter().map(|file| &file.name).collect::<Vec<_>>()
+            }),
+        ),
+        TitleKind::Regeneration => (
+            thread.model.clone(),
+            json!({
+                "previous_title":limit_text(&thread.title, 240),
+                "messages":title_history(thread)
+            }),
+        ),
+    };
+    thread.title_revision = thread
+        .title_revision
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Thread title revision is exhausted"))?;
+    thread.metadata.title_regeneration = None;
+    Ok(TitleRequest {
+        revision: thread.title_revision,
+        first_run_id: first_run.id,
+        model,
+        prompt: format!("{TITLE_INSTRUCTIONS}\n\n{context}"),
+    })
 }
 
 fn title_history(thread: &Thread) -> Vec<HistoryMessage<'_>> {

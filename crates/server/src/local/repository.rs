@@ -6,6 +6,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use t3coder_core::{orchestration::Project, workspace};
+
 use super::Session;
 
 #[derive(Clone, Debug)]
@@ -54,6 +56,36 @@ pub enum RepositoryAction {
 }
 
 impl Session {
+    pub fn create_git_project(
+        &self,
+        parent: &Path,
+        cwd: &Path,
+        name: &str,
+        remote: Option<&str>,
+    ) -> io::Result<Project> {
+        let name = name.trim();
+        let component = Path::new(name);
+        if component.file_name() != Some(component.as_os_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a single folder name",
+            ));
+        }
+        let parent = workspace::open_directory(parent, cwd, false)?;
+        // Reserve the requested name exclusively and remove partial Git output on error.
+        let directory = tempfile::Builder::new()
+            .prefix(name)
+            .rand_bytes(0)
+            .tempdir_in(&parent)?;
+        match remote {
+            Some(remote) => checked(directory.path(), &["clone", "--", remote, "."])?,
+            None => checked(directory.path(), &["init", "--", "."])?,
+        };
+        let project = self.open_project(directory.path(), &parent)?;
+        let _ = directory.keep();
+        Ok(project)
+    }
+
     pub fn repository(&self, project_id: &str) -> io::Result<Option<Repository>> {
         Repository::read(&self.project_root(project_id)?)
     }
@@ -382,7 +414,34 @@ fn git_path(bytes: &[u8]) -> io::Result<&Path> {
     Ok(Path::new(path))
 }
 
-fn push(path: &Path, branch: &str) -> io::Result<()> {
+pub(crate) fn push(path: &Path, branch: &str) -> io::Result<()> {
+    let (remote, target, tracked) = push_destination(path, branch)?;
+    let refspec = format!("refs/heads/{branch}:{target}");
+    if tracked {
+        checked(path, &["push", "--", &remote, &refspec])?;
+    } else {
+        checked(path, &["push", "--set-upstream", "--", &remote, &refspec])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn current_push_repository(
+    path: &Path,
+) -> Option<(super::pull_request::Repository, String)> {
+    let branch = current_branch(path)?;
+    let (remote, target, _) = push_destination(path, &branch).ok()?;
+    let urls = value(path, &["remote", "get-url", "--push", "--all", &remote])
+        .ok()
+        .flatten()?;
+    if urls.lines().count() != 1 {
+        return None;
+    }
+    let repository = super::pull_request::github_repository(urls.trim())?;
+    let target = target.strip_prefix("refs/heads/")?.to_owned();
+    Some((repository, target))
+}
+
+fn push_destination(path: &Path, branch: &str) -> io::Result<(String, String, bool)> {
     let branch_ref = format!("refs/heads/{branch}");
     let upstream = value(
         path,
@@ -421,16 +480,10 @@ fn push(path: &Path, branch: &str) -> io::Result<()> {
     let target = upstream
         .filter(|(name, _)| *name == remote)
         .map_or(branch_ref.as_str(), |(_, reference)| reference);
-    let refspec = format!("{branch_ref}:{target}");
-    if upstream.is_none() {
-        checked(path, &["push", "--set-upstream", "--", remote, &refspec])?;
-    } else {
-        checked(path, &["push", "--", remote, &refspec])?;
-    }
-    Ok(())
+    Ok((remote.to_owned(), target.to_owned(), upstream.is_some()))
 }
 
-pub(super) fn current_branch(root: &Path) -> Option<String> {
+pub(crate) fn current_branch(root: &Path) -> Option<String> {
     let reference = value(root, &["symbolic-ref", "--quiet", "HEAD"])
         .ok()
         .flatten()?;
@@ -444,7 +497,7 @@ fn value(path: &Path, args: &[&str]) -> io::Result<Option<String>> {
     Ok((output.status.success() && !text.is_empty()).then(|| text.to_owned()))
 }
 
-fn checked(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+pub(crate) fn checked(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
     checked_output(git(path, args)?, args[0])
 }
 

@@ -24,7 +24,7 @@ impl SideChatDraft {
 impl Orchestration {
     pub(crate) async fn side_chat_availability(&self) -> io::Result<()> {
         super::Codex::check_side_chat(
-            &self.codex,
+            &self.codex_executable(),
             self.path.parent().expect("workspace data directory"),
         )
         .await

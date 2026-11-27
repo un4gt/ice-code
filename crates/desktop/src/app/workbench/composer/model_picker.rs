@@ -1,11 +1,17 @@
 use iced::{
-    Task,
+    Element, Task,
     widget::{operation, scrollable::AbsoluteOffset},
 };
-use t3coder_core::orchestration::{
-    ModelSelection, ModelSpeed, PermissionMode, ProviderModel, Thread, TurnOptions,
+use t3coder_core::{
+    environment::Preferences,
+    orchestration::{
+        ModelSelection, ModelSpeed, PermissionMode, Project, ProviderModel, Thread, TurnOptions,
+        Workspace,
+    },
 };
-use t3coder_server::local::ProviderCatalog;
+use t3coder_server::local::{ProviderCatalog, ProviderCatalogs, ProviderDriver};
+
+use crate::app::style::Colors;
 
 mod permissions;
 mod view;
@@ -19,9 +25,10 @@ pub(in crate::app) enum Message {
     Toggle,
     Close,
     Favorites(bool),
+    Provider(String),
     Search(String),
-    Select(String),
-    ToggleFavorite(String),
+    Select(ModelSelection),
+    ToggleFavorite(ModelSelection),
     Step(bool),
     Jump(u8),
     Submit,
@@ -38,34 +45,117 @@ pub(super) enum Action {
 
 #[derive(Clone, Copy)]
 pub(super) struct Context<'a> {
-    pub(super) catalog: &'a ProviderCatalog,
+    catalogs: &'a ProviderCatalogs,
     pub(super) thread: Option<&'a Thread>,
     pub(super) favorites: &'a [ModelSelection],
+    defaults: Defaults<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app::workbench) struct Defaults<'a> {
+    project: Option<&'a Project>,
+    environment: &'a Preferences,
+}
+
+impl<'a> Defaults<'a> {
+    pub(in crate::app::workbench) fn new(workspace: &'a Workspace, project: Option<&str>) -> Self {
+        Self {
+            project: project.and_then(|id| workspace.projects.get(id)),
+            environment: &workspace.environment_preferences,
+        }
+    }
+
+    fn options(self, selection: &ModelSelection) -> Option<&'a TurnOptions> {
+        self.project
+            .filter(|project| project.default_model.as_ref() == Some(selection))
+            .and_then(|project| project.default_model_options.as_ref())
+            .or_else(|| {
+                self.environment
+                    .default_thread_model
+                    .as_ref()
+                    .filter(|model| &model.selection == selection)
+                    .map(|model| &model.options)
+            })
+    }
+
+    fn models(self) -> impl Iterator<Item = &'a ModelSelection> {
+        self.project
+            .and_then(|project| project.default_model.as_ref())
+            .into_iter()
+            .chain(
+                self.environment
+                    .default_thread_model
+                    .as_ref()
+                    .map(|model| &model.selection),
+            )
+            .chain(self.environment.fallback_thread_model.as_ref())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Model<'a> {
+    catalog: &'a ProviderCatalog,
+    entry: &'a ProviderModel,
+}
+
+impl Model<'_> {
+    fn selection(self) -> ModelSelection {
+        ModelSelection {
+            instance_id: self.catalog.instance_id.clone(),
+            model: self.entry.slug.clone(),
+        }
+    }
 }
 
 impl<'a> Context<'a> {
     pub(super) fn available(
-        catalog: Option<&'a ProviderCatalog>,
+        catalogs: Option<&'a ProviderCatalogs>,
         thread: Option<&'a Thread>,
         favorites: &'a [ModelSelection],
+        defaults: Defaults<'a>,
     ) -> Option<Self> {
-        Some(Self {
-            catalog: catalog.filter(|catalog| catalog.available && !catalog.models.is_empty())?,
+        let context = Self {
+            catalogs: catalogs?,
             thread,
             favorites,
-        })
+            defaults,
+        };
+        context.providers().next().is_some().then_some(context)
     }
 
-    fn model_selection(&self, model: &ProviderModel) -> ModelSelection {
-        ModelSelection {
-            instance_id: self.catalog.instance_id.to_owned(),
-            model: model.slug.clone(),
-        }
+    fn permits(self, catalog: &ProviderCatalog) -> bool {
+        catalog.available
+            && !catalog.models.is_empty()
+            && self.thread.is_none_or(|thread| {
+                (thread.native_id.is_none() && !super::is_running(Some(thread)))
+                    || thread.model.instance_id == catalog.instance_id
+            })
     }
 
-    fn is_favorite(&self, model: &ProviderModel) -> bool {
+    fn provider(self, id: &str) -> Option<&'a ProviderCatalog> {
+        self.catalogs
+            .get(id)
+            .filter(|catalog| self.permits(catalog))
+    }
+
+    fn providers(self) -> impl Iterator<Item = &'a ProviderCatalog> {
+        self.catalogs
+            .values()
+            .filter(move |catalog| self.permits(catalog))
+    }
+
+    fn find_model(self, choice: &ModelSelection) -> Option<Model<'a>> {
+        let catalog = self.provider(&choice.instance_id)?;
+        let entry = catalog
+            .models
+            .iter()
+            .find(|entry| entry.slug == choice.model)?;
+        Some(Model { catalog, entry })
+    }
+
+    fn is_favorite(self, model: Model<'_>) -> bool {
         self.favorites.iter().any(|favorite| {
-            favorite.instance_id == self.catalog.instance_id && favorite.model == model.slug
+            favorite.instance_id == model.catalog.instance_id && favorite.model == model.entry.slug
         })
     }
 }
@@ -77,53 +167,80 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    fn model<'a>(
-        &self,
-        catalog: &'a ProviderCatalog,
-        thread: Option<&Thread>,
-    ) -> Option<&'a ProviderModel> {
-        self.model
+    fn model<'a>(&self, context: Context<'a>) -> Option<Model<'a>> {
+        let selection = self
+            .model
             .as_ref()
-            .or_else(|| thread.map(|thread| &thread.model))
-            .filter(|model| model.instance_id == catalog.instance_id)
-            .and_then(|model| {
-                catalog
-                    .models
-                    .iter()
-                    .find(|entry| entry.slug == model.model)
-            })
-            .or_else(|| catalog.models.iter().find(|model| model.is_default))
-            .or_else(|| catalog.models.first())
+            .or_else(|| context.thread.map(|thread| &thread.model));
+        if let Some(model) = selection.and_then(|selection| context.find_model(selection)) {
+            return Some(model);
+        }
+        if context.thread.is_none()
+            && let Some(model) = context
+                .defaults
+                .models()
+                .find_map(|selection| context.find_model(selection))
+        {
+            return Some(model);
+        }
+        let catalog = selection
+            .and_then(|selection| context.provider(&selection.instance_id))
+            .or_else(|| context.provider("codex"))
+            .or_else(|| context.providers().next())?;
+        let entry = catalog
+            .models
+            .iter()
+            .find(|model| model.is_default)
+            .or_else(|| catalog.models.first())?;
+        Some(Model { catalog, entry })
     }
 
     pub(super) fn request(&self, context: Context<'_>) -> Option<(ModelSelection, TurnOptions)> {
-        let model = self.model(context.catalog, context.thread)?;
-        Some((
-            context.model_selection(model),
-            self.options_for(model, context.thread),
-        ))
+        let model = self.model(context)?;
+        Some((model.selection(), self.options_for(model, context)))
     }
 
-    fn options_for(&self, model: &ProviderModel, thread: Option<&Thread>) -> TurnOptions {
-        let last = thread.and_then(|thread| thread.runs.last());
-        let last_model = last.filter(|run| run.model.model == model.slug);
-        let reasoning_effort = self
-            .options
-            .reasoning_effort
-            .as_ref()
-            .or_else(|| last_model.and_then(|run| run.options.reasoning_effort.as_ref()))
-            .filter(|effort| model.reasoning_efforts.contains(effort))
-            .or_else(|| {
-                model
-                    .default_reasoning_effort
-                    .as_ref()
-                    .filter(|effort| model.reasoning_efforts.contains(effort))
-            })
-            .cloned();
-        let speed = if model.supports_fast {
+    pub(super) fn permission_error(&self, context: Context<'_>) -> Option<&'static str> {
+        let model = self.model(context)?;
+        let driver = model.catalog.driver;
+        (!driver
+            .permissions()
+            .contains(&self.permission_mode(model, context)))
+        .then_some(if driver == ProviderDriver::Pi {
+            "Pi requires selecting Full access in the model picker."
+        } else {
+            "Choose a permission mode supported by this provider."
+        })
+    }
+
+    fn options_for(&self, model: Model<'_>, context: Context<'_>) -> TurnOptions {
+        let defaults = context
+            .thread
+            .is_none()
+            .then(|| context.defaults.options(&model.selection()))
+            .flatten();
+        let last_model = context
+            .thread
+            .and_then(|thread| thread.runs.last())
+            .filter(|run| {
+                run.model.instance_id == model.catalog.instance_id
+                    && run.model.model == model.entry.slug
+            });
+        let reasoning_effort = [
+            self.options.reasoning_effort.as_ref(),
+            last_model.and_then(|run| run.options.reasoning_effort.as_ref()),
+            defaults.and_then(|options| options.reasoning_effort.as_ref()),
+            model.entry.default_reasoning_effort.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|effort| model.entry.reasoning_efforts.contains(effort))
+        .cloned();
+        let speed = if model.entry.supports_fast {
             self.options
                 .speed
                 .or_else(|| last_model.and_then(|run| run.options.speed))
+                .or_else(|| defaults.and_then(|options| options.speed))
                 .unwrap_or(ModelSpeed::Standard)
         } else {
             ModelSpeed::Standard
@@ -131,27 +248,42 @@ impl Selection {
         TurnOptions {
             reasoning_effort,
             speed: Some(speed),
-            permissions: Some(self.permission_mode(thread)),
+            permissions: Some(self.permission_mode(model, context)),
+            interaction_mode: last_model
+                .map_or(Default::default(), |run| run.options.interaction_mode),
         }
     }
 
-    fn permission_mode(&self, thread: Option<&Thread>) -> PermissionMode {
+    fn permission_mode(&self, model: Model<'_>, context: Context<'_>) -> PermissionMode {
         self.options
             .permissions
-            .or_else(|| thread.and_then(|thread| thread.runs.last()?.options.permissions))
-            .unwrap_or(PermissionMode::AutoAcceptEdits)
+            .or_else(|| {
+                context
+                    .thread
+                    .and_then(|thread| thread.runs.last()?.options.permissions)
+            })
+            .or_else(|| {
+                if context.thread.is_some() {
+                    return None;
+                }
+                context.defaults.options(&model.selection())?.permissions
+            })
+            .unwrap_or_else(|| model.catalog.driver.default_permission())
     }
 
-    fn choose(&mut self, context: Context<'_>, model: &ProviderModel) {
-        if self
-            .model(context.catalog, context.thread)
-            .map(|model| &model.slug)
-            != Some(&model.slug)
-        {
+    fn choose(&mut self, context: Context<'_>, model: Model<'_>) {
+        let next = model.selection();
+        let current = self.model(context);
+        if current.is_none_or(|model| model.selection() != next) {
             self.options.reasoning_effort = None;
             self.options.speed = None;
+            if current
+                .is_some_and(|current| current.catalog.instance_id != model.catalog.instance_id)
+            {
+                self.options.permissions = None;
+            }
         }
-        self.model = Some(context.model_selection(model));
+        self.model = Some(next);
     }
 }
 
@@ -159,12 +291,35 @@ impl Selection {
 pub(super) struct ModelPicker {
     pub(super) open: bool,
     favorites: bool,
+    provider: Option<String>,
     query: String,
     keyboard_row: Option<usize>,
     permissions: permissions::Permissions,
 }
 
 impl ModelPicker {
+    pub(super) fn workspace_access(
+        &self,
+        selection: &Selection,
+        context: Option<Context<'_>>,
+        cs: Colors,
+    ) -> Element<'static, Message> {
+        let model = context.and_then(|context| Some((selection.model(context)?, context)));
+        let driver = model.map_or(ProviderDriver::Codex, |(model, _)| model.catalog.driver);
+        let mode = model.map_or_else(
+            || driver.default_permission(),
+            |(model, context)| selection.permission_mode(model, context),
+        );
+        self.permissions
+            .view(
+                permissions::Placement::Composer,
+                mode,
+                driver.permissions(),
+                cs,
+            )
+            .map(Message::Permissions)
+    }
+
     pub(super) fn close(&mut self) {
         self.open = false;
         self.permissions.close();
@@ -174,17 +329,34 @@ impl ModelPicker {
         &mut self,
         message: Message,
         selection: &mut Selection,
-        context: Context<'_>,
+        context: Option<Context<'_>>,
     ) -> Action {
+        if let Message::Permissions(message) = message {
+            if let Some(mode) = self.permissions.update(message)
+                && context
+                    .and_then(|context| selection.model(context))
+                    .is_none_or(|model| model.catalog.driver.permissions().contains(&mode))
+            {
+                selection.options.permissions = Some(mode);
+            }
+            return Action::None;
+        }
+        let Some(context) = context else {
+            self.close();
+            return Action::None;
+        };
         match message {
             Message::Toggle if self.open => self.close(),
             Message::Toggle => {
+                self.permissions.close();
                 self.open = true;
                 self.favorites = context
-                    .catalog
-                    .models
+                    .favorites
                     .iter()
-                    .any(|model| context.is_favorite(model));
+                    .any(|favorite| context.find_model(favorite).is_some());
+                self.provider = selection
+                    .model(context)
+                    .map(|model| model.catalog.instance_id.clone());
                 self.query.clear();
                 self.keyboard_row = None;
                 return Action::Task(Task::batch([operation::focus(SEARCH), scroll_to(0.0)]));
@@ -196,35 +368,33 @@ impl ModelPicker {
                 self.keyboard_row = None;
                 return Action::Task(Task::batch([operation::focus(SEARCH), scroll_to(0.0)]));
             }
+            Message::Provider(id) => {
+                if context.provider(&id).is_some() {
+                    self.provider = Some(id);
+                    self.favorites = false;
+                    self.keyboard_row = None;
+                    return Action::Task(Task::batch([operation::focus(SEARCH), scroll_to(0.0)]));
+                }
+            }
             Message::Search(query) => {
                 self.query = query;
                 self.keyboard_row = None;
                 return Action::Task(scroll_to(0.0));
             }
-            Message::Select(slug) => {
-                if let Some(model) = context
-                    .catalog
-                    .models
-                    .iter()
-                    .find(|model| model.slug == slug)
-                {
+            Message::Select(choice) => {
+                if let Some(model) = context.find_model(&choice) {
                     selection.choose(context, model);
                     self.keyboard_row = None;
                 }
             }
-            Message::ToggleFavorite(slug) => {
-                if let Some(model) = context
-                    .catalog
-                    .models
-                    .iter()
-                    .find(|model| model.slug == slug)
-                {
+            Message::ToggleFavorite(choice) => {
+                if context.find_model(&choice).is_some() {
                     self.keyboard_row = None;
-                    return Action::ToggleFavorite(context.model_selection(model));
+                    return Action::ToggleFavorite(choice);
                 }
             }
             Message::Step(forward) => {
-                let count = self.visible_models(context).len();
+                let count = self.visible_models(context, selection).len();
                 if count > 0 {
                     let index = match self.keyboard_row {
                         Some(index) if forward => (index + 1) % count,
@@ -237,14 +407,17 @@ impl ModelPicker {
                 }
             }
             Message::Jump(index) => {
-                if let Some(model) = self.visible_models(context).get(usize::from(index)) {
+                if let Some(&model) = self
+                    .visible_models(context, selection)
+                    .get(usize::from(index))
+                {
                     selection.choose(context, model);
                     self.close();
                 }
             }
             Message::Submit => {
-                if let Some(model) = self
-                    .visible_models(context)
+                if let Some(&model) = self
+                    .visible_models(context, selection)
                     .get(self.keyboard_row.unwrap_or(0))
                 {
                     selection.choose(context, model);
@@ -253,8 +426,8 @@ impl ModelPicker {
             }
             Message::Reasoning(effort) => {
                 if selection
-                    .model(context.catalog, context.thread)
-                    .is_some_and(|model| model.reasoning_efforts.contains(&effort))
+                    .model(context)
+                    .is_some_and(|model| model.entry.reasoning_efforts.contains(&effort))
                 {
                     selection.options.reasoning_effort = Some(effort);
                 }
@@ -262,32 +435,48 @@ impl ModelPicker {
             Message::Speed(speed) => {
                 if speed == ModelSpeed::Standard
                     || selection
-                        .model(context.catalog, context.thread)
-                        .is_some_and(|model| model.supports_fast)
+                        .model(context)
+                        .is_some_and(|model| model.entry.supports_fast)
                 {
                     selection.options.speed = Some(speed);
                 }
             }
-            Message::Permissions(message) => {
-                if let Some(mode) = self.permissions.update(message) {
-                    selection.options.permissions = Some(mode);
-                }
-            }
+            Message::Permissions(_) => {}
         }
         Action::None
     }
 
-    fn visible_models<'a>(&self, context: Context<'a>) -> Vec<&'a ProviderModel> {
+    fn active_provider<'a>(
+        &self,
+        context: Context<'a>,
+        selection: &Selection,
+    ) -> Option<&'a ProviderCatalog> {
+        self.provider
+            .as_deref()
+            .and_then(|id| context.provider(id))
+            .or_else(|| selection.model(context).map(|model| model.catalog))
+    }
+
+    fn visible_models<'a>(&self, context: Context<'a>, selection: &Selection) -> Vec<Model<'a>> {
         let query = self.query.trim().to_lowercase();
+        let active = self.active_provider(context, selection);
         context
-            .catalog
-            .models
-            .iter()
-            .filter(|model| !self.favorites || context.is_favorite(model))
+            .providers()
+            .filter(|catalog| {
+                self.favorites
+                    || active.is_some_and(|active| active.instance_id == catalog.instance_id)
+            })
+            .flat_map(|catalog| {
+                catalog
+                    .models
+                    .iter()
+                    .map(move |entry| Model { catalog, entry })
+            })
+            .filter(|model| !self.favorites || context.is_favorite(*model))
             .filter(|model| {
                 query.is_empty()
-                    || model.name.to_lowercase().contains(&query)
-                    || model.slug.to_lowercase().contains(&query)
+                    || model.entry.name.to_lowercase().contains(&query)
+                    || model.entry.slug.to_lowercase().contains(&query)
             })
             .collect()
     }

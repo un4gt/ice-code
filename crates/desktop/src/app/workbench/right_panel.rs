@@ -21,12 +21,13 @@ use uuid::Uuid;
 
 use crate::app::{
     backend,
+    settings::DiffLayout,
     style::{self, ButtonStyle, Colors},
 };
 
 mod diff;
 mod files;
-mod patch;
+pub(super) mod patch;
 mod pull_request;
 mod side_chat;
 
@@ -481,6 +482,36 @@ impl Panel {
         )
     }
 
+    pub(super) fn show_project_file(&mut self, session: &Session, path: PathBuf) -> Task<Message> {
+        let Some(scope) = self.scope.clone() else {
+            return Task::none();
+        };
+        let Some(view) = self.surfaces.get_mut(&scope) else {
+            return Task::none();
+        };
+        if self.layout == Layout::Closed {
+            self.layout = Layout::Split;
+        }
+        show_file(view, scope, path, session)
+    }
+
+    pub(super) fn show_pull_request_link(
+        &mut self,
+        session: &Session,
+        link: &url::Url,
+    ) -> Option<Task<Message>> {
+        let scope = self.scope.clone()?;
+        let view = self.surfaces.get_mut(&scope)?;
+        let task = view.pull_request.open_link(session, link)?;
+        view.tabs.activate(Surface::PullRequest);
+        if self.layout == Layout::Closed {
+            self.layout = Layout::Split;
+        }
+        Some(task.map(move |message| {
+            Message::Surface(scope.clone(), SurfaceMessage::PullRequest(message))
+        }))
+    }
+
     fn update_surface(
         &mut self,
         scope: Scope,
@@ -577,14 +608,19 @@ impl Panel {
         workspace: &'a Workspace,
         available: Availability,
         colors: Colors,
+        diff_layout: DiffLayout,
     ) -> Element<'a, Message> {
         if let Some((scope, view)) = self.scope.as_ref().zip(self.current()) {
             let child = match view.tabs.active {
                 Some(Surface::Files) => Some(view.files.view(colors).map(SurfaceMessage::Files)),
-                Some(Surface::Diff) => Some(view.diff.view(colors).map(SurfaceMessage::Diff)),
+                Some(Surface::Diff) => Some(
+                    view.diff
+                        .view(colors, diff_layout)
+                        .map(SurfaceMessage::Diff),
+                ),
                 Some(Surface::PullRequest) => Some(
                     view.pull_request
-                        .view(colors)
+                        .view(colors, diff_layout)
                         .map(SurfaceMessage::PullRequest),
                 ),
                 Some(Surface::SideChat) => Some(

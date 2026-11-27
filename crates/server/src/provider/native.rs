@@ -1,0 +1,173 @@
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use serde::de::DeserializeOwned;
+use t3coder_core::orchestration::ProviderModel;
+use tokio::{sync::Mutex, time::timeout};
+
+use super::{
+    Provider,
+    acp::Acp,
+    claude::Claude,
+    opencode::{self, OpenCode},
+    pi::Pi,
+    registry::{ProviderDriver, ProviderInstanceConfig},
+};
+
+#[derive(Default)]
+pub(crate) struct NativeProviders {
+    opencode: Mutex<BTreeMap<String, OpenCodeInstance>>,
+}
+
+struct OpenCodeInstance {
+    command: PathBuf,
+    instance: Arc<opencode::Instance>,
+}
+
+pub(crate) enum Connected {
+    Claude(Claude),
+    OpenCode(OpenCode),
+    Pi(Pi),
+    Acp(Box<Acp>),
+}
+
+impl Connected {
+    pub(crate) fn provider(&mut self) -> &mut dyn Provider {
+        match self {
+            Self::Claude(provider) => provider,
+            Self::OpenCode(provider) => provider,
+            Self::Pi(provider) => provider,
+            Self::Acp(provider) => provider.as_mut(),
+        }
+    }
+
+    pub(crate) async fn close(&mut self) -> io::Result<()> {
+        timeout(Duration::from_secs(10), async {
+            match self {
+                Self::Claude(provider) => provider.shutdown().await,
+                Self::OpenCode(provider) => provider.shutdown().await,
+                Self::Pi(provider) => provider.shutdown().await,
+                Self::Acp(provider) => provider.shutdown().await,
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+impl NativeProviders {
+    pub(crate) async fn connect(
+        &self,
+        config: &ProviderInstanceConfig,
+        cwd: &Path,
+        userdata: &Path,
+        instance_id: &str,
+    ) -> io::Result<Connected> {
+        match config.driver {
+            ProviderDriver::Claude => Claude::connect(&decode(config)?, cwd, userdata, instance_id)
+                .await
+                .map(Connected::Claude),
+            ProviderDriver::OpenCode => self
+                .opencode(config, cwd, userdata, instance_id)
+                .await?
+                .attach(cwd)
+                .await
+                .map(Connected::OpenCode),
+            ProviderDriver::Pi => Pi::connect(&decode(config)?, cwd, userdata, instance_id)
+                .await
+                .map(Connected::Pi),
+            ProviderDriver::Acp => Acp::connect(&decode(config)?, cwd, userdata, instance_id)
+                .await
+                .map(|provider| Connected::Acp(Box::new(provider))),
+            ProviderDriver::Codex => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Use the Codex session adapter for Codex",
+            )),
+        }
+    }
+
+    pub(crate) async fn probe(
+        &self,
+        config: &ProviderInstanceConfig,
+        cwd: &Path,
+        userdata: &Path,
+        instance_id: &str,
+    ) -> io::Result<Vec<ProviderModel>> {
+        match config.driver {
+            ProviderDriver::Claude => {
+                Claude::probe(&decode(config)?, cwd, userdata, instance_id).await
+            }
+            ProviderDriver::OpenCode => {
+                self.opencode(config, cwd, userdata, instance_id)
+                    .await?
+                    .catalog(cwd)
+                    .await
+            }
+            ProviderDriver::Pi => Pi::probe(&decode(config)?, cwd, userdata, instance_id).await,
+            ProviderDriver::Acp => Acp::probe(&decode(config)?, cwd, userdata, instance_id).await,
+            ProviderDriver::Codex => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Use the Codex model catalog for Codex",
+            )),
+        }
+    }
+
+    async fn opencode(
+        &self,
+        config: &ProviderInstanceConfig,
+        cwd: &Path,
+        userdata: &Path,
+        instance_id: &str,
+    ) -> io::Result<Arc<opencode::Instance>> {
+        let config: opencode::Config = decode(config)?;
+        let mut instances = self.opencode.lock().await;
+        if let Some(current) = instances.get(instance_id)
+            && current.instance.is_running()
+        {
+            if current.command == config.command {
+                return Ok(current.instance.clone());
+            }
+            if Arc::strong_count(&current.instance) > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "The previous OpenCode process is still in use",
+                ));
+            }
+        }
+        if let Some(previous) = instances.remove(instance_id) {
+            let _ = previous.instance.shutdown().await;
+        }
+        let instance = opencode::Instance::start(&config, cwd, userdata, instance_id).await?;
+        instances.insert(
+            instance_id.to_owned(),
+            OpenCodeInstance {
+                command: config.command,
+                instance: instance.clone(),
+            },
+        );
+        Ok(instance)
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let instances = std::mem::take(&mut *self.opencode.lock().await);
+        futures_util::future::join_all(instances.into_values().map(|entry| async move {
+            let _ = timeout(Duration::from_secs(6), entry.instance.shutdown()).await;
+        }))
+        .await;
+    }
+}
+
+fn decode<T: DeserializeOwned>(config: &ProviderInstanceConfig) -> io::Result<T> {
+    let fields = config
+        .options
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    serde_json::from_value(serde_json::Value::Object(fields))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}

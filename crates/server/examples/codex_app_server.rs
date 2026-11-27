@@ -57,8 +57,11 @@ async fn run(provider: &mut dyn Provider, options: &Options) -> io::Result<()> {
     };
     let turn = provider
         .start_turn(TurnRequest {
+            context: &[],
+            output_instructions: None,
             thread_id: &thread_id,
             text: prompt,
+            files: &[],
             model: options.model.as_deref(),
             workspace: None,
             options: &Default::default(),

@@ -1,0 +1,252 @@
+use std::{
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+};
+
+use iced::{
+    Element, Pixels, border,
+    widget::{container, markdown, rich_text, row, text::Wrapping},
+};
+use shadcn_iced::{
+    code_block::{Size, code_block},
+    font,
+    icon::lucide,
+    primitive::Pressable,
+    theme::tokens,
+};
+use uuid::Uuid;
+
+use super::{Message, media};
+use crate::app::{
+    settings::typography::Typography,
+    style::{self, ButtonStyle, Colors},
+};
+
+pub(super) const LINE_HEIGHT: f32 = 1.625;
+const TABLE_CELL_MAX_WIDTH: f32 = 384.0;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) struct CodeKey {
+    message: Uuid,
+    code: u64,
+}
+
+pub(super) fn view<'a>(
+    items: &'a [markdown::Item],
+    message: Uuid,
+    colors: Colors,
+    typography: Typography,
+    wrap_overrides: &'a HashSet<CodeKey>,
+    images: &'a media::Images,
+) -> Element<'a, Message> {
+    let prose = markdown::Style {
+        font: typography.chat_font.font(font::sans()),
+        inline_code_highlight: markdown::Highlight {
+            background: colors.text.scale_alpha(0.1).into(),
+            border: border::rounded(4),
+        },
+        inline_code_padding: [0, 2].into(),
+        inline_code_color: colors.text,
+        inline_code_font: font::mono(),
+        code_block_font: font::mono(),
+        link_color: colors.accent,
+    };
+    let size = typography.chat_size();
+    let settings = markdown::Settings {
+        h1_size: Pixels(size + 7.0),
+        h2_size: Pixels(size + 5.0),
+        h3_size: Pixels(size + 3.0),
+        h4_size: Pixels(size + 1.0),
+        h5_size: Pixels(size + 1.0),
+        h6_size: Pixels(size + 1.0),
+        spacing: Pixels(10.0),
+        ..markdown::Settings::with_text_size(Pixels(size), prose)
+    };
+    markdown::view_with(
+        items,
+        settings,
+        &Viewer {
+            message,
+            wrap_overrides,
+            wrap_code: typography.wrap_code,
+            images,
+            in_table: false,
+        },
+    )
+}
+
+struct Viewer<'a> {
+    message: Uuid,
+    wrap_overrides: &'a HashSet<CodeKey>,
+    wrap_code: bool,
+    images: &'a media::Images,
+    in_table: bool,
+}
+
+impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
+    fn on_link_click(url: markdown::Uri) -> Message {
+        if media::image_link(&url) {
+            Message::InspectImage {
+                title: media::image_name(&url),
+                source: url,
+            }
+        } else {
+            Message::OpenLink(url)
+        }
+    }
+
+    fn paragraph(
+        &self,
+        settings: markdown::Settings,
+        text: &markdown::Text,
+    ) -> Element<'a, Message> {
+        let paragraph = rich_text(text.spans(settings.style))
+            .size(settings.text_size)
+            .line_height(LINE_HEIGHT)
+            .wrapping(Wrapping::WordOrGlyph)
+            .on_link_click(Self::on_link_click);
+        if self.in_table {
+            container(paragraph).max_width(TABLE_CELL_MAX_WIDTH).into()
+        } else {
+            paragraph.into()
+        }
+    }
+
+    fn heading(
+        &self,
+        mut settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> Element<'a, Message> {
+        settings.style.font = font::weight(settings.style.font, iced::font::Weight::Semibold);
+        markdown::heading(settings, level, text, index, Self::on_link_click)
+    }
+
+    fn code_block(
+        &self,
+        _: markdown::Settings,
+        language: Option<&'a str>,
+        code: &'a str,
+        _: &'a [markdown::Text],
+    ) -> Element<'a, Message> {
+        let mut hasher = DefaultHasher::new();
+        code.hash(&mut hasher);
+        let key = CodeKey {
+            message: self.message,
+            code: hasher.finish(),
+        };
+        let wrap = self.wrap_code ^ self.wrap_overrides.contains(&key);
+        let mut parts = language.unwrap_or("").splitn(2, char::is_whitespace);
+        let syntax = parts.next().unwrap_or_default();
+        let label = parts
+            .next()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(if syntax.is_empty() { "text" } else { syntax });
+        let block = code_block(code)
+            .title(super::super::sidebar::short(label, 52))
+            .language(syntax)
+            .size(Size::Sm)
+            .wrap(wrap)
+            .max_height(420.0)
+            .action(style::icon_button(
+                lucide::WRAP_TEXT,
+                if wrap {
+                    "Disable line wrap"
+                } else {
+                    "Wrap lines"
+                },
+                if wrap {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Quiet
+                },
+                Some(Message::WrapCode(key)),
+            ))
+            .copy_button(
+                Message::Copy(code.strip_suffix('\n').unwrap_or(code).to_owned()),
+                false,
+            );
+        container(block)
+            .style(|theme| {
+                let tokens = tokens(theme);
+                container::Style {
+                    background: (!tokens.is_dark()).then(|| tokens.palette.card.into()),
+                    border: border::rounded(tokens.radius_lg()),
+                    ..Default::default()
+                }
+            })
+            .into()
+    }
+
+    fn image(
+        &self,
+        settings: markdown::Settings,
+        url: &'a markdown::Uri,
+        title: &'a str,
+        alt: &markdown::Text,
+    ) -> Element<'a, Message> {
+        let spans = alt.spans(settings.style);
+        let alt = spans
+            .iter()
+            .map(|span| span.text.as_ref())
+            .collect::<String>();
+        let title = if !title.trim().is_empty() {
+            title.to_owned()
+        } else if !alt.trim().is_empty() {
+            alt
+        } else {
+            media::image_name(url)
+        };
+        let inspect = Message::InspectImage {
+            source: url.clone(),
+            title: title.clone(),
+        };
+        let status = match self.images.get(url) {
+            Some(media::ImageState::Ready(handle)) => {
+                return Pressable::new(media::picture(handle, 560.0, 360.0))
+                    .focusable(true)
+                    .style(|theme, state| {
+                        shadcn_iced::button::style(
+                            theme,
+                            state,
+                            shadcn_iced::button::Variant::Ghost,
+                        )
+                    })
+                    .on_press(inspect)
+                    .into();
+            }
+            Some(media::ImageState::Failed(_)) => "Image unavailable",
+            _ => "Loading image…",
+        };
+        style::control_with(
+            row![
+                lucide::IMAGE.sized(14),
+                iced::widget::text(format!("{title} · {status}")).size(settings.text_size)
+            ]
+            .align_y(iced::Center)
+            .spacing(7),
+            ButtonStyle::Quiet,
+        )
+        .on_press(inspect)
+        .into()
+    }
+
+    fn table(
+        &self,
+        settings: markdown::Settings,
+        columns: &'a [markdown::Column],
+        rows: &'a [markdown::Row],
+    ) -> Element<'a, Message> {
+        let cell_viewer = Self {
+            in_table: true,
+            ..*self
+        };
+        let cell_settings = markdown::Settings {
+            text_size: Pixels(settings.text_size.0 - 1.0),
+            ..settings
+        };
+        markdown::table(&cell_viewer, cell_settings, columns, rows)
+    }
+}

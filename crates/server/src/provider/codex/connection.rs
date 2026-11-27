@@ -4,13 +4,15 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
     time::timeout,
 };
 
 use crate::provider::RequestId;
 
-use super::approval;
+#[cfg(windows)]
+use super::process_tree::ProcessTree;
+use super::{approval, command};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -18,6 +20,8 @@ const MAX_QUEUED_EVENTS: usize = 1024;
 
 pub(super) struct Connection {
     child: Child,
+    #[cfg(windows)]
+    process_tree: ProcessTree,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     pending_write: Option<io::Cursor<Vec<u8>>>,
@@ -74,24 +78,36 @@ struct ResponseError {
 
 impl Connection {
     pub(super) async fn connect(program: &OsStr) -> io::Result<Self> {
-        let child = spawn(program);
-        #[cfg(target_os = "windows")]
-        let child = match child {
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound && program == OsStr::new("codex") =>
-            {
-                spawn(OsStr::new("codex.cmd"))
-            }
-            result => result,
-        };
-        Self::from_child(child?, false).await
+        let child = command::resolve(program)
+            .await?
+            .args(["app-server", "--listen", "stdio://"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        Self::from_child(child, false).await
     }
 
     pub(super) async fn from_child(mut child: Child, dynamic_tools: bool) -> io::Result<Self> {
-        let stdin = child.stdin.take().expect("configured piped stdin");
-        let stdout = child.stdout.take().expect("configured piped stdout");
+        #[cfg(windows)]
+        let process_tree = match ProcessTree::attach(&child) {
+            Ok(tree) => tree,
+            Err(error) => {
+                let _ = child.kill().await;
+                return Err(error);
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill().await;
+            return Err(io::Error::other(
+                "Codex app-server requires piped stdin and stdout",
+            ));
+        };
         let mut connection = Self {
             child,
+            #[cfg(windows)]
+            process_tree,
             stdin,
             stdout: BufReader::new(stdout).lines(),
             pending_write: None,
@@ -205,6 +221,7 @@ impl Connection {
             if let Message::ServerRequest(request) = &message
                 && approval::kind(&request.method).is_none()
                 && !(self.dynamic_tools && request.method == "item/tool/call")
+                && request.method != "item/tool/requestUserInput"
             {
                 self.write_message(json!({
                     "id": request.id,
@@ -221,6 +238,17 @@ impl Connection {
         self.ensure_usable()?;
         self.write_message(json!({"id": id, "result": result}))
             .await
+    }
+
+    pub(super) fn check_running(&mut self) -> io::Result<()> {
+        self.ensure_usable()?;
+        if let Some(status) = self.child.try_wait()? {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("Codex app-server exited with {status}"),
+            ));
+        }
+        Ok(())
     }
 
     async fn write_message(&mut self, message: Value) -> io::Result<()> {
@@ -259,6 +287,8 @@ impl Connection {
             mut child,
             stdin,
             stdout,
+            #[cfg(windows)]
+                process_tree: _process_tree,
             ..
         } = self;
         drop(stdin);
@@ -277,14 +307,4 @@ impl Connection {
             Err(_) => child.kill().await,
         }
     }
-}
-
-fn spawn(program: &OsStr) -> io::Result<Child> {
-    Command::new(program)
-        .args(["app-server", "--listen", "stdio://"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
 }

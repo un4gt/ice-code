@@ -1,19 +1,25 @@
 use iced::{
-    Element, Fill, Font, Right,
-    widget::{column, container, row, scrollable, scrollable::Scrollbar, text},
+    Color, Element, Fill, Font, Right,
+    widget::{Column, column, container, row, scrollable, scrollable::Scrollbar, text},
 };
 
-use crate::app::style::Colors;
+use crate::app::{settings::DiffLayout, style::Colors};
 
 const MAX_ROWS: usize = 5_000;
 const MAX_LINE_BYTES: usize = 8_192;
 const LINE_HEIGHT: f32 = 18.0;
 
-pub(super) fn view<'a, M: 'a>(contents: &'a str, colors: Colors) -> Element<'a, M> {
+pub(in crate::app::workbench) fn view<'a, M: 'a>(
+    contents: &'a str,
+    colors: Colors,
+) -> Element<'a, M> {
     let mut numbers = None;
     let mut rendered = column![];
     let mut lines = contents.lines();
     for line in lines.by_ref().take(MAX_ROWS) {
+        if line.starts_with("diff --git ") {
+            numbers = None;
+        }
         let (old, new, color, shaded) = match line.as_bytes().first() {
             Some(b'@') => {
                 numbers = hunk_start(line);
@@ -34,17 +40,12 @@ pub(super) fn view<'a, M: 'a>(contents: &'a str, colors: Colors) -> Element<'a, 
             }
             _ => (None, None, colors.muted, false),
         };
-        let display = if line.len() > MAX_LINE_BYTES {
-            format!("{}…", &line[..line.floor_char_boundary(MAX_LINE_BYTES)]).into()
-        } else {
-            std::borrow::Cow::Borrowed(line)
-        };
         rendered = rendered.push(
             container(
                 row![
                     number(old, colors),
                     number(new, colors),
-                    code(display).color(color)
+                    code(limited(line)).color(color)
                 ]
                 .spacing(9),
             )
@@ -71,6 +72,131 @@ pub(super) fn view<'a, M: 'a>(contents: &'a str, colors: Colors) -> Element<'a, 
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+pub(super) fn with_layout<'a, M: 'a>(
+    contents: &'a str,
+    layout: DiffLayout,
+    colors: Colors,
+) -> Element<'a, M> {
+    match layout {
+        DiffLayout::Unified => view(contents, colors),
+        DiffLayout::Split => split_view(contents, colors),
+    }
+}
+
+fn split_view<'a, M: 'a>(contents: &'a str, colors: Colors) -> Element<'a, M> {
+    let mut rendered = Column::new();
+    let mut numbers: Option<(u64, u64)> = None;
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+    let mut lines = contents.lines();
+    for line in lines.by_ref().take(MAX_ROWS) {
+        let prefix = line.as_bytes().first().copied();
+        if let Some((old, new)) = &mut numbers {
+            match prefix {
+                Some(b'-') => {
+                    removed.push((*old, line));
+                    *old = old.saturating_add(1);
+                    continue;
+                }
+                Some(b'+') => {
+                    added.push((*new, line));
+                    *new = new.saturating_add(1);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        rendered = split_changes(rendered, &mut removed, &mut added, colors);
+        match (prefix, &mut numbers) {
+            (Some(b' '), Some((old, new))) => {
+                rendered = rendered.push(row![
+                    split_cell(Some((*old, line)), colors.text, false, colors),
+                    split_cell(Some((*new, line)), colors.text, false, colors),
+                ]);
+                *old = old.saturating_add(1);
+                *new = new.saturating_add(1);
+            }
+            _ => {
+                if line.starts_with("diff --git ") {
+                    numbers = None;
+                }
+                if prefix == Some(b'@') {
+                    numbers = hunk_start(line);
+                }
+                let color = if prefix == Some(b'@') {
+                    colors.accent
+                } else {
+                    colors.muted
+                };
+                rendered =
+                    rendered.push(container(code(limited(line)).color(color)).padding([0, 8]));
+            }
+        }
+    }
+    rendered = split_changes(rendered, &mut removed, &mut added, colors);
+    if lines.next().is_some() {
+        rendered = rendered.push(
+            container(text("Showing the first 5,000 lines of this patch.").size(12))
+                .padding([6, 12]),
+        );
+    }
+    scrollable(rendered.width(Fill))
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+fn split_changes<'a, M: 'a>(
+    mut column: Column<'a, M>,
+    removed: &mut Vec<(u64, &'a str)>,
+    added: &mut Vec<(u64, &'a str)>,
+    colors: Colors,
+) -> Column<'a, M> {
+    let count = removed.len().max(added.len());
+    let mut old = removed.drain(..);
+    let mut new = added.drain(..);
+    for _ in 0..count {
+        column = column.push(row![
+            split_cell(old.next(), colors.danger, true, colors),
+            split_cell(new.next(), colors.success, true, colors),
+        ]);
+    }
+    column
+}
+
+fn split_cell<'a, M: 'a>(
+    line: Option<(u64, &'a str)>,
+    ink: Color,
+    shaded: bool,
+    colors: Colors,
+) -> Element<'a, M> {
+    let (number_value, value) = line.map_or((None, ""), |(number, value)| (Some(number), value));
+    container(
+        row![
+            number(number_value, colors),
+            code(limited(value)).color(ink)
+        ]
+        .spacing(8),
+    )
+    .height(LINE_HEIGHT)
+    .width(Fill)
+    .padding([0, 5])
+    .clip(true)
+    .style(move |_| container::Style {
+        background: (shaded && line.is_some()).then(|| ink.scale_alpha(0.11).into()),
+        ..Default::default()
+    })
+    .into()
+}
+
+fn limited(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.len() > MAX_LINE_BYTES {
+        format!("{}…", &line[..line.floor_char_boundary(MAX_LINE_BYTES)]).into()
+    } else {
+        line.into()
+    }
 }
 
 fn hunk_start(line: &str) -> Option<(u64, u64)> {

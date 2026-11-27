@@ -42,8 +42,10 @@ impl Session {
                 id,
                 draft,
                 Prompt {
+                    output_schema: None,
                     id: message_id,
                     text,
+                    attachments: Vec::new(),
                     model: None,
                     options: Default::default(),
                 },

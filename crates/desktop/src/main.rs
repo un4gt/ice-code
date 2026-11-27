@@ -1,7 +1,17 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::{error::Error, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, ValueHint};
 use t3coder_core::runtime::{RuntimePaths, resolve_path};
+#[cfg(all(windows, not(debug_assertions)))]
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
+        STD_OUTPUT_HANDLE,
+    },
+};
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod activation;
@@ -21,13 +31,40 @@ struct Options {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions)))]
+    if !has_standard_handle(STD_OUTPUT_HANDLE) && !has_standard_handle(STD_ERROR_HANDLE) {
+        // SAFETY: This can only attach to a console already owned by the parent process.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+
     match start(Options::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ice code desktop: {error}");
+            report_startup_error(error.as_ref());
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn has_standard_handle(kind: STD_HANDLE) -> bool {
+    // SAFETY: The caller passes a standard handle identifier. We only inspect the result.
+    let handle = unsafe { GetStdHandle(kind) };
+    !handle.is_null() && handle != INVALID_HANDLE_VALUE
+}
+
+fn report_startup_error(error: &dyn Error) {
+    #[cfg(all(windows, not(debug_assertions)))]
+    if !has_standard_handle(STD_ERROR_HANDLE) {
+        rfd::MessageDialog::new()
+            .set_title("ice code")
+            .set_description(error.to_string())
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+        return;
+    }
+
+    eprintln!("ice code desktop: {error}");
 }
 
 fn start(options: Options) -> Result<(), Box<dyn Error>> {

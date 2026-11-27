@@ -1,14 +1,19 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use iced::{Task, widget::text_editor};
 use t3coder_core::orchestration::{ModelSelection, Thread};
-use t3coder_server::local::{MessageTarget, ProviderCatalog, Session};
+use t3coder_server::local::{MAX_ATTACHMENTS, MessageTarget, ProviderCatalogs, Session};
 use uuid::Uuid;
 
 use crate::app::{backend, windows::Shortcut};
 
 mod approval;
 mod model_picker;
+pub(super) use model_picker::Defaults;
+mod questions;
 mod view;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -22,6 +27,13 @@ pub(in crate::app) enum Message {
     Edit(text_editor::Action),
     ModelPicker(model_picker::Message),
     Approval(approval::Message),
+    Question(questions::Message),
+    Attach,
+    Picked {
+        target: Target,
+        files: Result<Vec<PathBuf>, String>,
+    },
+    RemoveAttachment(usize),
     Send,
     Stop,
     Sent {
@@ -44,26 +56,39 @@ pub(super) enum Action {
 
 pub(super) struct Context<'a> {
     pub(super) session: &'a Session,
-    pub(super) catalog: Option<&'a ProviderCatalog>,
+    pub(super) catalog: Option<&'a ProviderCatalogs>,
     pub(super) thread: Option<&'a Thread>,
     pub(super) favorites: &'a [ModelSelection],
     pub(super) title_model: Option<&'a str>,
+    pub(super) directory: Option<&'a Path>,
+    pub(super) defaults: Defaults<'a>,
 }
 
 impl<'a> Context<'a> {
     fn picker(&self) -> Option<model_picker::Context<'a>> {
-        model_picker::Context::available(self.catalog, self.thread, self.favorites)
+        model_picker::Context::available(self.catalog, self.thread, self.favorites, self.defaults)
     }
 }
 
 #[derive(Default)]
 struct Draft {
     id: Option<String>,
+    listed: bool,
     text: text_editor::Content,
+    files: Vec<PathBuf>,
+    choosing: bool,
     selection: model_picker::Selection,
     sending: bool,
     stopping: bool,
     error: Option<String>,
+}
+
+pub(super) struct DraftRow<'a> {
+    pub(super) id: &'a str,
+    pub(super) project: &'a str,
+    pub(super) preview: String,
+    pub(super) active: bool,
+    pub(super) can_discard: bool,
 }
 
 #[derive(Default)]
@@ -73,9 +98,14 @@ pub(super) struct Composer {
     empty: Draft,
     model_picker: model_picker::ModelPicker,
     approvals: approval::Panel,
+    questions: questions::Panel,
 }
 
 impl Composer {
+    pub(super) fn focus(&self) -> Task<Message> {
+        iced::widget::operation::focus(view::EDITOR)
+    }
+
     pub(super) fn select(&mut self, project: Option<&str>, thread: Option<&str>) {
         if self
             .active
@@ -90,15 +120,84 @@ impl Composer {
             if let Some(target) = &self.active
                 && target.thread.is_none()
             {
-                self.drafts
-                    .entry(target.clone())
-                    .or_default()
-                    .id
-                    .get_or_insert_with(|| Uuid::new_v4().to_string());
+                let draft = self.drafts.entry(target.clone()).or_default();
+                draft.id.get_or_insert_with(|| Uuid::new_v4().to_string());
+                draft.listed = true;
             }
             self.model_picker.close();
             self.approvals = approval::Panel::default();
+            self.questions = questions::Panel::default();
         }
+    }
+
+    pub(super) fn show_draft(&mut self) {
+        if let Some(target) = self
+            .active
+            .as_ref()
+            .filter(|target| target.thread.is_none())
+            && let Some(draft) = self.drafts.get_mut(target)
+        {
+            draft.listed = true;
+        }
+    }
+
+    pub(super) fn draft_rows(&self) -> Vec<DraftRow<'_>> {
+        self.drafts
+            .iter()
+            .filter_map(|(target, draft)| {
+                if target.thread.is_some() {
+                    return None;
+                }
+                let preview = draft.text.lines().find(|line| !line.text.trim().is_empty());
+                let preview = preview.as_ref().map_or("", |line| line.text.trim());
+                if !draft.listed && preview.is_empty() && draft.files.is_empty() {
+                    return None;
+                }
+                let preview = if !preview.is_empty() {
+                    preview.to_owned()
+                } else if draft.files.is_empty() {
+                    "New thread".to_owned()
+                } else {
+                    format!(
+                        "{} attachment{}",
+                        draft.files.len(),
+                        if draft.files.len() == 1 { "" } else { "s" }
+                    )
+                };
+                Some(DraftRow {
+                    id: draft.id.as_deref()?,
+                    project: &target.project,
+                    preview,
+                    active: self.active.as_ref() == Some(target),
+                    can_discard: !draft.sending && !draft.choosing,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn discard_draft(&mut self, project: String, id: &str) -> bool {
+        let target = Target {
+            project,
+            thread: None,
+        };
+        if !self.drafts.get(&target).is_some_and(|draft| {
+            draft.id.as_deref() == Some(id) && !draft.sending && !draft.choosing
+        }) {
+            return false;
+        }
+        self.drafts.remove(&target);
+        if self.active.as_ref() == Some(&target) {
+            self.drafts.insert(
+                target,
+                Draft {
+                    id: Some(Uuid::new_v4().to_string()),
+                    ..Draft::default()
+                },
+            );
+            self.close_picker();
+            return true;
+        }
+        false
     }
 
     pub(super) fn thread_id(&self) -> Option<&str> {
@@ -127,12 +226,6 @@ impl Composer {
         Some(Message::ModelPicker(message))
     }
 
-    pub(super) fn show_error(&mut self, error: String) {
-        if let Some(draft) = self.edit() {
-            draft.error = Some(error);
-        }
-    }
-
     fn current(&self) -> &Draft {
         self.active
             .as_ref()
@@ -152,13 +245,10 @@ impl Composer {
                 }
             }
             Message::ModelPicker(message) => {
-                let Some(picker_context) = context.as_ref().and_then(Context::picker) else {
-                    self.model_picker.close();
-                    return Action::None;
-                };
                 let Some(target) = self.active.clone() else {
                     return Action::None;
                 };
+                let picker_context = context.as_ref().and_then(Context::picker);
                 let selection = &mut self.drafts.entry(target).or_default().selection;
                 return match self.model_picker.update(message, selection, picker_context) {
                     model_picker::Action::None => Action::None,
@@ -174,6 +264,45 @@ impl Composer {
                         .update(message, context.as_ref())
                         .map(Message::Approval),
                 );
+            }
+            Message::Question(message) => {
+                return Action::Task(
+                    self.questions
+                        .update(message, context.as_ref())
+                        .map(Message::Question),
+                );
+            }
+            Message::Attach => return self.attach(context.and_then(|context| context.directory)),
+            Message::Picked { target, files } => {
+                if let Some(draft) = self.drafts.get_mut(&target) {
+                    draft.choosing = false;
+                    match files {
+                        Ok(files) => {
+                            for file in files {
+                                if draft.files.contains(&file) {
+                                    continue;
+                                }
+                                if draft.files.len() == MAX_ATTACHMENTS {
+                                    draft.error = Some(format!(
+                                        "Select up to {MAX_ATTACHMENTS} attachments per message"
+                                    ));
+                                    break;
+                                }
+                                draft.files.push(file);
+                            }
+                        }
+                        Err(error) => draft.error = Some(error),
+                    }
+                }
+            }
+            Message::RemoveAttachment(index) => {
+                if let Some(draft) = self.edit()
+                    && !draft.sending
+                    && index < draft.files.len()
+                {
+                    draft.files.remove(index);
+                    draft.error = None;
+                }
             }
             Message::Send => return context.map_or(Action::None, |context| self.send(context)),
             Message::Stop => return context.map_or(Action::None, |context| self.stop(context)),
@@ -196,6 +325,29 @@ impl Composer {
         Action::None
     }
 
+    fn attach(&mut self, directory: Option<&Path>) -> Action {
+        let Some(target) = self.active.clone() else {
+            return Action::None;
+        };
+        let draft = self.drafts.entry(target.clone()).or_default();
+        if draft.sending || draft.choosing || draft.files.len() >= MAX_ATTACHMENTS {
+            return Action::None;
+        }
+        draft.choosing = true;
+        draft.error = None;
+        let directory = directory.map(Path::to_owned);
+        Action::Task(Task::perform(
+            backend::blocking(move || {
+                let mut dialog = rfd::FileDialog::new().set_title("Attach files");
+                if let Some(directory) = directory {
+                    dialog = dialog.set_directory(directory);
+                }
+                Ok(dialog.pick_files().unwrap_or_default())
+            }),
+            move |files| Message::Picked { target, files },
+        ))
+    }
+
     fn sent(&mut self, target: Target, prompt: &str, result: Result<String, String>) -> Action {
         let Some(draft) = self.drafts.get_mut(&target) else {
             return Action::None;
@@ -208,6 +360,7 @@ impl Composer {
                 return Action::None;
             }
         };
+        draft.files.clear();
         if draft.text.text().trim() == prompt {
             draft.text = text_editor::Content::new();
         }
@@ -239,13 +392,20 @@ impl Composer {
             return Action::None;
         };
         let prompt = draft.text.text().trim().to_owned();
-        if draft.sending || prompt.is_empty() || is_running(context.thread) {
+        if draft.sending
+            || draft.choosing
+            || (prompt.is_empty() && draft.files.is_empty())
+            || is_running(context.thread)
+        {
             return Action::None;
         }
-        let Some((model, options)) = context
-            .picker()
-            .and_then(|context| draft.selection.request(context))
-        else {
+        let Some(picker) = context.picker() else {
+            return Action::None;
+        };
+        if draft.selection.permission_error(picker).is_some() {
+            return Action::None;
+        }
+        let Some((model, options)) = draft.selection.request(picker) else {
             return Action::None;
         };
         draft.sending = true;
@@ -258,8 +418,11 @@ impl Composer {
             draft_id: draft.id.clone(),
         };
         let text = prompt.clone();
+        let files = draft.files.clone();
         Action::Task(Task::perform(
-            backend::blocking(move || session.send_to(request, model, text, options, title_model)),
+            backend::blocking(move || {
+                session.send_with_attachments(request, model, text, options, title_model, files)
+            }),
             move |result| Message::Sent {
                 target,
                 prompt,
@@ -294,6 +457,7 @@ impl Composer {
 
     pub(super) fn sync(&mut self, thread: Option<&Thread>) {
         self.approvals.sync(thread);
+        self.questions.sync(thread);
         if let Some(draft) = self
             .active
             .as_ref()

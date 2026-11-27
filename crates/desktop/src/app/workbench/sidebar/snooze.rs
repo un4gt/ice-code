@@ -36,7 +36,7 @@ pub(super) fn presets(now: OffsetDateTime) -> impl Iterator<Item = (&'static str
     .filter_map(move |(label, at)| Some((label, at.filter(|at| *at > now)?)))
 }
 
-pub(super) fn custom(value: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+pub(in crate::app) fn custom(value: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
     let format = format_description::parse_borrowed::<2>(FORMAT).ok()?;
     let date = PrimitiveDateTime::parse(value.trim(), &format).ok()?;
     let offset = UtcOffset::local_offset_at(now).unwrap_or(UtcOffset::UTC);

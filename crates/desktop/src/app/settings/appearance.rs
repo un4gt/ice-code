@@ -1,0 +1,587 @@
+use std::{fmt, io};
+
+use iced::{
+    Center, Element, Fill, Task, border,
+    widget::{Space, column, container, row, text},
+};
+use serde::{Deserialize, Serialize};
+use shadcn_iced::{
+    button::Size as ButtonSize,
+    dialog::dialog,
+    icon::lucide,
+    input::input,
+    scroll_area::scroll_area,
+    select::{Size as SelectSize, select},
+    switch::switch,
+};
+use t3coder_core::{
+    environment::{Appearance, BUILT_IN_THEMES, ThemeFile, ThemePreferences},
+    orchestration::timestamp,
+};
+use uuid::Uuid;
+
+use super::{Action, Message as SettingsMessage, Settings, group, setting};
+use crate::app::{
+    backend::{self, Backend},
+    style::{self, ButtonStyle, Colors},
+};
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum Change {
+    Mode(Appearance),
+    Select(String),
+    Save(String, Box<ThemeFile>),
+    Remove(String),
+}
+
+impl Change {
+    pub(in crate::app) fn apply(self, preferences: &mut ThemePreferences) -> io::Result<()> {
+        let now = timestamp();
+        match self {
+            Self::Mode(appearance) => {
+                preferences.default_appearance = Some(appearance);
+                preferences.default_appearance_set_at = now;
+            }
+            Self::Save(id, theme) => {
+                validate(&id, &theme)?;
+                let mode = preferences.default_appearance.unwrap_or(theme.appearance);
+                preferences.published.insert(id.clone(), *theme);
+                preferences.default_theme = id;
+                preferences.default_theme_set_at = now.clone();
+                preferences.default_appearance = Some(mode);
+                preferences.default_appearance_set_at = now;
+            }
+            Self::Select(id) => {
+                if !BUILT_IN_THEMES.iter().any(|(built_in, _)| *built_in == id)
+                    && !preferences.published.contains_key(&id)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "This theme no longer exists.",
+                    ));
+                }
+                preferences.default_theme = id;
+                preferences.default_theme_set_at = now.clone();
+                preferences.default_appearance =
+                    Some(preferences.default_appearance.unwrap_or(Appearance::System));
+                preferences.default_appearance_set_at = now;
+            }
+            Self::Remove(id) => {
+                preferences.published.remove(&id);
+                if preferences.default_theme == id {
+                    preferences.default_theme = "t3-code".to_owned();
+                    preferences.default_theme_set_at = now;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(in crate::app) struct ThemeDocument {
+    #[serde(default)]
+    id: String,
+    #[serde(flatten)]
+    theme: ThemeFile,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum Message {
+    Change(Change),
+    New,
+    Edit(Box<ThemeDocument>),
+    Import,
+    Imported(Result<Option<Box<ThemeDocument>>, String>),
+    Export(Box<ThemeDocument>),
+    Close,
+    Name(String),
+    Appearance(Appearance),
+    Color(&'static str, String),
+    Advanced(bool),
+    Save,
+    Saved(String, Result<(), String>),
+    ConfirmRemoval(String, String),
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    draft: Option<ThemeDocument>,
+    removing: Option<(String, String)>,
+    mode: Option<Appearance>,
+    advanced: bool,
+    saving: bool,
+}
+
+const ROLES: &[(&str, &str)] = &[
+    ("canvas", "Background"),
+    ("accent", "Accent"),
+    ("sidebar", "Sidebar"),
+    ("surface", "Surface"),
+    ("text", "Text"),
+    ("textMuted", "Secondary text"),
+    ("border", "Border"),
+    ("sidebarRowSelected", "Selected row"),
+    ("error", "Error"),
+];
+
+impl Editor {
+    pub(super) fn is_open(&self) -> bool {
+        self.draft.is_some() || self.removing.is_some()
+    }
+
+    pub(super) fn update(&mut self, value: Message) -> Result<Action, String> {
+        match value {
+            Message::Saved(id, result) => {
+                if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
+                    self.saving = false;
+                    result?;
+                    *self = Self::default();
+                }
+            }
+            _ if self.saving => {}
+            Message::Change(change) => {
+                self.removing = None;
+                return Ok(Action::Theme(change));
+            }
+            Message::New => {
+                self.draft = Some(ThemeDocument {
+                    id: format!("theme-{}", Uuid::new_v4()),
+                    theme: ThemeFile {
+                        version: Some(1),
+                        name: String::new(),
+                        appearance: Appearance::Light,
+                        canvas: None,
+                        accent: None,
+                        colors: Default::default(),
+                        variants: Default::default(),
+                        css: None,
+                    },
+                });
+            }
+            Message::Edit(theme) => {
+                self.mode = None;
+                self.draft = Some(*theme);
+            }
+            Message::Close => *self = Self::default(),
+            Message::ConfirmRemoval(id, name) => self.removing = Some((id, name)),
+            Message::Import => {
+                return Ok(Action::Task(Task::perform(
+                    backend::blocking(|| {
+                        let Some(path) = rfd::FileDialog::new()
+                            .set_title("Add theme")
+                            .add_filter("Theme files", &["json"])
+                            .pick_file()
+                        else {
+                            return Ok(None);
+                        };
+                        let mut document: ThemeDocument = serde_json::from_reader(
+                            io::BufReader::new(std::fs::File::open(path)?),
+                        )?;
+                        if document.id.is_empty() {
+                            document.id = format!("theme-{}", Uuid::new_v4());
+                        }
+                        validate(&document.id, &document.theme)?;
+                        document.id = format!("theme-{}", Uuid::new_v4());
+                        Ok(Some(Box::new(document)))
+                    }),
+                    |result| message(Message::Imported(result)),
+                )));
+            }
+            Message::Imported(result) => {
+                if let Some(document) = result? {
+                    self.mode = None;
+                    self.draft = Some(*document);
+                }
+            }
+            Message::Export(document) => {
+                return Ok(Action::Task(Task::perform(
+                    backend::blocking(move || {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Export theme file")
+                            .add_filter("Theme files", &["json"])
+                            .set_file_name(format!("{}.json", document.id))
+                            .save_file()
+                        {
+                            serde_json::to_writer_pretty(std::fs::File::create(path)?, &document)?;
+                        }
+                        Ok(())
+                    }),
+                    SettingsMessage::OperationFinished,
+                )));
+            }
+            Message::Appearance(mode) => self.mode = Some(mode),
+            Message::Advanced(value) => self.advanced = value,
+            value => {
+                let Some(draft) = &mut self.draft else {
+                    return Ok(Action::None);
+                };
+                match value {
+                    Message::Name(value) => draft.theme.name = value,
+                    Message::Color(role, value) => {
+                        let mode = self.mode.unwrap_or(draft.theme.appearance);
+                        let palette = if mode == draft.theme.appearance {
+                            &mut draft.theme.colors
+                        } else {
+                            draft
+                                .theme
+                                .variants
+                                .entry(mode_name(mode).to_owned())
+                                .or_default()
+                        };
+                        if value.trim().is_empty() {
+                            palette.remove(role);
+                        } else {
+                            palette.insert(role.to_owned(), value);
+                        }
+                    }
+                    Message::Save => {
+                        draft.theme.name = draft.theme.name.trim().to_owned();
+                        validate(&draft.id, &draft.theme).map_err(|error| error.to_string())?;
+                        self.saving = true;
+                        return Ok(Action::SaveTheme(
+                            draft.id.clone(),
+                            Box::new(draft.theme.clone()),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Action::None)
+    }
+
+    pub(super) fn overlay<'a>(
+        &'a self,
+        base: Element<'a, SettingsMessage>,
+        cs: Colors,
+        height: f32,
+    ) -> Element<'a, SettingsMessage> {
+        let close = message(Message::Close);
+        if let Some((id, name)) = &self.removing {
+            return dialog(base, true)
+                .title("Remove theme")
+                .description(format!("Remove “{name}” from the theme library?"))
+                .on_close(close.clone())
+                .footer(
+                    row![
+                        style::control("Cancel", ButtonStyle::Quiet).on_press(close),
+                        style::control("Remove theme", ButtonStyle::Primary)
+                            .on_press(message(Message::Change(Change::Remove(id.clone())))),
+                    ]
+                    .spacing(8),
+                )
+                .into();
+        }
+        let Some(draft) = &self.draft else {
+            return base;
+        };
+        let mode = self.mode.unwrap_or(draft.theme.appearance);
+        let preview = preview(&draft.id, Some(&draft.theme), mode);
+        let mut content = column![
+            preview,
+            input("Theme name", &draft.theme.name)
+                .on_input(|value| message(Message::Name(value)))
+                .width(Fill),
+            row![
+                select(Some(Mode(mode)), |Mode(mode)| message(Message::Appearance(
+                    mode
+                )))
+                .options([Mode(Appearance::Light), Mode(Appearance::Dark)])
+                .width(110)
+                .size(SelectSize::Sm),
+                Space::new().width(Fill),
+                switch(self.advanced)
+                    .label("Advanced colors")
+                    .on_toggle(|value| message(Message::Advanced(value))),
+            ]
+            .align_y(Center)
+            .spacing(10),
+        ]
+        .spacing(10);
+        let palette = if mode == draft.theme.appearance {
+            Some(&draft.theme.colors)
+        } else {
+            draft.theme.variants.get(mode_name(mode))
+        };
+        for &(role, label) in ROLES
+            .iter()
+            .take(if self.advanced { ROLES.len() } else { 2 })
+        {
+            let value = palette
+                .and_then(|colors| colors.get(role))
+                .map_or("", String::as_str);
+            let color = style::parse_color(value).unwrap_or(cs.background);
+            content = content.push(
+                row![
+                    text(label).size(13).width(Fill),
+                    style::surface(Space::new().width(16).height(16), color, 4.0),
+                    input("#rrggbb", value)
+                        .on_input(move |value| message(Message::Color(role, value)))
+                        .width(180),
+                ]
+                .align_y(Center)
+                .spacing(8),
+            );
+        }
+        dialog(base, true)
+            .width(500.0)
+            .title("Theme editor")
+            .on_close(close.clone())
+            .content(container(scroll_area(content)).max_height((height - 130.0).max(100.0)))
+            .footer(
+                row![
+                    style::control("Cancel", ButtonStyle::Quiet)
+                        .on_press_maybe((!self.saving).then_some(close)),
+                    style::control("Save changes", ButtonStyle::Primary)
+                        .on_press_maybe((!self.saving).then(|| message(Message::Save))),
+                ]
+                .spacing(8),
+            )
+            .into()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mode(Appearance);
+
+impl fmt::Display for Mode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self.0 {
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+            Appearance::System => "System",
+        })
+    }
+}
+
+fn mode_name(mode: Appearance) -> &'static str {
+    match mode {
+        Appearance::Light => "light",
+        Appearance::Dark => "dark",
+        Appearance::System => "system",
+    }
+}
+
+fn message(value: Message) -> SettingsMessage {
+    SettingsMessage::Theme(value)
+}
+
+pub(super) fn view<'a>(
+    settings: &'a Settings,
+    backend: &'a Backend,
+    cs: Colors,
+) -> Element<'a, SettingsMessage> {
+    let themes = &backend.workspace.themes;
+    let enabled = backend.session.is_some();
+    let current = themes
+        .selected_appearance()
+        .unwrap_or(match settings.preferences.appearance {
+            style::Appearance::Light => Appearance::Light,
+            _ => Appearance::Dark,
+        });
+    let mut modes = row![].spacing(8);
+    for (mode, icon, label) in [
+        (Appearance::Light, lucide::SUN, "Light"),
+        (Appearance::Dark, lucide::MOON, "Dark"),
+        (Appearance::System, lucide::MONITOR, "System"),
+    ] {
+        let control = style::control_with(
+            row![icon.sized(15), text(label).size(13)]
+                .spacing(7)
+                .align_y(Center),
+            if current == mode {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Quiet
+            },
+        )
+        .width(Fill)
+        .on_press_maybe(enabled.then(|| message(Message::Change(Change::Mode(mode)))));
+        modes = modes.push(control);
+    }
+    let mut library = column![].spacing(10);
+    for chunk in BUILT_IN_THEMES.chunks(3) {
+        let mut cards = row![].spacing(8);
+        for &(id, name) in chunk {
+            let selected =
+                themes.default_theme == id || (themes.default_theme.is_empty() && id == "t3-code");
+            cards = cards.push(
+                style::control_with(
+                    column![
+                        row![
+                            preview(id, None, Appearance::Light),
+                            preview(id, None, Appearance::Dark)
+                        ]
+                        .spacing(3),
+                        text(name).size(13),
+                    ]
+                    .spacing(5)
+                    .width(Fill),
+                    if selected {
+                        ButtonStyle::Selected
+                    } else {
+                        ButtonStyle::Quiet
+                    },
+                )
+                .width(Fill)
+                .on_press_maybe(
+                    enabled.then(|| message(Message::Change(Change::Select(id.to_owned())))),
+                ),
+            );
+        }
+        library = library.push(cards);
+    }
+    for (id, theme) in &themes.published {
+        let document = || {
+            Box::new(ThemeDocument {
+                id: id.clone(),
+                theme: theme.clone(),
+            })
+        };
+        let actions = row![
+            style::control(
+                if themes.default_theme == *id {
+                    "Selected"
+                } else {
+                    "Use theme"
+                },
+                ButtonStyle::Quiet
+            )
+            .size(ButtonSize::Sm)
+            .on_press_maybe(
+                (enabled && themes.default_theme != *id)
+                    .then(|| message(Message::Change(Change::Select(id.clone()))))
+            ),
+            style::icon_button(
+                lucide::PENCIL,
+                "Edit theme",
+                ButtonStyle::Quiet,
+                enabled.then(|| message(Message::Edit(document())))
+            ),
+            style::icon_button(
+                lucide::DOWNLOAD,
+                "Export theme file",
+                ButtonStyle::Quiet,
+                Some(message(Message::Export(document())))
+            ),
+            style::icon_button(
+                lucide::TRASH_2,
+                "Remove theme",
+                ButtonStyle::Quiet,
+                enabled.then(|| message(Message::ConfirmRemoval(id.clone(), theme.name.clone())))
+            ),
+        ]
+        .spacing(5)
+        .align_y(Center);
+        library = library.push(setting(
+            &theme.name,
+            Mode(theme.appearance).to_string(),
+            actions,
+        ));
+    }
+    library = library.push(
+        row![
+            style::control("Create theme", ButtonStyle::Quiet)
+                .size(ButtonSize::Sm)
+                .on_press_maybe(enabled.then(|| message(Message::New))),
+            style::control("Add theme", ButtonStyle::Quiet)
+                .size(ButtonSize::Sm)
+                .on_press_maybe(enabled.then(|| message(Message::Import))),
+        ]
+        .spacing(8),
+    );
+    column![
+        group("Color mode", container(modes).padding(8)),
+        group("Themes", container(library).padding(8)),
+        (!enabled).then(|| text("Waiting for the local environment")
+            .size(13)
+            .color(cs.muted)),
+    ]
+    .spacing(24)
+    .into()
+}
+
+fn preview(
+    id: &str,
+    theme: Option<&ThemeFile>,
+    mode: Appearance,
+) -> Element<'static, SettingsMessage> {
+    let prefs = ThemePreferences {
+        default_theme: id.to_owned(),
+        default_appearance: Some(mode),
+        published: theme
+            .map(|theme| [(id.to_owned(), theme.clone())].into())
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    let (_, colors) = style::Appearance::Light.environment(&prefs, iced::theme::Mode::None);
+    container(
+        row![
+            style::surface(Space::new().width(Fill).height(42), colors.sidebar, 4.0).width(Fill),
+            column![
+                style::surface(Space::new().width(Fill).height(5), colors.muted, 2.0).width(Fill),
+                style::surface(Space::new().width(18).height(5), colors.accent, 2.0),
+            ]
+            .spacing(5)
+            .width(Fill),
+        ]
+        .spacing(6)
+        .padding(6)
+        .align_y(Center),
+    )
+    .width(Fill)
+    .style(move |_| container::Style {
+        background: Some(colors.background.into()),
+        border: border::rounded(6.0).color(colors.selected).width(1),
+        ..Default::default()
+    })
+    .into()
+}
+
+fn validate(id: &str, theme: &ThemeFile) -> io::Result<()> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    if id.is_empty()
+        || id.len() > 48
+        || id.starts_with('-')
+        || matches!(id, "light" | "dark" | "system")
+        || BUILT_IN_THEMES.iter().any(|(built_in, _)| id == *built_in)
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(invalid("Invalid theme ID."));
+    }
+    if theme.name.trim().is_empty() || theme.name.encode_utf16().count() > 48 {
+        return Err(invalid("Enter a theme name of up to 48 characters."));
+    }
+    if theme.version.is_some_and(|version| version != 1)
+        || theme.appearance == Appearance::System
+        || theme
+            .variants
+            .keys()
+            .any(|mode| !matches!(mode.as_str(), "light" | "dark"))
+    {
+        return Err(invalid(
+            "A theme needs version 1 and light or dark palettes.",
+        ));
+    }
+    for value in theme
+        .colors
+        .iter()
+        .chain(theme.variants.values().flat_map(|palette| palette.iter()))
+        .filter_map(|(role, value)| {
+            ROLES
+                .iter()
+                .any(|(supported, _)| role == supported)
+                .then_some(value.as_str())
+        })
+        .chain(theme.canvas.as_deref())
+        .chain(theme.accent.as_deref())
+    {
+        if style::parse_color(value).is_none() {
+            return Err(invalid("Enter a hex or OKLCH theme color."));
+        }
+    }
+    Ok(())
+}

@@ -5,9 +5,10 @@ use std::{
 
 use iced::{
     Center, Element, Fill, Subscription, Task,
-    widget::{Space, column, row, text},
+    widget::{Space, column, container, row, text},
 };
 use shadcn_iced::{
+    button::Size,
     icon::lucide,
     input::input,
     scroll_area::scroll_area,
@@ -15,10 +16,11 @@ use shadcn_iced::{
 };
 use t3coder_core::{
     environment::EnvironmentIdentity,
-    orchestration::{ThreadMutation, Workspace},
+    orchestration::{Project, Thread, ThreadMutation, Workspace},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use super::composer::DraftRow;
 use crate::app::{
     brand,
     settings::ProjectOrder,
@@ -29,8 +31,10 @@ use crate::app::{
 mod dialog;
 mod list;
 mod menu;
-mod snooze;
+pub(in crate::app) mod snooze;
 mod thread_row;
+
+pub(super) use list::draft_heading;
 
 const SEARCH: &str = "sidebar-search";
 
@@ -68,12 +72,17 @@ pub(super) enum Action {
     Project(String),
     Thread(String),
     Settings,
+    ProjectSettings(String),
     Usage,
     ThreadMutation {
         thread_id: String,
         mutation: ThreadMutation,
     },
     NewThreadForProject(String),
+    DiscardDraft {
+        project_id: String,
+        draft_id: String,
+    },
     RegenerateTitle(String),
     InspectBranch(String),
 }
@@ -82,9 +91,13 @@ pub(super) struct View<'a> {
     pub(super) workspace: &'a Workspace,
     pub(super) project: Option<&'a str>,
     pub(super) thread: Option<&'a str>,
+    pub(super) drafts: Vec<DraftRow<'a>>,
     pub(super) group_threads: bool,
     pub(super) project_order: ProjectOrder,
     pub(super) working_section: bool,
+    pub(super) confirm_unpin: bool,
+    pub(super) confirm_archive: bool,
+    pub(super) confirm_delete: bool,
     pub(super) environment: Option<&'a EnvironmentIdentity>,
     pub(super) auto_settle: bool,
     pub(super) branches: &'a BTreeMap<String, Option<String>>,
@@ -100,7 +113,7 @@ pub(super) struct Sidebar {
     snoozed: bool,
     archived: bool,
     filter: Option<String>,
-    menu: Option<String>,
+    menu: Option<(String, menu::Origin)>,
     dialog: Option<dialog::Dialog>,
 }
 
@@ -214,10 +227,76 @@ impl Sidebar {
         Action::Task(Task::none())
     }
 
+    fn menu_is_open(&self, thread_id: &str, origin: menu::Origin) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|(id, opened_from)| id == thread_id && *opened_from == origin)
+    }
+
+    pub(super) fn title_menu<'a>(
+        &self,
+        thread: &Thread,
+        project: &Project,
+        view: &View<'_>,
+        max_chars: usize,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let origin = menu::Origin::Title;
+        let regenerating = view.regenerating.contains(&thread.id);
+        let actions = self.menu_is_open(&thread.id, origin).then(|| {
+            menu::actions(
+                thread,
+                project,
+                view,
+                self.filter.as_deref(),
+                OffsetDateTime::now_utc(),
+            )
+        });
+        let anchor = style::control_with(
+            row![
+                container(
+                    text(if regenerating {
+                        "Regenerating…".to_owned()
+                    } else {
+                        short(&thread.title, max_chars)
+                    })
+                    .size(style::TEXT_SIZE)
+                    .wrapping(text::Wrapping::None)
+                )
+                .max_width(if max_chars <= 10 {
+                    84.0
+                } else if max_chars <= 24 {
+                    168.0
+                } else {
+                    425.0
+                })
+                .clip(true),
+                if regenerating {
+                    lucide::REFRESH_CW
+                } else {
+                    lucide::CHEVRON_DOWN
+                }
+                .sized(12)
+                .color(cs.muted)
+            ]
+            .align_y(Center)
+            .spacing(3),
+            if actions.is_some() {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Plain
+            },
+        )
+        .size(Size::Xs)
+        .padding_x(4.0)
+        .on_press(menu::open(&thread.id, &thread.project_id, origin));
+        menu::dropdown(anchor.into(), &thread.id, actions, origin)
+    }
+
     fn update_menu(&mut self, message: menu::Message) -> Action {
         if !matches!(
             &message,
-            menu::Message::Open { .. } | menu::Message::Close(_)
+            menu::Message::Open { .. } | menu::Message::Close { .. }
         ) {
             self.dismiss();
         }
@@ -225,16 +304,31 @@ impl Sidebar {
             menu::Message::Open {
                 thread_id,
                 project_id,
+                origin,
             } => {
-                self.menu = Some(thread_id);
+                self.menu = Some((thread_id, origin));
                 return Action::InspectBranch(project_id);
             }
-            menu::Message::Close(thread_id) => {
-                if self.menu.as_deref() == Some(thread_id.as_str()) {
+            menu::Message::Close { thread_id, origin } => {
+                if self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|opened| opened == &(thread_id, origin))
+                {
                     self.menu = None;
                 }
             }
             menu::Message::NewThread(id) => return Action::NewThreadForProject(id),
+            menu::Message::ProjectSettings(id) => return Action::ProjectSettings(id),
+            menu::Message::DiscardDraft {
+                project_id,
+                draft_id,
+            } => {
+                return Action::DiscardDraft {
+                    project_id,
+                    draft_id,
+                };
+            }
             menu::Message::Mutate {
                 thread_id,
                 mutation,
@@ -272,7 +366,7 @@ impl Sidebar {
             .push(brand::titlebar_icon())
             .push(
                 text("ice code")
-                    .size(15)
+                    .size(14)
                     .font(shadcn_iced::font::semibold())
                     .color(titlebar::BRAND_TEXT),
             )
@@ -289,12 +383,12 @@ impl Sidebar {
         header.padding([0, 14]).into()
     }
 
-    pub(super) fn view<'a>(&'a self, view: View<'a>, cs: Colors) -> Element<'a, Message> {
+    pub(super) fn view<'a>(&'a self, view: &View<'a>, cs: Colors) -> Element<'a, Message> {
         let now = OffsetDateTime::now_utc();
         let quiet = ButtonStyle::Quiet;
         let open = style::icon_button(
-            lucide::FOLDER_OPEN,
-            "Open workspace",
+            lucide::FOLDER_PLUS,
+            "Add project",
             quiet,
             Some(Message::OpenFolder),
         );
@@ -324,18 +418,22 @@ impl Sidebar {
                 .on_input(Message::Search)
                 .chromeless(true)
                 .padding([6, 4])
-                .text_size(14);
+                .text_size(style::TEXT_SIZE);
             let projects = style::icon_button(
+                lucide::FOLDER,
                 if self.projects {
-                    lucide::FOLDER_OPEN
+                    "Hide projects"
                 } else {
-                    lucide::FOLDER
+                    "Show projects"
                 },
-                "Projects",
-                quiet,
+                if self.projects {
+                    ButtonStyle::Selected
+                } else {
+                    quiet
+                },
                 Some(Message::ToggleProjects),
             );
-            let toolbar = row![search.width(Fill), projects, compose]
+            let toolbar = row![search.width(Fill), projects, open, compose]
                 .padding([4, 8])
                 .spacing(3)
                 .align_y(Center);
@@ -345,7 +443,7 @@ impl Sidebar {
                 .padding([3, 6]);
             column![
                 toolbar,
-                scroll_area(self.list(&view, now, cs).padding([5, 6]))
+                scroll_area(self.list(view, now, cs).padding([5, 6]))
                     .width(Fill)
                     .height(Fill),
                 separator(),

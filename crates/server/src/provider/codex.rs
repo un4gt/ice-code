@@ -10,23 +10,34 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3coder_core::orchestration::{
-    ModelSpeed, PermissionMode, ProviderModel, SideChat, Subagent, TokenUsage,
+    InteractionMode, ModelSpeed, PermissionMode, ProviderModel, SideChat, Subagent, TokenUsage,
 };
 
-use super::{Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus};
+use super::{
+    FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
+};
 
+pub(crate) mod activity;
 mod approval;
 mod connection;
 mod side_chat;
-mod subagents;
+pub(crate) mod subagents;
 
 use connection::{Connection, Event, Notification};
+
+pub(crate) mod command;
+#[cfg(windows)]
+pub(crate) mod process_tree;
 
 /// A connected Codex app-server child process.
 pub struct Codex {
     connection: Connection,
     approvals: approval::Approvals,
+    pending: Option<ProviderEvent>,
     side_chat: Option<side_chat::SideChatSession>,
+    ice_tools: Option<Value>,
+    active_turn: Option<(Turn, bool)>,
+    native_thread: Option<String>,
 }
 
 impl Codex {
@@ -37,7 +48,11 @@ impl Codex {
         Ok(Self {
             connection,
             approvals: approval::Approvals::default(),
+            pending: None,
             side_chat: None,
+            ice_tools: None,
+            active_turn: None,
+            native_thread: None,
         })
     }
 
@@ -55,13 +70,55 @@ impl Codex {
         Ok(Self {
             connection,
             approvals: approval::Approvals::default(),
+            pending: None,
             side_chat: Some(side_chat::SideChatSession::new(workspace, context)),
+            ice_tools: None,
+            active_turn: None,
+            native_thread: None,
         })
     }
 
     /// Close the transport and wait for the child process to exit.
     pub async fn shutdown(self) -> io::Result<()> {
         self.connection.shutdown().await
+    }
+
+    pub(crate) async fn detach_thread(&mut self) -> io::Result<()> {
+        self.connection.check_running()?;
+        self.active_turn = None;
+        self.pending = None;
+        self.approvals = approval::Approvals::default();
+        self.ice_tools = None;
+        let Some(thread_id) = self.native_thread.take() else {
+            return Ok(());
+        };
+        // 0.170 can rebuild a detached idle thread during resume. A subscribed
+        // thread may ignore new MCP config and keep its previous credentials.
+        let reply: Value = self
+            .connection
+            .request("thread/unsubscribe", json!({ "threadId": thread_id }))
+            .await?;
+        match reply["status"].as_str() {
+            Some("notLoaded" | "unsubscribed") => Ok(()),
+            _ => Err(io::Error::other("Codex did not detach the previous thread")),
+        }
+    }
+
+    pub(crate) fn enable_ice_tools(&mut self, endpoint: String, authorization: String) {
+        let mut server = json!({
+            "url": endpoint,
+            "tool_timeout_sec": 65 * 60,
+            "http_headers": { "Authorization": authorization },
+        });
+        let mut direct = server.clone();
+        server["disabled_tools"] = json!(["ice_thread_wait", "delegate_task"]);
+        direct["enabled_tools"] = server["disabled_tools"].clone();
+        direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
+        self.ice_tools = Some(json!({
+            "mcp_optional_startup_grace_ms": 10_000,
+            "mcp_servers.ice-code": server,
+            "mcp_servers.ice-code-direct": direct,
+        }));
     }
 
     pub(crate) async fn catalog(&mut self) -> io::Result<Catalog> {
@@ -99,16 +156,45 @@ impl Codex {
     }
 
     pub(crate) async fn read_subagents(&mut self, native_id: &str) -> io::Result<Vec<Subagent>> {
-        let reply: Value = self
+        let thread = self.read_thread(native_id).await?;
+        Ok(subagents::history(native_id, &thread))
+    }
+
+    pub(crate) async fn fork_thread(
+        &mut self,
+        native: &str,
+        last_turn: &str,
+        cwd: &Path,
+        model: &str,
+    ) -> io::Result<String> {
+        let reply: ThreadResponse = self
             .connection
             .request(
-                "thread/read",
+                "thread/fork",
                 json!({
-                    "threadId": native_id, "includeTurns": true,
+                    "threadId":native,"lastTurnId":last_turn,"cwd":cwd,"model":model,
+                    "excludeTurns":true,"config":self.ice_tools,
                 }),
             )
             .await?;
-        Ok(subagents::history(native_id, &reply["thread"]))
+        Ok(reply.thread.id)
+    }
+
+    pub(crate) async fn read_thread(&mut self, native_id: &str) -> io::Result<Value> {
+        let mut reply: Value = self
+            .connection
+            .request(
+                "thread/read",
+                json!({ "threadId": native_id, "includeTurns": true }),
+            )
+            .await?;
+        if reply["thread"]["id"].as_str() != Some(native_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Codex returned a different thread",
+            ));
+        }
+        Ok(reply["thread"].take())
     }
 }
 
@@ -202,21 +288,26 @@ impl Provider for Codex {
                     json!({ "threadId": thread_id, "excludeTurns": true }),
                 ),
             };
-            if self.side_chat.is_some() {
-                let expected_id = params["threadId"].as_str().map(str::to_owned);
+            let expected_id = params["threadId"].as_str().map(str::to_owned);
+            let id = if self.side_chat.is_some() {
                 side_chat::thread_params(method, &mut params);
                 let reply: Value = self.connection.request(method, params).await?;
-                let id = side_chat::verify_thread(&reply)?;
-                if expected_id.is_some_and(|expected| expected != id) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Codex resumed a different side chat thread",
-                    ));
+                side_chat::verify_thread(&reply)?
+            } else {
+                if let Some(config) = &self.ice_tools {
+                    params["config"] = config.clone();
                 }
-                return Ok(id);
+                let reply: ThreadResponse = self.connection.request(method, params).await?;
+                reply.thread.id
+            };
+            if expected_id.is_some_and(|expected| expected != id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Codex resumed a different thread",
+                ));
             }
-            let reply: ThreadResponse = self.connection.request(method, params).await?;
-            Ok(reply.thread.id)
+            self.native_thread = Some(id.clone());
+            Ok(id)
         })
     }
 
@@ -225,16 +316,59 @@ impl Provider for Codex {
             let mut params = turn_params(&request);
             if let Some(side_chat) = &self.side_chat {
                 side_chat.turn_params(&mut params);
+            } else if self.ice_tools.is_some() {
+                params["additionalContext"] = json!({
+                    "ice_code_tools": {
+                        "kind": "application",
+                        "value": crate::mcp::instructions(),
+                    },
+                });
+                if let Some(instructions) = request.output_instructions {
+                    params["additionalContext"]["ice_code_output"] = json!({
+                        "kind": "application",
+                        "value": instructions,
+                    });
+                }
+                for (id, context) in request.context {
+                    params["additionalContext"][format!("ice_transfer_{id}")] =
+                        json!({"kind":"untrusted","value":context});
+                }
             }
             let reply: TurnResponse = self.connection.request("turn/start", params).await?;
             let turn = Turn {
                 thread_id: request.thread_id.to_owned(),
                 turn_id: reply.turn.id,
             };
+            self.active_turn = Some((
+                turn.clone(),
+                request.options.permissions == Some(PermissionMode::FullAccess),
+            ));
             if let Some(side_chat) = &mut self.side_chat {
                 side_chat.turn = Some(turn.clone());
             }
             Ok(turn)
+        })
+    }
+
+    fn steer_turn<'a>(
+        &'a mut self,
+        turn: &'a Turn,
+        message_id: &'a str,
+        text: &'a str,
+        files: &'a [FileInput],
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let _: Value = self
+                .connection
+                .request(
+                    "turn/steer",
+                    json!({
+                        "threadId": turn.thread_id, "expectedTurnId": turn.turn_id,
+                        "clientUserMessageId": message_id, "input": message_inputs(text, files),
+                    }),
+                )
+                .await?;
+            Ok(())
         })
     }
 
@@ -263,17 +397,87 @@ impl Provider for Codex {
                     "Side chat cannot approve actions",
                 ));
             }
-            let decision = self.approvals.decision(id, approved)?;
+            let response = self.approvals.decision(id, approved)?;
+            self.connection.respond(id, response).await
+        })
+    }
+
+    fn answer_questions<'a>(
+        &'a mut self,
+        id: &'a RequestId,
+        answers: Value,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
             self.connection
-                .respond(id, json!({ "decision": decision }))
+                .respond(id, json!({ "answers": answers }))
                 .await
         })
     }
 
     fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>> {
         Box::pin(async move {
+            if let Some(event) = self.pending.take() {
+                return Ok(event);
+            }
             loop {
                 match self.connection.next_event().await? {
+                    Event::Request(request) if request.method == "item/tool/requestUserInput" => {
+                        let turn = self
+                            .active_turn
+                            .as_ref()
+                            .map(|(turn, _)| turn)
+                            .filter(|turn| {
+                                request.params["threadId"] == turn.thread_id
+                                    && request.params["turnId"] == turn.turn_id
+                            });
+                        if let Some(turn) = turn
+                            && self.side_chat.is_none()
+                            && let Some(questions) = request.params["questions"].as_array()
+                            && !questions.is_empty()
+                        {
+                            let questions = questions.iter().enumerate().map(|(index, question)| {
+                                json!({
+                                    "id":question["id"].as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned)
+                                        .unwrap_or_else(|| format!("question-{}",index+1)),
+                                    "header":question["header"].as_str().filter(|header| !header.trim().is_empty()).unwrap_or("Question"),
+                                    "question":question["question"].as_str().unwrap_or("Choose an answer."),
+                                    "options":question["options"].as_array().cloned().unwrap_or_default(),
+                                    "allowCustomAnswer":question["isOther"].as_bool().unwrap_or(false),
+                                    "isSecret":question["isSecret"].as_bool().unwrap_or(false),
+                                })
+                            }).collect();
+                            return Ok(ProviderEvent::Questions {
+                                turn: turn.clone(),
+                                id: request.id,
+                                questions,
+                            });
+                        }
+                        self.connection
+                            .respond(&request.id, json!({"answers":{}}))
+                            .await?;
+                    }
+                    Event::Request(request)
+                        if request.method == "mcpServer/elicitation/request" =>
+                    {
+                        let current = self.active_turn.as_ref().filter(|(turn, _)| {
+                            request.params["threadId"] == turn.thread_id
+                                && request.params["turnId"]
+                                    .as_str()
+                                    .is_none_or(|id| id == turn.turn_id)
+                        });
+                        let acceptance = current.and_then(|(turn, full_access)| {
+                            approval::mcp_acceptance(&request.params)
+                                .map(|response| (turn, *full_access, response))
+                        });
+                        let response = match acceptance {
+                            Some((turn, false, response)) if self.side_chat.is_none() => {
+                                return Ok(self.approvals.mcp_request(&request, turn, response));
+                            }
+                            Some((_, true, response)) if self.side_chat.is_none() => response,
+                            _ => json!({ "action": "cancel" }),
+                        };
+                        self.connection.respond(&request.id, response).await?;
+                    }
                     Event::Request(request) if request.method == "item/tool/call" => {
                         let side_chat = self
                             .side_chat
@@ -287,6 +491,15 @@ impl Provider for Codex {
                         if let Some(event) = self.approvals.observe(&notification)? {
                             return Ok(event);
                         }
+                        if matches!(
+                            notification.method.as_str(),
+                            "item/started" | "item/completed"
+                        ) && let Some(event) = subagents::event(&notification.params)
+                        {
+                            self.pending =
+                                activity::event(&notification.method, &notification.params);
+                            return Ok(event);
+                        }
                         if let Some(event) = provider_event(notification)? {
                             return Ok(event);
                         }
@@ -297,19 +510,55 @@ impl Provider for Codex {
     }
 }
 
+fn message_inputs(text: &str, files: &[FileInput]) -> Vec<Value> {
+    let mut text = text.to_owned();
+    let mut input = Vec::new();
+    let documents = files.iter().filter(|file| !file.image).collect::<Vec<_>>();
+    if !documents.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Attached local files (read these as needed):");
+        for file in documents {
+            text.push_str("\n- ");
+            text.push_str(&json!(file.path).to_string());
+        }
+    }
+    if !text.is_empty() || files.is_empty() {
+        input.push(json!({ "type": "text", "text": text }));
+    }
+    input.extend(
+        files
+            .iter()
+            .filter(|file| file.image)
+            .map(|file| json!({ "type": "localImage", "path": file.path })),
+    );
+    input
+}
+
 fn turn_params(request: &TurnRequest<'_>) -> Value {
     let mut params = json!({
         "threadId": request.thread_id,
-        "input": [{ "type": "text", "text": request.text }],
+        "input": message_inputs(request.text, request.files),
     });
     if let Some(model) = request.model {
         params["model"] = json!(model);
+        if request.options.interaction_mode == InteractionMode::Plan {
+            params["collaborationMode"] = json!({
+                "mode": "plan",
+                "settings": {"model":model,"reasoning_effort":request.options.reasoning_effort,
+                    "developer_instructions":null},
+            });
+        }
     }
     if let Some(workspace) = request.workspace {
         params["cwd"] = json!(workspace);
     }
     if let Some(effort) = &request.options.reasoning_effort {
         params["effort"] = json!(effort);
+    }
+    if let Some(cwd) = request.workspace {
+        params["cwd"] = json!(cwd);
     }
     if let Some(speed) = request.options.speed {
         let tier = match speed {
@@ -331,7 +580,18 @@ fn turn_params(request: &TurnRequest<'_>) -> Value {
         Some(PermissionMode::AutoAcceptEdits) => ("on-request", "user", workspace_write()),
         Some(PermissionMode::Auto) => ("on-request", "auto_review", workspace_write()),
         Some(PermissionMode::FullAccess) => {
-            ("never", "user", json!({ "type": "dangerFullAccess" }))
+            params["approvalPolicy"] = json!({
+                "granular": {
+                    "mcp_elicitations": true,
+                    "request_permissions": false,
+                    "rules": false,
+                    "sandbox_approval": false,
+                    "skill_approval": false,
+                }
+            });
+            params["approvalsReviewer"] = json!("user");
+            params["sandboxPolicy"] = json!({ "type": "dangerFullAccess" });
+            return params;
         }
         None if request.workspace.is_some() => {
             params["approvalPolicy"] = json!("never");
@@ -370,9 +630,6 @@ fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent
                 text: message.item.text,
             }
         }
-        "item/started" | "item/completed" => {
-            return Ok(subagents::event(&notification.params));
-        }
         "thread/tokenUsage/updated" => {
             let update: UsageUpdate = serde_json::from_value(notification.params)?;
             ProviderEvent::Usage {
@@ -407,7 +664,7 @@ fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent
                 status,
             }
         }
-        _ => return Ok(None),
+        method => return Ok(activity::event(method, &notification.params)),
     };
     Ok(Some(event))
 }
@@ -516,7 +773,7 @@ mod tests {
             ),
             (
                 Some(PermissionMode::FullAccess),
-                "never",
+                "granular",
                 json!("user"),
                 "dangerFullAccess",
             ),
@@ -526,13 +783,27 @@ mod tests {
                 ..Default::default()
             };
             let params = turn_params(&TurnRequest {
+                context: &[],
+                output_instructions: None,
+                files: &[],
                 thread_id: "resumed-thread",
                 text: "hello",
                 model: None,
                 workspace: Some(cwd),
                 options: &options,
             });
-            assert_eq!(params["approvalPolicy"], approval);
+            if approval == "granular" {
+                assert_eq!(
+                    params["approvalPolicy"]["granular"]["mcp_elicitations"],
+                    true
+                );
+                assert_eq!(
+                    params["approvalPolicy"]["granular"]["sandbox_approval"],
+                    false
+                );
+            } else {
+                assert_eq!(params["approvalPolicy"], approval);
+            }
             assert_eq!(params["approvalsReviewer"], reviewer);
             assert_eq!(params["sandboxPolicy"]["type"], sandbox);
             if sandbox == "workspaceWrite" {

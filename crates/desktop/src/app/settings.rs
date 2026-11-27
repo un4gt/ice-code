@@ -5,60 +5,215 @@ use std::{
 };
 
 use iced::{
-    Center, Element, Fill,
-    widget::{Space, column, container, row, text},
+    Center, Element, Fill, Padding, Size, Task,
+    widget::{Space, column, container, row, text, text_editor},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     breadcrumb::breadcrumb,
+    button::Size as ButtonSize,
     card::{Size as CardSize, card},
+    dialog,
     field::{Orientation, field},
     icon::lucide,
+    input::input,
     kbd::kbd,
+    primitive::{Layer, layer::Animation},
     scroll_area::scroll_area,
     select::{Size as SelectSize, select},
     separator::separator,
-    sidebar::{item, sidebar, unlabeled_group},
     switch::switch,
 };
-use t3coder_core::orchestration::ModelSelection;
-use t3coder_server::local::ProviderCatalog;
+use t3coder_core::{
+    config::ConfigFile,
+    environment::{BackgroundProfile, Preferences as EnvironmentPreferences, WritingStyleMode},
+    orchestration::{ModelSelection, Project, ThreadMutation},
+};
+use uuid::Uuid;
 
 use super::{
+    backend::Backend,
     style::{self, Appearance, ButtonStyle, Colors},
-    windows::Shortcut,
-    workbench::SavedPanel,
+    usage,
+    windows::KeyPress,
+    workbench::{self, SavedPanel},
 };
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) mod appearance;
+pub(super) mod keybindings;
+mod models;
+mod navigation;
+mod panels;
+pub(super) mod providers;
+pub(super) mod scheduled;
+pub(super) mod threads;
+pub(super) mod typography;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub appearance: Appearance,
+    pub in_app_notifications: bool,
     pub show_details: bool,
     pub show_timestamps: bool,
+    pub time_format: TimeFormat,
     pub group_threads: bool,
     pub project_order: ProjectOrder,
     pub working_section: bool,
+    pub confirm_unpin: bool,
+    pub confirm_archive: bool,
+    pub confirm_delete: bool,
     pub auto_settle_threads: bool,
-    pub send_with_enter: bool,
+    #[serde(alias = "send_with_enter", deserialize_with = "read_send_shortcut")]
+    pub send_shortcut: SendShortcut,
+    pub chat_width: ChatWidth,
+    pub diff_layout: DiffLayout,
+    pub typography: typography::Typography,
+    pub pull_requests_in_app: bool,
 }
 
 impl Preferences {
     const DEFAULTS: Self = Self {
         appearance: Appearance::Light,
+        in_app_notifications: false,
         show_details: true,
         show_timestamps: false,
+        time_format: TimeFormat::TwentyFourHour,
         group_threads: false,
         project_order: ProjectOrder::RecentActivity,
         working_section: true,
+        confirm_unpin: false,
+        confirm_archive: false,
+        confirm_delete: true,
         auto_settle_threads: true,
-        send_with_enter: true,
+        send_shortcut: SendShortcut::Enter,
+        chat_width: ChatWidth::Comfortable,
+        diff_layout: DiffLayout::Unified,
+        typography: typography::Typography::DEFAULTS,
+        pull_requests_in_app: true,
     };
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self::DEFAULTS
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::app) enum TimeFormat {
+    TwelveHour,
+    TwentyFourHour,
+}
+
+impl TimeFormat {
+    pub(in crate::app) fn clock(self, date: time::OffsetDateTime) -> String {
+        let hour = date.hour();
+        let minute = date.minute();
+        match self {
+            Self::TwelveHour => {
+                let suffix = if hour >= 12 { "PM" } else { "AM" };
+                let hour = if hour.is_multiple_of(12) {
+                    12
+                } else {
+                    hour % 12
+                };
+                format!("{hour}:{minute:02} {suffix}")
+            }
+            Self::TwentyFourHour => format!("{hour:02}:{minute:02}"),
+        }
+    }
+}
+
+impl std::fmt::Display for TimeFormat {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::TwelveHour => "12-hour",
+            Self::TwentyFourHour => "24-hour",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::app) enum SendShortcut {
+    Enter,
+    ModEnterMultiline,
+    ModEnter,
+}
+
+impl SendShortcut {
+    pub(in crate::app) fn key(self, prompt: &str) -> &'static str {
+        match self {
+            Self::ModEnter => "Ctrl+Enter",
+            Self::ModEnterMultiline if prompt.contains(['\r', '\n']) => "Ctrl+Enter",
+            _ => "Enter",
+        }
+    }
+
+    pub(in crate::app) fn sends(self, prompt: &str, control: bool) -> bool {
+        control || self.key(prompt) == "Enter"
+    }
+}
+
+impl std::fmt::Display for SendShortcut {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Enter => "Enter",
+            Self::ModEnterMultiline => "Ctrl+Enter for multiline prompts",
+            Self::ModEnter => "Ctrl+Enter always",
+        })
+    }
+}
+
+fn read_send_shortcut<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SendShortcut, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Shortcut(SendShortcut),
+        SendWithEnter(bool),
+    }
+    Ok(match Stored::deserialize(deserializer)? {
+        Stored::Shortcut(shortcut) => shortcut,
+        Stored::SendWithEnter(true) => SendShortcut::Enter,
+        Stored::SendWithEnter(false) => SendShortcut::ModEnter,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::app) enum ChatWidth {
+    Comfortable,
+    Wide,
+    Full,
+}
+
+impl std::fmt::Display for ChatWidth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Comfortable => "Comfortable",
+            Self::Wide => "Wide",
+            Self::Full => "Full width",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::app) enum DiffLayout {
+    Unified,
+    Split,
+}
+
+impl std::fmt::Display for DiffLayout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Unified => "Unified",
+            Self::Split => "Split",
+        })
     }
 }
 
@@ -82,8 +237,26 @@ pub(super) enum Page {
     #[default]
     General,
     Appearance,
+    Chat,
+    Diffs,
     Keybindings,
+    Voice,
+    Snapshots,
     Providers,
+    Threads,
+    Browser,
+    Devices,
+    ScheduledTasks,
+    Projects,
+    SourceControl,
+    Worktrees,
+    Environments,
+    Access,
+    Maintenance,
+    Labs,
+    About,
+    Licenses,
+    Archive,
 }
 
 impl Page {
@@ -91,8 +264,26 @@ impl Page {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
+            Self::Chat => "Chat",
+            Self::Diffs => "Diffs & pull requests",
             Self::Keybindings => "Keybindings",
+            Self::Voice => "Voice",
+            Self::Snapshots => "SnapShots",
             Self::Providers => "Providers",
+            Self::Threads => "Threads",
+            Self::Browser => "Browser",
+            Self::Devices => "Devices",
+            Self::ScheduledTasks => "Scheduled tasks",
+            Self::Projects => "Projects",
+            Self::SourceControl => "Source control & issues",
+            Self::Worktrees => "Worktrees",
+            Self::Environments => "Environments",
+            Self::Access => "Sharing & access",
+            Self::Maintenance => "Maintenance",
+            Self::Labs => "Labs",
+            Self::About => "About",
+            Self::Licenses => "Open source licenses",
+            Self::Archive => "Archive",
         }
     }
 }
@@ -100,44 +291,195 @@ impl Page {
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     Page(Page),
+    Search(String),
+    RecordBinding(Option<&'static str>),
+    ChangeBinding(&'static str, Option<String>),
+    ResetBindings,
+    SubmitSearch,
+    Reveal(Page, &'static str),
+    SelectProject(Box<Project>),
+    OpenThread(String),
+    OpenPath(PathBuf),
+    ArchiveQuery(String),
+    RestoreThread(String),
+    DeleteThread(String),
+    CancelDelete,
+    ConfirmDelete,
+    EnableTask(Uuid, bool),
+    RunTask(Uuid),
+    ChooseWorktreeDirectory,
+    WorktreeDirectoryChosen(Result<Option<PathBuf>, String>),
+    Scheduled(scheduled::Message),
+    OperationFinished(Result<(), String>),
+    Environment(EnvironmentChange),
+    EditWriting(String),
+    Writing(text_editor::Action),
+    SaveWriting,
+    CancelWriting,
+    DiffLayout(DiffLayout),
+    PullRequestsInApp(bool),
     ShowDetails(bool),
+    InAppNotifications(bool),
     ShowTimestamps(bool),
+    TimeFormat(TimeFormat),
     GroupThreads(bool),
     ProjectOrder(ProjectOrder),
     WorkingSection(bool),
+    ConfirmUnpin(bool),
+    ConfirmArchive(bool),
+    ConfirmDeleteEnabled(bool),
     AutoSettleThreads(bool),
-    SendWithEnter(bool),
-    Appearance(Appearance),
+    SendShortcut(SendShortcut),
+    ChatWidth(ChatWidth),
+    Theme(appearance::Message),
+    ChatFont(typography::TextFont),
+    ChatFontSize(u8),
+    InputFont(typography::TextFont),
+    InputFontSize(u8),
+    WrapCode(bool),
+    ThreadScope(Option<String>),
+    ThreadDefaults(threads::Change),
     TitleModel(Option<String>),
+    ReviewGuides(bool),
     RestoreDefaults,
     RefreshProviders,
+    Provider(providers::Message),
+    ProjectName(String),
+    SaveProjectName,
+    ProjectNameSaved {
+        request: Uuid,
+        result: Result<String, String>,
+    },
     Close,
+    Dismiss,
 }
 
 pub(super) enum Action {
     None,
+    Task(Task<Message>),
+    OpenThread(String),
+    OpenPath(PathBuf),
+    MutateThread(String, ThreadMutation),
+    EnableTask(Uuid, bool),
+    RunTask(Uuid),
+    SaveTask(
+        Option<Uuid>,
+        Uuid,
+        Box<t3coder_core::orchestration::ScheduledTaskSettings>,
+    ),
+    DeleteTask(Uuid),
+    Theme(appearance::Change),
+    SaveTheme(String, Box<t3coder_core::environment::ThemeFile>),
+    ThreadDefaults(threads::Change),
+    Environment(EnvironmentChange),
     RefreshProviders,
-    Close,
+    ConfigureProvider(providers::Draft),
+    ReviewGuides(bool),
+    RenameProject {
+        id: String,
+        title: String,
+        request: Uuid,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum EnvironmentChange {
+    StartWorktreeFromRemote(bool),
+    WorktreeDirectory(Option<PathBuf>),
+    ProviderUpdateChecks(bool),
+    BackgroundProfile(BackgroundProfile),
+    WritingStyle(WritingStyleMode),
+    WritingInstructions(String),
+    FollowTemplates(bool),
+}
+
+impl EnvironmentChange {
+    pub(super) fn apply(self, preferences: &mut EnvironmentPreferences) {
+        match self {
+            Self::StartWorktreeFromRemote(value) => {
+                preferences.new_worktrees_start_from_origin = value
+            }
+            Self::WorktreeDirectory(path) => preferences.worktree_directory = path,
+            Self::ProviderUpdateChecks(value) => preferences.enable_provider_update_checks = value,
+            Self::BackgroundProfile(profile) => preferences.background_activity.profile = profile,
+            Self::WritingStyle(mode) => preferences.source_control_writing_style.mode = mode,
+            Self::WritingInstructions(instructions) => {
+                preferences.source_control_writing_style.custom_instructions = instructions;
+            }
+            Self::FollowTemplates(enabled) => {
+                preferences
+                    .source_control_writing_style
+                    .follow_change_request_templates = enabled;
+            }
+        }
+    }
 }
 
 pub(super) struct Settings {
     pub preferences: Preferences,
+    pub system_theme: iced::theme::Mode,
     pub favorite_models: Vec<ModelSelection>,
     pub title_model: Option<String>,
-    right_panel_tabs: Vec<SavedPanel>,
+    pub keybindings: keybindings::Keybindings,
+    state: SavedState,
     page: Page,
-    file: PathBuf,
+    query: String,
+    archive_query: String,
+    recording_binding: Option<&'static str>,
+    delete_thread: Option<String>,
+    provider_editor: providers::Editor,
+    scheduled: scheduled::State,
+    theme_editor: appearance::Editor,
+    thread_scope: Option<String>,
+    writing_draft: Option<text_editor::Content>,
+    open: bool,
+    project: Option<ProjectSettings>,
+    config: ConfigFile,
+    state_file: PathBuf,
     error: Option<String>,
+}
+
+struct ProjectSettings {
+    id: String,
+    workspace: PathBuf,
+    saved_name: String,
+    name: String,
+    saving: Option<Uuid>,
+    error: Option<String>,
+}
+
+impl ProjectSettings {
+    fn can_save(&self) -> bool {
+        let name = self.name.trim();
+        self.saving.is_none() && !name.is_empty() && name != self.saved_name
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct DeviceSettings {
+    #[serde(flatten)]
+    preferences: Preferences,
+    favorite_models: Vec<ModelSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_model: Option<String>,
+    keybindings: keybindings::Keybindings,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct SavedState {
+    right_panel_tabs: Vec<SavedPanel>,
+    usage: usage::Preferences,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct SavedSettings {
+struct LegacySettings {
     #[serde(flatten)]
-    preferences: Preferences,
-    favorite_models: Vec<ModelSelection>,
-    title_model: Option<String>,
-    right_panel_tabs: Vec<SavedPanel>,
+    device: DeviceSettings,
+    #[serde(flatten)]
+    state: SavedState,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -153,147 +495,556 @@ impl std::fmt::Display for TitleModelOption {
 }
 
 impl Settings {
-    pub(super) fn load(userdata: &Path) -> Self {
-        let file = userdata.join("desktop-settings.json");
-        let result = File::open(&file)
-            .and_then(|file| serde_json::from_reader(file).map_err(io::Error::from));
-        let (saved, error) = match result {
-            Ok(saved) => (saved, None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (SavedSettings::default(), None)
-            }
-            Err(error) => (
-                SavedSettings::default(),
-                Some(format!("Could not read desktop settings: {error}")),
-            ),
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn show(&mut self, project: Option<&Project>) {
+        self.open = true;
+        self.query.clear();
+        self.delete_thread = None;
+        self.recording_binding = None;
+        self.select_project(project);
+        if self.project.is_some() {
+            self.page = Page::Projects;
+        }
+    }
+
+    fn select_project(&mut self, project: Option<&Project>) {
+        self.project = project.map(|project| ProjectSettings {
+            id: project.id.clone(),
+            workspace: project.root.clone(),
+            saved_name: project.title.clone(),
+            name: project.title.clone(),
+            saving: None,
+            error: None,
+        });
+    }
+
+    pub(super) fn set_error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    pub(super) fn key_press(&mut self, press: &KeyPress) -> Action {
+        use iced::keyboard::{Key, key::Named};
+        if press.repeat {
+            return Action::None;
+        }
+        if let Some(command) = self.recording_binding {
+            let Some(chord) = keybindings::chord(&press.key, press.modifiers) else {
+                return Action::None;
+            };
+            return self.update(Message::ChangeBinding(command, Some(chord)));
+        }
+        let find = press.modifiers.command()
+            && !press.modifiers.alt()
+            && !press.modifiers.shift()
+            && press.key.as_ref() == Key::Character("f");
+        let slash = !press.captured
+            && press.modifiers.is_empty()
+            && press.key.as_ref() == Key::Character("/");
+        if find || slash {
+            return Action::Task(iced::widget::operation::focus(navigation::SEARCH));
+        }
+        if !press.captured && press.key.as_ref() == Key::Named(Named::Escape) {
+            return self.dismiss();
+        }
+        Action::None
+    }
+
+    pub(super) fn dismiss(&mut self) -> Action {
+        if self.recording_binding.is_some() {
+            return self.update(Message::RecordBinding(None));
+        }
+        if self.delete_thread.is_some() {
+            return self.update(Message::CancelDelete);
+        }
+        if self.page == Page::ScheduledTasks && self.scheduled.dismiss() {
+            return self.update(Message::Scheduled(scheduled::Message::Close));
+        }
+        if self.page == Page::Appearance && self.theme_editor.is_open() {
+            return self.update(Message::Theme(appearance::Message::Close));
+        }
+        if !self.query.is_empty() {
+            return self.update(Message::Search(String::new()));
+        }
+        self.update(Message::Close)
+    }
+
+    pub(super) fn load(userdata: &Path, config: ConfigFile) -> Self {
+        let state_file = userdata.join("desktop-state.json");
+        let mut error = None;
+        let mut device = config.read_section("desktop").unwrap_or_else(|cause| {
+            error = Some(format!(
+                "Could not read {}: {cause}",
+                config.path().display()
+            ));
+            None
+        });
+        let state = read_json(&state_file).unwrap_or_else(|cause| {
+            error.get_or_insert_with(|| format!("Could not read desktop state: {cause}"));
+            None
+        });
+        let legacy = if device.is_none() || state.is_none() {
+            read_json::<LegacySettings>(&userdata.join("desktop-settings.json"))
+                .unwrap_or_else(|cause| {
+                    error.get_or_insert_with(|| {
+                        format!("Could not import desktop settings: {cause}")
+                    });
+                    None
+                })
+                .unwrap_or_default()
+        } else {
+            LegacySettings::default()
         };
+        if device.is_none() && error.is_none() {
+            device = config
+                .update_section("desktop", legacy.device.clone(), |_| Ok(()))
+                .map(|(device, ())| Some(device))
+                .unwrap_or_else(|cause| {
+                    error = Some(format!(
+                        "Could not write {}: {cause}",
+                        config.path().display()
+                    ));
+                    None
+                });
+        }
+        let saved = device.unwrap_or(legacy.device);
         Self {
             preferences: saved.preferences,
+            system_theme: iced::theme::Mode::None,
             favorite_models: saved.favorite_models,
             title_model: saved.title_model,
-            right_panel_tabs: saved.right_panel_tabs,
+            keybindings: saved.keybindings,
+            state: state.unwrap_or(legacy.state),
             page: Page::General,
-            file,
+            query: String::new(),
+            archive_query: String::new(),
+            recording_binding: None,
+            delete_thread: None,
+            provider_editor: providers::Editor::default(),
+            scheduled: scheduled::State::default(),
+            theme_editor: appearance::Editor::default(),
+            thread_scope: None,
+            writing_draft: None,
+            open: false,
+            project: None,
+            config,
+            state_file,
             error,
         }
     }
 
+    pub(super) fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_for_test(userdata: &Path) -> Self {
+        Self::load(userdata, ConfigFile::new(userdata.join("config.toml")))
+    }
+
     pub(super) fn toggle_favorite(&mut self, model: ModelSelection) -> io::Result<()> {
-        let mut favorites = self.favorite_models.clone();
-        if let Some(index) = favorites.iter().position(|favorite| favorite == &model) {
-            favorites.remove(index);
-        } else {
-            favorites.push(model);
-        }
-        self.save_with_favorites(&favorites)?;
-        self.favorite_models = favorites;
-        Ok(())
+        self.edit_device(|device| {
+            let favorites = &mut device.favorite_models;
+            if let Some(index) = favorites.iter().position(|favorite| favorite == &model) {
+                favorites.remove(index);
+            } else {
+                favorites.push(model);
+            }
+        })
     }
 
     pub(super) fn right_panel_tabs(&self) -> Vec<SavedPanel> {
-        self.right_panel_tabs.clone()
+        self.state.right_panel_tabs.clone()
+    }
+
+    pub(super) fn usage_preferences(&self) -> &usage::Preferences {
+        &self.state.usage
+    }
+
+    pub(super) fn save_usage_preferences(&mut self, preferences: &usage::Preferences) {
+        if &self.state.usage != preferences {
+            let mut state = self.state.clone();
+            state.usage = preferences.clone();
+            if let Err(error) = self.save_state(state) {
+                self.set_error(format!("Could not save usage preferences: {error}"));
+            }
+        }
     }
 
     pub(super) fn save_right_panel_tabs(&mut self, tabs: Vec<SavedPanel>) -> io::Result<()> {
-        if self.right_panel_tabs != tabs {
-            self.right_panel_tabs = tabs;
-            self.save()?;
+        if self.state.right_panel_tabs != tabs {
+            let mut state = self.state.clone();
+            state.right_panel_tabs = tabs;
+            self.save_state(state)?;
         }
         Ok(())
     }
 
     pub(super) fn update(&mut self, message: Message) -> Action {
         match message {
-            Message::Close => return Action::Close,
-            Message::RefreshProviders => return Action::RefreshProviders,
+            Message::Dismiss => self.dismiss(),
+            Message::Close => {
+                self.open = false;
+                self.delete_thread = None;
+                self.recording_binding = None;
+                Action::None
+            }
+            Message::RefreshProviders => Action::RefreshProviders,
+            Message::Provider(message) => self.update_provider(message),
+            Message::ReviewGuides(enabled) => Action::ReviewGuides(enabled),
             Message::Page(page) => {
                 self.page = page;
-                return Action::None;
+                self.query.clear();
+                self.delete_thread = None;
+                self.recording_binding = None;
+                Action::Task(navigation::scroll_to_top())
             }
-            Message::ShowDetails(show) => self.preferences.show_details = show,
-            Message::ShowTimestamps(show) => self.preferences.show_timestamps = show,
-            Message::GroupThreads(grouped) => self.preferences.group_threads = grouped,
-            Message::ProjectOrder(order) => self.preferences.project_order = order,
-            Message::WorkingSection(show) => self.preferences.working_section = show,
-            Message::AutoSettleThreads(enabled) => self.preferences.auto_settle_threads = enabled,
-            Message::SendWithEnter(enabled) => self.preferences.send_with_enter = enabled,
-            Message::Appearance(appearance) => self.preferences.appearance = appearance,
-            Message::TitleModel(model) => self.title_model = model,
-            Message::RestoreDefaults => {
-                self.preferences = Preferences::DEFAULTS;
-                self.title_model = None;
+            Message::Search(query) => {
+                self.query = query;
+                Action::None
             }
+            Message::RecordBinding(command) => {
+                self.recording_binding = command;
+                Action::None
+            }
+            Message::ChangeBinding(command, value) => {
+                if let Some(chord) = &value
+                    && !chord.is_empty()
+                    && let Some(existing) = self.keybindings.conflict(command, chord)
+                {
+                    self.set_error(format!("{chord} is already assigned to {existing}"));
+                    return Action::None;
+                }
+                self.recording_binding = None;
+                self.change(|device| {
+                    if let Some(value) = value {
+                        device.keybindings.0.insert(command.to_owned(), value);
+                    } else {
+                        device.keybindings.0.remove(command);
+                    }
+                })
+            }
+            Message::ResetBindings => {
+                self.recording_binding = None;
+                self.change(|device| device.keybindings.0.clear())
+            }
+            Message::SubmitSearch => {
+                if let Some(result) = navigation::search(&self.query).next() {
+                    self.page = result.page;
+                    self.query.clear();
+                    Action::Task(navigation::reveal(result.title))
+                } else {
+                    Action::None
+                }
+            }
+            Message::Reveal(page, title) => {
+                self.page = page;
+                self.query.clear();
+                Action::Task(navigation::reveal(title))
+            }
+            Message::SelectProject(project) => {
+                self.select_project(Some(&project));
+                Action::None
+            }
+            Message::OpenThread(thread) => {
+                self.open = false;
+                Action::OpenThread(thread)
+            }
+            Message::OpenPath(path) => Action::OpenPath(path),
+            Message::ArchiveQuery(query) => {
+                self.archive_query = query;
+                self.delete_thread = None;
+                Action::None
+            }
+            Message::RestoreThread(thread) => {
+                Action::MutateThread(thread, ThreadMutation::Archive(false))
+            }
+            Message::DeleteThread(thread) => {
+                if !self.preferences.confirm_delete {
+                    return Action::MutateThread(thread, ThreadMutation::Delete);
+                }
+                self.delete_thread = Some(thread);
+                Action::None
+            }
+            Message::CancelDelete => {
+                self.delete_thread = None;
+                Action::None
+            }
+            Message::ConfirmDelete => self.delete_thread.take().map_or(Action::None, |thread| {
+                Action::MutateThread(thread, ThreadMutation::Delete)
+            }),
+            Message::EnableTask(id, enabled) => Action::EnableTask(id, enabled),
+            Message::RunTask(id) => Action::RunTask(id),
+            Message::ChooseWorktreeDirectory => Action::Task(Task::perform(
+                super::backend::blocking(|| {
+                    Ok(rfd::FileDialog::new()
+                        .set_title("Worktree location")
+                        .pick_folder())
+                }),
+                Message::WorktreeDirectoryChosen,
+            )),
+            Message::WorktreeDirectoryChosen(Ok(Some(path))) => {
+                Action::Environment(EnvironmentChange::WorktreeDirectory(Some(path)))
+            }
+            Message::WorktreeDirectoryChosen(Ok(None)) => Action::None,
+            Message::WorktreeDirectoryChosen(Err(error)) => {
+                self.set_error(error);
+                Action::None
+            }
+            Message::Scheduled(message) => match self.scheduled.update(message) {
+                Ok(action) => action,
+                Err(error) => {
+                    self.set_error(error);
+                    Action::None
+                }
+            },
+            Message::Environment(change) => Action::Environment(change),
+            Message::EditWriting(value) => {
+                self.writing_draft = Some(text_editor::Content::with_text(&value));
+                Action::None
+            }
+            Message::Writing(action) => {
+                if let Some(draft) = &mut self.writing_draft {
+                    draft.perform(action);
+                }
+                Action::None
+            }
+            Message::SaveWriting => self.writing_draft.as_ref().map_or(Action::None, |draft| {
+                Action::Environment(EnvironmentChange::WritingInstructions(
+                    draft.text().trim().to_owned(),
+                ))
+            }),
+            Message::CancelWriting => {
+                self.writing_draft = None;
+                Action::None
+            }
+            Message::ThreadScope(scope) => {
+                self.thread_scope = scope;
+                Action::None
+            }
+            Message::ThreadDefaults(change) => Action::ThreadDefaults(change),
+            Message::OperationFinished(result) => {
+                if let Err(error) = result {
+                    self.set_error(error);
+                }
+                Action::None
+            }
+            Message::ProjectName(name) => {
+                if let Some(project) = &mut self.project {
+                    project.name = name;
+                    project.error = None;
+                }
+                Action::None
+            }
+            Message::SaveProjectName => {
+                if let Some(project) = &mut self.project
+                    && project.can_save()
+                {
+                    let request = Uuid::new_v4();
+                    project.saving = Some(request);
+                    return Action::RenameProject {
+                        id: project.id.clone(),
+                        title: project.name.trim().to_owned(),
+                        request,
+                    };
+                }
+                Action::None
+            }
+            Message::ProjectNameSaved { request, result } => {
+                if let Some(project) = &mut self.project
+                    && project.saving == Some(request)
+                {
+                    project.saving = None;
+                    match result {
+                        Ok(name) => {
+                            project.saved_name = name.clone();
+                            project.name = name;
+                        }
+                        Err(error) => project.error = Some(error),
+                    }
+                }
+                Action::None
+            }
+            Message::ShowDetails(show) => {
+                self.change(|device| device.preferences.show_details = show)
+            }
+            Message::InAppNotifications(enabled) => {
+                self.change(|device| device.preferences.in_app_notifications = enabled)
+            }
+            Message::ShowTimestamps(show) => {
+                self.change(|device| device.preferences.show_timestamps = show)
+            }
+            Message::TimeFormat(format) => {
+                self.change(|device| device.preferences.time_format = format)
+            }
+            Message::GroupThreads(grouped) => {
+                self.change(|device| device.preferences.group_threads = grouped)
+            }
+            Message::ProjectOrder(order) => {
+                self.change(|device| device.preferences.project_order = order)
+            }
+            Message::WorkingSection(show) => {
+                self.change(|device| device.preferences.working_section = show)
+            }
+            Message::ConfirmUnpin(enabled) => {
+                self.change(|device| device.preferences.confirm_unpin = enabled)
+            }
+            Message::ConfirmArchive(enabled) => {
+                self.change(|device| device.preferences.confirm_archive = enabled)
+            }
+            Message::ConfirmDeleteEnabled(enabled) => {
+                self.change(|device| device.preferences.confirm_delete = enabled)
+            }
+            Message::AutoSettleThreads(enabled) => {
+                self.change(|device| device.preferences.auto_settle_threads = enabled)
+            }
+            Message::SendShortcut(shortcut) => {
+                self.change(|device| device.preferences.send_shortcut = shortcut)
+            }
+            Message::ChatWidth(width) => {
+                self.change(|device| device.preferences.chat_width = width)
+            }
+            Message::DiffLayout(layout) => {
+                self.change(|device| device.preferences.diff_layout = layout)
+            }
+            Message::PullRequestsInApp(enabled) => {
+                self.change(|device| device.preferences.pull_requests_in_app = enabled)
+            }
+            Message::Theme(message) => match self.theme_editor.update(message) {
+                Ok(action) => action,
+                Err(error) => {
+                    self.set_error(error);
+                    Action::None
+                }
+            },
+            Message::ChatFont(font) => {
+                self.change(|device| device.preferences.typography.chat_font = font)
+            }
+            Message::ChatFontSize(size) => {
+                self.change(|device| device.preferences.typography.chat_size = size)
+            }
+            Message::InputFont(font) => {
+                self.change(|device| device.preferences.typography.input_font = font)
+            }
+            Message::InputFontSize(size) => {
+                self.change(|device| device.preferences.typography.input_size = size)
+            }
+            Message::WrapCode(wrap) => {
+                self.change(|device| device.preferences.typography.wrap_code = wrap)
+            }
+            Message::TitleModel(model) => self.change(|device| device.title_model = model),
+            Message::RestoreDefaults => self.change(|device| {
+                device.preferences = Preferences::DEFAULTS;
+                device.title_model = None;
+                device.keybindings.0.clear();
+            }),
         }
-        self.error = self
-            .save()
-            .err()
-            .map(|error| format!("Could not save desktop settings: {error}"));
+    }
+
+    fn change(&mut self, edit: impl FnOnce(&mut DeviceSettings)) -> Action {
+        if let Err(error) = self.edit_device(edit) {
+            self.set_error(format!("Could not save desktop settings: {error}"));
+        }
         Action::None
     }
 
-    fn save(&self) -> io::Result<()> {
-        self.save_with_favorites(&self.favorite_models)
-    }
-
-    fn save_with_favorites(&self, favorites: &[ModelSelection]) -> io::Result<()> {
-        #[derive(Serialize)]
-        struct State<'a> {
-            #[serde(flatten)]
-            preferences: Preferences,
-            favorite_models: &'a [ModelSelection],
-            #[serde(skip_serializing_if = "Option::is_none")]
-            title_model: Option<&'a str>,
-            #[serde(skip_serializing_if = "<[SavedPanel]>::is_empty")]
-            right_panel_tabs: &'a [SavedPanel],
-        }
-
-        let directory = self.file.parent().expect("settings directory");
-        std::fs::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(
-            file.as_file_mut(),
-            &State {
-                preferences: self.preferences,
-                favorite_models: favorites,
-                title_model: self.title_model.as_deref(),
-                right_panel_tabs: &self.right_panel_tabs,
-            },
-        )?;
-        file.as_file().sync_all()?;
-        file.persist(&self.file).map_err(|error| error.error)?;
+    fn edit_device(&mut self, edit: impl FnOnce(&mut DeviceSettings)) -> io::Result<()> {
+        let initial = DeviceSettings {
+            preferences: self.preferences,
+            favorite_models: self.favorite_models.clone(),
+            title_model: self.title_model.clone(),
+            keybindings: self.keybindings.clone(),
+        };
+        let (device, ()) = self.config.update_section("desktop", initial, |device| {
+            edit(device);
+            Ok(())
+        })?;
+        self.preferences = device.preferences;
+        self.favorite_models = device.favorite_models;
+        self.title_model = device.title_model;
+        self.keybindings = device.keybindings;
         Ok(())
     }
 
-    pub(super) fn view<'a>(
+    fn save_state(&mut self, state: SavedState) -> io::Result<()> {
+        let directory = self.state_file.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a desktop state directory",
+            )
+        })?;
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer_pretty(file.as_file_mut(), &state)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.state_file)
+            .map_err(|error| error.error)?;
+        self.state = state;
+        Ok(())
+    }
+
+    pub(super) fn overlay<'a>(
         &'a self,
-        providers: Option<&'a ProviderCatalog>,
+        base: Element<'a, workbench::Message>,
+        viewport: Size,
+        backend: &'a Backend,
         cs: Colors,
-    ) -> Element<'a, Message> {
-        let mut pages = unlabeled_group();
-        for page in [
-            Page::General,
-            Page::Appearance,
-            Page::Keybindings,
-            Page::Providers,
-        ] {
-            pages = pages.item(
-                item(page.name())
-                    .active(page == self.page)
-                    .on_press(Message::Page(page)),
-            );
-        }
-        let nav = sidebar()
-            .header(container(text("Settings").size(19)).padding(8))
-            .group(pages)
-            .width(208.0);
+    ) -> Element<'a, workbench::Message> {
+        let padding = Padding::from([28, 24]);
+        let panel: Element<'a, Message> = if self.open {
+            let width = (viewport.width - padding.left - padding.right).clamp(1.0, 1280.0);
+            let height = (viewport.height - padding.top - padding.bottom).clamp(1.0, 960.0);
+            container(self.view(backend, cs, height))
+                .width(width)
+                .height(height)
+                .style(move |theme| iced::widget::container::Style {
+                    background: Some(cs.background.into()),
+                    border: iced::border::rounded(16.0)
+                        .color(shadcn_iced::tokens(theme).palette.border)
+                        .width(1),
+                    ..Default::default()
+                })
+                .into()
+        } else {
+            Space::new().into()
+        };
+        Layer::new(base, panel.map(workbench::Message::Settings), self.open)
+            .animation(Animation::None)
+            .padding(padding)
+            .backdrop_with(dialog::backdrop)
+            .on_dismiss(workbench::Message::Settings(Message::Dismiss))
+            .into()
+    }
+
+    fn view<'a>(&'a self, backend: &'a Backend, cs: Colors, height: f32) -> Element<'a, Message> {
+        let providers = backend.providers.as_ref();
+        let nav = navigation::sidebar(self.page, &self.query, cs);
         let header = row![
             breadcrumb()
                 .separator(lucide::SLASH)
                 .item(text("Settings").size(14).color(cs.muted))
                 .page(self.page.name()),
             Space::new().width(Fill),
-            style::control("Restore defaults", ButtonStyle::Quiet)
-                .on_press(Message::RestoreDefaults),
+            (self.page == Page::General).then(|| {
+                style::control_with(
+                    row![
+                        lucide::ROTATE_CCW.sized(13),
+                        text("Restore device defaults").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                    ButtonStyle::Quiet,
+                )
+                .size(ButtonSize::Sm)
+                .on_press_maybe(
+                    (self.preferences != Preferences::DEFAULTS
+                        || self.title_model.is_some()
+                        || !self.keybindings.0.is_empty())
+                    .then_some(Message::RestoreDefaults),
+                )
+            }),
             style::icon_button(
                 lucide::X,
                 "Close Settings",
@@ -303,14 +1054,20 @@ impl Settings {
         ]
         .spacing(9)
         .align_y(Center)
-        .padding([10, 22]);
+        .padding([10, 16]);
         let mut body = column![].spacing(24).width(Fill);
-        if let Some(error) = &self.error {
-            body = body.push(text(error).size(14).color(cs.danger));
-        }
         match self.page {
             Page::General => {
                 body = body
+                    .push(group(
+                        "Notifications",
+                        setting(
+                            "In-app notifications",
+                            "Show a notification when an agent finishes a turn.",
+                            switch(self.preferences.in_app_notifications)
+                                .on_toggle(Message::InAppNotifications),
+                        ),
+                    ))
                     .push(group(
                         "Sidebar",
                         column![
@@ -339,57 +1096,57 @@ impl Settings {
                             ),
                             separator(),
                             setting(
-                                "Automatically settle threads",
-                                "Settle threads after 7 days without activity. Enabled by default.",
-                                switch(self.preferences.auto_settle_threads)
-                                    .on_toggle(Message::AutoSettleThreads),
-                            ),
-                        ],
-                    ))
-                    .push(group(
-                        "Conversation",
-                        column![
-                            setting(
-                                "Workspace details",
-                                "Show the directory and model beside the conversation.",
-                                switch(self.preferences.show_details)
-                                    .on_toggle(Message::ShowDetails),
-                            ),
-                            separator(),
-                            setting(
-                                "Message timestamps",
-                                "Show the time beside messages in the conversation.",
+                                "User message timestamps",
+                                "Show the time beside messages you send.",
                                 switch(self.preferences.show_timestamps)
                                     .on_toggle(Message::ShowTimestamps),
                             ),
                             separator(),
                             setting(
-                                "Send with Enter",
-                                "Use Shift+Enter for a new line. Ctrl+Enter always sends.",
-                                switch(self.preferences.send_with_enter)
-                                    .on_toggle(Message::SendWithEnter),
+                                "Time format",
+                                "Choose how timestamps appear in conversations.",
+                                select(Some(self.preferences.time_format), Message::TimeFormat)
+                                    .options([TimeFormat::TwelveHour, TimeFormat::TwentyFourHour])
+                                    .size(SelectSize::Sm)
+                                    .width(146),
+                            ),
+                        ],
+                    ))
+                    .push(group(
+                        "Confirmations",
+                        column![
+                            setting(
+                                "Unpin confirmation",
+                                "Ask before removing a thread from Pinned.",
+                                switch(self.preferences.confirm_unpin)
+                                    .on_toggle(Message::ConfirmUnpin)
+                            ),
+                            separator(),
+                            setting(
+                                "Archive confirmation",
+                                "Ask before archiving a thread.",
+                                switch(self.preferences.confirm_archive)
+                                    .on_toggle(Message::ConfirmArchive)
+                            ),
+                            separator(),
+                            setting(
+                                "Delete confirmation",
+                                "Ask before permanently deleting a thread.",
+                                switch(self.preferences.confirm_delete)
+                                    .on_toggle(Message::ConfirmDeleteEnabled)
                             ),
                         ],
                     ));
             }
             Page::Keybindings => {
+                body = body.push(keybindings::view(self));
                 let shortcuts = [
-                    ("Search threads", "Ctrl+F"),
-                    ("New thread", "Ctrl+N"),
-                    ("Open workspace", "Ctrl+O"),
-                    ("Settings", "Ctrl+,"),
-                    ("Usage", "Ctrl+Shift+U"),
-                    ("Model picker", Shortcut::MODEL_PICKER_LABEL),
+                    ("Usage metrics", "C / T / L"),
+                    ("Usage period", "Ctrl+Shift+1–4"),
                     ("Select model in picker", "Ctrl+1–9"),
-                    ("Go back", "Alt+Left"),
-                    ("Go forward", "Alt+Right"),
                     (
                         "Send prompt",
-                        if self.preferences.send_with_enter {
-                            "Enter"
-                        } else {
-                            "Ctrl+Enter"
-                        },
+                        self.preferences.send_shortcut.key("First line"),
                     ),
                     ("New line", "Shift+Enter"),
                 ];
@@ -400,38 +1157,61 @@ impl Settings {
                         .into()
                 }))
                 .spacing(1);
-                body = body.push(group("Desktop shortcuts", shortcuts));
+                body = body.push(group("Context shortcuts", shortcuts));
             }
             Page::Appearance => {
+                body = body
+                    .push(appearance::view(self, backend, cs))
+                    .push(group(
+                        "Interface",
+                        column![
+                            setting(
+                                "Chat width",
+                                "Set the width of messages and the composer.",
+                                select(Some(self.preferences.chat_width), Message::ChatWidth)
+                                    .options([
+                                        ChatWidth::Comfortable,
+                                        ChatWidth::Wide,
+                                        ChatWidth::Full
+                                    ])
+                                    .size(SelectSize::Sm)
+                                    .width(146),
+                            ),
+                            separator(),
+                            setting(
+                                "Thread details",
+                                "Show the workspace and model beside the conversation.",
+                                switch(self.preferences.show_details)
+                                    .on_toggle(Message::ShowDetails),
+                            ),
+                        ],
+                    ))
+                    .push(typography::view(self.preferences.typography));
+            }
+            Page::Chat => {
                 body = body.push(group(
-                    "Colors",
+                    "Composer",
                     setting(
-                        "Theme",
-                        "Set the colors of this desktop window.",
-                        select(Some(self.preferences.appearance), Message::Appearance)
-                            .options(Appearance::ALL)
+                        "Send shortcut",
+                        "Choose the shortcut for single-line and multiline prompts.",
+                        select(Some(self.preferences.send_shortcut), Message::SendShortcut)
+                            .options([
+                                SendShortcut::Enter,
+                                SendShortcut::ModEnterMultiline,
+                                SendShortcut::ModEnter,
+                            ])
                             .size(SelectSize::Sm)
-                            .width(146)
-                            .align_item_with_trigger(false),
+                            .width(229),
                     ),
                 ));
             }
             Page::Providers => {
-                let status = match providers {
-                    Some(catalog) if catalog.available => {
-                        format!("Ready · {} models", catalog.models.len())
-                    }
-                    Some(catalog) => catalog
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Checking Codex…".into()),
-                    None => "Waiting for the local service".into(),
-                };
+                body = body.push(providers::list(&self.provider_editor, backend, cs));
                 let mut title_models = vec![TitleModelOption {
                     slug: None,
                     label: "Follow thread model".into(),
                 }];
-                if let Some(catalog) = providers {
+                if let Some(catalog) = providers.and_then(|catalogs| catalogs.get("codex")) {
                     title_models.extend(catalog.models.iter().map(|model| TitleModelOption {
                         slug: Some(model.slug.clone()),
                         label: model.name.clone(),
@@ -448,48 +1228,180 @@ impl Settings {
                         })
                     });
                 body = body.push(group(
-                    "Codex",
-                    column![
-                        setting(
-                            "Status",
-                            status,
-                            style::control("Refresh", ButtonStyle::Quiet)
-                                .disabled(providers.is_none())
-                                .on_press(Message::RefreshProviders),
-                        ),
-                        separator(),
-                        setting(
-                            "Thread title model",
-                            "Choose the model Codex uses to generate thread titles.",
-                            select(selected, |option: TitleModelOption| {
-                                Message::TitleModel(option.slug)
-                            })
-                            .options(title_models)
-                            .size(SelectSize::Sm)
-                            .width(220)
-                            .align_item_with_trigger(false),
-                        ),
-                    ],
+                    "Text generators",
+                    setting(
+                        "Thread title model",
+                        "Choose the model Codex uses to generate thread titles.",
+                        select(selected, |option: TitleModelOption| {
+                            Message::TitleModel(option.slug)
+                        })
+                        .options(title_models)
+                        .size(SelectSize::Sm)
+                        .width(220)
+                        .align_item_with_trigger(false),
+                    ),
                 ));
+            }
+            Page::Projects => {
+                body = body.push(panels::projects(backend, cs));
+                if let Some(project) = &self.project {
+                    let save = project.can_save().then_some(Message::SaveProjectName);
+                    let name = input("Project name", &project.name).width(Fill);
+                    let name = if project.saving.is_some() {
+                        name
+                    } else {
+                        name.on_input(Message::ProjectName)
+                    };
+                    let name = if let Some(save) = &save {
+                        name.on_submit(save.clone())
+                    } else {
+                        name
+                    };
+                    body = body.push(group(
+                        "Project details",
+                        column![
+                            container(
+                                column![
+                                    text("Name").size(13),
+                                    row![
+                                        name,
+                                        style::control("Save", ButtonStyle::Primary)
+                                            .size(ButtonSize::Sm)
+                                            .on_press_maybe(save),
+                                    ]
+                                    .spacing(8)
+                                    .align_y(Center),
+                                    project
+                                        .error
+                                        .as_ref()
+                                        .map(|error| text(error).size(13).color(cs.danger)),
+                                ]
+                                .spacing(8)
+                            )
+                            .padding([12, 10]),
+                            separator(),
+                            container(
+                                column![
+                                    text("Workspace").size(13),
+                                    text(project.workspace.to_string_lossy())
+                                        .size(12)
+                                        .color(cs.muted),
+                                ]
+                                .spacing(6)
+                            )
+                            .padding([12, 10]),
+                        ],
+                    ));
+                }
+            }
+            Page::Threads => {
+                body = body.push(threads::view(self, backend));
+            }
+            Page::SourceControl => {
+                body = body.push(panels::source_control(self, backend)).push(group(
+                    "Pull requests",
+                    setting(
+                        "Review guides (beta)",
+                        "Use the selected project or thread model to write pull request guides.",
+                        switch(backend.workspace.review_guides_enabled)
+                            .disabled(backend.session.is_none())
+                            .on_toggle(Message::ReviewGuides),
+                    ),
+                ));
+            }
+            Page::Voice | Page::Snapshots | Page::Devices => {
+                body = body.push(panels::placeholder(self.page, cs));
+            }
+            Page::ScheduledTasks => {
+                body = body.push(self.scheduled.view(backend, cs));
+            }
+            page => {
+                body = body.push(panels::view(page, self, backend, cs));
             }
         }
         let content = container(container(body).max_width(845).padding([28, 28])).center_x(Fill);
-        row![
+        let view = row![
             nav,
-            column![header, separator(), scroll_area(content).height(Fill)].width(Fill)
+            column![
+                header,
+                separator(),
+                scroll_area(content).id(navigation::CONTENT).height(Fill)
+            ]
+            .width(Fill)
         ]
-        .into()
+        .into();
+        match self.page {
+            Page::ScheduledTasks => self.scheduled.overlay(view, backend, cs, height),
+            Page::Appearance => self.theme_editor.overlay(view, cs, height),
+            _ => view,
+        }
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match File::open(path) {
+        Ok(file) => serde_json::from_reader(file)
+            .map(Some)
+            .map_err(io::Error::from),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
 fn group<'a>(title: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    card()
+    let card = card()
         .title(title)
         .size(CardSize::Sm)
         .content(content)
         .content_padding([0, 6])
+        .width(Fill);
+    container(card)
+        .id(navigation::row_id(title))
         .width(Fill)
         .into()
+}
+
+fn diff_layout_select(layout: DiffLayout) -> Element<'static, Message> {
+    select(Some(layout), Message::DiffLayout)
+        .options([DiffLayout::Unified, DiffLayout::Split])
+        .width(146)
+        .size(SelectSize::Sm)
+        .into()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProfileOption(BackgroundProfile);
+
+impl std::fmt::Display for ProfileOption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self.0 {
+            BackgroundProfile::Balanced => "Balanced",
+            BackgroundProfile::Performance => "Performance",
+            BackgroundProfile::BatterySaver => "Battery saver",
+        })
+    }
+}
+
+fn background_profile_select(backend: &Backend) -> Element<'static, Message> {
+    let current = backend
+        .workspace
+        .environment_preferences
+        .background_activity
+        .profile;
+    select(Some(ProfileOption(current)), |ProfileOption(profile)| {
+        Message::Environment(EnvironmentChange::BackgroundProfile(profile))
+    })
+    .options(
+        [
+            BackgroundProfile::Balanced,
+            BackgroundProfile::Performance,
+            BackgroundProfile::BatterySaver,
+        ]
+        .map(ProfileOption),
+    )
+    .width(146)
+    .size(SelectSize::Sm)
+    .into()
 }
 
 fn setting<'a>(
@@ -502,6 +1414,7 @@ fn setting<'a>(
             .description(description)
             .orientation(Orientation::Responsive),
     )
+    .id(navigation::row_id(title))
     .padding([12, 10])
     .width(Fill)
     .into()
@@ -521,26 +1434,41 @@ mod tests {
                 "favorite_models": [{"instanceId":"codex","model":"favorite"}]
             }"#,
         )?;
-        let mut settings = Settings::load(directory.path());
+        let mut settings = Settings::load_for_test(directory.path());
         assert!(settings.error.is_none());
-        assert!(!settings.preferences.send_with_enter);
+        assert_eq!(settings.preferences.send_shortcut, SendShortcut::ModEnter);
         assert!(settings.preferences.auto_settle_threads);
         assert!(settings.title_model.is_none());
+        assert_eq!(settings.usage_preferences(), &usage::Preferences::default());
 
         settings.update(Message::TitleModel(Some("title-model".into())));
         settings.update(Message::AutoSettleThreads(false));
+        settings.update(Message::TimeFormat(TimeFormat::TwelveHour));
+        settings.update(Message::ChatFontSize(16));
+        settings.update(Message::ConfirmArchive(true));
+        let mut usage = usage::Usage::default();
+        let _ = usage.update(usage::Message::Metric(usage::Metric::Tokens));
+        let _ = usage.update(usage::Message::Period(usage::Period::Week));
+        let _ = usage.update(usage::Message::Provider(None));
+        settings.save_usage_preferences(usage.preferences());
         settings.toggle_favorite(ModelSelection {
             instance_id: "codex".into(),
             model: "another-favorite".into(),
         })?;
 
-        let saved = Settings::load(directory.path());
+        let saved = Settings::load_for_test(directory.path());
         assert!(saved.error.is_none());
-        assert!(!saved.preferences.send_with_enter);
+        assert_eq!(saved.preferences.send_shortcut, SendShortcut::ModEnter);
         assert!(!saved.preferences.auto_settle_threads);
+        assert_eq!(saved.preferences.time_format, TimeFormat::TwelveHour);
+        assert_eq!(saved.preferences.typography.chat_size, 16);
+        assert!(saved.preferences.confirm_archive);
         assert_eq!(saved.title_model.as_deref(), Some("title-model"));
+        assert_eq!(saved.usage_preferences(), usage.preferences());
         assert_eq!(saved.favorite_models, settings.favorite_models);
         assert_eq!(saved.favorite_models[0].model, "favorite");
+        assert!(directory.path().join("config.toml").is_file());
+        assert!(directory.path().join("desktop-settings.json").is_file());
         Ok(())
     }
 }

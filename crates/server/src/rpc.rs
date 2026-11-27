@@ -157,6 +157,10 @@ pub(super) async fn upgrade(
     actix_web::rt::spawn(async move {
         let mut subscriptions = HashMap::new();
         let mut changes = state.orchestration.subscribe();
+        let mut settings = state
+            .orchestration
+            .read(|workspace| workspace.settings_revision)
+            .ok();
         let mut catalog = state.orchestration.catalog.subscribe();
         let mut terminal_events = state.orchestration.terminals.events();
         let mut terminal_metadata = state.orchestration.terminals.metadata();
@@ -168,6 +172,17 @@ pub(super) async fn upgrade(
                 _ = &mut expiry => break,
                 Ok(()) = changes.changed() => {
                     if !push_changes(&mut session, &state, &subscriptions, false).await { return; }
+                    let next=state.orchestration.read(|workspace|workspace.settings_revision).ok();
+                    if settings!=next {
+                        settings=next;
+                        for (id,subscription) in &subscriptions {
+                            if matches!(subscription,Subscription::Config)
+                                && let Ok(update)=snapshot(&state,subscription)
+                                && !send(&mut session,&state,chunk(id.clone(),[update])).await {
+                                return;
+                            }
+                        }
+                    }
                     continue;
                 }
                 Ok(()) = catalog.changed() => {
@@ -236,7 +251,36 @@ enum Subscription {
 fn config(state: &ServerState) -> Value {
     let mut config = state.config.clone();
     config["providers"] = projection::providers(&state.orchestration.catalog.borrow());
+    if let Ok((settings, themes)) = environment_config(state) {
+        config["settings"] = settings;
+        config["environmentThemes"] = themes;
+        config["environment"]["capabilities"]["environmentThemes"] = json!(true);
+    }
     config
+}
+
+fn environment_config(state: &ServerState) -> io::Result<(Value, Value)> {
+    state.orchestration.read(|workspace| {
+        let theme = &workspace.themes;
+        let mut settings = json!(workspace.environment_preferences);
+        settings["reviewGuidesEnabled"] = json!(workspace.review_guides_enabled);
+        settings["defaultTheme"] = json!(theme.default_theme);
+        settings["defaultThemeSetAt"] = json!(theme.default_theme_set_at);
+        settings["defaultAppearance"] = theme
+            .default_appearance
+            .map_or(json!(""), |appearance| json!(appearance));
+        settings["defaultAppearanceSetAt"] = json!(theme.default_appearance_set_at);
+        let published = theme
+            .published
+            .iter()
+            .map(|(id, theme)| {
+                let mut theme = json!(theme);
+                theme["id"] = json!(id);
+                theme
+            })
+            .collect::<Vec<_>>();
+        (settings, json!(published))
+    })
 }
 
 fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Value> {
@@ -351,9 +395,9 @@ async fn reply(
             let result = match tag.as_str() {
                 "server.probe" => Ok(json!({})),
                 "server.getConfig" => Ok(config(state)),
-                "server.getSettings" => Ok(state.config["settings"].clone()),
+                "server.getSettings" => environment_config(state).map(|(settings,_)|settings),
                 "server.refreshProviders" => {
-                    state.orchestration.refresh_catalog().await;
+                    state.orchestration.reload_catalog().await;
                     let providers = projection::providers(&state.orchestration.catalog.borrow());
                     Ok(json!({ "providers": providers }))
                 }
@@ -367,6 +411,10 @@ async fn reply(
                 "projects.mutate" => commands::project(state, payload).await,
                 "orchestration.launchThread" => commands::launch(state, payload),
                 "orchestration.dispatchCommand" => commands::dispatch(state, payload),
+                "secrets.answerRequest" => serde_json::from_value::<crate::mcp::secrets::Answer>(payload)
+                    .map_err(|_| commands::missing("Secret request answer"))
+                    .and_then(|answer| answer.apply(&state.orchestration))
+                    .map(|()| Value::Null),
                 "orchestration.getThreadProjection" => payload["threadId"]
                     .as_str()
                     .ok_or_else(|| commands::missing("Thread ID"))

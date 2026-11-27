@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const sidecar = process.env.ICE_CLAUDE_TEST_SIDECAR ?? fileURLToPath(new URL("../sidecar/sidecar.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("./cli.mjs", import.meta.url));
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWAQAAAAASUVORK5CYII=";
+
+async function workspace(t) {
+  const cwd = await mkdtemp(join(tmpdir(), "Ice Claude 测试 "));
+  const override = join(cwd, "模拟 Claude.mjs");
+  const clients = [];
+  t.after(async () => {
+    const closed = await Promise.allSettled(clients.map((client) => client.close()));
+    await rm(cwd, { recursive: true, force: true });
+    for (const result of closed) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  });
+  await copyFile(cli, override);
+  return {
+    cwd,
+    connect() {
+      const host = client(cwd, override);
+      clients.push(host);
+      return host;
+    },
+  };
+}
+
+function client(cwd, override) {
+  const child = spawn(process.execPath, [sidecar], {
+    cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (data) => { stderr = (stderr + data).slice(-8_192); });
+  const exited = once(child, "close");
+  const frames = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  return {
+    cwd,
+    override,
+    async close() {
+      child.stdin.end();
+      if (await Promise.race([exited, delay(2_000, false, { ref: false })]) === false) {
+        child.kill("SIGKILL");
+        await exited;
+        assert.fail(`Sidecar did not shut down: ${stderr}`);
+      }
+    },
+    send(type, fields = {}) {
+      child.stdin.write(JSON.stringify({ v: 1, type, ...fields }) + "\n");
+    },
+    async next() {
+      let timer;
+      try {
+        const { done, value } = await Promise.race([
+          frames.next(),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`No frame: ${stderr}`)), 5_000); }),
+        ]);
+        assert.equal(done, false, stderr);
+        return JSON.parse(value);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
+
+async function boot(host, isProbe) {
+  host.send("boot", { probe: isProbe, claude_path: host.override, cwd: host.cwd });
+  assert.deepEqual(await host.next(), {
+    v: 1, type: "hello", sdk_version: "0.3.321", cli_version: "2.1.321",
+  });
+}
+
+function start(host, session_id, text, fields = {}) {
+  const turn_id = randomUUID();
+  host.send("start", {
+    turn_id, session_id, text, files: [], permissions: "supervised",
+    resume: false, model: "sonnet", effort: "xhigh", ...fields,
+  });
+  return turn_id;
+}
+
+async function finish(host, turn, status) {
+  const events = [];
+  while (true) {
+    const event = await host.next();
+    assert.equal(event.type, "event", JSON.stringify(event));
+    assert.equal(event.turn_id, turn);
+    if (event.event === "finished") {
+      assert.equal(event.status, status, JSON.stringify(events.concat(event)));
+      return events;
+    }
+    events.push(event);
+  }
+}
+
+const jsonFile = async (cwd, name) => JSON.parse(await readFile(join(cwd, name), "utf8"));
+
+test("probes the SDK without delivering a prompt and reports missing local auth", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, true);
+  const frame = await host.next();
+  assert.equal(frame.type, "models");
+  assert.deepEqual(frame.models[0].supportedEffortLevels, ["high", "xhigh"]);
+  const args = await jsonFile(cwd, "fixture-initialize.json");
+  assert.ok(args.includes("--no-session-persistence"));
+  assert.ok(args.includes("--strict-mcp-config"));
+  await assert.rejects(readFile(join(cwd, "fixture-prompt.json")), { code: "ENOENT" });
+
+  await writeFile(join(cwd, "unauthenticated"), "");
+  const second = connect();
+  await boot(second, true);
+  assert.equal((await second.next()).kind, "auth");
+});
+
+test("streams attachments and maps SDK approvals, answers, interrupt and resume", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const picture = join(cwd, "图像.png");
+  const file = join(cwd, "报告 文本.txt");
+  await writeFile(picture, Buffer.from(png, "base64"));
+  await writeFile(file, "ordinary file");
+  const host = connect();
+  await boot(host, false);
+
+  const session = randomUUID();
+  const first = start(host, session, "image", { files: [{ path: picture, image: true }, { path: file, image: false }] });
+  await finish(host, first, "completed");
+  const prompt = await jsonFile(cwd, "fixture-prompt.json");
+  assert.equal(prompt.uuid, first);
+  assert.deepEqual(prompt.message.content[0], {
+    type: "image", source: { type: "base64", media_type: "image/png", data: png },
+  });
+  assert.ok(prompt.message.content[1].text.includes(JSON.stringify(file)));
+  const args = await jsonFile(cwd, "fixture-initialize.json");
+  assert.ok(args.includes("--model=sonnet"));
+  assert.ok(args.includes("--effort=xhigh"));
+  assert.ok(args.includes("--permission-mode=default"));
+  assert.ok(!args.includes("--allow-dangerously-skip-permissions"));
+  const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+  assert.ok(settings.permissions.ask.includes("Bash"));
+  assert.ok(settings.permissions.ask.includes("Write"));
+
+  const resumed = start(host, session, "interact", { resume: true });
+  assert.equal((await host.next()).event, "session");
+  const approval = await host.next();
+  const question = await host.next();
+  assert.equal(approval.event, "approval");
+  assert.equal(question.event, "questions");
+  host.send("respond", { turn_id: resumed, id: question.id, approved: true, answers: { "0": { answers: ["A", "B"] } } });
+  host.send("respond", { turn_id: resumed, id: approval.id, approved: false });
+  await finish(host, resumed, "completed");
+  const decisions = await jsonFile(cwd, "fixture-decisions.json");
+  assert.equal(decisions.approve.behavior, "deny");
+  assert.deepEqual(decisions.question.updatedInput.answers, { "Choose options": "A, B" });
+
+  const stopped = start(host, session, "interrupt", { resume: true });
+  assert.equal((await host.next()).event, "session");
+  assert.equal((await host.next()).event, "approval");
+  assert.equal((await host.next()).event, "questions");
+  host.send("interrupt", { turn_id: stopped });
+  const events = await finish(host, stopped, "interrupted");
+  assert.equal(events.filter((event) => event.event === "resolved").length, 2);
+
+  const recovered = start(host, session, "after stop", { resume: true });
+  const recovery = await finish(host, recovered, "completed");
+  assert.ok(recovery.some((event) => event.message?.result.includes("after stop")));
+  const resumeArgs = await jsonFile(cwd, "fixture-initialize.json");
+  assert.ok(resumeArgs.includes(`--resume=${session}`));
+
+  const badImage = start(host, session, "", { resume: true, files: [{ path: file, image: true }] });
+  await finish(host, badImage, "failed");
+});
+
+test("only full access enables bypass and a plan requires approval to enter its selected mode", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const session = randomUUID();
+  const plan = start(host, session, "plan", { plan: true, permissions: "accept_edits" });
+  assert.equal((await host.next()).event, "session");
+  const approval = await host.next();
+  assert.equal(approval.event, "approval");
+  assert.equal(approval.tool, "ExitPlanMode");
+  host.send("respond", { turn_id: plan, id: approval.id, approved: true });
+  await finish(host, plan, "completed");
+  const decision = await jsonFile(cwd, "fixture-decisions.json");
+  assert.equal(decision.plan.behavior, "allow");
+  assert.deepEqual(decision.plan.updatedPermissions, [{ type: "setMode", mode: "acceptEdits", destination: "session" }]);
+  const planArgs = await jsonFile(cwd, "fixture-initialize.json");
+  assert.ok(planArgs.includes("--permission-mode=plan"));
+  assert.ok(!planArgs.includes("--allow-dangerously-skip-permissions"));
+
+  const full = start(host, session, "full access", { resume: true, permissions: "full_access" });
+  await finish(host, full, "completed");
+  const fullArgs = await jsonFile(cwd, "fixture-initialize.json");
+  assert.ok(fullArgs.includes("--permission-mode=bypassPermissions"));
+  assert.ok(fullArgs.includes("--allow-dangerously-skip-permissions"));
+});

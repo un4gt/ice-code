@@ -18,3 +18,9 @@ clap_complete = "4.6.12"
 iced = { version = "=0.14.0", default-features = false }
 tokio = "1"
 url = "2.5.9"
+
+[profile.desktop-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

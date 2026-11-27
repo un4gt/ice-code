@@ -1,0 +1,402 @@
+//! Pi coding agent's bidirectional JSONL RPC adapter (Pi 1.6.1+).
+
+use std::{
+    collections::VecDeque,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+use t3coder_core::orchestration::{InteractionMode, ModelSpeed, PermissionMode, ProviderModel};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use super::{
+    FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
+};
+
+mod catalog;
+mod events;
+mod input;
+mod launch;
+mod rpc;
+mod session;
+#[cfg(test)]
+mod tests;
+mod turn;
+mod ui;
+
+pub(crate) use launch::Config;
+
+use events::failure;
+use rpc::{Rpc, invalid, timed_out};
+use session::{Session, State, absolute_dir, ensure_cwd};
+use turn::{Progress, Run};
+
+pub(crate) struct Pi {
+    rpc: Rpc,
+    cwd: PathBuf,
+    session_dir: PathBuf,
+    initial: Option<Session>,
+    opened: Option<(String, Session)>,
+    active: Option<Run>,
+    retiring: Option<TurnStatus>,
+    events: VecDeque<ProviderEvent>,
+}
+
+impl Pi {
+    pub(crate) async fn connect(
+        config: &Config,
+        cwd: &Path,
+        userdata: &Path,
+        instance_id: &str,
+    ) -> io::Result<Self> {
+        let cwd = absolute_dir(cwd)?;
+        let session_dir = std::path::absolute(userdata)?
+            .join("providers")
+            .join("pi")
+            .join(Uuid::new_v5(&Uuid::NAMESPACE_OID, instance_id.as_bytes()).to_string());
+        fs::create_dir_all(&session_dir)?;
+        let canonical_cwd = fs::canonicalize(&cwd)?;
+        let canonical_sessions = fs::canonicalize(&session_dir)?;
+        let mut rpc = config.start(&cwd, Some(&session_dir)).await?;
+        let initial = match State::read(&mut rpc)
+            .await
+            .and_then(|state| Session::from_state(state, &canonical_sessions))
+        {
+            Ok(initial) => initial,
+            Err(error) => {
+                let _ = rpc.shutdown().await;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            rpc,
+            cwd: canonical_cwd,
+            session_dir: canonical_sessions,
+            initial: Some(initial),
+            opened: None,
+            active: None,
+            retiring: None,
+            events: VecDeque::new(),
+        })
+    }
+
+    pub(crate) async fn probe(
+        config: &Config,
+        cwd: &Path,
+        _userdata: &Path,
+        _instance_id: &str,
+    ) -> io::Result<Vec<ProviderModel>> {
+        let cwd = absolute_dir(cwd)?;
+        let mut rpc = config.start(&cwd, None).await?;
+        let result = timeout(Duration::from_secs(45), catalog::discover(&mut rpc)).await;
+        let closed = rpc.shutdown().await;
+        let models = result.map_err(|_| timed_out("model discovery"))??;
+        closed?;
+        Ok(models)
+    }
+
+    pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
+        self.rpc.shutdown().await
+    }
+
+    async fn open(&mut self, request: ThreadRequest<'_>) -> io::Result<String> {
+        if let Some((native_id, session)) = &self.opened {
+            if matches!(request, ThreadRequest::Resume { thread_id } if native_id == thread_id)
+                && self.active.is_none()
+            {
+                let state = State::read(&mut self.rpc).await?;
+                if session.matches(&state, &self.session_dir) && state.idle() {
+                    return Ok(native_id.clone());
+                }
+                return Err(invalid("Pi is not idle on the requested session"));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "A Pi connection can open only one session",
+            ));
+        }
+        let (session, switch, model, lease) = match request {
+            ThreadRequest::New { cwd, model } => {
+                ensure_cwd(&self.cwd, cwd)?;
+                let session = self
+                    .initial
+                    .take()
+                    .ok_or_else(|| io::Error::other("Pi connection has no initial session"))?;
+                let lease = session.lease(&self.session_dir)?;
+                (session, None, model, lease)
+            }
+            ThreadRequest::Resume { thread_id } => {
+                let session = Session::decode(thread_id, &self.session_dir)?;
+                let lease = session.lease(&self.session_dir)?;
+                let switch = session.switch_request(&self.session_dir, &self.cwd)?;
+                (session, Some(switch), None, lease)
+            }
+        };
+        self.rpc.hold_session(lease)?;
+        let result = async {
+            if let Some(switch) = switch {
+                let data = self.rpc.call(switch).await?.data("switch_session")?;
+                if data["cancelled"].as_bool() != Some(false) {
+                    return Err(io::Error::other(
+                        "Pi did not switch to the requested session",
+                    ));
+                }
+            }
+            let state = State::read(&mut self.rpc).await?;
+            if !session.matches(&state, &self.session_dir) || !state.idle() {
+                return Err(invalid("Pi did not open the expected idle session"));
+            }
+            if model.is_some() {
+                catalog::configure(&mut self.rpc, &state, model, None).await?;
+            }
+            session.encode()
+        }
+        .await;
+        match result {
+            Ok(id) => {
+                self.opened = Some((id.clone(), session));
+                Ok(id)
+            }
+            Err(error) => {
+                let _ = self.rpc.shutdown().await;
+                Err(error)
+            }
+        }
+    }
+
+    fn retire(&mut self, status: TurnStatus) {
+        self.rpc.close();
+        self.retiring = Some(status);
+    }
+
+    fn progress(&mut self, progress: io::Result<Progress>) {
+        let Some(run) = &mut self.active else {
+            return;
+        };
+        let status = match progress {
+            Ok(Progress::Running) => return,
+            Ok(Progress::Finish(status)) => status,
+            Ok(Progress::Idle(state)) => {
+                if !self
+                    .opened
+                    .as_ref()
+                    .is_some_and(|(_, session)| session.matches(&state, &self.session_dir))
+                {
+                    self.retire(failure("Pi changed its native session during the turn"));
+                    return;
+                }
+                run.outcome()
+            }
+            Ok(Progress::Retire) => {
+                self.retire(TurnStatus::Interrupted);
+                return;
+            }
+            Err(error) => {
+                let status = if run.is_stopping() {
+                    TurnStatus::Interrupted
+                } else {
+                    failure(&error.to_string())
+                };
+                self.retire(status);
+                return;
+            }
+        };
+        if let Some(run) = self.active.take() {
+            run.finish(status, &mut self.events);
+        }
+    }
+
+    async fn next(&mut self) -> io::Result<ProviderEvent> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(event);
+            }
+            if self.retiring.is_some() {
+                let _ = self.rpc.shutdown().await;
+                if let (Some(status), Some(run)) = (self.retiring.take(), self.active.take()) {
+                    run.finish(status, &mut self.events);
+                }
+                continue;
+            }
+            if let Some(run) = &mut self.active {
+                let progress = run.tick(&mut self.rpc, &mut self.events);
+                self.progress(progress);
+                if self.retiring.is_some() || !self.events.is_empty() {
+                    continue;
+                }
+            }
+            let deadline = self.active.as_ref().and_then(Run::deadline);
+            let frame = if let Some(deadline) = deadline {
+                match tokio::time::timeout_at(deadline, self.rpc.next()).await {
+                    Ok(frame) => frame,
+                    Err(_) => continue,
+                }
+            } else {
+                self.rpc.next().await
+            };
+            if let Some(run) = &mut self.active {
+                let progress =
+                    frame.and_then(|frame| run.observe(&self.rpc, frame, &mut self.events));
+                self.progress(progress);
+            } else {
+                let frame = frame?;
+                if ui::is_dialog(&frame)
+                    && let Some(id) = frame["id"].as_str()
+                {
+                    self.rpc.send(ui::cancel(id))?;
+                }
+            }
+        }
+    }
+}
+
+impl Provider for Pi {
+    fn open_thread<'a>(
+        &'a mut self,
+        request: ThreadRequest<'a>,
+    ) -> BoxFuture<'a, io::Result<String>> {
+        Box::pin(self.open(request))
+    }
+
+    fn start_turn<'a>(&'a mut self, request: TurnRequest<'a>) -> BoxFuture<'a, io::Result<Turn>> {
+        Box::pin(async move {
+            if request.options.permissions != Some(PermissionMode::FullAccess) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Pi requires explicit full access",
+                ));
+            }
+            if request.options.interaction_mode != InteractionMode::Default
+                || request.options.speed == Some(ModelSpeed::Fast)
+                || request.output_instructions.is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Pi does not support plan mode, fast mode or Ice structured output",
+                ));
+            }
+            if self.active.is_some() || !self.events.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Pi still has a running turn or unread events",
+                ));
+            }
+            let (_, session) = self
+                .opened
+                .as_ref()
+                .filter(|(id, _)| id == request.thread_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Pi session is not open"))?;
+            if let Some(cwd) = request.workspace {
+                ensure_cwd(&self.cwd, cwd)?;
+            }
+            let state = State::read(&mut self.rpc).await?;
+            if !session.matches(&state, &self.session_dir) || !state.idle() {
+                return Err(invalid("Pi is not idle on the requested session"));
+            }
+            let model = catalog::configure(
+                &mut self.rpc,
+                &state,
+                request.model,
+                request.options.reasoning_effort.as_deref(),
+            )
+            .await?;
+            let accepts_images = model.has_images();
+            let prompt = input::message(
+                "prompt",
+                request.text,
+                request.files,
+                accepts_images,
+                request.context,
+            )
+            .await?;
+            let turn = Turn {
+                thread_id: request.thread_id.to_owned(),
+                turn_id: Uuid::new_v4().to_string(),
+            };
+            self.active = Some(Run::start(
+                turn.clone(),
+                accepts_images,
+                &mut self.rpc,
+                prompt,
+            )?);
+            Ok(turn)
+        })
+    }
+
+    fn steer_turn<'a>(
+        &'a mut self,
+        turn: &'a Turn,
+        _message_id: &'a str,
+        text: &'a str,
+        files: &'a [FileInput],
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let run = self
+                .active
+                .as_mut()
+                .filter(|run| run.turn == *turn)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "Pi turn is no longer active")
+                })?;
+            let steer = input::message("steer", text, files, run.accepts_images, &[]).await?;
+            run.steer(&mut self.rpc, steer)
+        })
+    }
+
+    fn interrupt_turn<'a>(&'a mut self, turn: &'a Turn) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            if let Some(run) = self.active.as_mut().filter(|run| run.turn == *turn) {
+                if self.retiring.is_none()
+                    && run.interrupt(&mut self.rpc, &mut self.events).is_err()
+                {
+                    self.retire(TurnStatus::Interrupted);
+                }
+                return Ok(());
+            }
+            if self.events.iter().any(|event| matches!(event, ProviderEvent::TurnFinished { turn: finished, .. } if finished == turn)) {
+                return Ok(());
+            }
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Pi turn is no longer active",
+            ))
+        })
+    }
+
+    fn respond_to_approval<'a>(
+        &'a mut self,
+        _id: &'a RequestId,
+        _approved: bool,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Pi provides extension questions without host tool approvals",
+            ))
+        })
+    }
+
+    fn answer_questions<'a>(
+        &'a mut self,
+        id: &'a RequestId,
+        answers: Value,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            if let (Some(run), RequestId::String(id)) = (&mut self.active, id)
+                && !run.is_stopping()
+                && self.retiring.is_none()
+            {
+                run.answer(&mut self.rpc, id, &answers)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>> {
+        Box::pin(self.next())
+    }
+}

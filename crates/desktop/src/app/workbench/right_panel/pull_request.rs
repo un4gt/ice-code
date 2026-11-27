@@ -13,7 +13,10 @@ use t3coder_server::local::{
     },
 };
 
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    settings::DiffLayout,
+    style::{self, ButtonStyle, Colors},
+};
 
 use super::patch;
 
@@ -190,6 +193,24 @@ impl Panel {
             ..Self::default()
         };
         self.load_candidates(session)
+    }
+
+    pub(super) fn open_link(
+        &mut self,
+        session: &Session,
+        link: &url::Url,
+    ) -> Option<Task<Message>> {
+        let number = self.checkout.as_ref()?.pull_request_number(link)?;
+        if self.candidates.loading
+            || !self
+                .candidates
+                .items
+                .iter()
+                .any(|item| item.number == number)
+        {
+            return None;
+        }
+        Some(self.select_candidate(session, number))
     }
 
     pub(super) fn update(
@@ -490,7 +511,7 @@ impl Panel {
         task
     }
 
-    pub(super) fn view(&self, colors: Colors) -> Element<'_, Message> {
+    pub(super) fn view(&self, colors: Colors, layout: DiffLayout) -> Element<'_, Message> {
         let header = row![
             self.checkout
                 .as_ref()
@@ -501,7 +522,7 @@ impl Panel {
         .spacing(6)
         .align_y(Center);
         let body = match self.detail.candidate {
-            Some(number) => self.detail_view(number, colors),
+            Some(number) => self.detail_view(number, colors, layout),
             None => scrolled(self.candidates_view(colors)),
         };
         container(column![header, body].spacing(8).height(Fill))
@@ -557,7 +578,7 @@ impl Panel {
             .into()
     }
 
-    fn detail_view(&self, number: u64, colors: Colors) -> Element<'_, Message> {
+    fn detail_view(&self, number: u64, colors: Colors, layout: DiffLayout) -> Element<'_, Message> {
         let choose = (self.candidates.items.len() != 1 || self.candidates.end != PageEnd::Complete)
             .then(|| {
                 button(
@@ -605,7 +626,7 @@ impl Panel {
         let body = match self.section {
             Section::Summary => scrolled(self.summary_view(summary, colors)),
             Section::Discussion => scrolled(self.discussion_view(colors)),
-            Section::Files => self.files_view(summary, colors),
+            Section::Files => self.files_view(summary, colors, layout),
             Section::Checks => scrolled(self.checks_view(summary, colors)),
         };
         column![
@@ -687,13 +708,18 @@ impl Panel {
             .into()
     }
 
-    fn files_view<'a>(&'a self, summary: &'a Summary, colors: Colors) -> Element<'a, Message> {
+    fn files_view<'a>(
+        &'a self,
+        summary: &'a Summary,
+        colors: Colors,
+        layout: DiffLayout,
+    ) -> Element<'a, Message> {
         if let Some(index) = self.detail.file
             && let Some(file) = self.detail.files.items.get(index)
         {
             let body: Element<'_, _> = match &self.detail.patch {
                 None => note("Loading patch…", colors).into(),
-                Some(Ok(Some(contents))) => patch::view(contents, colors),
+                Some(Ok(Some(contents))) => patch::with_layout(contents, layout, colors),
                 Some(Ok(None)) => column![
                     note(
                         "GitHub omitted the patch or it exceeds the display limit.",

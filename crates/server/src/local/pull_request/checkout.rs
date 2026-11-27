@@ -313,7 +313,7 @@ fn optional<T>(value: Result<T, git2::Error>) -> Result<Option<T>, git2::Error> 
     }
 }
 
-fn github_repository(remote: &str) -> Option<Repository> {
+pub(crate) fn github_repository(remote: &str) -> Option<Repository> {
     let path;
     if let Some((scheme, _)) = remote.split_once("://") {
         let url = Url::parse(remote).ok()?;

@@ -98,6 +98,7 @@ impl Panel {
         let title = match prompt.kind {
             ApprovalKind::Command => "Approve command",
             ApprovalKind::FileChange => "Approve file changes",
+            ApprovalKind::McpElicitation => "Approve MCP tool",
         };
         let request = column![
             prompt

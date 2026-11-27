@@ -8,7 +8,11 @@ fn project() -> (TempDir, PathBuf, Session, String) {
     let sandbox = tempdir().unwrap();
     let root = sandbox.path().join("work");
     fs::create_dir(&root).unwrap();
-    let session = Session::open(&sandbox.path().join("state")).unwrap();
+    let session = Session::open_with_config(
+        &sandbox.path().join("state"),
+        t3coder_core::config::ConfigFile::new(sandbox.path().join("config.toml")),
+    )
+    .expect("open the isolated local service");
     let id = session.open_project(&root, sandbox.path()).unwrap().id;
     (sandbox, root, session, id)
 }

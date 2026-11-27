@@ -1,174 +1,501 @@
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use iced::{
-    Element, Fill, Task, clipboard,
-    widget::{Space, column, container, markdown, row, scrollable, stack, text},
+    ContentFit, Element, Fill, Padding, Task, clipboard,
+    widget::{Container, Space, Stack, column, container, image, markdown, row, scrollable, text},
 };
 use shadcn_iced::{
-    bubble::{Align, Bubble, Variant},
+    dialog,
     empty::empty,
     icon::lucide,
-    message::message,
+    primitive::{Layer, layer::Animation},
     scroll_area::scroll_area,
-    separator::separator,
 };
-use t3coder_core::orchestration::{Run, RunStatus, Thread};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use t3coder_core::orchestration::{AssistantMessage, Attachment, RunItem, Thread};
+use t3coder_server::local::{
+    Session,
+    diff::{self, TurnFile},
+};
+use uuid::Uuid;
 
-use crate::app::style::{self, Appearance, ButtonStyle, Colors};
+use super::right_panel::patch;
+use crate::app::style::{self, ButtonStyle, Colors};
 
-const SCROLL: &str = "thread-transcript";
+mod cards;
+mod media;
+mod navigation;
+mod prose;
+
+pub(super) use media::file_link_path;
+
+pub(super) const RAIL_WIDTH: f32 = navigation::WIDTH;
+
+#[derive(Clone, Copy)]
+pub(super) struct MessageColumn {
+    pub(super) left: f32,
+    pub(super) width: f32,
+}
+
+impl MessageColumn {
+    pub(super) fn place<'a, M: 'a>(self, content: impl Into<Element<'a, M>>) -> Container<'a, M> {
+        container(container(content).width(self.width))
+            .padding(Padding::ZERO.left(self.left))
+            .width(Fill)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) enum Disclosure {
+    Work(Uuid, usize),
+    Activity(Uuid, String),
+    Folder(Uuid, String),
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
-    Scrolled(f32),
+    Scrolled {
+        thread: String,
+        remaining: f32,
+        position: f32,
+    },
+    Jump(String),
+    Located {
+        thread: String,
+        message: String,
+        position: Option<f32>,
+    },
     Latest,
     Copy(String),
+    CopyTurn(Uuid),
+    Fork {
+        thread_id: String,
+        run_id: Uuid,
+    },
     OpenLink(String),
+    Toggle(Disclosure),
+    WrapCode(prose::CodeKey),
+    InspectAttachment(Attachment),
+    InspectImage {
+        source: String,
+        title: String,
+    },
+    ImageLoaded {
+        source: String,
+        request: Uuid,
+        result: Result<image::Handle, String>,
+    },
+    RevealAttachment(Attachment),
+    InspectDiff(Uuid, Option<usize>),
+    ClosePreview,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForkButton {
+    Hidden,
+    Ready,
+    Pending,
+}
+
+enum Preview {
+    Image(Attachment),
+    MarkdownImage { source: String, title: String },
+    Diff(Uuid, Option<usize>),
+}
+
+#[derive(Default)]
+struct Reply {
+    source: String,
+    document: markdown::Content,
+}
+
+struct Changes {
+    source: String,
+    files: Vec<TurnFile>,
 }
 
 pub(super) struct Transcript {
+    thread: Option<String>,
     follow: bool,
-    replies: HashMap<String, (String, Vec<markdown::Item>)>,
+    position: f32,
+    pending_jump: Option<String>,
+    prompts: HashMap<Uuid, markdown::Content>,
+    replies: HashMap<Uuid, Reply>,
+    images: media::Images,
+    changes: HashMap<Uuid, Changes>,
+    expanded: HashSet<Disclosure>,
+    wrap_overrides: HashSet<prose::CodeKey>,
+    preview: Option<Preview>,
 }
 
 impl Default for Transcript {
     fn default() -> Self {
         Self {
+            thread: None,
             follow: true,
+            position: 0.0,
+            pending_jump: None,
+            prompts: HashMap::new(),
             replies: HashMap::new(),
+            images: media::Images::default(),
+            changes: HashMap::new(),
+            expanded: HashSet::new(),
+            wrap_overrides: HashSet::new(),
+            preview: None,
         }
     }
 }
 
 impl Transcript {
     pub(super) fn reset(&mut self) {
-        self.follow = true;
-        self.replies.clear();
+        *self = Self::default();
     }
 
-    pub(super) fn sync(&mut self, thread: Option<&Thread>) -> Task<Message> {
-        if let Some(thread) = thread {
-            for message in thread.runs.iter().flat_map(|run| &run.replies) {
-                let (previous, items) = self.replies.entry(message.id.to_string()).or_default();
-                if previous != &message.text {
-                    *items = markdown::parse(&message.text).collect();
-                    previous.clone_from(&message.text);
+    pub(super) fn dismiss(&mut self) -> bool {
+        self.preview.take().is_some()
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        thread: Option<&Thread>,
+        directory: Option<&Path>,
+    ) -> Task<Message> {
+        if self.thread.as_deref() != thread.map(|thread| thread.id.as_str()) {
+            self.reset();
+            self.thread = thread.map(|thread| thread.id.clone());
+        }
+        let Some(thread) = thread else {
+            return Task::none();
+        };
+        if self.images.set_directory(directory)
+            && matches!(self.preview, Some(Preview::MarkdownImage { .. }))
+        {
+            self.preview = None;
+        }
+        for run in &thread.runs {
+            self.prompts
+                .entry(run.id)
+                .or_insert_with(|| markdown::Content::parse(&run.prompt));
+            if let Some(source) = &run.diff {
+                if self
+                    .changes
+                    .get(&run.id)
+                    .is_none_or(|changes| &changes.source != source)
+                {
+                    self.changes.insert(
+                        run.id,
+                        Changes {
+                            source: source.clone(),
+                            files: diff::turn_files(source).unwrap_or_default(),
+                        },
+                    );
                 }
+            } else {
+                self.changes.remove(&run.id);
+            }
+            for reply in &run.replies {
+                let cached = self.replies.entry(reply.id).or_default();
+                if cached.source == reply.text {
+                    continue;
+                }
+                if let Some(delta) = reply.text.strip_prefix(&cached.source) {
+                    cached.document.push_str(delta);
+                } else {
+                    cached.document = markdown::Content::parse(&reply.text);
+                }
+                cached.source.clone_from(&reply.text);
             }
         }
-        if self.follow {
-            iced::widget::operation::snap_to(SCROLL, scrollable::RelativeOffset::END)
+        let sources = self
+            .prompts
+            .values()
+            .chain(self.replies.values().map(|reply| &reply.document));
+        let images = Task::batch(
+            sources
+                .flat_map(|document| document.images())
+                .map(|source| self.images.load(source, false)),
+        );
+        let scroll = if self.follow {
+            latest(&thread.id)
         } else {
             Task::none()
-        }
+        };
+        Task::batch([images, scroll])
     }
 
-    pub(super) fn update(&mut self, message: Message) -> Task<Message> {
+    pub(super) fn resume(&self) -> Task<Message> {
+        self.thread.as_deref().map_or_else(Task::none, |thread| {
+            if self.follow {
+                latest(thread)
+            } else {
+                navigation::scroll_to(thread, self.position)
+            }
+        })
+    }
+
+    pub(super) fn update(
+        &mut self,
+        message: Message,
+        thread: Option<&Thread>,
+        session: Option<&Session>,
+    ) -> Task<Message> {
         match message {
-            Message::Scrolled(offset) => self.follow = offset >= 0.97 || !offset.is_finite(),
+            Message::Scrolled {
+                thread,
+                remaining,
+                position,
+            } => {
+                if self.thread.as_ref() == Some(&thread) && self.pending_jump.is_none() {
+                    self.follow = remaining <= 28.0;
+                    self.position = position;
+                }
+            }
+            Message::Jump(message) => {
+                if let Some(thread) = &self.thread {
+                    self.follow = false;
+                    self.pending_jump = Some(message.clone());
+                    return navigation::jump(thread, &message);
+                }
+            }
+            Message::Located {
+                thread,
+                message,
+                position,
+            } if self.thread.as_ref() == Some(&thread)
+                && self.pending_jump.as_ref() == Some(&message) =>
+            {
+                self.pending_jump = None;
+                if let Some(position) = position {
+                    self.position = position;
+                    return navigation::scroll_to(&thread, position);
+                }
+            }
+            Message::Located { .. } => {}
             Message::Latest => {
+                self.pending_jump = None;
                 self.follow = true;
-                return iced::widget::operation::snap_to(SCROLL, scrollable::RelativeOffset::END);
+                if let Some(thread) = &self.thread {
+                    return latest(thread);
+                }
             }
             Message::Copy(text) => return clipboard::write(text),
-            Message::OpenLink(link)
-                if link.starts_with("https://") || link.starts_with("http://") =>
-            {
-                let _ = open::that_detached(link);
+            Message::CopyTurn(id) => {
+                if let Some(run) = thread.and_then(|thread| {
+                    thread
+                        .runs
+                        .iter()
+                        .find(|run| run.id == id && !run.status.is_active())
+                }) {
+                    let reply = run
+                        .replies
+                        .iter()
+                        .map(|reply| reply.text.as_str())
+                        .filter(|text| !text.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    if !reply.is_empty() {
+                        return clipboard::write(reply);
+                    }
+                }
             }
-            Message::OpenLink(_) => {}
+            Message::OpenLink(_) | Message::Fork { .. } => {}
+            Message::Toggle(key) => {
+                if !self.expanded.remove(&key) {
+                    self.expanded.insert(key);
+                }
+            }
+            Message::WrapCode(key) => {
+                if !self.wrap_overrides.remove(&key) {
+                    self.wrap_overrides.insert(key);
+                }
+            }
+            Message::InspectAttachment(file) => self.preview = Some(Preview::Image(file)),
+            Message::InspectImage { source, title } => {
+                let task = self.images.load(&source, true);
+                self.preview = Some(Preview::MarkdownImage { source, title });
+                return task;
+            }
+            Message::ImageLoaded {
+                source,
+                request,
+                result,
+            } => {
+                if self.images.finish(source, request, result)
+                    && self.follow
+                    && let Some(thread) = &self.thread
+                {
+                    return latest(thread);
+                }
+            }
+            Message::RevealAttachment(file) => {
+                if let Some(path) = session.and_then(|session| session.attachment_file(&file))
+                    && let Some(folder) = path.parent()
+                {
+                    let _ = open::that_detached(folder);
+                }
+            }
+            Message::InspectDiff(id, file) => self.preview = Some(Preview::Diff(id, file)),
+            Message::ClosePreview => self.preview = None,
         }
         Task::none()
+    }
+
+    pub(super) fn rail<'a>(&self, thread: &'a Thread, cs: Colors) -> Element<'a, Message> {
+        navigation::rail(thread, cs)
     }
 
     pub(super) fn view<'a>(
         &'a self,
         thread: Option<&'a Thread>,
-        appearance: Appearance,
-        timestamps: bool,
-        width: f32,
+        session: Option<&Session>,
+        cs: Colors,
+        preferences: crate::app::settings::Preferences,
+        message_column: MessageColumn,
+        fork: ForkButton,
     ) -> Element<'a, Message> {
-        let cs = appearance.colors();
         let Some(thread) = thread.filter(|thread| !thread.runs.is_empty()) else {
-            return container(empty("New thread").icon(lucide::SQUARE_PEN))
-                .center(Fill)
+            return message_column
+                .place(container(empty("New thread").icon(lucide::SQUARE_PEN)).center(Fill))
+                .height(Fill)
                 .into();
         };
-        let mut turns = column![].spacing(28).width(Fill);
+        let width = message_column.width;
+        let mut turns = column![].spacing(36).width(Fill);
         for run in &thread.runs {
-            let mut content = column![].spacing(13).width(Fill);
-            let mut prompt = column![text(&run.prompt).size(15)].spacing(3);
-            if timestamps {
-                prompt = prompt.push(time_label(&run.requested_at, cs));
-            }
-            content = content.push(
-                Bubble::new(prompt)
-                    .variant(Variant::Secondary)
-                    .align(Align::End)
-                    .max_width(width * 0.84),
-            );
-            let meta = row![
-                text(activity(run))
-                    .size(12)
-                    .color(if run.status.is_active() {
-                        cs.accent
-                    } else {
-                        cs.muted
-                    }),
-                Space::new().width(Fill),
-                style::icon_button(
-                    lucide::COPY,
-                    "Copy prompt",
-                    ButtonStyle::Quiet,
-                    Some(Message::Copy(run.prompt.clone()))
-                ),
-            ]
-            .align_y(iced::Center);
-            content = content.push(column![meta, separator()].spacing(2));
-            for reply in &run.replies {
-                let body = if let Some((_, items)) = self.replies.get(&reply.id.to_string()) {
-                    markdown::view(
+            let formatted = self
+                .prompts
+                .get(&run.id)
+                .map(markdown::Content::items)
+                .filter(|items| !items.is_empty())
+                .map(|items| {
+                    prose::view(
                         items,
-                        markdown::Settings::with_text_size(15, appearance.theme().palette()),
+                        run.id,
+                        cs,
+                        preferences.typography,
+                        &self.wrap_overrides,
+                        &self.images,
                     )
-                    .map(|uri| Message::OpenLink(uri.to_string()))
-                } else {
-                    text(&reply.text).size(15).into()
-                };
-                let reply_details = if timestamps {
-                    row![time_label(&reply.created_at, cs)]
-                } else {
-                    row![]
-                };
-                content = content.push(
-                    message().ghost(true).push(body).footer_content(
-                        reply_details
-                            .push(Space::new().width(Fill))
-                            .push(style::icon_button(
-                                lucide::COPY,
-                                "Copy reply",
-                                ButtonStyle::Quiet,
-                                Some(Message::Copy(reply.text.clone())),
-                            ))
-                            .align_y(iced::Center),
-                    ),
-                );
+                });
+            let prompt = cards::prompt(
+                &thread.id,
+                cards::UserMessage {
+                    id: &run.message_id,
+                    text: &run.prompt,
+                    time: &run.requested_at,
+                    attachments: &run.attachments,
+                },
+                formatted,
+                session,
+                preferences,
+                width,
+                cs,
+            );
+            let mut content = column![prompt].spacing(12).width(Fill);
+            let mut group = 0;
+            let mut items = run.items.iter().peekable();
+            if !matches!(items.peek(), Some(RunItem::Activity(_))) {
+                content = content.push(cards::work(run, group, Vec::new(), &self.expanded, cs));
+                group += 1;
+            }
+            while let Some(item) = items.next() {
+                match item {
+                    RunItem::Reply(id) => {
+                        if let Some(reply) = run.replies.iter().find(|reply| &reply.id == id) {
+                            content = content.push(self.reply(reply, cs, preferences.typography));
+                        }
+                    }
+                    RunItem::Steer(id) => {
+                        if let Some(message) = run.steering.iter().find(|message| &message.id == id)
+                        {
+                            content = content.push(cards::prompt(
+                                &thread.id,
+                                cards::UserMessage {
+                                    id: &message.id,
+                                    text: &message.text,
+                                    time: &message.created_at,
+                                    attachments: &message.attachments,
+                                },
+                                None,
+                                session,
+                                preferences,
+                                width,
+                                cs,
+                            ));
+                        }
+                    }
+                    RunItem::Activity(first) => {
+                        let mut actions = Vec::new();
+                        let mut next = Some(first);
+                        while let Some(id) = next {
+                            if let Some(action) = run.activities.iter().find(|item| &item.id == id)
+                            {
+                                actions.push(action);
+                            }
+                            next = match items.peek() {
+                                Some(RunItem::Activity(id)) => {
+                                    items.next();
+                                    Some(id)
+                                }
+                                _ => None,
+                            };
+                        }
+                        content =
+                            content.push(cards::work(run, group, actions, &self.expanded, cs));
+                        group += 1;
+                    }
+                }
+            }
+            if run.items.is_empty() {
+                // Conversations saved before structured activity stored replies in display order.
+                for reply in &run.replies {
+                    content = content.push(self.reply(reply, cs, preferences.typography));
+                }
+            }
+            if let Some(changes) = self.changes.get(&run.id) {
+                content = content.push(cards::changed_files(
+                    run.id,
+                    &changes.files,
+                    &self.expanded,
+                    cs,
+                ));
             }
             if let Some(error) = &run.error {
-                content = content.push(text(error).size(14).color(cs.danger));
+                content = content.push(
+                    style::surface(
+                        text(error).size(13).color(cs.danger),
+                        cs.danger.scale_alpha(0.10),
+                        8.0,
+                    )
+                    .padding([8, 11])
+                    .width(Fill),
+                );
             }
+            content = content.extend(cards::turn_footer(
+                run,
+                &thread.id,
+                fork,
+                preferences.time_format,
+                cs,
+            ));
             turns = turns.push(content);
         }
-        let body = container(container(turns).width(width).padding([17, 0])).center_x(Fill);
+        let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
         let timeline = scroll_area(body)
-            .id(SCROLL)
-            .on_scroll(|view| Message::Scrolled(view.relative_offset().y))
+            .id(navigation::transcript_id(&thread.id))
+            .on_scroll(|view| Message::Scrolled {
+                thread: thread.id.clone(),
+                remaining: view.content_bounds().height
+                    - view.bounds().height
+                    - view.absolute_offset().y,
+                position: view.absolute_offset().y,
+            })
             .height(Fill)
             .width(Fill);
-        if self.follow {
-            timeline.into()
-        } else {
+        let mut base = Stack::new().push(timeline);
+        if !self.follow {
             let latest = style::control_with(
                 row![
                     lucide::ARROW_DOWN.sized(13).color(cs.text),
@@ -179,44 +506,152 @@ impl Transcript {
                 ButtonStyle::Selected,
             )
             .on_press(Message::Latest);
-            stack![
-                timeline,
-                container(latest)
-                    .center_x(Fill)
-                    .align_bottom(Fill)
-                    .padding(9)
-            ]
-            .into()
-        }
-    }
-}
-
-fn activity(run: &Run) -> String {
-    match run.status {
-        RunStatus::Starting => "Starting Codex…".into(),
-        RunStatus::Running => "Codex is working…".into(),
-        RunStatus::Interrupted => "Stopped".into(),
-        RunStatus::Failed => "Failed".into(),
-        RunStatus::Completed => {
-            let elapsed = OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok().zip(
-                run.completed_at
-                    .as_deref()
-                    .and_then(|end| OffsetDateTime::parse(end, &Rfc3339).ok()),
+            base = base.push(
+                message_column.place(
+                    container(latest)
+                        .center_x(Fill)
+                        .align_bottom(Fill)
+                        .padding(7),
+                ),
             );
-            let Some((start, end)) = elapsed else {
-                return "Completed".into();
-            };
-            let seconds = (end - start).whole_seconds().max(1);
-            if seconds < 60 {
-                format!("Worked for {seconds}s")
-            } else {
-                format!("Worked for {}m {}s", seconds / 60, seconds % 60)
-            }
         }
+        self.with_preview(base.into(), session, cs)
+    }
+
+    fn reply<'a>(
+        &'a self,
+        reply: &'a AssistantMessage,
+        cs: Colors,
+        typography: crate::app::settings::typography::Typography,
+    ) -> Element<'a, Message> {
+        let body = match self.replies.get(&reply.id) {
+            Some(cached) if !cached.document.items().is_empty() => prose::view(
+                cached.document.items(),
+                reply.id,
+                cs,
+                typography,
+                &self.wrap_overrides,
+                &self.images,
+            ),
+            _ => text(&reply.text)
+                .font(typography.chat_font.font(iced::Font::DEFAULT))
+                .size(typography.chat_size())
+                .line_height(prose::LINE_HEIGHT)
+                .into(),
+        };
+        container(body).width(Fill).into()
+    }
+
+    fn with_preview<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        session: Option<&Session>,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let content = match &self.preview {
+            Some(Preview::Image(file)) => {
+                let path = session.and_then(|session| session.attachment_file(file));
+                let media: Element<'_, Message> =
+                    if let Some(path) = path.filter(|path| path.is_file()) {
+                        image(image::Handle::from_path(path))
+                            .width(Fill)
+                            .height(Fill)
+                            .content_fit(ContentFit::Contain)
+                            .into()
+                    } else {
+                        text("Image file is unavailable")
+                            .size(14)
+                            .color(cs.muted)
+                            .into()
+                    };
+                let footer = style::control("Show in folder", ButtonStyle::Quiet)
+                    .on_press(Message::RevealAttachment(file.clone()));
+                Some(preview_panel(
+                    &file.name,
+                    column![
+                        container(media).max_height(550.0).height(Fill).width(Fill),
+                        container(footer).align_right(Fill),
+                    ]
+                    .spacing(8)
+                    .into(),
+                    900.0,
+                ))
+            }
+            Some(Preview::MarkdownImage { source, title }) => {
+                let body = match self.images.get(source) {
+                    Some(media::ImageState::Ready(handle)) => media::picture(handle, 850.0, 560.0),
+                    Some(media::ImageState::Failed(error)) => column![
+                        text(error).size(13).color(cs.danger),
+                        style::control("Retry", ButtonStyle::Quiet).on_press(
+                            Message::InspectImage {
+                                source: source.clone(),
+                                title: title.clone(),
+                            }
+                        ),
+                    ]
+                    .spacing(8)
+                    .into(),
+                    _ => text("Loading image…").size(13).color(cs.muted).into(),
+                };
+                Some(preview_panel(
+                    title,
+                    container(body).center_x(Fill).into(),
+                    900.0,
+                ))
+            }
+            Some(Preview::Diff(id, file)) => self.changes.get(id).map(|changes| {
+                let selection = file.and_then(|index| changes.files.get(index));
+                let (title, contents) = selection
+                    .map_or(("Turn diff", changes.source.as_str()), |file| {
+                        (file.path.as_str(), file.patch.contents.as_str())
+                    });
+                let body = if contents.is_empty() {
+                    text("No text patch for this file").color(cs.muted).into()
+                } else {
+                    patch::view(contents, cs)
+                };
+                preview_panel(
+                    title,
+                    container(body)
+                        .max_height(560.0)
+                        .height(Fill)
+                        .width(Fill)
+                        .into(),
+                    1040.0,
+                )
+            }),
+            None => None,
+        };
+        let open = content.is_some();
+        Layer::new(base, content.unwrap_or_else(|| Space::new().into()), open)
+            .animation(Animation::None)
+            .padding(dialog::LAYER_PADDING)
+            .backdrop_with(dialog::backdrop)
+            .on_dismiss(Message::ClosePreview)
+            .into()
     }
 }
 
-fn time_label(at: &str, cs: Colors) -> iced::widget::Text<'_> {
-    let stamp = at.get(..16).unwrap_or(at).replace('T', " ");
-    text(format!("{stamp} UTC")).size(12).color(cs.muted)
+fn preview_panel<'a>(
+    title: &str,
+    content: Element<'a, Message>,
+    width: f32,
+) -> Element<'a, Message> {
+    let header = row![
+        dialog::title_text(title.to_owned()).width(Fill),
+        dialog::close_button(Some(Message::ClosePreview)),
+    ]
+    .spacing(8)
+    .align_y(iced::Center);
+    dialog::surface(
+        column![header, content].padding(14).spacing(8).width(Fill),
+        width,
+    )
+}
+
+fn latest(thread: &str) -> Task<Message> {
+    iced::widget::operation::snap_to(
+        navigation::transcript_id(thread),
+        scrollable::RelativeOffset::END,
+    )
 }

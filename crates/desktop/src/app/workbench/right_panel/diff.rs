@@ -160,7 +160,11 @@ impl Panel {
         )
     }
 
-    pub(super) fn view(&self, colors: Colors) -> Element<'_, Message> {
+    pub(super) fn view(
+        &self,
+        colors: Colors,
+        layout: crate::app::settings::DiffLayout,
+    ) -> Element<'_, Message> {
         let toolbar = row![
             scope_button(Scope::Changes, "Changes", self.scope),
             scope_button(Scope::Uncommitted, "Uncommitted", self.scope),
@@ -213,7 +217,7 @@ impl Panel {
                             .height((list.files().len() as f32 * 32.0).min(192.0)),
                     );
                     if let Some(file) = self.selected.and_then(|index| list.files().get(index)) {
-                        body = body.push(self.patch_view(file, colors));
+                        body = body.push(self.patch_view(file, colors, layout));
                     } else {
                         body = body.push(notice("Select a file to view its diff.", colors));
                     }
@@ -223,7 +227,12 @@ impl Panel {
         container(body.width(Fill).height(Fill)).padding(9).into()
     }
 
-    fn patch_view(&self, file: &FileChange, colors: Colors) -> Element<'_, Message> {
+    fn patch_view(
+        &self,
+        file: &FileChange,
+        colors: Colors,
+        layout: crate::app::settings::DiffLayout,
+    ) -> Element<'_, Message> {
         let data = match &self.patch {
             Load::Ready(data) => Some(data),
             _ => None,
@@ -284,7 +293,7 @@ impl Panel {
                     ));
                 }
                 if !data.contents.is_empty() {
-                    body = body.push(patch::view(&data.contents, colors));
+                    body = body.push(patch::with_layout(&data.contents, layout, colors));
                 }
             }
         }

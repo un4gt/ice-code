@@ -14,7 +14,10 @@ use actix_web::{
     web,
 };
 use serde_json::json;
-use t3coder_core::runtime::{RuntimeBinding, RuntimeMode, RuntimePaths, resolve_path};
+use t3coder_core::{
+    config::ConfigFile,
+    runtime::{RuntimeBinding, RuntimeMode, RuntimePaths, resolve_path},
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::{Host, Position, Url};
 use uuid::Uuid;
@@ -63,7 +66,10 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
     fs::create_dir_all(&cwd)?;
     let logs_dir = state_dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
-    let orchestration = Orchestration::open(&state_dir)?;
+    let orchestration = Orchestration::open_with_config(&state_dir, ConfigFile::user()?)?;
+    if let Some(error) = &orchestration.configuration_error {
+        eprintln!("{error}");
+    }
     let identity = orchestration.environment();
     let environment = json!({
         "environmentId": identity.id.to_string(),

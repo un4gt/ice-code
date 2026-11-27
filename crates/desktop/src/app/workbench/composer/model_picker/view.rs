@@ -1,8 +1,6 @@
-use std::sync::LazyLock;
-
 use iced::{
-    Center, Color, Element, Fill, Shadow, Theme, Vector, border,
-    widget::{Column, Space, column, container, row, svg, text},
+    Center, Color, Element, Fill, Shadow, Size as Viewport, Theme, Vector, border,
+    widget::{Column, Space, column, container, row, text},
 };
 use shadcn_iced::{
     button::Size,
@@ -17,47 +15,75 @@ use shadcn_iced::{
 };
 use t3coder_core::orchestration::{ModelSpeed, ProviderModel, TurnOptions};
 
-use super::{Context, LIST, Message, ModelPicker, ROW_HEIGHT, SEARCH, Selection};
+use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Selection};
 use crate::app::{
+    brand::provider_icon,
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
 };
 
 const PANEL_WIDTH: f32 = 560.0;
-const PANEL_BODY_HEIGHT: f32 = 352.0;
+const MAX_BODY_HEIGHT: f32 = 352.0;
 
 impl ModelPicker {
     pub(in crate::app::workbench::composer) fn view<'a>(
         &'a self,
         selection: &Selection,
         context: Option<Context<'a>>,
-        width: f32,
+        viewport: Viewport,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let selected = context.and_then(|context| selection.model(context.catalog, context.thread));
-        let label = selected.map_or("Codex model", |model| model.name.as_str());
-        let compact = width < 300.0;
+        let width = viewport.width;
+        let selected = context.and_then(|context| {
+            let model = selection.model(context)?;
+            Some((context, model, selection.options_for(model, context)))
+        });
+        let label = selected
+            .as_ref()
+            .map_or("Model", |(_, model, _)| model.entry.name.as_str());
+        let effort = selected
+            .as_ref()
+            .and_then(|(_, _, options)| options.reasoning_effort.as_deref())
+            .map(effort_label);
+        let show_effort = width >= 228.0 && effort.is_some();
+        let model_width = (width - if show_effort { 250.0 } else { 180.0 }).min(166.0);
         let trigger = style::control_with(
-            row![codex_icon(cs.muted, 16)]
-                .push((!compact).then(|| clipped_label(label, 14, (width - 180.0).min(166.0))))
-                .push(lucide::CHEVRON_DOWN.sized(12))
-                .align_y(Center)
-                .spacing(5),
+            row![provider_icon(
+                selected.as_ref().map(|(_, model, _)| model.catalog.driver),
+                cs.muted,
+                16
+            )]
+            .push((width >= 300.0).then(|| clipped_label(label, style::TEXT_SIZE, model_width)))
+            .push(
+                effort
+                    .as_ref()
+                    .filter(|_| show_effort)
+                    .map(|label| text(label.clone()).size(style::TEXT_SIZE).color(cs.muted)),
+            )
+            .push(lucide::CHEVRON_DOWN.sized(12))
+            .align_y(Center)
+            .spacing(5),
             ButtonStyle::Plain,
         )
         .size(Size::Default)
         .padding_x(6.0)
         .disabled(selected.is_none())
-        .on_press_maybe(selected.map(|_| Message::Toggle));
+        .on_press_maybe(selected.is_some().then_some(Message::Toggle));
 
-        let (Some(context), Some(model)) = (context, selected) else {
-            return tooltip(trigger, "Codex models unavailable").into();
+        let Some((context, model, options)) = selected else {
+            return tooltip(trigger, "Provider models unavailable").into();
         };
-        let trigger = tooltip(
-            trigger,
-            format!("{label} · {}", Shortcut::MODEL_PICKER_LABEL),
-        );
-        let content = self.panel(selection, context, model, width, cs);
+        let shortcut = Shortcut::MODEL_PICKER_LABEL;
+        let description = match effort {
+            Some(effort) => format!("{label} {effort} · {shortcut}"),
+            None => format!("{label} · {shortcut}"),
+        };
+        let trigger = tooltip(trigger, description);
+        // A centered draft leaves roughly half the window on either side of the trigger.
+        // Reserve room for the trigger, the popup offset and its footer on short windows.
+        let body_height = (viewport.height / 2.0 - 76.0).clamp(120.0, MAX_BODY_HEIGHT);
+        let panel_size = Viewport::new(width.clamp(456.0, PANEL_WIDTH), body_height);
+        let content = self.panel(selection, context, model, &options, panel_size, cs);
         Anchored::new(trigger, content)
             .open(self.open)
             .on_dismiss(Message::Close)
@@ -76,33 +102,38 @@ impl ModelPicker {
         &'a self,
         selection: &Selection,
         context: Context<'a>,
-        model: &'a ProviderModel,
-        width: f32,
+        model: Model<'a>,
+        options: &TurnOptions,
+        size: Viewport,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let width = width.clamp(456.0, PANEL_WIDTH);
+        let width = size.width;
         let reasoning_width = (width * 0.35).round();
-        let options = selection.options_for(model, context.thread);
         let body = row![
-            self.provider_rail(context, cs),
+            self.provider_rail(context, selection, cs),
             vertical_separator(),
-            self.models(context, model, cs),
+            self.models(context, selection, model, cs),
             vertical_separator(),
-            reasoning(model, &options, reasoning_width, cs),
+            reasoning(model.entry, options, reasoning_width, cs),
         ]
-        .height(PANEL_BODY_HEIGHT)
+        .height(size.height)
         .width(Fill);
 
         let footer = container(
             row![
                 speed_selector(
                     options.speed.unwrap_or(ModelSpeed::Standard),
-                    model.supports_fast,
+                    model.entry.supports_fast,
                     cs
                 ),
                 Space::new().width(Fill),
                 self.permissions
-                    .view(selection.permission_mode(context.thread), cs)
+                    .view(
+                        super::permissions::Placement::ModelPicker,
+                        selection.permission_mode(model, context),
+                        model.catalog.driver.permissions(),
+                        cs
+                    )
                     .map(Message::Permissions),
             ]
             .align_y(Center),
@@ -116,22 +147,32 @@ impl ModelPicker {
             .into()
     }
 
-    fn provider_rail<'a>(&self, context: Context<'a>, cs: Colors) -> Element<'a, Message> {
+    fn provider_rail<'a>(
+        &self,
+        context: Context<'a>,
+        selection: &Selection,
+        cs: Colors,
+    ) -> Element<'a, Message> {
         let favorites = rail_tab(
             lucide::STAR.sized(19),
             "Favorites",
             self.favorites,
-            true,
+            Message::Favorites(true),
             cs,
         );
-        let provider = rail_tab(
-            codex_icon(cs.text, 19),
-            context.catalog.display_name,
-            !self.favorites,
-            false,
-            cs,
-        );
-        container(column![favorites, separator(), provider].spacing(4))
+        let active = self.active_provider(context, selection);
+        let mut options = column![favorites, separator()].spacing(4);
+        for catalog in context.providers() {
+            options = options.push(rail_tab(
+                provider_icon(Some(catalog.driver), cs.text, 19),
+                &catalog.display_name,
+                !self.favorites
+                    && active.is_some_and(|current| current.instance_id == catalog.instance_id),
+                Message::Provider(catalog.instance_id.clone()),
+                cs,
+            ));
+        }
+        container(scroll_area(options).height(Fill))
             .padding([8, 3])
             .width(43)
             .height(Fill)
@@ -141,14 +182,15 @@ impl ModelPicker {
     fn models<'a>(
         &'a self,
         context: Context<'a>,
-        selected: &'a ProviderModel,
+        selection: &Selection,
+        selected: Model<'a>,
         cs: Colors,
     ) -> Element<'a, Message> {
         let search = input("Search models", &self.query)
             .id(SEARCH)
             .icon(lucide::SEARCH)
             .chromeless(true)
-            .text_size(14)
+            .text_size(style::TEXT_SIZE)
             .width(Fill)
             .on_input(Message::Search)
             .on_submit(Message::Submit)
@@ -159,7 +201,7 @@ impl ModelPicker {
             .align_y(Center)
             .spacing(5)
             .height(36);
-        let models = self.visible_models(context);
+        let models = self.visible_models(context, selection);
         let mut list = Column::new().width(Fill);
         if models.is_empty() {
             let message = if self.favorites && self.query.trim().is_empty() {
@@ -175,7 +217,8 @@ impl ModelPicker {
                 index,
                 context.is_favorite(model),
                 self.keyboard_row == Some(index),
-                selected.slug == model.slug,
+                selected.catalog.instance_id == model.catalog.instance_id
+                    && selected.entry.slug == model.entry.slug,
                 cs,
             ));
         }
@@ -196,12 +239,12 @@ fn rail_tab<'a>(
     icon: impl Into<Element<'a, Message>>,
     label: &'a str,
     active: bool,
-    favorites: bool,
+    action: Message,
     cs: Colors,
 ) -> Element<'a, Message> {
     let button = style::control_with(icon, selection_style(active))
         .size(Size::IconSm)
-        .on_press(Message::Favorites(favorites));
+        .on_press(action);
     let marker = style::surface(
         Space::new().width(2).height(18),
         if active {
@@ -218,7 +261,7 @@ fn rail_tab<'a>(
 }
 
 fn model_row<'a>(
-    model: &'a ProviderModel,
+    model: Model<'a>,
     index: usize,
     favorite: bool,
     highlighted: bool,
@@ -226,23 +269,26 @@ fn model_row<'a>(
     cs: Colors,
 ) -> Element<'a, Message> {
     let name = container(
-        text(&model.name)
-            .size(14)
+        text(&model.entry.name)
+            .size(style::TEXT_SIZE)
             .font(shadcn_iced::font::medium())
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
     .clip(true);
-    let label = row![codex_icon(cs.muted, 15), name]
-        .push(selected.then(|| lucide::CHECK.sized(13)))
-        .push((index < 9).then(|| kbd(format!("Ctrl+{}", index + 1))))
-        .align_y(Center)
-        .spacing(7);
+    let label = row![
+        provider_icon(Some(model.catalog.driver), cs.muted, 15),
+        name
+    ]
+    .push(selected.then(|| lucide::CHECK.sized(13)))
+    .push((index < 9).then(|| kbd(format!("Ctrl+{}", index + 1))))
+    .align_y(Center)
+    .spacing(7);
     let model_button = style::control_with(label, selection_style(highlighted || selected))
         .size(Size::Sm)
         .padding_x(7.0)
         .width(Fill)
-        .on_press(Message::Select(model.slug.clone()));
+        .on_press(Message::Select(model.selection()));
     let favorite_button = style::icon_button(
         lucide::STAR,
         if favorite {
@@ -255,7 +301,7 @@ fn model_row<'a>(
         } else {
             ButtonStyle::Quiet
         },
-        Some(Message::ToggleFavorite(model.slug.clone())),
+        Some(Message::ToggleFavorite(model.selection())),
     );
     row![model_button, favorite_button]
         .align_y(Center)
@@ -271,7 +317,7 @@ fn reasoning<'a>(
     cs: Colors,
 ) -> Element<'a, Message> {
     let header = row![
-        text("Reasoning").size(14).color(cs.muted),
+        text("Reasoning").size(style::TEXT_SIZE).color(cs.muted),
         Space::new().width(Fill),
         clipped_label(&model.name, 12, width - 92.0),
     ]
@@ -287,7 +333,7 @@ fn reasoning<'a>(
         let selected = options.reasoning_effort.as_ref() == Some(effort);
         let default = model.default_reasoning_effort.as_ref() == Some(effort);
         let label = row![
-            text(effort_label(effort)).size(14),
+            text(effort_label(effort)).size(style::TEXT_SIZE),
             Space::new().width(Fill)
         ]
         .push(default.then(|| text("Default").size(11).color(cs.muted)))
@@ -389,16 +435,4 @@ pub(super) fn popover_style(theme: &Theme) -> container::Style {
         },
         ..Default::default()
     }
-}
-
-fn codex_icon(color: Color, size: u32) -> svg::Svg<'static> {
-    static ICON: LazyLock<svg::Handle> = LazyLock::new(|| {
-        svg::Handle::from_memory(
-            include_bytes!("../../../../../../../assets/providers/codex.svg").as_slice(),
-        )
-    });
-    svg::Svg::new(ICON.clone())
-        .width(size)
-        .height(size)
-        .style(move |_, _| svg::Style { color: Some(color) })
 }

@@ -15,9 +15,25 @@ use crate::app::style::{self, ButtonStyle, Colors};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Open {
-    Rename { thread_id: String, title: String },
-    Snooze { thread_id: String },
-    Delete { thread_id: String, title: String },
+    Rename {
+        thread_id: String,
+        title: String,
+    },
+    Snooze {
+        thread_id: String,
+    },
+    Confirm {
+        thread_id: String,
+        title: String,
+        kind: Confirmation,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) enum Confirmation {
+    Unpin,
+    Archive,
+    Delete,
 }
 
 #[derive(Clone, Debug)]
@@ -56,7 +72,16 @@ impl Dialog {
                 thread_id,
                 ThreadMutation::Snooze(snooze::custom(&self.input, now)?),
             )),
-            Open::Delete { thread_id, .. } => Some((thread_id, ThreadMutation::Delete)),
+            Open::Confirm {
+                thread_id, kind, ..
+            } => Some((
+                thread_id,
+                match kind {
+                    Confirmation::Unpin => ThreadMutation::Pin(false),
+                    Confirmation::Archive => ThreadMutation::Archive(true),
+                    Confirmation::Delete => ThreadMutation::Delete,
+                },
+            )),
         }
     }
 }
@@ -111,13 +136,25 @@ pub(super) fn view<'a>(
                 false,
             )
         }
-        Open::Delete { title, .. } => (
-            overlay.title("Delete thread").description(format!(
-                "Deleting “{title}” stops any running turn and removes its conversation history."
-            )),
-            "Delete",
-            true,
-        ),
+        Open::Confirm { title, kind, .. } => match kind {
+            Confirmation::Unpin => (
+                overlay.title("Unpin thread").description(format!("Unpin “{title}”?")),
+                "Unpin",
+                false,
+            ),
+            Confirmation::Archive => (
+                overlay.title("Archive thread").description(format!("Archive “{title}”?")),
+                "Archive",
+                false,
+            ),
+            Confirmation::Delete => (
+                overlay.title("Delete thread").description(format!(
+                    "Deleting “{title}” stops any running turn and removes its conversation history."
+                )),
+                "Delete",
+                true,
+            ),
+        },
     };
     overlay
         .footer_buttons(|fill| {

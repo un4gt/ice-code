@@ -1,5 +1,6 @@
 //! Shared domain types and application logic.
 
+pub mod config;
 pub mod desktop_activation;
 pub mod desktop_ipc;
 pub mod environment;

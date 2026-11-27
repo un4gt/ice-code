@@ -8,18 +8,19 @@ use std::{
 use super::Session;
 
 mod checkout;
-mod github;
+pub(crate) mod github;
 
+pub(crate) use checkout::github_repository;
 use github::Github;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Repository {
-    owner: String,
-    name: String,
+pub(crate) struct Repository {
+    pub(crate) owner: String,
+    pub(crate) name: String,
 }
 
 impl Repository {
-    fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         let (owner, name) = name.split_once('/')?;
         let valid = |part: &str| {
             !matches!(part, "" | "." | "..")
@@ -32,6 +33,34 @@ impl Repository {
             name: name.to_ascii_lowercase(),
         })
     }
+}
+
+pub(crate) fn repositories(root: &Path) -> Vec<Repository> {
+    let Ok(repository) = git2::Repository::discover(root) else {
+        return Vec::new();
+    };
+    let Ok(names) = repository.remotes() else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = names
+        .iter()
+        .filter_map(|name| name.ok().flatten())
+        .collect();
+    names.sort_by_key(|name| match *name {
+        "upstream" => 0,
+        "origin" => 1,
+        _ => 2,
+    });
+    let mut repositories = Vec::new();
+    for name in names {
+        if let Ok(remote) = repository.find_remote(name)
+            && let Some(repo) = remote.url().ok().and_then(checkout::github_repository)
+            && !repositories.contains(&repo)
+        {
+            repositories.push(repo);
+        }
+    }
+    repositories
 }
 
 impl fmt::Display for Repository {
@@ -62,6 +91,22 @@ impl Checkout {
 
     pub fn target_branch(&self, base_ref: &str) -> String {
         format!("{}:{base_ref}", self.base)
+    }
+
+    pub fn pull_request_number(&self, link: &url::Url) -> Option<u64> {
+        if link.scheme() != "https" || link.host_str() != Some("github.com") {
+            return None;
+        }
+        let mut segments = link.path_segments()?;
+        let owner = segments.next()?;
+        let repo = segments.next()?;
+        if !owner.eq_ignore_ascii_case(&self.base.owner)
+            || !repo.eq_ignore_ascii_case(&self.base.name)
+            || segments.next()? != "pull"
+        {
+            return None;
+        }
+        segments.next()?.parse().ok()
     }
 }
 

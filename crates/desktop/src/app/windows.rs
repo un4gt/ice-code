@@ -4,23 +4,30 @@ use iced::{
     window,
 };
 
-use super::{brand, titlebar, workbench::Surface};
+use super::{
+    brand,
+    settings::keybindings::Keybindings,
+    titlebar,
+    usage::{Metric, Period},
+    workbench::Surface,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
-    Workbench,
-    Settings,
-    Usage,
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Message {
     CloseRequested(window::Id),
     Closed(window::Id),
     Resized(window::Id, Size),
-    Shortcut(window::Id, Shortcut),
+    KeyPress(window::Id, KeyPress),
     Titlebar(titlebar::Message),
     MainMaximized(bool),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct KeyPress {
+    pub(super) key: Key,
+    pub(super) modifiers: Modifiers,
+    pub(super) repeat: bool,
+    pub(super) captured: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +40,8 @@ pub(super) enum Shortcut {
     Surface(Surface),
     Settings,
     Usage,
+    UsageMetric(Metric),
+    UsagePeriod(Period),
     ModelPicker,
     ModelPickerJump(u8),
     ModelPickerStep(bool),
@@ -49,21 +58,29 @@ pub(super) enum Action {
 
 pub(super) struct Windows {
     main: window::Id,
-    settings: Option<window::Id>,
-    usage: Option<window::Id>,
     pub(super) main_size: Size,
     pub(super) main_maximized: bool,
 }
 
 impl Windows {
     pub(super) fn open_main() -> (Self, Task<Message>) {
-        let main_size = Kind::Workbench.settings().size;
-        let (main, open) = Kind::Workbench.open();
+        let settings = main_settings();
+        let main_size = settings.size;
+        let (main, open) = window::open(settings);
+        let open = open.then(move |id| {
+            window::monitor_size(id).then(move |monitor| {
+                let size = monitor.map_or(main_size, |monitor| fit_to_monitor(main_size, monitor));
+                let resize = if size == main_size {
+                    Task::none()
+                } else {
+                    window::resize(id, size)
+                };
+                resize.chain(window::set_mode(id, window::Mode::Windowed))
+            })
+        });
         (
             Self {
                 main,
-                settings: None,
-                usage: None,
                 main_size,
                 main_maximized: false,
             },
@@ -76,80 +93,27 @@ impl Windows {
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::Closed),
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
-            event::listen_with(|event, status, id| {
-                let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
-                else {
-                    return None;
-                };
-                let shortcut =
-                    Shortcut::from_key(&key, modifiers).or_else(|| match key.as_ref() {
-                        Key::Character(key) if modifiers.is_empty() => {
-                            Surface::from_key(key).map(Shortcut::Surface)
-                        }
-                        _ => None,
-                    })?;
-                match (shortcut, status) {
-                    (shortcut, event::Status::Captured)
-                        if !matches!(
-                            shortcut,
-                            Shortcut::ModelPickerStep(_) | Shortcut::Terminal
-                        ) =>
-                    {
-                        None
-                    }
-                    _ => Some(Message::Shortcut(id, shortcut)),
-                }
-            }),
+            event::listen_with(key_event),
         ])
     }
 
-    pub(super) fn kind(&self, id: window::Id) -> Option<Kind> {
-        if id == self.main {
-            Some(Kind::Workbench)
-        } else if self.settings == Some(id) {
-            Some(Kind::Settings)
-        } else if self.usage == Some(id) {
-            Some(Kind::Usage)
-        } else {
-            None
-        }
+    pub(super) fn is_main(&self, id: window::Id) -> bool {
+        self.main == id
     }
 
-    pub(super) fn show(&mut self, kind: Kind) -> Task<Message> {
-        let slot = match kind {
-            Kind::Workbench => return focus(self.main),
-            Kind::Settings => &mut self.settings,
-            Kind::Usage => &mut self.usage,
-        };
-        if let Some(id) = *slot {
-            return focus(id);
-        }
-        let (id, open) = kind.open();
-        *slot = Some(id);
-        open
+    pub(super) fn focus_main(&self) -> Task<Message> {
+        window::minimize(self.main, false).chain(window::gain_focus(self.main))
     }
 
-    pub(super) fn close(&self, kind: Kind) -> Task<Message> {
-        let id = match kind {
-            Kind::Workbench => Some(self.main),
-            Kind::Settings => self.settings,
-            Kind::Usage => self.usage,
-        };
-        id.map_or_else(Task::none, window::close)
-    }
-
-    pub(super) fn update(&mut self, message: Message) -> Action {
+    pub(super) fn update(
+        &mut self,
+        message: Message,
+        keybindings: &Keybindings,
+        usage_open: bool,
+    ) -> Action {
         match message {
             Message::CloseRequested(id) | Message::Closed(id) if id == self.main => Action::Quit,
-            Message::CloseRequested(id) => Action::Task(window::close(id)),
-            Message::Closed(id) => {
-                match self.kind(id) {
-                    Some(Kind::Settings) => self.settings = None,
-                    Some(Kind::Usage) => self.usage = None,
-                    _ => {}
-                }
-                Action::Task(Task::none())
-            }
+            Message::CloseRequested(_) | Message::Closed(_) => Action::Task(Task::none()),
             Message::Resized(id, size) => {
                 if id == self.main {
                     self.main_size = size;
@@ -162,9 +126,10 @@ impl Windows {
                 Action::Task(Task::none())
             }
             Message::Titlebar(message) => self.update_titlebar(message),
-            Message::Shortcut(id, shortcut) if id == self.main => Action::Shortcut(shortcut),
-            Message::Shortcut(id, Shortcut::Escape) => Action::Task(window::close(id)),
-            Message::Shortcut(..) => Action::Task(Task::none()),
+            Message::KeyPress(id, press) if id == self.main => press
+                .shortcut(keybindings, usage_open)
+                .map_or_else(|| Action::Task(Task::none()), Action::Shortcut),
+            Message::KeyPress(..) => Action::Task(Task::none()),
         }
     }
 
@@ -183,8 +148,74 @@ impl Windows {
     }
 }
 
+fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        repeat,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    Some(Message::KeyPress(
+        id,
+        KeyPress {
+            key,
+            modifiers,
+            repeat,
+            captured: status == event::Status::Captured,
+        },
+    ))
+}
+
+impl KeyPress {
+    fn shortcut(&self, keybindings: &Keybindings, usage_open: bool) -> Option<Shortcut> {
+        let shortcut = keybindings.shortcut(&self.key, self.modifiers);
+        // The modal layer captures keyboard events. Its own shortcuts still need routing.
+        if usage_open
+            && let Some(shortcut) = shortcut
+                .filter(|shortcut| matches!(shortcut, Shortcut::Usage))
+                .or_else(|| Shortcut::from_usage_key(&self.key, self.modifiers))
+        {
+            return (!self.repeat).then_some(shortcut);
+        }
+        let shortcut = shortcut.or_else(|| match self.key.as_ref() {
+            Key::Character(key) if self.modifiers.is_empty() => {
+                Surface::from_key(key).map(Shortcut::Surface)
+            }
+            _ => None,
+        })?;
+        (!self.captured || matches!(shortcut, Shortcut::ModelPickerStep(_) | Shortcut::Terminal))
+            .then_some(shortcut)
+    }
+}
+
 impl Shortcut {
     pub(in crate::app) const MODEL_PICKER_LABEL: &str = "Ctrl+Shift+M";
+
+    fn from_usage_key(key: &Key, modifiers: Modifiers) -> Option<Self> {
+        if modifiers.is_empty() {
+            let metric = match key.as_ref() {
+                Key::Character("c") => Metric::Cost,
+                Key::Character("t") => Metric::Tokens,
+                Key::Character("l") => Metric::Limits,
+                _ => return None,
+            };
+            return Some(Self::UsageMetric(metric));
+        }
+        if modifiers.command() && modifiers.shift() && !modifiers.alt() {
+            let period = match key.as_ref() {
+                Key::Character("1" | "!") => Period::Day,
+                Key::Character("2" | "@") => Period::Week,
+                Key::Character("3" | "#") => Period::Month,
+                Key::Character("4" | "$") => Period::Quarter,
+                _ => return None,
+            };
+            return Some(Self::UsagePeriod(period));
+        }
+        None
+    }
 
     pub(in crate::app) fn from_key(key: &Key, modifiers: Modifiers) -> Option<Self> {
         if modifiers.command() && !modifiers.alt() {
@@ -195,7 +226,7 @@ impl Shortcut {
                 (Key::Character("j"), false) => Some(Self::Terminal),
                 (Key::Character("b" | "B"), true) => Some(Self::Details),
                 (Key::Character(","), false) => Some(Self::Settings),
-                (Key::Character("u" | "U"), true) => Some(Self::Usage),
+                (Key::Character("u" | "U"), _) => Some(Self::Usage),
                 (Key::Character("m" | "M"), true) => Some(Self::ModelPicker),
                 (
                     Key::Character(digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")),
@@ -219,46 +250,21 @@ impl Shortcut {
     }
 }
 
-impl Kind {
-    fn open(self) -> (window::Id, Task<Message>) {
-        let settings = self.settings();
-        let preferred = settings.size;
-        let (id, open) = window::open(settings);
-        let open = open.then(move |id| {
-            window::monitor_size(id).then(move |monitor| {
-                let size = monitor.map_or(preferred, |monitor| fit_to_monitor(preferred, monitor));
-                let resize = if size == preferred {
-                    Task::none()
-                } else {
-                    window::resize(id, size)
-                };
-                resize.chain(window::set_mode(id, window::Mode::Windowed))
-            })
-        });
-        (id, open)
-    }
-
-    fn settings(self) -> window::Settings {
-        let (size, min_size) = match self {
-            Self::Workbench => (Size::new(1440.0, 860.0), Size::new(850.0, 545.0)),
-            Self::Settings => (Size::new(1000.0, 720.0), Size::new(700.0, 480.0)),
-            Self::Usage => (Size::new(1080.0, 740.0), Size::new(710.0, 480.0)),
-        };
-        window::Settings {
-            size,
-            min_size: Some(min_size),
-            position: window::Position::SpecificWith(initial_position),
-            visible: false,
-            decorations: self != Self::Workbench,
-            icon: Some(brand::window_icon()),
-            exit_on_close_request: false,
-            #[cfg(target_os = "windows")]
-            platform_specific: window::settings::PlatformSpecific {
-                undecorated_shadow: self == Self::Workbench,
-                ..Default::default()
-            },
+fn main_settings() -> window::Settings {
+    window::Settings {
+        size: Size::new(1440.0, 860.0),
+        min_size: Some(Size::new(850.0, 545.0)),
+        position: window::Position::SpecificWith(initial_position),
+        visible: false,
+        decorations: false,
+        icon: Some(brand::window_icon()),
+        exit_on_close_request: false,
+        #[cfg(target_os = "windows")]
+        platform_specific: window::settings::PlatformSpecific {
+            undecorated_shadow: true,
             ..Default::default()
-        }
+        },
+        ..Default::default()
     }
 }
 
@@ -278,6 +284,49 @@ fn initial_position(preferred: Size, monitor: Size) -> Point {
     )
 }
 
-fn focus(id: window::Id) -> Task<Message> {
-    window::minimize(id, false).chain(window::gain_focus(id))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(character: &'static str, modifiers: Modifiers, repeat: bool) -> Event {
+        let key = Key::Character(character.into());
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        })
+    }
+
+    #[test]
+    fn captured_usage_shortcuts_only_route_while_the_overlay_is_open() {
+        let id = window::Id::unique();
+        let bindings = Keybindings::default();
+        let shortcut = |event, status, usage_open| match key_event(event, status, id) {
+            Some(Message::KeyPress(_, event)) => event.shortcut(&bindings, usage_open),
+            _ => None,
+        };
+        let tokens = press("t", Modifiers::empty(), false);
+        assert!(matches!(
+            shortcut(tokens.clone(), event::Status::Ignored, false),
+            Some(Shortcut::Surface(Surface::Terminal))
+        ));
+        assert!(shortcut(tokens.clone(), event::Status::Captured, false).is_none());
+        assert!(matches!(
+            shortcut(tokens, event::Status::Captured, true),
+            Some(Shortcut::UsageMetric(Metric::Tokens))
+        ));
+        let period = press("1", Modifiers::CTRL | Modifiers::SHIFT, false);
+        assert!(matches!(
+            shortcut(period, event::Status::Captured, true),
+            Some(Shortcut::UsagePeriod(Period::Day))
+        ));
+        let repeat = press("t", Modifiers::empty(), true);
+        assert!(shortcut(repeat, event::Status::Captured, true).is_none());
+    }
 }

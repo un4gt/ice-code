@@ -2,6 +2,7 @@ use std::{env, time::Duration};
 
 use octocrab::{FromResponse, Octocrab};
 use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
 use url::form_urlencoded;
 
 use super::{
@@ -20,10 +21,10 @@ const MAX_PAGES: u32 = 5;
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 128 * 1024;
 
-pub(super) struct Github(Octocrab);
+pub(crate) struct Github(Octocrab);
 
 impl Github {
-    pub(super) fn new() -> Result<Self, Error> {
+    pub(crate) fn new() -> Result<Self, Error> {
         let token = match env::var("ICE_GITHUB_TOKEN") {
             Ok(token) => Some(token),
             Err(env::VarError::NotPresent) => None,
@@ -279,8 +280,34 @@ impl Github {
     }
 
     async fn get<T: DeserializeOwned>(&self, route: &str) -> Result<(T, bool), Error> {
+        self.request("GET", route, None).await
+    }
+
+    pub(crate) async fn api(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<Value>,
+    ) -> Result<(Value, bool), Error> {
+        self.request(method, route, body.as_ref()).await
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&Value>,
+    ) -> Result<(T, bool), Error> {
         tokio::time::timeout(TIMEOUT, async {
-            let response = self.0._get(route).await.map_err(|_| Error::Connection)?;
+            let response = match method {
+                "GET" => self.0._get(route).await,
+                "POST" => self.0._post(route, body).await,
+                "PATCH" => self.0._patch(route, body).await,
+                "PUT" => self.0._put(route, body).await,
+                "DELETE" => self.0._delete(route, body).await,
+                _ => return Err(Error::InvalidResponse),
+            }
+            .map_err(|_| Error::Connection)?;
             let code = response.status().as_u16();
             let headers = response.headers();
             let number = |name: &str| {
@@ -320,9 +347,13 @@ impl Github {
                     })
                 })
             });
-            let value = T::from_response(response)
-                .await
-                .map_err(|_| Error::InvalidResponse)?;
+            let value = if code == 204 {
+                serde_json::from_value(Value::Null).map_err(|_| Error::InvalidResponse)?
+            } else {
+                T::from_response(response)
+                    .await
+                    .map_err(|_| Error::InvalidResponse)?
+            };
             Ok((value, more))
         })
         .await

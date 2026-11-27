@@ -1,12 +1,21 @@
 //! Conversation operations shared by provider adapters.
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use t3coder_core::orchestration::{ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
+use t3coder_core::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
 
-mod codex;
+pub(crate) mod acp;
+pub(crate) mod claude;
+pub(crate) mod codex;
+pub(crate) mod native;
+pub(crate) mod opencode;
+pub(crate) mod pi;
+pub(crate) mod registry;
 
 pub use codex::Codex;
 
@@ -20,12 +29,26 @@ pub trait Provider: Send {
 
     fn start_turn<'a>(&'a mut self, request: TurnRequest<'a>) -> BoxFuture<'a, io::Result<Turn>>;
 
+    fn steer_turn<'a>(
+        &'a mut self,
+        turn: &'a Turn,
+        message_id: &'a str,
+        text: &'a str,
+        files: &'a [FileInput],
+    ) -> BoxFuture<'a, io::Result<()>>;
+
     fn interrupt_turn<'a>(&'a mut self, turn: &'a Turn) -> BoxFuture<'a, io::Result<()>>;
 
     fn respond_to_approval<'a>(
         &'a mut self,
         id: &'a RequestId,
         approved: bool,
+    ) -> BoxFuture<'a, io::Result<()>>;
+
+    fn answer_questions<'a>(
+        &'a mut self,
+        id: &'a RequestId,
+        answers: serde_json::Value,
     ) -> BoxFuture<'a, io::Result<()>>;
 
     /// Read the next event in arrival order. A caller can cancel the wait
@@ -37,9 +60,18 @@ pub trait Provider: Send {
 pub struct TurnRequest<'a> {
     pub thread_id: &'a str,
     pub text: &'a str,
+    pub files: &'a [FileInput],
     pub model: Option<&'a str>,
     pub workspace: Option<&'a Path>,
     pub options: &'a TurnOptions,
+    pub output_instructions: Option<&'a str>,
+    pub context: &'a [(uuid::Uuid, String)],
+}
+
+#[derive(Debug)]
+pub struct FileInput {
+    pub path: PathBuf,
+    pub image: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -79,6 +111,19 @@ pub enum ProviderEvent {
         item_id: String,
         text: String,
     },
+    Activity {
+        turn: Turn,
+        item: Activity,
+    },
+    ActivityDelta {
+        turn: Turn,
+        item_id: String,
+        delta: String,
+    },
+    Diff {
+        turn: Turn,
+        patch: String,
+    },
     Usage {
         turn: Turn,
         total: TokenUsage,
@@ -95,6 +140,11 @@ pub enum ProviderEvent {
         prompt: ApprovalPrompt,
     },
     ApprovalResolved(RequestId),
+    Questions {
+        turn: Turn,
+        id: RequestId,
+        questions: Vec<serde_json::Value>,
+    },
     TurnFinished {
         turn: Turn,
         status: TurnStatus,

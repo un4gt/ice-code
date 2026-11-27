@@ -1,0 +1,266 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+
+import { promptContent, questionAnswers, questionsFor } from "./input.mjs";
+import { diagnostic, loadSdk, openQuery, probe, untilAbort } from "./sdk.mjs";
+
+const VERSION = 1;
+const FRAME_BYTES = 4 * 1024 * 1024;
+const MODES = {
+  supervised: "default",
+  accept_edits: "acceptEdits",
+  auto: "auto",
+  full_access: "bypassPermissions",
+};
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const host = new AbortController();
+let active;
+
+lines.once("close", () => {
+  host.abort();
+  if (active) {
+    active.stopping = true;
+    active.controller.abort();
+    cancelInteractions(active);
+  }
+});
+process.stdout.once("error", () => lines.close());
+
+function send(frame) {
+  if (host.signal.aborted) return;
+  const line = JSON.stringify({ v: VERSION, ...frame }) + "\n";
+  if (Buffer.byteLength(line) > FRAME_BYTES) throw new Error("Claude sidecar output exceeds the frame limit");
+  process.stdout.write(line);
+}
+
+function read(line) {
+  if (Buffer.byteLength(line) >= FRAME_BYTES) throw new Error("Claude sidecar input exceeds the frame limit");
+  const frame = JSON.parse(line);
+  if (frame?.v !== VERSION) throw new Error("Unsupported Claude sidecar protocol version");
+  return frame;
+}
+
+function event(run, kind, fields) {
+  send({ type: "event", turn_id: run.id, event: kind, ...fields });
+}
+
+function cancelInteractions(run) {
+  for (const settle of run.pending.values()) settle(null);
+}
+
+function ask(run, signal, kind, fields) {
+  if (signal.aborted || run.controller.signal.aborted || run.stopping) return null;
+  const id = randomUUID();
+  return new Promise((resolve, reject) => {
+    const abort = () => settle(null);
+    const settle = (answer) => {
+      run.pending.delete(id);
+      signal.removeEventListener("abort", abort);
+      run.controller.signal.removeEventListener("abort", abort);
+      resolve(answer);
+      event(run, "resolved", { id });
+    };
+    run.pending.set(id, settle);
+    signal.addEventListener("abort", abort, { once: true });
+    run.controller.signal.addEventListener("abort", abort, { once: true });
+    try {
+      event(run, kind, { id, ...fields });
+    } catch (error) {
+      reject(error);
+      settle(null);
+    }
+  });
+}
+
+async function permission(run, mode, tool, input, { signal, toolUseID, decisionReason }) {
+  const denied = (message) => ({ behavior: "deny", message, toolUseID });
+  if (tool === "AskUserQuestion") {
+    const questions = questionsFor(input);
+    if (!questions.length) return denied("Claude sent invalid questions");
+    const response = await ask(run, signal, "questions", { questions });
+    const answers = response?.approved && questionAnswers(questions, response.answers);
+    return answers
+      ? { behavior: "allow", updatedInput: { ...input, answers }, toolUseID }
+      : denied("The user did not answer the questions");
+  }
+  const detail = input.command ?? input.file_path ?? input.notebook_path ?? input.plan ?? JSON.stringify(input);
+  const answer = await ask(run, signal, "approval", {
+    tool, detail: `${tool}\n${detail}`, reason: decisionReason,
+  });
+  if (!answer?.approved) return denied("The user did not approve the tool");
+  return {
+    behavior: "allow",
+    updatedInput: input,
+    toolUseID,
+    ...(tool === "ExitPlanMode"
+      ? { updatedPermissions: [{ type: "setMode", mode, destination: "session" }] }
+      : {}),
+  };
+}
+
+function optionsFor(run, start) {
+  const mode = MODES[start.permissions];
+  if (!mode) throw new Error("Invalid Claude permission mode");
+  const askFor = start.permissions === "supervised"
+    ? ["Bash", "PowerShell", "Edit", "MultiEdit", "Write", "NotebookEdit"]
+    : start.permissions === "accept_edits" ? ["Bash", "PowerShell"] : [];
+  return {
+    ...(start.resume ? { resume: start.session_id } : { sessionId: start.session_id }),
+    persistSession: true,
+    ...(start.model ? { model: start.model } : {}),
+    ...(start.effort ? { effort: start.effort } : {}),
+    tools: { type: "preset", preset: "claude_code" },
+    systemPrompt: { type: "preset", preset: "claude_code", append: start.output_instructions ?? "" },
+    includePartialMessages: true,
+    permissionMode: start.plan ? "plan" : mode,
+    ...(mode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
+    settings: {
+      ...(start.fast != null ? { fastMode: start.fast } : {}),
+      permissions: { ask: [...askFor, "ExitPlanMode"] },
+    },
+    canUseTool: (tool, input, context) => permission(run, mode, tool, input, context),
+  };
+}
+
+async function* prompt(run, start, content) {
+  if (run.stopping || run.controller.signal.aborted) return;
+  yield {
+    type: "user",
+    uuid: run.id,
+    session_id: start.session_id,
+    parent_tool_use_id: null,
+    message: { role: "user", content },
+  };
+  await untilAbort(run.controller.signal);
+}
+
+function sdkMessage(run, start, message) {
+  if (message.parent_tool_use_id != null || message.isReplay === true) return;
+  if (message.session_id && message.session_id !== start.session_id) {
+    throw new Error("Claude returned a different session ID");
+  }
+  if (!run.confirmed && message.session_id && (
+    message.type === "result" || message.type === "system" && message.subtype === "init"
+  )) {
+    run.confirmed = true;
+    event(run, "session", { session_id: message.session_id });
+  }
+
+  const { type, uuid } = message;
+  if (type === "user") {
+    const content = message.message?.content;
+    if (!Array.isArray(content)) return;
+    const results = content.filter((block) => block.type === "tool_result").map((block) => {
+      let text = block.content;
+      if (Array.isArray(text)) {
+        text = text.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+      }
+      return {
+        type: block.type,
+        tool_use_id: block.tool_use_id,
+        is_error: block.is_error,
+        content: typeof text === "string" && text
+          ? Buffer.from(text).subarray(0, 24 * 1024).toString("utf8")
+          : undefined,
+      };
+    });
+    if (results.length) event(run, "message", { message: { type, uuid, message: { content: results } } });
+  } else if (type === "assistant" || type === "stream_event" || type === "result") {
+    event(run, "message", { message });
+  }
+}
+
+function resultStatus(result) {
+  if (result.subtype === "success" && !result.is_error) return { status: "completed" };
+  const message = result.errors?.join("\n") || result.result || `Claude ended with ${result.subtype}`;
+  return { status: "failed", message: diagnostic(message) };
+}
+
+async function turn(sdk, run, start) {
+  let result;
+  try {
+    const content = await promptContent(start.text, start.files, run.controller.signal);
+    if (run.stopping) return;
+    run.query = openQuery(sdk, prompt(run, start, content), run.controller, optionsFor(run, start));
+    while (true) {
+      const next = await run.query.runtime.next();
+      if (next.done) throw new Error("Claude CLI closed the stream before sending a result");
+      const message = next.value;
+      sdkMessage(run, start, message);
+      if (message.type === "result") {
+        result = run.stopping ? { status: "interrupted" } : resultStatus(message);
+        break;
+      }
+      if (process.stdout.writableNeedDrain) await once(process.stdout, "drain", { signal: host.signal });
+    }
+  } catch (error) {
+    result = run.stopping
+      ? { status: "interrupted" }
+      : { status: "failed", message: run.query?.detail(error) ?? diagnostic(error) };
+  } finally {
+    run.finished = true;
+    cancelInteractions(run);
+    try {
+      if (run.query) await run.query.close();
+    } catch (error) {
+      send({ type: "error", kind: "initialization", message: diagnostic(error) });
+      lines.close();
+    }
+    if (active === run) active = undefined;
+    event(run, "finished", result ?? { status: "interrupted" });
+  }
+}
+
+function stop(run) {
+  if (run.finished || run.stopping) return;
+  run.stopping = true;
+  cancelInteractions(run);
+  if (!run.query) run.controller.abort();
+  else void run.query.runtime.interrupt().catch(() => run.controller.abort());
+}
+
+async function main() {
+  const commands = lines[Symbol.asyncIterator]();
+  const first = await commands.next();
+  if (first.done) return;
+  const boot = read(first.value);
+  if (boot.type !== "boot") throw new Error("Expected a Claude sidecar boot frame");
+  const sdk = await loadSdk(boot.claude_path, boot.cwd, host.signal);
+  send({ type: "hello", sdk_version: sdk.sdkVersion, cli_version: sdk.cliVersion });
+  if (boot.probe) {
+    send({ type: "models", models: await probe(sdk, host.signal) });
+    return;
+  }
+  for await (const line of commands) {
+    const frame = read(line);
+    switch (frame.type) {
+      case "start": {
+        if (active) throw new Error("Claude already has an active turn");
+        const run = { id: frame.turn_id, controller: new AbortController(), pending: new Map() };
+        active = run;
+        run.done = turn(sdk, run, frame);
+        break;
+      }
+      case "respond":
+        if (active?.id === frame.turn_id) active.pending.get(frame.id)?.(frame);
+        break;
+      case "interrupt":
+        if (active?.id === frame.turn_id) stop(active);
+        break;
+      default:
+        throw new Error("Unexpected Claude sidecar command");
+    }
+  }
+}
+
+try {
+  await main();
+} catch (error) {
+  send({ type: "error", kind: error.kind ?? "initialization", message: diagnostic(error) });
+} finally {
+  lines.close();
+  await active?.done;
+  process.stdin.pause();
+}

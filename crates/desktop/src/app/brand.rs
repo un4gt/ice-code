@@ -1,9 +1,44 @@
 use std::sync::LazyLock;
 
 use iced::{
-    widget::svg::{Handle, Svg},
+    Color, Element,
+    widget::svg::{Handle, Style, Svg},
     window,
 };
+use shadcn_iced::icon::lucide;
+use t3coder_server::local::ProviderDriver;
+
+pub(super) fn provider_icon<M: 'static>(
+    driver: Option<ProviderDriver>,
+    color: Color,
+    size: u32,
+) -> Element<'static, M> {
+    macro_rules! provider_mark {
+        ($name:literal) => {{
+            static ICON: LazyLock<Handle> = LazyLock::new(|| {
+                Handle::from_memory(
+                    include_bytes!(concat!("../../../../assets/providers/", $name, ".svg"))
+                        .as_slice(),
+                )
+            });
+            ICON.clone()
+        }};
+    }
+    let handle = match driver {
+        Some(ProviderDriver::Codex) => provider_mark!("codex"),
+        Some(ProviderDriver::Claude) => provider_mark!("claude"),
+        Some(ProviderDriver::OpenCode) => provider_mark!("opencode"),
+        Some(ProviderDriver::Pi) => provider_mark!("pi"),
+        Some(ProviderDriver::Acp) | None => {
+            return lucide::BOT.sized(size).color(color).into();
+        }
+    };
+    Svg::new(handle)
+        .width(size)
+        .height(size)
+        .style(move |_, _| Style { color: Some(color) })
+        .into()
+}
 
 pub(super) fn titlebar_icon() -> Svg<'static> {
     static MARK: LazyLock<Handle> = LazyLock::new(|| {
