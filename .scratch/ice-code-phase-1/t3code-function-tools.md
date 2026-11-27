@@ -90,6 +90,93 @@
 | Issue | `list_issues`、`read_issue`、`create_issue`、`comment_on_issue`、`set_issue_state`、`link_issue`、`unlink_issue`、`list_thread_issues` | [tools](../../refrence/t3code/apps/server/src/mcp/toolkits/issues/tools.ts#L381) · [handlers](../../refrence/t3code/apps/server/src/mcp/toolkits/issues/handlers.ts#L1) |
 | 工具搜索 | `tool_search` | [tools](../../refrence/t3code/apps/server/src/mcp/toolkits/toolSearch/tools.ts#L23) · [handlers](../../refrence/t3code/apps/server/src/mcp/toolkits/toolSearch/handlers.ts#L1) |
 
+## Ice Code 实现状态
+
+工具名以此表的 Ice Code 注册名为准。上文中的 `t3_` 名称对应参考版本。`已实测` 表示本机 Codex 以 `gpt-6.2-sol` 和 `high` 发起调用，且服务端记录了成功结果。部分实现项注明了已验证的调用和与参考实现的差异。
+
+Codex 在 `thread/start`、`thread/resume` 和 `thread/fork` 收到线程的 HTTP MCP 配置。`ice-code-direct` 暴露 `delegate_task` 和 `ice_thread_wait`，普通入口保存其余工具。调用通过本机回环地址和 run 凭据鉴权。 [Codex 适配器](../../crates/server/src/provider/codex.rs) · [MCP 服务](../../crates/server/src/mcp.rs) · [模型实测](../../crates/server/src/orchestration/mcp_tests.rs)
+
+本机工作区回归通过 42 项。四组独立的 Codex 6.2 Sol High 实测通过，覆盖 23 个不同的工具，包括恢复线程、从稳定运行分叉、分叉中调用工具和一次性私密引用。用例使用临时项目、用户数据目录和模拟输入。Windows Computer Use 原生管道不可用，Iced 界面交互待测。 [服务端用例](../../crates/server/src/mcp/tests.rs) · [模型用例](../../crates/server/src/orchestration/mcp_tests.rs)
+
+| 工具集 | Ice Code 注册名 | 状态 | 验证及差异 |
+| --- | --- | --- | --- |
+| 编排 | `orchestrator_capabilities` | 部分实现 | Codex 6.2 Sol High 实测 查找 `gpt-6.2-sol` 及模型选项。 本机 Codex。跨环境、跨 Provider 能力待接入。 |
+| 编排 | `delegate_task` | 部分实现 | Codex 6.2 Sol High 实测 本机同步委派。 已接通本机 shared、worktree、等待与唤醒。远端委派待接入。 |
+| 编排 | `task_status` | 部分实现 | Codex 6.2 Sol High 实测 读取终态和任务摘要。 已接通本机结果确认。远端结果和交付迁移记录待接入。 |
+| 编排 | `task_cancel` | 部分实现 | 已接通本机取消与子任务停止。远端取消待接入。 |
+| 编排 | `ice_workflow_stop` | 依赖 Provider 能力 | 注册与能力拒绝已接入。实际停止依赖 Claude workflow 适配器。 |
+| 编排 | `ice_background_wait` | 依赖 Provider 能力 | 按 Provider 的 background-wait 能力暴露。本机 Codex 未提供该能力。 |
+| 编排 | `schedule_task` | 部分实现 | Codex 6.2 Sol High 实测保存禁用的间隔任务和签名 webhook 配置。签名密钥单独存储，`secretRef` 仅消费一次。本机支持间隔、固定时刻和单次任务。Webhook 交付、验签和去重依赖接收服务。 |
+| 编排 | `list_scheduled_tasks` | 完成，已实测 | Codex 6.2 Sol High 实测 列出已保存任务。 |
+| 编排 | `delete_scheduled_task` | 完成，已实测 | Codex 6.2 Sol High 实测 删除已保存任务。 |
+| 编排 | `request_secret` | 完成，已实测 | Codex 6.2 Sol High 实测打开私密输入卡片，测试用户提交后取得一次性引用，再将引用交给 `schedule_task`。本机测试覆盖直接保存、多个字段分别写入用户专属文件、超时关闭和防止重复消费。Iced 提供隐藏输入、打开设置页面和拒绝操作。 |
+| 编排 | `create_threads` | 完成，已实测 | Codex 6.2 Sol High 实测 创建顶层空线程。 |
+| 编排 | `ice_environment_links` | 待实现 | 待接入 Linked Environments 的凭据、状态及访问范围。 |
+| 编排 | `ice_environment_link` | 待实现 | 待接入用户授权和对端配对。 |
+| 编排 | `ice_environment_unlink` | 待实现 | 待接入对端授权撤销。 |
+| 线程 | `ice_thread_launch` | 部分实现 | Codex 6.2 Sol High 实测 创建空线程和从本地 `main` 创建工作树。 已接通本机 Scratch、根目录、工作树、附件和输出约束。多仓库工作树和远端启动待接入。 |
+| 线程 | `ice_thread_list` | 完成，已实测 | Codex 6.2 Sol High 实测 调用线程所在项目的列表。 |
+| 线程 | `ice_thread_read` | 完成，已实测 | Codex 6.2 Sol High 实测 消息视图。 |
+| 线程 | `ice_thread_search` | 完成，已实测 | Codex 6.2 Sol High 实测 按标题搜索。 |
+| 线程 | `ice_thread_send` | 完成，已实测 | Codex 6.2 Sol High 实测 启动带 JSON Schema 的消息。 queue、steer、restart 和取消后的重试待实测。 |
+| 线程 | `ice_thread_send_attachments` | 完成，已测试 | 本地测试覆盖将已上传文件附到排队消息。 |
+| 线程 | `ice_thread_wait` | 部分实现 | Codex 6.2 Sol High 实测 空线程及 `untilOutput` 读回 JSON。 本机运行、JSON 输出、队列和委派结算。Provider 后台活动和远端等待待接入。 |
+| 线程 | `ice_thread_interrupt` | 完成，待测试 |  |
+| 线程 | `ice_thread_update` | 完成，已实测 | Codex 6.2 Sol High 实测改名。重新生成返回 `titleRegeneration`，随后由本机标题生成器写回。相同重试键返回原回执。重新生成的 MCP 调用待实测。 |
+| 线程 | `ice_thread_configure` | 完成，已实测 | Codex 6.2 Sol High 实测 读取当前模型和思考级别。 写入分支待实测。 |
+| 线程 | `ice_thread_organize` | 完成，已实测 | Codex 6.2 Sol High 实测 置顶。 其余整理操作待实测。 |
+| 线程 | `ice_thread_transfer` | 部分实现 | Codex 6.2 Sol High 实测从上一次稳定运行创建原生分叉，并在分叉线程中调用工具。已接通便携上下文合并。历史 checkpoint 与上游迁移详情待接入。 |
+| 线程 | `ice_queue` | 完成，已测试 | 本地测试覆盖编辑、读取、取消排队消息。 |
+| 线程 | `ice_pending_request` | 完成，待测试 |  |
+| 线程 | `ice_submit_output` | 完成，已实测 | Codex 6.2 Sol High 实测 子线程按 Schema 提交 JSON。 |
+| 线程 | `run_scheduled_task_now` | 完成，待测试 |  |
+| 项目 | `ice_project_list` | 完成，已实测 | Codex 6.2 Sol High 实测 项目列表。 |
+| 项目 | `ice_project_read` | 完成，已实测 | Codex 6.2 Sol High 实测 按 ID 读取项目。 |
+| 项目 | `ice_project_create` | 部分实现 | 本地测试覆盖登记临时目录、发现直属和包目录下的 Git 仓库。支持 `t3.json` 的 `ignoreRepositories` 和 JSON 格式的 `.code-workspace` 目录名称。新建 Git 项目包含 README、图标和初始提交。JSONC 工作区文件仍待对齐。 |
+| 项目 | `ice_project_update` | 部分实现 | 本地测试覆盖改名与置顶。更新根目录时重新发现 Git 目录，读取和列表也会刷新。自动拉取、跟踪目录和图标在客户端的完整联动待接入。 |
+| 项目 | `ice_project_delete` | 完成，已测试 | 本地测试覆盖删除项目记录并保留目录。 |
+| 项目 | `ice_project_clone` | 部分实现 | 支持 remoteUrl 以及 GitHub、GitLab 的仓库路径。其它托管服务和协议自动选择待对齐。 |
+| 附件 | `ice_attachment_prepare_upload` | 完成，已测试 | 本地测试覆盖校验上传长度并保存文件。 |
+| 附件 | `ice_attachment_discard` | 完成，待测试 |  |
+| 环境 | `ice_environment_read` | 完成，待测试 |  |
+| 环境 | `ice_environment_preferences_update` | 部分实现 | 本地测试覆盖保存工作树偏好。 偏好已持久化，部分运行行为已接通。其余行为联动待核对。 |
+| 工作树 | `ice_worktree_handoff` | 部分实现 | 已接通单仓库切换、继续提示和用户配置的设置脚本。多仓库工作树待接入。 |
+| 工作树 | `ice_worktree_status` | 完成，已实测 | Codex 6.2 Sol High 实测 读取当前项目工作树状态。 |
+| 工作树 | `ice_worktree_list` | 完成，已实测 | Codex 6.2 Sol High 实测 列出临时 Git 仓库分支。 |
+| 向用户发消息 | `send_to_user` | 完成，待测试 |  |
+| 主题 | `ice_theme_read` | 部分实现 | 本地测试覆盖读取发布的主题。 读本机发布主题。背景图索引和完整主题指南待接入。 |
+| 主题 | `ice_theme_set` | 部分实现 | 本地测试覆盖发布颜色主题。 已接通 Web 主题配置与 Iced 色板。Iced 覆盖的色彩角色和背景图仍有差异。 |
+| PR | `link_pull_request` | 完成，待测试 |  |
+| PR | `link_pull_requests` | 完成，已测试 | 本地测试覆盖批量关联及无效 URL。 |
+| PR | `unlink_pull_request` | 完成，已测试 | 本地测试覆盖移除本地关联。 |
+| PR | `unlink_pull_requests` | 完成，待测试 |  |
+| PR | `list_thread_pull_requests` | 完成，已测试 | 本地测试覆盖列出关联记录。 |
+| PR | `watch_pull_request` | 部分实现 | GitHub 状态轮询及本机唤醒已接通。上游监测规则和真实仓库待联调。 |
+| PR | `unwatch_pull_request` | 部分实现 | GitHub 本机监听停止已接通。实际轮询链路待测。 |
+| PR | `write_pull_request_guides` | 部分实现 | 原生设置中启用后，可为本机有 checkout 的 GitHub PR 批量启动后台指南，同一 head 的运行可复用。本机测试覆盖禁用状态、无效目标、精确 checkout、差异和清理。多托管平台、评审历史与堆栈输入，以及真实 PR 仍待验证。 |
+| PR | `read_pull_request_guide` | 部分实现 | GitHub 路径返回已存指南、运行状态、当前 head 与过期标志。真实 PR 和其他托管平台待接入或验证。 |
+| PR | `pull_request_read` | 部分实现 | GitHub 数据及分节读取已接通。原始补丁和部分摘要字段待对齐。 |
+| PR | `pull_request_list` | 部分实现 | GitHub 列表与筛选已接通。评审结论和检查摘要待接入。 |
+| PR | `pull_request_create` | 部分实现 | GitHub 普通 PR 和关联已接通。其它托管服务待接入。 |
+| PR | `pull_request_update` | 部分实现 | GitHub 元数据、标签、评审人和 draft 已接通。真实仓库待联调。 |
+| PR | `pull_request_respond` | 部分实现 | GitHub 评论和评审线程操作已接通。真实仓库待联调。 |
+| PR | `pull_request_review` | 部分实现 | GitHub 评审和行内评论已接通。真实仓库待联调。 |
+| PR | `pull_request_merge` | 部分实现 | GitHub 合并与 SHA 校验已接通。原子堆栈合并待接入。 |
+| Issue | `list_issues` | 部分实现 | GitHub Issues 列表和搜索已接通。其它 tracker 待接入。 |
+| Issue | `read_issue` | 部分实现 | GitHub issue、评论和状态已接通。关联 PR 查询与其它 tracker 待接入。 |
+| Issue | `create_issue` | 部分实现 | GitHub 创建已接通。其它 tracker 和真实仓库待联调。 |
+| Issue | `comment_on_issue` | 部分实现 | GitHub 评论已接通。其它 tracker 和真实仓库待联调。 |
+| Issue | `set_issue_state` | 部分实现 | GitHub 状态更新已接通。其它 tracker 和真实仓库待联调。 |
+| Issue | `link_issue` | 部分实现 | GitHub 链接记录已接通。客户端展示待接入。 |
+| Issue | `unlink_issue` | 部分实现 | GitHub 链接记录可移除。客户端展示待接入。 |
+| Issue | `list_thread_issues` | 部分实现 | GitHub 链接记录可读取。客户端展示待接入。 |
+| 工具搜索 | `tool_search` | 完成，已测试 | 本地测试覆盖延迟列表、同一凭据加载和 SSE 通知。 |
+| 浏览器预览 | `preview_status`、`preview_open`、`preview_dialog`、`preview_navigate`、`preview_resize`、`preview_set_appearance`、`preview_snapshot`、`preview_act`、`preview_evaluate`、`preview_wait_for`、`preview_recording_start`、`preview_recording_stop` |  |  |
+| 预览面板 | `ice_preview_list`、`ice_preview_close` |  |  |
+| HTML | `html_preview`、`html_render` |  |  |
+| 设备 | `device_list`、`device_open`、`device_screenshot`、`device_close` |  |  |
+| CI | `ci_logs`、`ci_rerun` |  |  |
+
 ## 上游测试
 
 - Codex 启动请求中的两个 MCP 配置、工具筛选和凭据字段。 [CodexAdapterV2.test.ts](../../refrence/t3code/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.test.ts#L2698)
