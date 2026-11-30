@@ -1,14 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use iced::{
-    Center, Element, Fill, Padding, Task,
+    Center, Element, Fill, Task,
     widget::{Space, column, container, row, text},
 };
 use shadcn_iced::{
     card::{Size, card},
     input::input,
     primitive::Pressable,
-    scroll_area::scroll_area,
     sidebar::button_style,
 };
 use t3coder_core::{
@@ -19,7 +18,7 @@ use t3coder_server::local::Session;
 use uuid::Uuid;
 
 use crate::app::{
-    backend,
+    backend, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -84,6 +83,7 @@ pub(super) struct Picker {
     name: String,
     remote: String,
     cwd: PathBuf,
+    server: Option<crate::app::settings::providers::remote::Remote>,
     listing: Option<DirectoryListing>,
     error: Option<String>,
     preparing: Option<Uuid>,
@@ -91,9 +91,24 @@ pub(super) struct Picker {
 
 impl Picker {
     pub(super) fn new(path: &Path, cwd: PathBuf) -> (Self, Task<Message>) {
+        Self::from_input(directory_input(path), cwd, None)
+    }
+
+    pub(super) fn remote(
+        server: crate::app::settings::providers::remote::Remote,
+    ) -> (Self, Task<Message>) {
+        Self::from_input(".".into(), PathBuf::new(), Some(server))
+    }
+
+    fn from_input(
+        input: String,
+        cwd: PathBuf,
+        server: Option<crate::app::settings::providers::remote::Remote>,
+    ) -> (Self, Task<Message>) {
         let state = Self {
             source: Source::Local,
-            input: directory_input(path),
+            input,
+            server,
             name: String::new(),
             remote: String::new(),
             cwd,
@@ -108,6 +123,12 @@ impl Picker {
     fn browse(&self) -> Task<Message> {
         let request = self.input.clone();
         let (path, cwd) = (request.clone(), self.cwd.clone());
+        if let Some(remote) = self.server.clone() {
+            return Task::perform(
+                async move { remote.browse(&path).await.map_err(|e| e.to_string()) },
+                move |result| Message::Listed { request, result },
+            );
+        }
         Task::perform(
             backend::blocking(move || workspace::browse(&path, &cwd)),
             move |result| Message::Listed { request, result },
@@ -173,7 +194,11 @@ impl Picker {
             }
             Message::Browse => return Action::Task(self.browse()),
             Message::Enter(path) => {
-                self.input = directory_input(&path);
+                self.input = if self.server.is_some() {
+                    format!("{}/", path.to_string_lossy().trim_end_matches(['/', '\\']))
+                } else {
+                    directory_input(&path)
+                };
                 self.listing = None;
                 self.error = None;
                 return Action::Task(self.browse());
@@ -190,6 +215,21 @@ impl Picker {
             },
             Message::Listed { .. } => {}
             Message::Open if self.ready() => {
+                if let Some(remote) = self.server.clone() {
+                    let request = Uuid::new_v4();
+                    let path = self.input.trim().to_owned();
+                    self.preparing = Some(request);
+                    return Action::Task(Task::perform(
+                        async move {
+                            remote
+                                .open_project(&path)
+                                .await
+                                .map(Box::new)
+                                .map_err(|e| e.to_string())
+                        },
+                        move |result| Message::Prepared { request, result },
+                    ));
+                }
                 if self.source == Source::Local {
                     return Action::Open(PathBuf::from(self.input.trim()));
                 }
@@ -205,6 +245,7 @@ impl Picker {
         let busy = self.preparing.is_some();
         let sources = Source::ALL
             .into_iter()
+            .filter(|source| self.server.is_none() || *source == Source::Local)
             .fold(row![].spacing(4), |row, source| {
                 let variant = if self.source == source {
                     ButtonStyle::Selected
@@ -212,8 +253,15 @@ impl Picker {
                     ButtonStyle::Quiet
                 };
                 row.push(
-                    style::control(source.label(), variant)
-                        .on_press_maybe((!busy).then_some(Message::Source(source))),
+                    style::control(
+                        if self.server.is_some() {
+                            "Remote folder"
+                        } else {
+                            source.label()
+                        },
+                        variant,
+                    )
+                    .on_press_maybe((!busy).then_some(Message::Source(source))),
                 )
             });
         let directory_label = if self.source == Source::Local {
@@ -281,19 +329,16 @@ impl Picker {
         };
         let open = style::control(label, ButtonStyle::Primary)
             .on_press_maybe((!busy && self.ready()).then_some(Message::Open));
-        let panel =
-            card()
-                .size(Size::Sm)
-                .title("Add project")
-                .action(
-                    style::control("Cancel", ButtonStyle::Quiet)
-                        .on_press_maybe((!busy).then_some(Message::Cancel)),
-                )
-                .content(body.push(
-                    scroll_area(container(list).padding(Padding::ZERO.right(12.0))).height(Fill),
-                ))
-                .footer(row![Space::new().width(Fill), open])
-                .width(Fill);
+        let panel = card()
+            .size(Size::Sm)
+            .title("Add project")
+            .action(
+                style::control("Cancel", ButtonStyle::Quiet)
+                    .on_press_maybe((!busy).then_some(Message::Cancel)),
+            )
+            .content(body.push(scrolling::vertical(list, |scroll| scroll.height(Fill))))
+            .footer(row![Space::new().width(Fill), open])
+            .width(Fill);
         container(container(panel).max_width(640))
             .padding(28)
             .center_x(Fill)

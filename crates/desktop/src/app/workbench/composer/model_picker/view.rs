@@ -8,16 +8,17 @@ use shadcn_iced::{
     input::input,
     kbd::kbd,
     primitive::{Align, Anchored, Side, composition},
-    scroll_area::scroll_area,
     separator::{separator, vertical_separator},
     tokens,
     tooltip::tooltip,
 };
 use t3coder_core::orchestration::{ModelSpeed, ProviderModel, TurnOptions};
+use t3coder_core::provider::ProviderDriver;
 
 use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Selection};
 use crate::app::{
     brand::provider_icon,
+    scrolling,
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
 };
@@ -31,6 +32,7 @@ impl ModelPicker {
         selection: &Selection,
         context: Option<Context<'a>>,
         viewport: Viewport,
+        input_size: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
         let width = viewport.width;
@@ -41,11 +43,31 @@ impl ModelPicker {
         let label = selected
             .as_ref()
             .map_or("Model", |(_, model, _)| model.entry.name.as_str());
+        let short_label = selected.as_ref().and_then(|(_, model, _)| {
+            let rest = match model.catalog.driver {
+                ProviderDriver::Codex => label
+                    .strip_prefix("GPT-")
+                    .or_else(|| label.strip_prefix("GPT ")),
+                ProviderDriver::Claude => label.strip_prefix("Claude "),
+                _ => None,
+            }?
+            .trim();
+            rest.split([' ', '-'])
+                .any(|word| word.chars().any(char::is_alphabetic))
+                .then(|| {
+                    if rest.contains(' ') {
+                        rest.to_owned()
+                    } else {
+                        rest.replace('-', " ")
+                    }
+                })
+        });
         let effort = selected
             .as_ref()
             .and_then(|(_, _, options)| options.reasoning_effort.as_deref())
             .map(effort_label);
-        let show_effort = width >= 228.0 && effort.is_some();
+        let label_size = (input_size * 0.92).clamp(9.0, 16.0);
+        let show_effort = width >= 370.0 && effort.is_some();
         let model_width = (width - if show_effort { 250.0 } else { 180.0 }).min(166.0);
         let trigger = style::control_with(
             row![provider_icon(
@@ -53,23 +75,29 @@ impl ModelPicker {
                 cs.muted,
                 16
             )]
-            .push((width >= 300.0).then(|| clipped_label(label, style::TEXT_SIZE, model_width)))
+            .push((width >= 300.0).then(|| {
+                clipped_label(
+                    short_label.as_deref().unwrap_or(label),
+                    label_size,
+                    model_width,
+                )
+            }))
             .push(
                 effort
                     .as_ref()
                     .filter(|_| show_effort)
-                    .map(|label| text(label.clone()).size(style::TEXT_SIZE).color(cs.muted)),
+                    .map(|label| text(label.clone()).size(label_size).color(cs.muted)),
             )
-            .push(lucide::CHEVRON_DOWN.sized(12))
             .align_y(Center)
             .spacing(5),
             ButtonStyle::Plain,
         )
-        .size(Size::Default)
-        .padding_x(6.0)
+        .size(Size::Sm)
+        .padding_x(4.0)
         .disabled(selected.is_none())
         .on_press_maybe(selected.is_some().then_some(Message::Toggle));
 
+        let trigger = container(trigger).id("composer-model");
         let Some((context, model, options)) = selected else {
             return tooltip(trigger, "Provider models unavailable").into();
         };
@@ -161,7 +189,7 @@ impl ModelPicker {
             cs,
         );
         let active = self.active_provider(context, selection);
-        let mut options = column![favorites, separator()].spacing(4);
+        let mut options = column![favorites, separator()].spacing(4).width(37);
         for catalog in context.providers() {
             options = options.push(rail_tab(
                 provider_icon(Some(catalog.driver), cs.text, 19),
@@ -172,9 +200,8 @@ impl ModelPicker {
                 cs,
             ));
         }
-        container(scroll_area(options).height(Fill))
+        container(scrolling::vertical(options, |scroll| scroll.height(Fill)))
             .padding([8, 3])
-            .width(43)
             .height(Fill)
             .into()
     }
@@ -225,7 +252,7 @@ impl ModelPicker {
         column![
             header,
             separator(),
-            scroll_area(list).id(LIST).width(Fill).height(Fill),
+            scrolling::vertical(list, |scroll| scroll.id(LIST).width(Fill).height(Fill)),
         ]
         .spacing(5)
         .padding([3, 11])
@@ -319,7 +346,7 @@ fn reasoning<'a>(
     let header = row![
         text("Reasoning").size(style::TEXT_SIZE).color(cs.muted),
         Space::new().width(Fill),
-        clipped_label(&model.name, 12, width - 92.0),
+        clipped_label(&model.name, 12.0, width - 92.0),
     ]
     .height(36)
     .align_y(Center);
@@ -351,7 +378,7 @@ fn reasoning<'a>(
     column![
         header,
         separator(),
-        scroll_area(list).width(Fill).height(Fill)
+        scrolling::vertical(list, |scroll| scroll.width(Fill).height(Fill)),
     ]
     .spacing(5)
     .padding([3, 11])
@@ -410,7 +437,7 @@ fn selection_style(selected: bool) -> ButtonStyle {
 
 fn clipped_label<Message>(
     label: &str,
-    size: u32,
+    size: f32,
     width: f32,
 ) -> container::Container<'static, Message> {
     container(

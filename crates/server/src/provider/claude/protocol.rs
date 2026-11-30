@@ -22,7 +22,7 @@ pub(super) enum Command<'a> {
     Boot {
         probe: bool,
         cwd: &'a Path,
-        claude_path: Option<&'a Path>,
+        claude_path: &'a Path,
     },
     Start {
         turn_id: &'a str,
@@ -70,6 +70,10 @@ pub(super) enum Frame {
     },
     Models {
         models: Vec<Model>,
+        #[serde(default)]
+        commands: Vec<serde_json::Value>,
+        #[serde(default)]
+        skills: Vec<serde_json::Value>,
     },
     Error {
         kind: ErrorKind,

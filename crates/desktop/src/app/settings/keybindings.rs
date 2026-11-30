@@ -25,8 +25,26 @@ const COMMANDS: &[Command] = &[
     Command {
         id: "search",
         title: "Search threads",
-        default: "Ctrl+F",
+        default: "Ctrl+Shift+F",
         shortcut: Shortcut::Search,
+    },
+    Command {
+        id: "find-in-thread",
+        title: "Find in thread",
+        default: "Ctrl+F",
+        shortcut: Shortcut::Find,
+    },
+    Command {
+        id: "command-palette",
+        title: "Command palette",
+        default: "Ctrl+K",
+        shortcut: Shortcut::Palette,
+    },
+    Command {
+        id: "file-picker",
+        title: "Go to file",
+        default: "Ctrl+P",
+        shortcut: Shortcut::FilePicker,
     },
     Command {
         id: "new-thread",

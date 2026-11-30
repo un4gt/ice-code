@@ -17,12 +17,15 @@ use time::OffsetDateTime;
 use super::{
     ButtonStyle, Colors, Message, Metric, Period,
     controls::{divider, dot, provider_mark, segmented, text_medium},
-    mock::{COST_TYPES, Model, Provider, Report, SPEEDS, TOKEN_TYPES, Totals, mix},
+    data::{
+        COST_TYPES, MetricValue, Model, Provider, Report, SPEEDS, TOKEN_TYPES, Totals, mix,
+        provider_color,
+    },
     style,
 };
 
 pub(super) fn view(
-    report: Report,
+    report: &Report,
     by_time: bool,
     metric: Metric,
     period: Period,
@@ -55,7 +58,7 @@ pub(super) fn view(
     };
     let plot = column![
         text_medium(title, 14),
-        provider_chart(&report, &providers, metric, period, cs)
+        provider_chart(report, &providers, metric, period, cs)
     ]
     .spacing(12)
     .width(Fill);
@@ -82,9 +85,9 @@ pub(super) fn view(
     ]
     .align_y(Center);
     let table = if by_time {
-        time_breakdown(&report, &providers, period, cs)
+        time_breakdown(report, &providers, period, cs)
     } else {
-        model_breakdown(&report, metric, cs)
+        model_breakdown(report, metric, cs)
     };
     let mut body = column![hero, total_metrics(totals, cs)]
         .width(Fill)
@@ -129,7 +132,7 @@ fn headline(total: Totals, metric: Metric, cs: Colors) -> Element<'static, Messa
         tooltip(
             lucide::INFO.sized(12).color(cs.muted),
             format!(
-                "API estimate excludes {} unpriced records.",
+                "API estimate excludes {} of tokens without known prices.",
                 percent(share(
                     total.unpriced_tokens as f64,
                     total.processed() as f64
@@ -162,7 +165,7 @@ fn provider_summary(
     };
     column![
         row![
-            dot(provider.color(cs), 8),
+            dot(provider_color(provider, cs), 8),
             provider_mark(provider, 16, cs),
             row![
                 text(provider.label()).size(14),
@@ -232,7 +235,8 @@ fn provider_chart(
             .buckets
             .iter()
             .map(|bucket| bucket.providers[provider as usize].value(metric) as f32);
-        plot = plot.series(Series::new(provider.label(), values).color(provider.color(cs)));
+        plot =
+            plot.series(Series::new(provider.label(), values).color(provider_color(provider, cs)));
     }
     let ticks = [
         0,
@@ -427,12 +431,12 @@ fn model_breakdown(report: &Report, metric: Metric, cs: Colors) -> Element<'stat
     };
     let peak = first.value(metric);
     let total = report.total.value(metric);
-    for (index, (&model, &amount)) in models.into_iter().enumerate() {
+    for (index, (model, &amount)) in models.into_iter().enumerate() {
         let value = amount.value(metric);
         let mut model_label = column![
             row![
                 provider_mark(model.provider, 14, cs),
-                text(model.id).size(14)
+                text(model.id.clone()).size(14)
             ]
             .spacing(8)
             .align_y(Center),
@@ -441,7 +445,7 @@ fn model_breakdown(report: &Report, metric: Metric, cs: Colors) -> Element<'stat
         .width(Fill);
         if value > 0.0 {
             model_label = model_label.push(
-                style::surface(Space::new(), model.provider.color(cs), 1.0)
+                style::surface(Space::new(), provider_color(model.provider, cs), 1.0)
                     .height(2)
                     .width((192.0 * share(value, peak) as f32).max(8.0)),
             );
@@ -484,7 +488,7 @@ fn model_breakdown(report: &Report, metric: Metric, cs: Colors) -> Element<'stat
                 .size(Size::Lg)
                 .padding_x(8.0)
                 .width(Fill)
-                .on_press(Message::Model(model)),
+                .on_press(Message::Model(model.clone())),
             )
             .push(divider(0.5));
     }
@@ -541,10 +545,10 @@ fn time_breakdown(
 }
 
 pub(super) fn model_details(
-    model: Model,
+    model: &Model,
     amount: Totals,
     total: Totals,
-    single: Report,
+    single: &Report,
     metric: Metric,
     period: Period,
     cs: Colors,
@@ -563,7 +567,7 @@ pub(super) fn model_details(
         column![
             row![
                 provider_mark(model.provider, 20, cs),
-                text_medium(model.id, 18)
+                text_medium(model.id.clone(), 18)
             ]
             .spacing(8)
             .align_y(Center),
@@ -598,7 +602,7 @@ pub(super) fn model_details(
         ));
     }
     let plot = provider_chart(
-        &single,
+        single,
         &[model.provider],
         if unknown { Metric::Tokens } else { metric },
         period,
@@ -629,7 +633,7 @@ pub(super) fn model_details(
             .width(Fill),
             style::control("Set price", ButtonStyle::Primary)
                 .size(Size::Sm)
-                .on_press(Message::OpenPrices(Some(model.id))),
+                .on_press(Message::OpenPrices(Some(model.id.clone()))),
         ]
         .align_y(Center)
     });

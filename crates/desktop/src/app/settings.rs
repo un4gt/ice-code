@@ -18,10 +18,12 @@ use shadcn_iced::{
     icon::lucide,
     input::input,
     kbd::kbd,
-    primitive::{Layer, layer::Animation},
-    scroll_area::scroll_area,
+    primitive::{
+        Layer,
+        layer::{Animation, auto_focus},
+    },
     select::{Size as SelectSize, select},
-    separator::separator,
+    separator::{separator, vertical_separator},
     switch::switch,
 };
 use t3coder_core::{
@@ -33,6 +35,7 @@ use uuid::Uuid;
 
 use super::{
     backend::Backend,
+    scrolling,
     style::{self, Appearance, ButtonStyle, Colors},
     usage,
     windows::KeyPress,
@@ -41,6 +44,7 @@ use super::{
 
 pub(super) mod appearance;
 pub(super) mod keybindings;
+mod languages;
 mod models;
 mod navigation;
 mod panels;
@@ -56,6 +60,7 @@ pub(super) struct Preferences {
     pub in_app_notifications: bool,
     pub show_details: bool,
     pub show_timestamps: bool,
+    pub show_skills_in_slash_menu: bool,
     pub time_format: TimeFormat,
     pub group_threads: bool,
     pub project_order: ProjectOrder,
@@ -66,6 +71,7 @@ pub(super) struct Preferences {
     pub auto_settle_threads: bool,
     #[serde(alias = "send_with_enter", deserialize_with = "read_send_shortcut")]
     pub send_shortcut: SendShortcut,
+    pub follow_up_behavior: FollowUpBehavior,
     pub chat_width: ChatWidth,
     pub diff_layout: DiffLayout,
     pub typography: typography::Typography,
@@ -78,6 +84,7 @@ impl Preferences {
         in_app_notifications: false,
         show_details: true,
         show_timestamps: false,
+        show_skills_in_slash_menu: true,
         time_format: TimeFormat::TwentyFourHour,
         group_threads: false,
         project_order: ProjectOrder::RecentActivity,
@@ -87,6 +94,7 @@ impl Preferences {
         confirm_delete: true,
         auto_settle_threads: true,
         send_shortcut: SendShortcut::Enter,
+        follow_up_behavior: FollowUpBehavior::Steer,
         chat_width: ChatWidth::Comfortable,
         diff_layout: DiffLayout::Unified,
         typography: typography::Typography::DEFAULTS,
@@ -143,6 +151,33 @@ pub(in crate::app) enum SendShortcut {
     ModEnter,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(in crate::app) enum FollowUpBehavior {
+    Queue,
+    Steer,
+}
+
+impl FollowUpBehavior {
+    pub(in crate::app) fn resolve(self, can_steer: bool, alternate: bool) -> Self {
+        match (can_steer, alternate, self) {
+            (false, _, _) => Self::Queue,
+            (true, true, Self::Queue) => Self::Steer,
+            (true, true, Self::Steer) => Self::Queue,
+            _ => self,
+        }
+    }
+}
+
+impl std::fmt::Display for FollowUpBehavior {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Queue => "Queue",
+            Self::Steer => "Steer",
+        })
+    }
+}
+
 impl SendShortcut {
     pub(in crate::app) fn key(self, prompt: &str) -> &'static str {
         match self {
@@ -152,8 +187,29 @@ impl SendShortcut {
         }
     }
 
-    pub(in crate::app) fn sends(self, prompt: &str, control: bool) -> bool {
-        control || self.key(prompt) == "Enter"
+    pub(in crate::app) fn alternate_key(self, prompt: &str) -> &'static str {
+        if self.key(prompt) == "Enter" {
+            "Ctrl+Enter"
+        } else {
+            "Ctrl+Shift+Enter"
+        }
+    }
+
+    pub(in crate::app) fn submission(
+        self,
+        prompt: &str,
+        running: bool,
+        control: bool,
+        shift: bool,
+    ) -> Option<bool> {
+        let requires_control = self.key(prompt) != "Enter";
+        if running && control && shift == requires_control {
+            Some(true)
+        } else if !shift && (control || !requires_control) {
+            Some(false)
+        } else {
+            None
+        }
     }
 }
 
@@ -248,6 +304,7 @@ pub(super) enum Page {
     Devices,
     ScheduledTasks,
     Projects,
+    Languages,
     SourceControl,
     Worktrees,
     Environments,
@@ -275,6 +332,7 @@ impl Page {
             Self::Devices => "Devices",
             Self::ScheduledTasks => "Scheduled tasks",
             Self::Projects => "Projects",
+            Self::Languages => "Languages",
             Self::SourceControl => "Source control & issues",
             Self::Worktrees => "Worktrees",
             Self::Environments => "Environments",
@@ -321,6 +379,7 @@ pub(super) enum Message {
     ShowDetails(bool),
     InAppNotifications(bool),
     ShowTimestamps(bool),
+    SlashSkills(bool),
     TimeFormat(TimeFormat),
     GroupThreads(bool),
     ProjectOrder(ProjectOrder),
@@ -330,6 +389,7 @@ pub(super) enum Message {
     ConfirmDeleteEnabled(bool),
     AutoSettleThreads(bool),
     SendShortcut(SendShortcut),
+    FollowUpBehavior(FollowUpBehavior),
     ChatWidth(ChatWidth),
     Theme(appearance::Message),
     ChatFont(typography::TextFont),
@@ -343,6 +403,7 @@ pub(super) enum Message {
     ReviewGuides(bool),
     RestoreDefaults,
     RefreshProviders,
+    Language(languages::Message),
     Provider(providers::Message),
     ProjectName(String),
     SaveProjectName,
@@ -373,7 +434,8 @@ pub(super) enum Action {
     ThreadDefaults(threads::Change),
     Environment(EnvironmentChange),
     RefreshProviders,
-    ConfigureProvider(providers::Draft),
+    LanguageChanged(&'static str),
+    ConfigureProvider(providers::Change),
     ReviewGuides(bool),
     RenameProject {
         id: String,
@@ -387,6 +449,7 @@ pub(super) enum EnvironmentChange {
     StartWorktreeFromRemote(bool),
     WorktreeDirectory(Option<PathBuf>),
     ProviderUpdateChecks(bool),
+    IncludeOtherProviderUsage(bool),
     BackgroundProfile(BackgroundProfile),
     WritingStyle(WritingStyleMode),
     WritingInstructions(String),
@@ -401,6 +464,9 @@ impl EnvironmentChange {
             }
             Self::WorktreeDirectory(path) => preferences.worktree_directory = path,
             Self::ProviderUpdateChecks(value) => preferences.enable_provider_update_checks = value,
+            Self::IncludeOtherProviderUsage(value) => {
+                preferences.include_other_provider_usage = value
+            }
             Self::BackgroundProfile(profile) => preferences.background_activity.profile = profile,
             Self::WritingStyle(mode) => preferences.source_control_writing_style.mode = mode,
             Self::WritingInstructions(instructions) => {
@@ -428,6 +494,7 @@ pub(super) struct Settings {
     recording_binding: Option<&'static str>,
     delete_thread: Option<String>,
     provider_editor: providers::Editor,
+    languages: languages::State,
     scheduled: scheduled::State,
     theme_editor: appearance::Editor,
     thread_scope: Option<String>,
@@ -565,6 +632,9 @@ impl Settings {
         if self.page == Page::Appearance && self.theme_editor.is_open() {
             return self.update(Message::Theme(appearance::Message::Close));
         }
+        if self.page == Page::Providers && self.provider_editor.is_adding() {
+            return self.update(Message::Provider(providers::Message::Cancel));
+        }
         if !self.query.is_empty() {
             return self.update(Message::Search(String::new()));
         }
@@ -623,6 +693,7 @@ impl Settings {
             recording_binding: None,
             delete_thread: None,
             provider_editor: providers::Editor::default(),
+            languages: languages::State::load(userdata),
             scheduled: scheduled::State::default(),
             theme_editor: appearance::Editor::default(),
             thread_scope: None,
@@ -644,6 +715,7 @@ impl Settings {
         Self::load(userdata, ConfigFile::new(userdata.join("config.toml")))
     }
 
+    #[cfg(test)]
     pub(super) fn toggle_favorite(&mut self, model: ModelSelection) -> io::Result<()> {
         self.edit_device(|device| {
             let favorites = &mut device.favorite_models;
@@ -661,6 +733,10 @@ impl Settings {
 
     pub(super) fn usage_preferences(&self) -> &usage::Preferences {
         &self.state.usage
+    }
+
+    pub(super) fn usage_config(&self) -> ConfigFile {
+        self.config.clone()
     }
 
     pub(super) fn save_usage_preferences(&mut self, preferences: &usage::Preferences) {
@@ -692,6 +768,7 @@ impl Settings {
                 Action::None
             }
             Message::RefreshProviders => Action::RefreshProviders,
+            Message::Language(message) => self.update_language(message),
             Message::Provider(message) => self.update_provider(message),
             Message::ReviewGuides(enabled) => Action::ReviewGuides(enabled),
             Message::Page(page) => {
@@ -873,6 +950,9 @@ impl Settings {
             Message::InAppNotifications(enabled) => {
                 self.change(|device| device.preferences.in_app_notifications = enabled)
             }
+            Message::SlashSkills(show) => {
+                self.change(|device| device.preferences.show_skills_in_slash_menu = show)
+            }
             Message::ShowTimestamps(show) => {
                 self.change(|device| device.preferences.show_timestamps = show)
             }
@@ -899,6 +979,9 @@ impl Settings {
             }
             Message::AutoSettleThreads(enabled) => {
                 self.change(|device| device.preferences.auto_settle_threads = enabled)
+            }
+            Message::FollowUpBehavior(behavior) => {
+                self.change(|device| device.preferences.follow_up_behavior = behavior)
             }
             Message::SendShortcut(shortcut) => {
                 self.change(|device| device.preferences.send_shortcut = shortcut)
@@ -992,13 +1075,17 @@ impl Settings {
         backend: &'a Backend,
         cs: Colors,
     ) -> Element<'a, workbench::Message> {
-        let padding = Padding::from([28, 24]);
+        let inset = if viewport.width >= 1024.0 { 40.0 } else { 24.0 };
         let panel: Element<'a, Message> = if self.open {
-            let width = (viewport.width - padding.left - padding.right).clamp(1.0, 1280.0);
-            let height = (viewport.height - padding.top - padding.bottom).clamp(1.0, 960.0);
-            container(self.view(backend, cs, height))
-                .width(width)
-                .height(height)
+            let size = Size::new(
+                (viewport.width - 2.0 * inset).clamp(1.0, 1280.0),
+                (viewport.height - 2.0 * inset).clamp(1.0, 960.0),
+            );
+            container(self.view(backend, cs, size, viewport.height))
+                .id("settings-dialog")
+                .width(size.width)
+                .height(size.height)
+                .padding(1)
                 .style(move |theme| iced::widget::container::Style {
                     background: Some(cs.background.into()),
                     border: iced::border::rounded(16.0)
@@ -1012,15 +1099,24 @@ impl Settings {
         };
         Layer::new(base, panel.map(workbench::Message::Settings), self.open)
             .animation(Animation::None)
-            .padding(padding)
+            .padding(inset)
             .backdrop_with(dialog::backdrop)
             .on_dismiss(workbench::Message::Settings(Message::Dismiss))
             .into()
     }
 
-    fn view<'a>(&'a self, backend: &'a Backend, cs: Colors, height: f32) -> Element<'a, Message> {
+    fn view<'a>(
+        &'a self,
+        backend: &'a Backend,
+        cs: Colors,
+        size: Size,
+        viewport_height: f32,
+    ) -> Element<'a, Message> {
         let providers = backend.providers.as_ref();
         let nav = navigation::sidebar(self.page, &self.query, cs);
+        let content_area = size.width - 2.0 - navigation::SIDEBAR_WIDTH;
+        let horizontal_padding = if content_area >= 908.0 { 24.0 } else { 30.0 };
+        let content_width = (content_area - 2.0 * horizontal_padding).clamp(1.0, 848.0);
         let header = row![
             breadcrumb()
                 .separator(lucide::SLASH)
@@ -1045,17 +1141,18 @@ impl Settings {
                     .then_some(Message::RestoreDefaults),
                 )
             }),
-            style::icon_button(
+            auto_focus(style::icon_button(
                 lucide::X,
                 "Close Settings",
                 ButtonStyle::Quiet,
                 Some(Message::Close)
-            ),
+            )),
         ]
         .spacing(9)
         .align_y(Center)
-        .padding([10, 16]);
-        let mut body = column![].spacing(24).width(Fill);
+        .height(47)
+        .padding(Padding::ZERO.left(20).right(8));
+        let mut body = column![].spacing(32).width(Fill);
         match self.page {
             Page::General => {
                 body = body
@@ -1189,59 +1286,120 @@ impl Settings {
                     .push(typography::view(self.preferences.typography));
             }
             Page::Chat => {
-                body = body.push(group(
+                let behavior = self.preferences.follow_up_behavior;
+                let shortcut = match self.preferences.send_shortcut {
+                    SendShortcut::Enter => "Ctrl + Enter",
+                    SendShortcut::ModEnter => "Ctrl + Shift + Enter",
+                    SendShortcut::ModEnterMultiline => {
+                        "Ctrl + Enter for single-line prompts or Ctrl + Shift + Enter for multiline prompts"
+                    }
+                };
+                body = body.push(providers::section(
                     "Composer",
-                    setting(
+                    column![providers::detail_row(
                         "Send shortcut",
-                        "Choose the shortcut for single-line and multiline prompts.",
-                        select(Some(self.preferences.send_shortcut), Message::SendShortcut)
+                        Some("Choose when Enter sends a prompt or inserts a new line".into()),
+                        Some(select(Some(self.preferences.send_shortcut), Message::SendShortcut)
                             .options([
                                 SendShortcut::Enter,
                                 SendShortcut::ModEnterMultiline,
                                 SendShortcut::ModEnter,
                             ])
                             .size(SelectSize::Sm)
-                            .width(229),
+                            .width(if self.preferences.send_shortcut == SendShortcut::ModEnterMultiline { 229 } else { 160 })
+                            .into()),
+                        cs,
+                    ),
+                    separator(),
+                    shadcn_iced::collapsible::collapsible(
+                        "Advanced",
+                        setting(
+                            "Show skills in slash menu",
+                            "Also include skills in the / command menu. Skills always appear when you type $.",
+                            switch(self.preferences.show_skills_in_slash_menu).on_toggle(Message::SlashSkills),
+                        ),
+                    )],
+                )).push(providers::section(
+                    "Follow-ups",
+                    providers::detail_row(
+                        "Follow-up behavior",
+                        Some(format!("Queue follow-ups while the agent runs or steer the current run. Press {shortcut} to do the opposite for one message.")),
+                        Some(row![
+                            (behavior != Preferences::DEFAULTS.follow_up_behavior).then(|| style::icon_button(
+                                lucide::ROTATE_CCW, "Reset follow-up behavior to default", ButtonStyle::Quiet,
+                                Some(Message::FollowUpBehavior(Preferences::DEFAULTS.follow_up_behavior)),
+                            )),
+                            select(Some(behavior), Message::FollowUpBehavior)
+                                .options([FollowUpBehavior::Queue, FollowUpBehavior::Steer])
+                                .align_item_with_trigger(false)
+                                .size(SelectSize::Sm)
+                                .width(160)
+                        ].spacing(4).align_y(Center).into()),
+                        cs,
                     ),
                 ));
             }
             Page::Providers => {
-                body = body.push(providers::list(&self.provider_editor, backend, cs));
-                let mut title_models = vec![TitleModelOption {
-                    slug: None,
-                    label: "Follow thread model".into(),
-                }];
-                if let Some(catalog) = providers.and_then(|catalogs| catalogs.get("codex")) {
-                    title_models.extend(catalog.models.iter().map(|model| TitleModelOption {
-                        slug: Some(model.slug.clone()),
-                        label: model.name.clone(),
-                    }));
-                }
-                let selected = title_models
-                    .iter()
-                    .find(|option| option.slug == self.title_model)
-                    .cloned()
-                    .or_else(|| {
-                        self.title_model.as_ref().map(|slug| TitleModelOption {
-                            slug: Some(slug.clone()),
-                            label: format!("{slug} (unavailable)"),
-                        })
-                    });
-                body = body.push(group(
-                    "Text generators",
+                body = body
+                    .push(providers::scope(&self.provider_editor, backend, cs))
+                    .push(providers::view(
+                        &self.provider_editor,
+                        &self.favorite_models,
+                        backend,
+                        cs,
+                        content_width,
+                        viewport_height,
+                    ));
+                if !self.provider_editor.use_remote {
+                    body = body.push(providers::section(
+                    "Usage",
                     setting(
-                        "Thread title model",
-                        "Choose the model Codex uses to generate thread titles.",
-                        select(selected, |option: TitleModelOption| {
-                            Message::TitleModel(option.slug)
-                        })
-                        .options(title_models)
-                        .size(SelectSize::Sm)
-                        .width(220)
-                        .align_item_with_trigger(false),
+                        "Include other provider usage",
+                        "Include history from disabled or unconfigured providers and other local CLI directories.",
+                        switch(backend.workspace.environment_preferences.include_other_provider_usage)
+                            .disabled(backend.session.is_none())
+                            .on_toggle(|value| {
+                                Message::Environment(EnvironmentChange::IncludeOtherProviderUsage(value))
+                            }),
                     ),
                 ));
+                    let mut title_models = vec![TitleModelOption {
+                        slug: None,
+                        label: "Follow thread model".into(),
+                    }];
+                    if let Some(catalog) = providers.and_then(|catalogs| catalogs.get("codex")) {
+                        title_models.extend(catalog.models.iter().map(|model| TitleModelOption {
+                            slug: Some(model.slug.clone()),
+                            label: model.name.clone(),
+                        }));
+                    }
+                    let selected = title_models
+                        .iter()
+                        .find(|option| option.slug == self.title_model)
+                        .cloned()
+                        .or_else(|| {
+                            self.title_model.as_ref().map(|slug| TitleModelOption {
+                                slug: Some(slug.clone()),
+                                label: format!("{slug} (unavailable)"),
+                            })
+                        });
+                    body = body.push(providers::section(
+                        "Text generators",
+                        setting(
+                            "Thread title model",
+                            "Choose the model Codex uses to generate thread titles.",
+                            select(selected, |option: TitleModelOption| {
+                                Message::TitleModel(option.slug)
+                            })
+                            .options(title_models)
+                            .size(SelectSize::Sm)
+                            .width(220)
+                            .align_item_with_trigger(false),
+                        ),
+                    ));
+                }
             }
+            Page::Languages => body = body.push(self.languages.view(cs)),
             Page::Projects => {
                 body = body.push(panels::projects(backend, cs));
                 if let Some(project) = &self.project {
@@ -1319,20 +1477,34 @@ impl Settings {
                 body = body.push(panels::view(page, self, backend, cs));
             }
         }
-        let content = container(container(body).max_width(845).padding([28, 28])).center_x(Fill);
+        let content = container(
+            container(body)
+                .max_width(content_width + 2.0 * horizontal_padding)
+                .padding(Padding {
+                    top: 24.0,
+                    bottom: 48.0,
+                    left: horizontal_padding,
+                    right: horizontal_padding,
+                }),
+        )
+        .center_x(Fill);
         let view = row![
             nav,
+            vertical_separator(),
             column![
                 header,
                 separator(),
-                scroll_area(content).id(navigation::CONTENT).height(Fill)
+                scrolling::vertical(content, |scroll| scroll
+                    .id(navigation::CONTENT)
+                    .height(Fill))
             ]
             .width(Fill)
         ]
         .into();
         match self.page {
-            Page::ScheduledTasks => self.scheduled.overlay(view, backend, cs, height),
-            Page::Appearance => self.theme_editor.overlay(view, cs, height),
+            Page::ScheduledTasks => self.scheduled.overlay(view, backend, cs, size.height),
+            Page::Appearance => self.theme_editor.overlay(view, cs, size.height),
+            Page::Providers => self.provider_editor.add_dialog(view),
             _ => view,
         }
     }
@@ -1425,6 +1597,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn running_follow_up_shortcuts_only_reverse_one_submission() {
+        use FollowUpBehavior::{Queue, Steer};
+        for (shortcut, prompt, needs_control) in [
+            (SendShortcut::Enter, "hello\nworld", false),
+            (SendShortcut::ModEnter, "hello", true),
+            (SendShortcut::ModEnterMultiline, "hello", false),
+            (SendShortcut::ModEnterMultiline, "hello\r\nworld", true),
+        ] {
+            assert_eq!(
+                shortcut.submission(prompt, true, needs_control, false),
+                Some(false)
+            );
+            assert_eq!(
+                shortcut.submission(prompt, true, true, needs_control),
+                Some(true)
+            );
+            assert_eq!(shortcut.submission(prompt, true, false, true), None);
+            assert_ne!(
+                shortcut.submission(prompt, false, true, needs_control),
+                Some(true)
+            );
+        }
+        for (default, opposite) in [(Steer, Queue), (Queue, Steer)] {
+            assert_eq!(default.resolve(true, true), opposite);
+            assert_eq!(default.resolve(true, false), default);
+            for alternate in [false, true] {
+                assert_eq!(default.resolve(false, alternate), Queue);
+            }
+        }
+    }
+
+    #[test]
     fn new_preferences_round_trip_with_existing_favorites() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         std::fs::write(
@@ -1437,6 +1641,11 @@ mod tests {
         let mut settings = Settings::load_for_test(directory.path());
         assert!(settings.error.is_none());
         assert_eq!(settings.preferences.send_shortcut, SendShortcut::ModEnter);
+        assert_eq!(
+            settings.preferences.follow_up_behavior,
+            FollowUpBehavior::Steer
+        );
+        settings.update(Message::FollowUpBehavior(FollowUpBehavior::Queue));
         assert!(settings.preferences.auto_settle_threads);
         assert!(settings.title_model.is_none());
         assert_eq!(settings.usage_preferences(), &usage::Preferences::default());
@@ -1447,9 +1656,9 @@ mod tests {
         settings.update(Message::ChatFontSize(16));
         settings.update(Message::ConfirmArchive(true));
         let mut usage = usage::Usage::default();
-        let _ = usage.update(usage::Message::Metric(usage::Metric::Tokens));
-        let _ = usage.update(usage::Message::Period(usage::Period::Week));
-        let _ = usage.update(usage::Message::Provider(None));
+        let _ = usage.update(usage::Message::Metric(usage::Metric::Tokens), None);
+        let _ = usage.update(usage::Message::Period(usage::Period::Week), None);
+        let _ = usage.update(usage::Message::Provider(None), None);
         settings.save_usage_preferences(usage.preferences());
         settings.toggle_favorite(ModelSelection {
             instance_id: "codex".into(),
@@ -1459,6 +1668,10 @@ mod tests {
         let saved = Settings::load_for_test(directory.path());
         assert!(saved.error.is_none());
         assert_eq!(saved.preferences.send_shortcut, SendShortcut::ModEnter);
+        assert_eq!(
+            saved.preferences.follow_up_behavior,
+            FollowUpBehavior::Queue
+        );
         assert!(!saved.preferences.auto_settle_threads);
         assert_eq!(saved.preferences.time_format, TimeFormat::TwelveHour);
         assert_eq!(saved.preferences.typography.chat_size, 16);

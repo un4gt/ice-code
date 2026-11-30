@@ -13,6 +13,10 @@ pub(in crate::app::workbench) fn view<'a, M: 'a>(
     contents: &'a str,
     colors: Colors,
 ) -> Element<'a, M> {
+    unified(contents, colors).into()
+}
+
+fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollable<'a, M> {
     let mut numbers = None;
     let mut rendered = column![];
     let mut lines = contents.lines();
@@ -71,21 +75,20 @@ pub(in crate::app::workbench) fn view<'a, M: 'a>(
         })
         .width(Fill)
         .height(Fill)
-        .into()
 }
 
 pub(super) fn with_layout<'a, M: 'a>(
     contents: &'a str,
     layout: DiffLayout,
     colors: Colors,
-) -> Element<'a, M> {
+) -> scrollable::Scrollable<'a, M> {
     match layout {
-        DiffLayout::Unified => view(contents, colors),
+        DiffLayout::Unified => unified(contents, colors),
         DiffLayout::Split => split_view(contents, colors),
     }
 }
 
-fn split_view<'a, M: 'a>(contents: &'a str, colors: Colors) -> Element<'a, M> {
+fn split_view<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollable<'a, M> {
     let mut rendered = Column::new();
     let mut numbers: Option<(u64, u64)> = None;
     let mut removed = Vec::new();
@@ -142,10 +145,7 @@ fn split_view<'a, M: 'a>(contents: &'a str, colors: Colors) -> Element<'a, M> {
                 .padding([6, 12]),
         );
     }
-    scrollable(rendered.width(Fill))
-        .width(Fill)
-        .height(Fill)
-        .into()
+    scrollable(rendered.width(Fill)).width(Fill).height(Fill)
 }
 
 fn split_changes<'a, M: 'a>(

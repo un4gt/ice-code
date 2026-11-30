@@ -21,6 +21,7 @@ pub(crate) mod activity;
 mod approval;
 mod connection;
 mod side_chat;
+mod slash;
 pub(crate) mod subagents;
 
 use connection::{Connection, Event, Notification};
@@ -33,7 +34,7 @@ pub(crate) mod process_tree;
 pub struct Codex {
     connection: Connection,
     approvals: approval::Approvals,
-    pending: Option<ProviderEvent>,
+    pending: std::collections::VecDeque<ProviderEvent>,
     side_chat: Option<side_chat::SideChatSession>,
     ice_tools: Option<Value>,
     active_turn: Option<(Turn, bool)>,
@@ -44,11 +45,15 @@ impl Codex {
     /// Launch a Codex executable and complete the stdio handshake.
     /// Pass `codex` to use the executable on PATH, or provide its path explicitly.
     pub async fn connect(executable: impl AsRef<OsStr>) -> io::Result<Self> {
-        let connection = Connection::connect(executable.as_ref()).await?;
+        Self::connect_command(command::resolve(executable.as_ref()).await?).await
+    }
+
+    pub(crate) async fn connect_command(command: tokio::process::Command) -> io::Result<Self> {
+        let connection = Connection::connect(command).await?;
         Ok(Self {
             connection,
             approvals: approval::Approvals::default(),
-            pending: None,
+            pending: Default::default(),
             side_chat: None,
             ice_tools: None,
             active_turn: None,
@@ -66,12 +71,13 @@ impl Codex {
         workspace: &Path,
         context: SideChat,
     ) -> io::Result<Self> {
-        let connection = side_chat::connect(program, data, workspace).await?;
+        let (connection, side_chat) =
+            side_chat::SideChatSession::connect(program, data, workspace, context).await?;
         Ok(Self {
             connection,
             approvals: approval::Approvals::default(),
-            pending: None,
-            side_chat: Some(side_chat::SideChatSession::new(workspace, context)),
+            pending: Default::default(),
+            side_chat: Some(side_chat),
             ice_tools: None,
             active_turn: None,
             native_thread: None,
@@ -86,7 +92,7 @@ impl Codex {
     pub(crate) async fn detach_thread(&mut self) -> io::Result<()> {
         self.connection.check_running()?;
         self.active_turn = None;
-        self.pending = None;
+        self.pending.clear();
         self.approvals = approval::Approvals::default();
         self.ice_tools = None;
         let Some(thread_id) = self.native_thread.take() else {
@@ -121,9 +127,56 @@ impl Codex {
         }));
     }
 
+    pub(crate) async fn inventory(
+        &mut self,
+        cwd: &Path,
+    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+        use t3coder_core::provider::inventory::{Inventory, Skill};
+        let mut inventory = Inventory::default();
+        inventory.compact();
+        inventory.add_command(
+            "goal",
+            "Set a goal Codex keeps working toward until it is done",
+            Some("Objective, or pause, resume, clear"),
+        );
+        inventory.add_command(
+            "feedback",
+            "Send this thread and Codex logs to OpenAI",
+            Some("Describe the issue (optional)"),
+        );
+        let result: Value = self
+            .connection
+            .request("skills/list", json!({"cwds":[cwd]}))
+            .await?;
+        let entries = result["data"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("Codex omitted its skill directory"))?;
+        for entry in entries {
+            for item in entry["skills"].as_array().into_iter().flatten() {
+                let mut skill: Skill = serde_json::from_value(item.clone())?;
+                skill.display_name = item["interface"]["displayName"].as_str().map(str::to_owned);
+                if skill.short_description.is_none() {
+                    skill.short_description = item["interface"]["shortDescription"]
+                        .as_str()
+                        .map(str::to_owned);
+                }
+                inventory.skills.push(skill);
+            }
+        }
+        Ok(inventory)
+    }
+
     pub(crate) async fn catalog(&mut self) -> io::Result<Catalog> {
         let account: AccountResponse = self.connection.request("account/read", json!({})).await?;
         let available = !account.requires_openai_auth || account.account.is_some();
+        use t3coder_core::provider::AuthStatus;
+        let auth = if account.account.is_some() {
+            AuthStatus::Authenticated
+        } else if account.requires_openai_auth {
+            AuthStatus::Unauthenticated
+        } else {
+            AuthStatus::Unknown
+        };
         let mut models = Vec::new();
         if available {
             let mut cursors = std::collections::HashSet::new();
@@ -152,7 +205,22 @@ impl Codex {
                 cursor = Some(next);
             }
         }
-        Ok(Catalog { available, models })
+        let usage_limits = if available {
+            self.connection
+                .request::<Value>("account/rateLimits/read", json!({}))
+                .await
+                .ok()
+                .and_then(|reply| slash::usage_limits(&reply))
+        } else {
+            None
+        };
+        Ok(Catalog {
+            usage_limits,
+            auth,
+            available,
+            models,
+            version: self.connection.version.clone(),
+        })
     }
 
     pub(crate) async fn read_subagents(&mut self, native_id: &str) -> io::Result<Vec<Subagent>> {
@@ -199,8 +267,11 @@ impl Codex {
 }
 
 pub(crate) struct Catalog {
+    pub usage_limits: Option<t3coder_core::provider::UsageLimits>,
+    pub auth: t3coder_core::provider::AuthStatus,
     pub available: bool,
     pub models: Vec<ProviderModel>,
+    pub version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -289,10 +360,10 @@ impl Provider for Codex {
                 ),
             };
             let expected_id = params["threadId"].as_str().map(str::to_owned);
-            let id = if self.side_chat.is_some() {
-                side_chat::thread_params(method, &mut params);
-                let reply: Value = self.connection.request(method, params).await?;
-                side_chat::verify_thread(&reply)?
+            let id = if let Some(side_chat) = &self.side_chat {
+                side_chat
+                    .open_thread(&mut self.connection, method, params)
+                    .await?
             } else {
                 if let Some(config) = &self.ice_tools {
                     params["config"] = config.clone();
@@ -334,11 +405,44 @@ impl Provider for Codex {
                         json!({"kind":"untrusted","value":context});
                 }
             }
+            let mut activate_goal = false;
+            if self.side_chat.is_none() && request.files.is_empty() {
+                let prompt = request.text.trim();
+                if prompt == "/compact" {
+                    return self.compact(request.thread_id).await;
+                }
+                let (command, argument) = prompt
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((prompt, ""));
+                if command == "/goal" {
+                    match self.goal(request.thread_id, argument.trim()).await? {
+                        slash::GoalAction::Complete(message) => {
+                            return Ok(self.command_result(request.thread_id, message));
+                        }
+                        slash::GoalAction::Activate(input) => {
+                            activate_goal = true;
+                            params["input"] = input;
+                        }
+                    }
+                }
+            }
             let reply: TurnResponse = self.connection.request("turn/start", params).await?;
             let turn = Turn {
                 thread_id: request.thread_id.to_owned(),
                 turn_id: reply.turn.id,
             };
+            if activate_goal
+                && let Err(error) = self
+                    .connection
+                    .request::<Value>(
+                        "thread/goal/set",
+                        json!({"threadId":turn.thread_id,"status":"active"}),
+                    )
+                    .await
+            {
+                let _ = self.interrupt_turn(&turn).await;
+                return Err(error);
+            }
             self.active_turn = Some((
                 turn.clone(),
                 request.options.permissions == Some(PermissionMode::FullAccess),
@@ -358,13 +462,14 @@ impl Provider for Codex {
         files: &'a [FileInput],
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
+            let input = message_inputs(text, files);
             let _: Value = self
                 .connection
                 .request(
                     "turn/steer",
                     json!({
                         "threadId": turn.thread_id, "expectedTurnId": turn.turn_id,
-                        "clientUserMessageId": message_id, "input": message_inputs(text, files),
+                        "clientUserMessageId": message_id, "input": input,
                     }),
                 )
                 .await?;
@@ -416,7 +521,7 @@ impl Provider for Codex {
 
     fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>> {
         Box::pin(async move {
-            if let Some(event) = self.pending.take() {
+            if let Some(event) = self.pending.pop_front() {
                 return Ok(event);
             }
             loop {
@@ -496,8 +601,10 @@ impl Provider for Codex {
                             "item/started" | "item/completed"
                         ) && let Some(event) = subagents::event(&notification.params)
                         {
-                            self.pending =
-                                activity::event(&notification.method, &notification.params);
+                            self.pending.extend(activity::event(
+                                &notification.method,
+                                &notification.params,
+                            ));
                             return Ok(event);
                         }
                         if let Some(event) = provider_event(notification)? {

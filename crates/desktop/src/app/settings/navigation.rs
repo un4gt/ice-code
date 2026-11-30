@@ -2,9 +2,7 @@ use iced::{
     Color, Element, Fill, Task,
     widget::{Id, column, container, operation, row, scrollable::AbsoluteOffset, svg, text},
 };
-use shadcn_iced::{
-    button::Size as ButtonSize, icon::lucide, input::input, kbd::kbd, scroll_area::scroll_area,
-};
+use shadcn_iced::{button::Size as ButtonSize, icon::lucide, input::input, kbd::kbd};
 
 use super::{Message, Page};
 use crate::app::{
@@ -14,6 +12,10 @@ use crate::app::{
 
 pub(super) const CONTENT: Id = Id::new("settings-content");
 pub(in crate::app) const SEARCH: Id = Id::new("settings-search");
+pub(super) const SIDEBAR_WIDTH: f32 = 240.0;
+
+#[cfg(test)]
+mod tests;
 
 const SECTIONS: &[(Option<&str>, &[Page])] = &[
     (
@@ -40,7 +42,12 @@ const SECTIONS: &[(Option<&str>, &[Page])] = &[
     ),
     (
         Some("Code"),
-        &[Page::Projects, Page::SourceControl, Page::Worktrees],
+        &[
+            Page::Projects,
+            Page::Languages,
+            Page::SourceControl,
+            Page::Worktrees,
+        ],
     ),
     (Some("Connections"), &[Page::Environments, Page::Access]),
     (
@@ -84,8 +91,26 @@ const ROWS: &[(Page, &[&str])] = &[
             "Word wrap",
         ],
     ),
-    (Page::Chat, &["Send shortcut"]),
-    (Page::Providers, &["Thread title model", "Status"]),
+    (
+        Page::Chat,
+        &[
+            "Send shortcut",
+            "Advanced",
+            "Show skills in slash menu",
+            "Follow-ups",
+            "Follow-up behavior",
+        ],
+    ),
+    (
+        Page::Providers,
+        &[
+            "Thread title model",
+            "Status",
+            "Display name",
+            "Binary path",
+            "Include other provider usage",
+        ],
+    ),
     (
         Page::Threads,
         &[
@@ -107,6 +132,10 @@ const ROWS: &[(Page, &[&str])] = &[
         ],
     ),
     (Page::Worktrees, &["Start from remote", "Worktree location"]),
+    (
+        Page::Languages,
+        &["Built-in languages", "Downloadable languages"],
+    ),
     (
         Page::Maintenance,
         &[
@@ -146,6 +175,8 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         lucide::SEARCH.sized(15).color(cs.muted),
         input("Search", query)
             .id(SEARCH)
+            .chromeless(true)
+            .padding([4, 0])
             .on_input(Message::Search)
             .on_submit(Message::SubmitSearch)
             .width(Fill),
@@ -161,8 +192,8 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         }
     ]
     .align_y(iced::Center)
-    .spacing(5);
-    let search_box = container(search_box).padding([2, 7]);
+    .spacing(8);
+    let search_box = container(search_box).padding([2, 8]);
     let body = if query.trim().is_empty() {
         column(SECTIONS.iter().map(|(heading, pages)| {
             let mut group = column![].spacing(4);
@@ -188,7 +219,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
                             ButtonStyle::Plain
                         },
                     )
-                    .size(ButtonSize::Sm)
+                    .size(ButtonSize::Default)
                     .padding_x(10.0)
                     .width(Fill)
                     .on_press(Message::Page(*target)),
@@ -224,13 +255,16 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         }
     };
     style::surface(
-        column![search_box, scroll_area(body).height(Fill)]
-            .padding([8, 9])
-            .spacing(7),
+        column![
+            search_box,
+            scrolling::vertical(body, |scroll| scroll.height(Fill))
+        ]
+        .padding([8, 9])
+        .spacing(7),
         cs.sidebar,
-        15.0,
+        0.0,
     )
-    .width(244)
+    .width(SIDEBAR_WIDTH - 1.0)
     .height(Fill)
     .into()
 }
@@ -249,6 +283,7 @@ fn icon(page: Page, color: Color) -> Element<'static, Message> {
         Page::Devices => lucide::SMARTPHONE,
         Page::ScheduledTasks => lucide::CALENDAR_CLOCK,
         Page::Projects => lucide::PANELS_TOP_LEFT,
+        Page::Languages => lucide::CODE_XML,
         Page::SourceControl => lucide::GIT_BRANCH,
         Page::Worktrees => lucide::FOLDER_TREE,
         Page::Environments => lucide::SERVER,

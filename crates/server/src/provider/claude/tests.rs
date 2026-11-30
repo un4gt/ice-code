@@ -10,6 +10,9 @@ const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn fixture() -> Config {
     Config {
+        claude_path: Some(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/claude/fixtures/sidecar.mjs"),
+        ),
         sidecar_path: Some(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/claude/fixtures/sidecar.mjs"),
         ),
@@ -66,7 +69,11 @@ async fn collect(
 async fn probes_runtime_status_and_only_advertises_declared_model_options() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
     let cwd = directory.path();
-    let models = Claude::probe(&fixture(), cwd, cwd, "claude").await?;
+    let mut runtime = ProviderRuntime::default();
+    let config = fixture();
+    let models = Claude::probe(&config, cwd, &mut runtime).await?;
+    assert_eq!(runtime.resolved_path, config.claude_path);
+    assert!(runtime.version.is_some());
     assert_eq!(models.len(), 2);
     assert!(models[0].is_default);
     assert_eq!(models[0].reasoning_efforts, ["low", "xhigh", "max"]);
@@ -79,11 +86,12 @@ async fn probes_runtime_status_and_only_advertises_declared_model_options() -> i
         ("bad-protocol", io::ErrorKind::InvalidData),
         ("bad-sdk", io::ErrorKind::Unsupported),
     ] {
+        std::fs::write(cwd.join(path), b"fixture")?;
         let config = Config {
             claude_path: Some(cwd.join(path)),
             ..fixture()
         };
-        let result = Claude::probe(&config, cwd, cwd, "claude").await;
+        let result = Claude::probe(&config, cwd, &mut ProviderRuntime::default()).await;
         assert_eq!(result.expect_err(path).kind(), kind);
     }
     Ok(())
@@ -309,4 +317,45 @@ async fn stop_deadline_reaps_a_sidecar_and_its_descendant() -> io::Result<()> {
     assert_eq!(std::fs::metadata(heartbeat)?.len(), stopped);
     assert!(claude.next_event().await.is_err());
     claude.shutdown().await
+}
+
+#[cfg(windows)]
+#[test]
+fn resolves_the_native_or_legacy_entry_beside_a_windows_launcher() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let shim = dir.path().join("claude.cmd");
+    let package = dir.path().join("node_modules/@anthropic-ai/claude-code");
+    std::fs::create_dir_all(package.join("bin"))?;
+    let script = package.join("cli.js");
+    std::fs::write(&script, [])?;
+    assert_eq!(sdk_executable(&shim)?, script);
+    let native = package.join("bin/claude.exe");
+    std::fs::write(&native, [])?;
+    assert_eq!(sdk_executable(&shim)?, native);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_runtime_cli_and_missing_sidecar_dependency_have_distinct_snapshots()
+-> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cli = tmp.path().join("external.mjs");
+    let mut runtime = ProviderRuntime::default();
+    let config = Config {
+        claude_path: Some(cli.clone()),
+        node_path: Some(tmp.path().join("missing-node")),
+        ..fixture()
+    };
+    let error = Claude::probe(&config, tmp.path(), &mut runtime)
+        .await
+        .expect_err("missing CLI");
+    assert!(error.to_string().contains("external.mjs"));
+    assert!(runtime.resolved_path.is_none());
+    std::fs::write(&cli, [])?;
+    let error = Claude::probe(&config, tmp.path(), &mut runtime)
+        .await
+        .expect_err("missing dependency");
+    assert!(error.to_string().contains("missing-node"));
+    assert_eq!(runtime.resolved_path.as_ref(), Some(&cli));
+    Ok(())
 }

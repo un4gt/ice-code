@@ -10,7 +10,6 @@ use shadcn_iced::{
     icon::lucide,
     input::input,
     primitive::composition,
-    scroll_area::scroll_area,
     select::{Size as SelectSize, select},
     separator::separator,
     switch::switch,
@@ -28,6 +27,7 @@ use super::{
 };
 use crate::app::{
     backend::Backend,
+    scrolling,
     style::{self, ButtonStyle, Colors},
     workbench::sidebar::snooze,
 };
@@ -465,8 +465,11 @@ impl State {
             && draft.project.is_some()
             && draft.model.is_some()
             && !draft.title.trim().is_empty();
-        let form = container(scroll_area(draft.view(backend, cs, enabled)))
-            .max_height((height - 130.0).max(100.0));
+        let form = container(scrolling::vertical(
+            draft.view(backend, cs, enabled),
+            |scroll| scroll,
+        ))
+        .max_height((height - 130.0).max(100.0));
         dialog(base, true)
             .width(560.0)
             .title(if draft.id.is_some() {

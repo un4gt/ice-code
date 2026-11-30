@@ -1,5 +1,6 @@
 use std::{
     ffi::OsStr,
+    fs::File,
     io::{self, Read},
     path::{Component, Path, PathBuf},
 };
@@ -32,16 +33,14 @@ pub struct Preview {
     pub truncated: bool,
 }
 
-impl Session {
-    /// List one level. An empty path selects the registered project root.
-    pub fn list_project_directory(
-        &self,
-        project_id: &str,
-        directory: &Path,
-    ) -> io::Result<Vec<Entry>> {
-        let root = self.project_root(project_id)?;
+/// Validated relative file operations within a single local checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceFiles(pub PathBuf);
+
+impl WorkspaceFiles {
+    pub fn list_directory(&self, directory: &Path) -> io::Result<Vec<Entry>> {
         validate(directory, Kind::Directory)?;
-        let mut entries = path::list(&root, directory)?;
+        let mut entries = path::list(&self.0, directory)?;
         entries.sort_unstable_by(|left, right| {
             left.kind
                 .cmp(&right.kind)
@@ -50,49 +49,111 @@ impl Session {
         Ok(entries)
     }
 
-    pub fn preview_project_file(&self, project_id: &str, path: &Path) -> io::Result<Preview> {
-        let root = self.project_root(project_id)?;
+    pub fn preview(&self, path: &Path) -> io::Result<Preview> {
         validate(path, Kind::File)?;
-        let mut file = path::read(&root, path)?;
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(PREVIEW_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        let byte_len = file.metadata()?.len().max(bytes.len() as u64);
-        let truncated = bytes.len() > PREVIEW_LIMIT;
-        bytes.truncate(PREVIEW_LIMIT);
-        let text = if bytes.contains(&0) {
-            None
-        } else {
-            match String::from_utf8(bytes) {
-                Ok(text) => Some(text),
-                Err(error) if truncated && error.utf8_error().error_len().is_none() => {
-                    let valid = error.utf8_error().valid_up_to();
-                    let mut bytes = error.into_bytes();
-                    bytes.truncate(valid);
-                    String::from_utf8(bytes).ok()
-                }
-                Err(_) => None,
-            }
-        };
-        Ok(Preview {
-            text,
-            byte_len,
-            truncated,
-        })
+        read_preview(path::read(&self.0, path)?, PREVIEW_LIMIT)
     }
 
+    pub fn open(&self, path: &Path, editor: &Editor) -> io::Result<()> {
+        validate(path, Kind::File)?;
+        path::check_file(&self.0, path)?;
+        editor.open(&self.0.join(path))
+    }
+}
+
+impl Session {
+    pub fn project_files(&self, project_id: &str) -> io::Result<WorkspaceFiles> {
+        self.project_root(project_id).map(WorkspaceFiles)
+    }
+
+    pub fn list_project_directory(
+        &self,
+        project_id: &str,
+        directory: &Path,
+    ) -> io::Result<Vec<Entry>> {
+        self.project_files(project_id)?.list_directory(directory)
+    }
+    pub fn preview_project_file(&self, project_id: &str, path: &Path) -> io::Result<Preview> {
+        self.project_files(project_id)?.preview(path)
+    }
     pub fn open_project_file(
         &self,
         project_id: &str,
         path: &Path,
         editor: &Editor,
     ) -> io::Result<()> {
-        let root = self.project_root(project_id)?;
-        validate(path, Kind::File)?;
-        path::check_file(&root, path)?;
-        editor.open(&root.join(path))
+        self.project_files(project_id)?.open(path, editor)
     }
+}
+
+fn read_preview(mut file: File, limit: usize) -> io::Result<Preview> {
+    let mut bytes = Vec::new();
+    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let byte_len = file.metadata()?.len().max(bytes.len() as u64);
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    let text = if bytes.contains(&0) {
+        None
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(error) if truncated && error.utf8_error().error_len().is_none() => {
+                let valid = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                bytes.truncate(valid);
+                String::from_utf8(bytes).ok()
+            }
+            Err(_) => None,
+        }
+    };
+    Ok(Preview {
+        text,
+        byte_len,
+        truncated,
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn read_for_side_chat(root: &Path, relative: &Path) -> io::Result<String> {
+    const MAX_BYTES: usize = 16 * 1024;
+    const MAX_ENTRIES: usize = 80;
+    validate(relative, Kind::Directory)?;
+    if !relative.as_os_str().is_empty() {
+        match path::read(root, relative) {
+            Ok(file) => {
+                let preview = read_preview(file, MAX_BYTES)?;
+                let mut text = preview.text.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Expected a UTF-8 text file")
+                })?;
+                if preview.truncated {
+                    text.push_str("\n[Content truncated]");
+                }
+                return Ok(text);
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let entries = path::list_bounded(root, relative, MAX_ENTRIES + 1)?;
+    let truncated = entries.len() > MAX_ENTRIES;
+    let mut lines: Vec<_> = entries
+        .into_iter()
+        .take(MAX_ENTRIES)
+        .filter_map(|entry| {
+            let name = entry.path.file_name()?.to_string_lossy();
+            let suffix = if entry.kind == Kind::Directory {
+                "/"
+            } else {
+                ""
+            };
+            Some(format!("{name}{suffix}"))
+        })
+        .collect();
+    lines.sort_unstable();
+    if truncated {
+        lines.push("[More entries omitted]".into());
+    }
+    Ok(lines.join("\n"))
 }
 
 fn validate(path: &Path, kind: Kind) -> io::Result<()> {

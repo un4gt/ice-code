@@ -49,6 +49,8 @@ struct Chat {
     draft: Option<SideChatDraft>,
     input: text_editor::Content,
     available: bool,
+    submit_after_check: bool,
+    target: Option<String>,
     checking: Option<Uuid>,
     sending: Option<(Uuid, String)>,
     sent: Option<String>,
@@ -58,7 +60,42 @@ struct Chat {
     error: Option<String>,
 }
 
+fn selected_child<'a>(
+    workspace: &'a Workspace,
+    parent: &str,
+    chat: Option<&Chat>,
+) -> Option<&'a Thread> {
+    match chat.and_then(|chat| chat.target.as_deref()) {
+        Some(target) => workspace
+            .threads
+            .get(target)
+            .filter(|thread| thread.is_side_chat_of(parent)),
+        None => workspace.side_chat(parent),
+    }
+}
+
 impl Panel {
+    pub(super) fn set_prompt(&mut self, session: &Session, parent: &str, prompt: String) {
+        let chat = self.chats.entry(parent.into()).or_default();
+        match session.fork_side_chat(parent) {
+            Ok(target) => {
+                *chat = Chat {
+                    checking: chat.checking,
+                    target: Some(target),
+                    ..Chat::default()
+                };
+                chat.draft = None;
+                chat.error = None;
+                chat.submit_after_check = !prompt.is_empty();
+            }
+            Err(error) => {
+                chat.checking = None;
+                chat.error = Some(error.to_string());
+                chat.submit_after_check = false;
+            }
+        }
+        chat.input = text_editor::Content::with_text(&prompt);
+    }
     pub(super) fn open(
         &mut self,
         session: &Session,
@@ -126,6 +163,9 @@ impl Panel {
                     chat.checking = None;
                     chat.available = result.is_ok();
                     chat.error = result.err();
+                    if std::mem::take(&mut chat.submit_after_check) && chat.available {
+                        return self.send(session, parent, workspace);
+                    }
                 }
             }
             Message::Sent {
@@ -189,7 +229,7 @@ impl Panel {
         let Some(chat) = self.chats.get_mut(parent_id) else {
             return Task::none();
         };
-        let thread = workspace.side_chat(parent_id);
+        let thread = selected_child(workspace, parent_id, Some(chat));
         if thread.is_some() {
             chat.sent = None;
             chat.draft = None;
@@ -211,7 +251,7 @@ impl Panel {
         let Some(chat) = self.chats.get_mut(&parent) else {
             return Task::none();
         };
-        let child = workspace.side_chat(&parent);
+        let child = selected_child(workspace, &parent, Some(chat));
         let prompt = chat.input.text();
         if !chat.available
             || chat.checking.is_some()
@@ -221,7 +261,9 @@ impl Panel {
         {
             return Task::none();
         }
-        let target = if let Some(thread) = child {
+        let target = if let Some(id) = &chat.target {
+            SideChatTarget::Existing(id.clone())
+        } else if let Some(thread) = child {
             SideChatTarget::Existing(thread.id.clone())
         } else if let Some(draft) = &chat.draft {
             SideChatTarget::Draft(draft.clone())
@@ -256,7 +298,7 @@ impl Panel {
         let Some(chat) = self.chats.get_mut(&parent) else {
             return Task::none();
         };
-        let Some(thread) = workspace.side_chat(&parent) else {
+        let Some(thread) = selected_child(workspace, &parent, Some(chat)) else {
             return Task::none();
         };
         let Some(run) = active_run(Some(thread)).filter(|_| chat.stopping.is_none()) else {
@@ -289,8 +331,8 @@ impl Panel {
             .center(Fill)
             .into();
         };
-        let child = workspace.side_chat(parent_id);
         let chat = self.chats.get(parent_id);
+        let child = selected_child(workspace, parent_id, chat);
         let source = child
             .and_then(|thread| thread.side_chat.as_ref())
             .map(|context| context.source_run_id)

@@ -14,7 +14,7 @@ use shadcn_iced::{
     theme::tokens,
 };
 
-use super::mock::{Environment, Provider};
+use super::data::{Environment, Environments, Provider};
 use super::{ButtonStyle, Colors, style};
 
 pub(super) fn text_medium<'a>(
@@ -121,69 +121,72 @@ pub(super) fn checked_row<'a, M: 'a>(
     .padding([4, 8])
 }
 
-pub(super) fn filter_label(label: &'static str) -> Text<'static> {
+pub(super) fn filter_label(label: impl iced::widget::text::IntoFragment<'static>) -> Text<'static> {
     text(label).size(14).line_height(Pixels(20.0))
 }
 
 pub(super) fn environment_menu<M: Clone + 'static>(
     selected: &BTreeSet<Environment>,
-    show_status: bool,
+    available: &Environments,
+    status: Option<&'static str>,
     toggle: fn(Option<Environment>) -> M,
     cs: Colors,
 ) -> listbox::Listbox<'static, M> {
     let options = listbox::Listbox::new(menu::highlight)
-        .width(if show_status { 224.0 } else { 176.0 })
+        .width(if status.is_some() { 224.0 } else { 176.0 })
         .typeahead(true)
         .item(
             checked_row(
                 filter_label("All environments"),
-                selected.len() == Environment::ALL.len(),
+                !available.is_empty() && selected.len() == available.len(),
                 None,
             ),
             Some(toggle(None)),
         )
         .text_value("All environments")
         .push(menu::separator());
-    Environment::ALL
-        .into_iter()
-        .fold(options, |menu, environment| {
-            menu.item(
-                checked_row(
-                    filter_label(environment.label()),
-                    selected.contains(&environment),
-                    show_status.then(|| text("Ready").size(12).color(cs.muted).into()),
-                ),
-                Some(toggle(Some(environment))),
-            )
-            .text_value(environment.label())
-        })
+    available.iter().fold(options, |menu, (environment, name)| {
+        menu.item(
+            checked_row(
+                filter_label(name.clone()),
+                selected.contains(environment),
+                status.map(|status| text(status).size(12).color(cs.muted).into()),
+            ),
+            Some(toggle(Some(*environment))),
+        )
+        .text_value(name.clone())
+    })
 }
 
-pub(super) fn environment_label(selected: &BTreeSet<Environment>) -> String {
+pub(super) fn environment_label(
+    selected: &BTreeSet<Environment>,
+    available: &Environments,
+) -> String {
     match selected.len() {
+        0 => "No environments".to_owned(),
+        count if count == available.len() => "All environments".to_owned(),
         1 => selected
             .first()
-            .expect("one environment")
-            .label()
-            .to_owned(),
-        count if count == Environment::ALL.len() => "All environments".to_owned(),
+            .and_then(|id| available.get(id))
+            .cloned()
+            .unwrap_or_default(),
         count => format!("{count} environments"),
     }
 }
 
-pub(super) fn toggle<T: Copy + Ord, const N: usize>(
+pub(super) fn toggle<T: Copy + Ord>(
     selected: &mut BTreeSet<T>,
     value: Option<T>,
-    all: [T; N],
+    all: impl ExactSizeIterator<Item = T>,
 ) {
     if let Some(value) = value {
         if !selected.remove(&value) {
             selected.insert(value);
         }
-    } else if selected.len() == N {
+    } else if selected.len() == all.len() {
         selected.clear();
     } else {
-        *selected = all.into();
+        *selected = all.collect();
     }
 }
 

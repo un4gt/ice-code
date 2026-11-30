@@ -168,7 +168,7 @@ impl Orchestration {
             }
             let now = Utc::now();
             next_scheduled_run(&settings.schedule, now, false)?;
-            self.validate_model(&settings.model)?;
+            self.validate_model(&settings.model, Some(&settings.project_id))?;
             self.validate_options(&settings.model, &settings.options)?;
 
             let mut task = ScheduledTask {
@@ -255,7 +255,9 @@ impl Orchestration {
                     task.enabled
                         && catalogs
                             .get(&task.model.instance_id)
-                            .is_some_and(|catalog| catalog.available)
+                            .is_some_and(|catalog| {
+                                catalog.available && catalog.enabled_for(Some(&task.project_id))
+                            })
                         && task.last_run_status != ScheduledRunStatus::Running
                         && task
                             .next_run_at
@@ -301,7 +303,7 @@ impl Orchestration {
             task.next_run_at = next_scheduled_run(&task.schedule, Utc::now(), true)?;
         }
         let attempt = (|| -> io::Result<Option<Job>> {
-            self.validate_model(&task.model)?;
+            self.validate_model(&task.model, Some(&task.project_id))?;
             self.validate_options(&task.model, &task.options)?;
             let thread_id = if let Some(thread) = &task.thread_id {
                 thread.clone()
@@ -401,7 +403,7 @@ mod tests {
             instance_id: CODEX_INSTANCE.to_owned(),
             model: "test-model".to_owned(),
         };
-        let mut catalog = ProviderCatalog::new(
+        let mut catalog = registry::catalog(
             CODEX_INSTANCE,
             &ProviderInstanceConfig::builtin(ProviderDriver::Codex),
         );

@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, ffi::OsStr, io, process::Stdio, time::Duration};
+use std::{collections::VecDeque, io, process::Stdio, time::Duration};
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -10,9 +10,9 @@ use tokio::{
 
 use crate::provider::RequestId;
 
+use super::approval;
 #[cfg(windows)]
 use super::process_tree::ProcessTree;
-use super::{approval, command};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -29,6 +29,9 @@ pub(super) struct Connection {
     next_id: i64,
     incomplete_request: bool,
     dynamic_tools: bool,
+    pub(super) version: Option<String>,
+    #[cfg(target_os = "windows")]
+    pub(super) codex_home: Option<std::path::PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -77,9 +80,8 @@ struct ResponseError {
 }
 
 impl Connection {
-    pub(super) async fn connect(program: &OsStr) -> io::Result<Self> {
-        let child = command::resolve(program)
-            .await?
+    pub(super) async fn connect(mut command: tokio::process::Command) -> io::Result<Self> {
+        let child = command
             .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -115,6 +117,9 @@ impl Connection {
             next_id: 1,
             incomplete_request: false,
             dynamic_tools,
+            version: None,
+            #[cfg(target_os = "windows")]
+            codex_home: None,
         };
 
         if let Err(error) = connection.initialize().await {
@@ -125,7 +130,7 @@ impl Connection {
     }
 
     async fn initialize(&mut self) -> io::Result<()> {
-        let _: Value = self
+        let reply: Value = self
             .request(
                 "initialize",
                 json!({"clientInfo": {
@@ -135,6 +140,16 @@ impl Connection {
                 }, "capabilities": {"experimentalApi": true}}),
             )
             .await?;
+        self.version = reply["userAgent"]
+            .as_str()
+            .and_then(|agent| agent.split_once('/'))
+            .and_then(|(_, version)| version.split_whitespace().next())
+            .filter(|version| version.starts_with(|ch: char| ch.is_ascii_digit()))
+            .map(str::to_owned);
+        #[cfg(target_os = "windows")]
+        {
+            self.codex_home = reply["codexHome"].as_str().map(Into::into);
+        }
         self.write_message(json!({"method": "initialized"})).await
     }
 

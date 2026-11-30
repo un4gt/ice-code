@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use iced::{
     Center, Element, Fill, Task,
@@ -20,7 +23,7 @@ use t3coder_server::local::Session;
 use uuid::Uuid;
 
 use crate::app::{
-    backend,
+    backend, scrolling,
     settings::DiffLayout,
     style::{self, ButtonStyle, Colors},
 };
@@ -169,6 +172,7 @@ pub(in crate::app) struct SavedPanel {
 
 #[derive(Default)]
 struct Surfaces {
+    return_to_diff: bool,
     tabs: Tabs,
     files: files::Panel,
     diff: diff::Panel,
@@ -232,6 +236,22 @@ impl Panel {
 
     pub(super) fn active(&self) -> Option<Surface> {
         self.current()?.tabs.active
+    }
+
+    #[cfg(windows)]
+    pub(super) fn accessible_diff(
+        &self,
+        controls: &mut std::collections::HashMap<
+            iced::widget::Id,
+            crate::app::accessibility::Control,
+        >,
+    ) {
+        if let Some(scope) = self.scope.as_ref()
+            && let Some(view) = self.current()
+            && view.tabs.active == Some(Surface::Diff)
+        {
+            view.diff.accessible_controls(scope, controls);
+        }
     }
 
     fn current(&self) -> Option<&Surfaces> {
@@ -427,6 +447,13 @@ impl Panel {
         if !view.tabs.close(surface) {
             return (Task::none(), None);
         }
+        if surface == Surface::Files
+            && std::mem::take(&mut view.return_to_diff)
+            && active
+            && view.tabs.opened.contains(&Surface::Diff)
+        {
+            view.tabs.active = Some(Surface::Diff);
+        }
         if surface == Surface::PullRequest {
             view.pull_request.close();
         }
@@ -443,6 +470,36 @@ impl Panel {
                 terminal
             },
         )
+    }
+
+    pub(super) fn language_changed(
+        &mut self,
+        id: &'static str,
+        session: Option<&Session>,
+    ) -> Task<Message> {
+        let Some(session) = session else {
+            return Task::none();
+        };
+        Task::batch(
+            self.surfaces
+                .iter_mut()
+                .filter(|(scope, _)| scope.environment == session.environment().id)
+                .map(|(scope, view)| {
+                    let task = view.files.language_changed(session, &scope.project, id);
+                    let scope = scope.clone();
+                    task.map(move |message| {
+                        Message::Surface(scope.clone(), SurfaceMessage::Files(message))
+                    })
+                }),
+        )
+    }
+
+    pub(super) fn side_prompt(&mut self, session: &Session, prompt: String) {
+        if let Some(scope) = &self.scope
+            && let Some(view) = self.surfaces.get_mut(scope)
+        {
+            view.side_chat.set_prompt(session, &scope.thread, prompt);
+        }
     }
 
     fn load_active(
@@ -482,7 +539,12 @@ impl Panel {
         )
     }
 
-    pub(super) fn show_project_file(&mut self, session: &Session, path: PathBuf) -> Task<Message> {
+    pub(super) fn show_project_file(
+        &mut self,
+        session: &Session,
+        path: PathBuf,
+        checkout: Option<&Path>,
+    ) -> Task<Message> {
         let Some(scope) = self.scope.clone() else {
             return Task::none();
         };
@@ -492,7 +554,7 @@ impl Panel {
         if self.layout == Layout::Closed {
             self.layout = Layout::Split;
         }
-        show_file(view, scope, path, session)
+        show_file(view, scope, path, session, checkout)
     }
 
     pub(super) fn show_pull_request_link(
@@ -535,7 +597,8 @@ impl Panel {
                         if self.scope.as_ref() == Some(&scope)
                             && view.tabs.active == Some(Surface::Diff) =>
                     {
-                        return show_file(view, scope, path, session);
+                        view.return_to_diff = true;
+                        return show_file(view, scope, path, session, None);
                     }
                     diff::Action::OpenFile(_) => Task::none(),
                 }
@@ -579,7 +642,11 @@ impl Panel {
                 style::icon_control(lucide::X, ButtonStyle::Quiet, Some(Message::Close(surface)));
             row![
                 title,
-                shadcn_iced::tooltip::tooltip(close, format!("Close {name}"))
+                container(shadcn_iced::tooltip::tooltip(
+                    close,
+                    format!("Close {name}")
+                ))
+                .id(format!("close-{name}"))
             ]
             .align_y(Center)
             .into()
@@ -588,8 +655,12 @@ impl Panel {
         .padding([3, 7]);
         let strip = scrollable(items)
             .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(4).scroller_width(3),
+                scrollable::Scrollbar::new()
+                    .width(4)
+                    .scroller_width(3)
+                    .spacing(3),
             ))
+            .style(scrolling::style)
             .width(Fill);
         Some(
             column![
@@ -648,7 +719,14 @@ impl Panel {
     }
 }
 
-fn show_file(view: &mut Surfaces, scope: Scope, path: PathBuf, session: &Session) -> Task<Message> {
+fn show_file(
+    view: &mut Surfaces,
+    scope: Scope,
+    path: PathBuf,
+    session: &Session,
+    checkout: Option<&Path>,
+) -> Task<Message> {
+    view.files.set_checkout(session, &scope.project, checkout);
     view.tabs.activate(Surface::Files);
     view.files
         .open_file(session, &scope.project, path)

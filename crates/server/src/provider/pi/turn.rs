@@ -62,7 +62,12 @@ impl Run {
             poll_after: None,
             stop_by: None,
         };
-        run.submit(rpc, "prompt", prompt)?;
+        let command = if prompt["type"] == "compact" {
+            "compact"
+        } else {
+            "prompt"
+        };
+        run.submit(rpc, command, prompt)?;
         Ok(run)
     }
 
@@ -73,7 +78,12 @@ impl Run {
             id,
             Pending {
                 command,
-                deadline: Instant::now() + COMMAND_TIMEOUT,
+                deadline: Instant::now()
+                    + if command == "compact" {
+                        Duration::from_secs(600)
+                    } else {
+                        COMMAND_TIMEOUT
+                    },
             },
         );
         Ok(())
@@ -270,6 +280,15 @@ impl Run {
             );
         }
         match pending.command {
+            "compact" => {
+                let data = reply.data("compact")?;
+                self.transcript.notice(
+                    &self.turn,
+                    data["summary"].as_str().unwrap_or("Context compacted."),
+                    events,
+                );
+                return Ok(Progress::Finish(TurnStatus::Completed));
+            }
             "prompt" => match reply {
                 Reply::Accepted(data) => match data["disposition"].as_str() {
                     Some("handled") if !self.agent_started => self.may_be_idle = true,

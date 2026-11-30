@@ -1,0 +1,187 @@
+use iced::{Task, task::Handle};
+use t3coder_core::orchestration::Thread;
+
+use super::{Action, Backend, Message, Settings, Workbench, composer, sidebar, transcript};
+use crate::app::settings::providers::remote::{Remote, Snapshot};
+
+#[derive(Debug, Clone)]
+pub(in crate::app) enum Event {
+    Workbench(Message),
+
+    Thread(String, Result<Box<Thread>, String>),
+}
+
+#[derive(Default)]
+pub(in crate::app) struct Workspace {
+    pub workbench: Workbench,
+    pub backend: Backend,
+    pub generation: u64,
+    watched: Option<(String, Handle)>,
+    loaded_thread: Option<String>,
+    pending_jump: Option<(String, String)>,
+    search_request: Option<Handle>,
+}
+
+impl Workspace {
+    pub fn snapshot(
+        &mut self,
+        generation: u64,
+        remote: &Remote,
+        snapshot: &Snapshot,
+    ) -> Task<Event> {
+        if self.generation != generation {
+            *self = Self::default();
+            self.generation = generation;
+        }
+        self.backend.remote = Some(remote.clone());
+        let mut workspace = snapshot.workspace.clone();
+        if let Some(id) = &self.loaded_thread
+            && let Some(header) = workspace.threads.get_mut(id)
+            && let Some(previous) = self.backend.workspace.threads.get_mut(id)
+        {
+            header.runs = std::mem::take(&mut previous.runs);
+        }
+        workspace.environment_preferences = snapshot.preferences.clone();
+        self.backend.workspace = workspace;
+        self.backend.providers = Some(snapshot.providers.clone());
+        if self
+            .workbench
+            .project
+            .as_ref()
+            .is_some_and(|p| !self.backend.workspace.projects.contains_key(&p.id))
+        {
+            self.workbench = Workbench::default();
+        }
+        let task = self.workbench.sync(&self.backend).map(Event::Workbench);
+        Task::batch([task, self.subscribe()])
+    }
+
+    pub fn subscribe(&mut self) -> Task<Event> {
+        let selected = self.workbench.thread.as_deref();
+        if self.watched.as_ref().map(|(id, _)| id.as_str()) == selected {
+            return Task::none();
+        }
+        self.watched = None;
+        self.loaded_thread = None;
+        let (Some(id), Some(remote)) = (selected, self.backend.remote.clone()) else {
+            return Task::none();
+        };
+        let id = id.to_owned();
+        let requested = id.clone();
+        let (task, handle) = Task::run(remote.thread(id.clone()), move |result| {
+            Event::Thread(requested.clone(), result.map(Box::new))
+        })
+        .abortable();
+        self.watched = Some((id, handle.abort_on_drop()));
+        task
+    }
+
+    pub fn detail(&mut self, id: String, result: Result<Box<Thread>, String>) -> Task<Event> {
+        if self.workbench.thread.as_ref() != Some(&id) {
+            return Task::none();
+        }
+        match result {
+            Ok(thread) if thread.id == id => {
+                self.loaded_thread = Some(id.clone());
+                self.backend.workspace.threads.insert(id.clone(), *thread);
+                let sync = self.workbench.sync(&self.backend).map(Event::Workbench);
+                if let Some((target, message)) = self.pending_jump.take()
+                    && target == id
+                {
+                    return sync.chain(Task::done(Event::Workbench(Message::Transcript(
+                        transcript::Message::Jump(message),
+                    ))));
+                }
+                sync
+            }
+            Err(error) => {
+                self.workbench
+                    .notifications
+                    .show_error_message("Remote conversation", error);
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    pub fn update(&mut self, message: Message, settings: &mut Settings) -> Action {
+        match &message {
+            Message::Sidebar(sidebar::Message::Search(query)) => {
+                self.workbench.sidebar.remote_hits.clear();
+                self.search_request = None;
+                let action = self
+                    .workbench
+                    .update(message.clone(), &self.backend, settings);
+                if query.trim().is_empty() || query.starts_with("ice-thread://") {
+                    return action;
+                }
+                let Some(remote) = self.backend.remote.clone() else {
+                    return action;
+                };
+                let query = query.clone();
+                let (task, handle) = Task::perform(
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                        let result = remote
+                            .request(
+                                "orchestration.searchMessages",
+                                serde_json::json!({"query":query}),
+                            )
+                            .await
+                            .and_then(|v| serde_json::from_value(v).map_err(std::io::Error::other))
+                            .map_err(|e| e.to_string());
+                        (query, result)
+                    },
+                    |(query, hits)| Message::RemoteSearch(query, hits),
+                )
+                .abortable();
+                self.search_request = Some(handle.abort_on_drop());
+                Action::Task(task)
+            }
+            Message::RemoteSearch(query, hits) => {
+                if self.workbench.sidebar.search == *query {
+                    match hits {
+                        Ok(hits) => self.workbench.sidebar.remote_hits = hits.clone(),
+                        Err(error) => self
+                            .workbench
+                            .notifications
+                            .show_error_message("Remote thread search", error.clone()),
+                    }
+                }
+                Action::Task(Task::none())
+            }
+            Message::Sidebar(sidebar::Message::Match(id, message))
+                if self.loaded_thread.as_ref() != Some(id) =>
+            {
+                self.pending_jump = Some((id.clone(), message.clone()));
+                self.workbench.update(
+                    Message::Sidebar(sidebar::Message::Thread(id.clone())),
+                    &self.backend,
+                    settings,
+                )
+            }
+            Message::Composer(composer::Message::Send | composer::Message::SendAlternate)
+                if self.workbench.thread.is_some()
+                    && self.workbench.thread != self.loaded_thread =>
+            {
+                Action::Task(Task::none())
+            }
+            Message::Composer(composer::Message::Attach)
+            | Message::Transcript(
+                transcript::Message::OpenLink(_) | transcript::Message::Inspect(_),
+            )
+            | Message::Sidebar(sidebar::Message::Usage)
+            | Message::Terminal(_)
+            | Message::RightPanel(_)
+            | Message::Details(_)
+            | Message::Agents(_)
+            | Message::Retry => {
+                self.workbench
+                    .notifications
+                    .show_warning_message("This action requires the local workspace");
+                Action::Task(Task::none())
+            }
+            _ => self.workbench.update(message, &self.backend, settings),
+        }
+    }
+}

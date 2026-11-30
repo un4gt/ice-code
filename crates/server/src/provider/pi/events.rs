@@ -94,6 +94,7 @@ impl Transcript {
         pending.push_back(ProviderEvent::Activity {
             turn: turn.clone(),
             item: Activity {
+                read_paths: Vec::new(),
                 id: format!("{}-notice-{}", turn.turn_id, self.notices),
                 kind: ActivityKind::Tool,
                 status: ActivityStatus::Failed,
@@ -225,11 +226,12 @@ impl Transcript {
             .activities
             .entry(id.clone())
             .or_insert_with(|| Activity {
+                read_paths: Vec::new(),
                 id,
                 kind: match name {
                     "bash" => ActivityKind::Command,
                     "edit" | "write" => ActivityKind::Edit,
-                    "read" | "grep" | "find" | "ls" => ActivityKind::Search,
+                    "grep" | "find" | "ls" => ActivityKind::Search,
                     _ => ActivityKind::Tool,
                 },
                 title: limit(name),
@@ -241,6 +243,16 @@ impl Transcript {
         }
         match frame["type"].as_str() {
             Some("tool_execution_start") => {
+                if name == "bash"
+                    && let Some(command) = frame["args"]["command"].as_str()
+                {
+                    item.title = command.chars().take(512).collect();
+                }
+                if name == "read"
+                    && let Some(path) = frame["args"]["path"].as_str()
+                {
+                    item.read_paths = vec![path.to_owned()];
+                }
                 item.detail = frame["args"]["path"]
                     .as_str()
                     .or_else(|| frame["args"]["command"].as_str())
@@ -276,6 +288,7 @@ pub(super) fn failure(message: &str) -> TurnStatus {
 
 fn reasoning(id: String) -> Activity {
     Activity {
+        read_paths: Vec::new(),
         id,
         kind: ActivityKind::Reasoning,
         status: ActivityStatus::Running,

@@ -1,17 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
 
 use iced::{
-    Center, ContentFit, Element, Fill, Pixels, Right,
+    Center, ContentFit, Element, Fill, Right,
     widget::{Space, column, container, image, row, text},
 };
 use shadcn_iced::{
     attachment::attachment,
-    bubble::{Align, Bubble, Variant},
+    bubble,
     button::Size,
     code_block::code_block,
     icon::lucide,
-    primitive::Pressable,
-    separator::separator,
     tooltip::tooltip,
     trace::{Status, trace, trace_line},
 };
@@ -25,7 +23,9 @@ use t3coder_server::local::{
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use super::super::gallery;
 use super::{Disclosure, ForkButton, Message, navigation};
+mod activity;
 use crate::app::{
     settings::{Preferences, TimeFormat},
     style::{self, ButtonStyle, Colors},
@@ -47,28 +47,73 @@ pub(super) fn prompt<'a>(
     width: f32,
     cs: Colors,
 ) -> Element<'a, Message> {
-    let mut card = column![].spacing(7).align_x(Right);
+    let typography = preferences.typography;
+    let size = typography.chat_size();
+    let mut card = column![].width(Fill).spacing(size * 0.5).align_x(Right);
     if !message.attachments.is_empty() {
         let max_width = (width * 0.78).min(322.0);
-        let mut files = column![].align_x(Right).spacing(6).width(Fill);
-        for file in message.attachments {
-            files = files.push(attachment_card(file, session, max_width));
+        let mut files = column![].align_x(Right).spacing(size * 0.5).width(Fill);
+        let mut images = Vec::new();
+        let previews: Vec<_> = message
+            .attachments
+            .iter()
+            .map(|file| {
+                let session = session.filter(|_| file.kind == AttachmentKind::Image)?;
+                let thumb = session
+                    .attachment_preview(file)
+                    .filter(|path| path.is_file());
+                let original = session.attachment_file(file).filter(|path| path.is_file());
+                let path = original.or_else(|| thumb.clone())?;
+                let thumbnail = thumb.unwrap_or_else(|| path.clone());
+                let index = images.len();
+                images.push(gallery::Item {
+                    name: file.name.clone(),
+                    source: gallery::Source::Attachment(path),
+                });
+                Some((index, thumbnail))
+            })
+            .collect();
+        let images: std::sync::Arc<[_]> = images.into();
+        for (file, preview) in message.attachments.iter().zip(previews) {
+            if let Some((index, path)) = preview {
+                let thumb = image(path)
+                    .width(max_width.min(240.0))
+                    .height(144.0)
+                    .content_fit(ContentFit::Contain)
+                    .border_radius(10.0);
+                files = files.push(gallery::thumbnail(
+                    thumb,
+                    Message::Inspect(gallery::Selection {
+                        items: images.clone(),
+                        index,
+                    }),
+                ));
+            } else {
+                files = files.push(attachment_card(file, session, max_width));
+            }
         }
         card = card.push(container(files).align_right(Fill));
     }
     if !message.text.trim().is_empty() {
+        let body = formatted.unwrap_or_else(|| {
+            text(message.text)
+                .font(typography.chat_font.font())
+                .size(size)
+                .line_height(super::prose::LINE_HEIGHT)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .into()
+        });
         card = card.push(
-            Bubble::new(formatted.unwrap_or_else(|| {
-                let typography = preferences.typography;
-                text(message.text)
-                    .font(typography.chat_font.font(iced::Font::DEFAULT))
-                    .size(typography.chat_size() + 1.0)
-                    .line_height(Pixels(typography.chat_size() + 8.0))
-                    .into()
-            }))
-            .variant(Variant::Secondary)
-            .align(Align::End)
-            .max_width(width * 0.8),
+            container(body)
+                .max_width(width * 0.8)
+                .padding([size * 0.5, size * 0.8])
+                .style(|theme| {
+                    bubble::style(
+                        theme,
+                        bubble::Variant::Secondary,
+                        iced::widget::button::Status::Active,
+                    )
+                }),
         );
     }
     let mut meta = row![].spacing(4).align_y(Center);
@@ -93,23 +138,6 @@ fn attachment_card<'a>(
     session: Option<&Session>,
     width: f32,
 ) -> Element<'a, Message> {
-    if file.kind == AttachmentKind::Image
-        && let Some(path) = session.and_then(|session| session.attachment_preview(file))
-        && path.is_file()
-    {
-        let preview = image(image::Handle::from_path(path))
-            .width(width.min(240.0))
-            .height(144.0)
-            .content_fit(ContentFit::Contain)
-            .border_radius(10.0);
-        return Pressable::new(preview)
-            .focusable(true)
-            .style(|theme, status| {
-                shadcn_iced::button::style(theme, status, shadcn_iced::button::Variant::Ghost)
-            })
-            .on_press(Message::InspectAttachment(file.clone()))
-            .into();
-    }
     attachment(super::super::sidebar::short(&file.name, 38))
         .icon(if file.kind == AttachmentKind::Image {
             lucide::IMAGE
@@ -142,21 +170,33 @@ pub(super) fn work<'a>(
     group: usize,
     items: Vec<&'a Activity>,
     expanded: &HashSet<Disclosure>,
+    font_size: f32,
     cs: Colors,
 ) -> Element<'a, Message> {
     let key = Disclosure::Work(run.id, group);
     let opened = expanded.contains(&key);
-    let title = if group == 0 {
-        duration(run)
+    let live = run
+        .status
+        .is_active()
+        .then(|| {
+            items
+                .iter()
+                .rev()
+                .find(|item| item.status == ActivityStatus::Running)
+        })
+        .flatten();
+    let label: Element<'_, Message> = if let Some(item) = live {
+        activity::animated(activity::current(item), font_size, cs)
+    } else if items.is_empty() && run.status.is_active() {
+        activity::animated(duration(run), font_size, cs)
     } else {
-        format!("{} actions", items.len())
+        let title = if items.is_empty() {
+            duration(run)
+        } else {
+            activity::summary(&items)
+        };
+        text(title).size(font_size).color(cs.muted).into()
     };
-    let color = if run.status.is_active() {
-        cs.accent
-    } else {
-        cs.muted
-    };
-    let label = text(title).size(13).color(color);
     let main: Element<'_, Message> = if items.is_empty() {
         container(label).padding([3, 4]).into()
     } else {
@@ -180,7 +220,7 @@ pub(super) fn work<'a>(
         .on_press(Message::Toggle(key))
         .into()
     };
-    let mut card = column![main, separator()].spacing(4).width(Fill);
+    let mut card = column![main].spacing(4).width(Fill);
     if opened {
         card = card.push(
             container(trace(items.into_iter().map(|item| {
@@ -240,8 +280,11 @@ pub(super) fn changed_files<'a>(
     run: Uuid,
     files: &'a [TurnFile],
     expanded: &HashSet<Disclosure>,
+    chat_size: f32,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let size = (chat_size * 0.94).clamp(8.0, 22.0);
+    let gap = (size * 0.44).max(4.0);
     let (added, removed) = totals(files);
     let title = match files.len() {
         0 => "Changed files".into(),
@@ -250,13 +293,18 @@ pub(super) fn changed_files<'a>(
     };
     let mut body = column![
         row![
-            text(title).size(13).font(shadcn_iced::font::semibold()),
-            stats(added, removed, cs),
+            text(title)
+                .size(chat_size)
+                .font(shadcn_iced::font::medium()),
+            stats(added, removed, size, cs),
             Space::new().width(Fill),
             style::control_with(
-                row![lucide::FILE_DIFF.sized(12), text("Open diff").size(12)]
-                    .align_y(Center)
-                    .spacing(4),
+                row![
+                    text("Open diff").size(size),
+                    lucide::ARROW_UP_RIGHT.sized(size + 1.0)
+                ]
+                .align_y(Center)
+                .spacing(4),
                 ButtonStyle::Quiet,
             )
             .size(Size::Xs)
@@ -264,9 +312,9 @@ pub(super) fn changed_files<'a>(
             .on_press(Message::InspectDiff(run, None)),
         ]
         .align_y(Center)
-        .spacing(8)
+        .spacing(gap * 1.5)
     ]
-    .spacing(3);
+    .spacing(1);
     let mut groups = BTreeMap::<&str, Vec<(usize, &TurnFile)>>::new();
     for (index, file) in files.iter().enumerate() {
         let group = file.path.rsplit_once('/').map_or("", |(parent, _)| parent);
@@ -274,8 +322,9 @@ pub(super) fn changed_files<'a>(
     }
     for (group, rows) in groups {
         let key = Disclosure::Folder(run, group.to_owned());
-        let open = group.is_empty() || expanded.contains(&key);
-        if !group.is_empty() {
+        let grouped = !group.is_empty() && rows.len() > 1;
+        let open = !grouped || expanded.contains(&key);
+        if grouped {
             let (added, removed) = rows
                 .iter()
                 .map(|(_, file)| lines(file))
@@ -286,62 +335,78 @@ pub(super) fn changed_files<'a>(
                 } else {
                     lucide::CHEVRON_RIGHT
                 }
-                .sized(12)
+                .sized(size)
                 .color(cs.muted),
-                lucide::FOLDER.sized(13).color(cs.muted),
+                lucide::FOLDER.sized(size + 2.0).color(cs.muted),
                 container(
                     text(super::super::sidebar::short(group, 64))
-                        .size(12)
+                        .size(size)
                         .color(cs.muted)
                         .wrapping(text::Wrapping::None)
                 )
                 .width(Fill)
                 .clip(true),
-                stats(added, removed, cs),
+                stats(added, removed, size, cs),
             ]
-            .spacing(6)
+            .spacing(gap)
             .align_y(Center)
             .width(Fill);
-            body = body.push(
-                style::control_with(label, ButtonStyle::Quiet)
-                    .width(Fill)
-                    .size(Size::Xs)
-                    .padding_x(4.0)
-                    .on_press(Message::Toggle(key)),
-            );
+            body = body.push(change_row(label, Message::Toggle(key), gap));
         }
         if open {
             for (index, file) in rows {
                 let name = file.path.rsplit('/').next().unwrap_or(&file.path);
                 let (added, removed) = lines(file);
                 let label = row![
-                    (!group.is_empty()).then(|| Space::new().width(14)),
-                    lucide::FILE_DIFF.sized(13).color(cs.muted),
+                    grouped.then(|| Space::new().width(size + 2.0)),
+                    lucide::FILE.sized(size + 2.0).color(cs.muted),
                     container(
-                        text(super::super::sidebar::short(name, 62))
-                            .size(12)
-                            .wrapping(text::Wrapping::None)
+                        row![
+                            text(name)
+                                .size(size)
+                                .color(cs.text)
+                                .wrapping(text::Wrapping::None),
+                            (!grouped && !group.is_empty()).then(|| text(group)
+                                .size(size * 0.92)
+                                .color(cs.muted)
+                                .wrapping(text::Wrapping::None)),
+                        ]
+                        .align_y(Center)
+                        .spacing(gap * 1.5)
                     )
                     .width(Fill)
                     .clip(true),
-                    stats(added, removed, cs),
+                    stats(added, removed, size, cs),
                 ]
-                .spacing(6)
+                .spacing(gap)
                 .align_y(Center)
                 .width(Fill);
-                body = body.push(
-                    style::control_with(label, ButtonStyle::Quiet)
-                        .width(Fill)
-                        .size(Size::Xs)
-                        .padding_x(4.0)
-                        .on_press(Message::InspectDiff(run, Some(index))),
-                );
+                body = body.push(tooltip(
+                    change_row(label, Message::InspectDiff(run, Some(index)), gap),
+                    file.path.as_str(),
+                ));
             }
         }
     }
-    style::surface(body, cs.sidebar.scale_alpha(0.68), 9.0)
-        .padding([7, 11])
+    style::surface(body, cs.muted.scale_alpha(0.055), gap * 1.5)
+        .padding([gap, gap * 1.8])
         .width(Fill)
+        .into()
+}
+
+fn change_row<'a>(
+    label: impl Into<Element<'a, Message>>,
+    action: Message,
+    gap: f32,
+) -> Element<'a, Message> {
+    shadcn_iced::primitive::Pressable::new(label)
+        .focusable(true)
+        .width(Fill)
+        .padding([gap * 0.7, gap])
+        .style(|theme, status| {
+            shadcn_iced::button::style(theme, status, shadcn_iced::button::Variant::Ghost)
+        })
+        .on_press(action)
         .into()
 }
 
@@ -359,14 +424,14 @@ fn totals(files: &[TurnFile]) -> (usize, usize) {
         .fold((0, 0), |(add, del), (a, d)| (add + a, del + d))
 }
 
-fn stats<'a>(added: usize, removed: usize, cs: Colors) -> Element<'a, Message> {
+fn stats<'a>(added: usize, removed: usize, size: f32, cs: Colors) -> Element<'a, Message> {
     row![
         (added > 0).then(|| text(format!("+{added}"))
-            .size(11)
+            .size(size * 0.94)
             .font(iced::Font::MONOSPACE)
             .color(cs.success)),
         (removed > 0).then(|| text(format!("−{removed}"))
-            .size(11)
+            .size(size * 0.94)
             .font(iced::Font::MONOSPACE)
             .color(cs.danger)),
     ]
@@ -472,11 +537,11 @@ fn duration(run: &Run) -> String {
 
 fn time_label(at: &str, format: TimeFormat, cs: Colors) -> Element<'_, Message> {
     let Ok(at) = OffsetDateTime::parse(at, &Rfc3339) else {
-        return text(at).size(12).color(cs.muted).into();
+        return text(at).size(style::TEXT_SIZE).color(cs.muted).into();
     };
     let offset = UtcOffset::local_offset_at(at).unwrap_or(at.offset());
     let local = at.to_offset(offset);
     let clock = format.clock(local);
     let full = format!("{} {} {}", local.date(), local.time(), offset);
-    tooltip(text(clock).size(12).color(cs.muted), full).into()
+    tooltip(text(clock).size(style::TEXT_SIZE).color(cs.muted), full).into()
 }

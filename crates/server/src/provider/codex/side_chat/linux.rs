@@ -13,32 +13,13 @@ use rustix::fs::{self as linux_fs, Dir, FileType, Mode, OFlags, ResolveFlags, op
 use serde_json::{Value, json};
 use tokio::{process::Command, time::timeout};
 
-use super::{CWD, Connection, thread_params, verify_thread};
+use super::{Connection, DISABLED_FEATURES, Runtime, VERSION, thread_params, verify_thread};
 
-const VERSION: &str = "codex-cli 0.170.0";
+const CWD: &str = "/workspace";
 const BWRAP: &str = "/usr/bin/bwrap";
 const PROGRAM: &str = "/ice-codex";
 const STATE: &str = "/ice-state";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
-const DISABLED_FEATURES: &[&str] = &[
-    "shell_tool",
-    "unified_exec",
-    "shell_snapshot",
-    "shell_snapshot_v2",
-    "apps",
-    "plugins",
-    "hooks",
-    "browser_use",
-    "computer_use",
-    "view_image",
-    "multi_agent",
-    "multi_agent_v2",
-    "code_mode",
-    "code_mode_host",
-    "default_mode_request_user_input",
-    "goals",
-];
-
 pub(in super::super) async fn check(program: &OsStr, data: &Path) -> io::Result<()> {
     if !Path::new(BWRAP).is_file() {
         return Err(unavailable(
@@ -56,9 +37,13 @@ pub(in super::super) async fn check(program: &OsStr, data: &Path) -> io::Result<
     let output =
         check_output(sandbox(&program, &state, &workspace, None).args([PROGRAM, "--version"]))
             .await?;
-    if String::from_utf8_lossy(&output).trim() != VERSION {
+    if String::from_utf8_lossy(&output)
+        .trim()
+        .strip_prefix("codex-cli ")
+        != Some(VERSION)
+    {
         return Err(unavailable(format!(
-            "Side chat requires {VERSION} to verify read-only isolation"
+            "Side chat requires codex-cli {VERSION} to verify read-only isolation"
         )));
     }
     check_output(sandbox(&program, &state, &workspace, None).args([
@@ -77,12 +62,12 @@ pub(in super::super) async fn check(program: &OsStr, data: &Path) -> io::Result<
         .await
         .map_err(|_| unavailable("The isolated Codex server did not start"))??;
     let mut params = json!({"ephemeral": true});
-    thread_params("thread/start", &mut params);
+    thread_params("thread/start", CWD, &mut params);
     let result = timeout(CHECK_TIMEOUT, connection.request("thread/start", params))
         .await
         .map_err(|_| unavailable("Codex did not confirm its sandbox policy in time"))
         .and_then(|reply| reply)
-        .and_then(|reply| verify_thread(&reply).map(|_| ()));
+        .and_then(|reply| verify_thread(&reply, CWD).map(|_| ()));
     let _ = connection.shutdown().await;
     result.map_err(|error| {
         unavailable(format!(
@@ -94,11 +79,12 @@ pub(in super::super) async fn check(program: &OsStr, data: &Path) -> io::Result<
     Ok(())
 }
 
-pub(in super::super) async fn connect(
+pub(super) async fn connect(
     program: &OsStr,
     data: &Path,
     workspace: &Path,
-) -> io::Result<Connection> {
+    _parent: &str,
+) -> io::Result<(Connection, Runtime)> {
     let program = native_program(program)?;
     let workspace = fs::canonicalize(workspace)?;
     let data = fs::canonicalize(data)?;
@@ -122,12 +108,22 @@ pub(in super::super) async fn connect(
     let output =
         check_output(sandbox(&program, &state, &workspace, None).args([PROGRAM, "--version"]))
             .await?;
-    if String::from_utf8_lossy(&output).trim() != VERSION {
+    if String::from_utf8_lossy(&output)
+        .trim()
+        .strip_prefix("codex-cli ")
+        != Some(VERSION)
+    {
         return Err(unavailable(format!(
-            "Side chat requires {VERSION} to verify read-only isolation"
+            "Side chat requires codex-cli {VERSION} to verify read-only isolation"
         )));
     }
-    launch(&program, &state, &workspace, Some(&auth)).await
+    let connection = launch(&program, &state, &workspace, Some(&auth)).await?;
+    Ok((
+        connection,
+        Runtime {
+            cwd: CWD.to_owned(),
+        },
+    ))
 }
 
 async fn check_output(command: &mut Command) -> io::Result<Vec<u8>> {

@@ -40,6 +40,12 @@ pub struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_thread_model: Option<ThreadModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorites: Option<Vec<ModelSelection>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_model_preferences: Option<BTreeMap<String, crate::provider::ModelPreferences>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_settings_overrides: BTreeMap<String, crate::provider::ProjectProviderSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_thread_model: Option<ModelSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_thread_env_mode: Option<ThreadEnvironmentMode>,
@@ -47,6 +53,7 @@ pub struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_directory: Option<PathBuf>,
     pub enable_provider_update_checks: bool,
+    pub include_other_provider_usage: bool,
     pub background_activity: BackgroundActivity,
     pub source_control_writing_style: WritingStyle,
 }
@@ -55,11 +62,15 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             default_thread_model: None,
+            favorites: None,
+            provider_model_preferences: None,
+            project_settings_overrides: BTreeMap::new(),
             fallback_thread_model: None,
             default_thread_env_mode: None,
             new_worktrees_start_from_origin: true,
             worktree_directory: None,
             enable_provider_update_checks: true,
+            include_other_provider_usage: false,
             background_activity: BackgroundActivity::default(),
             source_control_writing_style: WritingStyle::default(),
         }

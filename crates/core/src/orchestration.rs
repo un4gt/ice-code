@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 mod conversation;
 mod scheduled;
+mod search;
+pub use search::{MessageMatch, message_matches};
 mod side_chat;
 mod subagents;
 mod threads;
@@ -19,16 +21,20 @@ pub use conversation::{
 pub use scheduled::{Schedule, ScheduledRunStatus, ScheduledTask, ScheduledTaskSettings};
 pub use side_chat::SideChat;
 pub use subagents::{Subagent, SubagentStatus, record_subagents};
-pub use threads::{ThreadMetadata, ThreadMutation, ThreadSection, TitleRegeneration};
+pub use threads::{
+    LastTitleRegeneration, ThreadMetadata, ThreadMutation, ThreadSection, TitleOutcome,
+    TitleRegeneration,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
+    #[serde(alias = "provider")]
     pub instance_id: String,
     pub model: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderModel {
     pub slug: String,
     pub name: String,
@@ -535,7 +541,41 @@ impl Thread {
     }
 }
 
+pub enum TimelineEntry<'a> {
+    Prompt,
+    Reply(&'a AssistantMessage),
+    Activity(&'a Activity),
+    Steer(&'a SteeredMessage),
+}
+
 impl Run {
+    pub fn timeline(&self) -> Vec<TimelineEntry<'_>> {
+        let mut items = vec![TimelineEntry::Prompt];
+        if self.items.is_empty() {
+            items.extend(self.activities.iter().map(TimelineEntry::Activity));
+            items.extend(self.replies.iter().map(TimelineEntry::Reply));
+        } else {
+            use std::collections::HashMap;
+            let replies: HashMap<_, _> = self.replies.iter().map(|r| (r.id, r)).collect();
+            let activities: HashMap<_, _> =
+                self.activities.iter().map(|a| (a.id.as_str(), a)).collect();
+            let steers: HashMap<_, _> = self.steering.iter().map(|m| (m.id.as_str(), m)).collect();
+            items.extend(self.items.iter().filter_map(|item| {
+                match item {
+                    RunItem::Reply(id) => replies.get(id).copied().map(TimelineEntry::Reply),
+                    RunItem::Activity(id) => activities
+                        .get(id.as_str())
+                        .copied()
+                        .map(TimelineEntry::Activity),
+                    RunItem::Steer(id) => {
+                        steers.get(id.as_str()).copied().map(TimelineEntry::Steer)
+                    }
+                }
+            }));
+        }
+        items
+    }
+
     pub fn new(
         model: ModelSelection,
         options: TurnOptions,
@@ -620,6 +660,9 @@ impl Run {
         {
             if activity.detail.is_none() {
                 activity.detail = existing.detail.take();
+            }
+            if activity.read_paths.is_empty() {
+                activity.read_paths = std::mem::take(&mut existing.read_paths);
             }
             *existing = activity;
         } else {

@@ -1,0 +1,281 @@
+//! Highlighting for the native file preview. Parse the document on a blocking
+//! worker, then let Iced request the prepared spans as lines become visible.
+
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use iced::{
+    Color, Font, Theme,
+    advanced::text::{Highlighter as IcedHighlighter, highlighter::Format},
+};
+use tree_sitter::Language;
+use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+
+mod builtin;
+mod pack;
+#[cfg(test)]
+mod tests;
+
+pub(super) use pack::{PACKAGES, package_for_path};
+
+pub(super) fn directory(userdata: &Path) -> PathBuf {
+    userdata.join("languages")
+}
+
+pub(super) fn builtin_names() -> impl Iterator<Item = &'static str> {
+    builtin::LANGUAGES.iter().map(|language| language.label)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Highlighting(Arc<[Vec<Span>]>);
+
+impl PartialEq for Highlighting {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Span {
+    range: Range<usize>,
+    token: Token,
+}
+
+pub(super) fn highlight(path: &Path, source: &str, directory: &Path) -> Option<Highlighting> {
+    let mut highlighter = Highlighter::new();
+    let config = if let Some(builtin) = builtin::for_file(path) {
+        builtin.configuration()?
+    } else {
+        let package = package_for_path(path)?;
+        let config = package.configuration(directory).ok()?;
+        highlighter
+            .parser()
+            .set_wasm_store(pack::store().ok()?)
+            .ok()?;
+        config
+    };
+    highlight_document(source, config, &mut highlighter).ok()
+}
+
+fn highlight_document(
+    source: &str,
+    config: &HighlightConfiguration,
+    highlighter: &mut Highlighter,
+) -> Result<Highlighting, tree_sitter_highlight::Error> {
+    let line_starts: Vec<_> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(index, _)| index + 1))
+        .collect();
+    let mut lines = vec![Vec::new(); line_starts.len()];
+    let mut active = Vec::new();
+    for event in highlighter.highlight(config, source.as_bytes(), None, None, |name| {
+        builtin::injection(name)
+    })? {
+        match event? {
+            HighlightEvent::HighlightStart(index) => active.push(CAPTURES[index.0].1),
+            HighlightEvent::HighlightEnd => {
+                active.pop();
+            }
+            HighlightEvent::Source { start, end } => {
+                if let Some(&token) = active.last()
+                    && start < end
+                    && source.is_char_boundary(start)
+                    && source.is_char_boundary(end)
+                {
+                    paint_range(&line_starts, &mut lines, source.len(), start..end, token);
+                }
+            }
+        }
+    }
+    Ok(Highlighting(lines.into()))
+}
+
+fn paint_range(
+    line_starts: &[usize],
+    lines: &mut [Vec<Span>],
+    source_len: usize,
+    range: Range<usize>,
+    token: Token,
+) {
+    let first_line = line_starts.partition_point(|&start| start <= range.start) - 1;
+    for (line, spans) in lines.iter_mut().enumerate().skip(first_line) {
+        let start = line_starts[line];
+        if start >= range.end {
+            break;
+        }
+        let end = line_starts
+            .get(line + 1)
+            .map_or(source_len, |next| next - 1);
+        let from = range.start.max(start);
+        let to = range.end.min(end);
+        if from < to {
+            spans.push(Span {
+                range: (from - start)..(to - start),
+                token,
+            });
+        }
+    }
+}
+
+fn configuration(
+    language: Language,
+    id: &str,
+    highlights: &str,
+    injections: &str,
+    locals: &str,
+) -> Result<HighlightConfiguration, tree_sitter::QueryError> {
+    let mut config = HighlightConfiguration::new(language, id, highlights, injections, locals)?;
+    let captures: Vec<_> = CAPTURES.iter().map(|(name, _)| *name).collect();
+    config.configure(&captures);
+    Ok(config)
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct EditorSettings {
+    pub(super) highlighting: Highlighting,
+    pub(super) dark: bool,
+}
+
+pub(super) struct EditorHighlighter {
+    settings: EditorSettings,
+    line: usize,
+}
+
+pub(super) struct StyledLine<'a> {
+    spans: std::slice::Iter<'a, Span>,
+    length: usize,
+    dark: bool,
+}
+
+impl Iterator for StyledLine<'_> {
+    type Item = (Range<usize>, Color);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let span = self.spans.find(|span| span.range.end <= self.length)?;
+        Some((span.range.clone(), span.token.color(self.dark)))
+    }
+}
+
+impl IcedHighlighter for EditorHighlighter {
+    type Settings = EditorSettings;
+    type Highlight = Color;
+    type Iterator<'a> = StyledLine<'a>;
+
+    fn new(settings: &Self::Settings) -> Self {
+        Self {
+            settings: settings.clone(),
+            line: 0,
+        }
+    }
+
+    fn update(&mut self, settings: &Self::Settings) {
+        self.settings = settings.clone();
+        self.line = 0;
+    }
+
+    fn change_line(&mut self, line: usize) {
+        self.line = line;
+    }
+
+    fn highlight_line(&mut self, text: &str) -> Self::Iterator<'_> {
+        let line = self.line;
+        self.line += 1;
+        let spans = self
+            .settings
+            .highlighting
+            .0
+            .get(line)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        StyledLine {
+            spans: spans.iter(),
+            length: text.len(),
+            dark: self.settings.dark,
+        }
+    }
+
+    fn current_line(&self) -> usize {
+        self.line
+    }
+}
+
+pub(super) fn format(color: &Color, _: &Theme) -> Format<Font> {
+    Format {
+        color: Some(*color),
+        font: None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token {
+    Comment,
+    String,
+    Literal,
+    Property,
+    Keyword,
+    Type,
+    Function,
+    Operator,
+    Heading,
+    Link,
+}
+
+impl Token {
+    fn color(self, dark: bool) -> Color {
+        let (light, night) = match self {
+            Self::Comment => (0x656466u32, 0x9da3ad),
+            Self::String => (0x116929, 0x98ca91),
+            Self::Literal => (0x856000, 0xe8b77b),
+            Self::Property => (0x914900, 0xebb584),
+            Self::Keyword => (0x84328d, 0xcaa6f4),
+            Self::Type => (0x225589, 0x9ec8ff),
+            Self::Function => (0x554294, 0xb8b1ff),
+            Self::Operator => (0x16667c, 0x87ced5),
+            Self::Heading => (0x79474d, 0xe6a5ad),
+            Self::Link => (0x175aa5, 0x80c8ff),
+        };
+        let hex = if dark { night } else { light };
+        Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+    }
+}
+
+const CAPTURES: &[(&str, Token)] = &[
+    ("comment", Token::Comment),
+    ("string", Token::String),
+    ("character", Token::String),
+    ("escape", Token::Literal),
+    ("number", Token::Literal),
+    ("boolean", Token::Literal),
+    ("constant", Token::Literal),
+    ("constant.builtin", Token::Literal),
+    ("type", Token::Type),
+    ("constructor", Token::Type),
+    ("module", Token::Type),
+    ("namespace", Token::Type),
+    ("function", Token::Function),
+    ("method", Token::Function),
+    ("property", Token::Property),
+    ("attribute", Token::Property),
+    ("field", Token::Property),
+    ("tag", Token::Type),
+    ("label", Token::Property),
+    ("variable.parameter", Token::Property),
+    ("variable.builtin", Token::Property),
+    ("keyword", Token::Keyword),
+    ("conditional", Token::Keyword),
+    ("repeat", Token::Keyword),
+    ("include", Token::Keyword),
+    ("storageclass", Token::Keyword),
+    ("operator", Token::Operator),
+    ("punctuation.special", Token::Operator),
+    ("markup.heading", Token::Heading),
+    ("markup.link", Token::Link),
+    ("markup.raw", Token::String),
+    ("markup.list", Token::Operator),
+    ("text.title", Token::Heading),
+    ("text.uri", Token::Link),
+    ("text.literal", Token::String),
+    ("text.reference", Token::Link),
+];

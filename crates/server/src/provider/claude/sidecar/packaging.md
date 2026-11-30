@@ -1,6 +1,14 @@
 # Claude sidecar 发行和接线
 
-在目标平台上将 `sidecar.mjs`、`sdk.mjs`、`input.mjs`、`package.json` 和 `package-lock.json` 放进安装资源目录，再从该目录执行 `npm ci --omit=dev --include=optional --ignore-scripts`。安装时保留 `node_modules` 的目录结构。SDK 固定为 `0.3.321`，该版本配套的 Claude CLI 为 `2.1.321`。npm 按目标平台和架构选装原生 CLI。
+在目标平台上将 `sidecar.mjs`、`sdk.mjs`、`input.mjs`、`package.json` 和 `package-lock.json` 放进安装资源目录，再从该目录执行 `npm ci --omit=dev --omit=optional --ignore-scripts`。安装时保留 `node_modules` 的目录结构。SDK 固定为 `0.3.321`。目标 server 从运行环境查找 Claude CLI，并把实际入口交给 SDK。
+
+Windows 桌面程序使用仓库的发行 profile 构建。
+
+```powershell
+cargo build --profile desktop-release -p ice-desktop
+```
+
+将 `target/desktop-release/ice-desktop.exe` 与下面的资源一起打包。Node 和 SDK 随包提供，Claude CLI 取自目标环境已有的安装。
 
 Windows 发行目录示例
 
@@ -17,8 +25,6 @@ resources/
     node_modules/
       @anthropic-ai/
         claude-agent-sdk/
-        claude-agent-sdk-win32-x64/
-          claude.exe
 ```
 
 同一布局适用于 `ice-server`。Unix 的 Node 文件名为 `node`。如果发行包从 PATH 使用 Node，运行环境须已有 Node ≥ 18.14。工作树调试构建也可在源码的 sidecar 目录安装依赖后直接使用该目录。
@@ -32,7 +38,7 @@ resources/
 使用源码目录的依赖运行真实 SDK 加模拟 CLI 的测试
 
 ```powershell
-npm ci --prefix crates/server/src/provider/claude/sidecar --omit=dev --include=optional --ignore-scripts
+npm ci --prefix crates/server/src/provider/claude/sidecar --omit=dev --omit=optional --ignore-scripts
 node --test crates/server/src/provider/claude/fixtures/sidecar.test.mjs
 cargo test -j 1 -p t3coder-server --lib provider::claude::tests -- --include-ignored
 ```

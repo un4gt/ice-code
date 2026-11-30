@@ -10,6 +10,10 @@ pub(crate) enum DeliveryMode {
     Queue,
     Steer,
     Restart,
+    #[serde(skip)]
+    Dispatch(t3coder_core::provider::DispatchMode),
+    #[serde(skip)]
+    ClientIntent(Option<t3coder_core::provider::FollowUp>),
 }
 
 pub(crate) struct Delivery {
@@ -72,7 +76,7 @@ impl Orchestration {
                 return Err(invalid("Enter a message or add an attachment."));
             }
             let model = prompt.model.as_ref().unwrap_or(&thread.model);
-            self.validate_model(model)?;
+            self.validate_model(model, Some(&thread.project_id))?;
             self.validate_options(model, &prompt.options)?;
             let mode = if fresh_context || prompt.output_schema.is_some() {
                 DeliveryMode::Queue
@@ -80,9 +84,76 @@ impl Orchestration {
                 mode
             };
             let active = thread.runs.last().filter(|run| run.status.is_active());
-            let steerable = active
-                .filter(|run| run.status == RunStatus::Running && run.provider_turn_id.is_some());
-            if matches!(mode, DeliveryMode::Steer | DeliveryMode::Restart) && steerable.is_none() {
+            use t3coder_core::provider::DispatchMode;
+            // The worker installs its control channel before opening the native turn.
+            let allow_starting_steer = matches!(
+                mode,
+                DeliveryMode::ClientIntent(_)
+                    | DeliveryMode::Dispatch(DispatchMode::SteerActive { .. })
+            );
+            let mode = match mode {
+                DeliveryMode::ClientIntent(intent) => match active {
+                    None => DeliveryMode::Auto,
+                    Some(run) => {
+                        use t3coder_core::provider::FollowUp;
+                        let id = &run.model.instance_id;
+                        let preferred = intent
+                            .or_else(|| {
+                                store
+                                    .workspace
+                                    .environment_preferences
+                                    .provider_model_preferences
+                                    .as_ref()?
+                                    .get(id)
+                                    .map(|p| p.follow_up)
+                            })
+                            .unwrap_or_default();
+                        let native = self
+                            .catalog
+                            .borrow()
+                            .get(id)
+                            .is_some_and(|p| p.driver.supports_steer());
+                        match preferred {
+                            FollowUp::Steer if native && model == &run.model => DeliveryMode::Steer,
+                            FollowUp::Restart => DeliveryMode::Restart,
+                            _ => DeliveryMode::Queue,
+                        }
+                    }
+                },
+                DeliveryMode::Dispatch(DispatchMode::StartImmediately) if active.is_some() => {
+                    return Err(invalid(
+                        "A turn is already running. Choose a follow-up action.",
+                    ));
+                }
+                DeliveryMode::Dispatch(DispatchMode::StartImmediately) => DeliveryMode::Auto,
+                DeliveryMode::Dispatch(DispatchMode::QueueAfterActive) => DeliveryMode::Queue,
+                DeliveryMode::Dispatch(
+                    dispatch @ (DispatchMode::SteerActive { target_run_id }
+                    | DispatchMode::RestartActive { target_run_id }),
+                ) => {
+                    if active.is_none_or(|r| r.id != target_run_id) {
+                        return Err(invalid("The target turn is no longer active."));
+                    }
+                    if matches!(dispatch, DispatchMode::RestartActive { .. }) {
+                        DeliveryMode::Restart
+                    } else {
+                        if active.is_some_and(|r| &r.model != model) {
+                            return Err(invalid(
+                                "Steer uses the active model. Choose Queue or Interrupt & send to switch models.",
+                            ));
+                        }
+                        DeliveryMode::Steer
+                    }
+                }
+                mode => mode,
+            };
+            let steerable = active.filter(|run| {
+                (allow_starting_steer && run.status == RunStatus::Starting)
+                    || (run.status == RunStatus::Running && run.provider_turn_id.is_some())
+            });
+            if matches!(mode, DeliveryMode::Steer) && steerable.is_none()
+                || matches!(mode, DeliveryMode::Restart) && active.is_none()
+            {
                 return Err(invalid("The thread has no steerable run."));
             }
             if let Some(run) =
@@ -291,7 +362,9 @@ impl Orchestration {
             .catalog
             .borrow()
             .get(&queued.run.model.instance_id)
-            .is_some_and(|catalog| catalog.available)
+            .is_some_and(|catalog| {
+                catalog.available && catalog.enabled_for(Some(&thread.project_id))
+            })
         {
             return Ok(());
         }
@@ -466,4 +539,119 @@ fn replay(thread: &Thread, prompt: &Prompt) -> io::Result<Option<Delivery>> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use t3coder_core::provider::DispatchMode;
+
+    #[tokio::test]
+    async fn follow_ups_target_the_active_turn_and_preserve_queue_order() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        service.catalog.send_modify(|providers| {
+            providers.get_mut("codex").expect("Codex catalog").available = true;
+        });
+        let (id, _) = service.edit(|ws| {
+            ws.add_project("p".into(), dir.path().into(), "Project".into(), None)?;
+            ws.open_thread(
+                "t".into(),
+                "p".into(),
+                "Thread".into(),
+                ModelSelection {
+                    instance_id: "codex".into(),
+                    model: "test".into(),
+                },
+            )?;
+            let thread = ws.thread_mut("t")?;
+            let id = thread
+                .begin_with_options("first".into(), "First".into(), None, Default::default())?
+                .expect("new run");
+            thread.start_run()?;
+            thread.runs[0].provider_turn_id = Some("native".into());
+            Ok(id)
+        })?;
+        let (stop, stopped) = watch::channel(false);
+        let (control, mut requests) = mpsc::unbounded_channel();
+        service
+            .lock()?
+            .active
+            .insert(id, ActiveRun { stop, control });
+        let send = |text: &str, mode| {
+            service.deliver(
+                "t",
+                Prompt {
+                    id: text.into(),
+                    text: text.into(),
+                    model: None,
+                    attachments: vec![],
+                    options: Default::default(),
+                    output_schema: None,
+                },
+                mode,
+                false,
+                |_| Ok(()),
+            )
+        };
+        let steer = send("steer", DeliveryMode::ClientIntent(None));
+        let ack = async {
+            let Some(RunControl::Steer {
+                message, response, ..
+            }) = requests.recv().await
+            else {
+                return Err(invalid("expected provider steer"));
+            };
+            assert_eq!(message.text, "steer");
+            let (_, seq) = service.edit(|ws| {
+                ws.thread_mut("t")?.runs[0].record_steering(message);
+                Ok(())
+            })?;
+            let _ = response.send(Ok(seq));
+            Ok::<_, io::Error>(())
+        };
+        let (steered, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::try_join!(steer, ack)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        assert_eq!(steered.run_id, id);
+        assert!(!*stopped.borrow());
+        let stale = send(
+            "stale",
+            DeliveryMode::Dispatch(DispatchMode::RestartActive {
+                target_run_id: Uuid::new_v4(),
+            }),
+        )
+        .await;
+        assert!(stale.is_err());
+        assert!(!*stopped.borrow());
+        for text in ["one", "two"] {
+            let result = send(text, DeliveryMode::Dispatch(DispatchMode::QueueAfterActive)).await?;
+            assert_eq!(result.status, "queued");
+        }
+        let result = send(
+            "now",
+            DeliveryMode::Dispatch(DispatchMode::RestartActive { target_run_id: id }),
+        )
+        .await?;
+        assert_eq!(result.delivery, MessageDelivery::Restarted);
+        assert!(*stopped.borrow());
+        service.read(|ws| {
+            let thread = &ws.threads["t"];
+            assert_eq!(thread.runs.len(), 1);
+            assert_eq!(thread.runs[0].steering[0].text, "steer");
+            assert_eq!(
+                thread
+                    .queued
+                    .iter()
+                    .map(|q| q.run.prompt.as_str())
+                    .collect::<Vec<_>>(),
+                ["now", "one", "two"]
+            );
+        })?;
+        service.lock()?.active.remove(&id);
+        service.shutdown().await;
+        Ok(())
+    }
 }

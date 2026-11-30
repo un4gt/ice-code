@@ -5,6 +5,9 @@ use uuid::Uuid;
 
 use super::{CODEX_INSTANCE, Orchestration, Prompt};
 
+#[cfg(all(test, target_os = "windows"))]
+mod tests;
+
 const ID_PREFIX: &str = "side-chat-";
 
 #[derive(Clone, Debug)]
@@ -23,11 +26,35 @@ impl SideChatDraft {
 
 impl Orchestration {
     pub(crate) async fn side_chat_availability(&self) -> io::Result<()> {
-        super::Codex::check_side_chat(
-            &self.codex_executable(),
-            self.path.parent().expect("workspace data directory"),
-        )
-        .await
+        super::Codex::check_side_chat(&self.codex_executable(), self.userdata()).await
+    }
+
+    pub(crate) fn fork_side_chat(&self, parent_id: &str, target: &str) -> io::Result<u64> {
+        self.edit(|workspace| {
+            if let Some(existing) = workspace.threads.get(target) {
+                if existing.is_side_chat_of(parent_id) {
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Thread ID in use",
+                ));
+            }
+            let parent = parent_thread(workspace, parent_id)?;
+            let context = SideChat::capture(parent);
+            let branch = parent.branch.clone();
+            workspace.open_thread(
+                target.into(),
+                parent.project_id.clone(),
+                "Side chat".into(),
+                parent.model.clone(),
+            )?;
+            let child = workspace.thread_mut(target)?;
+            child.branch = branch;
+            child.side_chat = Some(context);
+            Ok(())
+        })
+        .map(|(_, seq)| seq)
     }
 
     pub(crate) fn prepare_side_chat(&self, parent_id: &str) -> io::Result<SideChatDraft> {

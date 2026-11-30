@@ -4,14 +4,7 @@ use iced::{
     Center, Element, Fill, Subscription, Task, clipboard,
     widget::{Space, column, container, mouse_area, row, text},
 };
-use shadcn_iced::{
-    card::{Size as CardSize, card},
-    icon::lucide,
-    primitive::Side,
-    scroll_area::scroll_area,
-    separator::separator,
-    tooltip,
-};
+use shadcn_iced::{card, icon::lucide, primitive::Side, separator::separator, tooltip};
 use t3coder_core::{
     environment::EnvironmentIdentity,
     orchestration::{Project, Subagent, Thread},
@@ -19,7 +12,7 @@ use t3coder_core::{
 use t3coder_server::local::Session;
 
 use crate::app::{
-    backend,
+    backend, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -27,7 +20,11 @@ pub(super) mod agents;
 mod editors;
 mod repository;
 
-pub(super) const WIDTH: f32 = 292.0;
+pub(super) fn width(conversation_width: f32) -> f32 {
+    (conversation_width * 0.22)
+        .min(style::TEXT_SIZE as f32 * 25.0)
+        .max(208.0)
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -162,6 +159,7 @@ impl Details {
         &'a self,
         environment: Option<&'a EnvironmentIdentity>,
         thread: Option<&'a Thread>,
+        width: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
         let Some(path) = self.path.as_deref() else {
@@ -177,7 +175,7 @@ impl Details {
                 .size(12)
                 .wrapping(iced::widget::text::Wrapping::Glyph),
         )
-        .max_width(WIDTH - 20.0)
+        .max_width(width - 16.0)
         .max_height(330)
         .clip(true);
         let folder = tooltip::custom(
@@ -202,7 +200,7 @@ impl Details {
                 .as_deref()
                 .map(|error| error_text(error, cs)),
         ]
-        .padding([6, 7]);
+        .padding([4, 6]);
         let body = column![
             workspace,
             separator(),
@@ -210,15 +208,17 @@ impl Details {
                 repository::Message::OpenDiff => Message::OpenDiff,
                 message => Message::Repository(message),
             }),
-            separator(),
-            self.agents.view(thread, cs).map(Message::Agents),
         ]
+        .push(
+            self.agents
+                .view(thread, cs)
+                .map(|agents| column![separator(), agents.map(Message::Agents)]),
+        )
         .width(Fill);
-        card()
-            .size(CardSize::Sm)
-            .content(scroll_area(body).width(Fill))
-            .content_padding(0)
-            .width(WIDTH)
+        container(scrolling::vertical(body, |scroll| scroll.width(Fill)))
+            .style(card::style)
+            .padding([3, 1])
+            .width(width)
             .into()
     }
 }
@@ -254,7 +254,7 @@ fn placeholder<'a, M: Clone + 'a>(
     ]
     .align_y(Center)
     .spacing(8)
-    .height(28)
+    .height(style::TEXT_SIZE as f32 * 2.4)
     .padding([0, 8])
     .width(Fill)
     .into()

@@ -18,6 +18,7 @@ pub(super) enum Message {
     Closed(window::Id),
     Resized(window::Id, Size),
     KeyPress(window::Id, KeyPress),
+    CommandModifier(window::Id, bool),
     Titlebar(titlebar::Message),
     MainMaximized(bool),
 }
@@ -33,6 +34,9 @@ pub(super) struct KeyPress {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Shortcut {
     Search,
+    Find,
+    Palette,
+    FilePicker,
     NewThread,
     OpenFolder,
     Details,
@@ -53,22 +57,25 @@ pub(super) enum Shortcut {
 pub(super) enum Action {
     Task(Task<Message>),
     Shortcut(Shortcut),
+    CommandModifier(bool),
     Quit,
 }
 
 pub(super) struct Windows {
-    main: window::Id,
+    pub(super) main: window::Id,
     pub(super) main_size: Size,
     pub(super) main_maximized: bool,
 }
 
 impl Windows {
-    pub(super) fn open_main() -> (Self, Task<Message>) {
+    pub(super) fn open_main(
+        #[cfg(windows)] sender: super::accessibility::Sender,
+    ) -> (Self, Task<Message>) {
         let settings = main_settings();
         let main_size = settings.size;
         let (main, open) = window::open(settings);
         let open = open.then(move |id| {
-            window::monitor_size(id).then(move |monitor| {
+            let show = window::monitor_size(id).then(move |monitor| {
                 let size = monitor.map_or(main_size, |monitor| fit_to_monitor(main_size, monitor));
                 let resize = if size == main_size {
                     Task::none()
@@ -76,7 +83,10 @@ impl Windows {
                     window::resize(id, size)
                 };
                 resize.chain(window::set_mode(id, window::Mode::Windowed))
-            })
+            });
+            #[cfg(windows)]
+            let show = super::accessibility::install(id, sender.clone()).chain(show);
+            show
         });
         (
             Self {
@@ -110,6 +120,7 @@ impl Windows {
         message: Message,
         keybindings: &Keybindings,
         usage_open: bool,
+        find_bar_open: bool,
     ) -> Action {
         match message {
             Message::CloseRequested(id) | Message::Closed(id) if id == self.main => Action::Quit,
@@ -127,9 +138,12 @@ impl Windows {
             }
             Message::Titlebar(message) => self.update_titlebar(message),
             Message::KeyPress(id, press) if id == self.main => press
-                .shortcut(keybindings, usage_open)
+                .shortcut(keybindings, usage_open, find_bar_open)
                 .map_or_else(|| Action::Task(Task::none()), Action::Shortcut),
-            Message::KeyPress(..) => Action::Task(Task::none()),
+            Message::CommandModifier(id, pressed) if id == self.main => {
+                Action::CommandModifier(pressed)
+            }
+            Message::CommandModifier(..) | Message::KeyPress(..) => Action::Task(Task::none()),
         }
     }
 
@@ -149,6 +163,15 @@ impl Windows {
 }
 
 fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
+    match &event {
+        Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+            return Some(Message::CommandModifier(id, modifiers.command()));
+        }
+        Event::Window(window::Event::Unfocused) => {
+            return Some(Message::CommandModifier(id, false));
+        }
+        _ => {}
+    }
     let Event::Keyboard(keyboard::Event::KeyPressed {
         key,
         modifiers,
@@ -170,7 +193,12 @@ fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Mess
 }
 
 impl KeyPress {
-    fn shortcut(&self, keybindings: &Keybindings, usage_open: bool) -> Option<Shortcut> {
+    fn shortcut(
+        &self,
+        keybindings: &Keybindings,
+        usage_open: bool,
+        find_bar_open: bool,
+    ) -> Option<Shortcut> {
         let shortcut = keybindings.shortcut(&self.key, self.modifiers);
         // The modal layer captures keyboard events. Its own shortcuts still need routing.
         if usage_open
@@ -186,8 +214,16 @@ impl KeyPress {
             }
             _ => None,
         })?;
-        (!self.captured || matches!(shortcut, Shortcut::ModelPickerStep(_) | Shortcut::Terminal))
-            .then_some(shortcut)
+        (!self.captured
+            || (find_bar_open && matches!(shortcut, Shortcut::Escape))
+            || matches!(
+                shortcut,
+                Shortcut::ModelPickerStep(_)
+                    | Shortcut::Terminal
+                    | Shortcut::Palette
+                    | Shortcut::Find
+            ))
+        .then_some(shortcut)
     }
 }
 
@@ -199,7 +235,6 @@ impl Shortcut {
             let metric = match key.as_ref() {
                 Key::Character("c") => Metric::Cost,
                 Key::Character("t") => Metric::Tokens,
-                Key::Character("l") => Metric::Limits,
                 _ => return None,
             };
             return Some(Self::UsageMetric(metric));
@@ -220,7 +255,10 @@ impl Shortcut {
     pub(in crate::app) fn from_key(key: &Key, modifiers: Modifiers) -> Option<Self> {
         if modifiers.command() && !modifiers.alt() {
             return match (key.as_ref(), modifiers.shift()) {
-                (Key::Character("f"), false) => Some(Self::Search),
+                (Key::Character("f"), false) => Some(Self::Find),
+                (Key::Character("k"), false) => Some(Self::Palette),
+                (Key::Character("p"), false) => Some(Self::FilePicker),
+                (Key::Character("f" | "F"), true) => Some(Self::Search),
                 (Key::Character("n"), false) => Some(Self::NewThread),
                 (Key::Character("o"), false) => Some(Self::OpenFolder),
                 (Key::Character("j"), false) => Some(Self::Terminal),
@@ -308,7 +346,7 @@ mod tests {
         let id = window::Id::unique();
         let bindings = Keybindings::default();
         let shortcut = |event, status, usage_open| match key_event(event, status, id) {
-            Some(Message::KeyPress(_, event)) => event.shortcut(&bindings, usage_open),
+            Some(Message::KeyPress(_, event)) => event.shortcut(&bindings, usage_open, false),
             _ => None,
         };
         let tokens = press("t", Modifiers::empty(), false);

@@ -132,9 +132,37 @@ async fn terminal(pi: &mut Pi, turn: &Turn) -> io::Result<(Vec<ProviderEvent>, T
 }
 
 #[tokio::test]
+async fn workspace_skill_and_compaction_use_pi_controls() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.root().join("SKILL.md"),
+        "---\nname: guide\n---\nFollow this guide.",
+    )?;
+    let inventory = Pi::inventory(&fixture.config, fixture.root()).await?;
+    assert_eq!(inventory.skills[0].name, "guide");
+    assert_eq!(inventory.slash_commands.len(), 2);
+    let (mut pi, id) = fixture.fresh().await?;
+    let prompt = pi.skill_prompt("See $guide").await?;
+    assert!(prompt.contains("Follow this guide.") && !prompt.contains("---"));
+    let turn = start(&mut pi, &id, "/compact retain decisions").await?;
+    let (_, status) = terminal(&mut pi, &turn).await?;
+    assert_eq!(status, TurnStatus::Completed);
+    assert!(
+        fixture
+            .wire()?
+            .iter()
+            .any(|frame| frame["customInstructions"] == "retain decisions")
+    );
+    pi.shutdown().await
+}
+
+#[tokio::test]
 async fn probes_usable_models_with_exact_thinking_levels() -> io::Result<()> {
     let fixture = Fixture::new()?;
-    let models = Pi::probe(&fixture.config, fixture.root(), fixture.root(), INSTANCE).await?;
+    let mut runtime = crate::provider::registry::ProviderRuntime::default();
+    let models = Pi::probe(&fixture.config, fixture.root(), &mut runtime).await?;
+    assert!(runtime.resolved_path.is_some_and(|path| path.is_file()));
+    assert!(runtime.version.is_some());
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].slug, IMAGE_MODEL);
     assert_eq!(models[0].reasoning_efforts, ["low", "xhigh", "max"]);
@@ -148,26 +176,26 @@ async fn probes_usable_models_with_exact_thinking_levels() -> io::Result<()> {
     config
         .env
         .insert("ICE_PI_FIXTURE_INVALID_MODELS".into(), "1".into());
-    let error = Pi::probe(&config, fixture.root(), fixture.root(), INSTANCE)
+    let error = Pi::probe(&config, fixture.root(), &mut Default::default())
         .await
         .expect_err("invalid model payload");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     config.env.remove("ICE_PI_FIXTURE_INVALID_MODELS");
     config.env.insert("ICE_PI_FIXTURE_EMPTY".into(), "1".into());
     assert!(
-        Pi::probe(&config, fixture.root(), fixture.root(), INSTANCE)
+        Pi::probe(&config, fixture.root(), &mut Default::default())
             .await?
             .is_empty()
     );
     config
         .env
         .insert("ICE_PI_FIXTURE_VERSION".into(), "1.5.2".into());
-    let error = Pi::probe(&config, fixture.root(), fixture.root(), INSTANCE)
+    let error = Pi::probe(&config, fixture.root(), &mut Default::default())
         .await
         .expect_err("old Pi is rejected");
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     config.launch_args = vec!["--session".into(), "external.jsonl".into()];
-    let error = Pi::probe(&config, fixture.root(), fixture.root(), INSTANCE)
+    let error = Pi::probe(&config, fixture.root(), &mut Default::default())
         .await
         .expect_err("session flags are reserved");
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -406,7 +434,7 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
     };
     let cwd = root.path();
     let result = async {
-        let models = Pi::probe(&config, cwd, cwd, INSTANCE).await?;
+        let models = Pi::probe(&config, cwd, &mut Default::default()).await?;
         assert!(models.iter().any(|model| model.slug == "ice-fixture/smoke"
             && model.is_default
             && model.reasoning_efforts == ["off"]));
@@ -609,4 +637,39 @@ async fn wait_for_process_exit(pid: u32) -> io::Result<()> {
     })
     .await
     .map_err(|_| timed_out("fixture process tree exit"))?
+}
+
+#[tokio::test]
+async fn project_override_probes_pi_and_only_enables_the_selected_project() -> io::Result<()> {
+    use crate::orchestration::Orchestration;
+    use t3coder_core::{config::ConfigFile, orchestration::ModelSelection};
+    let fixture = Fixture::new()?;
+    let config = ConfigFile::new(fixture.root().join("config.toml"));
+    config.update_section("providers", json!({
+        "codex":{"driver":"codex","enabled":false}, "claude":{"driver":"claude","enabled":false},
+        "pi":{"driver":"pi", "enabled":false, "binary_path":fixture.config.binary_path, "env":fixture.config.env}
+    }), |_| Ok(()))?;
+    let service = Orchestration::open_with_config(fixture.root(), config)?;
+    service.edit(|workspace| {
+        for id in ["a", "b"] {
+            workspace.add_project(id.into(), fixture.root().join(id), id.into(), None)?;
+        }
+        Ok(())
+    })?;
+    service
+        .set_project_provider(&["a".into()], "pi", Some(true))
+        .await?;
+    let model = ModelSelection {
+        instance_id: "pi".into(),
+        model: IMAGE_MODEL.into(),
+    };
+    service.validate_model(&model, Some("a"))?;
+    assert!(service.validate_model(&model, Some("b")).is_err());
+    assert!(service.catalog.borrow()["pi"].runtime.version.is_some());
+    service
+        .set_project_provider(&["a".into()], "pi", None)
+        .await?;
+    assert!(service.validate_model(&model, Some("a")).is_err());
+    assert!(service.catalog.borrow()["pi"].project_enabled.is_empty());
+    Ok(())
 }

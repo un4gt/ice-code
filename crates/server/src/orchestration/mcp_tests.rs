@@ -176,7 +176,7 @@ async fn smoke(
         permissions: Some(t3coder_core::orchestration::PermissionMode::AutoAcceptEdits),
         ..Default::default()
     };
-    service.validate_model(&model)?;
+    service.validate_model(&model, None)?;
     service.validate_options(&model, &options)?;
     let project_id = Uuid::new_v4().to_string();
     let thread_id = Uuid::new_v4().to_string();

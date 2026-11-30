@@ -14,14 +14,13 @@ use shadcn_iced::{
     menu::{item, menu},
     popover::popover_with_width,
     primitive::Align,
-    scroll_area::scroll_area,
 };
 use t3coder_core::orchestration::Thread;
 use t3coder_server::local::{Branch, Comparison, Repository, RepositoryAction, Session};
 
 use super::{control, error_text, label, placeholder};
 use crate::app::{
-    backend,
+    backend, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -252,7 +251,7 @@ impl Pane {
         {
             body = body.push(error_text(error, cs));
         }
-        let base = container(body.width(Fill)).padding([6, 7]);
+        let base = container(body.width(Fill)).padding([4, 6]);
         self.commit_dialog(base.into(), cs)
     }
 
@@ -375,7 +374,9 @@ fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Messa
     }));
     popover_with_width(
         trigger,
-        scroll_area(options).height((repo.branches.len() as f32 * 28.0).min(236.0)),
+        scrolling::vertical(options, |scroll| {
+            scroll.height((repo.branches.len() as f32 * 28.0).min(236.0))
+        }),
         252.0,
     )
     .align(Align::End)
@@ -396,7 +397,10 @@ fn changes_row(comparison: &Comparison, cs: Colors) -> Element<'_, Message> {
     ]
     .align_y(Center)
     .spacing(8);
-    control(row).on_press(Message::OpenDiff).into()
+    container(control(row).on_press(Message::OpenDiff))
+        .id("changes")
+        .width(Fill)
+        .into()
 }
 
 fn counts<'a>(added: u64, removed: u64, cs: Colors) -> Element<'a, Message> {

@@ -41,7 +41,7 @@ mod side_chat;
 mod terminal;
 
 pub use crate::terminal::Attachment as TerminalAttachment;
-pub use attachments::MAX_ATTACHMENTS;
+pub use attachments::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};
 pub use editors::{Editor, installed_editors};
 pub use repository::{Branch, Comparison, FileChange, Repository, RepositoryAction};
 pub use side_chat::{SideChatDraft, SideChatTarget};
@@ -62,6 +62,66 @@ impl fmt::Debug for Session {
 }
 
 impl Session {
+    pub async fn upload_feedback(&self, thread: &str, reason: Option<&str>) -> io::Result<String> {
+        self.0.upload_feedback(thread, reason).await
+    }
+
+    pub async fn composer_inventory(
+        &self,
+        instance: &str,
+        cwd: &Path,
+    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+        self.0.composer_inventory(instance, cwd, false).await
+    }
+
+    pub async fn send_follow_up(
+        &self,
+        thread_id: String,
+        model: ModelSelection,
+        text: String,
+        options: TurnOptions,
+        files: Vec<PathBuf>,
+        mode: t3coder_core::provider::DispatchMode,
+    ) -> io::Result<String> {
+        self.send_follow_up_with_context(thread_id, model, text, options, files, mode, false)
+            .await
+    }
+
+    pub async fn send_follow_up_with_context(
+        &self,
+        thread_id: String,
+        model: ModelSelection,
+        text: String,
+        options: TurnOptions,
+        files: Vec<PathBuf>,
+        mode: t3coder_core::provider::DispatchMode,
+        fresh_context: bool,
+    ) -> io::Result<String> {
+        let root = self.0.attachment_root();
+        let staged = tokio::task::spawn_blocking(move || {
+            attachments::StagedAttachments::stage(&root, files)
+        })
+        .await??;
+        let prompt = Prompt {
+            id: Uuid::new_v4().to_string(),
+            model: Some(model),
+            text,
+            options,
+            attachments: staged.files.clone(),
+            output_schema: None,
+        };
+        self.0
+            .deliver(
+                &thread_id,
+                prompt,
+                crate::orchestration::DeliveryMode::Dispatch(mode),
+                fresh_context,
+                |_| Ok(()),
+            )
+            .await?;
+        staged.keep();
+        Ok(thread_id)
+    }
     pub fn set_review_guides_enabled(&self, enabled: bool) -> io::Result<()> {
         self.0.set_review_guides_enabled(enabled)
     }
@@ -144,6 +204,44 @@ impl Session {
         self.0.environment()
     }
 
+    pub fn usage(&self, refresh: bool) -> io::Result<crate::usage::Snapshot> {
+        let (include_other, used) = self.0.read(|workspace| {
+            let include_other = workspace
+                .environment_preferences
+                .include_other_provider_usage;
+            let mut used = std::collections::BTreeSet::new();
+            if !include_other {
+                for thread in workspace.threads.values() {
+                    if thread.native_id.is_some() {
+                        used.insert(thread.model.instance_id.clone());
+                    }
+                    for run in &thread.runs {
+                        if run.provider_thread_id.is_some() || run.provider_turn_id.is_some() {
+                            used.insert(run.model.instance_id.clone());
+                        }
+                    }
+                }
+            }
+            (include_other, used)
+        })?;
+        self.0.usage.snapshot(
+            self.data_directory(),
+            &self.0.config,
+            self.environment(),
+            &used,
+            include_other,
+            refresh,
+        )
+    }
+
+    pub fn cached_usage_prices(&self) -> Arc<crate::usage::PriceTable> {
+        self.0.usage.cached_prices(self.data_directory())
+    }
+
+    pub async fn refresh_usage_prices(&self) -> io::Result<Arc<crate::usage::PriceTable>> {
+        self.0.usage.refresh_prices(self.data_directory()).await
+    }
+
     pub fn workspace_changes(&self) -> watch::Receiver<u64> {
         self.0.subscribe()
     }
@@ -181,16 +279,63 @@ impl Session {
         enabled: bool,
         create: bool,
     ) -> io::Result<()> {
-        let config = self.0.config.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::provider::registry::update_instance(
-                &config, &id, driver, name, command, enabled, create,
+        self.0
+            .configure_provider(
+                &id,
+                crate::provider::registry::InstanceEdit {
+                    driver,
+                    display_name: name,
+                    command,
+                    enabled,
+                    create,
+                    custom_models: None,
+                },
             )
+            .await
+    }
+
+    pub async fn set_provider_enabled(&self, id: String, enabled: bool) -> io::Result<()> {
+        self.0.set_provider_enabled(&id, enabled).await
+    }
+
+    pub async fn set_custom_model(&self, provider: &str, slug: &str, add: bool) -> io::Result<()> {
+        let slug = slug.trim();
+        if slug.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a model ID",
+            ));
+        }
+        crate::provider::registry::edit_custom_models(&self.0.config, provider, |models| {
+            if add {
+                if !models.iter().any(|model| model.slug() == slug) {
+                    models.push(t3coder_core::provider::CustomModel::Slug(slug.into()));
+                }
+            } else {
+                models.retain(|model| model.slug() != slug);
+            }
+            Ok(())
+        })?;
+        self.0.publish_provider_settings().await
+    }
+
+    pub fn set_model_preferences(
+        &self,
+        patch: t3coder_core::provider::ModelPreferencesPatch,
+    ) -> io::Result<()> {
+        self.0.update_environment(|_, settings| {
+            patch.apply(&mut settings.preferences);
+            Ok(())
         })
-        .await
-        .map_err(io::Error::other)??;
-        self.refresh_providers().await;
-        Ok(())
+    }
+
+    pub async fn set_project_provider(
+        &self,
+        projects: &[String],
+        id: &str,
+        enabled: Option<bool>,
+    ) -> io::Result<()> {
+        self.0.set_project_provider(projects, id, enabled).await
     }
 
     pub fn open_project(&self, path: &Path, cwd: &Path) -> io::Result<Project> {
@@ -247,7 +392,7 @@ impl Session {
         model: Option<ThreadModel>,
     ) -> io::Result<()> {
         if let Some(model) = &model {
-            self.0.validate_model(&model.selection)?;
+            self.0.validate_model(&model.selection, project_id)?;
             if model.options != TurnOptions::default() {
                 self.0.validate_options(&model.selection, &model.options)?;
             }
@@ -401,7 +546,7 @@ impl Session {
         })??;
         let branch = repository::current_branch(&root);
         let checkout = if worktree {
-            self.0.validate_model(&model)?;
+            self.0.validate_model(&model, Some(&target.project_id))?;
             self.0.validate_options(&model, &prompt.options)?;
             Some(worktrees::prepare(
                 &root,

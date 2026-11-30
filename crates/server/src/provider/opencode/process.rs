@@ -1,8 +1,7 @@
 use std::{
-    env,
     fs::File,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     process::{ExitStatus, Stdio},
     sync::Arc,
     time::Duration,
@@ -15,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::provider::codex::command;
+use crate::provider::{codex::command, discovery::Executable};
 
 #[cfg(windows)]
 use crate::provider::codex::process_tree::ProcessTree;
@@ -93,8 +92,13 @@ pub(super) async fn startup_line(line: StartupLine) -> io::Result<String> {
         .map_err(|_| io::Error::other("OpenCode startup output was lost"))?
 }
 
-pub(super) async fn launch_command(program: &Path, cwd: &Path, data: &Path) -> io::Result<Command> {
-    let mut command = command::resolve(program.as_os_str()).await?;
+pub(super) fn launch_command(
+    executable: &Executable,
+    cwd: &Path,
+    data: &Path,
+) -> io::Result<Command> {
+    let mut command = command::configured(executable.program.as_os_str())?;
+    executable.apply(&mut command);
     command
         .current_dir(cwd)
         .env("XDG_CONFIG_HOME", data.join("config"))
@@ -109,56 +113,6 @@ pub(super) async fn launch_command(program: &Path, cwd: &Path, data: &Path) -> i
         .env_remove("OPENCODE_PASSWORD")
         .env_remove("OPENCODE_PTY_HANDOFF");
     Ok(command)
-}
-
-pub(super) fn executable(command: &Path) -> io::Result<PathBuf> {
-    #[cfg(windows)]
-    let mut command = command.to_owned();
-    #[cfg(not(windows))]
-    let command = command.to_owned();
-    if command.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "OpenCode command is empty",
-        ));
-    }
-    #[cfg(windows)]
-    match command.extension().and_then(|ext| ext.to_str()) {
-        None if command.extension().is_none() => {
-            command.set_extension("exe");
-        }
-        Some(ext) if ext.eq_ignore_ascii_case("exe") => {}
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "OpenCode requires the native Windows executable (.exe)",
-            ));
-        }
-    }
-    if command.components().count() != 1 {
-        return std::path::absolute(&command);
-    }
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(&command))
-        .find(|program| {
-            let Ok(metadata) = program.metadata() else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            metadata.is_file()
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "OpenCode was not found on PATH. Configure the path to OpenCode 2.4.2.",
-            )
-        })
 }
 
 async fn supervise(

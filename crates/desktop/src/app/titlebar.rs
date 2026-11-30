@@ -16,7 +16,7 @@ use super::style::{self, Appearance, ButtonStyle};
 
 mod drag;
 
-pub(super) const HEIGHT: f32 = 52.0;
+pub(super) const HEIGHT: f32 = style::TEXT_SIZE as f32 * 4.2;
 pub(super) const RESIZE_BORDER: f32 = 5.0;
 pub(super) const BRAND_TEXT: Color = color!(0xfff6f1);
 
@@ -105,7 +105,7 @@ pub(super) fn window_buttons(maximized: bool) -> Element<'static, Message> {
 
 fn window_button(icon: Icon, label: &'static str, message: Message) -> Element<'static, Message> {
     let control = Pressable::new(container(icon.sized(15)).center(Fill))
-        .width(52)
+        .width(HEIGHT)
         .height(Fill)
         .on_press(message)
         .style(move |theme: &Theme, status| {

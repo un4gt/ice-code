@@ -61,7 +61,10 @@ impl Panel {
                     .expect("a pending run has a thread")
                     .id
                     .clone();
-                let session = context.session.clone();
+                let super::Service::Local(session) = context.service else {
+                    return Task::none();
+                };
+                let session = session.clone();
                 let run = run.id;
                 let id = current.id;
                 self.answering = Some(approval.clone());

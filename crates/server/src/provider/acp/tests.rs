@@ -8,6 +8,18 @@ const SESSION: &str = "acp/mock-session";
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(100);
 
+#[tokio::test]
+async fn command_update_before_session_reply_populates_both_menus() -> io::Result<()> {
+    let mock = Mock::new("inventory")?;
+    let items = Acp::inventory(&mock.config, &mock.cwd, mock.root.path(), "fixture").await?;
+    assert_eq!(
+        items.slash_commands.first().map(|c| c.name.as_str()),
+        Some("plan")
+    );
+    assert_eq!(items.skills.first().map(|s| s.name.as_str()), Some("guide"));
+    Ok(())
+}
+
 struct Mock {
     root: tempfile::TempDir,
     cwd: PathBuf,

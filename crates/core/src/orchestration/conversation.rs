@@ -41,11 +41,52 @@ pub enum ActivityStatus {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Activity {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_paths: Vec<String>,
     pub id: String,
     pub kind: ActivityKind,
     pub status: ActivityStatus,
     pub title: String,
     pub detail: Option<String>,
+}
+
+impl Activity {
+    pub fn integration(&self) -> Option<(&str, &str)> {
+        if self.kind != ActivityKind::Tool {
+            return None;
+        }
+        self.title
+            .strip_prefix("mcp__")
+            .and_then(|name| name.split_once("__"))
+            .or_else(|| {
+                self.title.split_once('/').filter(|(server, tool)| {
+                    !server.is_empty()
+                        && !server.contains(char::is_whitespace)
+                        && !tool.contains('/')
+                })
+            })
+    }
+
+    pub fn is_read(&self) -> bool {
+        !self.read_paths.is_empty()
+            || matches!(
+                self.title.to_ascii_lowercase().as_str(),
+                "read" | "read_file" | "view image"
+            )
+            || (self.kind == ActivityKind::Command && {
+                let command = self
+                    .title
+                    .split_once(" -Command ")
+                    .map_or(self.title.as_str(), |(_, s)| s)
+                    .trim_start_matches(['\'', '"']);
+                command.split_whitespace().next().is_some_and(|cmd| {
+                    matches!(
+                        cmd.to_ascii_lowercase().as_str(),
+                        "get-content" | "cat" | "head" | "tail"
+                    )
+                })
+            })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

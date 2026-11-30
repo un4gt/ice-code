@@ -1,6 +1,12 @@
 //! Managed OpenCode 2.4.2 HTTP/SSE provider.
 
-use std::{future::pending, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures_util::future::BoxFuture;
 use reqwest::Method;
@@ -24,7 +30,7 @@ mod turn;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use instance::Instance;
+pub(crate) use instance::{Instance, VERSION};
 
 use self::{
     api::{Api, protocol},
@@ -34,6 +40,12 @@ use self::{
 };
 
 const ATTACHMENT_LIMIT: u64 = 20 * 1024 * 1024;
+
+pub(crate) fn data_directory(userdata: &Path, instance_id: &str) -> PathBuf {
+    userdata
+        .join("opencode")
+        .join(Uuid::new_v5(&Uuid::NAMESPACE_OID, instance_id.as_bytes()).to_string())
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -46,6 +58,23 @@ impl Default for Config {
         Self {
             command: "opencode".into(),
         }
+    }
+}
+
+impl Config {
+    pub(crate) async fn executable(&self) -> io::Result<super::discovery::Executable> {
+        #[cfg(windows)]
+        if self
+            .command
+            .extension()
+            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "OpenCode requires the native Windows executable (.exe)",
+            ));
+        }
+        super::discovery::resolve(&self.command, None, &["exe"]).await
     }
 }
 
@@ -78,6 +107,21 @@ struct Attachment {
 }
 
 impl OpenCode {
+    async fn mentioned_skills(&self, instance: &Instance, text: &str) -> io::Result<Vec<Value>> {
+        let mentions = t3coder_core::provider::inventory::skill_mentions(text);
+        if mentions.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(instance
+            .inventory(&self.cwd)
+            .await?
+            .skills
+            .into_iter()
+            .filter(|s| mentions.contains(&s.name.as_str()))
+            .map(|s| json!({"id":s.name}))
+            .collect())
+    }
+
     pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
         let Some(instance) = self.instance.clone() else {
             return Ok(());
@@ -306,8 +350,71 @@ impl Provider for OpenCode {
                 turn_id: format!("msg_{}", Uuid::new_v4().simple()),
             };
             let text = prompt_text(&request);
-            self.active = Some(ActiveTurn::new(turn.clone(), stream));
-            let result = submit(&instance.api, &turn, &turn.turn_id, &text, &files, false).await;
+            let skills = self.mentioned_skills(&instance, request.text).await?;
+
+            let (word, args) = request
+                .text
+                .trim()
+                .split_once(char::is_whitespace)
+                .unwrap_or((request.text.trim(), ""));
+            let native_command = if let Some(name) = word
+                .strip_prefix('/')
+                .filter(|n| !n.is_empty() && !n.contains(['/', '\\']))
+                && files.is_empty()
+            {
+                if name == "compact" && args.is_empty() {
+                    Some(("compact", json!({"id":turn.turn_id})))
+                } else if instance
+                    .inventory(&self.cwd)
+                    .await?
+                    .slash_commands
+                    .iter()
+                    .any(|cmd| cmd.name == name)
+                {
+                    Some(("command", json!({"name":name,"text":args.trim()})))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let result = if let Some((endpoint, body)) = native_command {
+                let beforehand: Vec<Value> = instance
+                    .api
+                    .data(
+                        instance
+                            .api
+                            .get(&["session", &turn.thread_id, "message"])
+                            .query(&[("order", "desc"), ("limit", "1")]),
+                    )
+                    .await?;
+                let boundary = beforehand
+                    .first()
+                    .and_then(|m| m["id"].as_str())
+                    .map(str::to_owned);
+                self.active = Some(ActiveTurn::new(turn.clone(), stream));
+                self.active(&turn)?.command(boundary);
+                Api::send(
+                    instance
+                        .api
+                        .request(Method::POST, &["session", &turn.thread_id, endpoint])
+                        .json(&body),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                self.active = Some(ActiveTurn::new(turn.clone(), stream));
+                submit(
+                    &instance.api,
+                    &turn,
+                    &turn.turn_id,
+                    &text,
+                    &files,
+                    false,
+                    &skills,
+                )
+                .await
+            };
             if let Err(error) = result {
                 if rejected(&error) {
                     self.active = None;
@@ -330,6 +437,7 @@ impl Provider for OpenCode {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let instance = self.instance()?;
+            let skills = self.mentioned_skills(&instance, text).await?;
             let active = self.active(turn)?;
             if !active.can_steer() || !session_running(&instance.api, &turn.thread_id).await? {
                 return Err(no_turn());
@@ -341,7 +449,7 @@ impl Provider for OpenCode {
             );
             let id = format!("msg_{}", id.simple());
             active.track_input(id.clone());
-            let result = submit(&instance.api, turn, &id, text, &files, true).await;
+            let result = submit(&instance.api, turn, &id, text, &files, true, &skills).await;
             if let Err(error) = &result
                 && rejected(error)
             {
@@ -478,18 +586,22 @@ async fn submit(
     text: &str,
     files: &[Attachment],
     steer: bool,
+    skills: &[Value],
 ) -> io::Result<()> {
+    let mut body = json!({
+        "id": id,
+        "text": text,
+        "files": files,
+        "delivery": if steer { "steer" } else { "queue" },
+        // A late steer must not start a second execution.
+        "resume": !steer,
+    });
+    if !skills.is_empty() {
+        body["skills"] = json!(skills);
+    }
     let request = api
         .request(Method::POST, &["session", &turn.thread_id, "prompt"])
-        .json(&json!({
-            "id": id,
-            "text": text,
-            "files": files,
-            "delivery": if steer { "steer" } else { "queue" },
-            // An input arriving just after the execution ended must not start a
-            // second execution when the caller intended to steer the first one.
-            "resume": !steer,
-        }));
+        .json(&body);
     let reply: InboxItem = api.data(request).await?;
     if reply.id != id || reply.session_id != turn.thread_id {
         return Err(protocol("OpenCode returned the wrong prompt admission"));

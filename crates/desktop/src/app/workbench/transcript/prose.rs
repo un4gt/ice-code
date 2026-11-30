@@ -1,6 +1,9 @@
 use std::{
+    cell::RefCell,
     collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
+    rc::Rc,
+    sync::Arc,
 };
 
 use iced::{
@@ -11,11 +14,11 @@ use shadcn_iced::{
     code_block::{Size, code_block},
     font,
     icon::lucide,
-    primitive::Pressable,
     theme::tokens,
 };
 use uuid::Uuid;
 
+use super::super::gallery;
 use super::{Message, media};
 use crate::app::{
     settings::typography::Typography,
@@ -23,6 +26,8 @@ use crate::app::{
 };
 
 pub(super) const LINE_HEIGHT: f32 = 1.625;
+// T3 uses a 0.65rem block margin with 0.875rem chat text.
+const BLOCK_SPACING_EM: f32 = 0.65 / 0.875;
 const TABLE_CELL_MAX_WIDTH: f32 = 384.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -40,7 +45,7 @@ pub(super) fn view<'a>(
     images: &'a media::Images,
 ) -> Element<'a, Message> {
     let prose = markdown::Style {
-        font: typography.chat_font.font(font::sans()),
+        font: typography.chat_font.font(),
         inline_code_highlight: markdown::Highlight {
             background: colors.text.scale_alpha(0.1).into(),
             border: border::rounded(4),
@@ -59,10 +64,11 @@ pub(super) fn view<'a>(
         h4_size: Pixels(size + 1.0),
         h5_size: Pixels(size + 1.0),
         h6_size: Pixels(size + 1.0),
-        spacing: Pixels(10.0),
+        spacing: Pixels(size * BLOCK_SPACING_EM),
         ..markdown::Settings::with_text_size(Pixels(size), prose)
     };
-    markdown::view_with(
+    let gallery_items = Rc::new(RefCell::new(Vec::new()));
+    let view = markdown::view_with(
         items,
         settings,
         &Viewer {
@@ -70,12 +76,25 @@ pub(super) fn view<'a>(
             wrap_overrides,
             wrap_code: typography.wrap_code,
             images,
+            gallery_items: gallery_items.clone(),
             in_table: false,
         },
-    )
+    );
+    if gallery_items.borrow().is_empty() {
+        return view;
+    }
+    let items: Arc<[_]> = gallery_items.take().into();
+    view.map(move |msg| match msg {
+        Message::InlineImage(index) => Message::Inspect(gallery::Selection {
+            items: items.clone(),
+            index,
+        }),
+        other => other,
+    })
 }
 
 struct Viewer<'a> {
+    gallery_items: Rc<RefCell<Vec<gallery::Item>>>,
     message: Uuid,
     wrap_overrides: &'a HashSet<CodeKey>,
     wrap_code: bool,
@@ -86,10 +105,13 @@ struct Viewer<'a> {
 impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     fn on_link_click(url: markdown::Uri) -> Message {
         if media::image_link(&url) {
-            Message::InspectImage {
-                title: media::image_name(&url),
-                source: url,
-            }
+            Message::Inspect(gallery::Selection {
+                items: Arc::from([gallery::Item {
+                    name: media::image_name(&url),
+                    source: gallery::Source::Markdown(url),
+                }]),
+                index: 0,
+            })
         } else {
             Message::OpenLink(url)
         }
@@ -199,23 +221,15 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         } else {
             media::image_name(url)
         };
-        let inspect = Message::InspectImage {
-            source: url.clone(),
-            title: title.clone(),
-        };
+        let mut items = self.gallery_items.borrow_mut();
+        let inspect = Message::InlineImage(items.len());
+        items.push(gallery::Item {
+            name: title.clone(),
+            source: gallery::Source::Markdown(url.clone()),
+        });
         let status = match self.images.get(url) {
             Some(media::ImageState::Ready(handle)) => {
-                return Pressable::new(media::picture(handle, 560.0, 360.0))
-                    .focusable(true)
-                    .style(|theme, state| {
-                        shadcn_iced::button::style(
-                            theme,
-                            state,
-                            shadcn_iced::button::Variant::Ghost,
-                        )
-                    })
-                    .on_press(inspect)
-                    .into();
+                return gallery::thumbnail(media::picture(handle, 560.0, 360.0), inspect);
             }
             Some(media::ImageState::Failed(_)) => "Image unavailable",
             _ => "Loading image…",
@@ -241,6 +255,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     ) -> Element<'a, Message> {
         let cell_viewer = Self {
             in_table: true,
+            gallery_items: self.gallery_items.clone(),
             ..*self
         };
         let cell_settings = markdown::Settings {

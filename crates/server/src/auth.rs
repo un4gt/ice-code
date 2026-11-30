@@ -15,9 +15,11 @@ use uuid::Uuid;
 use crate::ServerState;
 
 const SESSION_METHOD: &str = "browser-session-cookie";
-pub(super) const SESSION_SCOPES: [&str; 5] = [
+pub(super) const SESSION_SCOPES: [&str; 7] = [
     "orchestration:read",
     "orchestration:operate",
+    "providers:manage",
+    "settings:write",
     "filesystem:read",
     "terminal:read",
     "terminal:operate",
@@ -112,6 +114,7 @@ pub(super) async fn session_state(
             "authenticated": true,
             "auth": state.auth.descriptor(),
             "scopes": SESSION_SCOPES,
+            "permissions": SESSION_SCOPES,
             "sessionMethod": SESSION_METHOD,
             "expiresAt": session.expires_at.format(&Rfc3339).map_err(ErrorInternalServerError)?
         }),
@@ -157,6 +160,7 @@ pub(super) async fn exchange(
         .json(json!({
             "authenticated": true,
             "scopes": SESSION_SCOPES,
+            "permissions": SESSION_SCOPES,
             "sessionMethod": SESSION_METHOD,
             "expiresAt": expires_at
         })))

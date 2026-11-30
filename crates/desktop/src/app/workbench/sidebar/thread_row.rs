@@ -18,12 +18,15 @@ use crate::app::{
     style::{self, Colors},
 };
 
+mod title;
+
 pub(super) fn view<'a>(
     thread: &'a Thread,
     project: &'a Project,
     context: &View<'a>,
     now: OffsetDateTime,
     menu_open: bool,
+    hit: Option<&super::super::search::Hit>,
     cs: Colors,
 ) -> Element<'a, Message> {
     let active = thread.runs.last().filter(|run| run.status.is_active());
@@ -72,7 +75,7 @@ pub(super) fn view<'a>(
     .align_y(Center)
     .spacing(5);
     let title = row![
-        label(&thread.title, style::TEXT_SIZE, 33, cs.text),
+        title::view(&thread.title, cs.text),
         thread
             .metadata
             .unread
@@ -81,13 +84,26 @@ pub(super) fn view<'a>(
     .align_y(Center)
     .spacing(5);
     let selected = context.thread == Some(thread.id.as_str());
-    pressable(
-        column![header, title, footer].spacing(4).width(Fill),
+    container(pressable(
+        column![
+            header,
+            title,
+            hit.map(|h| text(h.snippet.clone()).size(11).color(cs.muted)),
+            footer
+        ]
+        .spacing(4)
+        .width(Fill),
         selected,
         menu_open,
         cs,
-        Message::Thread(thread.id.clone()),
-    )
+        hit.map_or_else(
+            || Message::Thread(thread.id.clone()),
+            |h| Message::Match(thread.id.clone(), h.message.clone()),
+        ),
+    ))
+    .id(format!("thread-row/{}", thread.id))
+    .width(Fill)
+    .into()
 }
 
 pub(super) fn draft<'a>(
@@ -106,7 +122,7 @@ pub(super) fn draft<'a>(
     pressable(
         column![
             header,
-            label(&draft.preview, style::TEXT_SIZE, 33, cs.text),
+            title::view(&draft.preview, cs.text),
             text("Unsent draft").size(11).color(cs.muted),
         ]
         .spacing(4)
@@ -127,7 +143,7 @@ fn pressable<'a>(
 ) -> Element<'a, Message> {
     Pressable::new(content)
         .width(Fill)
-        .padding([7, 9])
+        .padding([5, 7])
         .focusable(true)
         .style(move |theme, status| {
             let mut style = button_style(theme, status, selected);

@@ -88,6 +88,7 @@ impl Workspace {
     pub fn side_chat(&self, parent_id: &str) -> Option<&Thread> {
         self.threads
             .values()
-            .find(|thread| thread.is_side_chat_of(parent_id))
+            .filter(|thread| thread.is_side_chat_of(parent_id))
+            .max_by_key(|t| (&t.created_at, &t.id))
     }
 }

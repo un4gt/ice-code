@@ -240,6 +240,11 @@ while (message := read()) is not None:
             continue
         if method == "session/new":
             session_open = True
+            if SCENARIO == "inventory":
+                update("available_commands_update", availableCommands=[
+                    {"name": "plan", "description": "Make a plan", "input": {"hint": "Topic"}},
+                    {"name": "$guide", "description": "Workspace skill"},
+                ])
             if SCENARIO == "no-load":
                 reply(message, sessionId=SESSION)
             else:

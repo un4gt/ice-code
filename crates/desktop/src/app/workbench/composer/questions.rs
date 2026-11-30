@@ -5,14 +5,14 @@ use iced::{
     widget::{Space, column, container, row, text, text_input},
 };
 use serde_json::json;
-use shadcn_iced::{button::Size, scroll_area::scroll_area};
+use shadcn_iced::button::Size;
 use t3coder_core::orchestration::{PendingQuestion, SecretRequest, SecretStatus, Thread};
 use t3coder_server::local::SecretAnswer;
 use uuid::Uuid;
 
 use super::Context;
 use crate::app::{
-    backend,
+    backend, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -111,7 +111,10 @@ impl Panel {
                     return Task::none();
                 };
                 let thread = thread.id.clone();
-                let service = context.session.clone();
+                let super::Service::Local(service) = context.service else {
+                    return Task::none();
+                };
+                let service = service.clone();
                 let answers: BTreeMap<_, _> = self
                     .answers
                     .iter()
@@ -229,7 +232,7 @@ impl Panel {
             body = body.push(content);
         }
         let content = column![
-            container(scroll_area(body).width(Fill)).max_height(250),
+            container(scrolling::vertical(body, |scroll| scroll.width(Fill))).max_height(250),
             self.error
                 .as_deref()
                 .map(|error| text(error).size(12).color(cs.danger)),
@@ -303,7 +306,7 @@ impl Panel {
             });
         }
         let content = column![
-            container(scroll_area(fields).width(Fill)).max_height(250),
+            container(scrolling::vertical(fields, |scroll| scroll.width(Fill))).max_height(250),
             self.error
                 .as_deref()
                 .map(|error| text(error).size(12).color(cs.danger)),

@@ -71,6 +71,7 @@ impl Updates {
             Chunk::Thought if self.thoughts.insert(item_id.clone()) => ProviderEvent::Activity {
                 turn: turn.clone(),
                 item: Activity {
+                    read_paths: Vec::new(),
                     id: item_id,
                     kind: ActivityKind::Reasoning,
                     status: ActivityStatus::Running,
@@ -90,6 +91,7 @@ impl Updates {
         let id = update["toolCallId"].as_str()?;
         let tool = self.tools.entry(id.to_owned()).or_insert_with(|| Tool {
             item: Activity {
+                read_paths: Vec::new(),
                 id: format!("acp:tool:{id}"),
                 kind: ActivityKind::Tool,
                 status: ActivityStatus::Running,
@@ -139,6 +141,12 @@ impl Tool {
             self.content = tool_content(content);
         }
         if let Some(locations) = update["locations"].as_array() {
+            if update["kind"] == "read" || self.item.is_read() {
+                self.item.read_paths = locations
+                    .iter()
+                    .filter_map(|l| l["path"].as_str().map(str::to_owned))
+                    .collect();
+            }
             self.locations = tool_locations(locations);
         }
         self.item.detail = combine([self.locations.clone(), self.content.clone()]);
@@ -162,6 +170,7 @@ fn plan(turn: &Turn, update: &Value) -> Option<ProviderEvent> {
     Some(ProviderEvent::Activity {
         turn: turn.clone(),
         item: Activity {
+            read_paths: Vec::new(),
             id: "acp:plan".into(),
             kind: ActivityKind::Plan,
             status: if complete {

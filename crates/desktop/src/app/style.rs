@@ -14,7 +14,7 @@ use shadcn_iced::{
 };
 use t3coder_core::environment::{Appearance as EnvironmentAppearance, ThemePreferences};
 
-pub(super) const TEXT_SIZE: u32 = 13;
+pub(super) const TEXT_SIZE: u32 = 10;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) enum Appearance {
@@ -38,7 +38,7 @@ impl std::fmt::Display for Appearance {
 pub(super) struct Colors {
     pub(super) background: Color,
     pub sidebar: Color,
-    surface: Color,
+    pub(super) surface: Color,
     pub(super) selected: Color,
     line: Color,
     pub text: Color,

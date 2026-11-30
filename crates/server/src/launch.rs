@@ -77,7 +77,7 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
         "platform": { "os": environment_os(), "arch": environment_arch(), "machine": "desktop" },
         "serverVersion": env!("CARGO_PKG_VERSION"),
         "orchestrationProtocolVersion": 2,
-        "capabilities": { "repositoryIdentity": false, "connectionProbe": true }
+        "capabilities": { "repositoryIdentity": false, "connectionProbe": true, "freshContext": true, "sideChats": true, "providerWorkspaceSnapshotsOnDemand": true }
     });
     let startup_credential = Uuid::new_v4();
     let auth = auth::BrowserAuth::new(address.port(), startup_credential);

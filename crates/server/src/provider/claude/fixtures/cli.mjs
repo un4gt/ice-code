@@ -42,10 +42,12 @@ if (args[0] === "--version") {
       if (frame.request.subtype === "initialize") {
         writeFileSync("fixture-initialize.json", JSON.stringify(args));
         answer(frame.request_id, {
-          commands: [], output_style: "default", available_output_styles: ["default"],
+          commands: [{ name: "review", description: "Review changes", argumentHint: "" }], output_style: "default", available_output_styles: ["default"],
           models: [{ value: "sonnet", displayName: "Sonnet", supportsEffort: true, supportedEffortLevels: ["high", "xhigh"] }],
           account: { apiProvider: "firstParty" },
         });
+      } else if (frame.request.subtype === "reload_skills") {
+        answer(frame.request_id, { skills: [{ name: "review", description: "Review changes", argumentHint: "" }] });
       } else if (frame.request.subtype === "interrupt") {
         interrupted = true;
         answer(frame.request_id);

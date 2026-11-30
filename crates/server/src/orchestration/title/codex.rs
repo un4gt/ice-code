@@ -26,7 +26,8 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MCP_LIST_BYTES: u64 = 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 4_096;
-const MAX_TITLE_CHARS: usize = 72;
+// Like T3, the 40-character editorial target is separate from the last-resort storage cap.
+const MAX_TITLE_UTF16: usize = 120;
 const TEXT_ONLY_CONFIG: &[&str] = &[
     "--config",
     "approval_policy=\"never\"",
@@ -94,19 +95,50 @@ pub(super) async fn generate(
     )
     .await?;
     let Output { title } = serde_json::from_slice(&bytes).map_err(|_| invalid_title())?;
-    let title: String = title
+    clean_title(&title)
+}
+
+fn clean_title(raw: &str) -> io::Result<String> {
+    let decoded = serde_json::from_str::<serde_json::Value>(raw).ok();
+    let raw = decoded
+        .as_ref()
+        .and_then(|v| v.get("title")?.as_str())
+        .unwrap_or(raw);
+    let line = raw.trim().lines().next().unwrap_or_default().trim();
+    let line = line
+        .chars()
+        .next()
+        .and_then(|quote| {
+            if !matches!(quote, '\'' | '"' | '`') {
+                return None;
+            }
+            let inner = line.strip_prefix(quote)?.strip_suffix(quote)?;
+            (!inner.contains(quote)).then_some(inner)
+        })
+        .unwrap_or(line);
+    let mut title: String = line
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
         .filter(|character| !character.is_control())
-        .take(MAX_TITLE_CHARS)
         .collect();
-    let title = title.trim();
     if title.is_empty() {
         return Err(invalid_title());
     }
-    Ok(title.to_owned())
+    if title.encode_utf16().count() > MAX_TITLE_UTF16 {
+        let mut units = 0;
+        let end = title
+            .char_indices()
+            .find(|(_, c)| {
+                units += c.len_utf16();
+                units > MAX_TITLE_UTF16 - 3
+            })
+            .map_or(title.len(), |(i, _)| i);
+        title.truncate(title[..end].trim_end().len());
+        title.push_str("...");
+    }
+    Ok(title)
 }
 
 pub(in crate::orchestration) struct TextRequest<'a> {
@@ -297,6 +329,30 @@ fn invalid_title() -> io::Error {
         io::ErrorKind::InvalidData,
         "Codex returned an invalid title",
     )
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn generated_title_uses_one_line_and_truncates_safely() -> io::Result<()> {
+        assert_eq!(
+            clean_title("  \"模型用量统计\"\n说明：这段不能作为标题。")?,
+            "模型用量统计"
+        );
+        assert_eq!(
+            clean_title(r#"{"title":"修复输入框布局"}"#)?,
+            "修复输入框布局"
+        );
+        let prefix = "界".repeat(116);
+        assert_eq!(
+            clean_title(&format!("{prefix}🚀更多内容"))?,
+            format!("{prefix}...")
+        );
+        assert!(clean_title("  ").is_err());
+        Ok(())
+    }
 }
 
 #[cfg(all(test, windows))]

@@ -21,12 +21,12 @@ const IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const PREVIEW_PIXELS: u32 = 2048;
 
 #[derive(Default)]
-pub(super) struct Images {
+pub(in crate::app::workbench) struct Images {
     directory: Option<PathBuf>,
     entries: HashMap<String, ImageState>,
 }
 
-pub(super) enum ImageState {
+pub(in crate::app::workbench) enum ImageState {
     Loading(Uuid),
     Ready(Handle),
     Failed(String),
@@ -55,11 +55,11 @@ impl Images {
         true
     }
 
-    pub(super) fn get(&self, source: &str) -> Option<&ImageState> {
+    pub(in crate::app::workbench) fn get(&self, source: &str) -> Option<&ImageState> {
         self.entries.get(source)
     }
 
-    pub(super) fn load(&mut self, source: &str, retry: bool) -> Task<Message> {
+    pub(in crate::app::workbench) fn load(&mut self, source: &str, retry: bool) -> Task<Message> {
         match self.entries.get(source) {
             Some(ImageState::Loading(_) | ImageState::Ready(_)) => return Task::none(),
             Some(ImageState::Failed(_)) if !retry => return Task::none(),

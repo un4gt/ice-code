@@ -19,10 +19,12 @@ git2 = { version = "0.21.0", default-features = false, features = ["vendored-lib
 hostname = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jsonschema = { version = "0.33.0", default-features = false }
+memchr = "2"
 octocrab = { version = "0.54.9", default-features = false, features = ["default-client", "rustls", "rustls-ring", "timeout"] }
 portable-pty = "0.9"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "query"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 ring = "0.17"
+rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 t3coder-core = { path = "../core" }
@@ -31,6 +33,7 @@ time = { version = "0.3", features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 url.workspace = true
 uuid = { version = "1", features = ["v4", "v5"] }
+zstd = "0.14"
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 open = "5"
@@ -42,4 +45,4 @@ rustix = { version = "1", features = ["process"] }
 rustix = { version = "1", features = ["event", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }

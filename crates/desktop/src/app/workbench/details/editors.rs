@@ -4,14 +4,12 @@ use iced::{
     Center, Element, Fill, Task,
     widget::{Space, column, row, svg, text},
 };
-use shadcn_iced::{
-    icon::lucide, popover::popover_with_width, primitive::Align, scroll_area::scroll_area,
-};
+use shadcn_iced::{icon::lucide, popover::popover_with_width, primitive::Align};
 use t3coder_server::local::{Editor, installed_editors};
 
 use super::{control, error_text, label};
 use crate::app::{
-    backend,
+    backend, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -138,7 +136,9 @@ impl Pane {
                     ButtonStyle::Plain,
                 )
                 .size(shadcn_iced::button::Size::IconSm),
-                scroll_area(options).height((available.len() as f32 * 28.0).min(252.0)),
+                scrolling::vertical(options, |scroll| {
+                    scroll.height((available.len() as f32 * 28.0).min(252.0))
+                }),
                 222.0,
             )
             .align(Align::End)

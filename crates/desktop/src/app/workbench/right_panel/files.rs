@@ -1,26 +1,25 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
 };
 
 use iced::{
-    Center, Element, Fill, Font, Length, Task, clipboard,
-    widget::{Column, Space, column, container, row, rule, scrollable, text},
+    Center, Color, Element, Fill, Font, Length, Task, clipboard,
+    widget::{Column, Space, column, container, row, rule, scrollable, text, text_editor},
 };
-use shadcn_iced::{
-    button::Size, icon::lucide, popover::popover_with_width, primitive::Align,
-    scroll_area::scroll_area,
-};
+use shadcn_iced::{button::Size, icon::lucide, popover::popover_with_width, primitive::Align};
 use t3coder_server::local::{
     Editor, Session,
-    files::{Entry, Kind, Preview},
+    files::{Entry, Kind, Preview, WorkspaceFiles},
     installed_editors,
 };
 use uuid::Uuid;
 
 use crate::app::{
-    backend,
+    backend, scrolling,
     style::{self, ButtonStyle, Colors},
+    syntax,
 };
 
 #[derive(Clone, Debug)]
@@ -31,7 +30,8 @@ pub(in crate::app) enum Message {
     Copy,
     OpenInEditor(&'static str),
     DirectoryLoaded(PathBuf, u64, Result<Vec<Entry>, String>),
-    PreviewLoaded(u64, Result<Preview, String>),
+    PreviewLoaded(u64, Result<PreparedPreview, String>),
+    EditorAction(u64, text_editor::Action),
     EditorsLoaded(u64, Result<Vec<Editor>, String>),
     EditorOpened(u64, Result<(), String>),
 }
@@ -42,14 +42,68 @@ enum Load<T> {
 }
 
 struct Selection {
+    request: u64,
     path: PathBuf,
-    preview: Load<Preview>,
+    preview: Load<PreparedPreview>,
+    editor: Option<text_editor::Content>,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) struct PreparedPreview {
+    file: Preview,
     display: Option<String>,
+    shortened: bool,
+    highlighting: Option<syntax::Highlighting>,
+}
+
+impl PreparedPreview {
+    fn new(file: Preview, path: &Path, directory: &Path) -> Self {
+        let Some(text) = file.text.as_deref().filter(|text| !text.is_empty()) else {
+            return Self {
+                file,
+                display: None,
+                shortened: false,
+                highlighting: None,
+            };
+        };
+        let normalized = if text.contains('\r') {
+            Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let shortened_text = limit_display(&normalized);
+        let shortened = shortened_text.is_some();
+        let highlighting = syntax::highlight(
+            path,
+            shortened_text.as_deref().unwrap_or(&normalized),
+            directory,
+        );
+        let display = shortened_text.or(match normalized {
+            Cow::Owned(text) => Some(text),
+            Cow::Borrowed(_) => None,
+        });
+        Self {
+            file,
+            display,
+            shortened,
+            highlighting,
+        }
+    }
+
+    fn displayed_text(&self) -> Option<&str> {
+        self.display.as_deref().or(self.file.text.as_deref())
+    }
+
+    fn editor(&self) -> Option<text_editor::Content> {
+        self.highlighting.as_ref()?;
+        self.displayed_text().map(text_editor::Content::with_text)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
     scope: Option<(Uuid, String)>,
+    checkout: Option<WorkspaceFiles>,
     sequence: u64,
     expanded: HashSet<PathBuf>,
     directories: HashMap<PathBuf, Load<Vec<Entry>>>,
@@ -60,6 +114,25 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn set_checkout(&mut self, session: &Session, project: &str, path: Option<&Path>) {
+        self.set_scope(session, project);
+        if self.checkout.as_ref().map(|root| root.0.as_path()) == path {
+            return;
+        }
+        self.checkout = path.map(|p| WorkspaceFiles(p.to_owned()));
+        self.directories.clear();
+        self.expanded.clear();
+        self.selection = None;
+        self.opening_editor = None;
+        self.editor_error = None;
+    }
+
+    fn workspace_files(&self, session: &Session, project: &str) -> std::io::Result<WorkspaceFiles> {
+        self.checkout
+            .clone()
+            .map_or_else(|| session.project_files(project), Ok)
+    }
+
     pub(super) fn open(&mut self, session: &Session, project_id: &str) -> Task<Message> {
         self.set_scope(session, project_id);
         if self.directories.contains_key(Path::new("")) {
@@ -170,12 +243,19 @@ impl Panel {
                 if let Some(selection) = &mut self.selection
                     && matches!(selection.preview, Load::Pending(id) if id == request)
                 {
-                    selection.display = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|preview| preview.text.as_deref())
-                        .and_then(limit_display);
+                    selection.editor = result.as_ref().ok().and_then(PreparedPreview::editor);
                     selection.preview = Load::Done(result);
+                }
+            }
+            Message::EditorAction(request, action) => {
+                if !action.is_edit()
+                    && let Some(editor) = self
+                        .selection
+                        .as_mut()
+                        .filter(|selection| selection.request == request)
+                        .and_then(|selection| selection.editor.as_mut())
+                {
+                    editor.perform(action);
                 }
             }
             Message::Copy => {
@@ -183,7 +263,7 @@ impl Panel {
                     preview: Load::Done(Ok(preview)),
                     ..
                 }) = &self.selection
-                    && let Some(text) = &preview.text
+                    && let Some(text) = &preview.file.text
                 {
                     return clipboard::write(text.clone());
                 }
@@ -234,11 +314,10 @@ impl Panel {
         let request = self.next_request();
         self.directories
             .insert(path.clone(), Load::Pending(request));
-        let session = session.clone();
-        let project = project_id.to_owned();
+        let files = self.workspace_files(session, project_id);
         let directory = path.clone();
         Task::perform(
-            backend::blocking(move || session.list_project_directory(&project, &directory)),
+            backend::blocking(move || files?.list_directory(&directory)),
             move |result| Message::DirectoryLoaded(path, request, result),
         )
     }
@@ -246,16 +325,20 @@ impl Panel {
     fn select(&mut self, session: &Session, project_id: &str, path: PathBuf) -> Task<Message> {
         let request = self.next_request();
         self.selection = Some(Selection {
+            request,
             path: path.clone(),
             preview: Load::Pending(request),
-            display: None,
+            editor: None,
         });
         self.opening_editor = None;
         self.editor_error = None;
-        let session = session.clone();
-        let project = project_id.to_owned();
+        let files = self.workspace_files(session, project_id);
+        let syntax_directory = syntax::directory(session.data_directory());
         let preview = Task::perform(
-            backend::blocking(move || session.preview_project_file(&project, &path)),
+            backend::blocking(move || {
+                let file = files?.preview(&path)?;
+                Ok(PreparedPreview::new(file, &path, &syntax_directory))
+            }),
             move |result| Message::PreviewLoaded(request, result),
         );
         if self.editors.is_some() {
@@ -270,6 +353,22 @@ impl Panel {
                 move |result| Message::EditorsLoaded(request, result),
             ),
         ])
+    }
+
+    pub(super) fn language_changed(
+        &mut self,
+        session: &Session,
+        project_id: &str,
+        language: &'static str,
+    ) -> Task<Message> {
+        let path = self.selection.as_ref().map(|selection| &selection.path);
+        if let Some(path) = path
+            && self.matches_scope(session, project_id)
+            && syntax::package_for_path(path).is_some_and(|package| package.id == language)
+        {
+            return self.select(session, project_id, path.clone());
+        }
+        Task::none()
     }
 
     fn launch_editor(&mut self, session: &Session, project_id: &str, id: &str) -> Task<Message> {
@@ -294,10 +393,9 @@ impl Panel {
         let request = self.next_request();
         self.opening_editor = Some(request);
         self.editor_error = None;
-        let session = session.clone();
-        let project = project_id.to_owned();
+        let files = self.workspace_files(session, project_id);
         Task::perform(
-            backend::blocking(move || session.open_project_file(&project, &path, &editor)),
+            backend::blocking(move || files?.open(&path, &editor)),
             move |result| Message::EditorOpened(request, result),
         )
     }
@@ -320,7 +418,7 @@ impl Panel {
         } else {
             Fill
         };
-        let directory = scroll_area(tree).height(Fill).width(Fill);
+        let directory = scrolling::vertical(tree, |scroll| scroll.height(Fill).width(Fill));
         column![
             row![Space::new().width(Fill), refresh].padding([2, 8]),
             container(directory)
@@ -403,13 +501,16 @@ impl Panel {
     fn preview<'a>(&'a self, selection: &'a Selection, colors: Colors) -> Element<'a, Message> {
         let path = selection.path.to_string_lossy();
         let can_copy =
-            matches!(&selection.preview, Load::Done(Ok(preview)) if preview.text.is_some());
+            matches!(&selection.preview, Load::Done(Ok(preview)) if preview.file.text.is_some());
         let body: Element<'_, Message> = match &selection.preview {
             Load::Pending(_) => text("Loading preview…").size(13).color(colors.muted).into(),
             Load::Done(Err(error)) => text(error).size(13).color(colors.danger).into(),
-            Load::Done(Ok(preview)) => {
-                preview_content(preview, selection.display.as_deref(), colors)
-            }
+            Load::Done(Ok(preview)) => preview_content(
+                preview,
+                selection.editor.as_ref(),
+                selection.request,
+                colors,
+            ),
         };
         column![
             row![
@@ -462,9 +563,11 @@ impl Panel {
             .size(Size::IconSm);
         popover_with_width(
             trigger,
-            scroll_area(options)
-                .height((editors.len() as f32 * 28.0).min(196.0))
-                .width(Fill),
+            scrolling::vertical(options, |scroll| {
+                scroll
+                    .height((editors.len() as f32 * 28.0).min(196.0))
+                    .width(Fill)
+            }),
             204.0,
         )
         .align(Align::End)
@@ -478,14 +581,15 @@ fn indent(depth: usize) -> f32 {
 }
 
 fn preview_content<'a>(
-    preview: &'a Preview,
-    display: Option<&'a str>,
+    preview: &'a PreparedPreview,
+    editor: Option<&'a text_editor::Content>,
+    request: u64,
     colors: Colors,
 ) -> Element<'a, Message> {
-    let Some(content) = preview.text.as_deref() else {
+    let Some(content) = preview.displayed_text() else {
         return text(format!(
             "Binary or non-UTF-8 file · {} bytes",
-            preview.byte_len
+            preview.file.byte_len
         ))
         .size(12)
         .color(colors.muted)
@@ -494,29 +598,59 @@ fn preview_content<'a>(
     if content.is_empty() {
         return text("Empty file").size(12).color(colors.muted).into();
     }
-    let notice = match (preview.truncated, display.is_some()) {
+    let notice = match (preview.file.truncated, preview.shortened) {
         (true, true) => Some(format!(
             "First 1 MiB of {} bytes · Some lines shortened or omitted",
-            preview.byte_len
+            preview.file.byte_len
         )),
-        (true, false) => Some(format!("First 1 MiB of {} bytes", preview.byte_len)),
+        (true, false) => Some(format!("First 1 MiB of {} bytes", preview.file.byte_len)),
         (false, true) => Some("Some lines shortened or omitted in the preview".into()),
         (false, false) => None,
     };
-    let code = text(display.unwrap_or(content))
-        .font(Font::MONOSPACE)
-        .size(12)
-        .wrapping(text::Wrapping::None)
-        .color(colors.text);
+    let code: Element<'a, Message> =
+        if let (Some(editor), Some(highlighting)) = (editor, &preview.highlighting) {
+            let background = colors.background;
+            let dark = background.r * 0.2126 + background.g * 0.7152 + background.b * 0.0722 < 0.5;
+            text_editor(editor)
+                .font(Font::MONOSPACE)
+                .size(12)
+                .padding([4, 2])
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .height(Fill)
+                .style(move |theme, status| text_editor::Style {
+                    background: Color::TRANSPARENT.into(),
+                    border: iced::Border::default(),
+                    value: colors.text,
+                    ..text_editor::default(theme, status)
+                })
+                .highlight_with::<syntax::EditorHighlighter>(
+                    syntax::EditorSettings {
+                        highlighting: highlighting.clone(),
+                        dark,
+                    },
+                    syntax::format,
+                )
+                .on_action(move |action| Message::EditorAction(request, action))
+                .into()
+        } else {
+            let text = text(content)
+                .font(Font::MONOSPACE)
+                .size(12)
+                .wrapping(text::Wrapping::None)
+                .color(colors.text);
+            scrollable(container(text).padding([4, 2]))
+                .direction(scrollable::Direction::Both {
+                    vertical: scrollable::Scrollbar::new(),
+                    horizontal: scrollable::Scrollbar::new(),
+                })
+                .style(scrolling::style)
+                .width(Fill)
+                .height(Fill)
+                .into()
+        };
     column![
         notice.map(|notice| text(notice).size(12).color(colors.muted)),
-        scrollable(container(code).padding([4, 2]))
-            .direction(scrollable::Direction::Both {
-                vertical: scrollable::Scrollbar::new(),
-                horizontal: scrollable::Scrollbar::new(),
-            })
-            .width(Fill)
-            .height(Fill),
+        code
     ]
     .height(Fill)
     .into()
@@ -551,6 +685,150 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[tokio::test]
+    async fn toml_preview_draws_highlights_and_rejects_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::{
+            Pixels, Rectangle, Renderer, Size,
+            advanced::{
+                layout::{Layout, Limits},
+                mouse,
+                renderer::{self, Headless},
+                widget::Tree,
+            },
+        };
+
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("project");
+        fs::create_dir(&root)?;
+        let source = "# Install with prek\r\nrepos = [\"local\", \"你好\"]\r\n\r\n[[hooks]]\r\nname = \"clang-format\"\r\npass_filenames = false\r\n";
+        let path = PathBuf::from("prek.toml");
+        fs::write(root.join(&path), source)?;
+
+        let config = t3coder_core::config::ConfigFile::new(sandbox.path().join("config.toml"));
+        let disabled = ["codex", "claude", "opencode", "pi"]
+            .map(|provider| {
+                format!("[providers.{provider}]\ndriver = \"{provider}\"\nenabled = false\n")
+            })
+            .concat();
+        fs::write(config.path(), disabled)?;
+        let session = Session::open_with_config(&sandbox.path().join("state"), config)?;
+        let project = session.open_project(&root, sandbox.path())?;
+        let mut panel = Panel::default();
+        let checkout = sandbox.path().join("worktree");
+        fs::create_dir(&checkout)?;
+        fs::write(checkout.join(&path), "checkout revision")?;
+        panel.set_checkout(&session, &project.id, Some(&checkout));
+        let checkout_files = panel.workspace_files(&session, &project.id)?;
+        assert_eq!(
+            checkout_files.preview(&path)?.text.as_deref(),
+            Some("checkout revision")
+        );
+        assert!(
+            checkout_files
+                .list_directory(Path::new(""))?
+                .iter()
+                .any(|entry| entry.path == path)
+        );
+        panel.set_checkout(&session, &project.id, None);
+        assert_eq!(
+            panel
+                .workspace_files(&session, &project.id)?
+                .preview(&path)?
+                .text
+                .as_deref(),
+            Some(source)
+        );
+        let _ = panel.open_file(&session, &project.id, path.clone());
+        let request = panel
+            .selection
+            .as_ref()
+            .ok_or("No preview request")?
+            .request;
+        let preview = PreparedPreview::new(
+            session.preview_project_file(&project.id, &path)?,
+            &path,
+            &syntax::directory(session.data_directory()),
+        );
+        assert_eq!(preview.file.text.as_deref(), Some(source));
+        assert!(!preview.shortened);
+        let _ = panel.update(
+            Message::PreviewLoaded(request, Ok(preview)),
+            &session,
+            &project.id,
+        );
+        let before = panel
+            .selection
+            .as_ref()
+            .and_then(|selected| selected.editor.as_ref())
+            .ok_or("Preview did not use Iced TextEditor")?
+            .text();
+        let _ = panel.update(
+            Message::EditorAction(
+                request,
+                text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+            ),
+            &session,
+            &project.id,
+        );
+        let selected = panel.selection.as_ref().ok_or("Preview was closed")?;
+        assert_eq!(
+            selected.editor.as_ref().ok_or("Missing editor")?.text(),
+            before
+        );
+
+        let theme = style::Appearance::Light.theme();
+        let colors = style::Appearance::Light.colors();
+        let mut renderer =
+            <Renderer as Headless>::new(Font::MONOSPACE, Pixels(12.0), Some("tiny-skia"))
+                .await
+                .ok_or("tiny-skia renderer")?;
+        let dimensions = Size::new(500, 180);
+        let viewport = Size::new(dimensions.width as f32, dimensions.height as f32);
+        let bounds = Rectangle::with_size(viewport);
+        iced::advanced::Renderer::reset(&mut renderer, bounds);
+        let mut view = panel.preview(selected, colors);
+        let mut tree = Tree::new(view.as_widget());
+        let widget = view.as_widget_mut();
+        let node = widget.layout(&mut tree, &renderer, &Limits::new(viewport, viewport));
+        widget.draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style {
+                text_color: colors.text,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &bounds,
+        );
+        let pixels = renderer.screenshot(dimensions, 1.0, colors.background);
+        let (rgba, _) = pixels.as_chunks::<4>();
+        assert!(
+            rgba.iter().any(|pixel| {
+                pixel[1].saturating_sub(pixel[0]) > 25 && pixel[1].saturating_sub(pixel[2]) > 25
+            }),
+            "TOML string color did not reach the rendered preview"
+        );
+        assert!(
+            rgba.iter().any(|pixel| {
+                pixel[0].saturating_sub(pixel[1]) > 30 && pixel[1].saturating_sub(pixel[2]) > 25
+            }),
+            "TOML key color did not reach the rendered preview"
+        );
+        if let Some(path) = std::env::var_os("ICE_SYNTAX_PREVIEW_CAPTURE") {
+            image::save_buffer(
+                path,
+                &pixels,
+                dimensions.width,
+                dimensions.height,
+                image::ColorType::Rgba8,
+            )?;
+        }
+        session.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn diff_file_reveals_ancestors_and_old_results_are_ignored() {

@@ -3,8 +3,7 @@ use std::{cmp::Reverse, io, time::Duration};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3coder_core::orchestration::{
-    DelegatedTask, InteractionMode, ModelSelection, ModelSpeed, PermissionMode, Run, RunStatus,
-    Thread, ThreadMutation, TurnOptions,
+    DelegatedTask, InteractionMode, PermissionMode, Run, RunStatus, Thread, ThreadMutation,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -200,50 +199,7 @@ enum OrganizeAction {
     MarkUnread,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ModelConfig {
-    #[serde(flatten)]
-    pub(super) selection: ModelSelection,
-    #[serde(default)]
-    options: Vec<ModelOption>,
-}
-
-#[derive(Deserialize)]
-struct ModelOption {
-    id: String,
-    value: Value,
-}
-
-impl ModelConfig {
-    pub(super) fn turn_options(&self, permissions: Option<PermissionMode>) -> Result<TurnOptions> {
-        let mut result = TurnOptions {
-            permissions,
-            ..Default::default()
-        };
-        for option in &self.options {
-            match (option.id.as_str(), &option.value) {
-                ("reasoningEffort" | "effort", Value::String(effort)) => {
-                    result.reasoning_effort = Some(effort.clone())
-                }
-                ("fastMode", Value::Bool(fast)) => {
-                    result.speed = Some(if *fast {
-                        ModelSpeed::Fast
-                    } else {
-                        ModelSpeed::Standard
-                    })
-                }
-                _ => {
-                    return Err(Error::invalid(format!(
-                        "Unsupported Codex model option: {}",
-                        option.id
-                    )));
-                }
-            }
-        }
-        Ok(result)
-    }
-}
+pub(super) use t3coder_core::provider::{ModelConfig, model_config};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -381,17 +337,6 @@ pub(super) fn target_interaction(
         ));
     }
     Ok(selected)
-}
-
-pub(super) fn model_config(selection: &ModelSelection, options: &TurnOptions) -> Value {
-    let mut values = Vec::new();
-    if let Some(effort) = &options.reasoning_effort {
-        values.push(json!({"id":"reasoningEffort","value":effort}));
-    }
-    if let Some(speed) = options.speed {
-        values.push(json!({"id":"fastMode","value":speed == ModelSpeed::Fast}));
-    }
-    json!({"instanceId": selection.instance_id, "model": selection.model, "options": values})
 }
 
 fn list(context: &Context<'_>, input: List) -> Result<Value> {
@@ -612,13 +557,15 @@ fn configure(context: &Context<'_>, input: Configure) -> Result<Value> {
     let id = context.thread_id(input.thread_id.as_deref());
     if let Some(model) = input.model_selection {
         let mut options = model.turn_options(None)?;
-        context.service.validate_model(&model.selection)?;
         context
             .service
             .validate_options(&model.selection, &options)?;
         let (_, sequence) = context.service.edit(|workspace| {
             context.write_thread(workspace, id)?;
             let thread = workspace.thread_mut(id)?;
+            context
+                .service
+                .validate_model(&model.selection, Some(&thread.project_id))?;
             options.permissions = Some(permissions(thread));
             options.interaction_mode = defaults(thread).interaction_mode;
             thread.select_model(model.selection)?;
@@ -760,7 +707,7 @@ pub(super) async fn launch_for_task(
     };
     options.permissions = Some(mode);
     options.interaction_mode = interaction;
-    context.service.validate_model(&model)?;
+    context.service.validate_model(&model, Some(&project_id))?;
     context.service.validate_options(&model, &options)?;
     if let Some(schema) = &input.output_schema {
         let message = input

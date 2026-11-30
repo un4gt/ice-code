@@ -34,6 +34,7 @@ pub(super) struct ActiveTurn {
     stream: Option<Stream>,
     projection: Projection,
     pending_input: HashSet<String>,
+    command_boundary: Option<Option<String>>,
     snapshot_at: Option<Instant>,
     failed_reads: usize,
     idle_checks: usize,
@@ -72,6 +73,7 @@ impl ActiveTurn {
             stream: Some(stream),
             projection: Projection::default(),
             pending_input,
+            command_boundary: None,
             snapshot_at: Some(Instant::now() + DELIVERY_CHECK),
             failed_reads: 0,
             idle_checks: 0,
@@ -83,6 +85,13 @@ impl ActiveTurn {
             finished: false,
             terminal: None,
         }
+    }
+
+    pub(super) fn command(&mut self, boundary: Option<String>) {
+        self.pending_input.clear();
+        self.command_boundary = Some(boundary);
+        self.delivered = true;
+        self.check_delivery();
     }
 
     pub(super) fn check_delivery(&mut self) {
@@ -313,6 +322,13 @@ impl ActiveTurn {
                     _ => {}
                 }
             }
+            if self.command_boundary.is_some() && !running && self.terminal.is_none() {
+                self.terminal = Some(if self.stopping {
+                    TurnStatus::Interrupted
+                } else {
+                    TurnStatus::Completed
+                });
+            }
             if self.terminal.is_none() {
                 self.requests
                     .reconcile(&self.turn, permissions, forms, &mut self.events);
@@ -363,7 +379,11 @@ impl ActiveTurn {
             };
             let page: HistoryPage = Api::json(request).await?;
             for message in page.data {
-                if message["type"] == "user" && message["id"] == self.turn.turn_id {
+                let at_boundary = match &self.command_boundary {
+                    Some(id) => id.as_deref().is_some_and(|id| message["id"] == id),
+                    None => message["type"] == "user" && message["id"] == self.turn.turn_id,
+                };
+                if at_boundary {
                     newer.reverse();
                     return Ok(Some(newer));
                 }
@@ -373,6 +393,10 @@ impl ActiveTurn {
             }
             cursor = page.cursor.next;
             if cursor.is_none() {
+                if self.command_boundary == Some(None) {
+                    newer.reverse();
+                    return Ok(Some(newer));
+                }
                 break;
             }
         }

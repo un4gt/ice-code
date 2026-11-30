@@ -5,13 +5,18 @@ use std::{
 
 use iced::{Task, widget::text_editor};
 use t3coder_core::orchestration::{ModelSelection, Thread};
+use t3coder_core::provider::DispatchMode;
 use t3coder_server::local::{MAX_ATTACHMENTS, MessageTarget, ProviderCatalogs, Session};
 use uuid::Uuid;
 
-use crate::app::{backend, windows::Shortcut};
+use crate::app::{backend, settings::FollowUpBehavior, windows::Shortcut};
 
 mod approval;
+#[cfg(windows)]
+mod clipboard;
 mod model_picker;
+mod preedit;
+mod suggestions;
 pub(super) use model_picker::Defaults;
 mod questions;
 mod view;
@@ -25,16 +30,24 @@ pub(in crate::app) struct Target {
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Edit(text_editor::Action),
+    #[cfg(windows)]
+    SetText(String),
+    Suggest(suggestions::Event),
+    FeedbackResult(Target, String, Result<String, String>),
     ModelPicker(model_picker::Message),
     Approval(approval::Message),
     Question(questions::Message),
     Attach,
+    #[cfg(windows)]
+    PasteFiles(clipboard::Source),
     Picked {
         target: Target,
-        files: Result<Vec<PathBuf>, String>,
+        files: Result<Vec<DraftFile>, String>,
     },
     RemoveAttachment(usize),
+    PreviewImage(usize),
     Send,
+    SendAlternate,
     Stop,
     Sent {
         target: Target,
@@ -51,36 +64,132 @@ pub(super) enum Action {
     None,
     Task(Task<Message>),
     Sent(String),
+    SideChat(String),
+    Preview(super::gallery::Selection),
     ToggleFavorite(ModelSelection),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Service<'a> {
+    Local(&'a Session),
+    Remote(&'a crate::app::settings::providers::remote::Remote),
+}
+
 pub(super) struct Context<'a> {
-    pub(super) session: &'a Session,
+    pub(super) service: Service<'a>,
     pub(super) catalog: Option<&'a ProviderCatalogs>,
     pub(super) thread: Option<&'a Thread>,
     pub(super) favorites: &'a [ModelSelection],
+    pub(super) side_chat: bool,
+    pub(super) follow_up_behavior: FollowUpBehavior,
+    pub(super) slash_skills: bool,
     pub(super) title_model: Option<&'a str>,
     pub(super) directory: Option<&'a Path>,
     pub(super) defaults: Defaults<'a>,
 }
 
 impl<'a> Context<'a> {
+    fn usage_limits(&self, draft: &Draft) -> Option<String> {
+        let (model, _) = draft.selection.request(self.picker()?)?;
+        let limits = self
+            .catalog?
+            .get(&model.instance_id)?
+            .runtime
+            .usage_limits
+            .as_ref()?;
+        Some(
+            limits
+                .windows
+                .iter()
+                .map(|w| {
+                    let reset = w
+                        .resets_at
+                        .as_deref()
+                        .map(|s| format!(" · resets {s}"))
+                        .unwrap_or_default();
+                    format!("{} · {:.0}% used{reset}", w.label, w.used_percent)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
     fn picker(&self) -> Option<model_picker::Context<'a>> {
         model_picker::Context::available(self.catalog, self.thread, self.favorites, self.defaults)
     }
 }
 
+#[derive(Clone, Debug)]
+pub(in crate::app) enum DraftFile {
+    Selected(PathBuf),
+    #[cfg(windows)]
+    Pasted(std::sync::Arc<tempfile::TempPath>),
+}
+
+impl DraftFile {
+    pub(super) fn is_image(&self) -> bool {
+        image::ImageFormat::from_path(self.path()).is_ok()
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Selected(path) => path,
+            #[cfg(windows)]
+            Self::Pasted(path) => path,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Draft {
+    fresh_context: bool,
+    command_notice: Option<String>,
     id: Option<String>,
-    listed: bool,
     text: text_editor::Content,
-    files: Vec<PathBuf>,
+    files: Vec<DraftFile>,
     choosing: bool,
     selection: model_picker::Selection,
     sending: bool,
     stopping: bool,
     error: Option<String>,
+}
+
+fn compact_command(prompt: &str) -> bool {
+    prompt
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("/compact"))
+}
+
+impl Draft {
+    fn can_steer(
+        &self,
+        run: &t3coder_core::orchestration::Run,
+        model: Option<&ModelSelection>,
+        catalogs: Option<&ProviderCatalogs>,
+        prompt: &str,
+    ) -> bool {
+        !self.fresh_context
+            && !(run.attachments.is_empty() && compact_command(&run.prompt))
+            && !(self.files.is_empty() && compact_command(prompt))
+            && model == Some(&run.model)
+            && catalogs
+                .and_then(|catalog| catalog.get(&run.model.instance_id))
+                .is_some_and(|provider| provider.driver.supports_steer())
+            && (run.status == t3coder_core::orchestration::RunStatus::Starting
+                || run.provider_turn_id.is_some())
+    }
+
+    fn preview(&self) -> Option<String> {
+        if let Some(line) = self.text.lines().find(|line| !line.text.trim().is_empty()) {
+            return Some(line.text.trim().to_owned());
+        }
+        match self.files.len() {
+            0 => None,
+            1 => Some("1 attachment".into()),
+            n => Some(format!("{n} attachments")),
+        }
+    }
 }
 
 pub(super) struct DraftRow<'a> {
@@ -93,10 +202,14 @@ pub(super) struct DraftRow<'a> {
 
 #[derive(Default)]
 pub(super) struct Composer {
+    pub(super) command_modifier: bool,
     active: Option<Target>,
+    // The open draft keeps the sidebar preview it had when it was selected.
+    active_draft_preview: Option<String>,
     drafts: HashMap<Target, Draft>,
     empty: Draft,
     model_picker: model_picker::ModelPicker,
+    suggestions: Option<suggestions::Menu>,
     approvals: approval::Panel,
     questions: questions::Panel,
 }
@@ -117,58 +230,42 @@ impl Composer {
                 project: project.to_owned(),
                 thread: thread.map(str::to_owned),
             });
+            self.active_draft_preview = None;
             if let Some(target) = &self.active
                 && target.thread.is_none()
             {
                 let draft = self.drafts.entry(target.clone()).or_default();
                 draft.id.get_or_insert_with(|| Uuid::new_v4().to_string());
-                draft.listed = true;
+                self.active_draft_preview = draft.preview();
             }
+            self.suggestions = None;
             self.model_picker.close();
             self.approvals = approval::Panel::default();
             self.questions = questions::Panel::default();
         }
     }
 
-    pub(super) fn show_draft(&mut self) {
-        if let Some(target) = self
-            .active
-            .as_ref()
-            .filter(|target| target.thread.is_none())
-            && let Some(draft) = self.drafts.get_mut(target)
-        {
-            draft.listed = true;
-        }
-    }
-
-    pub(super) fn draft_rows(&self) -> Vec<DraftRow<'_>> {
+    pub(super) fn draft_rows(&self, terminal: &super::terminal::Panel) -> Vec<DraftRow<'_>> {
         self.drafts
             .iter()
             .filter_map(|(target, draft)| {
                 if target.thread.is_some() {
                     return None;
                 }
-                let preview = draft.text.lines().find(|line| !line.text.trim().is_empty());
-                let preview = preview.as_ref().map_or("", |line| line.text.trim());
-                if !draft.listed && preview.is_empty() && draft.files.is_empty() {
-                    return None;
-                }
-                let preview = if !preview.is_empty() {
-                    preview.to_owned()
-                } else if draft.files.is_empty() {
-                    "New thread".to_owned()
+                let id = draft.id.as_deref()?;
+                let active = self.active.as_ref() == Some(target);
+                let preview = if active {
+                    self.active_draft_preview.clone()
                 } else {
-                    format!(
-                        "{} attachment{}",
-                        draft.files.len(),
-                        if draft.files.len() == 1 { "" } else { "s" }
-                    )
+                    draft.preview()
                 };
+                let preview =
+                    preview.or_else(|| terminal.has_tabs(id).then(|| "Terminal".to_owned()))?;
                 Some(DraftRow {
-                    id: draft.id.as_deref()?,
+                    id,
                     project: &target.project,
                     preview,
-                    active: self.active.as_ref() == Some(target),
+                    active,
                     can_discard: !draft.sending && !draft.choosing,
                 })
             })
@@ -194,6 +291,7 @@ impl Composer {
                     ..Draft::default()
                 },
             );
+            self.active_draft_preview = None;
             self.close_picker();
             return true;
         }
@@ -226,6 +324,11 @@ impl Composer {
         Some(Message::ModelPicker(message))
     }
 
+    #[cfg(windows)]
+    pub(super) fn text(&self) -> String {
+        self.current().text.text()
+    }
+
     fn current(&self) -> &Draft {
         self.active
             .as_ref()
@@ -239,12 +342,43 @@ impl Composer {
 
     pub(super) fn update(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
         match message {
+            #[cfg(windows)]
+            Message::SetText(value) => {
+                if let Some(draft) = self.edit() {
+                    draft.text.perform(text_editor::Action::SelectAll);
+                    draft
+                        .text
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            std::sync::Arc::new(value),
+                        )));
+                }
+                return self.suggest(context.as_ref());
+            }
             Message::Edit(action) => {
                 if let Some(draft) = self.edit() {
                     draft.text.perform(action);
                 }
+                return self.suggest(context.as_ref());
+            }
+            Message::FeedbackResult(target, prompt, result) => {
+                if let Some(draft) = self.drafts.get_mut(&target) {
+                    draft.sending = false;
+                    match result {
+                        Ok(id) => {
+                            if draft.text.text().trim() == prompt {
+                                draft.text = text_editor::Content::new();
+                            }
+                            draft.command_notice = Some(format!("Feedback sent · {id}"));
+                        }
+                        Err(error) => draft.error = Some(error),
+                    }
+                }
+            }
+            Message::Suggest(event) => {
+                return self.update_suggestions(event, context);
             }
             Message::ModelPicker(message) => {
+                self.suggestions = None;
                 let Some(target) = self.active.clone() else {
                     return Action::None;
                 };
@@ -273,13 +407,38 @@ impl Composer {
                 );
             }
             Message::Attach => return self.attach(context.and_then(|context| context.directory)),
+            #[cfg(windows)]
+            Message::PasteFiles(source) => {
+                let Some(target) = self.active.clone() else {
+                    return Action::None;
+                };
+                let draft = self.drafts.entry(target.clone()).or_default();
+                if !context.is_some_and(|c| matches!(c.service, Service::Local(_))) {
+                    draft.error = Some("Pasting attachments requires a local connection.".into());
+                } else if draft.files.len() >= MAX_ATTACHMENTS {
+                    draft.error = Some(format!(
+                        "Select up to {MAX_ATTACHMENTS} attachments per message"
+                    ));
+                } else if !draft.sending && !draft.choosing {
+                    draft.error = None;
+                    draft.choosing = true;
+                    return Action::Task(Task::perform(
+                        backend::blocking(move || source.read()),
+                        move |files| Message::Picked { target, files },
+                    ));
+                }
+            }
             Message::Picked { target, files } => {
                 if let Some(draft) = self.drafts.get_mut(&target) {
                     draft.choosing = false;
                     match files {
                         Ok(files) => {
                             for file in files {
-                                if draft.files.contains(&file) {
+                                if draft
+                                    .files
+                                    .iter()
+                                    .any(|existing| existing.path() == file.path())
+                                {
                                     continue;
                                 }
                                 if draft.files.len() == MAX_ATTACHMENTS {
@@ -295,6 +454,34 @@ impl Composer {
                     }
                 }
             }
+            Message::PreviewImage(index) => {
+                let files = &self.current().files;
+                if !files.get(index).is_some_and(DraftFile::is_image) {
+                    return Action::None;
+                }
+                let mut items = Vec::new();
+                let mut position = 0;
+                for (attachment, file) in
+                    files.iter().enumerate().filter(|(_, file)| file.is_image())
+                {
+                    if attachment == index {
+                        position = items.len();
+                    }
+                    let path = file.path();
+                    items.push(super::gallery::Item {
+                        name: path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned(),
+                        source: super::gallery::Source::Draft(file.clone()),
+                    });
+                }
+                return Action::Preview(super::gallery::Selection {
+                    items: items.into(),
+                    index: position,
+                });
+            }
             Message::RemoveAttachment(index) => {
                 if let Some(draft) = self.edit()
                     && !draft.sending
@@ -304,7 +491,11 @@ impl Composer {
                     draft.error = None;
                 }
             }
-            Message::Send => return context.map_or(Action::None, |context| self.send(context)),
+            Message::Send | Message::SendAlternate => {
+                return context.map_or(Action::None, |context| {
+                    self.send(context, matches!(message, Message::SendAlternate))
+                });
+            }
             Message::Stop => return context.map_or(Action::None, |context| self.stop(context)),
             Message::Sent {
                 target,
@@ -342,7 +533,12 @@ impl Composer {
                 if let Some(directory) = directory {
                     dialog = dialog.set_directory(directory);
                 }
-                Ok(dialog.pick_files().unwrap_or_default())
+                Ok(dialog
+                    .pick_files()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(DraftFile::Selected)
+                    .collect())
             }),
             move |files| Message::Picked { target, files },
         ))
@@ -361,6 +557,8 @@ impl Composer {
             }
         };
         draft.files.clear();
+        draft.fresh_context = false;
+        draft.command_notice = None;
         if draft.text.text().trim() == prompt {
             draft.text = text_editor::Content::new();
         }
@@ -384,7 +582,7 @@ impl Composer {
         }
     }
 
-    fn send(&mut self, context: Context<'_>) -> Action {
+    fn send(&mut self, context: Context<'_>, alternate: bool) -> Action {
         let Some(target) = self.active.clone() else {
             return Action::None;
         };
@@ -392,12 +590,102 @@ impl Composer {
             return Action::None;
         };
         let prompt = draft.text.text().trim().to_owned();
-        if draft.sending
-            || draft.choosing
-            || (prompt.is_empty() && draft.files.is_empty())
-            || is_running(context.thread)
-        {
+        if draft.sending || draft.choosing || (prompt.is_empty() && draft.files.is_empty()) {
             return Action::None;
+        }
+        if draft.files.is_empty() {
+            let (command, argument) = prompt
+                .split_once(char::is_whitespace)
+                .unwrap_or((&prompt, ""));
+            match command.to_ascii_lowercase().as_str() {
+                "/usage-limits"
+                    if argument.is_empty()
+                        && let Some(limits) = context.usage_limits(draft) =>
+                {
+                    draft.command_notice = Some(limits);
+                    draft.text = text_editor::Content::new();
+                    self.suggestions = None;
+                    return Action::Task(self.focus());
+                }
+                "/feedback"
+                    if context
+                        .picker()
+                        .and_then(|picker| draft.selection.request(picker))
+                        .and_then(|(model, _)| context.catalog?.get(&model.instance_id))
+                        .is_some_and(|provider| {
+                            provider.driver == t3coder_core::provider::ProviderDriver::Codex
+                        }) =>
+                {
+                    let Some(thread) = context.thread.filter(|t| t.native_id.is_some()) else {
+                        draft.error =
+                            Some("Send a message before submitting Codex feedback.".into());
+                        return Action::None;
+                    };
+                    let id = thread.id.clone();
+                    let reason = (!argument.trim().is_empty()).then(|| argument.trim().to_owned());
+                    draft.sending = true;
+                    draft.error = None;
+                    let task = match context.service {
+                        Service::Local(session) => {
+                            let session = session.clone();
+                            Task::future(async move {
+                                session.upload_feedback(&id, reason.as_deref()).await
+                            })
+                        }
+                        Service::Remote(remote) => {
+                            let remote = remote.clone();
+                            Task::future(async move {
+                                let mut payload = serde_json::json!({"threadId":id});
+                                if let Some(reason) = reason {
+                                    payload["reason"] = serde_json::json!(reason);
+                                }
+                                let value =
+                                    remote.request("provider.uploadFeedback", payload).await?;
+                                value["feedbackId"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| {
+                                        std::io::Error::other("Remote server omitted feedback ID")
+                                    })
+                            })
+                        }
+                    };
+                    return Action::Task(task.map(move |r| {
+                        Message::FeedbackResult(
+                            target.clone(),
+                            prompt.clone(),
+                            r.map_err(|e| e.to_string()),
+                        )
+                    }));
+                }
+                "/clear"
+                    if argument.is_empty()
+                        && context.thread.is_some_and(|t| {
+                            t.runs
+                                .last()
+                                .is_some_and(|r| r.approvals.is_empty() && r.questions.is_empty())
+                        }) =>
+                {
+                    draft.fresh_context = true;
+                    draft.text = text_editor::Content::new();
+                    self.suggestions = None;
+                    return Action::Task(self.focus());
+                }
+                "/side" | "/btw" if context.side_chat => {
+                    draft.text = text_editor::Content::new();
+                    self.suggestions = None;
+                    return Action::SideChat(argument.trim().to_owned());
+                }
+                "/model" if argument.is_empty() => {
+                    draft.text = text_editor::Content::new();
+                    self.suggestions = None;
+                    return self.update(
+                        Message::ModelPicker(model_picker::Message::Toggle),
+                        Some(context),
+                    );
+                }
+                _ => {}
+            }
         }
         let Some(picker) = context.picker() else {
             return Action::None;
@@ -410,7 +698,6 @@ impl Composer {
         };
         draft.sending = true;
         draft.error = None;
-        let session = context.session.clone();
         let title_model = context.title_model.map(str::to_owned);
         let request = MessageTarget {
             project_id: target.project.clone(),
@@ -419,16 +706,65 @@ impl Composer {
         };
         let text = prompt.clone();
         let files = draft.files.clone();
-        Action::Task(Task::perform(
-            backend::blocking(move || {
-                session.send_with_attachments(request, model, text, options, title_model, files)
-            }),
-            move |result| Message::Sent {
-                target,
-                prompt,
-                result,
-            },
-        ))
+        let active = context
+            .thread
+            .and_then(|t| t.runs.last())
+            .filter(|run| run.status.is_active());
+        let dispatch = active.map_or(DispatchMode::StartImmediately, |run| {
+            let can_steer = draft.can_steer(run, Some(&model), context.catalog, &prompt);
+            match context.follow_up_behavior.resolve(can_steer, alternate) {
+                FollowUpBehavior::Steer => DispatchMode::SteerActive {
+                    target_run_id: run.id,
+                },
+                FollowUpBehavior::Queue => DispatchMode::QueueAfterActive,
+            }
+        });
+        let fresh_context = draft.fresh_context;
+        let send = match context.service {
+            Service::Local(session)
+                if (active.is_some() || fresh_context)
+                    && let Some(thread_id) = target.thread.clone() =>
+            {
+                let session = session.clone();
+                Task::future(async move {
+                    let paths = files.iter().map(|file| file.path().to_owned()).collect();
+                    let result = session
+                        .send_follow_up_with_context(
+                            thread_id,
+                            model,
+                            text,
+                            options,
+                            paths,
+                            dispatch,
+                            fresh_context,
+                        )
+                        .await;
+                    drop(files);
+                    result.map_err(|e| e.to_string())
+                })
+            }
+            Service::Local(session) => {
+                let session = session.clone();
+                Task::future(backend::blocking(move || {
+                    let paths = files.iter().map(|file| file.path().to_owned()).collect();
+                    session.send_with_attachments(request, model, text, options, title_model, paths)
+                }))
+            }
+            Service::Remote(remote) => {
+                let remote = remote.clone();
+                Task::future(async move {
+                    remote
+                        .send(request, model, text, options, dispatch, fresh_context)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }
+        };
+        Action::Task(send.map(move |result| Message::Sent {
+            target: target.clone(),
+            prompt: prompt.clone(),
+            result,
+        }))
     }
 
     fn stop(&mut self, context: Context<'_>) -> Action {
@@ -448,11 +784,25 @@ impl Composer {
         }
         draft.stopping = true;
         let (thread, run) = (thread.id.clone(), run.id);
-        let session = context.session.clone();
-        Action::Task(Task::perform(
-            backend::blocking(move || session.interrupt(&thread, run)),
-            move |result| Message::Stopped { target, result },
-        ))
+        let stop = match context.service {
+            Service::Local(session) => {
+                let session = session.clone();
+                Task::future(backend::blocking(move || session.interrupt(&thread, run)))
+            }
+            Service::Remote(remote) => {
+                let remote = remote.clone();
+                Task::future(async move {
+                    remote
+                        .interrupt(thread, run)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }
+        };
+        Action::Task(stop.map(move |result| Message::Stopped {
+            target: target.clone(),
+            result,
+        }))
     }
 
     pub(super) fn sync(&mut self, thread: Option<&Thread>) {
@@ -473,4 +823,115 @@ fn is_running(thread: Option<&Thread>) -> bool {
     thread
         .and_then(|thread| thread.runs.last())
         .is_some_and(|run| run.status.is_active())
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wide_draft_image_is_cropped_to_its_square_tile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::app::{backend::Backend, settings::Settings, style::Appearance};
+        use iced::{
+            Color, Font, Pixels, Rectangle, Renderer, Size,
+            advanced::{
+                Layout, Renderer as _,
+                layout::Limits,
+                mouse,
+                renderer::{Headless, Style},
+                widget::Tree,
+            },
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wide.png");
+        let red = image::Rgb([250, 10, 20]);
+        image::RgbImage::from_pixel(400, 50, red).save(&path)?;
+        let mut composer = Composer::default();
+        composer.select(Some("project"), None);
+        composer
+            .edit()
+            .ok_or("missing draft")?
+            .files
+            .push(DraftFile::Selected(path));
+        let backend = Backend::default();
+        let settings = Settings::load_for_test(dir.path());
+        let size = Size::new(500.0, 220.0);
+        let mut view = composer.view(
+            &backend,
+            None,
+            &settings,
+            Defaults::new(&backend.workspace, None),
+            size,
+            Appearance::Light.colors(),
+        );
+        let mut renderer =
+            <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+                .await
+                .ok_or("missing renderer")?;
+        let mut tree = Tree::new(&view);
+        let widget = view.as_widget_mut();
+        let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let viewport = Rectangle::with_size(size);
+        renderer.reset(viewport);
+        widget.draw(
+            &tree,
+            &mut renderer,
+            &Appearance::Light.theme(),
+            &Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let pixels = renderer.screenshot(Size::new(500, 220), 1.0, Color::WHITE);
+        let frame = image::RgbaImage::from_raw(500, 220, pixels).ok_or("invalid screenshot")?;
+        // Across the middle of the first attachment, the visible colored run must
+        // equal one tile, regardless of the aspect ratio of the underlying image.
+        let red_width = frame
+            .rows()
+            .map(|row| row.filter(|pixel| pixel.0[..3] == red.0).count())
+            .max()
+            .ok_or("empty screenshot")?;
+        let tile = (settings.preferences.typography.input_size() * 5.0).clamp(48.0, 80.0);
+        assert!(
+            (red_width as f32 - tile).abs() <= 1.0,
+            "painted {red_width} px across a {tile} px tile"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preview_and_remove_use_the_clicked_attachment_in_a_mixed_draft() -> Result<(), &'static str>
+    {
+        let mut composer = Composer::default();
+        composer.select(Some("project"), None);
+        let draft = composer.edit().ok_or("missing draft")?;
+        draft.files = ["first.png", "notes.txt", "second.png"]
+            .map(|path| DraftFile::Selected(path.into()))
+            .into();
+        assert!(matches!(
+            composer.update(Message::PreviewImage(1), None),
+            Action::None
+        ));
+        let Action::Preview(selection) = composer.update(Message::PreviewImage(2), None) else {
+            return Err("missing gallery");
+        };
+        assert_eq!(selection.items.len(), 2);
+        assert_eq!(
+            selection.current().ok_or("missing image")?.name,
+            "second.png"
+        );
+        assert_eq!(composer.current().files.len(), 3);
+        let _ = composer.update(Message::RemoveAttachment(0), None);
+        let Action::Preview(selection) = composer.update(Message::PreviewImage(1), None) else {
+            return Err("missing remaining image");
+        };
+        assert_eq!(selection.index, 0);
+        assert_eq!(selection.items.len(), 1);
+        assert_eq!(
+            selection.current().ok_or("missing image")?.name,
+            "second.png"
+        );
+        Ok(())
+    }
 }

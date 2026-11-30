@@ -80,6 +80,10 @@ struct Active {
 }
 
 impl Panel {
+    pub(super) fn has_tabs(&self, thread: &str) -> bool {
+        self.tabs.contains_key(thread)
+    }
+
     pub(super) fn dock(&self) -> Option<Dock> {
         self.current_tabs().and_then(|tabs| tabs.dock)
     }
@@ -180,6 +184,9 @@ impl Panel {
         let Some((thread, _)) = &self.project_thread else {
             return Task::none();
         };
+        if dock.is_none() && !self.has_tabs(thread) {
+            return Task::none();
+        }
         let tabs = self.tabs.entry(thread.clone()).or_insert_with(Tabs::new);
         let previous = std::mem::replace(&mut tabs.dock, dock);
         match (previous, dock) {

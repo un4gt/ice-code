@@ -37,7 +37,6 @@ impl Orchestration {
         }
         let configuration = registry::instances(&self.config)?
             .remove(&job.instance_id)
-            .filter(|configuration| configuration.enabled)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Provider instance unavailable")
             })?;

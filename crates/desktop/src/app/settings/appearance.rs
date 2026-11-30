@@ -10,7 +10,6 @@ use shadcn_iced::{
     dialog::dialog,
     icon::lucide,
     input::input,
-    scroll_area::scroll_area,
     select::{Size as SelectSize, select},
     switch::switch,
 };
@@ -23,6 +22,7 @@ use uuid::Uuid;
 use super::{Action, Message as SettingsMessage, Settings, group, setting};
 use crate::app::{
     backend::{self, Backend},
+    scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -328,7 +328,10 @@ impl Editor {
             .width(500.0)
             .title("Theme editor")
             .on_close(close.clone())
-            .content(container(scroll_area(content)).max_height((height - 130.0).max(100.0)))
+            .content(
+                container(scrolling::vertical(content, |scroll| scroll))
+                    .max_height((height - 130.0).max(100.0)),
+            )
             .footer(
                 row![
                     style::control("Cancel", ButtonStyle::Quiet)

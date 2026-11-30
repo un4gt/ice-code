@@ -14,11 +14,13 @@ use shadcn_iced::{
     scroll_area::scroll_area,
     theme::tokens,
 };
+use t3coder_core::config::ConfigFile;
+use t3coder_server::usage::PriceOverride;
 
 use super::{
     ButtonStyle, Colors, Message as UsageMessage,
     controls::{divider, dropdown, environment_label, environment_menu, text_medium, toggle},
-    mock::Environment,
+    data::{Environment, Environments, PriceOverrides},
     style,
 };
 
@@ -47,12 +49,16 @@ pub(in crate::app) enum Message {
     Save,
 }
 
+#[derive(Default)]
 pub(super) struct Prices {
     entries: Entries,
     editor: Option<Editor>,
+    config: Option<ConfigFile>,
+    load_error: Option<String>,
 }
 
 struct Editor {
+    available: Environments,
     environments: BTreeSet<Environment>,
     filter_open: bool,
     rows: Vec<PriceRow>,
@@ -76,32 +82,40 @@ impl PriceRow {
     }
 }
 
-impl Default for Prices {
-    fn default() -> Self {
-        let rate = |values: [&str; HEADINGS.len()]| values.map(str::to_owned);
-        let entries = [
-            (
-                Environment::Local,
-                [("gpt-5.4".into(), rate(["", "2.50", "0.25", "", "15.00"]))].into(),
-            ),
-            (
-                Environment::DevServer,
-                [("gpt-5.4".into(), rate(["", "3.00", "0.25", "", "15.00"]))].into(),
-            ),
-            (
-                Environment::Laptop,
-                [("gpt-5.4".into(), rate(["", "2.50", "0.25", "", "15.00"]))].into(),
-            ),
-        ]
-        .into();
-        Self {
-            entries,
-            editor: None,
-        }
-    }
-}
-
 impl Prices {
+    pub(super) fn restore(&mut self, config: ConfigFile) {
+        match config.read_section("usage_prices") {
+            Ok(entries) => self.entries = entries.unwrap_or_default(),
+            Err(error) => self.load_error = Some(format!("Could not read model prices: {error}")),
+        }
+        self.config = Some(config);
+    }
+
+    pub(super) fn overrides(&self) -> PriceOverrides {
+        self.entries
+            .iter()
+            .map(|(environment, entries)| {
+                let models = entries
+                    .iter()
+                    .map(|(model, value)| {
+                        let rate = |index: usize| value[index].parse::<f64>().ok();
+                        (
+                            model.clone(),
+                            PriceOverride {
+                                map_to: (!value[0].is_empty()).then(|| value[0].clone()),
+                                input: rate(1),
+                                cache_read: rate(2),
+                                cache_write: rate(3),
+                                output: rate(4),
+                            },
+                        )
+                    })
+                    .collect();
+                (*environment, models)
+            })
+            .collect()
+    }
+
     pub(super) fn close(&mut self) {
         self.editor = None;
     }
@@ -110,7 +124,12 @@ impl Prices {
         self.editor.is_some()
     }
 
-    pub(super) fn open(&mut self, environments: BTreeSet<Environment>, seed: Option<&str>) {
+    pub(super) fn open(
+        &mut self,
+        available: Environments,
+        environments: BTreeSet<Environment>,
+        seed: Option<&str>,
+    ) {
         let mut rows = saved_rows(&self.entries, &environments);
         if let Some(seed) = seed.filter(|seed| !rows.iter().any(|row| row.model == *seed)) {
             rows.push(PriceRow {
@@ -119,10 +138,11 @@ impl Prices {
             });
         }
         self.editor = Some(Editor {
+            available,
             environments,
             rows,
             filter_open: false,
-            error: None,
+            error: self.load_error.clone(),
             saved: false,
         });
     }
@@ -135,7 +155,11 @@ impl Prices {
             Message::Close => self.close(),
             Message::Filter(open) => editor.filter_open = open,
             Message::Environment(environment) if !editor.rows.iter().any(PriceRow::changed) => {
-                toggle(&mut editor.environments, environment, Environment::ALL);
+                toggle(
+                    &mut editor.environments,
+                    environment,
+                    editor.available.keys().copied(),
+                );
                 editor.rows = saved_rows(&self.entries, &editor.environments);
                 editor.saved = false;
                 editor.error = None;
@@ -180,12 +204,13 @@ impl Prices {
                 editor.error = None;
                 editor.saved = false;
             }
-            Message::Save => match save_rows(&self.entries, editor) {
+            Message::Save => match save(&self.entries, self.config.as_ref(), editor) {
                 Ok(updated) => {
                     self.entries = updated;
                     editor.rows = saved_rows(&self.entries, &editor.environments);
                     editor.error = None;
                     editor.saved = true;
+                    self.load_error = None;
                 }
                 Err(error) => editor.error = Some(error),
             },
@@ -213,7 +238,7 @@ impl Prices {
     fn view(&self, editor: &Editor, cs: Colors) -> Element<'static, UsageMessage> {
         use UsageMessage::Prices;
         let changed = editor.rows.iter().any(PriceRow::changed);
-        let label = environment_label(&editor.environments);
+        let label = environment_label(&editor.environments, &editor.available);
         let target = if changed {
             style::control(label.clone(), ButtonStyle::Quiet)
                 .size(Size::Sm)
@@ -227,7 +252,8 @@ impl Prices {
                 Prices(Message::Filter(false)),
                 menu::panel_with(environment_menu(
                     &editor.environments,
-                    false,
+                    &editor.available,
+                    None,
                     |environment| Prices(Message::Environment(environment)),
                     cs,
                 )),
@@ -259,10 +285,16 @@ impl Prices {
         if editor.saved {
             for environment in &editor.environments {
                 content = content.push(row![
-                    text(environment.label())
-                        .size(12)
-                        .width(Fill)
-                        .color(cs.muted),
+                    text(
+                        editor
+                            .available
+                            .get(environment)
+                            .cloned()
+                            .unwrap_or_default()
+                    )
+                    .size(12)
+                    .width(Fill)
+                    .color(cs.muted),
                     text("Saved").size(12).color(cs.muted),
                 ]);
             }
@@ -273,7 +305,7 @@ impl Prices {
         let header = row![
             column![
                 text_medium("Custom model prices", 18),
-                text("Prices and mappings apply to the selected sample environments.")
+                text("Prices and mappings apply to the selected environments.")
                     .size(13)
                     .color(cs.muted),
             ]
@@ -462,6 +494,23 @@ fn saved_rows(entries: &Entries, selected: &BTreeSet<Environment>) -> Vec<PriceR
         .collect()
 }
 
+fn save(
+    entries: &Entries,
+    config: Option<&ConfigFile>,
+    editor: &Editor,
+) -> Result<Entries, String> {
+    let Some(config) = config else {
+        return save_rows(entries, editor);
+    };
+    config
+        .update_section("usage_prices", entries.clone(), |current| {
+            *current = save_rows(current, editor).map_err(std::io::Error::other)?;
+            Ok(())
+        })
+        .map(|(updated, ())| updated)
+        .map_err(|error| error.to_string())
+}
+
 fn save_rows(current: &Entries, editor: &Editor) -> Result<Entries, String> {
     let mut visited = BTreeSet::new();
     for row in &editor.rows {
@@ -507,6 +556,20 @@ fn save_rows(current: &Entries, editor: &Editor) -> Result<Entries, String> {
                         HEADINGS[field].to_lowercase()
                     ));
                 }
+            }
+        }
+        for model in models.keys() {
+            let mut visited = BTreeSet::new();
+            let mut target = model.as_str();
+            while let Some(next) = models
+                .get(target)
+                .map(|rates| rates[0].as_str())
+                .filter(|target| !target.is_empty())
+            {
+                if !visited.insert(target) {
+                    return Err(format!("{model} is part of a circular model mapping."));
+                }
+                target = next;
             }
         }
     }

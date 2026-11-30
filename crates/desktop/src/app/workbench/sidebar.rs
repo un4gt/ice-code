@@ -11,7 +11,6 @@ use shadcn_iced::{
     button::Size,
     icon::lucide,
     input::input,
-    scroll_area::scroll_area,
     separator::{separator, vertical_separator},
 };
 use t3coder_core::{
@@ -22,7 +21,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::composer::DraftRow;
 use crate::app::{
-    brand,
+    brand, scrolling,
     settings::ProjectOrder,
     style::{self, ButtonStyle, Colors},
     titlebar,
@@ -34,14 +33,15 @@ mod menu;
 pub(in crate::app) mod snooze;
 mod thread_row;
 
-pub(super) use list::draft_heading;
+pub(super) use list::{draft_heading, recent_project};
 
-const SEARCH: &str = "sidebar-search";
+pub(in crate::app) const SEARCH: &str = "sidebar-search";
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Search(String),
     FocusSearch,
+    Match(String, String),
     Toggle,
     ToggleProjects,
     ToggleWorking,
@@ -88,6 +88,7 @@ pub(super) enum Action {
 }
 
 pub(super) struct View<'a> {
+    pub(super) width: f32,
     pub(super) workspace: &'a Workspace,
     pub(super) project: Option<&'a str>,
     pub(super) thread: Option<&'a str>,
@@ -105,7 +106,8 @@ pub(super) struct View<'a> {
 }
 
 pub(super) struct Sidebar {
-    search: String,
+    pub(in crate::app) search: String,
+    pub(super) remote_hits: BTreeMap<String, super::search::Hit>,
     collapsed: bool,
     projects: bool,
     working: bool,
@@ -121,6 +123,7 @@ impl Default for Sidebar {
     fn default() -> Self {
         Self {
             search: String::new(),
+            remote_hits: BTreeMap::new(),
             collapsed: false,
             projects: false,
             working: true,
@@ -135,8 +138,14 @@ impl Default for Sidebar {
 }
 
 impl Sidebar {
-    pub(super) fn width(&self) -> f32 {
-        if self.collapsed { 46.0 } else { 256.0 }
+    pub(super) fn width(&self, window_width: f32) -> f32 {
+        if self.collapsed {
+            46.0
+        } else {
+            (window_width * 0.16)
+                .min(style::TEXT_SIZE as f32 * 22.0)
+                .max(200.0)
+        }
     }
 
     pub(super) fn dismiss(&mut self) -> bool {
@@ -191,7 +200,7 @@ impl Sidebar {
             Message::OpenFolder => return Action::OpenFolder,
             Message::NewThread => return Action::NewThread,
             Message::Project(id) => return Action::Project(id),
-            Message::Thread(id) => return Action::Thread(id),
+            Message::Match(id, _) | Message::Thread(id) => return Action::Thread(id),
             Message::Settings => {
                 self.dismiss();
                 return Action::Settings;
@@ -443,9 +452,10 @@ impl Sidebar {
                 .padding([3, 6]);
             column![
                 toolbar,
-                scroll_area(self.list(view, now, cs).padding([5, 6]))
+                scrolling::vertical(self.list(view, now, cs).padding([5, 6]), |scroll| scroll
+                    .id("thread-list")
                     .width(Fill)
-                    .height(Fill),
+                    .height(Fill)),
                 separator(),
                 footer,
             ]
@@ -455,7 +465,7 @@ impl Sidebar {
         };
         let base = row![
             style::surface(body, cs.sidebar, 0.0)
-                .width(self.width() - 1.0)
+                .width(view.width - 1.0)
                 .height(Fill),
             vertical_separator(),
         ]

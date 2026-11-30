@@ -18,6 +18,12 @@ impl Session {
         self.0.side_chat_availability().await
     }
 
+    pub fn fork_side_chat(&self, parent: &str) -> io::Result<String> {
+        let target = format!("side-chat-{}", Uuid::new_v4());
+        self.0.fork_side_chat(parent, &target)?;
+        Ok(target)
+    }
+
     pub fn prepare_side_chat(&self, parent_id: &str) -> io::Result<SideChatDraft> {
         self.0.prepare_side_chat(parent_id)
     }

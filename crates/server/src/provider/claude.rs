@@ -24,6 +24,7 @@ mod events;
 mod protocol;
 mod transport;
 
+use super::{discovery, registry::ProviderRuntime};
 use protocol::{Command, Event, Frame, Outcome};
 use transport::Transport;
 
@@ -76,7 +77,14 @@ impl Claude {
         _instance_id: &str,
     ) -> io::Result<Self> {
         let cwd = working_directory(cwd)?;
-        let transport = boot(config, &cwd, false, Instant::now() + STARTUP_TIMEOUT).await?;
+        let transport = boot(
+            config,
+            &cwd,
+            false,
+            Instant::now() + STARTUP_TIMEOUT,
+            &mut ProviderRuntime::default(),
+        )
+        .await?;
         Ok(Self {
             transport,
             cwd,
@@ -87,16 +95,70 @@ impl Claude {
         })
     }
 
+    pub(crate) async fn inventory(
+        config: &Config,
+        cwd: &Path,
+    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let mut transport = boot(
+            config,
+            &working_directory(cwd)?,
+            true,
+            deadline,
+            &mut Default::default(),
+        )
+        .await?;
+        let frame = receive_before(&mut transport, deadline).await;
+        let closed = transport.shutdown().await;
+        let Frame::Models {
+            commands, skills, ..
+        } = frame?
+        else {
+            return Err(invalid_frame("Expected Claude capabilities"));
+        };
+        closed?;
+        let mut inventory = t3coder_core::provider::inventory::Inventory::default();
+        inventory.compact();
+        for item in skills {
+            if let Some(name) = item["name"].as_str() {
+                inventory
+                    .skills
+                    .push(t3coder_core::provider::inventory::Skill {
+                        name: name.into(),
+                        path: item["path"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("claude:skill:{name}")),
+                        enabled: true,
+                        description: item["description"].as_str().map(str::to_owned),
+                        short_description: None,
+                        display_name: None,
+                        user_invocable: None,
+                    });
+            }
+        }
+        for cmd in commands {
+            if let Some(name) = cmd["name"].as_str().or(cmd.as_str()) {
+                inventory.add_command(
+                    name,
+                    cmd["description"].as_str().unwrap_or_default(),
+                    cmd["argumentHint"].as_str(),
+                );
+            }
+        }
+        Ok(inventory)
+    }
+
     pub(crate) async fn probe(
         config: &Config,
         cwd: &Path,
-        _userdata: &Path,
-        _instance_id: &str,
+        runtime: &mut ProviderRuntime,
     ) -> io::Result<Vec<ProviderModel>> {
         let deadline = Instant::now() + PROBE_TIMEOUT;
-        let mut transport = boot(config, &working_directory(cwd)?, true, deadline).await?;
+        let mut transport = boot(config, &working_directory(cwd)?, true, deadline, runtime).await?;
         let result = match receive_before(&mut transport, deadline).await {
-            Ok(Frame::Models { models }) => {
+            Ok(Frame::Models { models, .. }) => {
+                runtime.auth = t3coder_core::provider::AuthStatus::Authenticated;
                 let catalog = protocol::catalog(models);
                 if catalog.is_empty() {
                     Err(io::Error::other(
@@ -114,7 +176,12 @@ impl Claude {
                 transport.shutdown().await?;
                 Ok(catalog)
             }
-            Err(error) => Err(close_after_failure(&mut transport, error).await),
+            Err(error) => {
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    runtime.auth = t3coder_core::provider::AuthStatus::Unauthenticated;
+                }
+                Err(close_after_failure(&mut transport, error).await)
+            }
         }
     }
 
@@ -490,18 +557,32 @@ async fn boot(
     cwd: &Path,
     probe: bool,
     deadline: Instant,
+    runtime: &mut ProviderRuntime,
 ) -> io::Result<Transport> {
     let resources = env::current_exe()?
         .with_file_name("resources")
         .join("claude");
-    let sidecar = locate_sidecar(config, &resources)?;
-    let node = locate_node(config, &sidecar, &resources)?;
-    let claude = config
+    let configured = config
         .claude_path
-        .as_deref()
+        .as_ref()
         .map(path::absolute)
         .transpose()?;
-    let mut command = super::codex::command::resolve(node.as_os_str()).await?;
+    let mut located = discovery::resolve(
+        configured.as_deref().unwrap_or(Path::new("claude")),
+        None,
+        &["exe", "cmd", "bat", "ps1"],
+    )
+    .await?;
+    located.report(runtime);
+    #[cfg(windows)]
+    let cli = sdk_executable(&located.program)?;
+    #[cfg(not(windows))]
+    let cli = located.program.clone();
+    runtime.resolved_path = Some(cli.clone());
+    let sidecar = locate_sidecar(config, &resources)?;
+    let node = locate_node(config, &sidecar, &resources, &mut located).await?;
+    let mut command = super::codex::command::configured(node.as_os_str())?;
+    located.apply(&mut command);
     command.arg(&sidecar).current_dir(cwd);
 
     let mut transport = Transport::spawn(command).await?;
@@ -509,13 +590,13 @@ async fn boot(
         transport.send(Command::Boot {
             probe,
             cwd,
-            claude_path: claude.as_deref(),
+            claude_path: &cli,
         })?;
         match receive_before(&mut transport, deadline).await? {
             Frame::Hello {
                 sdk_version,
                 cli_version,
-            } if sdk_version == protocol::SDK_VERSION && !cli_version.is_empty() => Ok(()),
+            } if sdk_version == protocol::SDK_VERSION && !cli_version.is_empty() => Ok(cli_version),
             Frame::Hello {
                 sdk_version,
                 cli_version,
@@ -530,8 +611,9 @@ async fn boot(
         }
     }
     .await;
-    if let Err(error) = hello {
-        return Err(close_after_failure(&mut transport, error).await);
+    match hello {
+        Ok(version) => runtime.version = Some(version),
+        Err(error) => return Err(close_after_failure(&mut transport, error).await),
     }
     Ok(transport)
 }
@@ -617,7 +699,37 @@ fn locate_sidecar(config: &Config, resources: &Path) -> io::Result<PathBuf> {
     existing_file(packaged, "Claude sidecar")
 }
 
-fn locate_node(config: &Config, sidecar: &Path, resources: &Path) -> io::Result<PathBuf> {
+#[cfg(windows)]
+fn sdk_executable(program: &Path) -> io::Result<PathBuf> {
+    if !program.extension().is_some_and(|ext| {
+        ["cmd", "bat", "ps1"]
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+    }) {
+        return Ok(program.to_owned());
+    }
+    for relative in [
+        "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+        "node_modules/@anthropic-ai/claude-code/cli.js",
+        "../Packages/Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe/claude.exe",
+    ] {
+        let candidate = program.with_file_name(relative);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("No supported Claude CLI entry beside {}", program.display()),
+    ))
+}
+
+async fn locate_node(
+    config: &Config,
+    sidecar: &Path,
+    resources: &Path,
+    located: &mut discovery::Executable,
+) -> io::Result<PathBuf> {
     if let Some(path) = &config.node_path {
         let node = existing_file(path::absolute(path)?, "Node executable")?;
         #[cfg(windows)]
@@ -635,18 +747,12 @@ fn locate_node(config: &Config, sidecar: &Path, resources: &Path) -> io::Result<
             return Ok(candidate);
         }
     }
-    if let Some(path) = env::var_os("PATH")
-        && let Some(node) = env::split_paths(&path)
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join(name))
-            .find(|path| path.is_file())
-    {
-        return Ok(node);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Node was not found beside the Claude sidecar or on PATH. Set node_path to its executable.",
-    ))
+    located.dependency(name).await.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Node required by the Claude sidecar: {error}"),
+        )
+    })
 }
 
 fn existing_file(path: PathBuf, name: &str) -> io::Result<PathBuf> {

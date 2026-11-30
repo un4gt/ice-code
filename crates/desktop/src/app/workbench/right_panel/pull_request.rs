@@ -719,7 +719,7 @@ impl Panel {
         {
             let body: Element<'_, _> = match &self.detail.patch {
                 None => note("Loading patch…", colors).into(),
-                Some(Ok(Some(contents))) => patch::with_layout(contents, layout, colors),
+                Some(Ok(Some(contents))) => patch::with_layout(contents, layout, colors).into(),
                 Some(Ok(None)) => column![
                     note(
                         "GitHub omitted the patch or it exceeds the display limit.",

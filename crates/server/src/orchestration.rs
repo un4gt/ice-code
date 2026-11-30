@@ -48,10 +48,12 @@ mod codex_sessions;
 mod delegation;
 mod delivery;
 mod environment_settings;
+mod inventory;
 #[cfg(test)]
 mod mcp_tests;
 mod native_sessions;
 mod output;
+mod provider_settings;
 mod pull_requests;
 pub(super) mod review_guides;
 mod scheduled;
@@ -87,11 +89,13 @@ pub(super) struct Orchestration {
     native_providers: NativeProviders,
     codex_override: Option<OsString>,
     last_probe: tokio::sync::Mutex<Option<Instant>>,
+    inventories: inventory::Cache,
     runtime: Handle,
     mcp: Mutex<Option<mcp::Server>>,
     pub(super) uploads: mcp::Uploads,
     pub(super) mcp_launch: tokio::sync::Mutex<()>,
     pub(super) guide_start: tokio::sync::Mutex<()>,
+    pub(super) usage: crate::usage::Service,
 }
 
 struct Store {
@@ -142,6 +146,7 @@ pub(super) struct Prompt {
 }
 
 struct Job {
+    project_id: String,
     id: Uuid,
     thread_id: String,
     instance_id: String,
@@ -235,16 +240,18 @@ impl Orchestration {
             catalog: watch::Sender::new(
                 instances
                     .iter()
-                    .map(|(id, config)| (id.clone(), ProviderCatalog::new(id, config)))
+                    .map(|(id, config)| (id.clone(), registry::catalog(id, config)))
                     .collect(),
             ),
             codex_override,
             last_probe: tokio::sync::Mutex::new(None),
+            inventories: Default::default(),
             runtime: Handle::current(),
             mcp: Mutex::new(None),
             uploads: mcp::Uploads::default(),
             mcp_launch: tokio::sync::Mutex::new(()),
             guide_start: tokio::sync::Mutex::new(()),
+            usage: crate::usage::Service::default(),
         });
         result.start_scheduler();
         result.start_pull_request_watches();
@@ -366,11 +373,40 @@ impl Orchestration {
                 return;
             }
         };
-        let catalogs = stream::iter(instances.into_iter().map(|(id, config)| async move {
-            let mut catalog = ProviderCatalog::new(&id, &config);
-            if catalog.enabled {
-                catalog = self.probe_provider(catalog, &config).await;
+        let overrides = match self.read(|workspace| {
+            workspace
+                .environment_preferences
+                .project_settings_overrides
+                .clone()
+        }) {
+            Ok(overrides) => overrides,
+            Err(error) => {
+                eprintln!("Could not read project provider settings: {error}");
+                return;
             }
+        };
+        let overrides = &overrides;
+        let catalogs = stream::iter(instances.into_iter().map(|(id, config)| async move {
+            let mut catalog = registry::catalog(&id, &config);
+            catalog.project_enabled = overrides
+                .iter()
+                .filter_map(|(project, settings)| {
+                    let enabled = settings.provider_instances.get(&id)?.enabled?;
+                    Some((project.clone(), enabled))
+                })
+                .collect();
+            if catalog.enabled_in_any_project() {
+                catalog = self.probe_provider(catalog, &config).await;
+                if let Some(previous) = self.catalog.borrow().get(&id)
+                    && previous.driver == catalog.driver
+                    && previous.command == catalog.command
+                    && (previous.runtime.resolved_path == catalog.runtime.resolved_path
+                        || catalog.runtime.resolved_path.is_none())
+                {
+                    registry::retain_models(&mut catalog, previous);
+                }
+            }
+            registry::include_custom_models(&mut catalog);
             (id, catalog)
         }))
         .buffer_unordered(4)
@@ -393,6 +429,7 @@ impl Orchestration {
                     self.userdata(),
                     self.userdata(),
                     &catalog.instance_id,
+                    &mut catalog.runtime,
                 )
                 .await;
             return match result {
@@ -405,49 +442,67 @@ impl Orchestration {
                     catalog.models = models;
                     catalog
                 }
-                Err(error) => catalog.failed(error),
+                Err(error) => failed_catalog(catalog, error),
             };
         }
         if catalog.instance_id != CODEX_INSTANCE {
-            return catalog.failed(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Use the codex instance for Codex",
-            ));
+            return failed_catalog(
+                catalog,
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Use the codex instance for Codex",
+                ),
+            );
         }
-        match Codex::connect(self.codex_command(catalog.command.as_deref())).await {
+        let command = self.codex_command(catalog.command.as_deref());
+        let command =
+            match crate::provider::codex::command::resolve_runtime(&command, &mut catalog.runtime)
+                .await
+            {
+                Ok(command) => command,
+                Err(error) => return failed_catalog(catalog, error),
+            };
+        match Codex::connect_command(command).await {
             Ok(mut codex) => {
                 let result = codex.catalog().await;
+                if result.as_ref().is_ok_and(|c| c.available)
+                    && let Ok(inventory) = codex.inventory(self.userdata()).await
+                {
+                    catalog.runtime.inventory = inventory;
+                }
                 let _ = codex.shutdown().await;
                 match result {
                     Ok(result) => {
                         catalog.models = result.models;
+                        catalog.runtime.version = result.version;
+                        catalog.runtime.usage_limits = result.usage_limits;
+                        catalog.runtime.auth = result.auth;
                         catalog.installed = true;
                         catalog.available = result.available;
                         catalog.error = (!result.available)
                             .then(|| "Sign in to Codex to use this provider".into());
                         catalog
                     }
-                    Err(error) => catalog.failed(error),
+                    Err(error) => failed_catalog(catalog, error),
                 }
             }
-            Err(error) => catalog.failed(error),
+            Err(error) => failed_catalog(catalog, error),
         }
     }
 
     pub(super) async fn reload_catalog(self: &Arc<Self>) {
+        crate::provider::discovery::refresh().await;
+        self.inventories.lock().await.clear();
         *self.last_probe.lock().await = None;
         self.refresh_catalog().await;
         self.resume_provider_queues();
     }
 
     fn codex_command(&self, configured: Option<&str>) -> OsString {
-        self.codex_override
-            .clone()
-            .or_else(|| {
-                configured
-                    .filter(|path| !path.is_empty())
-                    .map(OsString::from)
-            })
+        configured
+            .filter(|path| !path.is_empty())
+            .map(OsString::from)
+            .or_else(|| self.codex_override.clone())
             .unwrap_or_else(|| "codex".into())
     }
 
@@ -502,7 +557,11 @@ impl Orchestration {
         Ok((result, sequence))
     }
 
-    pub(super) fn validate_model(&self, selection: &ModelSelection) -> io::Result<()> {
+    pub(super) fn validate_model(
+        &self,
+        selection: &ModelSelection,
+        project: Option<&str>,
+    ) -> io::Result<()> {
         if selection.model.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -513,6 +572,12 @@ impl Orchestration {
         let catalog = catalogs.get(&selection.instance_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Provider instance unavailable")
         })?;
+        if !catalog.enabled_for(project) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is disabled", catalog.display_name),
+            ));
+        }
         if !catalog.available {
             return Err(io::Error::other(catalog.error.clone().unwrap_or_else(
                 || format!("{} is unavailable", catalog.display_name),
@@ -578,7 +643,7 @@ impl Orchestration {
         prompt: Option<Prompt>,
         initialize: impl FnOnce(&mut Workspace, bool) -> io::Result<()>,
     ) -> io::Result<(Thread, u64)> {
-        self.validate_model(&thread.model)?;
+        self.validate_model(&thread.model, Some(&thread.project_id))?;
         let mut store = self.lock()?;
         let mut draft = store.workspace.clone();
         side_chat::main_thread_only(&draft, &thread.id)?;
@@ -635,7 +700,7 @@ impl Orchestration {
         let thread = draft.thread_mut(thread_id)?;
         let run = if let Some(prompt) = prompt {
             let model = prompt.model.as_ref().unwrap_or(&thread.model);
-            self.validate_model(model)?;
+            self.validate_model(model, Some(&thread.project_id))?;
             self.validate_options(model, &prompt.options)?;
             let id = thread.begin_with_attachments(
                 prompt.id,
@@ -815,7 +880,17 @@ impl Orchestration {
         mut stop: watch::Receiver<bool>,
         mut commands: mpsc::UnboundedReceiver<RunControl>,
     ) {
-        let outcome = if job.instance_id == CODEX_INSTANCE {
+        let enabled = self
+            .catalog
+            .borrow()
+            .get(&job.instance_id)
+            .is_some_and(|catalog| catalog.enabled_for(Some(&job.project_id)));
+        let outcome = if !enabled {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Provider disabled for this project",
+            ))
+        } else if job.instance_id == CODEX_INSTANCE {
             self.run_codex(&job, &mut stop, &mut commands).await
         } else {
             self.run_native(&job, &mut stop, &mut commands).await
@@ -1174,6 +1249,7 @@ impl Job {
     fn new(workspace: &Workspace, thread: &Thread, run: &Run) -> Self {
         Self {
             id: run.id,
+            project_id: thread.project_id.clone(),
             thread_id: thread.id.clone(),
             instance_id: run.model.instance_id.clone(),
             native_id: thread.native_id.clone(),
@@ -1216,4 +1292,11 @@ fn usage_delta(previous: TokenUsage, current: TokenUsage) -> Option<TokenUsage> 
             .checked_sub(previous.cached_input_tokens)?,
         output_tokens: current.output_tokens.checked_sub(previous.output_tokens)?,
     })
+}
+
+fn failed_catalog(mut catalog: ProviderCatalog, error: io::Error) -> ProviderCatalog {
+    catalog.installed = catalog.runtime.resolved_path.is_some()
+        || (catalog.driver == ProviderDriver::Acp && error.kind() != io::ErrorKind::NotFound);
+    catalog.error = Some(error.to_string());
+    catalog
 }

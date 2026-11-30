@@ -21,20 +21,23 @@ pub(in crate::app) struct Typography {
 }
 
 impl Typography {
+    const MIN_SIZE: u8 = 8;
+    const MAX_SIZE: u8 = 24;
+
     pub(super) const DEFAULTS: Self = Self {
         chat_font: TextFont::Default,
         input_font: TextFont::Default,
-        chat_size: 13,
-        input_size: 14,
+        chat_size: 10,
+        input_size: 11,
         wrap_code: true,
     };
 
     pub(in crate::app) fn chat_size(self) -> f32 {
-        f32::from(self.chat_size.clamp(10, 24))
+        f32::from(self.chat_size.clamp(Self::MIN_SIZE, Self::MAX_SIZE))
     }
 
     pub(in crate::app) fn input_size(self) -> f32 {
-        f32::from(self.input_size.clamp(10, 24))
+        f32::from(self.input_size.clamp(Self::MIN_SIZE, Self::MAX_SIZE))
     }
 }
 
@@ -57,9 +60,9 @@ pub(in crate::app) enum TextFont {
 impl TextFont {
     const ALL: [Self; 4] = [Self::Default, Self::SansSerif, Self::Serif, Self::Monospace];
 
-    pub(in crate::app) fn font(self, default: Font) -> Font {
+    pub(in crate::app) fn font(self) -> Font {
         let family = match self {
-            Self::Default => return default,
+            Self::Default => return shadcn_iced::font::sans(),
             Self::SansSerif => font::Family::SansSerif,
             Self::Serif => font::Family::Serif,
             Self::Monospace => font::Family::Monospace,
@@ -99,7 +102,7 @@ pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
                 "Chat font size",
                 "Size of text in conversation messages.",
                 select(Some(preferences.chat_size), Message::ChatFontSize)
-                    .options(10..=24)
+                    .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
                     .width(136)
                     .size(Size::Sm)
             ),
@@ -117,7 +120,7 @@ pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
                 "Input font size",
                 "Size of text in the composer.",
                 select(Some(preferences.input_size), Message::InputFontSize)
-                    .options(10..=24)
+                    .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
                     .width(136)
                     .size(Size::Sm)
             ),

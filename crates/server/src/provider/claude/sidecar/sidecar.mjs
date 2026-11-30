@@ -6,6 +6,7 @@ import { promptContent, questionAnswers, questionsFor } from "./input.mjs";
 import { diagnostic, loadSdk, openQuery, probe, untilAbort } from "./sdk.mjs";
 
 const VERSION = 1;
+const SKILL_MENTION = /(^|\s)\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?:\s|$))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9:_-]*)(?=\s|$)/gu;
 const FRAME_BYTES = 4 * 1024 * 1024;
 const MODES = {
   supervised: "default",
@@ -181,7 +182,34 @@ function resultStatus(result) {
 async function turn(sdk, run, start) {
   let result;
   try {
-    const content = await promptContent(start.text, start.files, run.controller.signal);
+    const mentions = [...start.text.matchAll(SKILL_MENTION)];
+    let leading = start.text;
+    let skillCommand;
+    if (mentions.length) {
+      const inventory = await probe(sdk, run.controller.signal);
+      const skills = new Map(inventory.skills.map(skill => [skill.name, skill]));
+      const matches = mentions.filter(match => skills.has(match[2]));
+      const last = matches.at(-1);
+      if (last) {
+        const position = last.index + last[1].length;
+        skillCommand = "/" + last[2] + start.text.slice(last.index + last[0].length);
+        leading = start.text.slice(0, position).trim() ? start.text.replace(
+          SKILL_MENTION,
+          (token, space, name) => {
+            const skill = skills.get(name);
+            if (!skill) return token;
+            const hint = skill.userInvocationOnly && skill.path && name !== last[2]
+              ? " [The user invoked this skill. Follow the instructions at: " + skill.path + "]"
+              : "";
+            return space + "/" + name + hint;
+          },
+        ).trimEnd() : "";
+      }
+    }
+    const content = leading.trim() || start.files.length || !skillCommand
+      ? await promptContent(leading, start.files, run.controller.signal)
+      : [];
+    if (skillCommand) content.push({ type: "text", text: skillCommand });
     if (run.stopping) return;
     run.query = openQuery(sdk, prompt(run, start, content), run.controller, optionsFor(run, start));
     while (true) {
@@ -230,7 +258,7 @@ async function main() {
   const sdk = await loadSdk(boot.claude_path, boot.cwd, host.signal);
   send({ type: "hello", sdk_version: sdk.sdkVersion, cli_version: sdk.cliVersion });
   if (boot.probe) {
-    send({ type: "models", models: await probe(sdk, host.signal) });
+    send({ type: "models", ...await probe(sdk, host.signal) });
     return;
   }
   for await (const line of commands) {

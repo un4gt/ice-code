@@ -13,6 +13,49 @@ pub struct DirectoryListing {
     pub directories: Vec<PathBuf>,
 }
 
+/// Files under the project root, respecting repository ignore rules.
+pub fn project_file_paths(root: &Path) -> io::Result<impl Iterator<Item = String> + '_> {
+    fs::read_dir(root)?;
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .follow_links(false)
+        .filter_entry(|e| {
+            !e.file_type().is_some_and(|t| t.is_dir())
+                || !matches!(
+                    e.file_name().to_str(),
+                    Some(".git" | "node_modules" | "target")
+                )
+        })
+        .build();
+    Ok(walker.flatten().filter_map(move |entry| {
+        if !entry.file_type()?.is_file() {
+            return None;
+        }
+        let path = entry.path().strip_prefix(root).ok()?.to_str()?;
+        Some(path.replace(std::path::MAIN_SEPARATOR, "/"))
+    }))
+}
+
+/// Workspace-relative file names for composer references, respecting ignore files.
+pub fn reference_files(root: &Path, query: &str) -> io::Result<Vec<String>> {
+    let query = query.to_lowercase();
+    let mut best = Vec::new();
+    for path in project_file_paths(root)? {
+        let lower = path.to_lowercase();
+        if !lower.contains(&query) {
+            continue;
+        }
+        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        let rank = (name != query, !name.starts_with(&query), path.len(), path);
+        let at = best.partition_point(|candidate| candidate < &rank);
+        if at < 8 {
+            best.insert(at, rank);
+            best.truncate(8);
+        }
+    }
+    Ok(best.into_iter().map(|(_, _, _, p)| p).collect())
+}
+
 /// Resolve a directory selected on this host. Canonical paths identify projects.
 pub fn open_directory(path: &Path, cwd: &Path, create: bool) -> io::Result<PathBuf> {
     let path = resolve_from(path, cwd)?;

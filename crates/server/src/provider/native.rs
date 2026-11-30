@@ -1,10 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
 
 use serde::de::DeserializeOwned;
 use t3coder_core::orchestration::ProviderModel;
@@ -16,7 +10,7 @@ use super::{
     claude::Claude,
     opencode::{self, OpenCode},
     pi::Pi,
-    registry::{ProviderDriver, ProviderInstanceConfig},
+    registry::{ProviderDriver, ProviderInstanceConfig, ProviderRuntime},
 };
 
 #[derive(Default)]
@@ -25,7 +19,7 @@ pub(crate) struct NativeProviders {
 }
 
 struct OpenCodeInstance {
-    command: PathBuf,
+    executable: super::discovery::Executable,
     instance: Arc<opencode::Instance>,
 }
 
@@ -73,7 +67,13 @@ impl NativeProviders {
                 .await
                 .map(Connected::Claude),
             ProviderDriver::OpenCode => self
-                .opencode(config, cwd, userdata, instance_id)
+                .opencode(
+                    config,
+                    cwd,
+                    userdata,
+                    instance_id,
+                    &mut ProviderRuntime::default(),
+                )
                 .await?
                 .attach(cwd)
                 .await
@@ -91,24 +91,44 @@ impl NativeProviders {
         }
     }
 
+    pub(crate) async fn inventory(
+        &self,
+        config: &ProviderInstanceConfig,
+        cwd: &Path,
+        userdata: &Path,
+        id: &str,
+    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+        match config.driver {
+            ProviderDriver::Claude => Claude::inventory(&decode(config)?, cwd).await,
+            ProviderDriver::OpenCode => {
+                self.opencode(config, cwd, userdata, id, &mut Default::default())
+                    .await?
+                    .inventory(cwd)
+                    .await
+            }
+            ProviderDriver::Pi => Pi::inventory(&decode(config)?, cwd).await,
+            ProviderDriver::Acp => Acp::inventory(&decode(config)?, cwd, userdata, id).await,
+            ProviderDriver::Codex => Err(io::Error::other("Expected a native provider")),
+        }
+    }
+
     pub(crate) async fn probe(
         &self,
         config: &ProviderInstanceConfig,
         cwd: &Path,
         userdata: &Path,
         instance_id: &str,
+        runtime: &mut ProviderRuntime,
     ) -> io::Result<Vec<ProviderModel>> {
         match config.driver {
-            ProviderDriver::Claude => {
-                Claude::probe(&decode(config)?, cwd, userdata, instance_id).await
-            }
+            ProviderDriver::Claude => Claude::probe(&decode(config)?, cwd, runtime).await,
             ProviderDriver::OpenCode => {
-                self.opencode(config, cwd, userdata, instance_id)
+                self.opencode(config, cwd, userdata, instance_id, runtime)
                     .await?
                     .catalog(cwd)
                     .await
             }
-            ProviderDriver::Pi => Pi::probe(&decode(config)?, cwd, userdata, instance_id).await,
+            ProviderDriver::Pi => Pi::probe(&decode(config)?, cwd, runtime).await,
             ProviderDriver::Acp => Acp::probe(&decode(config)?, cwd, userdata, instance_id).await,
             ProviderDriver::Codex => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -123,13 +143,17 @@ impl NativeProviders {
         cwd: &Path,
         userdata: &Path,
         instance_id: &str,
+        runtime: &mut ProviderRuntime,
     ) -> io::Result<Arc<opencode::Instance>> {
         let config: opencode::Config = decode(config)?;
+        let executable = config.executable().await?;
+        executable.report(runtime);
         let mut instances = self.opencode.lock().await;
         if let Some(current) = instances.get(instance_id)
             && current.instance.is_running()
         {
-            if current.command == config.command {
+            if current.executable == executable {
+                runtime.version = Some(opencode::VERSION.into());
                 return Ok(current.instance.clone());
             }
             if Arc::strong_count(&current.instance) > 1 {
@@ -142,11 +166,12 @@ impl NativeProviders {
         if let Some(previous) = instances.remove(instance_id) {
             let _ = previous.instance.shutdown().await;
         }
-        let instance = opencode::Instance::start(&config, cwd, userdata, instance_id).await?;
+        let instance = opencode::Instance::start(&executable, cwd, userdata, instance_id).await?;
+        runtime.version = Some(opencode::VERSION.into());
         instances.insert(
             instance_id.to_owned(),
             OpenCodeInstance {
-                command: config.command,
+                executable,
                 instance: instance.clone(),
             },
         );

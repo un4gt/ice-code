@@ -4,7 +4,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint, builder::BoolishValueParser};
@@ -228,16 +228,49 @@ impl DesktopArgs {
             command.arg(option);
         }
         if let Some(workspace) = self.workspace {
+            let workspace = resolve_path(&workspace)?;
+            if !workspace.metadata()?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Workspace must be a directory: {}", workspace.display()),
+                ));
+            }
             command.arg("--").arg(workspace);
         }
-        let status = command.status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "ice-desktop exited with {status}"
-            )))
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::{io::AsRawHandle, process::CommandExt};
+            use windows_sys::Win32::{
+                Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+                System::Threading::DETACHED_PROCESS,
+            };
+
+            // Command assigns NUL to the child's streams, but Windows also copies
+            // other inheritable handles, including the launcher's original pipes.
+            for handle in [
+                io::stdin().as_raw_handle(),
+                io::stdout().as_raw_handle(),
+                io::stderr().as_raw_handle(),
+            ] {
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    // SAFETY: These standard handles belong to this short-lived launcher.
+                    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            }
+            command.creation_flags(DETACHED_PROCESS);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command.spawn().map(|_| ())
     }
 }
 

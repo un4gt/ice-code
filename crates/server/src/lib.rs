@@ -16,6 +16,7 @@ mod web_app;
 pub mod launch;
 pub mod local;
 pub mod provider;
+pub mod usage;
 
 struct ServerState {
     address: SocketAddr,

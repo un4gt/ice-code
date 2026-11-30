@@ -17,6 +17,7 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 mod commands;
 mod projection;
+mod providers;
 mod terminal;
 
 #[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -130,7 +131,7 @@ fn thread_view(state: &ServerState, thread_id: &str) -> io::Result<Value> {
             workspace
                 .threads
                 .get(thread_id)
-                .filter(|thread| !thread.is_side_chat())
+                .filter(|t| !t.is_side_chat() || !t.id.starts_with("side-chat-"))
                 .map(|thread| {
                     json!({
                         "snapshotSequence": workspace.sequence,
@@ -260,9 +261,19 @@ fn config(state: &ServerState) -> Value {
 }
 
 fn environment_config(state: &ServerState) -> io::Result<(Value, Value)> {
+    let instances = providers::instances(state)?;
     state.orchestration.read(|workspace| {
         let theme = &workspace.themes;
         let mut settings = json!(workspace.environment_preferences);
+        settings["favorites"] = json!(workspace.environment_preferences.favorites.as_ref().map(
+            |items| {
+                items
+                    .iter()
+                    .map(t3coder_core::provider::ModelFavorite::from)
+                    .collect::<Vec<_>>()
+            }
+        ));
+        settings["providerInstances"] = instances;
         settings["reviewGuidesEnabled"] = json!(workspace.review_guides_enabled);
         settings["defaultTheme"] = json!(theme.default_theme);
         settings["defaultThemeSetAt"] = json!(theme.default_theme_set_at);
@@ -396,21 +407,26 @@ async fn reply(
                 "server.probe" => Ok(json!({})),
                 "server.getConfig" => Ok(config(state)),
                 "server.getSettings" => environment_config(state).map(|(settings,_)|settings),
+                "server.updateSettings" => providers::update(state, payload).await,
                 "server.refreshProviders" => {
-                    state.orchestration.reload_catalog().await;
-                    let providers = projection::providers(&state.orchestration.catalog.borrow());
-                    Ok(json!({ "providers": providers }))
+                    providers::refresh(state, &payload).await
                 }
+                "provider.uploadFeedback" => match payload["threadId"].as_str() {
+                    Some(id) => state.orchestration.upload_feedback(id, payload["reason"].as_str()).await.map(|id| json!({"feedbackId":id})),
+                    None => Err(commands::missing("Thread ID")),
+                },
                 "server.reportClientActivity" => Ok(Value::Null),
                 "agentSessions.scan" => Ok(json!({ "candidates": [], "scannedAt": timestamp() })),
                 "server.discoverSourceControl" => Ok(json!({
                     "versionControlSystems": [], "sourceControlProviders": [],
                 })),
                 "subscribeProjectClones" => return Some(chunk(id, [json!([])])),
+                "orchestration.searchMessages" => commands::search_messages(state,payload),
+                "workspace.referenceFiles" => commands::reference_files(state, payload).await,
                 "filesystem.browse" => commands::browse(state, payload).await,
                 "projects.mutate" => commands::project(state, payload).await,
                 "orchestration.launchThread" => commands::launch(state, payload),
-                "orchestration.dispatchCommand" => commands::dispatch(state, payload),
+                "orchestration.dispatchCommand" => commands::dispatch(state, payload).await,
                 "secrets.answerRequest" => serde_json::from_value::<crate::mcp::secrets::Answer>(payload)
                     .map_err(|_| commands::missing("Secret request answer"))
                     .and_then(|answer| answer.apply(&state.orchestration))

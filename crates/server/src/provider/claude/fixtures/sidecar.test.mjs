@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -112,6 +112,8 @@ test("probes the SDK without delivering a prompt and reports missing local auth"
   await boot(host, true);
   const frame = await host.next();
   assert.equal(frame.type, "models");
+  assert.equal(frame.commands[0].name, "review");
+  assert.equal(frame.skills[0].name, "review");
   assert.deepEqual(frame.models[0].supportedEffortLevels, ["high", "xhigh"]);
   const args = await jsonFile(cwd, "fixture-initialize.json");
   assert.ok(args.includes("--no-session-persistence"));
@@ -122,6 +124,31 @@ test("probes the SDK without delivering a prompt and reports missing local auth"
   const second = connect();
   await boot(second, true);
   assert.equal((await second.next()).kind, "auth");
+});
+
+test("hides agent-only workspace skills from both user menus", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const directory = join(cwd, ".claude", "skills", "review");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "SKILL.md"), "---\nuser-invocable: false\n---\nPrivate agent skill.");
+  const host = connect();
+  await boot(host, true);
+  const inventory = await host.next();
+  assert.deepEqual(inventory.commands, []);
+  assert.deepEqual(inventory.skills, []);
+});
+
+test("dispatches an inline skill once and preserves surrounding text", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const turn = start(host, randomUUID(), "Please $review today's changes");
+  await finish(host, turn, "completed");
+  const prompt = await jsonFile(cwd, "fixture-prompt.json");
+  assert.deepEqual(prompt.message.content, [
+    { type: "text", text: "Please /review today's changes" },
+    { type: "text", text: "/review today's changes" },
+  ]);
 });
 
 test("streams attachments and maps SDK approvals, answers, interrupt and resume", async (t) => {

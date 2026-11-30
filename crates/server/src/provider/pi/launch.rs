@@ -8,6 +8,7 @@ use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 
 use super::rpc::{COMMAND_TIMEOUT, Rpc, timed_out};
+use crate::provider::{codex::command, discovery, registry::ProviderRuntime};
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
@@ -30,9 +31,55 @@ impl Default for Config {
 }
 
 impl Config {
-    pub(super) async fn start(&self, cwd: &Path, session_dir: Option<&Path>) -> io::Result<Rpc> {
+    pub(super) async fn start(
+        &self,
+        cwd: &Path,
+        session_dir: Option<&Path>,
+        runtime: &mut ProviderRuntime,
+    ) -> io::Result<Rpc> {
         validate_args(&self.launch_args)?;
-        let mut version = Rpc::spawn(self.command(cwd).await?.arg("--version")).await?;
+        let path = self
+            .env
+            .iter()
+            .find(|(key, _)| {
+                if cfg!(windows) {
+                    key.eq_ignore_ascii_case("PATH")
+                } else {
+                    key.as_str() == "PATH"
+                }
+            })
+            .map(|(_, path)| path.as_ref());
+        let pathext = self
+            .env
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
+            .map(|(_, value)| value.as_str());
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut located =
+            discovery::resolve_with_extensions(&self.binary_path, path, &["exe", "cmd"], pathext)
+                .await?;
+        located.report(runtime);
+        #[cfg(windows)]
+        let (program, entry) = windows::resolve(&mut located).await?;
+        #[cfg(not(windows))]
+        let (program, entry) = (located.program.clone(), None::<PathBuf>);
+        runtime.resolved_path = Some(entry.as_ref().unwrap_or(&program).clone());
+        let make_command = || -> io::Result<Command> {
+            let mut command = command::configured(program.as_os_str())?;
+            located.apply(&mut command);
+            if let Some(entry) = &entry {
+                command.arg(entry);
+            }
+            command
+                .current_dir(cwd)
+                .envs(&self.env)
+                .env("PATH", &located.path);
+            if let Some(dir) = &self.agent_dir {
+                command.env("PI_CODING_AGENT_DIR", std::path::absolute(dir)?);
+            }
+            Ok(command)
+        };
+        let mut version = Rpc::spawn(make_command()?.arg("--version")).await?;
         let result = timeout(COMMAND_TIMEOUT, async {
             let line = version
                 .line()
@@ -44,10 +91,10 @@ impl Config {
         })
         .await;
         let closed = version.shutdown().await;
-        result.map_err(|_| timed_out("--version"))??;
+        runtime.version = Some(result.map_err(|_| timed_out("--version"))??);
         closed?;
 
-        let mut command = self.command(cwd).await?;
+        let mut command = make_command()?;
         command.args(&self.launch_args).args(["--mode", "rpc"]);
         if let Some(session_dir) = session_dir {
             command.arg("--session-dir").arg(session_dir);
@@ -55,29 +102,6 @@ impl Config {
             command.args(["--offline", "--no-session"]);
         }
         Rpc::spawn(&mut command).await
-    }
-
-    async fn command(&self, cwd: &Path) -> io::Result<Command> {
-        if self.binary_path.as_os_str().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Pi binary path is empty",
-            ));
-        }
-        #[cfg(windows)]
-        let (program, entry) = windows::resolve(self)?;
-        #[cfg(not(windows))]
-        let program = &self.binary_path;
-        let mut command = super::super::codex::command::resolve(program.as_os_str()).await?;
-        #[cfg(windows)]
-        if let Some(entry) = entry {
-            command.arg(entry);
-        }
-        command.current_dir(cwd).envs(&self.env);
-        if let Some(dir) = &self.agent_dir {
-            command.env("PI_CODING_AGENT_DIR", std::path::absolute(dir)?);
-        }
-        Ok(command)
     }
 }
 
@@ -138,7 +162,7 @@ fn validate_args(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn check_version(line: &[u8]) -> io::Result<()> {
+fn check_version(line: &[u8]) -> io::Result<String> {
     let version = std::str::from_utf8(line)
         .ok()
         .map(str::trim)
@@ -152,7 +176,7 @@ fn check_version(line: &[u8]) -> io::Result<()> {
         (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None)
             if (major, minor, patch) >= (1, 6, 1) =>
         {
-            Ok(())
+            Ok(version.to_owned())
         }
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -163,29 +187,14 @@ fn check_version(line: &[u8]) -> io::Result<()> {
 
 #[cfg(windows)]
 mod windows {
-    use std::{env, ffi::OsStr, fs::File, io::Read};
+    use std::{fs::File, io::Read};
 
     use super::*;
 
-    pub(super) fn resolve(config: &Config) -> io::Result<(PathBuf, Option<PathBuf>)> {
-        let path = config
-            .env
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-            .map(|(_, value)| value.into())
-            .or_else(|| env::var_os("PATH"))
-            .unwrap_or_default();
-        let binary = &config.binary_path;
-        let program = if binary
-            .parent()
-            .is_some_and(|dir| !dir.as_os_str().is_empty())
-        {
-            std::path::absolute(binary)?
-        } else {
-            find(&path, binary, &["exe", "cmd"]).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "Pi was not found in PATH")
-            })?
-        };
+    pub(super) async fn resolve(
+        located: &mut discovery::Executable,
+    ) -> io::Result<(PathBuf, Option<PathBuf>)> {
+        let program = &located.program;
         if program
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
@@ -194,7 +203,7 @@ mod windows {
                 .parent()
                 .ok_or_else(|| io::Error::other("Invalid Pi shim path"))?;
             let mut shim = String::new();
-            File::open(&program)?
+            File::open(program)?
                 .take(64 * 1024)
                 .read_to_string(&mut shim)?;
             let script = shim
@@ -223,10 +232,10 @@ mod windows {
             let node = if adjacent_node.is_file() {
                 adjacent_node
             } else {
-                find(&path, Path::new("node.exe"), &[]).ok_or_else(|| {
+                located.dependency("node.exe").await.map_err(|error| {
                     io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "Node.js was not found for the Pi npm shim",
+                        error.kind(),
+                        format!("Node required by the Pi npm shim: {error}"),
                     )
                 })?
             };
@@ -236,31 +245,12 @@ mod windows {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
         {
-            Ok((program, None))
+            Ok((program.to_owned(), None))
         } else {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Use a Windows Pi executable or npm .cmd shim",
             ))
         }
-    }
-
-    fn find(path: &OsStr, binary: &Path, extensions: &[&str]) -> Option<PathBuf> {
-        for directory in env::split_paths(path) {
-            let candidate = directory.join(binary);
-            if binary.extension().is_some() {
-                if candidate.is_file() {
-                    return std::path::absolute(candidate).ok();
-                }
-            } else {
-                for extension in extensions {
-                    let candidate = candidate.with_extension(extension);
-                    if candidate.is_file() {
-                        return std::path::absolute(candidate).ok();
-                    }
-                }
-            }
-        }
-        None
     }
 }

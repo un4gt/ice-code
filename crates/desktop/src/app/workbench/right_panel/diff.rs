@@ -11,7 +11,7 @@ use iced::{
     Center, Element, Fill, Task,
     widget::{column, container, row, text},
 };
-use shadcn_iced::{button::Size, icon::lucide, scroll_area::scroll_area};
+use shadcn_iced::{button::Size, icon::lucide};
 use t3coder_server::local::{
     Session,
     diff::{FileChange, FileList, FilePatch, FileStatus, PatchKind, Scope},
@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 use super::patch;
 use crate::app::{
-    backend,
+    backend, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -31,6 +31,7 @@ pub(in crate::app) enum Message {
     Select(usize),
     RetryPatch,
     OpenFile,
+    Scrolled(bool, iced::widget::scrollable::AbsoluteOffset),
     FilesLoaded {
         request: u64,
         result: Result<Arc<FileList>, String>,
@@ -54,7 +55,28 @@ pub(super) struct Panel {
     requests: Arc<Requests>,
     files: Load<FileList>,
     selected: Option<usize>,
+    selected_path: Option<Vec<u8>>,
     patch: Load<FilePatch>,
+    list_scroll: Scroll,
+    patch_scroll: Scroll,
+}
+
+struct Scroll {
+    id: iced::widget::Id,
+    offset: iced::widget::scrollable::AbsoluteOffset,
+}
+impl Default for Scroll {
+    fn default() -> Self {
+        Self {
+            id: iced::widget::Id::unique(),
+            offset: Default::default(),
+        }
+    }
+}
+impl Scroll {
+    fn restore(&self) -> Task<Message> {
+        iced::widget::operation::scroll_to(self.id.clone(), self.offset)
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +105,10 @@ impl<T> From<Result<Arc<T>, String>> for Load<T> {
 
 impl Panel {
     pub(super) fn open(&mut self, session: &Session, project_id: &str) -> Task<Message> {
+        if self.project.as_deref() == Some(project_id) && !matches!(self.files, Load::Failed(_)) {
+            return Task::batch([self.list_scroll.restore(), self.patch_scroll.restore()]);
+        }
+        self.selected_path = None;
         self.project = Some(project_id.into());
         self.scope = Scope::Changes;
         self.reload(session, project_id)
@@ -98,12 +124,23 @@ impl Panel {
             return Action::None;
         }
         match message {
+            Message::Scrolled(patch, offset) => {
+                if patch {
+                    self.patch_scroll.offset = offset;
+                } else {
+                    self.list_scroll.offset = offset;
+                }
+            }
             Message::SetScope(scope) if scope != self.scope => {
+                self.list_scroll.offset = Default::default();
+                self.patch_scroll.offset = Default::default();
+                self.selected_path = None;
                 self.scope = scope;
                 return Action::Task(self.reload(session, project_id));
             }
             Message::Refresh => return Action::Task(self.reload(session, project_id)),
             Message::Select(index) if self.selected != Some(index) => {
+                self.patch_scroll.offset = Default::default();
                 return Action::Task(self.load_patch(session, project_id, index));
             }
             Message::RetryPatch if matches!(self.patch, Load::Failed(_)) => {
@@ -120,9 +157,20 @@ impl Panel {
             }
             Message::FilesLoaded { request, result } if self.requests.is_latest(request) => {
                 self.files = result.into();
+                if let Load::Ready(list) = &self.files
+                    && let Some(path) = self.selected_path.take()
+                    && let Some(index) = list.files().iter().position(|file| {
+                        file.new_path().or(file.old_path()) == Some(path.as_slice())
+                    })
+                {
+                    let patch = self.load_patch(session, project_id, index);
+                    return Action::Task(Task::batch([self.list_scroll.restore(), patch]));
+                }
+                return Action::Task(self.list_scroll.restore());
             }
             Message::PatchLoaded { request, result } if self.requests.is_latest(request) => {
                 self.patch = result.into();
+                return Action::Task(self.patch_scroll.restore());
             }
             _ => {}
         }
@@ -146,9 +194,10 @@ impl Panel {
         let Load::Ready(list) = &self.files else {
             return Task::none();
         };
-        if index >= list.files().len() {
+        let Some(file) = list.files().get(index) else {
             return Task::none();
-        }
+        };
+        self.selected_path = file.new_path().or(file.old_path()).map(<[u8]>::to_vec);
         self.selected = Some(index);
         self.patch = Load::Loading;
         let list = list.clone();
@@ -160,6 +209,36 @@ impl Panel {
         )
     }
 
+    #[cfg(windows)]
+    pub(super) fn accessible_controls(
+        &self,
+        scope: &super::Scope,
+        controls: &mut std::collections::HashMap<
+            iced::widget::Id,
+            crate::app::accessibility::Control,
+        >,
+    ) {
+        use crate::app::accessibility::Control;
+        let action = |m| {
+            crate::app::workbench::Message::RightPanel(super::Message::Surface(
+                scope.clone(),
+                super::SurfaceMessage::Diff(m),
+            ))
+        };
+        controls.insert(
+            "diff-open-file".into(),
+            Control::button("Open file", action(Message::OpenFile)),
+        );
+        if let Load::Ready(files) = &self.files {
+            for (index, file) in files.files().iter().enumerate() {
+                let label = file_name(file);
+                let mut c = Control::new(accesskit::Role::ListBoxOption, &label);
+                c.selected = Some(self.selected == Some(index));
+                c.click = Some(action(Message::Select(index)));
+                controls.insert(format!("diff-path/{label}").into(), c);
+            }
+        }
+    }
     pub(super) fn view(
         &self,
         colors: Colors,
@@ -211,11 +290,13 @@ impl Panel {
                     let files = column(list.files().iter().enumerate().map(|(index, file)| {
                         file_row(index, file, self.selected == Some(index), colors)
                     }));
-                    body = body.push(
-                        scroll_area(files)
+                    body = body.push(scrolling::vertical(files, |scroll| {
+                        scroll
+                            .id(self.list_scroll.id.clone())
+                            .on_scroll(|view| Message::Scrolled(false, view.absolute_offset()))
                             .width(Fill)
-                            .height((list.files().len() as f32 * 32.0).min(192.0)),
-                    );
+                            .height((list.files().len() as f32 * 32.0).min(192.0))
+                    }));
                     if let Some(file) = self.selected.and_then(|index| list.files().get(index)) {
                         body = body.push(self.patch_view(file, colors, layout));
                     } else {
@@ -258,10 +339,13 @@ impl Panel {
             }
             if data.project_path.is_some() {
                 header = header.push(
-                    style::control("Open file", ButtonStyle::Quiet)
-                        .size(Size::Sm)
-                        .text_size(12.0)
-                        .on_press(Message::OpenFile),
+                    container(
+                        style::control("Open file", ButtonStyle::Quiet)
+                            .size(Size::Sm)
+                            .text_size(12.0)
+                            .on_press(Message::OpenFile),
+                    )
+                    .id("diff-open-file"),
                 );
             }
         }
@@ -293,7 +377,11 @@ impl Panel {
                     ));
                 }
                 if !data.contents.is_empty() {
-                    body = body.push(patch::with_layout(&data.contents, layout, colors));
+                    body = body.push(
+                        patch::with_layout(&data.contents, layout, colors)
+                            .id(self.patch_scroll.id.clone())
+                            .on_scroll(|view| Message::Scrolled(true, view.absolute_offset())),
+                    );
                 }
             }
         }
@@ -376,12 +464,16 @@ fn file_row(
     } else {
         ButtonStyle::Plain
     };
-    style::control_with(content, style)
-        .size(Size::Sm)
-        .padding_x(7.0)
-        .width(Fill)
-        .on_press(Message::Select(index))
-        .into()
+    container(
+        style::control_with(content, style)
+            .size(Size::Sm)
+            .padding_x(7.0)
+            .width(Fill)
+            .on_press(Message::Select(index)),
+    )
+    .id(format!("diff-path/{}", file_name(file)))
+    .width(Fill)
+    .into()
 }
 
 fn file_name(file: &FileChange) -> String {

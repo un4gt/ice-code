@@ -64,6 +64,7 @@ pub(crate) struct Acp {
     active: Option<ActiveTurn>,
     events: VecDeque<ProviderEvent>,
     control_in_flight: bool,
+    inventory: Option<t3coder_core::provider::inventory::Inventory>,
 }
 
 struct ActiveTurn {
@@ -110,12 +111,40 @@ impl Acp {
             active: None,
             events: VecDeque::new(),
             control_in_flight: false,
+            inventory: None,
         };
         if let Err(error) = acp.initialize().await {
             let _ = acp.connection.shutdown().await;
             return Err(error);
         }
         Ok(acp)
+    }
+
+    pub(crate) async fn inventory(
+        config: &Config,
+        cwd: &Path,
+        userdata: &Path,
+        id: &str,
+    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+        let mut acp = Self::connect(config, cwd, userdata, id).await?;
+        let result = async {
+            acp.open_thread(ThreadRequest::New { cwd, model: None })
+                .await?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while acp.inventory.is_none() {
+                let Ok(frame) = tokio::time::timeout_at(deadline, acp.connection.receive()).await
+                else {
+                    break;
+                };
+                acp.handle_frame(frame?)?;
+            }
+            Ok::<_, io::Error>(acp.inventory.take().unwrap_or_default())
+        }
+        .await;
+        let closed = acp.shutdown().await;
+        let inventory = result?;
+        closed?;
+        Ok(inventory)
     }
 
     pub(crate) async fn probe(
@@ -640,6 +669,40 @@ impl Acp {
                 }
             }
             "session/update" => {
+                if params["update"]["sessionUpdate"] == "available_commands_update" {
+                    let mut inventory = t3coder_core::provider::inventory::Inventory::default();
+                    for command in params["update"]["availableCommands"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(name) = command["name"].as_str() {
+                            if let Some(skill) = name.strip_prefix('$').filter(|s| !s.is_empty()) {
+                                inventory
+                                    .skills
+                                    .push(t3coder_core::provider::inventory::Skill {
+                                        name: skill.into(),
+                                        path: format!("acp://skill/{skill}"),
+                                        enabled: true,
+                                        description: command["description"]
+                                            .as_str()
+                                            .map(str::to_owned),
+                                        short_description: None,
+                                        display_name: None,
+                                        user_invocable: None,
+                                    });
+                                continue;
+                            }
+                            inventory.add_command(
+                                name,
+                                command["description"].as_str().unwrap_or_default(),
+                                command["input"]["hint"].as_str(),
+                            );
+                        }
+                    }
+                    self.inventory = Some(inventory);
+                    return Ok(());
+                }
                 let Some(session) = replay.or(self.session.as_mut()) else {
                     return Ok(());
                 };

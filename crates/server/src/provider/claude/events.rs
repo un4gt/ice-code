@@ -127,10 +127,25 @@ impl Projection {
                         continue;
                     }
                     let item = Activity {
+                        read_paths: block["input"]["file_path"]
+                            .as_str()
+                            .filter(|_| tool == "Read")
+                            .map(str::to_owned)
+                            .into_iter()
+                            .collect(),
                         id: format!("{}:{id}", turn.turn_id),
                         kind: tool_kind(tool),
                         status: ActivityStatus::Running,
-                        title: tool.to_owned(),
+                        title: if matches!(tool, "Bash" | "PowerShell") {
+                            block["input"]["command"]
+                                .as_str()
+                                .unwrap_or(tool)
+                                .chars()
+                                .take(512)
+                                .collect()
+                        } else {
+                            tool.to_owned()
+                        },
                         detail: Some(tool_detail(tool, &block["input"])),
                     };
                     self.tools.insert(id.to_owned(), item.clone());

@@ -229,7 +229,8 @@ impl ProcessTree {
     fn attach(child: &Child) -> io::Result<Self> {
         child
             .id()
-            .and_then(rustix::process::Pid::from_raw_u32)
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(rustix::process::Pid::from_raw)
             .map(Self)
             .ok_or_else(|| io::Error::other("Claude sidecar has already exited"))
     }

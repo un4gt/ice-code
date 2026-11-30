@@ -24,6 +24,7 @@ pub(super) enum Action {
 #[derive(Default)]
 pub(super) struct Backend {
     pub session: Option<Session>,
+    pub remote: Option<super::settings::providers::remote::Remote>,
     pub workspace: Workspace,
     pub providers: Option<ProviderCatalogs>,
     pub error: Option<String>,

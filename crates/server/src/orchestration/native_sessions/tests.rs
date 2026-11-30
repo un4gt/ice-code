@@ -37,7 +37,7 @@ async fn acp_thread_keeps_its_instance_and_live_session_across_turns() -> io::Re
             instance_id: "fixture".into(),
             model: "default".into(),
         };
-        service.validate_model(&model)?;
+        service.validate_model(&model, None)?;
         let project_id = Uuid::new_v4().to_string();
         let thread_id = Uuid::new_v4().to_string();
         service.edit(|workspace| {

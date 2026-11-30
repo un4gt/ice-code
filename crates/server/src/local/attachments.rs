@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::Session;
 
 pub const MAX_ATTACHMENTS: usize = 8;
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct StagedAttachments {
     pub(crate) files: Vec<Attachment>,
@@ -42,7 +42,7 @@ impl StagedAttachments {
             }
             let input = File::open(&source)?;
             let metadata = input.metadata()?;
-            if !metadata.is_file() || metadata.len() > MAX_BYTES {
+            if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT_BYTES {
                 return Err(invalid(format!(
                     "{name} must be a regular file of at most 16 MiB"
                 )));
@@ -57,8 +57,8 @@ impl StagedAttachments {
             fs::create_dir(&original)?;
             let path = original.join(name);
             let mut file = File::create_new(&path)?;
-            let bytes = io::copy(&mut input.take(MAX_BYTES + 1), &mut file)?;
-            if bytes > MAX_BYTES {
+            let bytes = io::copy(&mut input.take(MAX_ATTACHMENT_BYTES + 1), &mut file)?;
+            if bytes > MAX_ATTACHMENT_BYTES {
                 return Err(invalid(format!("{name} exceeds 16 MiB")));
             }
             file.sync_all()?;

@@ -90,6 +90,8 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(super) use native::list_bounded;
 #[cfg(not(target_os = "linux"))]
 pub(super) use native::{check_file, list, read};
 
@@ -203,6 +205,14 @@ mod native {
     }
 
     pub(in crate::local::files) fn list(root: &Path, relative: &Path) -> io::Result<Vec<Entry>> {
+        list_bounded(root, relative, usize::MAX)
+    }
+
+    pub(in crate::local::files) fn list_bounded(
+        root: &Path,
+        relative: &Path,
+        limit: usize,
+    ) -> io::Result<Vec<Entry>> {
         let directory = Directory::open(root, relative)?;
         let mut entries = Vec::new();
         for entry in fs::read_dir(&directory.path)? {
@@ -215,6 +225,9 @@ mod native {
                     path: relative.join(name),
                     kind,
                 });
+                if entries.len() == limit {
+                    break;
+                }
             }
         }
         Ok(entries)

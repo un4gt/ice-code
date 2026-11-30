@@ -18,8 +18,11 @@ use super::*;
 struct Labels {
     text: Vec<(String, Point)>,
     focusable: Vec<Point>,
+    composer_editor: Option<Rectangle>,
+    containers: std::collections::HashMap<Id, Rectangle>,
+    focused: Vec<Id>,
     horizontal_scroll: Vec<HorizontalScroll>,
-    vertical_scroll: Vec<(Rectangle, f32)>,
+    vertical_scroll: Vec<VerticalScroll>,
 }
 
 struct HorizontalScroll {
@@ -28,22 +31,44 @@ struct HorizontalScroll {
     max_offset: f32,
 }
 
+#[derive(Debug, PartialEq)]
+struct VerticalScroll {
+    id: Option<Id>,
+    bounds: Rectangle,
+    content_width: f32,
+    offset: f32,
+}
+
 impl Operation for Labels {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         operate(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if let Some(id) = id {
+            self.containers.insert(id.clone(), bounds);
+        }
     }
 
     fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
         self.text.push((text.to_owned(), bounds.center()));
     }
 
-    fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, focus: &mut dyn Focusable) {
+        if id == Some(&Id::from("composer-editor")) {
+            self.composer_editor = Some(bounds);
+        }
         self.focusable.push(bounds.center());
+        if focus.is_focused()
+            && let Some(id) = id
+        {
+            self.focused.push(id.clone());
+        }
     }
 
     fn scrollable(
         &mut self,
-        _: Option<&Id>,
+        id: Option<&Id>,
         bounds: Rectangle,
         content: Rectangle,
         translation: Vector,
@@ -57,7 +82,12 @@ impl Operation for Labels {
             });
         }
         if content.height > bounds.height {
-            self.vertical_scroll.push((bounds, translation.y));
+            self.vertical_scroll.push(VerticalScroll {
+                id: id.cloned(),
+                bounds,
+                content_width: content.width,
+                offset: translation.y,
+            });
         }
     }
 }
@@ -74,6 +104,203 @@ struct Interface {
     tree: Tree,
     renderer: Renderer,
     viewport: Size,
+}
+
+#[tokio::test]
+async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    use t3coder_core::{
+        config::ConfigFile,
+        orchestration::{Attachment, AttachmentKind},
+    };
+    let directory = tempfile::tempdir()?;
+    let session = Session::open_with_config(
+        &directory.path().join("userdata"),
+        ConfigFile::new(directory.path().join("config.toml")),
+    )?;
+    let mut workspace = Workspace::default();
+    workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    workspace.open_thread(
+        "thread".into(),
+        "project".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = workspace.thread_mut("thread")?;
+    let mut attachments = Vec::new();
+    for (name, kind) in [
+        ("first.png", AttachmentKind::Image),
+        ("notes.txt", AttachmentKind::File),
+        ("second.png", AttachmentKind::Image),
+    ] {
+        let file = Attachment {
+            id: uuid::Uuid::new_v4(),
+            name: name.into(),
+            kind,
+            bytes: 1,
+            mime_type: None,
+        };
+        if file.kind == AttachmentKind::Image {
+            let original = session.attachment_file(&file).ok_or("original")?;
+            std::fs::create_dir_all(original.parent().ok_or("parent")?)?;
+            image::RgbImage::from_pixel(80, 40, image::Rgb([20, 150, 90])).save(&original)?;
+            if name == "first.png" {
+                image::RgbImage::new(40, 20)
+                    .save(session.attachment_preview(&file).ok_or("thumbnail")?)?;
+            }
+        }
+        attachments.push(file);
+    }
+    thread.begin_with_attachments(
+        "prompt".into(),
+        String::new(),
+        attachments,
+        None,
+        Default::default(),
+    )?;
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+        .await
+        .ok_or("renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::new(800.0, 700.0),
+    };
+    let transcript = transcript::Transcript::default();
+    let view = || {
+        transcript.view(
+            Some(thread),
+            Some(&session),
+            Appearance::Light.colors(),
+            Default::default(),
+            transcript::MessageColumn {
+                left: 0.0,
+                width: 760.0,
+            },
+            transcript::ForkButton::Hidden,
+        )
+    };
+    let (layout, _) = ui.prepare(view(), None);
+    let notes = layout
+        .at("notes.txt")
+        .ok_or("missing non-image attachment")?;
+    let second = layout
+        .focusable
+        .iter()
+        .find(|point| point.y > notes.y + 30.0)
+        .copied()
+        .ok_or("missing second thumbnail")?;
+    let clicked: Vec<_> = [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ]
+    .into_iter()
+    .flat_map(|event| ui.prepare(view(), Some((Event::Mouse(event), second))).1)
+    .collect();
+    let selection = clicked
+        .into_iter()
+        .find_map(|msg| match msg {
+            transcript::Message::Inspect(selection) => Some(selection),
+            _ => None,
+        })
+        .ok_or("thumbnail did not open")?;
+    let mut wb = Workbench::default();
+    let _ = wb.open_gallery(selection, false);
+    for (event, name) in [
+        (None, "second.png"),
+        (Some(true), "first.png"),
+        (Some(false), "second.png"),
+    ] {
+        if let Some(forward) = event {
+            let _ = wb.update_gallery(gallery::Event::Step(forward));
+        }
+        let selection = &wb.gallery.as_ref().ok_or("closed gallery")?.selection;
+        assert_eq!(selection.items.len(), 2);
+        let item = selection.current().ok_or("missing image")?;
+        assert_eq!(item.name, name);
+        assert!(matches!(&item.source, gallery::Source::Attachment(path) if path.ends_with(name)));
+    }
+    let active = wb.gallery.as_ref().ok_or("closed gallery")?;
+    let pixels = image::RgbaImage::from_fn(800, 700, |x, _| {
+        if x % 2 == 0 {
+            image::Rgba([255; 4])
+        } else {
+            image::Rgba([0, 0, 0, 255])
+        }
+    });
+    let backdrop = gallery::blur(iced::window::Screenshot::new(
+        pixels.into_raw(),
+        Size::new(800, 700),
+        1.0,
+    ))
+    .ok_or("missing blurred backdrop")?;
+    let _ = wb.update_gallery(gallery::Event::Backdrop(active.request, Some(backdrop)));
+    let settings = Settings::load_for_test(directory.path());
+    let state = Backend::default();
+    let (layout, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(layout.at("second.png (2/2)").is_some());
+    let rendered = ui
+        .renderer
+        .screenshot(Size::new(800, 700), 1.0, iced::Color::WHITE);
+    let pixel = |x: usize, y: usize| &rendered[(y * 800 + x) * 4..(y * 800 + x) * 4 + 4];
+    assert_eq!(pixel(400, 330), &[20, 150, 90, 255]);
+    assert_eq!(pixel(100, 150), pixel(101, 150));
+    assert!((15..90).contains(&pixel(100, 150)[0]));
+    let next = layout
+        .focusable
+        .iter()
+        .copied()
+        .max_by(|a, b| a.x.total_cmp(&b.x))
+        .ok_or("missing next button")?;
+    let mut settings = settings;
+    for event in [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        let (_, messages) = ui.prepare(
+            wb.view(&state, &settings, ui.viewport, false),
+            Some((Event::Mouse(event), next)),
+        );
+        for message in messages {
+            let _ = wb.update(message, &state, &mut settings);
+        }
+    }
+    let (layout, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(layout.at("first.png (1/2)").is_some());
+    let back = layout.at("Back").ok_or("missing back button")?;
+    let events: Vec<_> = [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ]
+    .into_iter()
+    .flat_map(|event| {
+        ui.prepare(
+            wb.view(&state, &settings, ui.viewport, false),
+            Some((Event::Mouse(event), back)),
+        )
+        .1
+    })
+    .collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Message::Gallery(gallery::Event::Close)))
+    );
+    for event in events {
+        if let Message::Gallery(event) = event {
+            let _ = wb.update_gallery(event);
+        }
+    }
+    assert!(!wb.gallery_open());
+    Ok(())
 }
 
 impl Interface {
@@ -148,6 +375,350 @@ impl Interface {
 }
 
 #[tokio::test]
+async fn active_turn_shows_filenames_and_keeps_dispatch_controls_inside_the_composer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, ProviderModel};
+    use t3coder_server::local::{ProviderCatalog, ProviderDriver};
+    let dir = tempfile::tempdir()?;
+    let mut state = Backend::default();
+    let mut settings = Settings::load_for_test(dir.path());
+    settings.preferences.show_details = false;
+    state
+        .workspace
+        .add_project("p".into(), dir.path().into(), "Console".into(), None)?;
+    state.workspace.open_thread(
+        "t".into(),
+        "p".into(),
+        "Update pricing".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "astra".into(),
+        },
+    )?;
+    state.providers = Some(
+        [(
+            "codex".into(),
+            ProviderCatalog {
+                instance_id: "codex".into(),
+                display_name: "Codex".into(),
+                driver: ProviderDriver::Codex,
+                enabled: true,
+                command: None,
+                project_enabled: Default::default(),
+                custom_models: vec![],
+                runtime: Default::default(),
+                installed: true,
+                available: true,
+                checked_at: String::new(),
+                error: None,
+                models: vec![ProviderModel {
+                    slug: "astra".into(),
+                    name: "GPT-6.2-Astra".into(),
+                    is_default: true,
+                    reasoning_efforts: vec!["high".into()],
+                    default_reasoning_effort: Some("high".into()),
+                    supports_fast: false,
+                }],
+            },
+        )]
+        .into(),
+    );
+    let thread = state.workspace.thread_mut("t")?;
+    thread.begin("m".into(), "查看价格设置".into(), None)?;
+    let run = thread.runs.last_mut().ok_or("run")?;
+    run.update_reply(
+        "r".into(),
+        "关键在后端。即使是同一模型，也需要保存每次请求的价格版本。",
+        true,
+    );
+    run.record_activity(Activity {
+        id: "cmd".into(),
+        kind: ActivityKind::Command,
+        status: ActivityStatus::Running,
+        title: r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "rg pricing src""#
+            .into(),
+        detail: None,
+        read_paths: vec![],
+    });
+    run.diff = Some(["docs/pricing.md", "frontend/src/components/console/Pricing.tsx"].map(|path|
+        format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n")
+    ).concat());
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let _ = wb.composer.update(
+        composer::Message::Edit(iced::widget::text_editor::Action::Edit(
+            iced::widget::text_editor::Edit::Paste(std::sync::Arc::new(
+                "把价格版本也展示出来。".into(),
+            )),
+        )),
+        None,
+    );
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+        .await
+        .ok_or("renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::new(1056.0, 560.0),
+    };
+    for (width, size) in [(1056.0, 11), (850.0, 24), (850.0, 8)] {
+        ui.viewport.width = width;
+        settings.preferences.typography.input_size = size;
+        let labels = ui
+            .prepare(wb.view(&state, &settings, ui.viewport, false), None)
+            .0;
+        for label in ["Running rg pricing src", "pricing.md", "Pricing.tsx"] {
+            assert!(labels.at(label).is_some(), "missing {label}");
+        }
+        let bounds = |id| {
+            labels
+                .containers
+                .get(&Id::from(id))
+                .ok_or("missing control")
+        };
+        assert!(!labels.containers.contains_key(&Id::from("composer-stop")));
+        let send = bounds("composer-send")?;
+        let model = bounds("composer-model")?;
+        let attach = bounds("composer-attach")?;
+        let shell = bounds("composer-shell")?;
+        assert!(attach.x - shell.x < 20.0);
+        assert!(model.x > attach.x + attach.width);
+        let action_gap = send.x - (model.x + model.width);
+        assert!((0.0..=8.0).contains(&action_gap));
+        assert!(shell.x + shell.width - (send.x + send.width) < 20.0);
+        if width == 1056.0 {
+            assert!(labels.at("6.2 Astra").is_some());
+        }
+        assert!(send.x + send.width < width);
+        let point = send.center();
+        for alternate in [false, true, false] {
+            wb.set_command_modifier(alternate);
+            let mut emitted = Vec::new();
+            for event in [
+                mouse::Event::CursorMoved { position: point },
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                emitted.extend(
+                    ui.prepare(
+                        wb.view(&state, &settings, ui.viewport, false),
+                        Some((Event::Mouse(event), point)),
+                    )
+                    .1,
+                );
+            }
+            assert!(emitted.iter().any(|message| matches!(
+                (message, alternate),
+                (Message::Composer(composer::Message::SendAlternate), true)
+                    | (Message::Composer(composer::Message::Send), false)
+            )));
+        }
+    }
+    let _ = wb.composer.update(
+        composer::Message::Edit(iced::widget::text_editor::Action::SelectAll),
+        None,
+    );
+    let _ = wb.composer.update(
+        composer::Message::Edit(iced::widget::text_editor::Action::Edit(
+            iced::widget::text_editor::Edit::Delete,
+        )),
+        None,
+    );
+    let layout = ui
+        .prepare(wb.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(layout.containers.contains_key(&Id::from("composer-stop")));
+    assert!(!layout.containers.contains_key(&Id::from("composer-send")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_settings_offer_queue_then_steer_below_composer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::settings::{FollowUpBehavior, Message as SettingsMessage, Page};
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.show(None);
+    let _ = settings.update(SettingsMessage::Page(Page::Chat));
+    let backend = Backend::default();
+    let mut wb = Workbench::default();
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer: <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+            .await
+            .ok_or("renderer")?,
+        viewport: Size::new(1100.0, 680.0),
+    };
+    let layout = ui
+        .prepare(wb.view(&backend, &settings, ui.viewport, false), None)
+        .0;
+    let composer = layout.at("Composer").ok_or("composer heading")?;
+    let follow = layout.at("Follow-ups").ok_or("follow-ups heading")?;
+    let label = layout.at("Follow-up behavior").ok_or("follow-up label")?;
+    let trigger = layout.at("Steer").ok_or("default selection")?;
+    assert!(composer.y < follow.y && follow.y < label.y && label.x < trigger.x);
+    let mut click = |point: Point, wb: &mut Workbench, settings: &mut Settings| {
+        for event in [
+            mouse::Event::CursorMoved { position: point },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            for message in ui
+                .prepare(
+                    wb.view(&backend, settings, ui.viewport, false),
+                    Some((Event::Mouse(event), point)),
+                )
+                .1
+            {
+                let _ = wb.update(message, &backend, settings);
+            }
+        }
+        ui.prepare(wb.view(&backend, settings, ui.viewport, false), None)
+            .0
+    };
+    let menu = click(trigger, &mut wb, &mut settings);
+    let queue = menu.at("Queue").ok_or("queue option")?;
+    assert!(
+        menu.text
+            .iter()
+            .any(|(label, point)| label == "Steer" && point.y > queue.y)
+    );
+    let _ = click(queue, &mut wb, &mut settings);
+    assert_eq!(
+        settings.preferences.follow_up_behavior,
+        FollowUpBehavior::Queue
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    use iced::keyboard::{self, Key, Modifiers, key::Named};
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("workspace");
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::write(root.join("src/search.rs"), "pub mod search;")?;
+    std::fs::write(root.join("src/service.rs"), "pub mod service;")?;
+    let session = Session::open_with_config(
+        &directory.path().join("state"),
+        t3coder_core::config::ConfigFile::new(directory.path().join("config.toml")),
+    )?;
+    let project = session.open_project(&root, directory.path())?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace = session.snapshot()?;
+    state.session = Some(session.clone());
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+        .await
+        .ok_or("renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::new(1536.0, 864.0),
+    };
+    let shortcut = settings
+        .keybindings
+        .shortcut(&Key::Character("p".into()), Modifiers::CTRL)
+        .ok_or("Ctrl+P")?;
+    let files =
+        |wb: &mut Workbench, settings: &mut Settings| -> Result<(), Box<dyn std::error::Error>> {
+            let open = wb
+                .shortcut(shortcut, &state)
+                .ok_or("file picker shortcut")?;
+            let _ = wb.update(open, &state, settings);
+            let search::Search::Files(picker) = &wb.search else {
+                return Err("expected file picker".into());
+            };
+            let paths = t3coder_core::workspace::project_file_paths(&project.root)?.collect();
+            let loaded = search::Event::Indexed(picker.request, Ok(std::sync::Arc::new(paths)));
+            let _ = wb.update(Message::Search(loaded), &state, settings);
+            Ok(())
+        };
+    let key_event = |named| {
+        let key = Key::Named(named);
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let press = |ui: &mut Interface, wb: &mut Workbench, settings: &mut Settings, key| {
+        let (_, messages) = ui.prepare(
+            wb.view(&state, settings, ui.viewport, false),
+            Some((key_event(key), Point::ORIGIN)),
+        );
+        for m in messages {
+            let _ = wb.update(m, &state, settings);
+        }
+    };
+    files(&mut wb, &mut settings)?;
+    let redraw = Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+    ui.prepare(
+        wb.view(&state, &settings, ui.viewport, false),
+        Some((redraw.clone(), Point::ORIGIN)),
+    );
+    for size in [Size::new(1536.0, 864.0), Size::new(540.0, 600.0)] {
+        ui.viewport = size;
+        let labels = ui.prepare(wb.view(&state, &settings, size, false), None).0;
+        let rect = labels
+            .containers
+            .get(&Id::from("command-dialog"))
+            .ok_or("missing dialog")?;
+        assert!((rect.center().x - size.width / 2.0).abs() < 1.0, "{rect:?}");
+        assert!(rect.y >= crate::app::titlebar::HEIGHT && rect.y < size.height * 0.15);
+        assert!(labels.at("src/search.rs").is_some());
+    }
+    press(&mut ui, &mut wb, &mut settings, Named::Escape);
+    assert!(matches!(wb.search, search::Search::Palette(_)));
+    let _ = wb.update(
+        Message::Search(search::Event::Query("Go to file".into())),
+        &state,
+        &mut settings,
+    );
+    press(&mut ui, &mut wb, &mut settings, Named::Enter);
+    assert!(matches!(wb.search, search::Search::Files(_)));
+    press(&mut ui, &mut wb, &mut settings, Named::Escape);
+    assert!(matches!(&wb.search, search::Search::Palette(query) if query == "Go to file"));
+    press(&mut ui, &mut wb, &mut settings, Named::Escape);
+    assert!(matches!(wb.search, search::Search::Closed));
+    ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    files(&mut wb, &mut settings)?;
+    let _ = wb.update(
+        Message::Search(search::Event::Query("sr".into())),
+        &state,
+        &mut settings,
+    );
+    ui.prepare(
+        wb.view(&state, &settings, ui.viewport, false),
+        Some((redraw, Point::ORIGIN)),
+    );
+    press(&mut ui, &mut wb, &mut settings, Named::ArrowDown);
+    let (_, messages) = ui.prepare(
+        wb.view(&state, &settings, ui.viewport, false),
+        Some((key_event(Named::Enter), Point::ORIGIN)),
+    );
+    assert!(messages.iter().any(|message| matches!(message, Message::Search(search::Event::OpenFile(path)) if path == "src/service.rs")));
+    for message in messages {
+        let _ = wb.update(message, &state, &mut settings);
+    }
+    assert!(matches!(wb.search, search::Search::Closed));
+    assert_eq!(wb.right_panel.active(), Some(Surface::Files));
+    session.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn settings_editors_keep_their_confirm_buttons_visible()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::app::settings::{Message as SettingsMessage, Page, appearance, scheduled};
@@ -216,6 +787,132 @@ async fn settings_editors_keep_their_confirm_buttons_visible()
         );
         assert!(settings.is_open());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_settings_adapt_to_window_width_without_focusing_search()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::settings::{Message as SettingsMessage, Page, providers};
+    use t3coder_server::local::{ProviderCatalog, ProviderDriver};
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.show(None);
+    let _ = settings.update(SettingsMessage::Page(Page::Providers));
+    let mut backend = Backend::default();
+    backend.providers = Some(
+        [
+            ProviderDriver::Codex,
+            ProviderDriver::Claude,
+            ProviderDriver::OpenCode,
+            ProviderDriver::Pi,
+        ]
+        .into_iter()
+        .map(|driver| {
+            let name = driver.label();
+            let instance_id = name.to_ascii_lowercase();
+            (
+                instance_id.clone(),
+                ProviderCatalog {
+                    instance_id,
+                    display_name: name.to_owned(),
+                    driver,
+                    enabled: true,
+                    command: None,
+                    project_enabled: Default::default(),
+                    custom_models: Vec::new(),
+                    runtime: Default::default(),
+                    models: Vec::new(),
+                    installed: false,
+                    available: false,
+                    checked_at: String::new(),
+                    error: Some("Provider executable was not found".into()),
+                },
+            )
+        })
+        .collect(),
+    );
+    let mut workbench = Workbench::default();
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+        .await
+        .ok_or("tiny-skia renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::new(1920.0, 1080.0),
+    };
+    let wide = |ui: &mut Interface, settings: &Settings, input| {
+        ui.prepare(workbench.view(&backend, settings, ui.viewport, true), input)
+    };
+    let redraw = Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+    wide(&mut ui, &settings, Some((redraw, Point::ORIGIN)));
+    let (labels, _) = wide(&mut ui, &settings, None);
+    let search = Id::new("settings-search");
+    assert!(!labels.focused.contains(&search));
+    let codex = labels.at("Codex").ok_or("missing Codex row")?;
+    let runtime = labels.at("Runtime").ok_or("missing provider detail")?;
+    assert!(runtime.x - codex.x > 220.0);
+
+    let search_field = Point::new(440.0, 86.0);
+    wide(
+        &mut ui,
+        &settings,
+        Some((
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            search_field,
+        )),
+    );
+    assert!(wide(&mut ui, &settings, None).0.focused.contains(&search));
+
+    let claude = labels.at("Claude").ok_or("missing Claude row")?;
+    for event in [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        let messages = ui
+            .prepare(
+                workbench.view(&backend, &settings, ui.viewport, true),
+                Some((Event::Mouse(event), claude)),
+            )
+            .1;
+        for message in messages {
+            let _ = workbench.update(message, &backend, &mut settings);
+        }
+    }
+    let (labels, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(
+        labels
+            .at("Path to the Claude binary used by this instance.")
+            .is_some()
+    );
+
+    ui.viewport = Size::new(1040.0, 740.0);
+    let (labels, _) = ui.prepare(
+        workbench.view(&backend, &settings, ui.viewport, false),
+        None,
+    );
+    let add = labels
+        .at("Add provider")
+        .ok_or("missing provider add row")?;
+    let runtime = labels.at("Runtime").ok_or("missing provider detail")?;
+    assert!(runtime.y > add.y);
+
+    let _ = settings.update(SettingsMessage::Provider(providers::Message::AddAcp));
+    let (labels, _) = ui.prepare(
+        workbench.view(&backend, &settings, ui.viewport, false),
+        None,
+    );
+    assert!(labels.at("Provider ID").is_some());
+    let _ = settings.dismiss();
+    let (labels, _) = ui.prepare(
+        workbench.view(&backend, &settings, ui.viewport, false),
+        None,
+    );
+    assert!(labels.at("Provider ID").is_none());
+    assert!(settings.is_open());
     Ok(())
 }
 
@@ -353,9 +1050,12 @@ async fn previous_agents_excludes_the_main_agent_and_leaves_its_breadcrumb_alone
         renderer,
         viewport: Size::new(1440.0, 860.0),
     };
-    let labels = ui
-        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
-        .0;
+    let render = |ui: &mut Interface, state: &Backend, workbench: &mut Workbench| {
+        let _ = workbench.sync(state);
+        ui.prepare(workbench.view(state, &settings, ui.viewport, false), None)
+            .0
+    };
+    let labels = render(&mut ui, &state, &mut workbench);
     assert!(labels.at("Previous agents").is_some());
     assert!(labels.at("2").is_some());
     assert!(labels.at("3").is_none());
@@ -367,6 +1067,29 @@ async fn previous_agents_excludes_the_main_agent_and_leaves_its_breadcrumb_alone
             .len(),
         2
     );
+    let thread = state.workspace.thread_mut("thread")?;
+    thread.subagents[1].status = SubagentStatus::Running;
+    let labels = render(&mut ui, &state, &mut workbench);
+    assert!(labels.at("Previous agents").is_some());
+    assert!(labels.at("1").is_some());
+    assert!(labels.at("Lineage · 1 running").is_some());
+    assert!(labels.at("reviewer").is_some());
+    state.workspace.thread_mut("thread")?.subagents.truncate(2);
+    let labels = render(&mut ui, &state, &mut workbench);
+    assert!(labels.at("Previous agents").is_none());
+    assert!(labels.at("reviewer").is_some());
+    for count in [1, 0] {
+        state
+            .workspace
+            .thread_mut("thread")?
+            .subagents
+            .truncate(count);
+        let labels = render(&mut ui, &state, &mut workbench);
+        assert!(labels.at("Previous agents").is_none());
+        assert!(labels.at("Lineage · 1 running").is_none());
+        assert!(labels.at("reviewer").is_none());
+        assert!(labels.at("Add project script").is_some());
+    }
     Ok(())
 }
 
@@ -487,13 +1210,13 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     let details = labels
         .at("Local environment")
         .ok_or("missing details card")?;
-    let [(timeline, initial_offset)] = labels.vertical_scroll.as_slice() else {
+    let [timeline] = labels.vertical_scroll.as_slice() else {
         return Err("expected one scrollable transcript".into());
     };
     let right = ui.viewport.width - titlebar::RESIZE_BORDER;
-    assert_eq!(timeline.x + timeline.width, right);
+    assert_eq!(timeline.bounds.x + timeline.bounds.width, right);
 
-    let thumb = Point::new(right - 5.0, timeline.y + 6.0);
+    let thumb = Point::new(right - 5.0, timeline.bounds.y + 6.0);
     assert!(thumb.x > details.x);
     let drag_to = Point::new(thumb.x, thumb.y + 100.0);
     for (event, point) in [
@@ -503,11 +1226,11 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     ] {
         frame(&mut ui, &settings, Some((Event::Mouse(event), point)));
     }
-    let (labels, _) = frame(&mut ui, &settings, None);
-    let [(_, dragged_offset)] = labels.vertical_scroll.as_slice() else {
+    let (dragged, _) = frame(&mut ui, &settings, None);
+    let [dragged] = dragged.vertical_scroll.as_slice() else {
         return Err("missing transcript after dragging".into());
     };
-    assert!(dragged_offset > initial_offset);
+    assert!(dragged.offset > timeline.offset);
 
     let wheel = Event::Mouse(mouse::Event::WheelScrolled {
         delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
@@ -515,7 +1238,7 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     let (_, messages) = frame(&mut ui, &settings, Some((wheel, drag_to)));
     assert!(messages.iter().any(|message| matches!(
         message,
-        Message::Transcript(transcript::Message::Scrolled { position, .. }) if position < dragged_offset
+        Message::Transcript(transcript::Message::Scrolled { position, .. }) if *position < dragged.offset
     )));
 
     let (labels, _) = frame(&mut ui, &settings, None);
@@ -523,6 +1246,148 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     let (without_details, _) = frame(&mut ui, &settings, None);
     assert_eq!(without_details.vertical_scroll, labels.vertical_scroll);
     assert!(without_details.at("Local environment").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn overflowing_thread_and_model_lists_keep_controls_clear_of_scrollbars()
+-> Result<(), Box<dyn std::error::Error>> {
+    use t3coder_core::{config::ConfigFile, orchestration::ProviderModel};
+    use t3coder_server::local::{ProviderCatalog, ProviderDriver};
+
+    let folder = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(folder.path());
+    let config = ConfigFile::new(folder.path().join("config.toml"));
+    let disabled = ["codex", "claude", "opencode", "pi"]
+        .map(|driver| format!("[providers.{driver}]\ndriver = \"{driver}\"\nenabled = false\n"))
+        .concat();
+    std::fs::write(config.path(), disabled)?;
+    let session = Session::open_with_config(&folder.path().join("userdata"), config)?;
+    let mut state = Backend::default();
+    state.session = Some(session.clone());
+    state.workspace.add_project(
+        "project".into(),
+        folder.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    let model = ModelSelection {
+        instance_id: "codex-00".into(),
+        model: "model-00".into(),
+    };
+    for number in 0..24 {
+        state.workspace.open_thread(
+            format!("thread-{number}"),
+            "project".into(),
+            format!("Thread {number}"),
+            model.clone(),
+        )?;
+    }
+    state.providers = Some(
+        (0..10)
+            .map(|provider| {
+                let instance_id = format!("codex-{provider:02}");
+                let models = (0..16)
+                    .map(|number| ProviderModel {
+                        slug: format!("model-{number:02}"),
+                        name: format!("Model {number:02}"),
+                        is_default: number == 0,
+                        reasoning_efforts: vec!["high".into()],
+                        default_reasoning_effort: Some("high".into()),
+                        supports_fast: false,
+                    })
+                    .collect();
+                (
+                    instance_id.clone(),
+                    ProviderCatalog {
+                        instance_id,
+                        display_name: format!("Codex {provider:02}"),
+                        driver: ProviderDriver::Codex,
+                        enabled: true,
+                        command: None,
+                        project_enabled: Default::default(),
+                        custom_models: Vec::new(),
+                        runtime: Default::default(),
+                        models,
+                        installed: true,
+                        available: true,
+                        checked_at: String::new(),
+                        error: None,
+                    },
+                )
+            })
+            .collect(),
+    );
+    let mut workbench = Workbench::default();
+    let _ = workbench.sync(&state);
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+        .await
+        .ok_or("tiny-skia renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::new(850.0, 545.0),
+    };
+    let frame = |ui: &mut Interface, workbench: &Workbench, settings: &Settings, input| {
+        ui.prepare(workbench.view(&state, settings, ui.viewport, false), input)
+    };
+    let (labels, _) = frame(&mut ui, &workbench, &settings, None);
+    assert!(
+        labels
+            .vertical_scroll
+            .iter()
+            .any(|list| list.bounds.x < 20.0 && list.bounds.width - list.content_width >= 14.0)
+    );
+
+    let open = workbench
+        .composer
+        .shortcut(Shortcut::ModelPicker)
+        .ok_or("Missing model picker shortcut")?;
+    let _ = workbench.update(Message::Composer(open), &state, &mut settings);
+    let (open, _) = frame(&mut ui, &workbench, &settings, None);
+    let model_list = Id::new("model-picker:models");
+    let models = open
+        .vertical_scroll
+        .iter()
+        .find(|list| list.id.as_ref() == Some(&model_list))
+        .ok_or("Missing scrollable models")?;
+    assert!(models.bounds.width - models.content_width >= 14.0);
+    assert!(
+        open.vertical_scroll.iter().any(
+            |list| list.content_width == 37.0 && list.bounds.width - list.content_width >= 14.0
+        )
+    );
+    let bar = Point::new(
+        models.bounds.x + models.bounds.width - 5.0,
+        models.bounds.y + 5.0,
+    );
+    for event in [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        assert!(
+            frame(
+                &mut ui,
+                &workbench,
+                &settings,
+                Some((Event::Mouse(event), bar))
+            )
+            .1
+            .is_empty()
+        );
+    }
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    });
+    frame(&mut ui, &workbench, &settings, Some((wheel, bar)));
+    let (scrolled, _) = frame(&mut ui, &workbench, &settings, None);
+    assert!(
+        scrolled
+            .vertical_scroll
+            .iter()
+            .any(|list| list.id.as_ref() == Some(&model_list) && list.offset > models.offset)
+    );
+    session.shutdown().await;
     Ok(())
 }
 
@@ -608,8 +1473,28 @@ async fn draft_menu_and_settings_keep_their_layout_when_resized()
         "Work".into(),
         None,
     )?;
+    state.workspace.open_thread(
+        "last".into(),
+        "project".into(),
+        "Last conversation".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
     let mut workbench = Workbench::default();
     let _ = workbench.sync(&state);
+    assert_eq!(workbench.thread.as_deref(), Some("last"));
+    state.workspace.threads.remove("last");
+    let _ = workbench.update(
+        Message::ThreadActions(thread_actions::Message::MutationFinished {
+            thread_id: "last".into(),
+            leave_thread: true,
+            result: Ok(()),
+        }),
+        &state,
+        &mut settings,
+    );
     let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
         .await
         .ok_or("tiny-skia renderer")?;
@@ -633,6 +1518,29 @@ async fn draft_menu_and_settings_keep_their_layout_when_resized()
         }
     };
     let (labels, _) = frame(&mut ui, &workbench, &settings, None);
+    assert!(labels.at("Unsent draft").is_none());
+    assert!(labels.at("Drafts").is_none());
+    assert!(
+        labels.at("Work").is_none(),
+        "default thread list should be empty"
+    );
+    assert!(labels.at("What should we build in").is_some());
+    // T3 freezes the current draft's row until the user leaves the composer.
+    let edit = iced::widget::text_editor::Edit::Paste(std::sync::Arc::new("Remember this".into()));
+    let _ = workbench.composer.update(
+        composer::Message::Edit(iced::widget::text_editor::Action::Edit(edit)),
+        None,
+    );
+    assert!(
+        workbench
+            .composer
+            .draft_rows(&workbench.terminal)
+            .is_empty()
+    );
+    workbench.composer.select(None, None);
+    let _ = workbench.sync(&state);
+    let (labels, _) = frame(&mut ui, &workbench, &settings, None);
+    assert!(labels.at("Remember this").is_some());
     let draft = labels.at("Unsent draft").ok_or("draft invisible")?;
     let access = labels
         .at("Workspace access")
@@ -681,5 +1589,250 @@ async fn draft_menu_and_settings_keep_their_layout_when_resized()
         Point::new(12.0, 12.0),
     );
     assert!(!settings.is_open());
+    Ok(())
+}
+
+#[tokio::test]
+async fn composer_adapts_to_type_size_available_space_and_multiline_input()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.show_details = true;
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Example".into(),
+        None,
+    )?;
+    let mut workbench = Workbench::default();
+    let _ = workbench.sync(&state);
+    let renderer = <Renderer as Headless>::new(
+        Font::DEFAULT,
+        Pixels(style::TEXT_SIZE as f32),
+        Some("tiny-skia"),
+    )
+    .await
+    .ok_or("missing renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::new(1440.0, 784.0),
+    };
+    let frame = |ui: &mut Interface, wb: &Workbench, settings: &Settings| {
+        ui.prepare(wb.view(&state, settings, ui.viewport, false), None)
+            .0
+    };
+    let wide = frame(&mut ui, &workbench, &settings);
+    let compact = wide.composer_editor.ok_or("missing input")?;
+    assert!(compact.height < 55.0);
+    assert!(wide.at("Local environment").is_some());
+    let shell = wide
+        .containers
+        .get(&Id::from("composer-shell"))
+        .ok_or("missing shell")?;
+    let cursor = compact.center();
+    for event in [
+        mouse::Event::CursorMoved { position: cursor },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        let (_, messages) = ui.prepare(
+            workbench.view(&state, &settings, ui.viewport, false),
+            Some((Event::Mouse(event), cursor)),
+        );
+        for message in messages {
+            let _ = workbench.update(message, &state, &mut settings);
+        }
+    }
+    for (trigger, notice) in [
+        ('/', "Loading provider commands and skills…"),
+        ('$', "Loading provider commands and skills…"),
+        ('@', "Searching files…"),
+    ] {
+        use iced::keyboard::{self, Key, key::Named};
+        use iced::widget::text_editor::{Action, Edit};
+        for action in [Action::SelectAll, Action::Edit(Edit::Insert(trigger))] {
+            let _ = workbench
+                .composer
+                .update(composer::Message::Edit(action), None);
+        }
+        let opened = frame(&mut ui, &workbench, &settings);
+        assert_eq!(opened.composer_editor, Some(compact));
+        assert_eq!(
+            opened.containers.get(&Id::from("composer-shell")),
+            Some(shell)
+        );
+        let suggestion = opened
+            .at(notice)
+            .ok_or_else(|| format!("missing suggestions for {trigger}"))?;
+        assert!(suggestion.y < shell.y);
+        assert!(opened.focused.contains(&Id::from("composer-editor")));
+        let key = Key::Named(if trigger == '/' {
+            Named::Tab
+        } else {
+            Named::Escape
+        });
+        let (_, messages) = ui.prepare(
+            workbench.view(&state, &settings, ui.viewport, false),
+            Some((
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    modified_key: key.clone(),
+                    key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                cursor,
+            )),
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::Composer(composer::Message::Suggest(_))))
+        );
+        assert!(!messages.iter().any(|m| matches!(
+            m,
+            Message::Composer(composer::Message::Send | composer::Message::SendAlternate)
+        )));
+        for message in messages {
+            let _ = workbench.update(message, &state, &mut settings);
+        }
+        assert!(frame(&mut ui, &workbench, &settings).at(notice).is_none());
+    }
+    settings.preferences.typography.input_size = 20;
+    let large = frame(&mut ui, &workbench, &settings)
+        .composer_editor
+        .ok_or("missing input")?;
+    assert!(large.height > compact.height && large.width > compact.width);
+    ui.viewport = Size::new(850.0, 545.0);
+    let narrow = frame(&mut ui, &workbench, &settings);
+    let field = narrow.composer_editor.ok_or("missing input")?;
+    assert!(narrow.at("Local environment").is_none());
+    assert!(field.x + field.width <= ui.viewport.width && field.width < large.width);
+    let paste =
+        iced::widget::text_editor::Edit::Paste(std::sync::Arc::new("multiple lines\n".repeat(40)));
+    let _ = workbench.composer.update(
+        composer::Message::Edit(iced::widget::text_editor::Action::Edit(paste)),
+        None,
+    );
+    let multiline = frame(&mut ui, &workbench, &settings)
+        .composer_editor
+        .ok_or("missing input")?;
+    assert!(multiline.height > field.height && multiline.height < ui.viewport.height / 3.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Example".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "thread".into(),
+        "project".into(),
+        "Read".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = state.workspace.thread_mut("thread")?;
+    let message = "请读一下这句 Ice Code。";
+    thread.begin("prompt".into(), message.into(), None)?;
+    let run = thread.runs.last_mut().ok_or("missing run")?;
+    run.record_steering(t3coder_core::orchestration::SteeredMessage {
+        id: "steer".into(),
+        text: message.into(),
+        attachments: Vec::new(),
+        created_at: run.requested_at.clone(),
+    });
+    run.update_reply("reply".into(), "短回复。", true);
+    run.finish(t3coder_core::orchestration::RunStatus::Completed, None);
+    let id = run.replies.first().ok_or("missing reply")?.id;
+    let reply_id = transcript::navigation::message_id("thread", &id.to_string());
+    let mut workbench = Workbench::default();
+    let _ = workbench.sync(&state);
+    let renderer = <Renderer as Headless>::new(
+        Font::DEFAULT,
+        Pixels(style::TEXT_SIZE as f32),
+        Some("tiny-skia"),
+    )
+    .await
+    .ok_or("missing renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::ZERO,
+    };
+
+    for viewport in [
+        Size::new(850.0, 545.0),
+        Size::new(1100.0, 700.0),
+        Size::new(1440.0, 784.0),
+    ] {
+        ui.viewport = viewport;
+        let mut measured = Vec::new();
+        for (chat, input) in [(8, 8), (24, 8), (24, 24), (8, 24), (8, 8)] {
+            let _ = settings.update(settings::Message::ChatFontSize(chat));
+            let _ = settings.update(settings::Message::InputFontSize(input));
+            assert_eq!(settings.preferences.typography.chat_size(), f32::from(chat));
+            assert_eq!(
+                settings.preferences.typography.input_size(),
+                f32::from(input)
+            );
+            let labels = ui
+                .prepare(workbench.view(&state, &settings, viewport, false), None)
+                .0;
+            let editor = labels.composer_editor.ok_or("missing input")?;
+            let send = labels
+                .containers
+                .get(&Id::from("composer-send"))
+                .ok_or("missing send button")?;
+            let reply = labels
+                .containers
+                .get(&reply_id)
+                .ok_or("missing rendered reply")?;
+            let message_height = |id| {
+                labels
+                    .containers
+                    .get(&transcript::navigation::message_id("thread", id))
+                    .map(|bounds| bounds.height)
+                    .ok_or("missing user message")
+            };
+            // The initial prompt uses Markdown and the steering message uses plain text.
+            assert_eq!(message_height("prompt")?, message_height("steer")?);
+            assert!(editor.width > 0.0 && reply.width > 0.0);
+            assert!(send.y >= editor.y + editor.height && send.y + send.height <= viewport.height);
+            assert!(send.x >= editor.x && send.x + send.width <= viewport.width);
+            if viewport.width == 1100.0 {
+                assert_eq!(
+                    labels.at("Local environment").is_some(),
+                    chat == 8 && input == 8
+                );
+            }
+            measured.push((reply.height, editor.height));
+        }
+        assert!(measured[1].0 > measured[0].0);
+        assert_eq!(measured[0].1, measured[1].1);
+        assert!(measured[2].1 > measured[1].1);
+        assert_eq!(measured[2].0, measured[1].0);
+        assert_eq!(measured[3], (measured[0].0, measured[2].1));
+        assert_eq!(measured[4], measured[0]);
+    }
+    let saved = Settings::load_for_test(directory.path());
+    assert_eq!(saved.preferences.typography.chat_size(), 8.0);
+    assert_eq!(saved.preferences.typography.input_size(), 8.0);
     Ok(())
 }

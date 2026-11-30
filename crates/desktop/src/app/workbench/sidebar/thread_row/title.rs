@@ -1,0 +1,172 @@
+use iced::{
+    Color, Element, Fill, Length, Pixels, Rectangle, Renderer, Shrink, Size, Theme,
+    advanced::{
+        Layout, Widget, layout, mouse, renderer,
+        text::{self, Paragraph, Renderer as TextRenderer, paragraph::Plain},
+        widget::{Operation, Tree, tree},
+    },
+    widget::text as label,
+};
+use shadcn_iced::tooltip::tooltip;
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::{Message, style};
+
+type Shaped = <Renderer as TextRenderer>::Paragraph;
+
+pub(super) fn view(value: &str, color: Color) -> Element<'static, Message> {
+    tooltip(
+        Element::new(Title {
+            value: value.split_whitespace().collect::<Vec<_>>().join(" "),
+            color,
+        }),
+        value.to_owned(),
+    )
+    .into()
+}
+
+struct Title {
+    value: String,
+    color: Color,
+}
+
+#[derive(Default)]
+struct State {
+    full: Plain<Shaped>,
+    shortened: Option<Shaped>,
+    width: Option<f32>,
+}
+
+impl Widget<Message, Theme, Renderer> for Title {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let state = tree.state.downcast_mut::<State>();
+        let width = limits.max().width;
+        let format = text::Text {
+            content: self.value.as_str(),
+            bounds: Size::INFINITE,
+            font: renderer.default_font(),
+            size: Pixels(style::TEXT_SIZE as f32),
+            line_height: Default::default(),
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: text::Shaping::Advanced,
+            wrapping: text::Wrapping::None,
+        };
+        if state.full.update(format) || state.width != Some(width) {
+            state.shortened = (state.full.min_width() > width).then(|| {
+                let visible = ellipsize(format, width);
+                Shaped::with_text(format.with_content(&visible))
+            });
+            state.width = Some(width);
+        }
+        layout::Node::new(limits.resolve(Fill, Shrink, state.full.min_bounds()))
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        _: &Theme,
+        defaults: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_ref::<State>();
+        if let Some(clip) = viewport.intersection(&layout.bounds()) {
+            label::draw(
+                renderer,
+                defaults,
+                layout.bounds(),
+                state.shortened.as_ref().unwrap_or(state.full.raw()),
+                label::Style {
+                    color: Some(self.color),
+                },
+                &clip,
+            );
+        }
+    }
+
+    fn operate(
+        &mut self,
+        _: &mut Tree,
+        layout: Layout<'_>,
+        _: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        operation.text(None, layout.bounds(), &self.value);
+    }
+}
+
+fn ellipsize(format: text::Text<&str>, width: f32) -> String {
+    let ends: Vec<_> = format
+        .content
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .collect();
+    let count = ends.partition_point(|&end| {
+        let candidate = format!("{}…", &format.content[..end]);
+        Shaped::with_text(format.with_content(&candidate)).min_width() <= width
+    });
+    count
+        .checked_sub(1)
+        .map_or_else(String::new, |i| format!("{}…", &format.content[..ends[i]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{Font, advanced::renderer::Headless};
+
+    #[tokio::test]
+    async fn long_titles_follow_row_width_and_keep_graphemes() -> Result<(), &'static str> {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(12.0), Some("tiny-skia"))
+            .await
+            .ok_or("missing renderer")?;
+        let mut title = Title {
+            value: "按渠道和模型统计 Token 用量与 API 费用 👩🏽‍💻".into(),
+            color: Color::BLACK,
+        };
+        let mut tree = Tree::new(&title as &dyn Widget<Message, Theme, Renderer>);
+        for width in [500.0, 95.0, 160.0, 500.0] {
+            title.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 50.0)),
+            );
+            let state = tree.state.downcast_ref::<State>();
+            if width == 500.0 {
+                assert!(state.shortened.is_none());
+            } else {
+                let shown = state.shortened.as_ref().ok_or("expected an ellipsis")?;
+                assert!(shown.min_width() <= width);
+                let visible = ellipsize(state.full.as_text(), width);
+                let prefix = visible.strip_suffix('…').ok_or("missing ellipsis")?;
+                assert!(
+                    title
+                        .value
+                        .grapheme_indices(true)
+                        .any(|(i, _)| &title.value[..i] == prefix)
+                );
+            }
+        }
+        Ok(())
+    }
+}

@@ -13,22 +13,46 @@ embed-resource = "3"
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 alacritty_terminal = { version = "0.26", default-features = false }
 cosmic-text = "0.15"
+flate2 = "1"
 iced = { workspace = true, features = ["advanced", "tiny-skia", "wgpu", "tokio", "advanced-shaping", "x11", "canvas", "markdown", "svg", "image"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 open = "5"
 percent-encoding = "2"
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect","rustls-tls-native-roots"] }
 resvg = { version = "0.45", default-features = false }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 shadcn-iced = { version = "0.3.1", default-features = false, features = ["geist", "lucide"] }
+tar = "0.4"
 t3coder-server = { path = "../server" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tree-sitter = { version = "0.27.2", features = ["wasm"] }
+tree-sitter-bash = "0.25.1"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-css = "0.25.0"
+tree-sitter-highlight = "0.27.2"
+tree-sitter-html = "0.23.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-json = "0.24.8"
+tree-sitter-md = "0.5.4"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-yaml = "0.7.2"
 uuid = { version = "1", features = ["serde", "v4"] }
 url.workspace = true
+unicode-segmentation = "1"
 
 [target.'cfg(windows)'.dependencies]
+clipboard-win = { version = "5.4", features = ["std"] }
+accesskit = "0.25.2"
+accesskit_windows = "0.35.2"
+windows = { version = "0.62", features = ["Win32_Foundation","Win32_UI_HiDpi"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

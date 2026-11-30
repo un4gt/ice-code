@@ -391,7 +391,9 @@ async fn update(context: &Context<'_>, input: Update, arguments: Value) -> Resul
         .transpose()?;
     let model = match model {
         Some(Some(model)) => {
-            context.service.validate_model(&model.selection)?;
+            context
+                .service
+                .validate_model(&model.selection, Some(&input.project_id))?;
             let options = model.turn_options(None)?;
             context
                 .service

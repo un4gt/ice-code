@@ -3,7 +3,8 @@ use std::{io, path::PathBuf, sync::Arc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use t3coder_core::{
-    orchestration::{ModelSelection, timestamp},
+    orchestration::{InteractionMode, ModelSelection, PermissionMode, TurnOptions, timestamp},
+    provider::ModelConfig,
     workspace,
 };
 use uuid::Uuid;
@@ -14,6 +15,56 @@ use crate::{
 };
 
 use super::projection;
+
+pub(super) fn search_messages(state: &ServerState, payload: Value) -> io::Result<Value> {
+    let query = payload["query"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("Missing search text"))?
+        .trim()
+        .to_lowercase();
+    state
+        .orchestration
+        .read(|ws| {
+            ws.threads
+                .values()
+                .filter(|t| !query.is_empty() && !t.is_side_chat())
+                .filter_map(|t| {
+                    t3coder_core::orchestration::message_matches(t, &query)
+                        .next_back()
+                        .map(|hit| (t.id.clone(), hit))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        })
+        .and_then(|hits| serde_json::to_value(hits).map_err(io::Error::other))
+}
+
+pub(super) async fn reference_files(state: &ServerState, payload: Value) -> io::Result<Value> {
+    let project = payload["projectId"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("Missing project"))?;
+    let thread = payload["threadId"].as_str();
+    let query = payload["query"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("Missing search text"))?
+        .to_owned();
+    let root = state
+        .orchestration
+        .read(|ws| {
+            let project = ws.projects.get(project)?;
+            Some(
+                thread
+                    .and_then(|id| ws.threads.get(id))
+                    .filter(|t| t.project_id == project.id)
+                    .and_then(|t| t.metadata.worktree_path.clone())
+                    .unwrap_or_else(|| project.root.clone()),
+            )
+        })?
+        .ok_or_else(|| io::Error::other("Unknown project"))?;
+    let files = actix_web::web::block(move || workspace::reference_files(&root, &query))
+        .await
+        .map_err(io::Error::other)??;
+    Ok(json!(files))
+}
 
 pub(super) async fn browse(state: &ServerState, payload: Value) -> io::Result<Value> {
     let input: Browse = decode(payload)?;
@@ -112,10 +163,13 @@ pub(super) fn launch(state: &ServerState, payload: Value) -> io::Result<Value> {
             "Choose the project's local folder for this thread",
         ));
     }
+    let mut options = input.model_selection.turn_options(input.runtime_mode)?;
+    options.interaction_mode = input.interaction_mode;
     let prompt = input
         .initial_message
-        .map(|message| message.into_prompt(None))
+        .map(|message| message.into_prompt(None, options))
         .transpose()?;
+    let generate_title = input.generate_title && prompt.is_some();
     let (thread, sequence) = state.orchestration.open_thread(
         NewThread {
             id: input
@@ -123,11 +177,14 @@ pub(super) fn launch(state: &ServerState, payload: Value) -> io::Result<Value> {
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             project_id: input.project_id,
             title: input.title,
-            model: input.model_selection,
+            model: input.model_selection.selection,
             branch: None,
         },
         prompt,
     )?;
+    if generate_title {
+        state.orchestration.start_initial_title(&thread.id, None);
+    }
     Ok(json!({
         "threadId": thread.id, "projection": projection::thread_projection(&thread),
         "resumed": false, "sequence": sequence,
@@ -140,7 +197,12 @@ struct Launch {
     thread_id: Option<String>,
     project_id: String,
     title: String,
-    model_selection: ModelSelection,
+    #[serde(default)]
+    generate_title: bool,
+    model_selection: ModelConfig,
+    runtime_mode: Option<PermissionMode>,
+    #[serde(default)]
+    interaction_mode: InteractionMode,
     workspace_strategy: WorkspaceStrategy,
     initial_message: Option<TextInput>,
 }
@@ -161,7 +223,11 @@ struct TextInput {
 }
 
 impl TextInput {
-    fn into_prompt(self, model: Option<ModelSelection>) -> io::Result<Prompt> {
+    fn into_prompt(
+        self,
+        model: Option<ModelSelection>,
+        options: TurnOptions,
+    ) -> io::Result<Prompt> {
         if !self.attachments.is_empty() {
             return Err(unsupported("This server currently accepts text messages"));
         }
@@ -172,15 +238,69 @@ impl TextInput {
             text: self.text,
             attachments: Vec::new(),
             model,
-            options: Default::default(),
+            options,
             output_schema: None,
         })
     }
 }
 
-pub(super) fn dispatch(state: &ServerState, payload: Value) -> io::Result<Value> {
+pub(super) async fn dispatch(state: &ServerState, payload: Value) -> io::Result<Value> {
     let service = &state.orchestration;
     let sequence = match decode::<ThreadCommand>(payload)? {
+        ThreadCommand::UpdateMetadata {
+            thread_id,
+            command_id,
+            title,
+            regenerate_title,
+        } => {
+            if title.is_some() == regenerate_title {
+                return Err(unsupported("Select either rename or regenerate title"));
+            }
+            let result = service.update_title(&thread_id, &command_id, title, |_| Ok(()))?;
+            return Ok(json!({"sequence": result["sequence"]}));
+        }
+        ThreadCommand::Fork {
+            source_thread_id,
+            target_thread_id,
+            side_chat: true,
+            source_point,
+        } if source_point["type"] == "latest_stable" => {
+            Uuid::parse_str(&target_thread_id).map_err(|_| missing("Valid side chat ID"))?;
+            service.side_chat_availability().await?;
+            service.fork_side_chat(&source_thread_id, &target_thread_id)?
+        }
+        ThreadCommand::Fork { .. } => {
+            return Err(unsupported(
+                "Only latest-stable side chat forks are supported here",
+            ));
+        }
+        ThreadCommand::SideMode { thread_id } => service
+            .read(|ws| {
+                ws.threads
+                    .get(&thread_id)
+                    .filter(|t| t.is_side_chat())
+                    .map(|_| ws.sequence)
+            })?
+            .ok_or_else(|| unsupported("Side chat uses its fixed read-only mode"))?,
+        ThreadCommand::Discard {
+            thread_id,
+            only_if_unused: true,
+        } => {
+            service
+                .edit(|ws| {
+                    if let Some(thread) = ws.threads.get(&thread_id) {
+                        if !thread.is_side_chat() {
+                            return Err(unsupported("Expected an unused side chat"));
+                        }
+                        if thread.runs.is_empty() {
+                            ws.threads.remove(&thread_id);
+                        }
+                    }
+                    Ok(())
+                })?
+                .1
+        }
+        ThreadCommand::Discard { .. } => return Err(unsupported("Expected an unused side chat")),
         ThreadCommand::Create {
             thread_id,
             project_id,
@@ -204,19 +324,93 @@ pub(super) fn dispatch(state: &ServerState, payload: Value) -> io::Result<Value>
             thread_id,
             model_selection,
             message,
-        } => service.send(&thread_id, message.into_prompt(model_selection)?)?,
+            runtime_mode,
+            interaction_mode,
+            dispatch_mode,
+            delivery_intent,
+            fresh_context,
+        } => {
+            if let Some(parent) = service.read(|ws| {
+                ws.threads
+                    .get(&thread_id)
+                    .and_then(|t| t.side_chat.as_ref().map(|side| side.parent_id.clone()))
+            })? {
+                service.side_chat_availability().await?;
+                let prompt = message.into_prompt(None, Default::default())?;
+                service.send_side_chat(&parent, Some(&thread_id), None, prompt)?;
+                return Ok(json!({"sequence":service.read(|ws|ws.sequence)?}));
+            }
+            // The web client includes runtime and interaction modes when launching a thread.
+            // Subsequent dispatches can omit them, including when appending to an active turn.
+            let inherited = service
+                .read(|workspace| {
+                    let thread = workspace.threads.get(&thread_id)?;
+                    let requested = model_selection
+                        .as_ref()
+                        .map_or(&thread.model, |m| &m.selection);
+                    if requested.instance_id != thread.model.instance_id {
+                        return None;
+                    }
+                    thread.metadata.model_options.clone().or_else(|| {
+                        thread
+                            .local_runs()
+                            .last()
+                            .filter(|r| r.model.instance_id == requested.instance_id)
+                            .map(|r| r.options.clone())
+                    })
+                })?
+                .unwrap_or_default();
+            let permission = runtime_mode.or(inherited.permissions);
+            let interaction = interaction_mode.unwrap_or(inherited.interaction_mode);
+            let mut options = match model_selection.as_ref() {
+                Some(model) => model.turn_options(permission)?,
+                None => TurnOptions {
+                    permissions: permission,
+                    ..inherited
+                },
+            };
+            options.interaction_mode = interaction;
+            let prompt =
+                message.into_prompt(model_selection.map(|model| model.selection), options)?;
+            use crate::orchestration::DeliveryMode;
+            let mode = match (dispatch_mode, delivery_intent) {
+                (
+                    None | Some(t3coder_core::provider::DispatchMode::StartImmediately),
+                    Some(intent),
+                ) => DeliveryMode::ClientIntent(match intent {
+                    ClientIntent::Auto => None,
+                    ClientIntent::Steer => Some(t3coder_core::provider::FollowUp::Steer),
+                    ClientIntent::Restart => Some(t3coder_core::provider::FollowUp::Restart),
+                }),
+                (Some(mode), _) => DeliveryMode::Dispatch(mode),
+                (None, None) => DeliveryMode::ClientIntent(None),
+            };
+            service
+                .deliver(&thread_id, prompt, mode, fresh_context, |_| Ok(()))
+                .await?;
+            service.read(|ws| ws.sequence)?
+        }
+        ThreadCommand::Promote {
+            thread_id,
+            queued_run_id,
+            target_run_id,
+        } => {
+            service
+                .promote_to_steer(&thread_id, queued_run_id, target_run_id, |_| Ok(()))
+                .await?
+        }
         ThreadCommand::Interrupt { thread_id, run_id } => service.interrupt(&thread_id, run_id)?,
         ThreadCommand::SelectModel {
             thread_id,
             model_selection,
         } => {
-            service.validate_model(&model_selection)?;
             service
                 .edit(|workspace| {
                     let thread = workspace.thread_mut(&thread_id)?;
                     if thread.is_side_chat() {
                         return Err(missing("Thread"));
                     }
+                    service.validate_model(&model_selection, Some(&thread.project_id))?;
                     thread.select_model(model_selection)
                 })?
                 .1
@@ -237,6 +431,30 @@ pub(super) fn dispatch(state: &ServerState, payload: Value) -> io::Result<Value>
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 enum ThreadCommand {
+    #[serde(rename = "thread.metadata.update")]
+    UpdateMetadata {
+        thread_id: String,
+        command_id: String,
+        title: Option<String>,
+        #[serde(default)]
+        regenerate_title: bool,
+    },
+    #[serde(rename = "thread.fork")]
+    Fork {
+        source_thread_id: String,
+        target_thread_id: String,
+        #[serde(default)]
+        side_chat: bool,
+        source_point: Value,
+    },
+    #[serde(rename = "thread.runtime-mode.set")]
+    SideMode { thread_id: String },
+    #[serde(rename = "thread.delete")]
+    Discard {
+        thread_id: String,
+        #[serde(default)]
+        only_if_unused: bool,
+    },
     #[serde(rename = "thread.create")]
     Create {
         thread_id: String,
@@ -246,10 +464,22 @@ enum ThreadCommand {
     },
     #[serde(rename = "message.dispatch")]
     Send {
+        #[serde(default)]
+        fresh_context: bool,
+        delivery_intent: Option<ClientIntent>,
+        dispatch_mode: Option<t3coder_core::provider::DispatchMode>,
         thread_id: String,
-        model_selection: Option<ModelSelection>,
+        model_selection: Option<ModelConfig>,
+        runtime_mode: Option<PermissionMode>,
+        interaction_mode: Option<InteractionMode>,
         #[serde(flatten)]
         message: TextInput,
+    },
+    #[serde(rename = "queued-message.promote-to-steer")]
+    Promote {
+        thread_id: String,
+        queued_run_id: Uuid,
+        target_run_id: Uuid,
     },
     #[serde(rename = "run.interrupt")]
     Interrupt { thread_id: String, run_id: Uuid },
@@ -260,6 +490,14 @@ enum ThreadCommand {
     },
     #[serde(rename = "thread.visit")]
     Visit { thread_id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ClientIntent {
+    Auto,
+    Steer,
+    Restart,
 }
 
 pub(super) fn decode<T: DeserializeOwned>(value: Value) -> io::Result<T> {

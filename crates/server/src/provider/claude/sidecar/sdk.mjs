@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, extname, isAbsolute, join } from "node:path";
+import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -40,7 +41,10 @@ export async function loadSdk(override, cwd, signal) {
   if (metadata.version !== SDK_VERSION) {
     throw new StartupError("incompatible", `Expected Claude Agent SDK ${SDK_VERSION}, got ${metadata.version}`);
   }
-  const cli = override ?? bundledCli(entry);
+  const cli = override;
+  if (typeof cli !== "string" || !isAbsolute(cli)) {
+    throw new StartupError("missing", "Claude requires a CLI from the runtime environment");
+  }
   if (!(await stat(cli).catch(() => null))?.isFile()) {
     throw new StartupError("missing", `Claude executable not found at ${cli}`);
   }
@@ -71,14 +75,20 @@ export async function loadSdk(override, cwd, signal) {
   return { api, cli, cliVersion, cwd, script, invoke, sdkVersion: SDK_VERSION };
 }
 
-function bundledCli(entry) {
-  const musl = process.platform === "linux" && !process.report.getReport().header.glibcVersionRuntime;
-  const platform = `${process.platform}-${process.arch}${musl ? "-musl" : ""}`;
-  const executable = process.platform === "win32" ? "claude.exe" : "claude";
-  try {
-    return createRequire(entry).resolve(`${SDK}-${platform}/${executable}`);
-  } catch (cause) {
-    throw new StartupError("missing", `Claude CLI package ${SDK}-${platform} is missing. Install the optional dependency or set claude_path.`, { cause });
+// Older CLIs report skills alongside commands. Resolve only names the running CLI
+// advertises so disabled plugins or a different workspace cannot leak into the menu.
+async function skillMetadata(cwd, name) {
+  if (!/^[\w.-]+$/u.test(name) || name === "." || name === "..") return;
+  for (const root of [join(cwd, ".claude"), process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")]) {
+    const path = join(root, "skills", name, "SKILL.md");
+    const source = await readFile(path, "utf8").catch(() => undefined);
+    if (source === undefined) continue;
+    const header = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(source)?.[1] ?? "";
+    return {
+      path,
+      userInvocable: !/^user-invocable:[ \t]*["']?false["']?[ \t]*(?:#.*)?\r?$/imu.test(header),
+      userInvocationOnly: /^disable-model-invocation:[ \t]*["']?true["']?[ \t]*(?:#.*)?\r?$/imu.test(header),
+    };
   }
 }
 
@@ -107,7 +117,18 @@ export async function probe(sdk, signal) {
       await untilAbort(controller.signal);
     })(), controller, { persistSession: false, tools: [], permissionMode: "dontAsk" });
     const result = await query.runtime.initializationResult();
-    return result.models ?? [];
+    const refreshed = await query.runtime.reloadSkills?.().catch(() => undefined);
+    const commands = result.commands ?? [];
+    const skills = await Promise.all((refreshed?.skills ?? commands).map(async (entry) => {
+      const metadata = await skillMetadata(sdk.cwd, entry.name);
+      if (metadata || refreshed?.skills) return { ...entry, ...metadata };
+    }));
+    const hidden = new Set(skills.filter((skill) => skill?.userInvocable === false).map((skill) => skill.name));
+    return {
+      models: result.models ?? [],
+      commands: commands.filter((command) => !hidden.has(command.name)),
+      skills: skills.filter((skill) => skill && !hidden.has(skill.name)),
+    };
   } finally {
     signal.removeEventListener("abort", abort);
     if (query) await query.close();
@@ -126,7 +147,7 @@ export function openQuery(sdk, prompt, controller, options) {
       cwd: sdk.cwd,
       abortController: controller,
       pathToClaudeCodeExecutable: sdk.cli,
-      settingSources: [],
+      settingSources: ["user", "project", "local"],
       strictMcpConfig: true,
       mcpServers: {},
       env,

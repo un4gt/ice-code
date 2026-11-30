@@ -115,6 +115,14 @@ pub(crate) fn item(entry: &Value, started: bool) -> Option<Activity> {
         _ => ActivityStatus::Completed,
     };
     Some(Activity {
+        read_paths: entry["commandActions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|action| action["type"] == "read")
+            .filter_map(|action| action["path"].as_str().or_else(|| action["name"].as_str()))
+            .map(str::to_owned)
+            .collect(),
         id: entry["id"].as_str()?.to_owned(),
         kind,
         title: limit(&title, 512),

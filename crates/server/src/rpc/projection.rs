@@ -1,7 +1,10 @@
 //! Translate local workspace state to the pinned React client's V2 contract.
 
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{Project, SecretDelivery, SecretStatus, Thread, Workspace};
+use t3coder_core::orchestration::{
+    Activity, ActivityKind, ActivityStatus, Attachment, Project, SecretDelivery, SecretStatus,
+    Thread, TimelineEntry, Workspace,
+};
 
 use crate::{
     local::{ProviderCatalog, ProviderCatalogs},
@@ -17,9 +20,27 @@ fn provider(catalog: &ProviderCatalog) -> Value {
         .models
         .iter()
         .map(|model| {
+            let mut descriptors = Vec::new();
+            if !model.reasoning_efforts.is_empty() {
+                let options = model.reasoning_efforts.iter().map(|effort| json!({"id":effort, "label":effort})).collect::<Vec<_>>();
+                let mut descriptor = json!({"id":"reasoningEffort","type":"select","label":"Reasoning","options":options});
+                if let Some(effort) = &model.default_reasoning_effort { descriptor["currentValue"] = json!(effort); }
+                descriptors.push(descriptor);
+            }
+            if model.supports_fast && catalog.driver == crate::local::ProviderDriver::Claude {
+                descriptors.push(json!({"id":"fastMode","type":"boolean","label":"Fast Mode"}));
+            } else if model.supports_fast {
+                descriptors.push(json!({"id":"serviceTier","label":"Service Tier","type":"select","options":[{"id":"default","label":"Standard"},{"id":"fast","label":"Fast"}]}));
+            }
+            let custom = catalog.custom_models.iter().find(|custom| custom.slug() == model.slug);
+            let capabilities = match custom {
+                Some(t3coder_core::provider::CustomModel::Named {capabilities: Some(value), ..}) => value.clone(),
+                _ if descriptors.is_empty() => Value::Null,
+                _ => json!({"optionDescriptors": descriptors}),
+            };
             json!({
                 "slug": model.slug, "name": model.name, "isDefault": model.is_default,
-                "isCustom": false, "capabilities": null,
+                "isCustom": custom.is_some(), "capabilities": capabilities,
             })
         })
         .collect();
@@ -27,22 +48,32 @@ fn provider(catalog: &ProviderCatalog) -> Value {
         "instanceId": catalog.instance_id,
         "driver": catalog.driver.driver_kind(),
         "displayName": catalog.display_name,
-        "enabled": catalog.enabled,
+        "enabled": catalog.enabled_in_any_project(),
         "installed": catalog.installed,
-        "version": null,
-        "status": if !catalog.enabled { "disabled" } else if catalog.available {
+        "version": catalog.runtime.version,
+        "resolvedPath": catalog.runtime.resolved_path,
+        "discoverySource": catalog.runtime.discovery_source,
+        "status": if !catalog.enabled_in_any_project() { "disabled" } else if catalog.available {
             "ready"
         } else if catalog.error.is_some() { "error" } else { "warning" },
-        "auth": { "status": if catalog.available { "authenticated" } else { "unknown" } },
+        "auth": { "status": catalog.runtime.auth },
         "availability": if catalog.available { "available" } else { "unavailable" },
         "checkedAt": catalog.checked_at,
         "models": models,
-        "slashCommands": [],
-        "skills": [],
+        "slashCommands": catalog.runtime.inventory.slash_commands,
+        "skills": catalog.runtime.inventory.skills,
         "supportedRuntimeModes": catalog.driver.permissions(),
         "showInteractionModeToggle": false,
         "supportsTextGeneration": false,
     });
+    if let Some(limits) = &catalog.runtime.usage_limits {
+        provider["usageLimits"] = json!(limits);
+        if let Some(commands) = provider["slashCommands"].as_array_mut() {
+            commands.push(
+                json!({"name":"usage-limits","description":"Show this provider’s usage limits"}),
+            );
+        }
+    }
     if let Some(error) = &catalog.error {
         provider["message"] = json!(error);
         provider["unavailableReason"] = json!(error);
@@ -66,7 +97,11 @@ fn thread_header(thread: &Thread) -> Value {
     let interaction = options
         .map(|options| options.interaction_mode)
         .unwrap_or_default();
-    let parent = thread.metadata.parent_thread.as_deref();
+    let parent = thread
+        .side_chat
+        .as_ref()
+        .map(|s| s.parent_id.as_str())
+        .or(thread.metadata.parent_thread.as_deref());
     json!({
         "createdBy": if thread.metadata.created_by_agent { "agent" } else { "user" },
         "creationSource": if thread.metadata.created_by_agent { "mcp" } else { "web" },
@@ -75,10 +110,11 @@ fn thread_header(thread: &Thread) -> Value {
         "runtimeMode": runtime, "interactionMode": interaction,
         "branch": thread.branch, "worktreePath": thread.metadata.worktree_path,
         "lineage": { "parentThreadId": parent, "relationshipToParent": parent.map(|_| if thread.metadata.delegated_task.is_some() {"subagent"} else {"fork"}),
-            "rootThreadId": parent.unwrap_or(&thread.id) },
-        "activeProviderThreadId": null, "forkedFrom": null, "createdAt": thread.created_at,
+            "rootThreadId": parent.unwrap_or(&thread.id), "sideChat":thread.is_side_chat() },
+        "activeProviderThreadId": thread.native_id, "forkedFrom": null, "createdAt": thread.created_at,
         "updatedAt": thread.updated_at, "archivedAt": thread.metadata.archived_at, "settledOverride": null,
         "titleRegeneration":thread.metadata.title_regeneration,
+        "lastTitleRegeneration":thread.metadata.last_title_regeneration,
         "settledAt": thread.metadata.settled_at, "lastVisitedAt": null, "deletedAt": null,
     })
 }
@@ -95,10 +131,28 @@ fn thread_shell(thread: &Thread) -> Value {
             json!({"id": run.message_id, "role": "user", "text": run.prompt, "updatedAt": run.requested_at})
         }
     });
+    let latest_steer = run.and_then(|r| r.steering.last());
+    let latest = match latest_steer {
+        Some(m)
+            if latest
+                .as_ref()
+                .and_then(|v| v["updatedAt"].as_str())
+                .is_none_or(|t| t <= m.created_at.as_str()) =>
+        {
+            Some(json!({"id":m.id,"role":"user","text":m.text,"updatedAt":m.created_at}))
+        }
+        _ => latest,
+    };
     let items = thread
         .runs
         .iter()
-        .map(|run| run.replies.len() + run.secret_requests.len() + 1)
+        .map(|run| {
+            run.replies.len()
+                + run.activities.len()
+                + run.steering.len()
+                + run.secret_requests.len()
+                + 1
+        })
         .sum::<usize>();
     shell.as_object_mut().expect("thread header object").extend(
         json!({
@@ -110,7 +164,7 @@ fn thread_shell(thread: &Thread) -> Value {
             "status": status, "activityRunStatus": active.map(|run| run.status),
             "lastError": run.and_then(|run| run.error.as_ref()),
             "pendingRuntimeRequest": null, "hasActionableProposedPlan": false,
-            "latestVisibleMessage": latest, "latestUserMessageAt": run.map(|run| &run.requested_at),
+            "latestVisibleMessage": latest, "latestUserMessageAt": latest_steer.map(|m| &m.created_at).or_else(||run.map(|r|&r.requested_at)),
             "itemCount": items, "visibleItemCount": items,
         })
         .as_object()
@@ -125,7 +179,7 @@ pub(super) fn shell(workspace: &Workspace) -> Value {
     let (threads, archived): (Vec<_>, Vec<_>) = workspace
         .threads
         .values()
-        .filter(|thread| !thread.is_side_chat())
+        .filter(|t| !t.is_side_chat() || !t.id.starts_with("side-chat-"))
         .partition(|thread| thread.metadata.archived_at.is_none());
     json!({
         "schemaVersion": 1, "snapshotSequence": workspace.sequence,
@@ -139,32 +193,48 @@ pub(super) fn thread_projection(thread: &Thread) -> Value {
     let mut turns = Vec::new();
     let mut visible = Vec::new();
     let mut messages = Vec::new();
-    for (index, run) in thread.runs.iter().enumerate() {
+    let history = thread.runs.iter().map(|run| (run, None));
+    let queue = thread
+        .queued
+        .iter()
+        .enumerate()
+        .map(|(i, q)| (&q.run, Some(i + 1)));
+    for (index, (run, queue_position)) in history.chain(queue).enumerate() {
         runs.push(json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
-            "providerInstanceId": run.model.instance_id, "modelSelection": run.model,
-            "providerThreadId": null, "userMessageId": run.message_id,
-            "rootNodeId": null, "activeAttemptId": null, "status": run.status,
+            "providerInstanceId": run.model.instance_id,
+            "modelSelection": t3coder_core::provider::model_config(&run.model,&run.options),
+            "runtimeMode":run.options.permissions, "interactionMode":run.options.interaction_mode, "error":run.error,
+            "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id, "userMessageId": run.message_id,
+            "rootNodeId": null, "activeAttemptId": null, "status": if queue_position.is_some() {json!("queued")} else {json!(run.status)},
+            "queuePosition":queue_position, "queueHeld":thread.metadata.queue_held,
             "requestedAt": run.requested_at, "startedAt": run.started_at,
             "completedAt": run.completed_at, "checkpointId": null, "contextHandoffId": null,
         }));
-        let input = MessageView {
-            id: run.message_id.clone(),
-            text: &run.prompt,
-            created_at: &run.requested_at,
-            updated_at: &run.requested_at,
-            role: "user",
-            streaming: false,
-        };
-        let replies = run.replies.iter().map(|reply| MessageView {
-            id: reply.id.to_string(),
-            text: &reply.text,
-            created_at: &reply.created_at,
-            updated_at: &reply.updated_at,
-            role: "assistant",
-            streaming: run.status.is_active(),
-        });
-        for message in std::iter::once(input).chain(replies) {
+        for entry in run.timeline() {
+            let (message, intent, attachments) = match entry {
+                TimelineEntry::Prompt => (MessageView { id: run.message_id.clone(), text: &run.prompt,
+                    created_at:&run.requested_at, updated_at:&run.requested_at, role:"user", streaming:false },
+                    if queue_position.is_some() { "queued_turn" } else { "turn_start" }, run.attachments.as_slice()),
+                TimelineEntry::Steer(m) => (MessageView {id:m.id.clone(), text:&m.text, created_at:&m.created_at,
+                    updated_at:&m.created_at, role:"user", streaming:false}, "steer", m.attachments.as_slice()),
+                TimelineEntry::Reply(m) => (MessageView {id:m.id.to_string(), text:&m.text, created_at:&m.created_at,
+                    updated_at:&m.updated_at, role:"assistant", streaming:run.status.is_active() && run.items.last().is_some_and(|i| matches!(i,t3coder_core::orchestration::RunItem::Reply(id) if *id == m.id))}, "", &[][..]),
+                TimelineEntry::Activity(activity) => {
+                    let item_id = format!("{}:{}",run.id,activity.id);
+                    let mut item = activity_item(activity);
+                    let ordinal = turns.len();
+                    let base = json!({"id":item_id, "threadId":thread.id,"runId":run.id,"nodeId":null,"providerThreadId":run.provider_thread_id,
+                        "providerTurnId":run.provider_turn_id,"nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,
+                        "status":activity.status,"title":activity.title,"startedAt":run.started_at,"completedAt":run.completed_at,
+                        "updatedAt":run.completed_at.as_ref().unwrap_or(&thread.updated_at), "iceKind":activity.kind});
+                    item.as_object_mut().expect("activity object").extend(base.as_object().expect("turn fields").clone());
+                    visible.push(json!({"position":visible.len(),"visibility":"local","sourceThreadId":thread.id,"sourceItemId":item_id,"item":item}));
+                    turns.push(item);
+                    continue;
+                }
+            };
+            let attachments: Vec<_> = attachments.iter().map(attachment).collect();
             let id = &message.id;
             let is_user = message.role == "user";
             let actor = if is_user { "user" } else { "agent" };
@@ -173,7 +243,7 @@ pub(super) fn thread_projection(thread: &Thread) -> Value {
             let ordinal = turns.len();
             messages.push(json!({
                 "id": id, "threadId": thread.id, "runId": run.id, "nodeId": null,
-                "role": message.role, "text": message.text, "attachments": [],
+                "role": message.role, "text": message.text, "attachments": attachments,
                 "createdBy": actor, "creationSource": source, "streaming": message.streaming,
                 "createdAt": message.created_at, "updatedAt": message.updated_at,
             }));
@@ -183,23 +253,25 @@ pub(super) fn thread_projection(thread: &Thread) -> Value {
                 "parentItemId": null, "ordinal": ordinal,
                 "status": if message.streaming { "running" } else { "completed" },
                 "title": null, "type": if is_user { "user_message" } else { "assistant_message" },
-                "messageId": id, "text": message.text, "attachments": [],
+                "messageId": id, "text": message.text, "attachments": attachments,
                 "startedAt": message.created_at,
                 "completedAt": (!message.streaming).then_some(message.updated_at),
                 "updatedAt": message.updated_at,
             });
             if is_user {
-                item["inputIntent"] = json!("turn_start");
+                item["inputIntent"] = json!(intent);
                 item["createdBy"] = json!(actor);
                 item["creationSource"] = json!(source);
             } else {
                 item["streaming"] = json!(message.streaming);
             }
             turns.push(item.clone());
-            visible.push(json!({
-                "position": ordinal, "visibility": "local", "sourceThreadId": thread.id,
-                "sourceItemId": item_id, "item": item,
-            }));
+            if queue_position.is_none() {
+                visible.push(json!({
+                    "position": visible.len(), "visibility": "local", "sourceThreadId": thread.id,
+                    "sourceItemId": item_id, "item": item,
+                }));
+            }
         }
         for request in &run.secret_requests {
             let ordinal = turns.len();
@@ -249,4 +321,134 @@ struct MessageView<'a> {
     updated_at: &'a str,
     role: &'static str,
     streaming: bool,
+}
+
+fn attachment(file: &Attachment) -> Value {
+    json!({"id":file.id,"name":file.name,"type":file.kind,"sizeBytes":file.bytes,
+    "mimeType":file.mime_type.as_deref().unwrap_or_else(|| {
+        if file.kind == t3coder_core::orchestration::AttachmentKind::Image {
+            match std::path::Path::new(&file.name).extension().and_then(|e|e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+                "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", "gif" => "image/gif", _ => "image/png",
+            }
+        } else {"application/octet-stream"}
+    })})
+}
+
+fn activity_item(activity: &Activity) -> Value {
+    let mut item = match activity.kind {
+        ActivityKind::Reasoning => {
+            json!({"type":"reasoning","text":activity.detail.as_deref().unwrap_or(""),
+            "streaming":activity.status == ActivityStatus::Running})
+        }
+        ActivityKind::Command => json!({"type":"command_execution","input":activity.title}),
+        ActivityKind::Edit => {
+            json!({"type":"file_change","fileName":activity.detail.as_deref().and_then(|d| d.lines().next()).filter(|s| !s.is_empty()).unwrap_or(&activity.title)})
+        }
+        ActivityKind::Search if activity.title == "Search the web" => {
+            json!({"type":"web_search","patterns":activity.detail.iter().collect::<Vec<_>>()})
+        }
+        ActivityKind::Search if !activity.is_read() => {
+            json!({"type":"file_search","pattern":activity.detail.as_ref().unwrap_or(&activity.title)})
+        }
+        _ => {
+            json!({"type":"dynamic_tool","toolName":activity.title,"input":activity.read_paths.first().map(|p|json!({"path":p}))})
+        }
+    };
+    if activity.is_read() {
+        item["readPaths"] = json!(activity.read_paths);
+    }
+    if let Some((server, tool)) = activity.integration() {
+        item["toolName"] = json!(format!("mcp__{server}__{tool}"));
+        item["toolSource"] = json!({"kind":"integration","key":server,"name":server.chars().take(160).collect::<String>()});
+    }
+    if let Some(detail) = &activity.detail {
+        match item["type"].as_str() {
+            Some("command_execution" | "dynamic_tool") => item["output"] = json!(detail),
+            Some("file_change") => item["iceDetail"] = json!(detail),
+            _ => {}
+        }
+    }
+    item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use t3coder_core::orchestration::{ModelSelection, QueuedRun, Run, SteeredMessage};
+
+    #[test]
+    fn web_timeline_preserves_steering_tool_order_and_queue() -> std::io::Result<()> {
+        let mut ws = Workspace::default();
+        let model = ModelSelection {
+            instance_id: "codex".into(),
+            model: "fixture".into(),
+        };
+        ws.add_project("p".into(), std::env::temp_dir(), "Project".into(), None)?;
+        ws.open_thread("t".into(), "p".into(), "Thread".into(), model.clone())?;
+        let thread = ws.thread_mut("t")?;
+        let mut run = Run::new(
+            model.clone(),
+            Default::default(),
+            "first".into(),
+            "Original".into(),
+            vec![],
+        );
+        run.start();
+        run.record_activity(Activity {
+            id: "1".into(),
+            title: "cargo check".into(),
+            kind: ActivityKind::Command,
+            status: ActivityStatus::Completed,
+            read_paths: vec![],
+            detail: None,
+        });
+        run.record_steering(SteeredMessage {
+            id: "follow".into(),
+            text: "Inserted".into(),
+            created_at: run.requested_at.clone(),
+            attachments: vec![],
+        });
+        run.record_activity(Activity {
+            id: "2".into(),
+            title: "realontext/search".into(),
+            kind: ActivityKind::Tool,
+            status: ActivityStatus::Running,
+            read_paths: vec![],
+            detail: None,
+        });
+        run.update_reply("native".into(), "Reply", false);
+        thread.runs.push(run);
+        thread.queued.push(QueuedRun {
+            run: Run::new(
+                model,
+                Default::default(),
+                "queued".into(),
+                "Later".into(),
+                vec![],
+            ),
+            fresh_context: false,
+        });
+        let projection = thread_projection(thread);
+        let items = projection["visibleTurnItems"].as_array().expect("timeline");
+        let types: Vec<_> = items.iter().map(|v| v["item"]["type"].as_str()).collect();
+        assert_eq!(
+            types,
+            [
+                "user_message",
+                "command_execution",
+                "user_message",
+                "dynamic_tool",
+                "assistant_message"
+            ]
+            .map(Some)
+        );
+        assert_eq!(items[2]["item"]["inputIntent"], "steer");
+        assert_eq!(items[3]["item"]["toolSource"]["name"], "realontext");
+        assert_eq!(items[3]["item"]["status"], "running");
+        assert_eq!(projection["runs"][1]["status"], "queued");
+        assert_eq!(projection["runs"][1]["queuePosition"], 1);
+        assert_eq!(projection["turnItems"][5]["inputIntent"], "queued_turn");
+        assert_eq!(projection["messages"][3]["text"], "Later");
+        Ok(())
+    }
 }

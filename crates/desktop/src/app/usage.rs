@@ -1,4 +1,8 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::{Arc, Mutex},
+};
 
 use iced::{
     Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector, border,
@@ -12,17 +16,22 @@ use shadcn_iced::{
     primitive::{Layer, layer::Animation, listbox},
     scroll_area::scroll_area,
 };
+use t3coder_core::config::ConfigFile;
+use t3coder_server::{
+    local::Session,
+    usage::{PriceTable, Snapshot},
+};
 use time::OffsetDateTime;
 
 use super::{
+    backend,
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
     workbench,
 };
 
 mod controls;
-mod limits;
-mod mock;
+mod data;
 mod overview;
 mod prices;
 
@@ -31,7 +40,7 @@ mod tests;
 
 use self::{
     controls::{divider, dropdown, provider_mark, segmented, text_medium},
-    mock::{Environment, Model, Provider, Report},
+    data::{Environment, Environments, Model, Provider, Query, ReportCache, Reports},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -73,20 +82,19 @@ impl Period {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Metric {
+    #[default]
+    #[serde(alias = "limits")]
     Cost,
     Tokens,
-    #[default]
-    Limits,
 }
 
 impl Metric {
-    const ALL: [Self; 3] = [Self::Cost, Self::Tokens, Self::Limits];
+    const ALL: [Self; 2] = [Self::Cost, Self::Tokens];
 
     fn label(self) -> &'static str {
         match self {
             Self::Cost => "Cost",
             Self::Tokens => "Tokens",
-            Self::Limits => "Limits",
         }
     }
 }
@@ -119,24 +127,36 @@ pub(super) enum Message {
     Provider(Option<Provider>),
     Model(Model),
     CloseModel,
-    OpenPrices(Option<&'static str>),
+    OpenPrices(Option<String>),
     Prices(prices::Message),
-    Limits(limits::Message),
     Refresh,
-    Refreshed,
+    Cached(u64, Result<(Snapshot, Arc<PriceTable>), String>),
+    Refreshed(u64, Result<Snapshot, String>),
+    Rates(Environment, Result<Arc<PriceTable>, String>),
+    Calculated(u64, Result<Arc<Reports>, String>),
 }
 
 pub(super) struct Usage {
     open: bool,
     preferences: Preferences,
+    available: Environments,
     environments: BTreeSet<Environment>,
+    snapshots: BTreeMap<Environment, Snapshot>,
+    rate_tables: BTreeMap<Environment, Arc<PriceTable>>,
     filter: Option<Filter>,
     by_time: bool,
     model: Option<Model>,
     prices: prices::Prices,
-    limits: limits::Limits,
     now: OffsetDateTime,
+    include_other_providers: bool,
+    source_revision: u64,
     refreshing: bool,
+    report: Arc<Reports>,
+    report_cache: Arc<Mutex<ReportCache>>,
+    revision: u64,
+    calculating: bool,
+    error: Option<String>,
+    price_error: Option<String>,
 }
 
 impl Default for Usage {
@@ -144,14 +164,24 @@ impl Default for Usage {
         Self {
             open: false,
             preferences: Preferences::default(),
-            environments: Environment::ALL.into(),
+            available: Environments::new(),
+            environments: BTreeSet::new(),
+            snapshots: BTreeMap::new(),
+            rate_tables: BTreeMap::new(),
             filter: None,
             by_time: false,
             model: None,
             prices: prices::Prices::default(),
-            limits: limits::Limits::default(),
             now: local_now(),
+            include_other_providers: false,
+            source_revision: 0,
             refreshing: false,
+            report: Arc::default(),
+            report_cache: Arc::default(),
+            revision: 0,
+            calculating: false,
+            error: None,
+            price_error: None,
         }
     }
 }
@@ -159,6 +189,10 @@ impl Default for Usage {
 impl Usage {
     pub(super) fn restore(&mut self, preferences: Preferences) {
         self.preferences = preferences;
+    }
+
+    pub(super) fn restore_prices(&mut self, config: ConfigFile) {
+        self.prices.restore(config);
     }
 
     pub(super) fn preferences(&self) -> &Preferences {
@@ -169,54 +203,148 @@ impl Usage {
         self.open
     }
 
-    pub(super) fn show(&mut self) {
+    pub(super) fn show(&mut self, session: Option<&Session>) -> Task<Message> {
         if self.open {
-            return;
+            return Task::none();
         }
         self.open = true;
-        self.environments = Environment::ALL.into();
+        self.environments = self.available.keys().copied().collect();
         self.by_time = false;
         self.now = local_now();
+        self.reload_sources(session)
+    }
+
+    pub(super) fn sync_source_scope(
+        &mut self,
+        include_other: bool,
+        session: Option<&Session>,
+    ) -> Task<Message> {
+        if include_other == self.include_other_providers {
+            return Task::none();
+        }
+        self.include_other_providers = include_other;
+        self.reload_sources(session)
+    }
+
+    pub(super) fn reload_sources(&mut self, session: Option<&Session>) -> Task<Message> {
+        self.source_revision = self.source_revision.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+        self.refreshing = false;
+        self.snapshots.clear();
+        self.report = Arc::default();
+        self.model = None;
+        if self.open {
+            self.refresh(session)
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn refresh(&mut self, session: Option<&Session>) -> Task<Message> {
+        let Some(session) = session.cloned() else {
+            return Task::none();
+        };
+        let identity = session.environment();
+        let id = identity.id;
+        if self.available.insert(id, identity.name.clone()).is_none() {
+            self.environments.insert(id);
+        }
+        if self.refreshing {
+            return Task::none();
+        }
+        self.refreshing = true;
+        self.error = None;
+        let revision = self.source_revision;
+        let cached = session.clone();
+        let scanning = session.clone();
+        let scan = Task::perform(
+            backend::blocking(move || scanning.usage(true)),
+            move |result| Message::Refreshed(revision, result),
+        );
+        let history = if self.snapshots.contains_key(&id) {
+            scan
+        } else {
+            Task::perform(
+                backend::blocking(move || Ok((cached.usage(false)?, cached.cached_usage_prices()))),
+                move |result| Message::Cached(revision, result),
+            )
+            .chain(scan)
+        };
+        let rates = Task::perform(
+            async move {
+                session
+                    .refresh_usage_prices()
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+            move |result| Message::Rates(id, result),
+        );
+        Task::batch([history, rates])
+    }
+
+    fn recalculate(&mut self) -> Task<Message> {
+        self.revision = self.revision.wrapping_add(1);
+        if self.calculating {
+            return Task::none();
+        }
+        self.calculate()
+    }
+
+    fn calculate(&mut self) -> Task<Message> {
+        self.calculating = true;
+        let revision = self.revision;
+        let query = Query {
+            period: self.preferences.period,
+            now: self.now,
+            environments: self.environments.clone(),
+            hidden: self.preferences.hidden_providers.clone(),
+            model: self.model.clone(),
+        };
+        let snapshots = self.snapshots.clone();
+        let rates = self.rate_tables.clone();
+        let prices = self.prices.overrides();
+        let cache = Arc::clone(&self.report_cache);
+        Task::perform(
+            backend::blocking(move || {
+                let mut cache = cache
+                    .lock()
+                    .map_err(|_| io::Error::other("Usage report cache is unavailable"))?;
+                Ok(Arc::new(cache.build(&query, &snapshots, &rates, &prices)))
+            }),
+            move |result| Message::Calculated(revision, result),
+        )
     }
 
     pub(super) fn shortcut(&self, shortcut: Shortcut) -> Option<Message> {
-        if self.filter.is_some()
-            || self.model.is_some()
-            || self.prices.is_open()
-            || self.limits.is_open()
-        {
+        if self.filter.is_some() || self.model.is_some() || self.prices.is_open() {
             return None;
         }
         match shortcut {
             Shortcut::UsageMetric(metric) => Some(Message::Metric(metric)),
-            Shortcut::UsagePeriod(period) if self.preferences.metric != Metric::Limits => {
-                Some(Message::Period(period))
-            }
+            Shortcut::UsagePeriod(period) => Some(Message::Period(period)),
             Shortcut::Usage | Shortcut::Escape => Some(Message::Close),
             _ => None,
         }
     }
 
-    pub(super) fn update(&mut self, message: Message) -> Task<Message> {
+    pub(super) fn update(&mut self, message: Message, session: Option<&Session>) -> Task<Message> {
         match message {
             Message::Close => {
                 self.open = false;
                 self.filter = None;
                 self.model = None;
                 self.prices.close();
-                self.limits.close();
             }
             Message::Metric(metric) => {
                 self.preferences.metric = metric;
                 self.filter = None;
                 self.model = None;
-                self.limits.close();
             }
-            Message::Period(period) if self.preferences.metric != Metric::Limits => {
+            Message::Period(period) => {
                 self.preferences.period = period;
                 self.filter = None;
+                return self.recalculate();
             }
-            Message::Period(_) => {}
             Message::TimeBreakdown(by_time) => self.by_time = by_time,
             Message::OpenFilter(filter) => {
                 self.filter = if self.filter == Some(filter) {
@@ -231,8 +359,12 @@ impl Usage {
                 }
             }
             Message::Environment(environment) => {
-                controls::toggle(&mut self.environments, environment, Environment::ALL);
-                self.limits.close();
+                controls::toggle(
+                    &mut self.environments,
+                    environment,
+                    self.available.keys().copied(),
+                );
+                return self.recalculate();
             }
             Message::Provider(provider) => {
                 let hidden = &mut self.preferences.hidden_providers;
@@ -240,33 +372,84 @@ impl Usage {
                     if !hidden.remove(&provider) {
                         hidden.insert(provider);
                     }
-                } else if hidden.is_empty() {
-                    *hidden = Provider::ALL.into();
+                } else if Provider::READERS
+                    .iter()
+                    .all(|provider| !hidden.contains(provider))
+                {
+                    hidden.extend(Provider::READERS);
                 } else {
-                    hidden.clear();
+                    for provider in Provider::READERS {
+                        hidden.remove(&provider);
+                    }
                 }
-                self.limits.close();
+                return self.recalculate();
             }
-            Message::Model(model) => self.model = Some(model),
+            Message::Model(model) => {
+                self.model = Some(model);
+                return self.recalculate();
+            }
             Message::CloseModel => self.model = None,
             Message::OpenPrices(model) => {
                 self.filter = None;
                 self.model = None;
-                self.prices.open(self.environments.clone(), model);
-            }
-            Message::Prices(message) => self.prices.update(message),
-            Message::Limits(message) => self.limits.update(message),
-            Message::Refresh if !self.refreshing => {
-                self.refreshing = true;
-                return Task::perform(
-                    async { tokio::time::sleep(std::time::Duration::from_millis(350)).await },
-                    |()| Message::Refreshed,
+                self.prices.open(
+                    self.available.clone(),
+                    self.environments.clone(),
+                    model.as_deref(),
                 );
             }
-            Message::Refresh => {}
-            Message::Refreshed => {
+            Message::Prices(message) => {
+                let saved = matches!(message, prices::Message::Save);
+                self.prices.update(message);
+                if saved {
+                    return self.recalculate();
+                }
+            }
+            Message::Refresh => return self.refresh(session),
+            Message::Cached(revision, Ok((snapshot, prices)))
+                if revision == self.source_revision =>
+            {
+                let id = snapshot.environment.id;
+                self.rate_tables.entry(id).or_insert(prices);
+                self.snapshots.insert(id, snapshot);
+                return self.recalculate();
+            }
+            Message::Refreshed(revision, result) if revision == self.source_revision => {
                 self.now = local_now();
                 self.refreshing = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.snapshots.insert(snapshot.environment.id, snapshot);
+                        return self.recalculate();
+                    }
+                    Err(error) => self.error = Some(format!("Could not refresh usage: {error}")),
+                }
+            }
+            Message::Cached(..) | Message::Refreshed(..) => {}
+            Message::Rates(id, result) => {
+                self.price_error = result
+                    .as_ref()
+                    .err()
+                    .map(|_| "Automatic model prices are temporarily unavailable.".to_owned());
+                if let Ok(prices) = result
+                    && self
+                        .rate_tables
+                        .get(&id)
+                        .is_none_or(|previous| !Arc::ptr_eq(previous, &prices))
+                {
+                    self.rate_tables.insert(id, prices);
+                    return self.recalculate();
+                }
+            }
+            Message::Calculated(revision, result) => {
+                self.calculating = false;
+                if revision != self.revision {
+                    return self.calculate();
+                }
+                match result {
+                    Ok(report) => self.report = report,
+                    Err(error) => self.error = Some(format!("Could not group usage: {error}")),
+                }
             }
         }
         Task::none()
@@ -298,39 +481,23 @@ impl Usage {
     }
 
     fn view(&self, width: f32, wide: bool, cs: Colors) -> Element<'_, Message> {
-        let Preferences {
-            metric,
-            period,
-            hidden_providers,
-        } = &self.preferences;
-        let (metric, period) = (*metric, *period);
-        let limits = metric == Metric::Limits;
+        let metric = self.preferences.metric;
+        let period = self.preferences.period;
         let (body, model): (Element<'_, Message>, Option<Element<'_, Message>>) =
             if self.environments.is_empty() {
-                let message = if limits {
-                    "Select an environment to see limits."
+                let message = if self.available.is_empty() {
+                    "Waiting for an environment."
                 } else {
                     "Select an environment to see usage."
                 };
                 (text(message).size(14).color(cs.muted).into(), None)
-            } else if limits {
-                (
-                    self.limits
-                        .view(&self.environments, hidden_providers, width, cs),
-                    None,
-                )
             } else {
-                let report =
-                    Report::new(period, self.now, &self.environments, hidden_providers, None);
-                let details = self.model.and_then(|model| {
-                    let amounts = *report.models.get(&model)?;
-                    let single = Report::new(
-                        period,
-                        self.now,
-                        &self.environments,
-                        hidden_providers,
-                        Some(model),
-                    );
+                let report = &self.report.all;
+                let details = self.report.model.as_ref().and_then(|(model, single)| {
+                    if self.model.as_ref() != Some(model) {
+                        return None;
+                    }
+                    let amounts = *report.models.get(model)?;
                     Some(overview::model_details(
                         model,
                         amounts,
@@ -341,10 +508,34 @@ impl Usage {
                         cs,
                     ))
                 });
-                (
-                    overview::view(report, self.by_time, metric, period, wide, cs),
-                    details,
-                )
+                let mut content = column![].spacing(14);
+                for warning in self.error.iter().chain(&self.price_error).chain(
+                    self.environments
+                        .iter()
+                        .filter_map(|id| self.snapshots.get(id))
+                        .flat_map(|snapshot| snapshot.warnings.iter()),
+                ) {
+                    content = content.push(text(warning.clone()).size(13).color(cs.muted));
+                }
+                if report.models.is_empty() && (self.refreshing || self.calculating) {
+                    content = content.push(text("Loading usage history…").size(14).color(cs.muted));
+                } else if report.models.is_empty() {
+                    content = content.push(
+                        text("No usage in the selected range.")
+                            .size(14)
+                            .color(cs.muted),
+                    );
+                } else {
+                    content = content.push(overview::view(
+                        report,
+                        self.by_time,
+                        metric,
+                        period,
+                        wide,
+                        cs,
+                    ));
+                }
+                (content.into(), details)
             };
         let body = container(body)
             .padding(Padding {
@@ -403,14 +594,15 @@ impl Usage {
             text_medium("Usage", 14),
             slash(),
             dropdown(
-                controls::environment_label(&self.environments),
+                controls::environment_label(&self.environments, &self.available),
                 self.filter == Some(Filter::Environments),
                 Message::OpenFilter(Filter::Environments),
                 Message::DismissFilter(Filter::Environments),
                 menu::panel_with(
                     controls::environment_menu(
                         &self.environments,
-                        metric != Metric::Limits,
+                        &self.available,
+                        Some(if self.refreshing { "Scanning" } else { "Ready" }),
                         Message::Environment,
                         cs
                     )
@@ -447,24 +639,22 @@ impl Usage {
         .spacing(7)
         .align_y(Center);
         let compact = width < 956.0;
-        let periods = (metric != Metric::Limits).then(|| {
-            if compact {
-                self.options(
-                    Filter::Period,
-                    Period::ALL.map(|item| (item, item.label())),
-                    period,
-                    Message::Period,
-                    cs,
-                )
-            } else {
-                segmented(
-                    Period::ALL.map(|item| (item, item.label())),
-                    period,
-                    Message::Period,
-                    cs,
-                )
-            }
-        });
+        let periods = if compact {
+            self.options(
+                Filter::Period,
+                Period::ALL.map(|item| (item, item.label())),
+                period,
+                Message::Period,
+                cs,
+            )
+        } else {
+            segmented(
+                Period::ALL.map(|item| (item, item.label())),
+                period,
+                Message::Period,
+                cs,
+            )
+        };
         let metrics = if compact {
             self.options(
                 Filter::Metric,
@@ -481,22 +671,18 @@ impl Usage {
                 cs,
             )
         };
-        let refresh_label = if metric == Metric::Limits {
-            "Refresh limits"
-        } else {
-            "Refresh usage"
-        };
         row![
             breadcrumb,
             Space::new().width(Fill),
-            text("Sample data").size(11).color(cs.muted),
+            (self.refreshing || self.calculating)
+                .then(|| text("Updating…").size(11).color(cs.muted)),
             periods,
             metrics,
             style::icon_button(
                 lucide::REFRESH_CW,
-                refresh_label,
+                "Refresh usage",
                 ButtonStyle::Quiet,
-                (!self.refreshing).then_some(Message::Refresh)
+                (!self.refreshing && !self.available.is_empty()).then_some(Message::Refresh)
             ),
             style::icon_button(
                 lucide::X,
@@ -542,14 +728,14 @@ impl Usage {
     }
 
     fn provider_label(&self) -> String {
-        let visible: Vec<_> = Provider::ALL
+        let visible: Vec<_> = Provider::READERS
             .into_iter()
             .filter(|provider| !self.preferences.hidden_providers.contains(provider))
             .collect();
         match visible.as_slice() {
             [] => "No providers".to_owned(),
             [provider] => provider.label().to_owned(),
-            providers if providers.len() == Provider::ALL.len() => "All providers".to_owned(),
+            providers if providers.len() == Provider::READERS.len() => "All providers".to_owned(),
             providers => format!("{} providers", providers.len()),
         }
     }
@@ -562,14 +748,16 @@ impl Usage {
             .item(
                 controls::checked_row(
                     controls::filter_label("All providers"),
-                    hidden.is_empty(),
+                    Provider::READERS
+                        .iter()
+                        .all(|provider| !hidden.contains(provider)),
                     None,
                 ),
                 Some(Message::Provider(None)),
             )
             .text_value("All providers")
             .push(menu::separator());
-        for provider in Provider::ALL {
+        for provider in Provider::READERS {
             let content = row![
                 provider_mark(provider, 14, cs),
                 controls::filter_label(provider.label())

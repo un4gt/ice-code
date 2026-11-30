@@ -117,15 +117,43 @@ impl<'a> Context<'a> {
         let context = Self {
             catalogs: catalogs?,
             thread,
-            favorites,
+            favorites: defaults
+                .environment
+                .favorites
+                .as_deref()
+                .unwrap_or(favorites),
             defaults,
         };
         context.providers().next().is_some().then_some(context)
     }
 
+    fn visible(self, catalog: &ProviderCatalog, slug: &str) -> bool {
+        self.defaults
+            .environment
+            .provider_model_preferences
+            .as_ref()
+            .and_then(|prefs| prefs.get(&catalog.instance_id))
+            .is_none_or(|prefs| prefs.visible(catalog, slug))
+    }
+
+    fn current_or_visible(self, catalog: &ProviderCatalog, slug: &str) -> bool {
+        self.visible(catalog, slug)
+            || self.thread.is_some_and(|thread| {
+                thread.model.instance_id == catalog.instance_id && thread.model.model == slug
+            })
+    }
+
     fn permits(self, catalog: &ProviderCatalog) -> bool {
         catalog.available
-            && !catalog.models.is_empty()
+            && catalog.enabled_for(
+                self.thread
+                    .map(|thread| thread.project_id.as_str())
+                    .or(self.defaults.project.map(|project| project.id.as_str())),
+            )
+            && catalog
+                .models
+                .iter()
+                .any(|model| self.current_or_visible(catalog, &model.slug))
             && self.thread.is_none_or(|thread| {
                 (thread.native_id.is_none() && !super::is_running(Some(thread)))
                     || thread.model.instance_id == catalog.instance_id
@@ -146,10 +174,9 @@ impl<'a> Context<'a> {
 
     fn find_model(self, choice: &ModelSelection) -> Option<Model<'a>> {
         let catalog = self.provider(&choice.instance_id)?;
-        let entry = catalog
-            .models
-            .iter()
-            .find(|entry| entry.slug == choice.model)?;
+        let entry = catalog.models.iter().find(|entry| {
+            entry.slug == choice.model && self.current_or_visible(catalog, &entry.slug)
+        })?;
         Some(Model { catalog, entry })
     }
 
@@ -190,8 +217,13 @@ impl Selection {
         let entry = catalog
             .models
             .iter()
-            .find(|model| model.is_default)
-            .or_else(|| catalog.models.first())?;
+            .find(|model| model.is_default && context.visible(catalog, &model.slug))
+            .or_else(|| {
+                catalog
+                    .models
+                    .iter()
+                    .find(|model| context.visible(catalog, &model.slug))
+            })?;
         Some(Model { catalog, entry })
     }
 
@@ -467,10 +499,22 @@ impl ModelPicker {
                     || active.is_some_and(|active| active.instance_id == catalog.instance_id)
             })
             .flat_map(|catalog| {
-                catalog
+                let mut models: Vec<_> = catalog
                     .models
                     .iter()
-                    .map(move |entry| Model { catalog, entry })
+                    .filter(|entry| context.visible(catalog, &entry.slug))
+                    .map(|entry| Model { catalog, entry })
+                    .collect();
+                if let Some(prefs) = context
+                    .defaults
+                    .environment
+                    .provider_model_preferences
+                    .as_ref()
+                    .and_then(|prefs| prefs.get(&catalog.instance_id))
+                {
+                    models.sort_by_key(|model| prefs.position(&model.entry.slug));
+                }
+                models
             })
             .filter(|model| !self.favorites || context.is_favorite(*model))
             .filter(|model| {

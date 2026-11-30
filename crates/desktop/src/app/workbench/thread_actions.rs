@@ -97,21 +97,26 @@ impl ThreadActions {
 
     pub(super) fn regenerate(
         &mut self,
-        session: &Session,
+        backend: &backend::Backend,
         thread_id: String,
         title_model: Option<String>,
     ) -> Task<Message> {
         if !self.regenerating.insert(thread_id.clone()) {
             return Task::none();
         }
-        let session = session.clone();
+        let session = backend.session.clone();
+        let remote = backend.remote.clone();
         let target = thread_id.clone();
         Task::perform(
             async move {
-                session
-                    .regenerate_thread_title(&target, title_model)
-                    .await
-                    .map_err(|error| error.to_string())
+                match (remote, session) {
+                    (Some(remote), _) => remote.regenerate_title(target).await,
+                    (_, Some(session)) => {
+                        session.regenerate_thread_title(&target, title_model).await
+                    }
+                    _ => Err(std::io::Error::other("Workspace disconnected")),
+                }
+                .map_err(|error| error.to_string())
             },
             move |result| Message::TitleFinished { thread_id, result },
         )

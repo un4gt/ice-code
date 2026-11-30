@@ -162,7 +162,14 @@ impl Projection {
             _ => return,
         };
         let previous = self.activities.get(&id);
-        let item = tool(id.clone(), data["name"].as_str(), previous, status, detail);
+        let item = tool(
+            id.clone(),
+            data["name"].as_str(),
+            &data["input"],
+            previous,
+            status,
+            detail,
+        );
         self.activity(turn, item, out);
     }
 
@@ -203,6 +210,7 @@ impl Projection {
         let item = tool(
             id.clone(),
             part["name"].as_str(),
+            &state["input"],
             self.activities.get(&id),
             status,
             detail,
@@ -215,6 +223,9 @@ impl Projection {
             if previous.status != ActivityStatus::Running && item.status == ActivityStatus::Running
             {
                 return;
+            }
+            if item.read_paths.is_empty() {
+                item.read_paths.clone_from(&previous.read_paths);
             }
             if item.detail.is_none() {
                 item.detail.clone_from(&previous.detail);
@@ -292,6 +303,7 @@ pub(super) fn failure(error: &Value) -> TurnStatus {
 
 fn reasoning(id: String, text: Option<&str>, status: ActivityStatus) -> Activity {
     Activity {
+        read_paths: Vec::new(),
         id,
         kind: ActivityKind::Reasoning,
         title: "Reasoning".into(),
@@ -303,6 +315,7 @@ fn reasoning(id: String, text: Option<&str>, status: ActivityStatus) -> Activity
 fn tool(
     id: String,
     name: Option<&str>,
+    input: &Value,
     previous: Option<&Activity>,
     status: ActivityStatus,
     detail: Option<String>,
@@ -326,7 +339,27 @@ fn tool(
             |item| (item.title.clone(), item.kind),
         ),
     };
+    let title = if kind == ActivityKind::Command {
+        input["command"]
+            .as_str()
+            .or_else(|| previous.map(|p| p.title.as_str()))
+            .unwrap_or(&title)
+            .chars()
+            .take(512)
+            .collect()
+    } else {
+        title
+    };
     Activity {
+        read_paths: if title.eq_ignore_ascii_case("read") {
+            input["filePath"]
+                .as_str()
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        },
         id,
         kind,
         status,

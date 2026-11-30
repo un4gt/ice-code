@@ -11,15 +11,14 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use t3coder_core::orchestration::ProviderModel;
 use tokio::time::{sleep, timeout};
-use uuid::Uuid;
 
 use super::{
-    Config, OpenCode,
+    OpenCode,
     api::{Api, protocol},
     process::{self, Process, STARTUP_TIMEOUT},
 };
 
-const VERSION: &str = "2.4.2";
+pub(crate) const VERSION: &str = "2.4.2";
 const CATALOG_ATTEMPTS: usize = 8;
 
 /// The owner is shared by all checkouts of one provider instance.
@@ -99,33 +98,29 @@ impl Instance {
     }
 
     pub(crate) async fn start(
-        config: &Config,
+        executable: &crate::provider::discovery::Executable,
         cwd: &Path,
         userdata: &Path,
         instance_id: &str,
     ) -> io::Result<Arc<Self>> {
         let cwd = canonical_directory(cwd).await?;
-        let executable = process::executable(&config.command)?;
         if instance_id.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Missing OpenCode instance ID",
             ));
         }
-        let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, instance_id.as_bytes());
-        let data = std::path::absolute(userdata)?
-            .join("opencode")
-            .join(id.to_string());
+        let data = super::data_directory(&std::path::absolute(userdata)?, instance_id);
         tokio::fs::create_dir_all(&data).await?;
         let lock = lock_instance(&data)?;
-        verify_cli(&executable, &cwd, &data).await?;
+        verify_cli(executable, &cwd, &data).await?;
 
         let mut secret = [0u8; 32];
         SystemRandom::new()
             .fill(&mut secret)
             .map_err(|_| io::Error::other("Could not generate the OpenCode server password"))?;
         let password: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut command = process::launch_command(&executable, &cwd, &data).await?;
+        let mut command = process::launch_command(executable, &cwd, &data)?;
         command
             .args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
             .env("OPENCODE_PASSWORD", &password);
@@ -149,6 +144,51 @@ impl Instance {
     pub(crate) async fn attach(self: &Arc<Self>, cwd: &Path) -> io::Result<OpenCode> {
         let directory = self.resolve_location(cwd).await?;
         Ok(OpenCode::attached(self.clone(), directory))
+    }
+
+    pub(crate) async fn inventory(
+        &self,
+        cwd: &Path,
+    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+        use t3coder_core::provider::inventory::{Inventory, Skill};
+        let directory = self.resolve_location(cwd).await?;
+        let directory_arg = wire_path(&directory)?;
+        let mut inventory = Inventory::default();
+        inventory.compact();
+        for endpoint in ["command", "skill"] {
+            let reply: Located<Vec<serde_json::Value>> = Api::json(
+                self.api
+                    .get(&[endpoint])
+                    .query(&[("location[directory]", &directory_arg)]),
+            )
+            .await?;
+            verify_location(&directory, &reply.location).await?;
+            for item in reply.data {
+                let Some(name) = item["name"].as_str() else {
+                    continue;
+                };
+                if endpoint == "command" {
+                    if item["source"] != "skill" {
+                        inventory.add_command(
+                            name,
+                            item["description"].as_str().unwrap_or_default(),
+                            None,
+                        );
+                    }
+                } else if let Some(path) = item["path"].as_str() {
+                    inventory.skills.push(Skill {
+                        name: item["id"].as_str().unwrap_or(name).into(),
+                        display_name: Some(name.into()),
+                        path: path.into(),
+                        enabled: true,
+                        description: item["description"].as_str().map(str::to_owned),
+                        short_description: None,
+                        user_invocable: None,
+                    });
+                }
+            }
+        }
+        Ok(inventory)
     }
 
     pub(crate) async fn catalog(&self, cwd: &Path) -> io::Result<Vec<ProviderModel>> {
@@ -291,8 +331,12 @@ fn lock_instance(data: &Path) -> io::Result<File> {
     }
 }
 
-async fn verify_cli(executable: &Path, cwd: &Path, data: &Path) -> io::Result<()> {
-    let mut command = process::launch_command(executable, cwd, data).await?;
+async fn verify_cli(
+    executable: &crate::provider::discovery::Executable,
+    cwd: &Path,
+    data: &Path,
+) -> io::Result<()> {
+    let mut command = process::launch_command(executable, cwd, data)?;
     let (process, line) = Process::spawn(command.arg("--version"), None)?;
     let result = timeout(STARTUP_TIMEOUT, async {
         let line = process::startup_line(line).await?;

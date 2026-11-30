@@ -30,12 +30,21 @@ mod ui;
 
 pub(crate) use launch::Config;
 
+pub(crate) fn session_directory(userdata: &Path, instance_id: &str) -> PathBuf {
+    userdata
+        .join("providers")
+        .join("pi")
+        .join(Uuid::new_v5(&Uuid::NAMESPACE_OID, instance_id.as_bytes()).to_string())
+}
+
 use events::failure;
 use rpc::{Rpc, invalid, timed_out};
 use session::{Session, State, absolute_dir, ensure_cwd};
 use turn::{Progress, Run};
 
 pub(crate) struct Pi {
+    config: Config,
+    skills: Option<Vec<t3coder_core::provider::inventory::Skill>>,
     rpc: Rpc,
     cwd: PathBuf,
     session_dir: PathBuf,
@@ -54,14 +63,13 @@ impl Pi {
         instance_id: &str,
     ) -> io::Result<Self> {
         let cwd = absolute_dir(cwd)?;
-        let session_dir = std::path::absolute(userdata)?
-            .join("providers")
-            .join("pi")
-            .join(Uuid::new_v5(&Uuid::NAMESPACE_OID, instance_id.as_bytes()).to_string());
+        let session_dir = session_directory(&std::path::absolute(userdata)?, instance_id);
         fs::create_dir_all(&session_dir)?;
         let canonical_cwd = fs::canonicalize(&cwd)?;
         let canonical_sessions = fs::canonicalize(&session_dir)?;
-        let mut rpc = config.start(&cwd, Some(&session_dir)).await?;
+        let mut rpc = config
+            .start(&cwd, Some(&session_dir), &mut Default::default())
+            .await?;
         let initial = match State::read(&mut rpc)
             .await
             .and_then(|state| Session::from_state(state, &canonical_sessions))
@@ -73,6 +81,8 @@ impl Pi {
             }
         };
         Ok(Self {
+            config: config.clone(),
+            skills: None,
             rpc,
             cwd: canonical_cwd,
             session_dir: canonical_sessions,
@@ -84,14 +94,117 @@ impl Pi {
         })
     }
 
+    async fn skill_prompt(&mut self, text: &str) -> io::Result<String> {
+        let mentions = t3coder_core::provider::inventory::skill_mentions(text);
+        if mentions.is_empty() {
+            return Ok(text.into());
+        }
+        if self.skills.is_none() {
+            self.skills = Some(Self::inventory(&self.config, &self.cwd).await?.skills);
+        }
+        let mut prompt = text.to_owned();
+        for skill in self.skills.iter().flatten() {
+            let name = skill.name.as_str();
+            if !mentions.contains(&name) {
+                continue;
+            }
+            let path = Path::new(&skill.path);
+            if path.is_absolute() {
+                let body = tokio::fs::read_to_string(path).await.map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Could not load Pi skill {name}: {error}"),
+                    )
+                })?;
+                let body = body.replace("\r\n", "\n");
+                let body = body
+                    .strip_prefix("---\n")
+                    .and_then(|meta| meta.split_once("\n---\n"))
+                    .map_or(body.as_str(), |(_, body)| body);
+                let location = path.parent().unwrap_or(path);
+                prompt.push_str(&format!("\n\n<skill name=\"{name}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>", path.display(), location.display(), body.trim()));
+            } else if mentions.len() == 1 {
+                let mention = format!("${name}");
+                let args = text
+                    .trim_start()
+                    .strip_prefix(&mention)
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    .unwrap_or(text)
+                    .trim();
+                prompt = format!("/skill:{name} {args}");
+            } else {
+                return Err(io::Error::other(format!(
+                    "Pi omitted the file path for skill {name}"
+                )));
+            }
+        }
+        Ok(prompt)
+    }
+
+    pub(crate) async fn inventory(
+        config: &Config,
+        cwd: &Path,
+    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+        use t3coder_core::provider::inventory::{Inventory, Skill};
+        let mut rpc = config.start(cwd, None, &mut Default::default()).await?;
+        let response = timeout(
+            Duration::from_secs(30),
+            rpc.call(serde_json::json!({"type":"get_commands"})),
+        )
+        .await;
+        let closed = rpc.shutdown().await;
+        let data = response
+            .map_err(|_| timed_out("command discovery"))??
+            .data("get_commands")?;
+        closed?;
+        let mut inventory = Inventory::default();
+        inventory.add_command(
+            "compact",
+            "Summarize the conversation and reduce context usage",
+            Some("Optional instructions"),
+        );
+        for item in data["commands"].as_array().into_iter().flatten() {
+            let Some(name) = item["name"].as_str() else {
+                continue;
+            };
+            let description = item["description"].as_str();
+            if item["source"] == "skill" {
+                let name = name.strip_prefix("skill:").unwrap_or(name);
+                inventory.skills.push(Skill {
+                    name: name.into(),
+                    path: item["sourceInfo"]["path"]
+                        .as_str()
+                        .or(item["path"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("pi:skill:{name}")),
+                    description: description.map(str::to_owned),
+                    short_description: item["shortDescription"]
+                        .as_str()
+                        .or(item["sourceInfo"]["shortDescription"].as_str())
+                        .or(item["interface"]["shortDescription"].as_str())
+                        .map(str::to_owned),
+                    display_name: item["displayName"]
+                        .as_str()
+                        .or(item["sourceInfo"]["displayName"].as_str())
+                        .or(item["interface"]["displayName"].as_str())
+                        .map(str::to_owned),
+                    enabled: true,
+                    user_invocable: None,
+                });
+            } else {
+                inventory.add_command(name, description.unwrap_or_default(), None);
+            }
+        }
+        Ok(inventory)
+    }
+
     pub(crate) async fn probe(
         config: &Config,
         cwd: &Path,
-        _userdata: &Path,
-        _instance_id: &str,
+        runtime: &mut super::registry::ProviderRuntime,
     ) -> io::Result<Vec<ProviderModel>> {
         let cwd = absolute_dir(cwd)?;
-        let mut rpc = config.start(&cwd, None).await?;
+        let mut rpc = config.start(&cwd, None, runtime).await?;
         let result = timeout(Duration::from_secs(45), catalog::discover(&mut rpc)).await;
         let closed = rpc.shutdown().await;
         let models = result.map_err(|_| timed_out("model discovery"))??;
@@ -297,6 +410,23 @@ impl Provider for Pi {
             if !session.matches(&state, &self.session_dir) || !state.idle() {
                 return Err(invalid("Pi is not idle on the requested session"));
             }
+            let (command, args) = request
+                .text
+                .trim()
+                .split_once(char::is_whitespace)
+                .unwrap_or((request.text.trim(), ""));
+            if request.files.is_empty() && command == "/compact" {
+                let mut params = serde_json::json!({"type":"compact"});
+                if !args.trim().is_empty() {
+                    params["customInstructions"] = serde_json::json!(args.trim());
+                }
+                let turn = Turn {
+                    thread_id: request.thread_id.to_owned(),
+                    turn_id: Uuid::new_v4().to_string(),
+                };
+                self.active = Some(Run::start(turn.clone(), false, &mut self.rpc, params)?);
+                return Ok(turn);
+            }
             let model = catalog::configure(
                 &mut self.rpc,
                 &state,
@@ -305,9 +435,10 @@ impl Provider for Pi {
             )
             .await?;
             let accepts_images = model.has_images();
+            let text = self.skill_prompt(request.text).await?;
             let prompt = input::message(
                 "prompt",
-                request.text,
+                &text,
                 request.files,
                 accepts_images,
                 request.context,
@@ -335,6 +466,7 @@ impl Provider for Pi {
         files: &'a [FileInput],
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
+            let text = self.skill_prompt(text).await?;
             let run = self
                 .active
                 .as_mut()
@@ -342,7 +474,7 @@ impl Provider for Pi {
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "Pi turn is no longer active")
                 })?;
-            let steer = input::message("steer", text, files, run.accepts_images, &[]).await?;
+            let steer = input::message("steer", &text, files, run.accepts_images, &[]).await?;
             run.steer(&mut self.rpc, steer)
         })
     }

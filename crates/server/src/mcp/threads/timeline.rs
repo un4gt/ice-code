@@ -2,7 +2,7 @@ use std::io;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{Activity, Run, RunItem, SteeredMessage, Thread};
+use t3coder_core::orchestration::{Run, Thread, TimelineEntry as Entry};
 use time::OffsetDateTime;
 
 use super::{Context, Error, Result, run_status, summary, tools};
@@ -30,13 +30,6 @@ enum View {
     Activity,
 }
 
-enum Entry<'a> {
-    Prompt,
-    Reply(&'a t3coder_core::orchestration::AssistantMessage),
-    Activity(&'a Activity),
-    Steer(&'a SteeredMessage),
-}
-
 struct Item<'a> {
     run: &'a Run,
     inherited: bool,
@@ -61,32 +54,7 @@ fn items(thread: &Thread) -> impl Iterator<Item = Item<'_>> {
         .iter()
         .enumerate()
         .flat_map(move |(index, run)| {
-            let mut items = vec![Entry::Prompt];
-            if run.items.is_empty() {
-                items.extend(run.activities.iter().map(Entry::Activity));
-                items.extend(run.replies.iter().map(Entry::Reply));
-            } else {
-                items.extend(run.items.iter().filter_map(|item| {
-                    match item {
-                        RunItem::Reply(id) => run
-                            .replies
-                            .iter()
-                            .find(|reply| &reply.id == id)
-                            .map(Entry::Reply),
-                        RunItem::Activity(id) => run
-                            .activities
-                            .iter()
-                            .find(|activity| &activity.id == id)
-                            .map(Entry::Activity),
-                        RunItem::Steer(id) => run
-                            .steering
-                            .iter()
-                            .find(|message| &message.id == id)
-                            .map(Entry::Steer),
-                    }
-                }));
-            }
-            items
+            run.timeline()
                 .into_iter()
                 .map(move |entry| (run, entry, index < thread.metadata.inherited_runs))
         })

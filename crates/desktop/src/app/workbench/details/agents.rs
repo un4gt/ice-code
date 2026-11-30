@@ -4,12 +4,15 @@ use iced::{
     Center, Element, Fill, Task,
     widget::{column, container, row, text},
 };
-use shadcn_iced::{icon::lucide, scroll_area::scroll_area};
+use shadcn_iced::icon::lucide;
 use t3coder_core::orchestration::{Subagent, SubagentStatus, Thread, record_subagents};
 use t3coder_server::local::Session;
 
 use super::{control, error_text, label};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    scrolling,
+    style::{self, ButtonStyle, Colors},
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -124,16 +127,45 @@ impl Pane {
         &'a self,
         thread: Option<&'a Thread>,
         cs: Colors,
-    ) -> Element<'a, Message> {
+    ) -> Option<Element<'a, Message>> {
         let agents = self.known(thread);
+        if agents.is_empty() {
+            return None;
+        }
+        let (previous, active): (Vec<_>, Vec<_>) = agents.iter().rev().partition(|agent| {
+            matches!(
+                agent.status,
+                SubagentStatus::Completed
+                    | SubagentStatus::Interrupted
+                    | SubagentStatus::Failed
+                    | SubagentStatus::Closed
+            )
+        });
+        let mut body = column![];
+        if !active.is_empty() {
+            let running = active
+                .iter()
+                .filter(|agent| agent.status == SubagentStatus::Running)
+                .count();
+            let heading = if running > 0 {
+                format!("Lineage · {running} running")
+            } else {
+                "Lineage".to_owned()
+            };
+            body = body
+                .push(container(text(heading).size(12).color(cs.muted)).padding([4, 8]))
+                .push(agent_list(&active, cs));
+        }
+        if previous.is_empty() {
+            return Some(body.padding([4, 6]).into());
+        }
         let caret = if self.open {
             lucide::CHEVRON_DOWN
         } else {
             lucide::CHEVRON_RIGHT
         };
-        let count = (!self.has_native_history || self.history.is_some() || !agents.is_empty())
-            .then(|| text(agents.len().to_string()).size(12).color(cs.muted));
-        let mut body = column![
+        let count = (!self.open).then(|| text(previous.len().to_string()).size(12).color(cs.muted));
+        body = body.push(
             control(
                 row![
                     lucide::BOT.sized(15).color(cs.muted),
@@ -142,17 +174,11 @@ impl Pane {
                     caret.sized(13).color(cs.muted),
                 ]
                 .spacing(8)
-                .align_y(Center)
+                .align_y(Center),
             )
-            .on_press(Message::Toggle)
-        ];
+            .on_press(Message::Toggle),
+        );
         if self.open {
-            if agents.is_empty() && !self.loading && self.error.is_none() {
-                body = body.push(
-                    container(text("No subagents in this thread").size(12).color(cs.muted))
-                        .padding([4, 8]),
-                );
-            }
             if self.loading {
                 body = body.push(
                     container(text("Reading agent history…").size(12).color(cs.muted))
@@ -164,13 +190,17 @@ impl Pane {
                     style::control("Retry history", ButtonStyle::Quiet).on_press(Message::Load),
                 );
             }
-            if !agents.is_empty() {
-                let list = column(agents.iter().rev().map(|agent| agent_row(agent, cs)));
-                body = body.push(scroll_area(list).height((agents.len() as f32 * 42.0).min(162.0)));
-            }
+            body = body.push(agent_list(&previous, cs));
         }
-        body.padding([6, 7]).into()
+        Some(body.padding([4, 6]).into())
     }
+}
+
+fn agent_list<'a>(agents: &[&Subagent], cs: Colors) -> Element<'a, Message> {
+    let list = column(agents.iter().map(|agent| agent_row(agent, cs)));
+    scrolling::vertical(list, |scroll| {
+        scroll.height((agents.len() as f32 * 42.0).min(162.0))
+    })
 }
 
 fn agent_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {

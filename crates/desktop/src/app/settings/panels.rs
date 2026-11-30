@@ -35,7 +35,7 @@ pub(super) fn view<'a>(
             ),
         ),
         Page::Worktrees => worktrees(backend),
-        Page::Environments => environments(backend, cs),
+        Page::Environments => environments(settings, backend, cs),
         Page::Access => group(
             "This machine",
             setting(
@@ -267,7 +267,11 @@ fn worktrees(backend: &Backend) -> Element<'_, Message> {
     )
 }
 
-fn environments(backend: &Backend, cs: Colors) -> Element<'_, Message> {
+fn environments<'a>(
+    settings: &'a Settings,
+    backend: &'a Backend,
+    cs: Colors,
+) -> Element<'a, Message> {
     let body = match &backend.session {
         Some(session) => column![
             setting(
@@ -284,7 +288,11 @@ fn environments(backend: &Backend, cs: Colors) -> Element<'_, Message> {
         ],
         None => column![note("Waiting for the local environment", cs)],
     };
-    group("Environments", body)
+    group(
+        "Environments",
+        body.push(separator())
+            .push(settings.provider_editor.connection()),
+    )
 }
 
 fn maintenance<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<'a, Message> {

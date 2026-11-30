@@ -12,6 +12,7 @@ use t3coder_core::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage
 pub(crate) mod acp;
 pub(crate) mod claude;
 pub(crate) mod codex;
+pub(crate) mod discovery;
 pub(crate) mod native;
 pub(crate) mod opencode;
 pub(crate) mod pi;

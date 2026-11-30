@@ -99,6 +99,15 @@ input.on("line", (line) => {
   const request = JSON.parse(line);
   log(request);
   switch (request.type) {
+    case "get_commands":
+      reply(request, { commands: [
+        { name: "review", source: "extension" },
+        { name: "skill:guide", source: "skill", sourceInfo: { path: path.join(process.cwd(), "SKILL.md") } },
+      ] });
+      break;
+    case "compact":
+      reply(request, { summary: "Fixture summary" });
+      break;
     case "get_state":
       reply(request, { model, thinkingLevel, sessionId, sessionFile, isStreaming: busy, isCompacting: false, pendingMessageCount: 0 });
       break;

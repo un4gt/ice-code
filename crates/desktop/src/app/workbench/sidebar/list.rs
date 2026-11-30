@@ -36,9 +36,23 @@ struct Entry<'a> {
     thread: &'a Thread,
     project: &'a Project,
     activity: OffsetDateTime,
+    hit: Option<super::super::search::Hit>,
 }
 
 impl Sidebar {
+    pub(in crate::app::workbench) fn message_hit(
+        &self,
+        thread: &Thread,
+        query: &str,
+    ) -> Option<super::super::search::Hit> {
+        if query.is_empty() || query.starts_with("ice-thread://") {
+            return None;
+        }
+        super::super::search::matches(thread, query)
+            .next_back()
+            .or_else(|| self.remote_hits.get(&thread.id).cloned())
+    }
+
     pub(super) fn list<'a>(
         &self,
         view: &View<'a>,
@@ -71,12 +85,16 @@ impl Sidebar {
             let Some(project) = view.workspace.projects.get(&thread.project_id) else {
                 continue;
             };
+            let hit =
+                (!reference && !text_query.is_empty() && filter.is_none_or(|p| p.id == project.id))
+                    .then(|| self.message_hit(thread, &text_query))
+                    .flatten();
             let found = if reference {
                 view.environment
                     .is_some_and(|env| env.thread_reference(&thread.id) == query)
             } else {
                 filter.is_none_or(|filtered| filtered.id == project.id)
-                    && (matches(&thread.title) || project_matches(project))
+                    && (hit.is_some() || matches(&thread.title) || project_matches(project))
             };
             if found {
                 let section = thread.section(now, view.auto_settle);
@@ -91,6 +109,7 @@ impl Sidebar {
                     thread,
                     project,
                     activity: thread.activity_at(now),
+                    hit,
                 });
             }
         }
@@ -115,7 +134,7 @@ impl Sidebar {
             .collect();
         let has_threads = !projects_with_threads.is_empty();
         let show_projects = self.projects || (!has_threads && !query.is_empty() && !reference);
-        let projects = ordered_projects(view.workspace, view.project_order, now);
+        let projects = ordered_projects(view.workspace, view.project_order, now, None);
         let mut list = Column::new().width(Fill).spacing(3);
         if let Some(project) = filter {
             list = list.push(
@@ -134,17 +153,11 @@ impl Sidebar {
                 .on_press(Message::ClearProjectFilter),
             );
         }
-        for &project in &projects {
-            let has_thread = projects_with_threads.contains(project.id.as_str());
-            let show = if show_projects {
-                project_matches(project) || has_thread
-            } else {
-                query.is_empty()
-                    && !has_thread
-                    && filter.is_none_or(|filter| filter.id == project.id)
-            };
-            if show {
-                list = list.push(project_row(project, view));
+        if show_projects {
+            for &project in &projects {
+                if project_matches(project) || projects_with_threads.contains(project.id.as_str()) {
+                    list = list.push(project_row(project, view));
+                }
             }
         }
         if !drafts.is_empty() {
@@ -283,7 +296,7 @@ impl Sidebar {
         let open = self.menu_is_open(&thread.id, menu::Origin::Sidebar);
         let actions =
             open.then(|| menu::actions(thread, project, view, self.filter.as_deref(), now));
-        let row = thread_row::view(thread, project, view, now, open, cs);
+        let row = thread_row::view(thread, project, view, now, open, entry.hit.as_ref(), cs);
         menu::anchor(row, &thread.id, &project.id, actions)
     }
 }
@@ -293,15 +306,17 @@ pub(in crate::app::workbench) fn draft_heading(
     workspace: &Workspace,
     order: ProjectOrder,
     width: f32,
+    input_size: f32,
     cs: Colors,
 ) -> Element<'static, Message> {
-    let inline = width >= 520.0;
-    let name_width = if inline { width - 282.0 } else { width - 28.0 };
+    let heading_size = (input_size * 1.5).clamp(17.0, 30.0);
+    let inline = width >= heading_size * 23.0;
+    let name_width = width - if inline { heading_size * 11.5 } else { 28.0 };
     let title = short(&project.title, if inline { 28 } else { 36 });
     let label = if inline { format!("{title}?") } else { title };
     let name = container(
         text(label)
-            .size(if inline { 22 } else { style::TEXT_SIZE })
+            .size(if inline { heading_size } else { input_size })
             .font(shadcn_iced::font::medium())
             .wrapping(text::Wrapping::None),
     )
@@ -316,7 +331,7 @@ pub(in crate::app::workbench) fn draft_heading(
     .size(if inline { Size::Default } else { Size::Sm })
     .padding_x(5.0);
     let mut choices = menu().width(252.0);
-    for candidate in ordered_projects(workspace, order, OffsetDateTime::now_utc()) {
+    for candidate in ordered_projects(workspace, order, OffsetDateTime::now_utc(), None) {
         choices = choices.radio(
             short(&candidate.title, 28),
             candidate.id == project.id,
@@ -331,12 +346,14 @@ pub(in crate::app::workbench) fn draft_heading(
     let picker =
         dropdown_menu(tooltip(trigger, project.title.clone()), choices).align(Align::Center);
     if inline {
-        row![text("What should we build in").size(22), picker]
+        row![text("What should we build in").size(heading_size), picker]
             .align_y(Center)
             .into()
     } else {
         column![
-            text("What should we build?").size(20).align_x(Center),
+            text("What should we build?")
+                .size(heading_size)
+                .align_x(Center),
             picker,
         ]
         .align_x(Center)
@@ -344,21 +361,32 @@ pub(in crate::app::workbench) fn draft_heading(
     }
 }
 
-fn ordered_projects(
-    workspace: &Workspace,
+pub(in crate::app::workbench) fn recent_project<'a>(
+    workspace: &'a Workspace,
+    now: OffsetDateTime,
+    leaving: Option<&str>,
+) -> Option<&'a Project> {
+    ordered_projects(workspace, ProjectOrder::RecentActivity, now, leaving)
+        .into_iter()
+        .next()
+}
+
+fn ordered_projects<'a>(
+    workspace: &'a Workspace,
     order: ProjectOrder,
     now: OffsetDateTime,
-) -> Vec<&Project> {
+    leaving: Option<&str>,
+) -> Vec<&'a Project> {
     let mut projects = workspace.projects.values().collect::<Vec<_>>();
     match order {
         ProjectOrder::Name => projects.sort_by_cached_key(|project| project.title.to_lowercase()),
         ProjectOrder::RecentActivity => {
             let mut activity = BTreeMap::<&str, OffsetDateTime>::new();
-            for thread in workspace
-                .threads
-                .values()
-                .filter(|thread| !thread.is_side_chat())
-            {
+            for thread in workspace.threads.values().filter(|thread| {
+                !thread.is_side_chat()
+                    && leaving != Some(thread.id.as_str())
+                    && thread.metadata.archived_at.is_none()
+            }) {
                 let recent = thread.activity_at(now);
                 let last = activity.entry(&thread.project_id).or_insert(recent);
                 *last = (*last).max(recent);

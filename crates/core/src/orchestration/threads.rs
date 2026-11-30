@@ -38,6 +38,8 @@ pub struct ThreadMetadata {
     pub pull_requests: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title_regeneration: Option<TitleRegeneration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_title_regeneration: Option<LastTitleRegeneration>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub title_commands: BTreeMap<String, serde_json::Value>,
 }
@@ -47,6 +49,23 @@ pub struct ThreadMetadata {
 pub struct TitleRegeneration {
     pub request_id: String,
     pub started_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LastTitleRegeneration {
+    pub request_id: String,
+    pub completed_at: String,
+    #[serde(flatten)]
+    pub outcome: TitleOutcome,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum TitleOutcome {
+    Renamed,
+    Unchanged,
+    Failed { message: String },
 }
 
 fn is_zero(value: &usize) -> bool {

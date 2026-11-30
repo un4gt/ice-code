@@ -270,6 +270,12 @@ async fn route(
         ("GET", ["api", "location"]) => {
             HttpResponse::Ok().json(json!({"directory":query["location[directory]"]}))
         }
+        ("GET", ["api", "command"]) => HttpResponse::Ok().json(json!({
+            "location":{"directory":query["location[directory]"]},"data":[{"name":"review","description":"Review changes"}]
+        })),
+        ("GET", ["api", "skill"]) => HttpResponse::Ok().json(json!({
+            "location":{"directory":query["location[directory]"]},"data":[{"id":"guide","name":"Guide","path":"/guide/SKILL.md"}]
+        })),
         ("GET", ["api", "model"]) => {
             state.catalog_reads += 1;
             let models = if state.catalog_reads == 1 {
@@ -354,6 +360,7 @@ async fn route(
                     session.inbox.retain(|item| item["id"] != *input);
                     empty()
                 }
+                ("POST", ["command" | "compact"]) => empty(),
                 ("POST", ["prompt"]) => {
                     if fail_admission == Some(false) {
                         return HttpResponse::BadRequest().finish();
@@ -447,6 +454,29 @@ fn form(session: &str) -> Value {
             {"key":"q1","type":"multiselect","title":"Pick more","options":[{"value":"x","label":"X"},{"value":"y","label":"Y"}]}
         ]
     })
+}
+
+#[actix_web::test]
+async fn advertised_command_with_no_history_completes_without_a_model_prompt() -> io::Result<()> {
+    let fixture = Fixture::start().await?;
+    let items = fixture.instance.inventory(&fixture.cwd).await?;
+    assert_eq!(items.skills[0].name, "guide");
+    let (mut provider, session) = fixture.connect(&fixture.cwd).await?;
+    let options = TurnOptions::default();
+    let mut request = turn_request(&session, &options, &[]);
+    request.text = "/review latest";
+    provider.start_turn(request).await?;
+    assert_eq!(settle(&mut provider).await?.0, TurnStatus::Completed);
+    assert!(
+        fixture
+            .state()
+            .calls
+            .iter()
+            .any(|call| call.path.ends_with("/command")
+                && call.body == json!({"name":"review","text":"latest"}))
+    );
+    provider.shutdown().await?;
+    fixture.shutdown().await
 }
 
 #[actix_web::test]
@@ -833,7 +863,8 @@ async fn native_stdio_handshake_and_persistent_resume() -> io::Result<()> {
     std::fs::create_dir(&cwd)?;
     std::fs::create_dir(&other)?;
     let userdata = temp.path().join("isolated userdata");
-    let owned = Instance::start(&config, &cwd, &userdata, "native-test").await?;
+    let owned =
+        Instance::start(&config.executable().await?, &cwd, &userdata, "native-test").await?;
     let mut provider = owned.attach(&cwd).await?;
     let mut events = Stream::subscribe(&owned.api).await?;
     let session = provider
@@ -870,6 +901,7 @@ async fn native_stdio_handshake_and_persistent_resume() -> io::Result<()> {
         "Fixture prompt",
         &files,
         true,
+        &[],
     )
     .await?;
     assert!(!session_running(&owned.api, &session).await?);
@@ -884,15 +916,23 @@ async fn native_stdio_handshake_and_persistent_resume() -> io::Result<()> {
     ))
     .await?;
     drop(events);
-    let contention = Instance::start(&config, &cwd, &userdata, "native-test").await;
+    let contention =
+        Instance::start(&config.executable().await?, &cwd, &userdata, "native-test").await;
     assert!(matches!(contention, Err(error) if error.kind() == io::ErrorKind::AlreadyExists));
-    let separate = Instance::start(&config, &other, &userdata, "other-test").await?;
+    let separate =
+        Instance::start(&config.executable().await?, &other, &userdata, "other-test").await?;
     separate.shutdown().await?;
     assert!(!separate.is_running());
     provider.shutdown().await?;
     owned.shutdown().await?;
 
-    let instance = Instance::start(&config, &other, &userdata, "native-test").await?;
+    let instance = Instance::start(
+        &config.executable().await?,
+        &other,
+        &userdata,
+        "native-test",
+    )
+    .await?;
     let mut wrong = instance.attach(&other).await?;
     assert!(
         wrong

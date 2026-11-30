@@ -91,10 +91,11 @@ pub(super) fn capabilities(context: &Context<'_>, arguments: Value) -> Result<Va
         .map(|search| tools::text(search, "search", 200))
         .transpose()?
         .map(str::to_lowercase);
-    let (thread_id, model, options) = context.service.read(|workspace| {
+    let (thread_id, project_id, model, options) = context.service.read(|workspace| {
         let thread = context.active_caller(workspace)?;
         Ok::<_, std::io::Error>((
             thread.id.clone(),
+            thread.project_id.clone(),
             thread.model.clone(),
             context.caller.options.clone(),
         ))
@@ -105,7 +106,7 @@ pub(super) fn capabilities(context: &Context<'_>, arguments: Value) -> Result<Va
             .permissions
             .unwrap_or(PermissionMode::AutoAcceptEdits),
     );
-    let providers: Vec<_> = catalogs.values().filter(|catalog| catalog.available).map(|catalog| {
+    let providers: Vec<_> = catalogs.values().filter(|catalog| catalog.available && catalog.enabled_for(Some(&project_id))).map(|catalog| {
         let same_instance = catalog.instance_id == model.instance_id;
         let mut models: Vec<_> = catalog.models.iter().filter(|entry| {
             search.as_ref().is_none_or(|search| {

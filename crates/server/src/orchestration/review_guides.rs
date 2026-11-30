@@ -149,7 +149,7 @@ impl Orchestration {
         request: Request,
         authorize: impl FnOnce(&Workspace) -> io::Result<()>,
     ) -> io::Result<bool> {
-        self.validate_model(&request.model)?;
+        self.validate_model(&request.model, None)?;
         let key = key(&request.repo, request.number);
         let id = Uuid::new_v4();
         let (started, _) = self.edit(|workspace| {

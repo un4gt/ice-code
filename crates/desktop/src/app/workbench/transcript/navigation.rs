@@ -10,7 +10,7 @@ use iced::{
     border,
     widget::{self, column, container, tooltip},
 };
-use shadcn_iced::{primitive::Pressable, scroll_area::scroll_area, tokens};
+use shadcn_iced::{primitive::Pressable, tokens};
 use t3coder_core::orchestration::Thread;
 
 use super::Message;
@@ -68,11 +68,13 @@ pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
         .gap(3.0)
         .into()
     }));
-    container(scroll_area(rows).height(Length::Shrink).width(WIDTH))
-        .height(Fill)
-        .align_y(iced::Center)
-        .width(WIDTH)
-        .into()
+    container(scrolling::vertical(rows, |scroll| {
+        scroll.height(Length::Shrink).width(WIDTH)
+    }))
+    .height(Fill)
+    .align_y(iced::Center)
+    .width(WIDTH)
+    .into()
 }
 
 struct Marker {
@@ -165,11 +167,12 @@ impl Widget<Message, Theme, Renderer> for Marker {
             return;
         }
         let state = tree.state.downcast_ref::<MarkerState>();
-        let width = state.width(Instant::now());
+        let inset = (bounds.width * 0.3).min(9.0);
+        let width = state.width(Instant::now()).min(bounds.width - inset);
         renderer.fill_quad(
             renderer::Quad {
                 bounds: Rectangle {
-                    x: bounds.x + 9.0,
+                    x: bounds.x + inset,
                     y: bounds.center_y() - 1.0,
                     width,
                     height: 2.0,
@@ -183,11 +186,11 @@ impl Widget<Message, Theme, Renderer> for Marker {
     }
 }
 
-pub(super) fn transcript_id(thread: &str) -> widget::Id {
+pub(in crate::app::workbench) fn transcript_id(thread: &str) -> widget::Id {
     widget::Id::from(format!("transcript/{thread}"))
 }
 
-pub(super) fn message_id(thread: &str, message: &str) -> widget::Id {
+pub(in crate::app::workbench) fn message_id(thread: &str, message: &str) -> widget::Id {
     widget::Id::from(format!("transcript/{thread}/user/{message}"))
 }
 

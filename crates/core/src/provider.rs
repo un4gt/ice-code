@@ -1,0 +1,510 @@
+pub mod inventory;
+
+use std::{collections::BTreeMap, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::orchestration::{
+    ModelSelection, ModelSpeed, PermissionMode, ProviderModel, TurnOptions,
+};
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelConfig {
+    #[serde(flatten)]
+    pub selection: ModelSelection,
+    #[serde(default)]
+    options: Vec<ModelOption>,
+}
+
+#[derive(Deserialize)]
+struct ModelOption {
+    id: String,
+    value: Value,
+}
+
+impl ModelConfig {
+    pub fn turn_options(
+        &self,
+        permissions: Option<PermissionMode>,
+    ) -> std::io::Result<TurnOptions> {
+        let mut result = TurnOptions {
+            permissions,
+            ..Default::default()
+        };
+        for option in &self.options {
+            match (option.id.as_str(), &option.value) {
+                ("reasoningEffort" | "effort", Value::String(effort)) => {
+                    result.reasoning_effort = Some(effort.clone())
+                }
+                ("fastMode", Value::Bool(fast)) => {
+                    result.speed = Some(if *fast {
+                        ModelSpeed::Fast
+                    } else {
+                        ModelSpeed::Standard
+                    })
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("Unsupported model option: {}", option.id),
+                    ));
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+pub fn model_config(selection: &ModelSelection, options: &TurnOptions) -> Value {
+    let mut values = Vec::new();
+    if let Some(effort) = &options.reasoning_effort {
+        values.push(json!({"id":"reasoningEffort","value":effort}));
+    }
+    if let Some(speed) = options.speed {
+        values.push(json!({"id":"fastMode","value":speed == ModelSpeed::Fast}));
+    }
+    json!({"instanceId": selection.instance_id, "model": selection.model, "options": values})
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderDriver {
+    Codex,
+    #[serde(alias = "claudeAgent")]
+    Claude,
+    OpenCode,
+    Pi,
+    #[serde(alias = "acpRegistry")]
+    Acp,
+}
+
+impl ProviderDriver {
+    pub fn supports_steer(self) -> bool {
+        matches!(self, Self::Codex | Self::OpenCode | Self::Pi)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::OpenCode => "OpenCode",
+            Self::Pi => "Pi",
+            Self::Acp => "ACP",
+        }
+    }
+
+    pub fn default_enabled(self) -> bool {
+        !matches!(self, Self::Pi | Self::OpenCode)
+    }
+
+    pub fn driver_kind(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claudeAgent",
+            Self::OpenCode => "opencode",
+            Self::Pi => "pi",
+            Self::Acp => "acpRegistry",
+        }
+    }
+
+    pub fn permissions(self) -> &'static [PermissionMode] {
+        use PermissionMode::*;
+        match self {
+            Self::Codex | Self::Claude => &[Supervised, AutoAcceptEdits, Auto, FullAccess],
+            Self::OpenCode => &[Supervised, AutoAcceptEdits, FullAccess],
+            Self::Pi => &[FullAccess],
+            Self::Acp => &[Supervised],
+        }
+    }
+
+    pub fn default_permission(self) -> PermissionMode {
+        match self {
+            Self::Pi | Self::Acp => PermissionMode::Supervised,
+            _ => PermissionMode::AutoAcceptEdits,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimits {
+    pub checked_at: String,
+    pub windows: Vec<UsageWindow>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWindow {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub used_percent: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_duration_mins: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProviderRuntime {
+    #[serde(default)]
+    pub inventory: inventory::Inventory,
+    #[serde(default)]
+    pub usage_limits: Option<UsageLimits>,
+    pub resolved_path: Option<PathBuf>,
+    pub version: Option<String>,
+    pub discovery_source: Option<String>,
+    #[serde(default)]
+    pub auth: AuthStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderCatalog {
+    pub instance_id: String,
+    pub display_name: String,
+    pub driver: ProviderDriver,
+    pub enabled: bool,
+    #[serde(default)]
+    pub project_enabled: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub custom_models: Vec<CustomModel>,
+    pub command: Option<String>,
+    #[serde(flatten)]
+    pub runtime: ProviderRuntime,
+    pub models: Vec<ProviderModel>,
+    pub installed: bool,
+    pub available: bool,
+    pub checked_at: String,
+    pub error: Option<String>,
+}
+
+pub type ProviderCatalogs = BTreeMap<String, ProviderCatalog>;
+
+impl ProviderCatalog {
+    pub fn enabled_in_any_project(&self) -> bool {
+        self.enabled || self.project_enabled.values().any(|enabled| *enabled)
+    }
+
+    pub fn enabled_for(&self, project: Option<&str>) -> bool {
+        project
+            .and_then(|id| self.project_enabled.get(id))
+            .copied()
+            .unwrap_or(self.enabled)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProjectProviderSettings {
+    pub provider_instances: BTreeMap<String, ProviderOverride>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
+}
+
+impl ProjectProviderSettings {
+    pub fn set_enabled(&mut self, id: &str, enabled: Option<bool>) {
+        let provider = self.provider_instances.entry(id.to_owned()).or_default();
+        provider.enabled = enabled;
+        if enabled.is_none() && provider.other.is_empty() {
+            self.provider_instances.remove(id);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.provider_instances.is_empty() && self.other.is_empty()
+    }
+}
+
+/// A missing providerInstances field keeps overrides written by a newer client.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectProviderPatch {
+    pub provider_instances: Option<BTreeMap<String, ProviderOverride>>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
+}
+
+impl ProjectProviderPatch {
+    pub fn apply(self, record: &mut ProjectProviderSettings) {
+        if let Some(instances) = self.provider_instances {
+            record.provider_instances = instances;
+        }
+        record.other.extend(self.other);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelPreferences {
+    pub follow_up: FollowUp,
+    pub hidden_models: Vec<String>,
+    pub model_order: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUp {
+    #[default]
+    Steer,
+    Restart,
+    Queue,
+}
+
+impl FollowUp {
+    pub fn available(driver: ProviderDriver) -> &'static [Self] {
+        if driver.supports_steer() {
+            &[Self::Steer, Self::Queue, Self::Restart]
+        } else {
+            &[Self::Queue, Self::Restart]
+        }
+    }
+
+    pub fn effective(self, driver: ProviderDriver) -> Self {
+        if self == Self::Steer && !driver.supports_steer() {
+            Self::Queue
+        } else {
+            self
+        }
+    }
+}
+
+impl std::fmt::Display for FollowUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Steer => "Steer",
+            Self::Queue => "Queue",
+            Self::Restart => "Interrupt & send",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum DispatchMode {
+    StartImmediately,
+    SteerActive { target_run_id: uuid::Uuid },
+    RestartActive { target_run_id: uuid::Uuid },
+    QueueAfterActive,
+}
+
+impl ModelPreferences {
+    pub fn visible(&self, catalog: &ProviderCatalog, slug: &str) -> bool {
+        catalog
+            .custom_models
+            .iter()
+            .any(|custom| custom.slug() == slug)
+            || !self.hidden_models.iter().any(|hidden| hidden == slug)
+    }
+
+    pub fn position(&self, slug: &str) -> usize {
+        self.model_order
+            .iter()
+            .position(|entry| entry == slug)
+            .unwrap_or(usize::MAX)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelPreferencesPatch {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_provider_follow_up: BTreeMap<String, FollowUp>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub set_model_favorites: Vec<FavoriteChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub set_models_hidden: Vec<VisibilityChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_provider_model_order: Option<ModelOrder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorites: Option<Vec<ModelFavorite>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_model_preferences: Option<BTreeMap<String, ModelPreferences>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrate_model_preferences: Option<LegacyModelPreferences>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LegacyModelPreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorites: Option<Vec<ModelFavorite>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_model_preferences: Option<BTreeMap<String, ModelPreferences>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelFavorite {
+    pub provider: String,
+    pub model: String,
+}
+
+impl From<ModelFavorite> for crate::orchestration::ModelSelection {
+    fn from(value: ModelFavorite) -> Self {
+        Self {
+            instance_id: value.provider,
+            model: value.model,
+        }
+    }
+}
+
+impl From<&crate::orchestration::ModelSelection> for ModelFavorite {
+    fn from(value: &crate::orchestration::ModelSelection) -> Self {
+        Self {
+            provider: value.instance_id.clone(),
+            model: value.model.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FavoriteChange {
+    #[serde(flatten)]
+    pub model: ModelFavorite,
+    pub favorite: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VisibilityChange {
+    pub provider: String,
+    pub model: String,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOrder {
+    pub provider: String,
+    pub model_order: Vec<String>,
+}
+
+impl ModelPreferencesPatch {
+    pub fn apply(self, settings: &mut crate::environment::Preferences) {
+        let legacy = self.migrate_model_preferences.unwrap_or_default();
+        if let Some(models) = self
+            .favorites
+            .or_else(|| legacy.favorites.filter(|_| settings.favorites.is_none()))
+        {
+            settings.favorites = Some(models.into_iter().map(Into::into).collect());
+        }
+        if let Some(preferences) = self.provider_model_preferences.or_else(|| {
+            legacy
+                .provider_model_preferences
+                .filter(|_| settings.provider_model_preferences.is_none())
+        }) {
+            settings.provider_model_preferences = Some(preferences);
+        }
+        for change in self.set_model_favorites {
+            let selection = change.model.into();
+            set_member(
+                settings.favorites.get_or_insert_with(Vec::new),
+                selection,
+                change.favorite,
+            );
+        }
+        for (id, mode) in self.set_provider_follow_up {
+            settings
+                .provider_model_preferences
+                .get_or_insert_with(BTreeMap::new)
+                .entry(id)
+                .or_default()
+                .follow_up = mode;
+        }
+        for change in self.set_models_hidden {
+            let prefs = settings
+                .provider_model_preferences
+                .get_or_insert_with(BTreeMap::new)
+                .entry(change.provider)
+                .or_default();
+            set_member(&mut prefs.hidden_models, change.model, change.hidden);
+        }
+        if let Some(order) = self.set_provider_model_order {
+            settings
+                .provider_model_preferences
+                .get_or_insert_with(BTreeMap::new)
+                .entry(order.provider)
+                .or_default()
+                .model_order = order.model_order;
+        }
+    }
+}
+
+fn set_member<T: PartialEq>(items: &mut Vec<T>, value: T, present: bool) {
+    if present {
+        if !items.contains(&value) {
+            items.push(value);
+        }
+    } else {
+        items.retain(|item| item != &value);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CustomModel {
+    Slug(String),
+    Named {
+        slug: String,
+        name: Option<String>,
+        capabilities: Option<serde_json::Value>,
+    },
+}
+
+impl CustomModel {
+    pub fn slug(&self) -> &str {
+        match self {
+            Self::Slug(slug) | Self::Named { slug, .. } => slug,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Named {
+                name: Some(name), ..
+            } => name,
+            _ => self.slug(),
+        }
+    }
+}
+
+impl ModelPreferencesPatch {
+    pub fn favorite(
+        model: &crate::orchestration::ModelSelection,
+        favorite: bool,
+        device: &[crate::orchestration::ModelSelection],
+    ) -> Self {
+        Self {
+            set_model_favorites: vec![FavoriteChange {
+                model: model.into(),
+                favorite,
+            }],
+            migrate_model_preferences: Some(LegacyModelPreferences {
+                favorites: Some(device.iter().map(Into::into).collect()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthStatus {
+    #[default]
+    Unknown,
+    Authenticated,
+    Unauthenticated,
+}
