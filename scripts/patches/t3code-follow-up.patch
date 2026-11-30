@@ -1,0 +1,357 @@
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 85a7f617..d151e54f 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -548,7 +548,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     isRevertingCheckpoint = false,
+     sendDisabledReason: externalSendDisabledReason,
+     isPreparingWorktree,
+-    canSteer,
++    canSteer: threadCanSteer,
+     environmentUnavailable,
+     activePendingApproval: incomingPendingApproval,
+     pendingApprovals,
+@@ -1256,11 +1256,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const isComposerApprovalState = activePendingApproval !== null;
+   // A send declines the approvals shown here to redirect the agent, so it steers the waiting
+   // turn instead of queueing behind it. Approvals the typing guard holds stay unseen and pending.
++  const runningProvider =
++    activeThread?.runtime?.providerInstanceId ??
++    activeThreadModelSelection?.instanceId ??
++    selectedInstanceId;
++  const providerDefault = runningProvider
++    ? settings.providerModelPreferences?.[runningProvider]?.followUp
++    : undefined;
++  const activeDriver =
++    providerStatuses.find((p) => p.instanceId === runningProvider)?.driver ?? selectedProvider;
++  const supportsSteer = activeDriver !== "claudeAgent" && activeDriver !== "acpRegistry";
++  const canSteer = threadCanSteer && supportsSteer;
+   const followUpBehavior = pendingApprovals.some(
+     (approval) => !heldRequestIds.has(approval.requestId),
+   )
+     ? "steer"
+-    : settings.followUpBehavior;
++    : !supportsSteer && providerDefault !== "restart"
++      ? "queue"
++      : (providerDefault ?? settings.followUpBehavior);
+   const composerSuggestionsVisible = composerMenuOpen;
+   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
+   const activePendingUserInput = pendingUserInputs[0] ?? null;
+@@ -4062,6 +4075,35 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+                   >
+                     {composerControls}
+                   </div>
++                  {phase === "running" &&
++                    hasMessageToSend &&
++                    !pendingPrimaryAction &&
++                    !isEditingQueuedMessage &&
++                    !draftRunsLocally && (
++                      <select
++                        aria-label={gt("Send follow-up message")}
++                        value=""
++                        disabled={
++                          !canOperateThread ||
++                          isSendBusy ||
++                          composerSendHeld ||
++                          primaryActionEnvironmentUnavailable ||
++                          primaryActionSendDisabledReason !== null
++                        }
++                        onChange={(event) => {
++                          const mode = event.target.value;
++                          if (mode === "steer" || mode === "queue" || mode === "restart")
++                            submitComposer(undefined, mode);
++                        }}
++                      >
++                        <option value="" disabled>
++                          {gt("Send as…")}
++                        </option>
++                        {canSteer && supportsSteer && <option value="steer">{gt("Steer")}</option>}
++                        <option value="queue">{gt("Queue")}</option>
++                        <option value="restart">{gt("Interrupt & send")}</option>
++                      </select>
++                    )}
+                   <ComposerFooterPrimaryActions
+                     // Stop state belongs to one thread; the composer stays mounted across threads.
+                     key={`${environmentId}:${activeThreadId ?? "new"}`}
+diff --git a/apps/web/src/components/chat/ComposerFooterControls.tsx b/apps/web/src/components/chat/ComposerFooterControls.tsx
+index e8cd9134..99043387 100644
+--- a/apps/web/src/components/chat/ComposerFooterControls.tsx
++++ b/apps/web/src/components/chat/ComposerFooterControls.tsx
+@@ -206,7 +206,7 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
+   isRunning: boolean;
+   canInterrupt: boolean;
+   runId: string | null;
+-  followUpBehavior: "queue" | "steer";
++  followUpBehavior: "queue" | "steer" | "restart";
+   canSteer: boolean;
+   alternateShortcutLabel: string | null;
+   voiceInputActive?: boolean;
+diff --git a/apps/web/src/components/chat/ComposerPrimaryActions.tsx b/apps/web/src/components/chat/ComposerPrimaryActions.tsx
+index 20a21666..0ded9704 100644
+--- a/apps/web/src/components/chat/ComposerPrimaryActions.tsx
++++ b/apps/web/src/components/chat/ComposerPrimaryActions.tsx
+@@ -46,7 +46,7 @@ interface ComposerPrimaryActionsProps {
+   isRunning: boolean;
+   canInterrupt: boolean;
+   runId?: string | null;
+-  followUpBehavior?: "queue" | "steer";
++  followUpBehavior?: "queue" | "steer" | "restart";
+   canSteer?: boolean;
+   alternateShortcutLabel?: string | null;
+   /** Dictation is running; Send finishes it and submits once the transcript lands. */
+@@ -399,7 +399,9 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
+         : isQueuing
+           ? gt("Queue message")
+           : isRunning
+-            ? gt("Steer message")
++            ? followUpBehavior === "restart"
++              ? gt("Interrupt & send")
++              : gt("Steer message")
+             : gt("Submit message");
+   const submitStatus = isEnvironmentUnavailable
+     ? gt("Environment disconnected")
+@@ -415,19 +417,21 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
+             : null));
+   const modifier = isMacPlatform(navigator.platform) ? "⌘" : "Ctrl";
+   const dispatchTooltip =
+-    alternateAction === "queue"
+-      ? alternateShortcutLabel
+-        ? gt("Click to steer, {modifier}-click or {shortcut} to queue", {
+-            modifier,
+-            shortcut: alternateShortcutLabel,
+-          })
+-        : gt("Click to steer, {modifier}-click to queue", { modifier })
+-      : alternateShortcutLabel
+-        ? gt("Click to queue, {modifier}-click or {shortcut} to steer", {
+-            modifier,
+-            shortcut: alternateShortcutLabel,
+-          })
+-        : gt("Click to queue, {modifier}-click to steer", { modifier });
++    followUpBehavior === "restart"
++      ? gt("Interrupt & send")
++      : alternateAction === "queue"
++        ? alternateShortcutLabel
++          ? gt("Click to steer, {modifier}-click or {shortcut} to queue", {
++              modifier,
++              shortcut: alternateShortcutLabel,
++            })
++          : gt("Click to steer, {modifier}-click to queue", { modifier })
++        : alternateShortcutLabel
++          ? gt("Click to queue, {modifier}-click or {shortcut} to steer", {
++              modifier,
++              shortcut: alternateShortcutLabel,
++            })
++          : gt("Click to queue, {modifier}-click to steer", { modifier });
+   const submitTooltip =
+     submitStatus ??
+     (compactsBeforeSend
+diff --git a/apps/web/src/components/chat/composerCommandKey.ts b/apps/web/src/components/chat/composerCommandKey.ts
+index 3889558a..b89467c2 100644
+--- a/apps/web/src/components/chat/composerCommandKey.ts
++++ b/apps/web/src/components/chat/composerCommandKey.ts
+@@ -46,7 +46,7 @@ export function composerCommandKeyHandler(input: {
+   readonly routeKind: ChatComposerProps["routeKind"];
+   readonly phase: ChatComposerProps["phase"];
+   readonly canSteer: boolean;
+-  readonly followUpBehavior: ChatComposerProps["settings"]["followUpBehavior"];
++  readonly followUpBehavior: ChatComposerProps["settings"]["followUpBehavior"] | "restart";
+   readonly isSoftwareKeyboardOpen: boolean;
+   readonly isLiteralPendingAnswer: boolean;
+   readonly pendingUserInputs: ReadonlyArray<PendingUserInput>;
+diff --git a/apps/web/src/components/settings/ProviderInstanceCard.tsx b/apps/web/src/components/settings/ProviderInstanceCard.tsx
+index cd5455cc..8cb0f3bc 100644
+--- a/apps/web/src/components/settings/ProviderInstanceCard.tsx
++++ b/apps/web/src/components/settings/ProviderInstanceCard.tsx
+@@ -717,6 +717,7 @@ interface ProviderInstanceCardProps {
+   readonly onDelete?: (() => void) | undefined;
+   readonly headerAction?: ReactNode | undefined;
+   readonly setup?: ReactNode;
++  readonly followUpControl?: ReactNode;
+   readonly runtime?: ReactNode;
+   readonly hiddenModels: ReadonlyArray<string>;
+   readonly favoriteModels: ReadonlyArray<string>;
+@@ -791,6 +792,7 @@ export function ProviderInstanceCard({
+   onDelete,
+   headerAction,
+   setup,
++  followUpControl,
+   runtime,
+   hiddenModels,
+   favoriteModels,
+@@ -1424,6 +1426,7 @@ export function ProviderInstanceCard({
+         </SettingsSection>
+       ) : null}
+ 
++      {followUpControl}
+       {instance.driver === "codex" && readCodexSetupMode(instance.config) === "managed" ? (
+         <div
+           inert={readOnly}
+diff --git a/apps/web/src/components/settings/ProviderSettingsPanel.tsx b/apps/web/src/components/settings/ProviderSettingsPanel.tsx
+index 892c9cd2..1d5aac31 100644
+--- a/apps/web/src/components/settings/ProviderSettingsPanel.tsx
++++ b/apps/web/src/components/settings/ProviderSettingsPanel.tsx
+@@ -1325,7 +1325,7 @@ function ProviderInstanceRow({
+   readonly projectOverrideValue: boolean | undefined;
+   readonly projectOverrideEffectiveEnabled: boolean;
+   readonly modelPreferences:
+-    | { readonly hiddenModels: ReadonlyArray<string>; readonly modelOrder: ReadonlyArray<string> }
++    | NonNullable<UnifiedSettings["providerModelPreferences"]>[ProviderInstanceId]
+     | undefined;
+   readonly favorites: UnifiedSettings["favorites"];
+   readonly actions: ProviderInstanceRowActions;
+@@ -1385,6 +1385,40 @@ function ProviderInstanceRow({
+       selected={selected}
+       onSelect={mode === "list" ? () => actions.selectInstance(instanceId) : undefined}
+       readOnly={readOnly}
++      followUpControl={
++        mode === "editor" ? (
++          <SettingsRow
++            title={gt("Running turn")}
++            description={gt("Default action for follow-up messages to this provider.")}
++          >
++            <select
++              aria-label={gt("Running turn")}
++              disabled={readOnly || !canWriteSettings}
++              value={
++                modelPreferences?.followUp === "restart"
++                  ? "restart"
++                  : driver === "claudeAgent" || driver === "acpRegistry"
++                    ? "queue"
++                    : (modelPreferences?.followUp ?? "steer")
++              }
++              onChange={(event) => {
++                const mode = event.target.value;
++                if (mode === "steer" || mode === "queue" || mode === "restart") {
++                  void actions.updateModelPreferences({
++                    setProviderFollowUp: { [instanceId]: mode },
++                  });
++                }
++              }}
++            >
++              {driver !== "claudeAgent" && driver !== "acpRegistry" && (
++                <option value="steer">{gt("Steer")}</option>
++              )}
++              <option value="queue">{gt("Queue")}</option>
++              <option value="restart">{gt("Interrupt & send")}</option>
++            </select>
++          </SettingsRow>
++        ) : null
++      }
+       runtime={
+         mode === "editor" && codexSetupMode === "managed" ? (
+           <CodexManagedRuntimeFields
+diff --git a/packages/client-runtime/src/state/composerDispatch.ts b/packages/client-runtime/src/state/composerDispatch.ts
+index 3860bfc5..2d2e4d5b 100644
+--- a/packages/client-runtime/src/state/composerDispatch.ts
++++ b/packages/client-runtime/src/state/composerDispatch.ts
+@@ -14,7 +14,8 @@ export function resolveComposerDispatchMode(input: {
+   readonly canSteer?: boolean;
+ }): ComposerDispatchMode {
+   if (!input.running) return "auto";
+-  if (input.canSteer === false) return "queue";
++  if (input.canSteer === false)
++    return input.activeTurnDefault === "restart" && !input.alternateModifier ? "restart" : "queue";
+   const defaultAction = input.activeTurnDefault ?? "steer";
+   if (input.alternateModifier) return defaultAction === "queue" ? "steer" : "queue";
+   return defaultAction;
+diff --git a/packages/client-runtime/src/work-log/presentation.ts b/packages/client-runtime/src/work-log/presentation.ts
+index 676f147a..e0c303d0 100644
+--- a/packages/client-runtime/src/work-log/presentation.ts
++++ b/packages/client-runtime/src/work-log/presentation.ts
+@@ -420,6 +420,7 @@ export function toolGroupAction(entry: WorkLogPresentationEntry): ToolGroupActio
+ 
+ function computeToolGroupAction(entry: WorkLogPresentationEntry): ToolGroupAction {
+   if (entry.itemType === "thread_created") return "thread-create";
++  if (workEntryReadPaths(entry) !== undefined) return "read";
+   const presentation = resolveWorkEntryToolPresentation(entry);
+   if (presentation?.action !== undefined) return presentation.action;
+   if (presentation?.icon === "browser") return "browser";
+@@ -520,10 +521,30 @@ export function resolveViewedImageAsset(
+   return { resource: media.resource, alt: media.name, srcFragment: media.srcFragment };
+ }
+ 
++function workEntryReadPaths(entry: WorkLogPresentationEntry): readonly string[] | undefined {
++  const item = entry.structuredPayload;
++  return item?.type === "command_execution" || item?.type === "dynamic_tool"
++    ? item.readPaths
++    : undefined;
++}
++
+ function toolGroupActionCount(
+   action: ToolGroupAction,
+   entries: ReadonlyArray<WorkLogPresentationEntry>,
+ ): number {
++  if (action === "read") {
++    const files = new Set<string>();
++    let anonymousReads = 0;
++    for (const entry of entries) {
++      const paths = workEntryReadPaths(entry);
++      if (paths?.length) {
++        for (const path of paths) files.add(path);
++      } else {
++        anonymousReads++;
++      }
++    }
++    return files.size + anonymousReads;
++  }
+   if (action !== "edit") return entries.length;
+   const changedFiles = new Set<string>();
+   let editsWithoutFileDetails = 0;
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+index 8b05c12e..2e93cb13 100644
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -1923,6 +1923,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
+   Schema.Struct({
+     ...OrchestrationV2TurnItemBaseFields,
+     type: Schema.Literal("command_execution"),
++    readPaths: Schema.optional(Schema.Array(Schema.String)),
+     input: Schema.String,
+     output: Schema.optional(Schema.String),
+     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
+@@ -2069,6 +2070,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
+   Schema.Struct({
+     ...OrchestrationV2TurnItemBaseFields,
+     type: Schema.Literal("dynamic_tool"),
++    readPaths: Schema.optional(Schema.Array(Schema.String)),
+     toolName: Schema.NullOr(TrimmedNonEmptyString),
+     viewedImagePath: Schema.optional(TrimmedNonEmptyString),
+     input: Schema.Unknown,
+@@ -2817,6 +2819,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
+   Schema.Struct({
+     ...OrchestrationV2TurnItemJsonBaseFields,
+     type: Schema.Literal("command_execution"),
++    readPaths: Schema.optional(Schema.Array(Schema.String)),
+     input: Schema.String,
+     output: Schema.optional(Schema.String),
+     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
+@@ -2956,6 +2959,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
+   Schema.Struct({
+     ...OrchestrationV2TurnItemJsonBaseFields,
+     type: Schema.Literal("dynamic_tool"),
++    readPaths: Schema.optional(Schema.Array(Schema.String)),
+     toolName: Schema.NullOr(TrimmedNonEmptyString),
+     viewedImagePath: Schema.optional(TrimmedNonEmptyString),
+     input: Schema.Unknown,
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index b0726b07..a5f1f75f 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -371,6 +371,7 @@ export const ModelFavorites = Schema.Array(ModelFavorite);
+ export const ProviderModelPreferences = Schema.Record(
+   ProviderInstanceId,
+   Schema.Struct({
++    followUp: Schema.optionalKey(Schema.Literals(["steer", "queue", "restart"])),
+     hiddenModels: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+     modelOrder: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+   }),
+@@ -1820,6 +1821,9 @@ export const ServerSettingsPatch = Schema.Struct({
+   setModelsHidden: Schema.optionalKey(
+     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, hidden: Schema.Boolean })),
+   ),
++  setProviderFollowUp: Schema.optionalKey(
++    Schema.Record(ProviderInstanceId, Schema.Literals(["steer", "queue", "restart"])),
++  ),
+   setProviderModelOrder: Schema.optionalKey(
+     Schema.Struct({ provider: ProviderInstanceId, modelOrder: Schema.Array(TrimmedString) }),
+   ),

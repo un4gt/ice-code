@@ -9,6 +9,8 @@ Status: resolved
 
 下方验收基于从固定 T3 Code 修订构建的 React 页面，并使用了 ice code 品牌资源。上游 MIT 许可证保存在仓库根目录。[验收所用修订](../06-web-reference.md) · [许可证](../../../LICENSE.t3code)
 
+从干净的固定修订构建 Ice 网页时，在源码副本中依次应用 [终端焦点补丁](../../../scripts/patches/t3code-terminal-focus.patch) 和 [运行中发送与活动摘要补丁](../../../scripts/patches/t3code-follow-up.patch)。在 Windows 上可用 `git apply --ignore-space-change <补丁路径>` 兼容检出的换行符。在副本的 `apps/web` 下运行 `bun run build --outDir <Ice 仓库>/apps/web/dist`，再回到 Ice 仓库运行 `node scripts/sync-web-icons.mjs apps/web/dist`。使用 `--dev-url` 时由应用了相同补丁的源码副本启动 Vite。
+
 ## 分层
 
 - `core::workspace` 管理目录解析和浏览，`core::orchestration` 定义项目、线程、模型选择、消息、运行及状态转换。路径使用 `PathBuf`，应用线程 ID 与 Codex 的原生线程 ID 分开保存。
