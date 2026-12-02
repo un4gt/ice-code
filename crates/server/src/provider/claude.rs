@@ -124,6 +124,7 @@ impl Claude {
                 inventory
                     .skills
                     .push(t3coder_core::provider::inventory::Skill {
+                        scope: item["scope"].as_str().map(str::to_owned),
                         name: name.into(),
                         path: item["path"]
                             .as_str()

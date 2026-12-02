@@ -99,8 +99,15 @@ pub(super) fn launch_command(
 ) -> io::Result<Command> {
     let mut command = command::configured(executable.program.as_os_str())?;
     executable.apply(&mut command);
+    // Earlier entries are defaults. Preserve explicit overrides such as -model_speeds.
+    let mut flags = std::ffi::OsString::from("model_speeds");
+    if let Some(inherited) = std::env::var_os("OPENCODE_FLAGS") {
+        flags.push(",");
+        flags.push(inherited);
+    }
     command
         .current_dir(cwd)
+        .env("OPENCODE_FLAGS", flags)
         .env("XDG_CONFIG_HOME", data.join("config"))
         .env("XDG_DATA_HOME", data.join("data"))
         .env("XDG_CACHE_HOME", data.join("cache"))

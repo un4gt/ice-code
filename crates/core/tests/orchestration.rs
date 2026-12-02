@@ -159,6 +159,7 @@ fn run_start_and_attention_apply_to_the_current_run() -> io::Result<()> {
     let thread = workspace.thread_mut("thread")?;
     assert_eq!(thread.section(now, true), ThreadSection::Snoozed);
     thread.runs[0].approvals.push(PendingApproval {
+        created_at: now.to_string(),
         id: Uuid::nil(),
         prompt: ApprovalPrompt {
             kind: ApprovalKind::Command,

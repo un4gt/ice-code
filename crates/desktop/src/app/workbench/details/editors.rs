@@ -89,12 +89,17 @@ impl Pane {
         Task::none()
     }
 
-    pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+    pub(super) fn preferred(&self) -> Option<&Editor> {
         let available = self.editors.as_deref().unwrap_or_default();
-        let preferred = available
+        available
             .iter()
             .find(|editor| Some(editor.id) == self.selected)
-            .or(available.first());
+            .or(available.first())
+    }
+
+    pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+        let available = self.editors.as_deref().unwrap_or_default();
+        let preferred = self.preferred();
         let (icon, title) = match preferred {
             Some(editor) => (
                 editor_icon(editor.id, cs),

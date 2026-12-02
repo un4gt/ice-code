@@ -14,6 +14,7 @@ use crate::activation;
 mod accessibility;
 mod backend;
 mod brand;
+mod notifications;
 mod scrolling;
 mod settings;
 mod style;
@@ -27,6 +28,9 @@ use self::{backend::Backend, settings::Settings, windows::Windows, workbench::Wo
 
 #[derive(Debug)]
 enum Message {
+    #[cfg(windows)]
+    WorkspaceActivated(activation::OpenWorkspace, io::Result<String>),
+    Notification(notifications::Event),
     Activation(activation::Message),
     #[cfg(windows)]
     Accessibility(accessibility::Event),
@@ -38,6 +42,9 @@ enum Message {
 }
 
 struct Desktop {
+    #[cfg(windows)]
+    pending_activation: Option<activation::OpenWorkspace>,
+    notifications: notifications::Notifications,
     userdata: PathBuf,
     activation_errors: mpsc::Sender<io::Error>,
     backend: Backend,
@@ -72,6 +79,9 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
             workbench.show_settings_error(error);
         }
         let mut desktop = Desktop {
+            #[cfg(windows)]
+            pending_activation: None,
+            notifications: Default::default(),
             settings,
             userdata,
             activation_errors: activation_errors.clone(),
@@ -146,6 +156,18 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
 }
 
 impl Desktop {
+    fn finish_activation(&mut self, command: activation::OpenWorkspace) -> Task<Message> {
+        if command.completed.is_closed() {
+            return Task::none();
+        }
+        let open = self
+            .workbench
+            .open(command.path, &self.backend)
+            .map(Message::Workbench);
+        let _ = command.completed.send(Ok(()));
+        Task::batch([open, self.windows.focus_main().map(Message::Window)])
+    }
+
     fn title(&self, _: window::Id) -> String {
         if self.settings.remote_selected()
             && let Some((_, _, snapshot)) = self.settings.paired_workspace()
@@ -170,7 +192,11 @@ impl Desktop {
         let refresh = self.accessibility.active
             && !matches!(&message, Message::Accessibility(_))
             && !self.closing;
+        let mode = self.settings.preferences.notification_mode;
         let task = self.dispatch(message);
+        if mode != self.settings.preferences.notification_mode {
+            self.notifications.clear();
+        }
         #[cfg(windows)]
         if refresh && !self.closing {
             return Task::batch([
@@ -186,6 +212,7 @@ impl Desktop {
             return Task::none();
         }
         match message {
+            Message::Notification(event) => self.notification_event(event),
             #[cfg(windows)]
             Message::Accessibility(event) => {
                 let remote = self.settings.remote_selected()
@@ -214,24 +241,75 @@ impl Desktop {
                 self.settings.system_theme = mode;
                 Task::none()
             }
+            #[cfg(windows)]
             Message::Activation(activation::Message::Open(command)) => {
                 if command.completed.is_closed() {
                     return Task::none();
                 }
-                let open = self
-                    .workbench
-                    .open(command.path, &self.backend)
-                    .map(Message::Workbench);
-                let _ = command.completed.send(());
-                Task::batch([open, self.windows.focus_main().map(Message::Window)])
+                let Some(session) = self.backend.session.clone() else {
+                    if let Some(error) = &self.backend.error {
+                        let _ = command.completed.send(Err(io::Error::other(error.clone())));
+                    } else {
+                        self.pending_activation = Some(command);
+                    }
+                    return Task::none();
+                };
+                let path = command.path.clone();
+                Task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        session.open_project(&path, &path).map(|project| project.id)
+                    })
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|r| r);
+                    Message::WorkspaceActivated(command, result)
+                })
+            }
+            #[cfg(windows)]
+            Message::WorkspaceActivated(mut command, result) => {
+                if command.completed.is_closed() {
+                    return Task::none();
+                }
+                let result = result.and_then(|project| {
+                    let session = self
+                        .backend
+                        .session
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Workspace session closed"))?;
+                    session.set_project_mcp_environment(
+                        &project,
+                        std::mem::take(&mut command.environment),
+                    )
+                });
+                if let Err(error) = result {
+                    let _ = command.completed.send(Err(error));
+                    return Task::none();
+                }
+                self.finish_activation(command)
+            }
+            #[cfg(not(windows))]
+            Message::Activation(activation::Message::Open(command)) => {
+                self.finish_activation(command)
             }
             Message::Activation(activation::Message::Failed(error)) => {
                 let _ = self.activation_errors.send(error);
                 self.shutdown().chain(iced::exit())
             }
             Message::Backend(message) => match self.backend.update(message) {
-                backend::Action::None => Task::none(),
+                backend::Action::None => {
+                    #[cfg(windows)]
+                    if let Some(error) = &self.backend.error
+                        && let Some(command) = self.pending_activation.take()
+                    {
+                        let _ = command.completed.send(Err(io::Error::other(error.clone())));
+                    }
+                    Task::none()
+                }
                 backend::Action::Connected(events) => {
+                    let notices = self.notifications.local(
+                        &self.backend.workspace,
+                        self.settings.preferences.notification_mode,
+                    );
                     if let Some(error) = self
                         .backend
                         .session
@@ -241,6 +319,13 @@ impl Desktop {
                         self.workbench.show_settings_error(error.to_owned());
                     }
                     Task::batch([
+                        #[cfg(windows)]
+                        self.pending_activation
+                            .take()
+                            .map_or_else(Task::none, |open| {
+                                Task::done(Message::Activation(activation::Message::Open(open)))
+                            }),
+                        notices.map(Message::Notification),
                         events.map(Message::Backend),
                         self.workbench
                             .connect(&self.backend)
@@ -251,7 +336,15 @@ impl Desktop {
                     if self.settings.preferences.in_app_notifications {
                         self.workbench.notify_completed_turns(&completed);
                     }
-                    self.workbench.sync(&self.backend).map(Message::Workbench)
+                    Task::batch([
+                        self.notifications
+                            .local(
+                                &self.backend.workspace,
+                                self.settings.preferences.notification_mode,
+                            )
+                            .map(Message::Notification),
+                        self.workbench.sync(&self.backend).map(Message::Workbench),
+                    ])
                 }
             },
             Message::Remote(generation, event) => {
@@ -357,7 +450,26 @@ impl Desktop {
                 };
                 if remote_changed {
                     if let Some((generation, remote, snapshot)) = self.settings.paired_workspace() {
+                        self.notifications.forget_remote(Some(generation));
+                        let notices = snapshot.notification_threads.as_ref().map_or_else(
+                            Task::none,
+                            |threads| {
+                                self.notifications.observe(
+                                    Some(generation),
+                                    threads.clone(),
+                                    self.settings.preferences.notification_mode,
+                                )
+                            },
+                        );
                         return Task::batch([
+                            self.notifications
+                                .review_guides(
+                                    Some(generation),
+                                    &snapshot.workspace.pull_request_guides,
+                                    self.settings.preferences.notification_mode,
+                                )
+                                .map(Message::Notification),
+                            notices.map(Message::Notification),
                             task,
                             self.remote
                                 .snapshot(generation, remote, snapshot)
@@ -365,6 +477,7 @@ impl Desktop {
                         ]);
                     }
                     self.remote = Default::default();
+                    self.notifications.forget_remote(None);
                 }
                 task
             }
@@ -533,6 +646,14 @@ impl Desktop {
     }
 
     fn update_window(&mut self, message: windows::Message) -> Task<Message> {
+        if let windows::Message::Focus(id, focused) = &message
+            && self.windows.is_main(*id)
+        {
+            self.notifications.focused = *focused;
+            if *focused {
+                self.notifications.clear()
+            }
+        }
         if let windows::Message::KeyPress(id, press) = &message
             && self.windows.is_main(*id)
             && self.settings.is_open()
@@ -612,6 +733,7 @@ impl Desktop {
 
     fn shutdown(&mut self) -> Task<Message> {
         self.closing = true;
+        self.notifications.clear();
         if self.backend.session.is_some() {
             let tabs = self.workbench.saved_right_panel(&self.backend.workspace);
             if let Err(error) = self.settings.save_right_panel_tabs(tabs) {
@@ -621,7 +743,146 @@ impl Desktop {
         self.backend.shutdown().map(Message::Backend)
     }
 
+    fn notification_event(&mut self, event: notifications::Event) -> Task<Message> {
+        use notifications::{Event, Target};
+        match event {
+            Event::GuideLoaded(g, key, result) => {
+                if self.settings.paired_workspace().map(|(n, _, _)| n) == Some(g) {
+                    match result {
+                        Ok(record) => self.notifications.guide = Some((key, record)),
+                        Err(error) => self.workbench.show_settings_error(error),
+                    }
+                }
+                Task::none()
+            }
+            Event::CloseGuide => {
+                self.notifications.guide = None;
+                Task::none()
+            }
+            Event::Release(key, token, title) => self
+                .notifications
+                .release(
+                    key,
+                    token,
+                    title,
+                    self.settings.preferences.notification_mode,
+                )
+                .map(Message::Notification),
+            Event::Finished(key, id, result) => {
+                self.notifications.finished(&key, id);
+                match result {
+                    Err(e) => {
+                        self.workbench
+                            .show_settings_error(format!("System notification: {e}"));
+                        return Task::none();
+                    }
+                    Ok(false) => return Task::none(),
+                    Ok(true) => {}
+                }
+                let open = match key {
+                    Target::Guide(Some(g), key) => {
+                        let Some((current, remote, _)) = self.settings.paired_workspace() else {
+                            return Task::none();
+                        };
+                        if g != current {
+                            return Task::none();
+                        }
+                        let Some((host, pr)) = key.split_once('/') else {
+                            return Task::none();
+                        };
+                        let Some((repo, number)) = pr
+                            .rsplit_once('#')
+                            .and_then(|(repo, n)| Some((repo, n.parse::<u64>().ok()?)))
+                        else {
+                            return Task::none();
+                        };
+                        let payload =
+                            serde_json::json!({"repository":repo,"host":host,"number":number});
+                        let remote = remote.clone();
+                        Task::perform(
+                            async move {
+                                let record = remote
+                                    .request("pullRequests.reviewGuide", payload)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                serde_json::from_value(record).map_err(|e| e.to_string())
+                            },
+                            move |result| Message::Notification(Event::GuideLoaded(g, key, result)),
+                        )
+                    }
+                    Target::Guide(None, key) => {
+                        self.notifications.guide = self
+                            .backend
+                            .workspace
+                            .pull_request_guides
+                            .get(&key)
+                            .cloned()
+                            .map(|record| (key, record));
+                        Task::none()
+                    }
+                    Target::Thread(env, id) => {
+                        if let Some(g) = env
+                            && self.settings.paired_workspace().map(|(n, _, _)| n) != Some(g)
+                        {
+                            return Task::none();
+                        }
+                        self.settings.update(settings::Message::Close);
+                        if self.settings.remote_selected() != env.is_some() {
+                            self.settings.update(settings::Message::Provider(
+                                settings::providers::Message::Remote(env.is_some()),
+                            ));
+                        }
+                        if let Some(g) = env {
+                            let open = self
+                                .remote
+                                .workbench
+                                .open_thread_from_settings(id, &self.remote.backend)
+                                .map(workbench::remote::Event::Workbench);
+                            Task::batch([open, self.remote.subscribe()])
+                                .map(move |e| Message::Remote(g, e))
+                        } else {
+                            self.workbench
+                                .open_thread_from_settings(id, &self.backend)
+                                .map(Message::Workbench)
+                        }
+                    }
+                };
+                Task::batch([self.windows.focus_main().map(Message::Window), open])
+            }
+        }
+    }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        let base = self.workspace_view(id);
+        let Some((key, record)) = self.notifications.guide.as_ref() else {
+            return base;
+        };
+        let mut content = column![].spacing(10);
+        if let Some(run) = record.run.as_ref().filter(|r| r["_tag"] == "Failed") {
+            content = content.push(text(
+                run["detail"].as_str().unwrap_or("Review guide failed"),
+            ));
+        } else if let Some(stops) = record.guide.as_ref().and_then(|g| g["stops"].as_array()) {
+            for stop in stops {
+                content = content
+                    .push(
+                        text(stop["title"].as_str().unwrap_or_default())
+                            .font(shadcn_iced::font::semibold()),
+                    )
+                    .push(text(stop["summary"].as_str().unwrap_or_default()));
+            }
+        }
+        let modal: Element<'_, notifications::Event> =
+            shadcn_iced::dialog::dialog(Space::new().width(iced::Fill).height(iced::Fill), true)
+                .title("Review guide")
+                .description(key.clone())
+                .width(640.0)
+                .content(iced::widget::scrollable(content).height(iced::Length::Shrink))
+                .on_close(notifications::Event::CloseGuide)
+                .into();
+        iced::widget::stack![base, modal.map(Message::Notification)].into()
+    }
+
+    fn workspace_view(&self, id: window::Id) -> Element<'_, Message> {
         if !self.windows.is_main(id) {
             return Space::new().into();
         }

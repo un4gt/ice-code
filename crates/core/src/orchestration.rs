@@ -42,6 +42,61 @@ pub struct ProviderModel {
     pub reasoning_efforts: Vec<String>,
     pub default_reasoning_effort: Option<String>,
     pub supports_fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_service_tier: Option<FastServiceTier>,
+}
+
+/// The provider's wire ID for the Fast choice. Boolean fast-mode providers
+/// advertise supports_fast without a service tier.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FastServiceTier {
+    pub id: String,
+    pub is_default: bool,
+    /// Some providers used this selectable model slug before exposing speed separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_slug: Option<String>,
+}
+
+impl ProviderModel {
+    pub fn matches_slug(&self, slug: &str) -> bool {
+        self.slug == slug
+            || self
+                .fast_service_tier
+                .as_ref()
+                .and_then(|tier| tier.model_slug.as_deref())
+                == Some(slug)
+    }
+}
+
+impl FastServiceTier {
+    pub fn from_catalog<'a>(
+        ids: impl Iterator<Item = &'a str>,
+        default: Option<&str>,
+    ) -> Option<Self> {
+        let id = ids
+            .filter(|id| matches!(*id, "fast" | "priority"))
+            .max_by_key(|id| (Some(*id) == default, *id == "priority"))?;
+        Some(Self {
+            id: id.to_owned(),
+            is_default: Some(id) == default,
+            model_slug: None,
+        })
+    }
+
+    pub fn id_for(&self, speed: ModelSpeed) -> &str {
+        match speed {
+            ModelSpeed::Fast => &self.id,
+            ModelSpeed::Standard => "default",
+        }
+    }
+
+    pub fn default_speed(&self) -> ModelSpeed {
+        if self.is_default {
+            ModelSpeed::Fast
+        } else {
+            ModelSpeed::Standard
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -97,12 +152,14 @@ pub struct ApprovalPrompt {
 #[derive(Clone, Debug)]
 pub struct PendingApproval {
     pub id: Uuid,
+    pub created_at: String,
     pub prompt: ApprovalPrompt,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingQuestion {
     pub id: Uuid,
+    pub created_at: String,
     pub questions: Vec<serde_json::Value>,
 }
 
@@ -196,6 +253,10 @@ pub struct Run {
     pub diff: Option<String>,
     pub status: RunStatus,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_limit_reached: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_requested: bool,
     pub requested_at: String,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
@@ -601,6 +662,8 @@ impl Run {
             items: Vec::new(),
             diff: None,
             status: RunStatus::Starting,
+            usage_limit_reached: false,
+            stop_requested: false,
             error: None,
             requested_at: timestamp(),
             started_at: None,

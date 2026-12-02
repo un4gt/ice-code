@@ -46,6 +46,8 @@ pub(crate) struct Pi {
     config: Config,
     skills: Option<Vec<t3coder_core::provider::inventory::Skill>>,
     rpc: Rpc,
+    _extension_dir: tempfile::TempDir,
+    tier_may_be_set: bool,
     cwd: PathBuf,
     session_dir: PathBuf,
     initial: Option<Session>,
@@ -67,7 +69,18 @@ impl Pi {
         fs::create_dir_all(&session_dir)?;
         let canonical_cwd = fs::canonicalize(&cwd)?;
         let canonical_sessions = fs::canonicalize(&session_dir)?;
-        let mut rpc = config
+        let extension_dir = tempfile::tempdir()?;
+        let extension = extension_dir.path().join("ice-service-tier.js");
+        fs::write(&extension, include_bytes!("pi/service-tier.js"))?;
+        let mut launch = config.clone();
+        launch.launch_args.extend([
+            "--extension".into(),
+            extension
+                .to_str()
+                .ok_or_else(|| invalid("Invalid Pi extension path"))?
+                .into(),
+        ]);
+        let mut rpc = launch
             .start(&cwd, Some(&session_dir), &mut Default::default())
             .await?;
         let initial = match State::read(&mut rpc)
@@ -84,6 +97,8 @@ impl Pi {
             config: config.clone(),
             skills: None,
             rpc,
+            _extension_dir: extension_dir,
+            tier_may_be_set: false,
             cwd: canonical_cwd,
             session_dir: canonical_sessions,
             initial: Some(initial),
@@ -171,6 +186,10 @@ impl Pi {
             if item["source"] == "skill" {
                 let name = name.strip_prefix("skill:").unwrap_or(name);
                 inventory.skills.push(Skill {
+                    scope: item["sourceInfo"]["scope"]
+                        .as_str()
+                        .or(item["scope"].as_str())
+                        .map(str::to_owned),
                     name: name.into(),
                     path: item["sourceInfo"]["path"]
                         .as_str()
@@ -214,6 +233,55 @@ impl Pi {
 
     pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
         self.rpc.shutdown().await
+    }
+
+    async fn set_speed(
+        &mut self,
+        model: &catalog::Model,
+        speed: Option<ModelSpeed>,
+    ) -> io::Result<()> {
+        let tier = if speed == Some(ModelSpeed::Fast) {
+            Some(model.fast_tier().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "This Pi model does not advertise a Fast service tier",
+                )
+            })?)
+        } else {
+            None
+        };
+        if tier.is_none() && !self.tier_may_be_set {
+            return Ok(());
+        }
+        // Pi sends unknown slash commands to the model as ordinary prompts.
+        let commands = self
+            .rpc
+            .call(serde_json::json!({"type":"get_commands"}))
+            .await?
+            .data("get_commands")?;
+        if !commands["commands"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["name"] == "ice-service-tier" && item["source"] == "extension")
+        }) {
+            return Err(invalid("Pi did not load the Ice service tier extension"));
+        }
+        let message = match &tier {
+            Some(tier) => format!("/ice-service-tier {}", tier.id),
+            None => "/ice-service-tier".into(),
+        };
+        self.tier_may_be_set = true;
+        let reply = self
+            .rpc
+            .call(serde_json::json!({"type":"prompt","message":message}))
+            .await?
+            .data("prompt")?;
+        if reply["disposition"] != "handled" {
+            self.rpc.close();
+            return Err(invalid("Pi did not handle the Ice service tier command"));
+        }
+        self.tier_may_be_set = tier.is_some();
+        Ok(())
     }
 
     async fn open(&mut self, request: ThreadRequest<'_>) -> io::Result<String> {
@@ -384,12 +452,11 @@ impl Provider for Pi {
                 ));
             }
             if request.options.interaction_mode != InteractionMode::Default
-                || request.options.speed == Some(ModelSpeed::Fast)
                 || request.output_instructions.is_some()
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "Pi does not support plan mode, fast mode or Ice structured output",
+                    "Pi does not support plan mode or Ice structured output",
                 ));
             }
             if self.active.is_some() || !self.events.is_empty() {
@@ -410,6 +477,14 @@ impl Provider for Pi {
             if !session.matches(&state, &self.session_dir) || !state.idle() {
                 return Err(invalid("Pi is not idle on the requested session"));
             }
+            let model = catalog::configure(
+                &mut self.rpc,
+                &state,
+                request.model,
+                request.options.reasoning_effort.as_deref(),
+            )
+            .await?;
+            self.set_speed(&model, request.options.speed).await?;
             let (command, args) = request
                 .text
                 .trim()
@@ -427,13 +502,6 @@ impl Provider for Pi {
                 self.active = Some(Run::start(turn.clone(), false, &mut self.rpc, params)?);
                 return Ok(turn);
             }
-            let model = catalog::configure(
-                &mut self.rpc,
-                &state,
-                request.model,
-                request.options.reasoning_effort.as_deref(),
-            )
-            .await?;
             let accepts_images = model.has_images();
             let text = self.skill_prompt(request.text).await?;
             let prompt = input::message(

@@ -100,6 +100,7 @@ pub(super) struct Orchestration {
 
 struct Store {
     workspace: Workspace,
+    project_mcp_env: HashMap<String, Arc<t3coder_core::provider::mcp_environment::McpEnvironment>>,
     active: HashMap<Uuid, ActiveRun>,
     idle_codex: HashMap<String, codex_sessions::Idle>,
     idle_acp: HashMap<String, native_sessions::LiveAcp>,
@@ -227,6 +228,7 @@ impl Orchestration {
             _lock: lock,
             environment: Box::new(LocalEnvironment::load(directory)?),
             store: Mutex::new(Store {
+                project_mcp_env: HashMap::new(),
                 workspace,
                 active: HashMap::new(),
                 idle_codex: HashMap::new(),
@@ -531,12 +533,12 @@ impl Orchestration {
                 .filter(|thread| {
                     !thread.is_side_chat() && thread.model.instance_id == CODEX_INSTANCE
                 })
-                .and_then(|thread| thread.native_id.clone())
+                .and_then(|thread| Some((thread.native_id.clone()?, thread.project_id.clone())))
         })?;
-        let Some(native) = native else {
+        let Some((native, project)) = native else {
             return Ok(Vec::new());
         };
-        let mut provider = Codex::connect(self.codex_executable()).await?;
+        let mut provider = self.codex_for_project(&project).await?;
         let result = provider.read_subagents(&native).await;
         let _ = provider.shutdown().await;
         result
@@ -610,7 +612,7 @@ impl Orchestration {
         let model = catalog
             .models
             .iter()
-            .find(|model| model.slug == selection.model);
+            .find(|model| model.matches_slug(&selection.model));
         if let Some(effort) = &options.reasoning_effort
             && model.is_none_or(|model| !model.reasoning_efforts.contains(effort))
         {
@@ -895,9 +897,11 @@ impl Orchestration {
         } else {
             self.run_native(&job, &mut stop, &mut commands).await
         };
+        let usage_limit_reached = matches!(&outcome, Ok(TurnStatus::UsageLimit { .. }));
         let (status, error) = match outcome {
             Ok(TurnStatus::Completed) => (RunStatus::Completed, None),
             Ok(TurnStatus::Interrupted) => (RunStatus::Interrupted, None),
+            Ok(TurnStatus::UsageLimit { message }) => (RunStatus::Failed, Some(message)),
             Ok(TurnStatus::Failed { message }) => (
                 RunStatus::Failed,
                 message.or_else(|| Some("The provider turn failed".into())),
@@ -910,6 +914,8 @@ impl Orchestration {
                 && let Some(run) = thread.runs.last_mut().filter(|run| run.id == job.id)
             {
                 run.finish(status, error);
+                run.usage_limit_reached = usage_limit_reached;
+                run.stop_requested = *stop.borrow();
                 let scheduled = run.scheduled_task.map(|id| (id, run.error.clone()));
                 if status == RunStatus::Failed {
                     thread.wake_for_attention(OffsetDateTime::now_utc());
@@ -1163,7 +1169,11 @@ impl Orchestration {
                     }
                     let key = Uuid::new_v4();
                     pending_approvals.insert(id, key);
-                    run.approvals.push(PendingApproval { id: key, prompt });
+                    run.approvals.push(PendingApproval {
+                        id: key,
+                        created_at: timestamp(),
+                        prompt,
+                    });
                     thread.wake_for_attention(OffsetDateTime::now_utc());
                 }
                 ProviderEvent::ApprovalResolved(id) => {
@@ -1185,7 +1195,11 @@ impl Orchestration {
                     }
                     let key = Uuid::new_v4();
                     pending_questions.insert(id, key);
-                    run.questions.push(PendingQuestion { id: key, questions });
+                    run.questions.push(PendingQuestion {
+                        id: key,
+                        created_at: timestamp(),
+                        questions,
+                    });
                     thread.wake_for_attention(OffsetDateTime::now_utc());
                 }
                 ProviderEvent::TurnFinished {

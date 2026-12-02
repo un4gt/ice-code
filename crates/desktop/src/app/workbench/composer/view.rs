@@ -4,20 +4,16 @@ use iced::{
     widget::{Space, column, container, row, text, text_editor},
 };
 use shadcn_iced::{
-    button::{self, Size as ButtonSize, Variant},
     icon::lucide,
     primitive::{composition, composition::is_composing, focus},
     textarea, tokens,
-    tooltip::tooltip,
 };
 use t3coder_core::orchestration::{ModelSelection, Thread};
 use t3coder_server::local::{MAX_ATTACHMENTS, ProviderCatalogs};
 
-use super::{Composer, Defaults, Draft, Message, is_running, model_picker};
+use super::{Composer, Defaults, Draft, Message, active_run, model_picker};
 use crate::app::{
-    settings::{
-        FollowUpBehavior, SendShortcut, Settings, keybindings::Keybindings, typography::Typography,
-    },
+    settings::{SendShortcut, Settings, keybindings::Keybindings, typography::Typography},
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
 };
@@ -62,33 +58,7 @@ impl Composer {
         );
         let permission_error =
             picker_context.and_then(|context| draft.selection.permission_error(context));
-        let prompt = draft.text.text();
-        let has_content = !draft.files.is_empty() || !prompt.trim().is_empty();
-        let enabled = picker_context.is_some()
-            && permission_error.is_none()
-            && !draft.sending
-            && !draft.choosing
-            && has_content;
-        let running = is_running(thread);
-        let follow_up = thread
-            .and_then(|thread| thread.runs.last())
-            .filter(|run| run.status.is_active() && has_content)
-            .map(|run| {
-                let model = picker_context.and_then(|picker| draft.selection.request(picker));
-                let can_steer = draft.can_steer(
-                    run,
-                    model.as_ref().map(|(model, _)| model),
-                    backend.providers.as_ref(),
-                    &prompt,
-                );
-                (
-                    settings
-                        .preferences
-                        .follow_up_behavior
-                        .resolve(can_steer, false),
-                    can_steer,
-                )
-            });
+        let active = active_run(thread);
         let controls = row![
             container(style::icon_button(
                 lucide::PAPERCLIP,
@@ -106,13 +76,11 @@ impl Composer {
             self.model_picker
                 .view(&draft.selection, picker_context, viewport, input_size, cs)
                 .map(Message::ModelPicker),
-            primary_action(
-                draft,
-                running && !has_content,
-                enabled,
-                send_shortcut,
-                follow_up,
-                self.command_modifier
+            self.primary_button(
+                active,
+                picker_context,
+                permission_error.is_none(),
+                settings.preferences
             ),
         ]
         .align_y(Center)
@@ -220,7 +188,7 @@ impl Composer {
                 .as_ref()
                 .map(super::suggestions::Menu::has_choices),
             send_shortcut,
-            running,
+            active.is_some(),
             &settings.keybindings,
             settings.preferences.typography,
             viewport.height,
@@ -283,11 +251,12 @@ fn editor<'a>(
     let line_height = (size * 1.625).round();
     let font = typography.input_font.font();
     let padding = [size * 0.4, size * 0.55];
+    let max_height = (window_height * 0.24).clamp(line_height * 2.0, line_height * 10.0);
     let editor = text_editor(&draft.text)
         .id(EDITOR)
         .placeholder("Ask anything. @ files, $ skills, / commands")
         .min_height(line_height * 2.0 + padding[0] * 2.0)
-        .max_height((window_height * 0.24).clamp(line_height * 2.0, line_height * 10.0))
+        .max_height(max_height)
         .font(font)
         .size(size)
         .line_height(Pixels(line_height))
@@ -346,6 +315,15 @@ fn editor<'a>(
                 return None;
             }
             let binding = text_editor::Binding::from_key_press(key);
+            if matches!(
+                binding,
+                Some(text_editor::Binding::Cut | text_editor::Binding::Copy)
+            ) && draft.text.selected_file_source().is_some()
+            {
+                return Some(text_editor::Binding::Custom(Message::CopyFileSelection {
+                    cut: matches!(binding, Some(text_editor::Binding::Cut)),
+                }));
+            }
             #[cfg(windows)]
             if matches!(binding, Some(text_editor::Binding::Paste))
                 && let Some(source) = super::clipboard::Source::available()
@@ -354,75 +332,12 @@ fn editor<'a>(
             }
             binding
         });
-    composition(super::preedit::editor(editor.into(), font, padding.into())).into()
-}
-
-fn primary_action(
-    draft: &Draft,
-    show_stop: bool,
-    can_send: bool,
-    send_shortcut: SendShortcut,
-    follow_up: Option<(FollowUpBehavior, bool)>,
-    command_modifier: bool,
-) -> Element<'static, Message> {
-    let (icon, variant, label, action) = if show_stop {
-        (
-            lucide::SQUARE,
-            Variant::Ghost,
-            if draft.stopping {
-                "Stopping…"
-            } else {
-                "Stop"
-            }
-            .to_owned(),
-            (!draft.stopping).then_some(Message::Stop),
-        )
-    } else if let Some((mode, can_steer)) = follow_up {
-        let shortcut = send_shortcut.alternate_key(&draft.text.text());
-        let (icon, label) = match mode {
-            FollowUpBehavior::Queue if !can_steer => {
-                (lucide::LIST_PLUS, "Queue message".to_owned())
-            }
-            FollowUpBehavior::Queue => (
-                lucide::LIST_PLUS,
-                format!("Click to queue, Ctrl-click or {shortcut} to steer"),
-            ),
-            FollowUpBehavior::Steer => (
-                lucide::CORNER_UP_RIGHT,
-                format!("Click to steer, Ctrl-click or {shortcut} to queue"),
-            ),
-        };
-        let action = if command_modifier {
-            Message::SendAlternate
-        } else {
-            Message::Send
-        };
-        (icon, Variant::Default, label, can_send.then_some(action))
-    } else {
-        (
-            lucide::ARROW_UP,
-            Variant::Default,
-            if draft.sending {
-                "Sending…".to_owned()
-            } else {
-                format!("Send ({})", send_shortcut.key(&draft.text.text()))
-            },
-            can_send.then_some(Message::Send),
-        )
-    };
-    container(tooltip(
-        button::icon_button(icon)
-            .variant(variant)
-            .size(ButtonSize::IconSm)
-            .rounded(true)
-            .disabled(action.is_none())
-            .on_press_maybe(action),
-        label,
-    ))
-    .id(if show_stop {
-        "composer-stop"
-    } else {
-        "composer-send"
-    })
+    let field = composition(super::preedit::editor(editor.into(), font, padding.into()));
+    iced::widget::stack![
+        field,
+        draft
+            .text
+            .chips(font, size, line_height, padding, max_height)
+    ]
     .into()
 }

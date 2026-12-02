@@ -158,4 +158,5 @@ pub enum TurnStatus {
     Completed,
     Interrupted,
     Failed { message: Option<String> },
+    UsageLimit { message: String },
 }

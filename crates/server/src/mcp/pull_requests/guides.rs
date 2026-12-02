@@ -153,6 +153,112 @@ pub(super) async fn read(context: &Context<'_>, args: Value) -> Result<Value> {
     ))
 }
 
+pub(crate) async fn guide_for_client(
+    state: &crate::ServerState,
+    payload: Value,
+    generate: bool,
+) -> std::io::Result<Value> {
+    use crate::orchestration::CODEX_INSTANCE;
+    use std::io;
+    use t3coder_core::orchestration::ModelSelection;
+
+    let service = &state.orchestration;
+    let target: Target = serde_json::from_value(payload.clone())?;
+    let as_io = |error: Error| io::Error::other(error.into_message());
+    let (repo, number) = parse_target(&target).map_err(as_io)?;
+    let key = review_guides::key(&repo, number);
+    let mut head = None;
+    if generate {
+        let id = payload["projectId"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("Missing project ID"))?;
+        let project = service
+            .read(|ws| {
+                ws.projects
+                    .get(id)
+                    .filter(|p| p.archived_at.is_none())
+                    .cloned()
+            })?
+            .ok_or_else(|| io::Error::other("Open the pull request's project first."))?;
+        let root = project.root.clone();
+        let repos = tokio::task::spawn_blocking(move || repositories(&root))
+            .await
+            .map_err(io::Error::other)?;
+        if !repos.contains(&repo) {
+            return Err(io::Error::other(
+                "The project does not have a matching GitHub remote.",
+            ));
+        }
+        let (model, effort) = {
+            let catalogs = service.catalog.borrow();
+            let catalog = catalogs
+                .get(CODEX_INSTANCE)
+                .filter(|c| c.enabled_for(Some(id)))
+                .ok_or_else(|| {
+                    io::Error::other("Enable Codex in this project to generate a review guide.")
+                })?;
+            if let Some(selection) = project
+                .default_model
+                .as_ref()
+                .filter(|m| m.instance_id == CODEX_INSTANCE)
+            {
+                (
+                    selection.clone(),
+                    project
+                        .default_model_options
+                        .as_ref()
+                        .and_then(|o| o.reasoning_effort.clone()),
+                )
+            } else {
+                let model = catalog
+                    .models
+                    .iter()
+                    .find(|m| m.is_default)
+                    .or_else(|| catalog.models.first())
+                    .ok_or_else(|| {
+                        io::Error::other("Codex has no available model for review guides.")
+                    })?;
+                (
+                    ModelSelection {
+                        instance_id: catalog.instance_id.clone(),
+                        model: model.slug.clone(),
+                    },
+                    model.default_reasoning_effort.clone(),
+                )
+            }
+        };
+        let client = forge::client().map_err(as_io)?;
+        let _claim = service.guide_start.lock().await;
+        let (pull, _) = forge::request(
+            &client,
+            "GET",
+            &format!("/repos/{repo}/pulls/{number}"),
+            None,
+        )
+        .await
+        .map_err(as_io)?;
+        let request = request(&project, repo, number, &pull, model, effort).map_err(as_io)?;
+        head = Some(request.head.clone());
+        service.start_review_guide(request, |ws| {
+            if ws
+                .projects
+                .get(id)
+                .is_some_and(|p| p.root == project.root && p.archived_at.is_none())
+            {
+                Ok(())
+            } else {
+                Err(io::Error::other(
+                    "The project changed while starting the review guide.",
+                ))
+            }
+        })?;
+    }
+    service.read(|ws| {
+        let record = ws.pull_request_guides.get(&key);
+        json!({"guide":record.and_then(|r|r.guide.as_ref()), "run":record.and_then(|r|r.run.as_ref()), "currentHeadSha":head})
+    })
+}
+
 fn request(
     project: &Project,
     repo: crate::local::pull_request::Repository,

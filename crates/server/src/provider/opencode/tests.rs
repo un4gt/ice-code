@@ -11,7 +11,7 @@ use std::{
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, dev::ServerHandle, web};
 use futures_util::stream;
 use serde_json::Value;
-use t3coder_core::orchestration::{ActivityStatus, TokenUsage, TurnOptions};
+use t3coder_core::orchestration::{ActivityStatus, ModelSpeed, TokenUsage, TurnOptions};
 use tokio::{process::Command, sync::mpsc};
 
 use crate::provider::TurnStatus;
@@ -48,6 +48,7 @@ struct Call {
 
 struct Session {
     location: Value,
+    model: Value,
     running: bool,
     inbox: Vec<Value>,
     history: Vec<Value>,
@@ -283,6 +284,9 @@ async fn route(
             } else {
                 json!([
                     {"id":"family/model","providerID":"fake","name":"Fixture Model","variants":[{"id":"high"}],"enabled":true},
+                    {"id":"speed-route-42","providerID":"fake","name":"Fixture Fast","variants":[{"id":"high"}],"enabled":true,
+                     "experimental":{"speed":{"base":"family/model","id":"fast","faster":true}}},
+                    {"id":"family/model","providerID":"other","name":"Variant only","variants":[{"id":"fast"}],"enabled":true},
                     {"id":"hidden","providerID":"fake","name":"Disabled","variants":[],"enabled":false}
                 ])
             };
@@ -323,6 +327,7 @@ async fn route(
                 id.clone(),
                 Session {
                     location: location.clone(),
+                    model: body["model"].clone(),
                     running: false,
                     inbox: Vec::new(),
                     history: Vec::new(),
@@ -353,8 +358,12 @@ async fn route(
                 return HttpResponse::NotFound().finish();
             };
             match (method, rest) {
-                ("GET", []) => data(json!({"id":id,"location":session.location})),
-                ("PATCH", []) | ("POST", ["model" | "agent"]) => empty(),
+                ("GET", []) => data(json!({"id":id,"location":session.location,"model":session.model})),
+                ("POST", ["model"]) => {
+                    session.model = body["model"].clone();
+                    empty()
+                }
+                ("PATCH", []) | ("POST", ["agent"]) => empty(),
                 ("GET", ["inbox"]) => data(json!(session.inbox)),
                 ("DELETE", ["inbox", input]) => {
                     session.inbox.retain(|item| item["id"] != *input);
@@ -483,15 +492,19 @@ async fn advertised_command_with_no_history_completes_without_a_model_prompt() -
 async fn location_catalog_prompt_approvals_and_final_events() -> io::Result<()> {
     let fixture = Fixture::start().await?;
     let catalog = fixture.instance.catalog(&fixture.cwd).await?;
-    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog.len(), 2);
     assert_eq!(catalog[0].slug, "fake/family/model");
     assert_eq!(catalog[0].reasoning_efforts, ["high"]);
     assert!(catalog[0].is_default);
+    assert!(catalog[0].supports_fast);
+    assert!(catalog[0].matches_slug("fake/speed-route-42"));
+    assert!(!catalog[1].supports_fast);
     let (mut provider, session) = fixture.connect(&fixture.cwd).await?;
     let file = fixture.cwd.join("附件 #1.txt");
     std::fs::write(&file, "fixture")?;
     let options = TurnOptions {
         reasoning_effort: Some("high".into()),
+        speed: Some(ModelSpeed::Fast),
         ..TurnOptions::default()
     };
     let files = [FileInput {
@@ -511,7 +524,7 @@ async fn location_catalog_prompt_approvals_and_final_events() -> io::Result<()> 
             .expect("model call");
         assert_eq!(
             model.body["model"],
-            json!({"providerID":"fake","id":"family/model","variant":"high"})
+            json!({"providerID":"fake","id":"speed-route-42","variant":"high"})
         );
         let prompt = state
             .calls
@@ -617,6 +630,19 @@ async fn location_catalog_prompt_approvals_and_final_events() -> io::Result<()> 
     fixture.emit("session.execution.succeeded", json!({"sessionID":session}));
     let (status, events) = settle(&mut provider).await?;
     assert_eq!(status, TurnStatus::Completed);
+    let standard = TurnOptions {
+        speed: Some(ModelSpeed::Standard),
+        ..Default::default()
+    };
+    let mut next_request = turn_request(&session, &standard, &[]);
+    next_request.model = None;
+    provider
+        .prepare_turn(&fixture.instance, &next_request)
+        .await?;
+    assert_eq!(
+        fixture.state().sessions[&session].model,
+        json!({"providerID":"fake","id":"family/model","variant":"high"})
+    );
     assert!(events.iter().any(|event| matches!(event, ProviderEvent::Activity { item, .. }
         if item.id == "msg_reply/tool/tool_one" && item.status == ActivityStatus::Completed && item.detail.as_deref() == Some("done"))));
     assert!(

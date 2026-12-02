@@ -43,6 +43,7 @@ pub(super) fn view<'a>(
     typography: Typography,
     wrap_overrides: &'a HashSet<CodeKey>,
     images: &'a media::Images,
+    selection: &super::selection::Document,
 ) -> Element<'a, Message> {
     let prose = markdown::Style {
         font: typography.chat_font.font(),
@@ -73,6 +74,7 @@ pub(super) fn view<'a>(
         settings,
         &Viewer {
             message,
+            selection: selection.clone(),
             wrap_overrides,
             wrap_code: typography.wrap_code,
             images,
@@ -94,12 +96,25 @@ pub(super) fn view<'a>(
 }
 
 struct Viewer<'a> {
+    selection: super::selection::Document,
     gallery_items: Rc<RefCell<Vec<gallery::Item>>>,
     message: Uuid,
     wrap_overrides: &'a HashSet<CodeKey>,
     wrap_code: bool,
     images: &'a media::Images,
     in_table: bool,
+}
+
+impl<'a> Viewer<'a> {
+    fn links(&self, paragraph: Element<'a, String>, has_links: bool) -> Element<'a, Message> {
+        let root = self.images.directory.as_deref().filter(|_| has_links);
+        super::link_menu::wrap(
+            paragraph,
+            root,
+            self.message,
+            <Self as markdown::Viewer<Message>>::on_link_click,
+        )
+    }
 }
 
 impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
@@ -122,15 +137,24 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         settings: markdown::Settings,
         text: &markdown::Text,
     ) -> Element<'a, Message> {
-        let paragraph = rich_text(text.spans(settings.style))
+        let spans = text.spans(settings.style);
+        let has_links = spans.iter().any(|span| span.link.is_some());
+        let paragraph = rich_text(spans.clone())
             .size(settings.text_size)
             .line_height(LINE_HEIGHT)
             .wrapping(Wrapping::WordOrGlyph)
-            .on_link_click(Self::on_link_click);
+            .on_link_click(std::convert::identity);
+        let paragraph = self.selection.rich(
+            spans,
+            settings.text_size,
+            LINE_HEIGHT.into(),
+            Wrapping::WordOrGlyph,
+            self.links(paragraph.into(), has_links),
+        );
         if self.in_table {
             container(paragraph).max_width(TABLE_CELL_MAX_WIDTH).into()
         } else {
-            paragraph.into()
+            paragraph
         }
     }
 
@@ -142,7 +166,33 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         index: usize,
     ) -> Element<'a, Message> {
         settings.style.font = font::weight(settings.style.font, iced::font::Weight::Semibold);
-        markdown::heading(settings, level, text, index, Self::on_link_click)
+        let spans = text.spans(settings.style);
+        let has_links = spans.iter().any(|span| span.link.is_some());
+        let size = match level {
+            markdown::HeadingLevel::H1 => settings.h1_size,
+            markdown::HeadingLevel::H2 => settings.h2_size,
+            markdown::HeadingLevel::H3 => settings.h3_size,
+            markdown::HeadingLevel::H4 => settings.h4_size,
+            markdown::HeadingLevel::H5 => settings.h5_size,
+            markdown::HeadingLevel::H6 => settings.h6_size,
+        };
+        let title = rich_text(spans.clone())
+            .size(size)
+            .on_link_click(std::convert::identity);
+        let title = self.selection.rich(
+            spans,
+            size,
+            Default::default(),
+            Default::default(),
+            self.links(title.into(), has_links),
+        );
+        container(title)
+            .padding(iced::Padding::ZERO.top(if index > 0 {
+                settings.text_size.0 / 2.0
+            } else {
+                0.0
+            }))
+            .into()
     }
 
     fn code_block(
@@ -190,16 +240,19 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
                 Message::Copy(code.strip_suffix('\n').unwrap_or(code).to_owned()),
                 false,
             );
-        container(block)
-            .style(|theme| {
-                let tokens = tokens(theme);
-                container::Style {
-                    background: (!tokens.is_dark()).then(|| tokens.palette.card.into()),
-                    border: border::rounded(tokens.radius_lg()),
-                    ..Default::default()
-                }
-            })
-            .into()
+        container(
+            self.selection
+                .code(code, shadcn_iced::style::text::XS, block.into()),
+        )
+        .style(|theme| {
+            let tokens = tokens(theme);
+            container::Style {
+                background: (!tokens.is_dark()).then(|| tokens.palette.card.into()),
+                border: border::rounded(tokens.radius_lg()),
+                ..Default::default()
+            }
+        })
+        .into()
     }
 
     fn image(
@@ -255,6 +308,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     ) -> Element<'a, Message> {
         let cell_viewer = Self {
             in_table: true,
+            selection: self.selection.clone(),
             gallery_items: self.gallery_items.clone(),
             ..*self
         };

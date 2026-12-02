@@ -118,9 +118,17 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
             .patch_project_providers(serde_json::from_value(projects.clone())?)
             .await?;
     } else {
+        let mut patch = patch.clone();
+        let guides: Option<bool> = patch
+            .remove("reviewGuidesEnabled")
+            .map(serde_json::from_value)
+            .transpose()?;
         let prefs: t3coder_core::provider::ModelPreferencesPatch =
-            serde_json::from_value(Value::Object(patch.clone()))?;
+            serde_json::from_value(Value::Object(patch))?;
         state.orchestration.update_environment(|_, settings| {
+            if let Some(enabled) = guides {
+                settings.review_guides_enabled = enabled;
+            }
             prefs.apply(&mut settings.preferences);
             Ok(())
         })?;

@@ -10,9 +10,10 @@ use t3coder_core::orchestration::{RunStatus, Thread, Workspace};
 use t3coder_server::local::{Session, SideChatDraft, SideChatTarget};
 use uuid::Uuid;
 
+use super::super::composer::primary_action::PrimaryAction;
 use crate::app::{
     backend,
-    style::{self, ButtonStyle, Colors},
+    style::{self, Colors},
 };
 
 #[derive(Clone, Debug)]
@@ -463,18 +464,26 @@ fn composer<'a>(parent: &str, chat: &'a Chat, running: bool) -> Element<'a, Mess
                 text_editor::Binding::from_key_press(key)
             }),
     );
-    let (label, action) = if running {
+    let (kind, label, action) = if running {
         if chat.stopping.is_some() {
-            ("Stopping…", None)
+            (PrimaryAction::Stop, "Stopping…", None)
         } else {
-            ("Stop", Some(Message::Stop(parent)))
+            (
+                PrimaryAction::Stop,
+                "Stop generation",
+                Some(Message::Stop(parent)),
+            )
         }
     } else if chat.sending.is_some() {
-        ("Sending…", None)
+        (PrimaryAction::Sending, "Sending…", None)
     } else {
-        ("Send", can_send.then_some(Message::Send(parent)))
+        (
+            PrimaryAction::Send,
+            "Send",
+            can_send.then_some(Message::Send(parent)),
+        )
     };
-    let button = style::control(label, ButtonStyle::Primary).on_press_maybe(action);
+    let button = kind.button(label.into(), action);
     column![input, container(button).align_right(Fill)]
         .spacing(6)
         .into()

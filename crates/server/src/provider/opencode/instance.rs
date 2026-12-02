@@ -8,13 +8,14 @@ use std::{
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize};
-use t3coder_core::orchestration::ProviderModel;
+use serde::Deserialize;
+use t3coder_core::orchestration::{ModelSpeed, ProviderModel};
 use tokio::time::{sleep, timeout};
 
 use super::{
     OpenCode,
     api::{Api, protocol},
+    models::{ModelInfo, ModelRef, Models},
     process::{self, Process, STARTUP_TIMEOUT},
 };
 
@@ -62,29 +63,6 @@ pub(super) struct Location {
 struct Located<T> {
     location: Location,
     data: T,
-}
-
-#[derive(Deserialize, PartialEq, Eq, Serialize)]
-pub(super) struct ModelRef {
-    #[serde(rename = "providerID")]
-    provider_id: String,
-    id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) variant: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ModelInfo {
-    #[serde(flatten)]
-    reference: ModelRef,
-    name: String,
-    enabled: bool,
-    variants: Vec<Variant>,
-}
-
-#[derive(Deserialize)]
-struct Variant {
-    id: String,
 }
 
 impl Instance {
@@ -177,6 +155,7 @@ impl Instance {
                     }
                 } else if let Some(path) = item["path"].as_str() {
                     inventory.skills.push(Skill {
+                        scope: item["scope"].as_str().map(str::to_owned),
                         name: item["id"].as_str().unwrap_or(name).into(),
                         display_name: Some(name.into()),
                         path: path.into(),
@@ -191,9 +170,8 @@ impl Instance {
         Ok(inventory)
     }
 
-    pub(crate) async fn catalog(&self, cwd: &Path) -> io::Result<Vec<ProviderModel>> {
-        let directory = self.resolve_location(cwd).await?;
-        let directory_arg = wire_path(&directory)?;
+    async fn enabled_models(&self, directory: &Path) -> io::Result<Models> {
+        let directory_arg = wire_path(directory)?;
         let mut models = Vec::new();
         for attempt in 0..CATALOG_ATTEMPTS {
             let request = self
@@ -201,7 +179,7 @@ impl Instance {
                 .get(&["model"])
                 .query(&[("location[directory]", &directory_arg)]);
             let catalog: Located<Vec<ModelInfo>> = Api::json(request).await?;
-            verify_location(&directory, &catalog.location).await?;
+            verify_location(directory, &catalog.location).await?;
             models = catalog
                 .data
                 .into_iter()
@@ -212,25 +190,41 @@ impl Instance {
             }
             sleep(Duration::from_millis(500)).await;
         }
+        Ok(Models::new(models))
+    }
+
+    pub(crate) async fn catalog(&self, cwd: &Path) -> io::Result<Vec<ProviderModel>> {
+        let directory = self.resolve_location(cwd).await?;
+        let models = self.enabled_models(&directory).await?;
         if models.is_empty() {
             return Ok(Vec::new());
         }
         let default = self.default_model(&directory).await?;
-        Ok(models
-            .into_iter()
-            .map(|model| ProviderModel {
-                slug: model.reference.slug(),
-                name: model.name,
-                is_default: default.as_ref() == Some(&model.reference),
-                reasoning_efforts: model
-                    .variants
-                    .into_iter()
-                    .map(|variant| variant.id)
-                    .collect(),
-                default_reasoning_effort: None,
-                supports_fast: false,
-            })
-            .collect())
+        Ok(models.catalog(default.as_ref()))
+    }
+
+    pub(super) async fn apply_speed(
+        &self,
+        directory: &Path,
+        model: &mut ModelRef,
+        speed: Option<ModelSpeed>,
+    ) -> io::Result<()> {
+        match speed {
+            Some(speed) => self
+                .enabled_models(directory)
+                .await?
+                .set_speed(model, speed),
+            None => {
+                if let Some(default) = self.default_model(directory).await?
+                    && model.is_other_model_in_same_provider(&default)
+                {
+                    self.enabled_models(directory)
+                        .await?
+                        .inherit_default(model, &default)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(crate) async fn shutdown(&self) -> io::Result<()> {
@@ -281,39 +275,6 @@ impl Instance {
     }
 }
 
-impl ModelRef {
-    pub(super) fn parse(slug: &str, effort: Option<&str>) -> io::Result<Self> {
-        let (provider_id, model) = slug.split_once('/').ok_or_else(invalid_model)?;
-        let (id, variant) = model
-            .split_once('#')
-            .map_or((model, None), |(id, variant)| (id, Some(variant)));
-        let variant = effort.or(variant);
-        if provider_id.trim().is_empty()
-            || provider_id.contains('#')
-            || id.trim().is_empty()
-            || variant.is_some_and(|variant| variant.trim().is_empty() || variant.contains('#'))
-        {
-            return Err(invalid_model());
-        }
-        Ok(Self {
-            provider_id: provider_id.into(),
-            id: id.into(),
-            variant: variant.map(str::to_owned),
-        })
-    }
-
-    fn slug(&self) -> String {
-        format!("{}/{}", self.provider_id, self.id)
-    }
-}
-
-fn invalid_model() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "Use an OpenCode model reference of the form provider/model",
-    )
-}
-
 fn lock_instance(data: &Path) -> io::Result<File> {
     let lock = File::options()
         .read(true)
@@ -346,11 +307,16 @@ async fn verify_cli(
                 "OpenCode --version exited with {status}"
             )));
         }
-        let version = line.trim();
-        if version.strip_prefix("opencode v").unwrap_or(version) != VERSION {
+          let version = line.trim();
+          let version = version.strip_prefix("opencode v").unwrap_or(version);
+          if version.starts_with("1.") {
+              return Err(io::Error::new(io::ErrorKind::Unsupported,
+                  format!("Detected OpenCode 1.x. This provider requires OpenCode {VERSION} and its v2 session API.")));
+          }
+          if version != VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Ice Code requires OpenCode CLI 2.4.2",
+                  format!("Ice Code requires OpenCode CLI {VERSION}"),
             ));
         }
         Ok(())
@@ -385,7 +351,7 @@ async fn handshake(
     if info.version != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "OpenCode server version differs from 2.4.2",
+            format!("OpenCode server version differs from {VERSION}"),
         ));
     }
     if info.pid != process.pid {

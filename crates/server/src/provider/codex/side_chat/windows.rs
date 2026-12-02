@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use super::{Connection, DISABLED_FEATURES, Runtime, VERSION, thread_params, verify_thread};
+use super::{Connection, DISABLED_FEATURES, Runtime, thread_params, verify_thread};
 use crate::{local::files::read_for_side_chat, provider::codex::command};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
@@ -297,24 +297,18 @@ async fn launch(
                 "The Windows side chat Codex server did not start",
             )
         })??;
-    let error = if connection.version.as_deref() != Some(VERSION) {
-        Some(format!(
-            "Side chat requires codex-cli {VERSION} to verify read-only isolation on Windows"
-        ))
-    } else if connection
+    if connection
         .codex_home
         .as_deref()
         .and_then(|path| open_directory(path, cwd, false).ok())
         .as_deref()
         != Some(state)
     {
-        Some("Codex did not confirm the isolated Windows side chat data directory".into())
-    } else {
-        None
-    };
-    if let Some(error) = error {
         let _ = connection.shutdown().await;
-        return Err(io::Error::new(io::ErrorKind::Unsupported, error));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Codex did not confirm the isolated Windows side chat data directory",
+        ));
     }
     Ok(connection)
 }

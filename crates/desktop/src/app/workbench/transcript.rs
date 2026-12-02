@@ -27,11 +27,11 @@ use super::{gallery, right_panel::patch};
 use crate::app::style::{self, ButtonStyle, Colors};
 
 mod cards;
+mod link_menu;
 pub(super) mod media;
 pub(super) mod navigation;
 mod prose;
-
-pub(super) use media::file_link_path;
+mod selection;
 
 pub(super) const RAIL_WIDTH: f32 = navigation::WIDTH;
 
@@ -82,6 +82,8 @@ pub(in crate::app) enum Message {
         run_id: Uuid,
     },
     OpenLink(String),
+    OpenFileInEditor(super::file_actions::Link),
+    RevealFile(std::path::PathBuf),
     Toggle(Disclosure),
     WrapCode(prose::CodeKey),
     Inspect(gallery::Selection),
@@ -124,7 +126,7 @@ pub(super) struct Transcript {
     position: f32,
     anchor: Option<(iced::widget::Id, f32)>,
     pending_jump: Option<String>,
-    prompts: HashMap<Uuid, markdown::Content>,
+    prompts: HashMap<String, (Uuid, markdown::Content)>,
     replies: HashMap<Uuid, Reply>,
     pub(super) images: media::Images,
     changes: HashMap<Uuid, Changes>,
@@ -189,9 +191,15 @@ impl Transcript {
         self.images.set_directory(directory);
         for run in &thread.runs {
             self.prompts
-                .entry(run.id)
-                .or_insert_with(|| markdown::Content::parse(&run.prompt));
-            if let Some(source) = &run.diff {
+                .entry(run.message_id.clone())
+                .or_insert_with(|| (run.id, markdown::Content::parse(&run.prompt)));
+            for steer in &run.steering {
+                self.prompts
+                    .entry(steer.id.clone())
+                    .or_insert_with(|| (Uuid::new_v4(), markdown::Content::parse(&steer.text)));
+            }
+            // Providers can replace the patch several times before the turn settles.
+            if let Some(source) = run.diff.as_ref().filter(|_| !run.status.is_active()) {
                 if self
                     .changes
                     .get(&run.id)
@@ -224,6 +232,7 @@ impl Transcript {
         let sources = self
             .prompts
             .values()
+            .map(|(_, document)| document)
             .chain(self.replies.values().map(|reply| &reply.document));
         let images = Task::batch(
             sources
@@ -369,7 +378,10 @@ impl Transcript {
                     }
                 }
             }
-            Message::OpenLink(_) | Message::Fork { .. } => {}
+            Message::OpenFileInEditor(_)
+            | Message::RevealFile(_)
+            | Message::OpenLink(_)
+            | Message::Fork { .. } => {}
             Message::Toggle(key) => {
                 if !self.expanded.remove(&key) {
                     self.expanded.insert(key);
@@ -430,62 +442,75 @@ impl Transcript {
         let mut turns = column![]
             .spacing(preferences.typography.chat_size() * 2.4)
             .width(Fill);
+        let selection = selection::Document::default();
+        let cards = cards::Cards {
+            selection: &selection,
+            preferences,
+            width,
+            colors: cs,
+        };
+        let formatted = |id: &str| {
+            let (key, document) = self.prompts.get(id)?;
+            let items = document.items();
+            (!items.is_empty()).then(|| {
+                prose::view(
+                    items,
+                    *key,
+                    cs,
+                    preferences.typography,
+                    &self.wrap_overrides,
+                    &self.images,
+                    &selection,
+                )
+            })
+        };
         for run in &thread.runs {
-            let formatted = self
-                .prompts
-                .get(&run.id)
-                .map(markdown::Content::items)
-                .filter(|items| !items.is_empty())
-                .map(|items| {
-                    prose::view(
-                        items,
-                        run.id,
-                        cs,
-                        preferences.typography,
-                        &self.wrap_overrides,
-                        &self.images,
-                    )
-                });
-            let prompt = cards::prompt(
+            let prompt = cards.prompt(
                 &thread.id,
                 cards::UserMessage {
                     id: &run.message_id,
                     text: &run.prompt,
                     time: &run.requested_at,
                     attachments: &run.attachments,
+                    show_steer_marker: false,
                 },
-                formatted,
+                formatted(&run.message_id),
                 session,
-                preferences,
-                width,
-                cs,
             );
             let mut content = column![prompt]
                 .spacing(preferences.typography.chat_size() * 0.8)
                 .width(Fill);
             let mut group = 0;
+            let mut has_live_group = false;
             let mut items = run.timeline().into_iter().peekable();
+            let mut previous_was_steer = false;
             while let Some(item) = items.next() {
+                let show_steer_marker =
+                    matches!(item, TimelineEntry::Steer(_)) && !previous_was_steer;
+                previous_was_steer = matches!(item, TimelineEntry::Steer(_));
                 match item {
                     TimelineEntry::Prompt => {}
                     TimelineEntry::Reply(reply) => {
-                        content =
-                            content.push(self.reply(&thread.id, reply, cs, preferences.typography));
+                        content = content.push(self.reply(
+                            &thread.id,
+                            reply,
+                            cs,
+                            preferences.typography,
+                            &selection,
+                        ));
                     }
                     TimelineEntry::Steer(message) => {
-                        content = content.push(cards::prompt(
+                        content = content.push(cards.prompt(
                             &thread.id,
                             cards::UserMessage {
                                 id: &message.id,
                                 text: &message.text,
                                 time: &message.created_at,
                                 attachments: &message.attachments,
+                                show_steer_marker,
                             },
-                            None,
+                            formatted(&message.id),
                             session,
-                            preferences,
-                            width,
-                            cs,
                         ));
                     }
                     TimelineEntry::Activity(first) => {
@@ -495,35 +520,35 @@ impl Transcript {
                         {
                             actions.push(action);
                         }
-                        content = content.push(cards::work(
-                            run,
-                            group,
-                            actions,
-                            &self.expanded,
-                            preferences.typography.chat_size(),
-                            cs,
-                        ));
+                        // A reply or a steer closes the preceding group, even when a
+                        // parallel command in it reports its result later.
+                        let live = if run.status.is_active() && items.peek().is_none() {
+                            actions
+                                .iter()
+                                .rev()
+                                .copied()
+                                .find(|item| item.status == ActivityStatus::Running)
+                                .or_else(|| {
+                                    actions.last().copied().filter(|item| {
+                                        item.status == ActivityStatus::Completed
+                                            && run.approvals.is_empty()
+                                            && run.questions.is_empty()
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                        has_live_group |= live.is_some();
+                        content =
+                            content.push(cards.work(run, group, actions, live, &self.expanded));
                         group += 1;
                     }
                 }
             }
-            if group == 0
-                || (run.status.is_active()
-                    && !run
-                        .activities
-                        .iter()
-                        .any(|a| a.status == ActivityStatus::Running))
-            {
-                content = content.push(cards::work(
-                    run,
-                    group,
-                    Vec::new(),
-                    &self.expanded,
-                    preferences.typography.chat_size(),
-                    cs,
-                ));
+            if group == 0 || (run.status.is_active() && !has_live_group) {
+                content = content.push(cards.work(run, group, Vec::new(), None, &self.expanded));
             }
-            if let Some(changes) = self.changes.get(&run.id) {
+            if let Some(changes) = self.changes.get(&run.id).filter(|c| !c.files.is_empty()) {
                 content = content.push(cards::changed_files(
                     run.id,
                     &changes.files,
@@ -535,7 +560,7 @@ impl Transcript {
             if let Some(error) = &run.error {
                 content = content.push(
                     style::surface(
-                        text(error).size(13).color(cs.danger),
+                        selection.plain(error, 13.0, iced::Font::DEFAULT, Some(cs.danger)),
                         cs.danger.scale_alpha(0.10),
                         8.0,
                     )
@@ -553,7 +578,7 @@ impl Transcript {
             turns = turns.push(content);
         }
         let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
-        let timeline = scroll_area(body)
+        let timeline = scroll_area(selection.area(&thread.id, body.into()))
             .id(navigation::transcript_id(&thread.id))
             .on_scroll(|view| Message::Scrolled {
                 thread: thread.id.clone(),
@@ -594,6 +619,7 @@ impl Transcript {
         reply: &'a AssistantMessage,
         cs: Colors,
         typography: crate::app::settings::typography::Typography,
+        selection: &selection::Document,
     ) -> Element<'a, Message> {
         let body = match self.replies.get(&reply.id) {
             Some(cached) if !cached.document.items().is_empty() => prose::view(
@@ -603,12 +629,14 @@ impl Transcript {
                 typography,
                 &self.wrap_overrides,
                 &self.images,
+                selection,
             ),
-            _ => text(&reply.text)
-                .font(typography.chat_font.font())
-                .size(typography.chat_size())
-                .line_height(prose::LINE_HEIGHT)
-                .into(),
+            _ => selection.plain(
+                &reply.text,
+                typography.chat_size(),
+                typography.chat_font.font(),
+                None,
+            ),
         };
         container(body)
             .id(navigation::message_id(thread, &reply.id.to_string()))

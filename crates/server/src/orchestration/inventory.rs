@@ -1,7 +1,13 @@
 use super::*;
 use t3coder_core::provider::inventory::Inventory;
 
-type Entry = tokio::sync::Mutex<Option<(Instant, Inventory)>>;
+type Entry = tokio::sync::Mutex<
+    Option<(
+        Instant,
+        Option<Arc<t3coder_core::provider::mcp_environment::McpEnvironment>>,
+        Inventory,
+    )>,
+>;
 pub(super) type Cache = tokio::sync::Mutex<HashMap<(String, PathBuf), Arc<Entry>>>;
 
 impl Orchestration {
@@ -10,20 +16,30 @@ impl Orchestration {
         thread: &str,
         reason: Option<&str>,
     ) -> io::Result<String> {
-        let (instance, native) = self
+        let (instance, native, project) = self
             .read(|ws| {
                 let thread = ws
                     .threads
                     .get(thread)
                     .filter(|thread| !thread.is_side_chat())?;
-                Some((thread.model.instance_id.clone(), thread.native_id.clone()?))
+                Some((
+                    thread.model.instance_id.clone(),
+                    thread.native_id.clone()?,
+                    thread.project_id.clone(),
+                ))
             })?
             .ok_or_else(|| io::Error::other("Feedback requires a saved Codex session"))?;
         let config = registry::instances(&self.config)?
             .remove(&instance)
             .filter(|config| config.driver == ProviderDriver::Codex)
             .ok_or_else(|| io::Error::other("Feedback requires a Codex provider"))?;
-        let mut client = Codex::connect(self.codex_command(config.command())).await?;
+        let environment = self.project_environment(&project)?;
+        let mut client = self
+            .connect_project_codex(
+                &self.codex_command(config.command()),
+                environment.as_deref(),
+            )
+            .await?;
         let result = client.feedback(&native, reason).await;
         let closed = client.shutdown().await;
         let id = result?;
@@ -78,8 +94,10 @@ impl Orchestration {
             .or_default()
             .clone();
         let mut cached = entry.lock().await;
+        let environment = self.project_environment(&project)?;
         if !fresh
-            && let Some((when, inventory)) = cached.as_ref()
+            && let Some((when, previous, inventory)) = cached.as_ref()
+            && *previous == environment
             && when.elapsed() < Duration::from_secs(300)
         {
             return Ok(inventory.clone());
@@ -88,7 +106,12 @@ impl Orchestration {
             .remove(instance)
             .ok_or_else(|| io::Error::other("Unknown provider instance"))?;
         let mut inventory = if config.driver == ProviderDriver::Codex {
-            let mut client = Codex::connect(self.codex_command(config.command())).await?;
+            let mut client = self
+                .connect_project_codex(
+                    &self.codex_command(config.command()),
+                    environment.as_deref(),
+                )
+                .await?;
             let result = client.inventory(cwd).await;
             let closed = client.shutdown().await;
             let inventory = result?;
@@ -113,7 +136,7 @@ impl Orchestration {
                 && skill.user_invocable != Some(false)
                 && names.insert(skill.name.to_lowercase())
         });
-        *cached = Some((Instant::now(), inventory.clone()));
+        *cached = Some((Instant::now(), environment, inventory.clone()));
         Ok(inventory)
     }
 }

@@ -18,7 +18,13 @@ use crate::app::{
     style::{self, Colors},
 };
 
-mod title;
+fn title(value: &str, color: iced::Color) -> Element<'static, Message> {
+    shadcn_iced::tooltip::tooltip(
+        super::super::ellipsized::label(value, color, Fill),
+        value.to_owned(),
+    )
+    .into()
+}
 
 pub(super) fn view<'a>(
     thread: &'a Thread,
@@ -75,7 +81,7 @@ pub(super) fn view<'a>(
     .align_y(Center)
     .spacing(5);
     let title = row![
-        title::view(&thread.title, cs.text),
+        title(&thread.title, cs.text),
         thread
             .metadata
             .unread
@@ -122,7 +128,7 @@ pub(super) fn draft<'a>(
     pressable(
         column![
             header,
-            title::view(&draft.preview, cs.text),
+            title(&draft.preview, cs.text),
             text("Unsent draft").size(11).color(cs.muted),
         ]
         .spacing(4)

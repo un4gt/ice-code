@@ -30,7 +30,12 @@ fn provider(catalog: &ProviderCatalog) -> Value {
             if model.supports_fast && catalog.driver == crate::local::ProviderDriver::Claude {
                 descriptors.push(json!({"id":"fastMode","type":"boolean","label":"Fast Mode"}));
             } else if model.supports_fast {
-                descriptors.push(json!({"id":"serviceTier","label":"Service Tier","type":"select","options":[{"id":"default","label":"Standard"},{"id":"fast","label":"Fast"}]}));
+                let tier = model.fast_service_tier.as_ref();
+                let fast_id = tier.map_or("fast", |tier| tier.id.as_str());
+                let fast_default = tier.is_some_and(|tier| tier.is_default);
+                descriptors.push(json!({"id":"serviceTier","label":"Service Tier","type":"select",
+                    "currentValue": if fast_default {fast_id} else {"default"},
+                    "options":[{"id":"default","label":"Standard","isDefault":!fast_default},{"id":fast_id,"label":"Fast","isDefault":fast_default}]}));
             }
             let custom = catalog.custom_models.iter().find(|custom| custom.slug() == model.slug);
             let capabilities = match custom {
@@ -85,7 +90,7 @@ pub(super) fn project(project: &Project) -> Value {
     crate::mcp::projects::projection(project)
 }
 
-fn thread_header(thread: &Thread) -> Value {
+fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
     let options = thread
         .metadata
         .model_options
@@ -97,6 +102,13 @@ fn thread_header(thread: &Thread) -> Value {
     let interaction = options
         .map(|options| options.interaction_mode)
         .unwrap_or_default();
+    let model_options = thread.metadata.model_options.as_ref().or_else(|| {
+        thread
+            .local_runs()
+            .last()
+            .filter(|run| run.model == thread.model)
+            .map(|run| &run.options)
+    });
     let parent = thread
         .side_chat
         .as_ref()
@@ -106,7 +118,7 @@ fn thread_header(thread: &Thread) -> Value {
         "createdBy": if thread.metadata.created_by_agent { "agent" } else { "user" },
         "creationSource": if thread.metadata.created_by_agent { "mcp" } else { "web" },
         "id": thread.id, "projectId": thread.project_id, "title": thread.title,
-        "providerInstanceId": thread.model.instance_id, "modelSelection": thread.model,
+        "providerInstanceId": thread.model.instance_id, "modelSelection": t3coder_core::provider::catalog_model_config(catalogs, &thread.model, &model_options.cloned().unwrap_or_default()),
         "runtimeMode": runtime, "interactionMode": interaction,
         "branch": thread.branch, "worktreePath": thread.metadata.worktree_path,
         "lineage": { "parentThreadId": parent, "relationshipToParent": parent.map(|_| if thread.metadata.delegated_task.is_some() {"subagent"} else {"fork"}),
@@ -119,8 +131,8 @@ fn thread_header(thread: &Thread) -> Value {
     })
 }
 
-fn thread_shell(thread: &Thread) -> Value {
-    let mut shell = thread_header(thread);
+fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
+    let mut shell = thread_header(thread, catalogs);
     let run = thread.local_runs().last();
     let active = run.filter(|run| run.status.is_active());
     let status = run.map_or_else(|| json!("idle"), |run| json!(run.status));
@@ -160,10 +172,14 @@ fn thread_shell(thread: &Thread) -> Value {
             "latestRunRequestedAt": run.map(|run| &run.requested_at),
             "latestRunStartedAt": run.and_then(|run| run.started_at.as_ref()),
             "latestRunCompletedAt": run.and_then(|run| run.completed_at.as_ref()),
+            "latestRunStopRequested": run.is_some_and(|r| r.stop_requested),
             "activeRunId": active.map(|run| run.id),
             "status": status, "activityRunStatus": active.map(|run| run.status),
             "lastError": run.and_then(|run| run.error.as_ref()),
-            "pendingRuntimeRequest": null, "hasActionableProposedPlan": false,
+            "pendingRuntimeRequest": active.and_then(|run| run.pending_runtime_request()),
+            "lastErrorClass": run.filter(|run| run.usage_limit_failure()).map(|_| "usage_limit"),
+            "snoozedUntil": thread.metadata.snoozed_until,
+            "hasActionableProposedPlan": false,
             "latestVisibleMessage": latest, "latestUserMessageAt": latest_steer.map(|m| &m.created_at).or_else(||run.map(|r|&r.requested_at)),
             "itemCount": items, "visibleItemCount": items,
         })
@@ -174,7 +190,7 @@ fn thread_shell(thread: &Thread) -> Value {
     shell
 }
 
-pub(super) fn shell(workspace: &Workspace) -> Value {
+pub(super) fn shell(workspace: &Workspace, catalogs: &ProviderCatalogs) -> Value {
     let projects: Vec<_> = workspace.projects.values().map(project).collect();
     let (threads, archived): (Vec<_>, Vec<_>) = workspace
         .threads
@@ -183,12 +199,12 @@ pub(super) fn shell(workspace: &Workspace) -> Value {
         .partition(|thread| thread.metadata.archived_at.is_none());
     json!({
         "schemaVersion": 1, "snapshotSequence": workspace.sequence,
-        "projects": projects, "threads": threads.into_iter().map(thread_shell).collect::<Vec<_>>(),
-        "archivedThreads": archived.into_iter().map(thread_shell).collect::<Vec<_>>(),
+        "projects": projects, "threads": threads.into_iter().map(|t| thread_shell(t,catalogs)).collect::<Vec<_>>(),
+        "archivedThreads": archived.into_iter().map(|t| thread_shell(t,catalogs)).collect::<Vec<_>>(),
     })
 }
 
-pub(super) fn thread_projection(thread: &Thread) -> Value {
+pub(super) fn thread_projection(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
     let mut runs = Vec::new();
     let mut turns = Vec::new();
     let mut visible = Vec::new();
@@ -203,7 +219,7 @@ pub(super) fn thread_projection(thread: &Thread) -> Value {
         runs.push(json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
             "providerInstanceId": run.model.instance_id,
-            "modelSelection": t3coder_core::provider::model_config(&run.model,&run.options),
+            "modelSelection": t3coder_core::provider::catalog_model_config(catalogs,&run.model,&run.options),
             "runtimeMode":run.options.permissions, "interactionMode":run.options.interaction_mode, "error":run.error,
             "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id, "userMessageId": run.message_id,
             "rootNodeId": null, "activeAttemptId": null, "status": if queue_position.is_some() {json!("queued")} else {json!(run.status)},
@@ -305,7 +321,7 @@ pub(super) fn thread_projection(thread: &Thread) -> Value {
         }
     }
     json!({
-        "thread": thread_header(thread),
+        "thread": thread_header(thread, catalogs),
         "runs": runs, "messages": messages, "turnItems": turns, "visibleTurnItems": visible,
         "attempts": [], "nodes": [], "subagents": [], "providerSessions": [],
         "providerThreads": [], "providerTurns": [], "runtimeRequests": [], "plans": [],
@@ -377,6 +393,63 @@ mod tests {
     use t3coder_core::orchestration::{ModelSelection, QueuedRun, Run, SteeredMessage};
 
     #[test]
+    fn shell_reports_the_actionable_request_and_classifies_a_failed_run() -> std::io::Result<()> {
+        use t3coder_core::orchestration::{
+            ApprovalKind, ApprovalPrompt, PendingApproval, PendingQuestion, RunStatus,
+        };
+        use uuid::Uuid;
+        let model = ModelSelection {
+            instance_id: "codex".into(),
+            model: "fixture".into(),
+        };
+        let mut workspace = Workspace::default();
+        workspace.add_project("p".into(), std::env::temp_dir(), "Project".into(), None)?;
+        workspace.open_thread("t".into(), "p".into(), "Thread".into(), model.clone())?;
+        let thread = workspace.thread_mut("t")?;
+        let mut run = Run::new(
+            model,
+            Default::default(),
+            "m".into(),
+            "prompt".into(),
+            vec![],
+        );
+        run.start();
+        let approval = Uuid::new_v4();
+        let question = Uuid::new_v4();
+        run.approvals.push(PendingApproval {
+            created_at: run.requested_at.clone(),
+            id: approval,
+            prompt: ApprovalPrompt {
+                kind: ApprovalKind::Command,
+                detail: None,
+                directory: None,
+                reason: None,
+                can_approve: true,
+            },
+        });
+        run.questions.push(PendingQuestion {
+            created_at: run.requested_at.clone(),
+            id: question,
+            questions: vec![json!({"question":"Private text"})],
+        });
+        thread.runs.push(run);
+        let request = &thread_shell(thread, &Default::default())["pendingRuntimeRequest"];
+        assert_eq!(request["kind"], "command");
+        assert_eq!(request["id"], json!(approval));
+        thread.runs[0].approvals.clear();
+        let request = &thread_shell(thread, &Default::default())["pendingRuntimeRequest"];
+        assert_eq!(request["kind"], "user_input");
+        assert_eq!(request["id"], json!(question));
+        assert!(request.get("questions").is_none());
+        thread.runs[0].status = RunStatus::Failed;
+        thread.runs[0].usage_limit_reached = true;
+        let header = thread_shell(thread, &Default::default());
+        assert!(header["pendingRuntimeRequest"].is_null());
+        assert_eq!(header["lastErrorClass"], "usage_limit");
+        Ok(())
+    }
+
+    #[test]
     fn web_timeline_preserves_steering_tool_order_and_queue() -> std::io::Result<()> {
         let mut ws = Workspace::default();
         let model = ModelSelection {
@@ -428,7 +501,7 @@ mod tests {
             ),
             fresh_context: false,
         });
-        let projection = thread_projection(thread);
+        let projection = thread_projection(thread, &Default::default());
         let items = projection["visibleTurnItems"].as_array().expect("timeline");
         let types: Vec<_> = items.iter().map(|v| v["item"]["type"].as_str()).collect();
         assert_eq!(

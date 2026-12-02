@@ -25,6 +25,16 @@ log({ type: "launch", args, cwd: process.cwd() });
 const probing = args.includes("--no-session");
 if (probing) assert.ok(args.includes("--offline"));
 
+const commands = new Map();
+const hooks = new Map();
+const extensionPath = args.lastIndexOf("--extension");
+const extensionReady = extensionPath < 0 ? Promise.resolve() :
+  import("data:text/javascript;base64," + fs.readFileSync(args[extensionPath + 1]).toString("base64"))
+    .then(({ default: load }) => load({
+      registerCommand: (name, command) => commands.set(name, command),
+      on: (name, hook) => hooks.set(name, hook),
+    }));
+
 let sessionId = randomUUID();
 let sessionFile = probing ? undefined : path.join(args[args.indexOf("--session-dir") + 1], `fixture_${sessionId}.jsonl`);
 let model;
@@ -35,7 +45,7 @@ let hung = false;
 let prompt;
 const steers = [];
 const models = [
-  { provider: "group/region", id: "beta", name: "图像", input: ["text", "image"] },
+  { provider: "group/region", id: "beta", name: "图像", input: ["text", "image"], serviceTiers: [{id:"priority"}] },
   { provider: "group", id: "region/beta", name: "文本", input: ["text"] },
   { provider: "fixture", id: "unavailable", name: "不可用", input: ["text"] },
 ];
@@ -95,12 +105,14 @@ function dialog(id, method, fields = {}) {
 
 const input = readline.createInterface({ input: process.stdin });
 input.on("close", () => { if (!hung) process.exit(0); });
-input.on("line", (line) => {
+input.on("line", async (line) => {
+  await extensionReady;
   const request = JSON.parse(line);
   log(request);
   switch (request.type) {
     case "get_commands":
       reply(request, { commands: [
+        ...Array.from(commands.keys(), name => ({ name, source: "extension" })),
         { name: "review", source: "extension" },
         { name: "skill:guide", source: "skill", sourceInfo: { path: path.join(process.cwd(), "SKILL.md") } },
       ] });
@@ -138,6 +150,14 @@ input.on("line", (line) => {
       break;
     }
     case "prompt":
+      if (request.message.startsWith("/ice-service-tier")) {
+        const [name, tier = ""] = request.message.slice(1).split(" ");
+        await commands.get(name).handler(tier, { model });
+        reply(request, { disposition: "handled" });
+        break;
+      }
+      const payload = { reasoning: thinkingLevel };
+      log({ type: "provider_request", body: hooks.get("before_provider_request")?.({ payload }, { model }) ?? payload });
       if (request.message.startsWith("interact")) {
         prompt = request;
         process.stderr.write("private-fixture-token\n".repeat(16000));

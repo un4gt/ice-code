@@ -366,6 +366,15 @@ impl Session {
         Ok(project)
     }
 
+    #[cfg(windows)]
+    pub fn set_project_mcp_environment(
+        &self,
+        project: &str,
+        environment: t3coder_core::provider::mcp_environment::McpEnvironment,
+    ) -> io::Result<()> {
+        self.0.set_project_mcp_environment(project, environment)
+    }
+
     pub fn rename_project(&self, id: &str, title: &str) -> io::Result<()> {
         let title = title.trim();
         if title.is_empty() || title.encode_utf16().count() > 512 {

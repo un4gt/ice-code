@@ -6,7 +6,7 @@ use t3coder_core::orchestration::{
 };
 use uuid::Uuid;
 
-use super::{Codex, Orchestration};
+use super::Orchestration;
 
 impl Orchestration {
     pub(crate) async fn fork_thread(
@@ -49,7 +49,7 @@ impl Orchestration {
                 run.provider_turn_id.as_deref(),
             ) {
             let grant = self.mcp_credential(&target, Uuid::new_v4(), &options)?;
-            let mut provider = Codex::connect(self.codex_executable()).await?;
+            let mut provider = self.codex_for_project(&source.project_id).await?;
             provider.enable_ice_tools(grant.url(), grant.authorization());
             let result = provider
                 .fork_thread(native, turn, &cwd, &source.model.model)

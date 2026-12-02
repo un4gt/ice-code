@@ -17,6 +17,14 @@ pub(crate) async fn resolve_runtime(
     executable: &OsStr,
     runtime: &mut crate::provider::registry::ProviderRuntime,
 ) -> io::Result<Command> {
+    resolve_with_environment(executable, runtime, &Default::default()).await
+}
+
+pub(crate) async fn resolve_with_environment(
+    executable: &OsStr,
+    runtime: &mut crate::provider::registry::ProviderRuntime,
+    environment: &t3coder_core::provider::mcp_environment::McpEnvironment,
+) -> io::Result<Command> {
     let located = crate::provider::discovery::resolve(
         Path::new(executable),
         None,
@@ -30,6 +38,10 @@ pub(crate) async fn resolve_runtime(
     let mut command = configured(located.program.as_os_str())?;
     runtime.resolved_path = Some(command.as_std().get_program().into());
     located.apply(&mut command);
+    #[cfg(windows)]
+    crate::provider::discovery::apply_codex_profile(&mut command, environment).await;
+    #[cfg(not(windows))]
+    let _ = environment;
     Ok(command)
 }
 

@@ -87,7 +87,7 @@ impl Session {
     }
 
     pub fn repository(&self, project_id: &str) -> io::Result<Option<Repository>> {
-        Repository::read(&self.project_root(project_id)?)
+        self.project_files(project_id)?.repository()
     }
 
     pub fn act_on_repository(
@@ -96,8 +96,23 @@ impl Session {
         expected_branch: Option<&str>,
         action: RepositoryAction,
     ) -> io::Result<()> {
-        let path = self.project_root(project_id)?;
-        let actual = current_branch(&path);
+        self.project_files(project_id)?
+            .act_on_repository(expected_branch, action)
+    }
+}
+
+impl super::files::WorkspaceFiles {
+    pub fn repository(&self) -> io::Result<Option<Repository>> {
+        Repository::read(&self.0)
+    }
+
+    pub fn act_on_repository(
+        &self,
+        expected_branch: Option<&str>,
+        action: RepositoryAction,
+    ) -> io::Result<()> {
+        let path = &self.0;
+        let actual = current_branch(path);
         if actual.as_deref() != expected_branch {
             return Err(io::Error::other(
                 "The current branch changed. Try again from the updated repository.",
@@ -105,11 +120,11 @@ impl Session {
         }
         match action {
             RepositoryAction::Switch(Branch::Local(name)) => {
-                checked(&path, &["switch", "--", &name])?;
+                checked(path, &["switch", "--", &name])?;
             }
             RepositoryAction::Switch(Branch::Remote(name)) => {
                 let reference = format!("refs/remotes/{name}");
-                checked(&path, &["switch", "--track", "--", &reference])?;
+                checked(path, &["switch", "--track", "--", &reference])?;
             }
             RepositoryAction::Commit { message, stage_all } => {
                 let message = message.trim();
@@ -120,15 +135,15 @@ impl Session {
                     ));
                 }
                 if stage_all {
-                    checked(&path, &["add", "-A", "--"])?;
+                    checked(path, &["add", "-A", "--"])?;
                 }
-                checked(&path, &["commit", "-m", message, "--"])?;
+                checked(path, &["commit", "-m", message, "--"])?;
             }
             RepositoryAction::Push => {
                 let branch = actual
                     .as_deref()
                     .ok_or_else(|| io::Error::other("Check out a branch before pushing"))?;
-                push(&path, branch)?;
+                push(path, branch)?;
             }
         }
         Ok(())

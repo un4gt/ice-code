@@ -1,4 +1,7 @@
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use iced::{
     Center, Element, Fill, Task,
@@ -16,7 +19,9 @@ use shadcn_iced::{
     primitive::Align,
 };
 use t3coder_core::orchestration::Thread;
-use t3coder_server::local::{Branch, Comparison, Repository, RepositoryAction, Session};
+use t3coder_server::local::{
+    Branch, Comparison, Repository, RepositoryAction, files::WorkspaceFiles,
+};
 
 use super::{control, error_text, label, placeholder};
 use crate::app::{
@@ -26,7 +31,6 @@ use crate::app::{
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
-    Refresh,
     Read {
         request: u64,
         snapshot: Result<Option<Repository>, String>,
@@ -35,7 +39,7 @@ pub(in crate::app) enum Message {
     Push,
     Commit(CommitMessage),
     Applied {
-        project: String,
+        path: PathBuf,
         result: Result<(), String>,
     },
     OpenDiff,
@@ -52,12 +56,14 @@ pub(in crate::app) enum CommitMessage {
 
 #[derive(Default)]
 pub(super) struct Pane {
-    project: Option<String>,
+    path: Option<PathBuf>,
+    thread: Option<String>,
     completed_at: Option<String>,
     snapshot: Option<Repository>,
     request: u64,
     reading: bool,
-    pending: HashSet<String>,
+    refresh_again: bool,
+    pending: HashSet<PathBuf>,
     commit: Option<CommitForm>,
     read_error: Option<String>,
     action_error: Option<String>,
@@ -73,60 +79,62 @@ impl Pane {
         self.snapshot.as_ref()?.branch.as_deref()
     }
 
-    pub(super) fn sync(
-        &mut self,
-        project: Option<&str>,
-        thread: Option<&Thread>,
-        session: Option<&Session>,
-    ) -> Task<Message> {
+    pub(super) fn sync(&mut self, path: Option<&Path>, thread: Option<&Thread>) -> Task<Message> {
         let completed = thread
             .and_then(|thread| thread.runs.last())
             .and_then(|run| run.completed_at.as_deref());
-        if self.project.as_deref() != project {
-            self.project = project.map(ToOwned::to_owned);
+        let thread_id = thread.map(|t| t.id.as_str());
+        let switched = self.thread.as_deref() != thread_id;
+        self.thread = thread_id.map(str::to_owned);
+        if self.path.as_deref() != path || switched {
+            self.path = path.map(ToOwned::to_owned);
             self.completed_at = completed.map(ToOwned::to_owned);
             self.request += 1;
             self.reading = false;
+            self.refresh_again = false;
             self.snapshot = None;
             self.commit = None;
             self.read_error = None;
             self.action_error = None;
-            return self.refresh(session);
+            return self.refresh();
         }
         if self.completed_at.as_deref() != completed {
             self.completed_at = completed.map(ToOwned::to_owned);
             if completed.is_some() {
-                return self.refresh(session);
+                return self.refresh();
             }
         }
         Task::none()
     }
 
     fn busy(&self) -> bool {
-        self.project
+        self.path
             .as_ref()
             .is_some_and(|project| self.pending.contains(project))
     }
 
-    pub(super) fn refresh(&mut self, session: Option<&Session>) -> Task<Message> {
-        if self.reading || self.busy() {
+    pub(super) fn refresh(&mut self) -> Task<Message> {
+        if self.reading {
+            self.refresh_again = true;
             return Task::none();
         }
-        let (Some(project), Some(session)) = (self.project.clone(), session.cloned()) else {
+        if self.busy() {
+            return Task::none();
+        }
+        let Some(path) = self.path.clone() else {
             return Task::none();
         };
         self.reading = true;
         self.request += 1;
         let request = self.request;
         Task::perform(
-            backend::blocking(move || session.repository(&project)),
+            backend::blocking(move || WorkspaceFiles(path).repository()),
             move |snapshot| Message::Read { request, snapshot },
         )
     }
 
-    pub(super) fn update(&mut self, message: Message, session: Option<&Session>) -> Task<Message> {
+    pub(super) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Refresh => return self.refresh(session),
             Message::Read { request, snapshot } if request == self.request => {
                 self.reading = false;
                 match snapshot {
@@ -136,21 +144,24 @@ impl Pane {
                     }
                     Err(error) => self.read_error = Some(error),
                 }
+                if std::mem::take(&mut self.refresh_again) {
+                    return self.refresh();
+                }
             }
             Message::Read { .. } => {}
             Message::Switch(branch) => {
-                return self.apply(session, RepositoryAction::Switch(branch));
+                return self.apply(RepositoryAction::Switch(branch));
             }
-            Message::Push => return self.apply(session, RepositoryAction::Push),
-            Message::Commit(message) => return self.update_commit(message, session),
-            Message::Applied { project, result } => {
-                self.pending.remove(&project);
-                if self.project.as_ref() == Some(&project) {
+            Message::Push => return self.apply(RepositoryAction::Push),
+            Message::Commit(message) => return self.update_commit(message),
+            Message::Applied { path, result } => {
+                self.pending.remove(&path);
+                if self.path.as_ref() == Some(&path) {
                     self.action_error = result.err();
                     if self.action_error.is_none() {
                         self.commit = None;
                     }
-                    return self.refresh(session);
+                    return self.refresh();
                 }
             }
             Message::OpenDiff => {}
@@ -158,11 +169,7 @@ impl Pane {
         Task::none()
     }
 
-    fn update_commit(
-        &mut self,
-        message: CommitMessage,
-        session: Option<&Session>,
-    ) -> Task<Message> {
+    fn update_commit(&mut self, message: CommitMessage) -> Task<Message> {
         if self.busy() {
             return Task::none();
         }
@@ -193,13 +200,10 @@ impl Pane {
                 if let Some(form) = &self.commit
                     && self.can_commit(form)
                 {
-                    return self.apply(
-                        session,
-                        RepositoryAction::Commit {
-                            message: form.text.trim().to_owned(),
-                            stage_all: form.stage_all,
-                        },
-                    );
+                    return self.apply(RepositoryAction::Commit {
+                        message: form.text.trim().to_owned(),
+                        stage_all: form.stage_all,
+                    });
                 }
             }
             CommitMessage::Dismiss => self.commit = None,
@@ -216,24 +220,22 @@ impl Pane {
                 .is_some_and(|repo| repo.staged || (repo.dirty && form.stage_all))
     }
 
-    fn apply(&mut self, session: Option<&Session>, action: RepositoryAction) -> Task<Message> {
-        let (Some(project), Some(session), Some(snapshot)) =
-            (self.project.clone(), session.cloned(), &self.snapshot)
-        else {
+    fn apply(&mut self, action: RepositoryAction) -> Task<Message> {
+        let (Some(path), Some(snapshot)) = (self.path.clone(), &self.snapshot) else {
             return Task::none();
         };
         if self.busy() {
             return Task::none();
         }
         let branch = snapshot.branch.clone();
-        self.pending.insert(project.clone());
+        self.pending.insert(path.clone());
         self.request += 1;
         self.reading = false;
         self.action_error = None;
-        let work = project.clone();
+        let work = WorkspaceFiles(path.clone());
         Task::perform(
-            backend::blocking(move || session.act_on_repository(&work, branch.as_deref(), action)),
-            move |result| Message::Applied { project, result },
+            backend::blocking(move || work.act_on_repository(branch.as_deref(), action)),
+            move |result| Message::Applied { path, result },
         )
     }
 

@@ -55,7 +55,7 @@ pub(super) async fn shell_snapshot(
     }
     let snapshot = state
         .orchestration
-        .read(projection::shell)
+        .read(|ws| projection::shell(ws, &state.orchestration.catalog.borrow()))
         .map_err(ErrorInternalServerError)?;
     Ok(snapshot_response(snapshot))
 }
@@ -135,7 +135,7 @@ fn thread_view(state: &ServerState, thread_id: &str) -> io::Result<Value> {
                 .map(|thread| {
                     json!({
                         "snapshotSequence": workspace.sequence,
-                        "projection": projection::thread_projection(thread),
+                        "projection": projection::thread_projection(thread, &state.orchestration.catalog.borrow()),
                     })
                 })
         })?
@@ -243,7 +243,7 @@ pub(super) async fn upgrade(
 
 enum Subscription {
     Config,
-    Shell,
+    Shell { guide_notifications: bool },
     Thread(String),
     Terminal(terminal::Stream),
     TerminalMetadata,
@@ -299,9 +299,21 @@ fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Valu
         Subscription::Config => {
             Ok(json!({ "version": 1, "type": "snapshot", "config": config(state) }))
         }
-        Subscription::Shell => Ok(json!({
-            "kind": "snapshot", "snapshot": state.orchestration.read(projection::shell)?,
-        })),
+        Subscription::Shell { guide_notifications } => state.orchestration.read(|workspace| {
+            let mut event = json!({"kind":"snapshot", "snapshot":projection::shell(workspace, &state.orchestration.catalog.borrow())});
+            if *guide_notifications {
+                let statuses = workspace.pull_request_guides.iter().map(|(key, record)| {
+                    let status = json!({
+                        "generation": record.generation,
+                        "run": record.run.as_ref().map(|r| json!({"_tag": r["_tag"]})),
+                        "guide": record.guide.as_ref().map(|g| json!({"generatedAt": g["generatedAt"]})),
+                    });
+                    (key.clone(), status)
+                });
+                event["reviewGuideStatuses"] = Value::Object(statuses.collect());
+            }
+            event
+        }),
         Subscription::Thread(thread_id) => {
             let mut view = thread_view(state, thread_id)?;
             view["kind"] = json!("snapshot");
@@ -334,7 +346,10 @@ async fn push_changes(
         let eligible = if catalog {
             matches!(subscription, Subscription::Config)
         } else {
-            matches!(subscription, Subscription::Shell | Subscription::Thread(_))
+            matches!(
+                subscription,
+                Subscription::Shell { .. } | Subscription::Thread(_)
+            )
         };
         if eligible {
             let update = if catalog {
@@ -384,7 +399,9 @@ async fn reply(
             }
             let subscription = match tag.as_str() {
                 "subscribeServerConfig" => Some(Subscription::Config),
-                "orchestration.subscribeShell" => Some(Subscription::Shell),
+                "orchestration.subscribeShell" => Some(Subscription::Shell {
+                    guide_notifications: payload["includeReviewGuideStatuses"] == true,
+                }),
                 "orchestration.subscribeThread" => match payload["threadId"].as_str() {
                     Some(thread_id) => Some(Subscription::Thread(thread_id.to_owned())),
                     None => return Some(defect(id, "A thread ID is required")),
@@ -405,6 +422,8 @@ async fn reply(
             }
             let result = match tag.as_str() {
                 "server.probe" => Ok(json!({})),
+                "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" =>
+                    crate::mcp::pull_requests::guide_for_client(state, payload, tag == "pullRequests.generateReviewGuide").await,
                 "server.getConfig" => Ok(config(state)),
                 "server.getSettings" => environment_config(state).map(|(settings,_)|settings),
                 "server.updateSettings" => providers::update(state, payload).await,

@@ -12,6 +12,7 @@ use crate::local::pull_request::{Repository, github::Github};
 
 mod github;
 mod guides;
+pub(crate) use guides::guide_for_client;
 
 pub(super) fn definitions() -> Vec<Value> {
     let string = json!({"type":"string"});

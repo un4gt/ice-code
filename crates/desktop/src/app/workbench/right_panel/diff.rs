@@ -1,6 +1,6 @@
 use std::{
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -34,7 +34,7 @@ pub(in crate::app) enum Message {
     Scrolled(bool, iced::widget::scrollable::AbsoluteOffset),
     FilesLoaded {
         request: u64,
-        result: Result<Arc<FileList>, String>,
+        result: Result<Arc<Snapshot>, String>,
     },
     PatchLoaded {
         request: u64,
@@ -52,7 +52,11 @@ pub(super) enum Action {
 pub(super) struct Panel {
     project: Option<String>,
     scope: Scope,
-    requests: Arc<Requests>,
+    checkout: Option<PathBuf>,
+    lists: Arc<Requests>,
+    patches: Arc<Requests>,
+    refreshing: bool,
+    refresh_again: bool,
     files: Load<FileList>,
     selected: Option<usize>,
     selected_path: Option<Vec<u8>>,
@@ -103,15 +107,43 @@ impl<T> From<Result<Arc<T>, String>> for Load<T> {
     }
 }
 
+#[derive(Debug)]
+pub(in crate::app) struct Snapshot {
+    files: Arc<FileList>,
+    patch_request: u64,
+    patch: Option<Result<Arc<FilePatch>, String>>,
+}
+
 impl Panel {
-    pub(super) fn open(&mut self, session: &Session, project_id: &str) -> Task<Message> {
-        if self.project.as_deref() == Some(project_id) && !matches!(self.files, Load::Failed(_)) {
-            return Task::batch([self.list_scroll.restore(), self.patch_scroll.restore()]);
+    pub(super) fn open(
+        &mut self,
+        session: &Session,
+        project_id: &str,
+        checkout: Option<&Path>,
+    ) -> Task<Message> {
+        if self.project.as_deref() != Some(project_id) || self.checkout.as_deref() != checkout {
+            self.project = Some(project_id.to_owned());
+            self.checkout = checkout.map(Path::to_owned);
+            self.scope = Scope::Changes;
+            self.reset();
         }
+        Task::batch([
+            self.reload(session, project_id),
+            self.list_scroll.restore(),
+            self.patch_scroll.restore(),
+        ])
+    }
+
+    fn reset(&mut self) {
+        self.refreshing = false;
+        self.refresh_again = false;
+        self.selected = None;
         self.selected_path = None;
-        self.project = Some(project_id.into());
-        self.scope = Scope::Changes;
-        self.reload(session, project_id)
+        self.files = Load::Idle;
+        self.patches.latest.fetch_add(1, Ordering::Relaxed);
+        self.patch = Load::Idle;
+        self.list_scroll.offset = Default::default();
+        self.patch_scroll.offset = Default::default();
     }
 
     pub(super) fn update(
@@ -132,9 +164,7 @@ impl Panel {
                 }
             }
             Message::SetScope(scope) if scope != self.scope => {
-                self.list_scroll.offset = Default::default();
-                self.patch_scroll.offset = Default::default();
-                self.selected_path = None;
+                self.reset();
                 self.scope = scope;
                 return Action::Task(self.reload(session, project_id));
             }
@@ -155,20 +185,41 @@ impl Panel {
                     return Action::OpenFile(path.clone());
                 }
             }
-            Message::FilesLoaded { request, result } if self.requests.is_latest(request) => {
-                self.files = result.into();
-                if let Load::Ready(list) = &self.files
-                    && let Some(path) = self.selected_path.take()
-                    && let Some(index) = list.files().iter().position(|file| {
-                        file.new_path().or(file.old_path()) == Some(path.as_slice())
-                    })
-                {
-                    let patch = self.load_patch(session, project_id, index);
-                    return Action::Task(Task::batch([self.list_scroll.restore(), patch]));
+            Message::FilesLoaded { request, result } if self.lists.is_latest(request) => {
+                self.refreshing = false;
+                let mut patch = Task::none();
+                match result {
+                    Ok(snapshot) => {
+                        self.selected =
+                            self.selected_path.as_deref().and_then(|path| {
+                                snapshot.files.files().iter().position(|file| {
+                                    file.new_path().or(file.old_path()) == Some(path)
+                                })
+                            });
+                        self.files = Load::Ready(snapshot.files.clone());
+                        if let Some(index) = self.selected {
+                            if self.patches.is_latest(snapshot.patch_request)
+                                && let Some(result) = &snapshot.patch
+                            {
+                                self.patches.latest.fetch_add(1, Ordering::Relaxed);
+                                self.patch = result.clone().into();
+                            } else {
+                                patch = self.load_patch(session, project_id, index);
+                            }
+                        } else {
+                            self.selected_path = None;
+                            self.patches.latest.fetch_add(1, Ordering::Relaxed);
+                            self.patch = Load::Idle;
+                        }
+                    }
+                    Err(error) => self.files = Load::Failed(error),
                 }
-                return Action::Task(self.list_scroll.restore());
+                if std::mem::take(&mut self.refresh_again) {
+                    return Action::Task(Task::batch([patch, self.reload(session, project_id)]));
+                }
+                return Action::Task(patch);
             }
-            Message::PatchLoaded { request, result } if self.requests.is_latest(request) => {
+            Message::PatchLoaded { request, result } if self.patches.is_latest(request) => {
                 self.patch = result.into();
                 return Action::Task(self.patch_scroll.restore());
             }
@@ -178,14 +229,40 @@ impl Panel {
     }
 
     fn reload(&mut self, session: &Session, project_id: &str) -> Task<Message> {
-        self.files = Load::Loading;
-        self.selected = None;
-        self.patch = Load::Idle;
+        if self.refreshing {
+            self.refresh_again = true;
+            return Task::none();
+        }
+        self.refreshing = true;
+        if !matches!(self.files, Load::Ready(_)) {
+            self.files = Load::Loading;
+        }
         let session = session.clone();
         let project_id = project_id.to_owned();
         let scope = self.scope;
-        self.requests.read(
-            move || session.diff_files(&project_id, scope),
+        let checkout = self.checkout.clone();
+        let selected = self.selected_path.clone();
+        let patch_request = self.patches.latest.load(Ordering::Relaxed);
+        self.lists.read(
+            move || {
+                let root = session.checkout_files(&project_id, checkout.as_deref())?;
+                let files = root.diff_files(&project_id, scope)?;
+                let patch = selected.and_then(|path| {
+                    let index = files.files().iter().position(|file| {
+                        file.new_path().or(file.old_path()) == Some(path.as_slice())
+                    })?;
+                    Some(
+                        root.diff_patch(&project_id, &files, index)
+                            .map(Arc::new)
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+                Ok(Snapshot {
+                    files: Arc::new(files),
+                    patch_request,
+                    patch,
+                })
+            },
             |request, result| Message::FilesLoaded { request, result },
         )
     }
@@ -203,8 +280,13 @@ impl Panel {
         let list = list.clone();
         let session = session.clone();
         let project_id = project_id.to_owned();
-        self.requests.read(
-            move || session.diff_patch(&project_id, &list, index),
+        let checkout = self.checkout.clone();
+        self.patches.read(
+            move || {
+                session
+                    .checkout_files(&project_id, checkout.as_deref())?
+                    .diff_patch(&project_id, &list, index)
+            },
             |request, result| Message::PatchLoaded { request, result },
         )
     }
@@ -280,7 +362,7 @@ impl Panel {
                 }
                 if list.worktree_verification_limited {
                     body = body.push(notice(
-                        "Some staged changes could not be checked against the worktree.",
+                        "Some changes could not be checked against the worktree.",
                         colors,
                     ));
                 }
@@ -502,3 +584,6 @@ fn error_notice(error: &str, colors: Colors) -> Element<'_, Message> {
         .wrapping(text::Wrapping::Glyph)
         .into()
 }
+
+#[cfg(test)]
+mod tests;

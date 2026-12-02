@@ -1,4 +1,124 @@
 use super::*;
+use t3coder_core::provider::mcp_environment::{McpEnvironment, codex_home, referenced_names};
+
+type McpCache = BTreeMap<(PathBuf, Vec<String>), McpEnvironment>;
+static MCP: Mutex<McpCache> = Mutex::const_new(BTreeMap::new());
+
+pub(super) async fn clear_mcp_cache() {
+    MCP.lock().await.clear();
+}
+
+pub(crate) async fn apply_codex_profile(command: &mut Command, workspace: &McpEnvironment) {
+    let paths = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let powershells: Vec<_> = shells(&paths)
+        .into_iter()
+        .filter(|path| {
+            !path
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("cmd.exe"))
+        })
+        .collect();
+    let explicit_home = command
+        .as_std()
+        .get_envs()
+        .find(|(name, _)| name.eq_ignore_ascii_case("CODEX_HOME"))
+        .and_then(|(_, value)| value.map(PathBuf::from))
+        .filter(|path| !path.as_os_str().is_empty());
+    let mut home = explicit_home.or_else(|| {
+        env::var_os("CODEX_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    if home.is_none() {
+        let mut cache = SHELLS.lock().await;
+        for shell in &powershells {
+            if let Some(value) = shell_snapshot(&mut cache, shell)
+                .await
+                .and_then(|snapshot| snapshot.variables.get("CODEX_HOME"))
+            {
+                command.env("CODEX_HOME", value);
+                home = Some(PathBuf::from(value));
+                break;
+            }
+        }
+    }
+    let Some(names) = home
+        .or_else(codex_home)
+        .and_then(|home| referenced_names(&home).ok())
+    else {
+        return;
+    };
+    let mut missing = Vec::new();
+    for name in names {
+        if command
+            .as_std()
+            .get_envs()
+            .any(|(key, _)| key.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        if let Some((_, value)) = workspace
+            .0
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+        {
+            command.env(name, value);
+        } else if env::var_os(&name).is_none() {
+            missing.push(name);
+        }
+    }
+    for shell in powershells {
+        if missing.is_empty() {
+            break;
+        }
+        let key = (shell, missing);
+        let mut cache = MCP.lock().await;
+        if !cache.contains_key(&key)
+            && let Some(values) = capture_mcp_variables(&key.0, &key.1).await
+        {
+            cache.insert(key.clone(), values);
+        }
+        missing = match cache.get(&key) {
+            Some(values) => {
+                command.envs(&values.0);
+                key.1
+                    .into_iter()
+                    .filter(|name| !values.0.contains_key(name))
+                    .collect()
+            }
+            None => key.1,
+        };
+    }
+}
+
+async fn capture_mcp_variables(shell: &Path, names: &[String]) -> Option<McpEnvironment> {
+    // Transport names as data. Profile chatter and stderr never become provider diagnostics.
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let encoded = STANDARD.encode(serde_json::to_vec(names).ok()?);
+    let script = format!(
+        r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$names = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))
+$values = @{{}}
+foreach ($name in $names) {{
+    $value = [Environment]::GetEnvironmentVariable($name)
+    if ($null -ne $value) {{ $values[$name] = $value }}
+}}
+[Console]::WriteLine('ICE_MCP_ENV=' + (ConvertTo-Json -InputObject $values -Compress))
+exit 0
+"#
+    );
+    let output =
+        capture_output(shell, &["-NoLogo", "-NonInteractive", "-Command", &script]).await?;
+    let mut values: McpEnvironment = String::from_utf8_lossy(&output)
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line.strip_prefix("ICE_MCP_ENV=")?).ok())?;
+    values.0.retain(|name, _| names.contains(name));
+    Some(values)
+}
 
 const POWERSHELL_ENV: &str = r#"
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -138,6 +258,40 @@ pub(super) async fn capture(shell: &Path) -> Option<ShellEnvironment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workspace_and_explicit_env_override_only_configured_names() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[mcp_servers.local]\nenv_vars = ['Ice_Test_From_Shell', 'ICE_TEST_EXPLICIT', 'SystemRoot']",
+        )?;
+        let workspace = McpEnvironment(
+            [
+                ("ICE_TEST_FROM_SHELL".into(), "cli".into()),
+                ("ICE_TEST_EXPLICIT".into(), "cli".into()),
+                ("ICE_TEST_UNRELATED".into(), "ignored".into()),
+            ]
+            .into(),
+        );
+        let mut command = Command::new("codex");
+        command
+            .env("CODEX_HOME", home.path())
+            .env("Ice_Test_Explicit", "");
+        apply_codex_profile(&mut command, &workspace).await;
+        let explicit = |name: &str| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value)
+        };
+        assert_eq!(explicit("ice_test_from_shell"), Some(OsStr::new("cli")));
+        assert_eq!(explicit("ICE_TEST_EXPLICIT"), Some(OsStr::new("")));
+        assert!(explicit("ICE_TEST_UNRELATED").is_none());
+        assert!(explicit("SystemRoot").is_none());
+        Ok(())
+    }
     #[tokio::test]
     async fn cached_cmd_paths_serve_four_drivers_and_are_discarded_on_refresh() -> io::Result<()> {
         let inherited = env::var_os("PATH").ok_or_else(|| io::Error::other("Missing PATH"))?;

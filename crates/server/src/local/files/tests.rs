@@ -195,6 +195,26 @@ async fn rejects_junctions_to_inside_or_outside_the_root() {
             String::from_utf8_lossy(&output.stderr)
         );
         let relative = link.strip_prefix(&root).unwrap();
+        let desktop = DesktopFiles(root.clone());
+        assert!(
+            desktop
+                .list_directory(Path::new(""))
+                .expect("desktop root")
+                .iter()
+                .any(|e| e.path == relative && e.kind == Kind::Directory)
+        );
+        assert_eq!(
+            desktop.list_directory(relative).expect("linked directory")[0].path,
+            relative.join("file")
+        );
+        assert_eq!(
+            desktop
+                .preview(&relative.join("file"))
+                .expect("linked preview")
+                .text
+                .as_deref(),
+            Some("text")
+        );
         assert!(session.list_project_directory(&id, relative).is_err());
         assert!(
             session

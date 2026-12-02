@@ -9,14 +9,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    catalog::Model,
+    catalog::ModelId,
     rpc::{Rpc, invalid},
 };
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct State {
-    pub(super) model: Option<Model>,
+    pub(super) model: Option<ModelId>,
     pub(super) thinking_level: String,
     pub(super) session_id: Uuid,
     pub(super) session_file: Option<PathBuf>,

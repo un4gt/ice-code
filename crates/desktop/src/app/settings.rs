@@ -58,6 +58,7 @@ pub(super) mod typography;
 pub(super) struct Preferences {
     pub appearance: Appearance,
     pub in_app_notifications: bool,
+    pub notification_mode: super::notifications::Mode,
     pub show_details: bool,
     pub show_timestamps: bool,
     pub show_skills_in_slash_menu: bool,
@@ -82,6 +83,7 @@ impl Preferences {
     const DEFAULTS: Self = Self {
         appearance: Appearance::Light,
         in_app_notifications: false,
+        notification_mode: super::notifications::Mode::Off,
         show_details: true,
         show_timestamps: false,
         show_skills_in_slash_menu: true,
@@ -378,6 +380,7 @@ pub(super) enum Message {
     PullRequestsInApp(bool),
     ShowDetails(bool),
     InAppNotifications(bool),
+    NotificationMode(super::notifications::Mode),
     ShowTimestamps(bool),
     SlashSkills(bool),
     TimeFormat(TimeFormat),
@@ -950,6 +953,9 @@ impl Settings {
             Message::InAppNotifications(enabled) => {
                 self.change(|device| device.preferences.in_app_notifications = enabled)
             }
+            Message::NotificationMode(mode) => {
+                self.change(|device| device.preferences.notification_mode = mode)
+            }
             Message::SlashSkills(show) => {
                 self.change(|device| device.preferences.show_skills_in_slash_menu = show)
             }
@@ -1158,12 +1164,17 @@ impl Settings {
                 body = body
                     .push(group(
                         "Notifications",
-                        setting(
+                        column![setting(
+                            "Thread notifications",
+                            "System alerts when a thread finishes, fails, or needs your attention while Ice Code is open.",
+                            select(Some(self.preferences.notification_mode),Message::NotificationMode)
+                                .options(super::notifications::Mode::ALL).size(SelectSize::Sm).width(200),
+                        ),separator(),setting(
                             "In-app notifications",
                             "Show a notification when an agent finishes a turn.",
                             switch(self.preferences.in_app_notifications)
                                 .on_toggle(Message::InAppNotifications),
-                        ),
+                        )],
                     ))
                     .push(group(
                         "Sidebar",

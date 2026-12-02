@@ -139,3 +139,49 @@ pub struct SecretRequest {
     pub status: SecretStatus,
     pub created_at: String,
 }
+impl super::Run {
+    /// The first actionable request, in the same priority order used by the sidebar.
+    pub fn pending_runtime_request(&self) -> Option<serde_json::Value> {
+        use serde_json::json;
+        if !self.status.is_active() {
+            return None;
+        }
+        if let Some(request) = self.approvals.first() {
+            let kind = match request.prompt.kind {
+                super::ApprovalKind::Command => "command",
+                super::ApprovalKind::FileChange => "file-change",
+                super::ApprovalKind::McpElicitation => "mcp-elicitation",
+            };
+            return Some(json!({"id":request.id,"kind":kind,"createdAt":request.created_at}));
+        }
+        if let Some(request) = self.questions.first() {
+            return Some(
+                json!({"id":request.id,"kind":"user_input","createdAt":request.created_at}),
+            );
+        }
+        self.secret_requests
+            .iter()
+            .find(|r| r.status == SecretStatus::Pending)
+            .map(
+                |r| json!({"id":r.id,"kind":"user_input","createdAt":r.created_at,"userOnly":true}),
+            )
+    }
+
+    pub fn usage_limit_failure(&self) -> bool {
+        self.status == super::RunStatus::Failed
+            && (self.usage_limit_reached
+                || self.error.as_ref().is_some_and(|message| {
+                    let error = message.to_ascii_lowercase();
+                    [
+                        "usage limit",
+                        "usage_limit",
+                        "usagelimit",
+                        "insufficient_quota",
+                        "quota exceeded",
+                        "quota has been exceeded",
+                    ]
+                    .iter()
+                    .any(|pattern| error.contains(pattern))
+                }))
+    }
+}

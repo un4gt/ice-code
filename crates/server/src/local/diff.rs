@@ -163,7 +163,8 @@ struct Base {
 
 impl Session {
     pub fn diff_files(&self, project_id: &str, scope: Scope) -> io::Result<FileList> {
-        read_files(&self.project_root(project_id)?, project_id, scope)
+        self.project_files(project_id)?
+            .diff_files(project_id, scope)
     }
 
     pub fn diff_patch(
@@ -172,10 +173,24 @@ impl Session {
         list: &FileList,
         file: usize,
     ) -> io::Result<FilePatch> {
-        let mut patch = read_patch(&self.project_root(project_id)?, project_id, list, file)?;
-        patch.project_path = patch
-            .project_path
-            .filter(|path| self.preview_project_file(project_id, path).is_ok());
+        self.project_files(project_id)?
+            .diff_patch(project_id, list, file)
+    }
+}
+
+impl super::files::WorkspaceFiles {
+    pub fn diff_files(&self, project_id: &str, scope: Scope) -> io::Result<FileList> {
+        read_files(&self.0, project_id, scope)
+    }
+
+    pub fn diff_patch(
+        &self,
+        project_id: &str,
+        list: &FileList,
+        file: usize,
+    ) -> io::Result<FilePatch> {
+        let mut patch = read_patch(&self.0, project_id, list, file)?;
+        patch.project_path = patch.project_path.filter(|path| self.preview(path).is_ok());
         Ok(patch)
     }
 }
@@ -431,9 +446,9 @@ fn reverted_paths<'diff>(
     let mut options = diff_options();
     options.include_unmodified(true);
 
-    // The combined diff can leave a modified delta when the worktree undoes
-    // a staged edit. Recheck only those candidates directly against the tree.
-    let mut index = None;
+    // The combined diff can trust the index file size without hashing the
+    // worktree. A reverted staged edit or an EOL conversion can then appear
+    // modified even though the filtered worktree content matches the base tree.
     let mut checked_bytes = 0;
     let mut limited = false;
     for delta in diff
@@ -452,16 +467,6 @@ fn reverted_paths<'diff>(
             if old.id() == new.id() {
                 reverted.insert(path);
             }
-            continue;
-        }
-        let Some(native) = native_path(path) else {
-            continue;
-        };
-        if index.is_none() {
-            index = Some(repo.index().map_err(io::Error::other)?);
-        }
-        let entry = index.as_ref().and_then(|index| index.get_path(native, 0));
-        if entry.is_none_or(|entry| entry.id == old.id()) {
             continue;
         }
         if new.size() > MAX_INPUT_BYTES

@@ -14,7 +14,6 @@ mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
 
-const VERSION: &str = "0.170.0";
 const DISABLED_FEATURES: &[&str] = &[
     "shell_tool",
     "unified_exec",

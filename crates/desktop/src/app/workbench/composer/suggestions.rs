@@ -1,14 +1,17 @@
+use super::super::ellipsized;
 use super::{Action, Composer, Context, Message, Service, model_picker};
 use crate::app::{
     backend,
     style::{self, ButtonStyle, Colors},
 };
+use iced::widget::{container, row};
 use iced::{
     Element, Fill, Task,
     widget::{column, text, text_editor},
 };
+use shadcn_iced::icon::lucide;
 use std::sync::Arc;
-use t3coder_core::provider::inventory::Inventory;
+use t3coder_core::provider::inventory::{Inventory, Skill};
 use uuid::Uuid;
 
 pub(super) mod popup;
@@ -22,12 +25,14 @@ pub(in crate::app) enum Event {
     Load(Uuid),
     Inventory(Uuid, Result<Inventory, String>),
     Files(Uuid, Result<Vec<String>, String>),
+    ResolveSkills(super::Target, String, Uuid, Result<Inventory, String>),
 }
 
 struct Choice {
     value: String,
     label: String,
     description: String,
+    skill: Option<Skill>,
     score: usize,
 }
 
@@ -76,9 +81,89 @@ fn is_amount(query: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '_'))
 }
 
+fn inventory(
+    service: Service<'_>,
+    instance: String,
+    cwd: std::path::PathBuf,
+) -> Task<std::io::Result<Inventory>> {
+    match service {
+        Service::Local(session) => {
+            let session = session.clone();
+            Task::future(async move { session.composer_inventory(&instance, &cwd).await })
+        }
+        Service::Remote(remote) => {
+            let remote = remote.clone();
+            Task::future(async move {
+                let result = remote
+                    .request(
+                        "server.refreshProviders",
+                        serde_json::json!({"instanceId":instance,"cwd":cwd}),
+                    )
+                    .await?;
+                let snapshot = result["providers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p["instanceId"] == instance)
+                    .and_then(|p| p["workspaceSnapshots"].as_array())
+                    .and_then(|rows| rows.iter().find(|row| row["cwd"].as_str() == cwd.to_str()))
+                    .ok_or_else(|| {
+                        std::io::Error::other(
+                            "Remote provider omitted workspace commands and skills",
+                        )
+                    })?;
+                Ok(serde_json::from_value(snapshot.clone())?)
+            })
+        }
+    }
+}
+
 impl Composer {
+    fn provider_instance(&self, ctx: &Context<'_>) -> Option<String> {
+        ctx.picker()
+            .and_then(|picker| self.current().selection.request(picker))
+            .map(|(model, _)| model.instance_id)
+            .or_else(|| ctx.thread.map(|thread| thread.model.instance_id.clone()))
+            .or_else(|| ctx.catalog?.get("codex").map(|c| c.instance_id.clone()))
+    }
+
+    pub(super) fn after_text_edit(
+        &mut self,
+        context: Option<&Context<'_>>,
+        resolve_skills: bool,
+    ) -> Action {
+        let suggestions = self.suggest(context);
+        if !resolve_skills {
+            return suggestions;
+        }
+        let Some((ctx, target)) = context.zip(self.active.clone()) else {
+            return suggestions;
+        };
+        let Some((instance, cwd)) = self.provider_instance(ctx).zip(ctx.directory) else {
+            return suggestions;
+        };
+        let Some(draft) = self.edit() else {
+            return suggestions;
+        };
+        let request = Uuid::new_v4();
+        draft.skill_request = Some(request);
+        let task = inventory(ctx.service, instance.clone(), cwd.to_owned()).map(move |result| {
+            Message::Suggest(Event::ResolveSkills(
+                target.clone(),
+                instance.clone(),
+                request,
+                result.map_err(|e| e.to_string()),
+            ))
+        });
+        if let Action::Task(menu) = suggestions {
+            Action::Task(Task::batch([menu, task]))
+        } else {
+            Action::Task(task)
+        }
+    }
     pub(super) fn suggest(&mut self, context: Option<&Context<'_>>) -> Action {
-        let Some(token) = token(&self.current().text) else {
+        let text = &self.current().text;
+        let Some(token) = token(text).filter(|_| !text.at_mark_end()) else {
             self.suggestions = None;
             return Action::None;
         };
@@ -146,6 +231,24 @@ impl Composer {
         event: Event,
         context: Option<Context<'_>>,
     ) -> Action {
+        if let Event::ResolveSkills(target, instance, request, result) = event {
+            if self.active.as_ref() == Some(&target)
+                && context
+                    .as_ref()
+                    .and_then(|ctx| self.provider_instance(ctx))
+                    .as_ref()
+                    == Some(&instance)
+                && let Some(draft) = self.drafts.get_mut(&target)
+                && draft.skill_request == Some(request)
+                && let Ok(inventory) = result
+            {
+                draft.text.resolve(&inventory.skills);
+                if draft.text.at_mark_end() {
+                    self.suggestions = None;
+                }
+            }
+            return Action::None;
+        }
         let Some(menu) = &mut self.suggestions else {
             return Action::None;
         };
@@ -182,52 +285,14 @@ impl Composer {
                     menu.notice = Some("Workspace unavailable".into());
                     return Action::None;
                 };
-                let instance = ctx
-                    .picker()
-                    .and_then(|picker| self.current().selection.request(picker))
-                    .map(|(model, _)| model.instance_id)
-                    .or_else(|| ctx.thread.map(|thread| thread.model.instance_id.clone()))
-                    .or_else(|| ctx.catalog?.get("codex").map(|c| c.instance_id.clone()));
+                let instance = self.provider_instance(&ctx);
                 let Some(instance) = instance else {
                     if let Some(menu) = &mut self.suggestions {
                         menu.notice = Some("Provider unavailable".into());
                     }
                     return Action::None;
                 };
-                let task = match ctx.service {
-                    Service::Local(session) => {
-                        let session = session.clone();
-                        Task::future(
-                            async move { session.composer_inventory(&instance, &cwd).await },
-                        )
-                    }
-                    Service::Remote(remote) => {
-                        let remote = remote.clone();
-                        Task::future(async move {
-                            let result = remote
-                                .request(
-                                    "server.refreshProviders",
-                                    serde_json::json!({"instanceId":instance,"cwd":cwd}),
-                                )
-                                .await?;
-                            let snapshot = result["providers"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .find(|p| p["instanceId"] == instance)
-                                .and_then(|p| p["workspaceSnapshots"].as_array())
-                                .and_then(|rows| {
-                                    rows.iter().find(|row| row["cwd"].as_str() == cwd.to_str())
-                                })
-                                .ok_or_else(|| {
-                                    std::io::Error::other(
-                                        "Remote provider omitted workspace commands and skills",
-                                    )
-                                })?;
-                            Ok(serde_json::from_value(snapshot.clone())?)
-                        })
-                    }
-                };
+                let task = inventory(ctx.service, instance, cwd);
                 return Action::Task(task.map(move |r| {
                     Message::Suggest(Event::Inventory(request, r.map_err(|e| e.to_string())))
                 }));
@@ -270,6 +335,7 @@ impl Composer {
                             label: value.clone(),
                             value,
                             description: String::new(),
+                            skill: None,
                             score: 0,
                         })
                         .collect();
@@ -283,9 +349,11 @@ impl Composer {
                 } else {
                     menu.selected
                 };
-                let Some(choice) = menu.choices.get(index).map(|item| item.value.clone()) else {
+                let Some(item) = menu.choices.get(index) else {
                     return Action::None;
                 };
+                let choice = item.value.clone();
+                let skill = item.skill.clone();
                 let immediate = choice == "/model"
                     || choice == "/usage-limits"
                     || (choice == "/clear" && menu.fresh_session);
@@ -312,29 +380,7 @@ impl Composer {
                 cursor.selection = Some(end);
                 draft.text.move_to(cursor);
                 if original.starts_with('@') {
-                    let label = choice
-                        .replace('\\', "\\\\")
-                        .replace('[', "\\[")
-                        .replace(']', "\\]");
-                    let path = choice
-                        .split('/')
-                        .map(|part| {
-                            const PATH_SEGMENT: &percent_encoding::AsciiSet =
-                                &percent_encoding::NON_ALPHANUMERIC
-                                    .remove(b'.')
-                                    .remove(b'-')
-                                    .remove(b'_')
-                                    .remove(b'~');
-                            percent_encoding::utf8_percent_encode(part, PATH_SEGMENT).to_string()
-                        })
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    let link = format!("[{label}](<{path}>) ");
-                    draft
-                        .text
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                            Arc::new(link),
-                        )));
+                    draft.text.insert_file(cursor.position, choice);
                     return Action::Task(self.focus());
                 }
                 if !immediate {
@@ -347,6 +393,9 @@ impl Composer {
                         .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
                             Arc::new(format!("{value} ")),
                         )));
+                    if let Some(skill) = skill {
+                        draft.text.mark(cursor.position, skill);
+                    }
                     return Action::Task(self.focus());
                 }
                 draft
@@ -371,6 +420,27 @@ impl Composer {
             _ => {}
         }
         Action::None
+    }
+}
+
+fn skill_source(skill: &Skill) -> (&'static str, shadcn_iced::Icon) {
+    let path = skill.path.replace('\\', "/");
+    if path.contains("/.codex/plugins/") || path.contains("/.agents/plugins/") {
+        return ("App", lucide::BLOCKS);
+    }
+    match skill
+        .scope
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "repo" | "repository" => ("Repo", lucide::FOLDER),
+        "workspace" | "project" | "local" => ("Project", lucide::FOLDER),
+        "user" | "personal" => ("Personal", lucide::USER_ROUND),
+        "system" => ("System", lucide::SETTINGS),
+        _ => ("Provider", lucide::PACKAGE),
     }
 }
 
@@ -400,10 +470,10 @@ impl Menu {
         !self.choices.is_empty()
     }
     fn add(&mut self, label: &str, description: &str) {
-        self.add_item(label, label, description);
+        self.add_item(label, label, description, None);
     }
 
-    fn add_item(&mut self, value: &str, label: &str, description: &str) {
+    fn add_item(&mut self, value: &str, label: &str, description: &str, skill: Option<&Skill>) {
         if self
             .choices
             .iter()
@@ -446,6 +516,7 @@ impl Menu {
             value: value.into(),
             label: label.into(),
             description: description.into(),
+            skill: skill.cloned(),
             score,
         };
         let at = if query.is_empty() {
@@ -457,7 +528,10 @@ impl Menu {
         self.choices.insert(at, choice);
     }
 
-    fn extend(&mut self, inventory: Inventory, slash_skills: bool) {
+    fn extend(&mut self, mut inventory: Inventory, slash_skills: bool) {
+        inventory
+            .skills
+            .retain(|s| s.enabled && s.user_invocable != Some(false));
         let slash = self.token.starts_with('/');
         if slash && self.at_start {
             for cmd in inventory.slash_commands {
@@ -483,19 +557,21 @@ impl Menu {
             for skill in inventory.skills {
                 let prefix = if slash { "/skill:" } else { "$" };
                 let value = format!("{prefix}{}", skill.name);
+                let name = skill.display_name.as_deref().unwrap_or(&skill.name);
                 let label = if slash {
-                    &value
+                    format!("/skill:{name}")
                 } else {
-                    skill.display_name.as_deref().unwrap_or(&skill.name)
+                    name.to_owned()
                 };
                 self.add_item(
                     &value,
-                    label,
+                    &label,
                     skill
                         .short_description
                         .as_deref()
                         .or(skill.description.as_deref())
                         .unwrap_or("Run provider skill"),
+                    Some(&skill),
                 );
             }
         }
@@ -519,30 +595,73 @@ impl Menu {
             );
         }
         for (index, choice) in self.choices.iter().enumerate() {
-            let mut label = iced::widget::row![text(&choice.label).size(style::TEXT_SIZE)]
+            let content = iced::widget::responsive(move |size| {
+                let name = ellipsized::label(&choice.label, cs.text, iced::Shrink);
+                if choice.description.is_empty() {
+                    return name;
+                }
+                row![
+                    container(name).max_width(size.width * 0.45),
+                    ellipsized::label(&choice.description, cs.muted, Fill),
+                ]
+                .align_y(iced::Center)
                 .spacing(8)
-                .width(Fill);
-            if !choice.description.is_empty() {
+                .into()
+            });
+            let mut label = row![
+                container(content)
+                    .width(Fill)
+                    .height(style::TEXT_SIZE as f32 * 1.5)
+            ]
+            .width(Fill)
+            .spacing(8)
+            .align_y(iced::Center);
+            if let Some(skill) = &choice.skill {
+                let (source, icon) = skill_source(skill);
+                let source = if self.token.starts_with('/') {
+                    source.into()
+                } else {
+                    format!("{source} Skill")
+                };
                 label = label.push(
-                    text(&choice.description)
-                        .size(style::TEXT_SIZE)
-                        .color(cs.muted)
-                        .wrapping(text::Wrapping::None),
+                    container(
+                        row![
+                            icon.sized(12).color(cs.muted),
+                            text(source).size(11).color(cs.muted)
+                        ]
+                        .spacing(3)
+                        .align_y(iced::Center),
+                    )
+                    .padding([1, 4])
+                    .style(move |_| container::Style {
+                        background: Some(cs.background.scale_alpha(0.72).into()),
+                        border: iced::Border::default().rounded(4),
+                        ..Default::default()
+                    }),
                 );
             }
-            list = list.push(
-                style::control_with(
-                    label,
-                    if index == self.selected {
-                        ButtonStyle::Selected
-                    } else {
-                        ButtonStyle::Quiet
-                    },
-                )
-                .size(shadcn_iced::button::Size::Xs)
-                .width(Fill)
-                .on_press(Message::Suggest(Event::Choose(index))),
-            );
+            let description = choice
+                .skill
+                .as_ref()
+                .and_then(|s| s.description.as_deref())
+                .unwrap_or(&choice.description);
+            let button = style::control_with(
+                label,
+                if index == self.selected {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Quiet
+                },
+            )
+            .size(shadcn_iced::button::Size::Xs)
+            .width(Fill)
+            .on_press(Message::Suggest(Event::Choose(index)));
+            let item: Element<'_, Message> = if description.is_empty() {
+                button.into()
+            } else {
+                super::skill_text::hint(button, description)
+            };
+            list = list.push(item);
         }
         style::surface(
             iced::widget::container(iced::widget::scrollable(list).id("composer-suggestions"))
@@ -558,6 +677,30 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn skill_badges_use_the_provider_scope_and_prioritize_plugin_paths()
+    -> Result<(), serde_json::Error> {
+        for (path, scope, expected) in [
+            (
+                r"C:\Users\a\.codex\plugins\cache\app\SKILL.md",
+                "user",
+                "App",
+            ),
+            ("/home/a/.agents/plugins/demo/SKILL.md", "system", "App"),
+            ("SKILL.md", "user", "Personal"),
+            ("SKILL.md", "System", "System"),
+            ("SKILL.md", "workspace", "Project"),
+            ("SKILL.md", "repository", "Repo"),
+            ("SKILL.md", "", "Provider"),
+        ] {
+            let skill: Skill = serde_json::from_value(
+                serde_json::json!({"enabled":true,"name":"demo","path":path,"scope":scope}),
+            )?;
+            assert_eq!(skill_source(&skill).0, expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn skills_and_commands_follow_the_trigger_and_the_client_setting()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -633,9 +776,10 @@ mod tests {
         composer.suggestions = Some(Menu {
             token: "@Cargo.toml".into(),
             choices: vec![Choice {
-                value: "Cargo.toml".into(),
+                value: "crates/desktop/Cargo.toml".into(),
                 label: "Cargo.toml".into(),
                 description: String::new(),
+                skill: None,
                 score: 0,
             }],
             at_start: false,
@@ -647,8 +791,11 @@ mod tests {
         });
         let _ = composer.update_suggestions(Event::Accept, None);
         let text = composer.current().text.text();
-        assert!(text.starts_with("请看 [Cargo.toml]("), "{text}");
-        assert!(!text.contains('@'));
+        assert_eq!(text, "请看 \u{2003}Cargo.toml ");
+        assert_eq!(
+            composer.current().text.prompt(),
+            "请看 [Cargo.toml](crates/desktop/Cargo.toml) "
+        );
         assert!(composer.suggestions.is_none());
         Ok(())
     }

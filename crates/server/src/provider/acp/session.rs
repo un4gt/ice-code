@@ -225,6 +225,7 @@ impl Options {
             is_default,
             reasoning_efforts,
             default_reasoning_effort,
+            fast_service_tier: None,
             supports_fast: false,
         }
     }

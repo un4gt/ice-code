@@ -6,7 +6,7 @@ use t3coder_core::orchestration::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{CODEX_INSTANCE, Codex, Orchestration};
+use super::{CODEX_INSTANCE, Orchestration};
 use crate::provider::codex::{activity, subagents};
 
 impl Orchestration {
@@ -21,7 +21,7 @@ impl Orchestration {
                 "Invalid subagent path",
             ));
         }
-        let (mut parent, model, mut agents) = self
+        let (mut parent, model, mut agents, project_id) = self
             .read(|workspace| {
                 let thread = workspace.threads.get(thread_id).filter(|thread| {
                     !thread.is_side_chat() && thread.model.instance_id == CODEX_INSTANCE
@@ -30,6 +30,7 @@ impl Orchestration {
                     thread.native_id.clone()?,
                     thread.model.clone(),
                     thread.subagents.clone(),
+                    thread.project_id.clone(),
                 ))
             })?
             .ok_or_else(|| {
@@ -41,7 +42,7 @@ impl Orchestration {
         };
         agents.retain(is_subagent);
         let root_history = agents.clone();
-        let mut provider = Codex::connect(self.codex_executable()).await?;
+        let mut provider = self.codex_for_project(&project_id).await?;
         let result = async {
             let mut selected = None;
             for id in path {

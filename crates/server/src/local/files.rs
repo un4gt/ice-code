@@ -41,11 +41,7 @@ impl WorkspaceFiles {
     pub fn list_directory(&self, directory: &Path) -> io::Result<Vec<Entry>> {
         validate(directory, Kind::Directory)?;
         let mut entries = path::list(&self.0, directory)?;
-        entries.sort_unstable_by(|left, right| {
-            left.kind
-                .cmp(&right.kind)
-                .then_with(|| left.path.file_name().cmp(&right.path.file_name()))
-        });
+        sort_entries(&mut entries);
         Ok(entries)
     }
 
@@ -61,9 +57,83 @@ impl WorkspaceFiles {
     }
 }
 
+/// File browsing initiated by the desktop user. A checkout can contain links to
+/// local build caches. Service and agent reads use the restricted WorkspaceFiles API.
+pub struct DesktopFiles(pub PathBuf);
+
+impl DesktopFiles {
+    pub fn list_directory(&self, directory: &Path) -> io::Result<Vec<Entry>> {
+        validate(directory, Kind::Directory)?;
+        let mut entries = Vec::new();
+        for child in std::fs::read_dir(self.0.join(directory))? {
+            let child = child?;
+            let name = child.file_name();
+            if !allowed_name(&name) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(child.path()) else {
+                // A dangling link or an inaccessible child does not hide its siblings.
+                continue;
+            };
+            let kind = if metadata.is_dir() {
+                Kind::Directory
+            } else if metadata.is_file() {
+                Kind::File
+            } else {
+                continue;
+            };
+            entries.push(Entry {
+                path: directory.join(name),
+                kind,
+            });
+        }
+        sort_entries(&mut entries);
+        Ok(entries)
+    }
+
+    pub fn preview(&self, relative: &Path) -> io::Result<Preview> {
+        validate(relative, Kind::File)?;
+        let resolved = self.0.join(relative).canonicalize()?;
+        read_preview(path::read_selected(&resolved)?, PREVIEW_LIMIT)
+    }
+
+    pub fn entry_path(&self, relative: &Path) -> io::Result<PathBuf> {
+        validate(relative, Kind::File)?;
+        let path = self.0.join(relative);
+        let metadata = path.metadata()?;
+        if metadata.is_file() || metadata.is_dir() {
+            Ok(path)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a file or folder",
+            ))
+        }
+    }
+}
+
+fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_unstable_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.path.file_name().cmp(&right.path.file_name()))
+    });
+}
+
 impl Session {
     pub fn project_files(&self, project_id: &str) -> io::Result<WorkspaceFiles> {
         self.project_root(project_id).map(WorkspaceFiles)
+    }
+
+    pub fn checkout_files(
+        &self,
+        project_id: &str,
+        checkout: Option<&Path>,
+    ) -> io::Result<WorkspaceFiles> {
+        match checkout {
+            Some(root) => Ok(WorkspaceFiles(root.to_owned())),
+            None => self.project_files(project_id),
+        }
     }
 
     pub fn list_project_directory(

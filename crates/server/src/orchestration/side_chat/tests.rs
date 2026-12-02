@@ -14,7 +14,7 @@ use crate::{
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires Codex 0.170.0 and the Windows side chat model fixture"]
+#[ignore = "requires the installed Codex CLI and the Windows side chat model fixture"]
 async fn windows_side_chat_sends_and_resumes_the_isolated_thread() -> io::Result<()> {
     let home =
         env::var_os("CODEX_HOME").ok_or_else(|| io::Error::other("Missing fixture CODEX_HOME"))?;

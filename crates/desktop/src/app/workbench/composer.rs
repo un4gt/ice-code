@@ -4,7 +4,7 @@ use std::{
 };
 
 use iced::{Task, widget::text_editor};
-use t3coder_core::orchestration::{ModelSelection, Thread};
+use t3coder_core::orchestration::{ModelSelection, Run, Thread};
 use t3coder_core::provider::DispatchMode;
 use t3coder_server::local::{MAX_ATTACHMENTS, MessageTarget, ProviderCatalogs, Session};
 use uuid::Uuid;
@@ -14,8 +14,11 @@ use crate::app::{backend, settings::FollowUpBehavior, windows::Shortcut};
 mod approval;
 #[cfg(windows)]
 mod clipboard;
+mod file_mention;
 mod model_picker;
 mod preedit;
+pub(super) mod primary_action;
+mod skill_text;
 mod suggestions;
 pub(super) use model_picker::Defaults;
 mod questions;
@@ -30,6 +33,9 @@ pub(in crate::app) struct Target {
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Edit(text_editor::Action),
+    CopyFileSelection {
+        cut: bool,
+    },
     #[cfg(windows)]
     SetText(String),
     Suggest(suggestions::Event),
@@ -56,6 +62,7 @@ pub(in crate::app) enum Message {
     },
     Stopped {
         target: Target,
+        run: Uuid,
         result: Result<(), String>,
     },
 }
@@ -145,12 +152,13 @@ struct Draft {
     fresh_context: bool,
     command_notice: Option<String>,
     id: Option<String>,
-    text: text_editor::Content,
+    text: skill_text::DraftText,
+    skill_request: Option<Uuid>,
     files: Vec<DraftFile>,
     choosing: bool,
     selection: model_picker::Selection,
     sending: bool,
-    stopping: bool,
+    stopping: Option<Uuid>,
     error: Option<String>,
 }
 
@@ -214,7 +222,20 @@ pub(super) struct Composer {
     questions: questions::Panel,
 }
 
+pub(super) fn file_mention(path: String) -> String {
+    file_mention::FileMention::new(path).source()
+}
+
 impl Composer {
+    pub(super) fn append_file(&mut self, path: String) -> Task<Message> {
+        let Some(draft) = self.edit() else {
+            return Task::none();
+        };
+        draft.text.append_file(path);
+        self.suggestions = None;
+        self.focus()
+    }
+
     pub(super) fn focus(&self) -> Task<Message> {
         iced::widget::operation::focus(view::EDITOR)
     }
@@ -344,6 +365,7 @@ impl Composer {
         match message {
             #[cfg(windows)]
             Message::SetText(value) => {
+                let resolve = value.contains('$');
                 if let Some(draft) = self.edit() {
                     draft.text.perform(text_editor::Action::SelectAll);
                     draft
@@ -352,21 +374,36 @@ impl Composer {
                             std::sync::Arc::new(value),
                         )));
                 }
-                return self.suggest(context.as_ref());
+                return self.after_text_edit(context.as_ref(), resolve);
+            }
+            Message::CopyFileSelection { cut } => {
+                let Some(draft) = self.edit() else {
+                    return Action::None;
+                };
+                if let Some(source) = draft.text.selected_file_source() {
+                    if cut {
+                        draft
+                            .text
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                        self.suggestions = None;
+                    }
+                    return Action::Task(iced::clipboard::write(source));
+                }
             }
             Message::Edit(action) => {
+                let resolve = self.current().text.commits_mention(&action);
                 if let Some(draft) = self.edit() {
                     draft.text.perform(action);
                 }
-                return self.suggest(context.as_ref());
+                return self.after_text_edit(context.as_ref(), resolve);
             }
             Message::FeedbackResult(target, prompt, result) => {
                 if let Some(draft) = self.drafts.get_mut(&target) {
                     draft.sending = false;
                     match result {
                         Ok(id) => {
-                            if draft.text.text().trim() == prompt {
-                                draft.text = text_editor::Content::new();
+                            if draft.text.prompt().trim() == prompt {
+                                draft.text = Default::default();
                             }
                             draft.command_notice = Some(format!("Feedback sent · {id}"));
                         }
@@ -504,10 +541,13 @@ impl Composer {
             } => return self.sent(target, &prompt, result),
             Message::Stopped {
                 target,
+                run,
                 result: Err(error),
             } => {
-                if let Some(draft) = self.drafts.get_mut(&target) {
-                    draft.stopping = false;
+                if let Some(draft) = self.drafts.get_mut(&target)
+                    && draft.stopping == Some(run)
+                {
+                    draft.stopping = None;
                     draft.error = Some(error);
                 }
             }
@@ -559,8 +599,8 @@ impl Composer {
         draft.files.clear();
         draft.fresh_context = false;
         draft.command_notice = None;
-        if draft.text.text().trim() == prompt {
-            draft.text = text_editor::Content::new();
+        if draft.text.prompt().trim() == prompt {
+            draft.text = Default::default();
         }
         let active = self.active.as_ref() == Some(&target);
         if target.thread.is_none() {
@@ -589,7 +629,7 @@ impl Composer {
         let Some(draft) = self.drafts.get_mut(&target) else {
             return Action::None;
         };
-        let prompt = draft.text.text().trim().to_owned();
+        let prompt = draft.text.prompt().trim().to_owned();
         if draft.sending || draft.choosing || (prompt.is_empty() && draft.files.is_empty()) {
             return Action::None;
         }
@@ -603,7 +643,7 @@ impl Composer {
                         && let Some(limits) = context.usage_limits(draft) =>
                 {
                     draft.command_notice = Some(limits);
-                    draft.text = text_editor::Content::new();
+                    draft.text = Default::default();
                     self.suggestions = None;
                     return Action::Task(self.focus());
                 }
@@ -667,17 +707,17 @@ impl Composer {
                         }) =>
                 {
                     draft.fresh_context = true;
-                    draft.text = text_editor::Content::new();
+                    draft.text = Default::default();
                     self.suggestions = None;
                     return Action::Task(self.focus());
                 }
                 "/side" | "/btw" if context.side_chat => {
-                    draft.text = text_editor::Content::new();
+                    draft.text = Default::default();
                     self.suggestions = None;
                     return Action::SideChat(argument.trim().to_owned());
                 }
                 "/model" if argument.is_empty() => {
-                    draft.text = text_editor::Content::new();
+                    draft.text = Default::default();
                     self.suggestions = None;
                     return self.update(
                         Message::ModelPicker(model_picker::Message::Toggle),
@@ -706,10 +746,7 @@ impl Composer {
         };
         let text = prompt.clone();
         let files = draft.files.clone();
-        let active = context
-            .thread
-            .and_then(|t| t.runs.last())
-            .filter(|run| run.status.is_active());
+        let active = active_run(context.thread);
         let dispatch = active.map_or(DispatchMode::StartImmediately, |run| {
             let can_steer = draft.can_steer(run, Some(&model), context.catalog, &prompt);
             match context.follow_up_behavior.resolve(can_steer, alternate) {
@@ -752,9 +789,11 @@ impl Composer {
             }
             Service::Remote(remote) => {
                 let remote = remote.clone();
+                let selection =
+                    t3coder_core::provider::catalog_model_config(picker.catalogs, &model, &options);
                 Task::future(async move {
                     remote
-                        .send(request, model, text, options, dispatch, fresh_context)
+                        .send(request, selection, text, options, dispatch, fresh_context)
                         .await
                         .map_err(|e| e.to_string())
                 })
@@ -779,10 +818,10 @@ impl Composer {
             return Action::None;
         };
         let draft = self.drafts.entry(target.clone()).or_default();
-        if draft.stopping {
+        if draft.stopping == Some(run.id) || run.stop_requested {
             return Action::None;
         }
-        draft.stopping = true;
+        draft.stopping = Some(run.id);
         let (thread, run) = (thread.id.clone(), run.id);
         let stop = match context.service {
             Service::Local(session) => {
@@ -801,6 +840,7 @@ impl Composer {
         };
         Action::Task(stop.map(move |result| Message::Stopped {
             target: target.clone(),
+            run,
             result,
         }))
     }
@@ -812,17 +852,17 @@ impl Composer {
             .active
             .as_ref()
             .and_then(|target| self.drafts.get_mut(target))
-            && !is_running(thread)
+            && draft.stopping != active_run(thread).map(|run| run.id)
         {
-            draft.stopping = false;
+            draft.stopping = None;
         }
     }
 }
 
-fn is_running(thread: Option<&Thread>) -> bool {
+fn active_run(thread: Option<&Thread>) -> Option<&Run> {
     thread
         .and_then(|thread| thread.runs.last())
-        .is_some_and(|run| run.status.is_active())
+        .filter(|run| run.status.is_active())
 }
 
 #[cfg(test)]
@@ -932,6 +972,31 @@ mod attachment_tests {
             selection.current().ok_or("missing image")?.name,
             "second.png"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod file_menu_tests {
+    use super::*;
+    #[test]
+    fn append_after_a_selected_multiline_draft() -> Result<(), &'static str> {
+        let mut composer = Composer::default();
+        composer.select(Some("project"), Some("first"));
+        let draft = composer.edit().ok_or("draft")?;
+        draft
+            .text
+            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                std::sync::Arc::new("首行\n光标".into()),
+            )));
+        draft.text.perform(text_editor::Action::SelectAll);
+        let _ = composer.append_file("src/中 文.rs".into());
+        assert_eq!(
+            composer.current().text.prompt(),
+            format!("首行\n光标 {} ", file_mention("src/中 文.rs".into()))
+        );
+        composer.select(Some("project"), Some("second"));
+        assert!(composer.current().text.prompt().is_empty());
         Ok(())
     }
 }

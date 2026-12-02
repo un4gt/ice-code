@@ -159,6 +159,7 @@ pub(crate) fn include_custom_models(catalog: &mut ProviderCatalog) {
                     is_default: false,
                     reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
+                    fast_service_tier: None,
                     supports_fast: false,
                 });
         }

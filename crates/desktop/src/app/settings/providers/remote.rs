@@ -35,6 +35,7 @@ impl fmt::Debug for Remote {
 
 #[derive(Clone, Debug, Default)]
 pub(in crate::app) struct Snapshot {
+    pub notification_threads: Option<BTreeMap<String, crate::app::notifications::Observation>>,
     pub label: String,
     pub preferences: Preferences,
     pub providers: ProviderCatalogs,
@@ -140,7 +141,13 @@ impl Remote {
             let result: io::Result<()> = async {
                 let mut socket = self.socket().await?;
                 request(&mut socket, 1, "subscribeServerConfig", json!({})).await?;
-                request(&mut socket, 2, "orchestration.subscribeShell", json!({})).await?;
+                request(
+                    &mut socket,
+                    2,
+                    "orchestration.subscribeShell",
+                    json!({"includeReviewGuideStatuses":true}),
+                )
+                .await?;
                 let mut state = Snapshot::default();
                 loop {
                     let received = receive(&mut socket).await?;
@@ -150,6 +157,21 @@ impl Remote {
                     for event in values {
                         if received["requestId"] == 2 {
                             state.workspace = chat::shell(&event["snapshot"])?;
+                            if let Some(statuses) = event.get("reviewGuideStatuses") {
+                                state.workspace.pull_request_guides =
+                                    serde_json::from_value(statuses.clone())?;
+                            }
+                            state.notification_threads =
+                                event["snapshot"]["threads"].as_array().map(|rows| {
+                                    rows.iter()
+                                        .filter_map(|row| {
+                                            Some((
+                                                row["id"].as_str()?.into(),
+                                                crate::app::notifications::Observation::shell(row),
+                                            ))
+                                        })
+                                        .collect()
+                                });
                         } else if event["type"] == "snapshot" {
                             let config = &event["config"];
                             state.label = config["environment"]["label"]
@@ -247,6 +269,18 @@ impl Snapshot {
                     let effort = descriptors.and_then(|options| {
                         options.iter().find(|item| item["id"] == "reasoningEffort")
                     });
+                    let tier = descriptors
+                        .and_then(|items| items.iter().find(|d| d["id"] == "serviceTier"));
+                    let fast_service_tier = tier.and_then(|tier| {
+                        let choices = tier["options"].as_array()?;
+                        let default = tier["currentValue"].as_str().or_else(|| {
+                            choices.iter().find(|c| c["isDefault"] == true)?["id"].as_str()
+                        });
+                        t3coder_core::orchestration::FastServiceTier::from_catalog(
+                            choices.iter().filter_map(|c| c["id"].as_str()),
+                            default,
+                        )
+                    });
                     Some(ProviderModel {
                         slug: model["slug"].as_str()?.into(),
                         name: model["name"].as_str()?.into(),
@@ -260,13 +294,12 @@ impl Snapshot {
                         default_reasoning_effort: effort
                             .and_then(|e| e["currentValue"].as_str())
                             .map(str::to_owned),
-                        supports_fast: descriptors.into_iter().flatten().any(|item| {
-                            item["id"] == "fastMode"
-                                || item["id"] == "serviceTier"
-                                    && item["options"]
-                                        .as_array()
-                                        .is_some_and(|o| o.iter().any(|v| v["id"] == "fast"))
-                        }),
+                        supports_fast: fast_service_tier.is_some()
+                            || descriptors
+                                .into_iter()
+                                .flatten()
+                                .any(|item| item["id"] == "fastMode" && item["type"] == "boolean"),
+                        fast_service_tier,
                     })
                 })
                 .collect();
@@ -479,10 +512,12 @@ mod tests {
                 permissions: Some(t3coder_core::orchestration::PermissionMode::Supervised),
                 ..Default::default()
             };
+            let selection =
+                t3coder_core::provider::catalog_model_config(&first.providers, &model, &options);
             let thread_id = remote
                 .send(
                     target,
-                    model.clone(),
+                    selection.clone(),
                     "remote first turn".into(),
                     options.clone(),
                     t3coder_core::provider::DispatchMode::StartImmediately,
@@ -523,7 +558,7 @@ mod tests {
                     remote
                         .send(
                             target,
-                            model.clone(),
+                            selection.clone(),
                             "remote follow-up".into(),
                             options.clone(),
                             t3coder_core::provider::DispatchMode::StartImmediately,

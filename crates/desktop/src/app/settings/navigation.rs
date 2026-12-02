@@ -71,6 +71,7 @@ const ROWS: &[(Page, &[&str])] = &[
             "Working section",
             "User message timestamps",
             "In-app notifications",
+            "Thread notifications",
             "Time format",
             "Unpin confirmation",
             "Archive confirmation",

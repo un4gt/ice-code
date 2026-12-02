@@ -261,10 +261,39 @@ fn executable(path: &Path) -> bool {
 
 impl Editor {
     pub fn open(&self, path: &Path) -> io::Result<()> {
+        self.open_at(path, "")
+    }
+
+    /// A source location is formatted as ":line" or ":line:column".
+    pub fn open_at(&self, path: &Path, position: &str) -> io::Result<()> {
         let mut command = Command::new(&self.program);
+        command.args(self.arguments);
+        if !position.is_empty()
+            && matches!(
+                self.id,
+                "vscode"
+                    | "vscode-insiders"
+                    | "cursor"
+                    | "vscodium"
+                    | "trae"
+                    | "kiro"
+                    | "antigravity"
+                    | "zed"
+            )
+        {
+            if self.id != "zed" {
+                command.arg("--goto");
+            }
+            let mut location = path.as_os_str().to_owned();
+            location.push(position);
+            command.arg(location);
+        } else {
+            if let Some(line) = position.strip_prefix(':').and_then(|s| s.split(':').next()) {
+                command.args(["--line", line]);
+            }
+            command.arg(path);
+        }
         command
-            .args(self.arguments)
-            .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

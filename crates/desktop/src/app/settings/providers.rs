@@ -1,3 +1,4 @@
+mod models;
 pub(in crate::app) mod remote;
 
 use std::io;
@@ -22,7 +23,7 @@ use shadcn_iced::{
 };
 use t3coder_core::{
     orchestration::ModelSelection,
-    provider::{ModelOrder, ModelPreferencesPatch, VisibilityChange},
+    provider::{ModelOrder, ModelPreferencesPatch},
 };
 use t3coder_server::local::{ProviderCatalog, ProviderDriver, Session};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -83,7 +84,14 @@ pub(in crate::app) enum Message {
     RemoteSnapshot(u64, Result<Box<remote::Snapshot>, String>),
     Project(Option<String>),
     Inherit(String),
-    ModelInput(String),
+    ModelFilter(String),
+    ModelInput(Option<String>),
+    MoveModel {
+        provider: String,
+        order: std::sync::Arc<[String]>,
+        index: usize,
+        other: usize,
+    },
     Apply(Change),
     Edit(Draft),
     AddAcp,
@@ -130,7 +138,8 @@ impl Change {
 #[derive(Default)]
 pub(super) struct Editor {
     project: Option<String>,
-    model_input: String,
+    model_filter: String,
+    model_input: Option<String>,
     pairing: String,
     connecting: bool,
     remote: Option<remote::Remote>,
@@ -185,7 +194,8 @@ impl Editor {
         self.project = None;
         self.selected = None;
         self.draft = None;
-        self.model_input.clear();
+        self.model_input = None;
+        self.model_filter.clear();
     }
 
     fn save(&mut self, change: Change) -> Action {
@@ -363,7 +373,7 @@ impl Settings {
                         }
                     }
                     (_, Err(error)) => self.set_error(error),
-                    (Some(Change::Custom(..)), Ok(())) => editor.model_input.clear(),
+                    (Some(Change::Custom(_, _, true)), Ok(())) => editor.model_input = None,
                     (_, Ok(())) => {}
                 }
             }
@@ -401,13 +411,31 @@ impl Settings {
                     ));
                 }
             }
+            Message::ModelFilter(value) => editor.model_filter = value,
+            Message::MoveModel {
+                provider,
+                order,
+                index,
+                other,
+            } => {
+                let mut order = order.to_vec();
+                order.swap(index, other);
+                return editor.save(Change::Preferences(ModelPreferencesPatch {
+                    set_provider_model_order: Some(ModelOrder {
+                        provider,
+                        model_order: order,
+                    }),
+                    ..Default::default()
+                }));
+            }
             Message::ModelInput(input) => editor.model_input = input,
             Message::Apply(change) => {
                 return editor.save(change);
             }
             Message::Select(id) => {
-                editor.model_input.clear();
                 if editor.selected.as_deref() != Some(&id) {
+                    editor.model_filter.clear();
+                    editor.model_input = None;
                     if editor.draft.as_ref().is_some_and(|draft| draft.id != id) {
                         editor.draft = None;
                     }
@@ -905,7 +933,7 @@ fn detail<'a>(
         .spacing(8)
         .padding([8, 16])
     });
-    let mut content = column![
+    let content = column![
         row![
             brand::provider_icon(Some(catalog.driver), cs.text, 16),
             text(&catalog.display_name).size(16).font(font::semibold()),
@@ -985,117 +1013,19 @@ fn detail<'a>(
             .map(|path| detail_row("Detected CLI", Some(path.display().to_string()), None, cs)),
         changes,
     ];
-    let prefs = preferences
-        .provider_model_preferences
-        .as_ref()
-        .and_then(|prefs| prefs.get(&catalog.instance_id));
-    content = content.push(detail_heading("Models"));
-    let favorites = preferences.favorites.as_deref().unwrap_or(device_favorites);
-    let mut models: Vec<_> = catalog.models.iter().collect();
-    models.sort_by_key(|model| prefs.map(|prefs| prefs.position(&model.slug)));
-    let ordered: Vec<_> = models.iter().map(|model| model.slug.clone()).collect();
-    for (index, model) in models.into_iter().enumerate() {
-        let id = &catalog.instance_id;
-        let selection = ModelSelection {
-            instance_id: id.clone(),
-            model: model.slug.clone(),
-        };
-        let favorite = favorites.contains(&selection);
-        let custom = catalog
-            .custom_models
-            .iter()
-            .any(|custom| custom.slug() == model.slug);
-        let visible = prefs.is_none_or(|prefs| prefs.visible(catalog, &model.slug));
-        let button = |label, change: Change| {
-            style::control(label, ButtonStyle::Quiet)
-                .size(Size::Xs)
-                .on_press_maybe(can_edit.then(|| message(Message::Apply(change))))
-        };
-        let reorder = |other| {
-            let mut order = ordered.clone();
-            order.swap(index, other);
-            Change::Preferences(ModelPreferencesPatch {
-                set_provider_model_order: Some(ModelOrder {
-                    provider: id.clone(),
-                    model_order: order,
-                }),
-                ..Default::default()
-            })
-        };
-        let hide = Change::Preferences(ModelPreferencesPatch {
-            set_models_hidden: vec![VisibilityChange {
-                provider: id.clone(),
-                model: model.slug.clone(),
-                hidden: visible,
-            }],
-            ..Default::default()
-        });
-        let controls = row![
-            (index > 0).then(|| button("↑", reorder(index - 1))),
-            (index + 1 < ordered.len()).then(|| button("↓", reorder(index + 1))),
-            button(
-                if favorite { "Unfavorite" } else { "Favorite" },
-                Change::Preferences(ModelPreferencesPatch::favorite(
-                    &selection,
-                    !favorite,
-                    device_favorites
-                ))
-            ),
-            if custom {
-                button(
-                    "Remove",
-                    Change::Custom(id.clone(), model.slug.clone(), false),
-                )
-            } else {
-                button(if visible { "Hide" } else { "Show" }, hide)
-            },
-        ]
-        .align_y(Center);
-        content = content.push(separator()).push(
-            container(
-                column![
-                    text(&model.name).size(14),
-                    (model.name != model.slug).then(|| text(&model.slug).size(12).color(cs.muted)),
-                    (!model.reasoning_efforts.is_empty()).then(|| text(format!(
-                        "Reasoning · {}",
-                        model.reasoning_efforts.join(", ")
-                    ))
-                    .size(12)
-                    .color(cs.muted)),
-                    model
-                        .supports_fast
-                        .then(|| text("Fast mode").size(12).color(cs.muted)),
-                    controls
-                ]
-                .spacing(3),
-            )
-            .padding([8, 16]),
-        );
-    }
-    if catalog.driver != ProviderDriver::Acp {
-        let slug = editor.model_input.trim();
-        let add =
-            can_edit && !slug.is_empty() && !catalog.models.iter().any(|model| model.slug == slug);
-        content = content.push(
-            container(
-                row![
-                    input("Custom model ID", &editor.model_input).on_input_maybe(
-                        can_edit.then_some(|value| message(Message::ModelInput(value)))
-                    ),
-                    style::control("Add model", ButtonStyle::Quiet).on_press_maybe(add.then(
-                        || message(Message::Apply(Change::Custom(
-                            catalog.instance_id.clone(),
-                            slug.into(),
-                            true
-                        )))
-                    ))
-                ]
-                .spacing(8),
-            )
-            .padding([8, 16]),
-        );
-    }
-    content.padding([16, 0]).width(Fill).into()
+    content
+        .push(detail_heading("Models"))
+        .push(models::view(
+            catalog,
+            editor,
+            can_edit,
+            preferences,
+            device_favorites,
+            cs,
+        ))
+        .padding([16, 0])
+        .width(Fill)
+        .into()
 }
 
 fn detail_heading(title: &'static str) -> Element<'static, SettingsMessage> {

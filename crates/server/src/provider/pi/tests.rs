@@ -165,10 +165,18 @@ async fn probes_usable_models_with_exact_thinking_levels() -> io::Result<()> {
     assert!(runtime.version.is_some());
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].slug, IMAGE_MODEL);
+    assert_eq!(
+        models[0]
+            .fast_service_tier
+            .as_ref()
+            .map(|tier| tier.id.as_str()),
+        Some("priority")
+    );
     assert_eq!(models[0].reasoning_efforts, ["low", "xhigh", "max"]);
     assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("xhigh"));
     assert_eq!(models[1].slug, TEXT_MODEL);
     assert!(models[1].is_default);
+    assert!(!models[1].supports_fast);
     assert_eq!(models[1].reasoning_efforts, ["off"]);
     assert!(!fixture.root().join("providers").exists());
 
@@ -200,6 +208,46 @@ async fn probes_usable_models_with_exact_thinking_levels() -> io::Result<()> {
         .expect_err("session flags are reserved");
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     Ok(())
+}
+
+#[tokio::test]
+async fn switches_service_tier_without_changing_pi_thinking() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let (mut pi, thread) = fixture.fresh().await?;
+    for speed in [ModelSpeed::Fast, ModelSpeed::Standard] {
+        let options = TurnOptions {
+            speed: Some(speed),
+            reasoning_effort: Some("xhigh".into()),
+            ..full_access()
+        };
+        let turn = pi
+            .start_turn(TurnRequest {
+                thread_id: &thread,
+                text: "handled",
+                files: &[],
+                model: Some(IMAGE_MODEL),
+                workspace: None,
+                options: &options,
+                output_instructions: None,
+                context: &[],
+            })
+            .await?;
+        terminal(&mut pi, &turn).await?;
+    }
+    let bodies: Vec<_> = fixture
+        .wire()?
+        .into_iter()
+        .filter(|entry| entry["type"] == "provider_request")
+        .map(|entry| entry["body"].clone())
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            json!({"reasoning":"xhigh", "service_tier":"priority"}),
+            json!({"reasoning":"xhigh"})
+        ]
+    );
+    pi.shutdown().await
 }
 
 #[tokio::test]
@@ -385,6 +433,10 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
     let server = HttpServer::new(|| {
         App::new().route("/v1/chat/completions", web::post().to(|body: web::Json<Value>| async move {
             let messages = body["messages"].to_string();
+            let expected_tier = if messages.contains("native-next") { Value::Null } else { json!("priority") };
+            if body["service_tier"] != expected_tier {
+                return HttpResponse::BadRequest().body("Unexpected service tier at the local model endpoint");
+            }
             let text = if messages.contains("native-first") && messages.contains("native-next") {
                 "真正恢复"
             } else {
@@ -404,16 +456,17 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
     let handle = server.handle();
     let serving = tokio::spawn(server);
 
+    let catalog_extension = root.path().join("fixture-catalog.ts");
+    let catalog = json!({
+        "baseUrl":base_url, "api":"openai-completions", "apiKey":"local-fixture",
+        "models":[{"id":"smoke", "name":"Local fixture", "reasoning":false, "input":["text"], "contextWindow":16384, "maxTokens":1024,
+                   "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}, "serviceTiers":[{"id":"priority"}]}]
+    });
     fs::write(
-        agent_dir.join("models.json"),
-        serde_json::to_vec(&json!({
-            "providers": {"ice-fixture": {
-                "baseUrl":base_url, "api":"openai-completions", "apiKey":"local-fixture",
-                "models":[{"id":"smoke", "name":"Local fixture", "reasoning":false, "input":["text"], "contextWindow":16384, "maxTokens":1024}]
-            }}
-        }))?,
+        &catalog_extension,
+        format!(r#"export default (pi) => {{ pi.registerProvider("ice-fixture", {catalog}); }};"#),
     )?;
-    let config = Config {
+    let mut config = Config {
         binary_path: binary_path.into(),
         agent_dir: Some(agent_dir),
         launch_args: [
@@ -432,17 +485,37 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
         .collect(),
         ..Config::default()
     };
+    config.launch_args.extend([
+        "-e".into(),
+        catalog_extension.to_string_lossy().into_owned(),
+    ]);
     let cwd = root.path();
     let result = async {
         let models = Pi::probe(&config, cwd, &mut Default::default()).await?;
         assert!(models.iter().any(|model| model.slug == "ice-fixture/smoke"
             && model.is_default
+            && model.supports_fast
             && model.reasoning_efforts == ["off"]));
         let mut pi = Pi::connect(&config, cwd, cwd, INSTANCE).await?;
         let thread = pi
             .open_thread(ThreadRequest::New { cwd, model: None })
             .await?;
-        let turn = start(&mut pi, &thread, "native-first").await?;
+        let options = TurnOptions {
+            speed: Some(ModelSpeed::Fast),
+            ..full_access()
+        };
+        let turn = pi
+            .start_turn(TurnRequest {
+                thread_id: &thread,
+                text: "native-first",
+                model: None,
+                files: &[],
+                workspace: None,
+                options: &options,
+                output_instructions: None,
+                context: &[],
+            })
+            .await?;
         let (events, status) = terminal(&mut pi, &turn).await?;
         assert_eq!(status, TurnStatus::Completed);
         assert!(events.iter().any(

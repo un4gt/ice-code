@@ -90,10 +90,10 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "windows")]
-pub(super) use native::list_bounded;
 #[cfg(not(target_os = "linux"))]
 pub(super) use native::{check_file, list, read};
+#[cfg(target_os = "windows")]
+pub(super) use native::{list_bounded, read_selected};
 
 #[cfg(not(target_os = "linux"))]
 mod native {
@@ -162,6 +162,11 @@ mod native {
             .open(path)?;
         verify(&file.metadata()?, expected)?;
         Ok(file)
+    }
+
+    #[cfg(windows)]
+    pub(in crate::local::files) fn read_selected(path: &Path) -> io::Result<File> {
+        open_verified(path, Kind::File)
     }
 
     struct Directory {
@@ -258,4 +263,12 @@ mod native {
 
 fn not_regular_file() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular file")
+}
+
+#[cfg(not(windows))]
+pub(super) fn read_selected(path: &Path) -> io::Result<File> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(not_regular_file());
+    };
+    read(parent, Path::new(name))
 }

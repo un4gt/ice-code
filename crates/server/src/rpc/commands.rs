@@ -186,7 +186,7 @@ pub(super) fn launch(state: &ServerState, payload: Value) -> io::Result<Value> {
         state.orchestration.start_initial_title(&thread.id, None);
     }
     Ok(json!({
-        "threadId": thread.id, "projection": projection::thread_projection(&thread),
+        "threadId": thread.id, "projection": projection::thread_projection(&thread, &state.orchestration.catalog.borrow()),
         "resumed": false, "sequence": sequence,
     }))
 }
@@ -410,8 +410,20 @@ pub(super) async fn dispatch(state: &ServerState, payload: Value) -> io::Result<
                     if thread.is_side_chat() {
                         return Err(missing("Thread"));
                     }
-                    service.validate_model(&model_selection, Some(&thread.project_id))?;
-                    thread.select_model(model_selection)
+                    let mut options = model_selection.turn_options(None)?;
+                    let previous = thread
+                        .metadata
+                        .model_options
+                        .as_ref()
+                        .or_else(|| thread.local_runs().last().map(|run| &run.options));
+                    options.permissions = previous.and_then(|o| o.permissions);
+                    options.interaction_mode =
+                        previous.map_or(Default::default(), |o| o.interaction_mode);
+                    service.validate_model(&model_selection.selection, Some(&thread.project_id))?;
+                    service.validate_options(&model_selection.selection, &options)?;
+                    thread.select_model(model_selection.selection)?;
+                    thread.metadata.model_options = Some(options);
+                    Ok(())
                 })?
                 .1
         }
@@ -486,7 +498,7 @@ enum ThreadCommand {
     #[serde(rename = "thread.model-selection.set")]
     SelectModel {
         thread_id: String,
-        model_selection: ModelSelection,
+        model_selection: ModelConfig,
     },
     #[serde(rename = "thread.visit")]
     Visit { thread_id: String },

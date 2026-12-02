@@ -681,6 +681,7 @@ impl Acp {
                                 inventory
                                     .skills
                                     .push(t3coder_core::provider::inventory::Skill {
+                                        scope: command["scope"].as_str().map(str::to_owned),
                                         name: skill.into(),
                                         path: format!("acp://skill/{skill}"),
                                         enabled: true,

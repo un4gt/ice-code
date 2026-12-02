@@ -29,8 +29,11 @@ use super::{
 #[cfg(windows)]
 pub(in crate::app) mod accessible;
 mod agents;
+mod checkout_watch;
 mod composer;
 mod details;
+mod ellipsized;
+mod file_actions;
 pub(in crate::app) mod gallery;
 #[cfg(test)]
 mod interaction_tests;
@@ -66,6 +69,7 @@ pub(super) enum Message {
     Transcript(transcript::Message),
     Agents(agents::Message),
     Details(details::Message),
+    CheckoutChanged(PathBuf),
     RightPanel(right_panel::Message),
     Terminal(terminal::Message),
     ThreadActions(thread_actions::Message),
@@ -76,6 +80,7 @@ pub(super) enum Message {
         path: PathBuf,
         result: Result<Box<Project>, String>,
     },
+    FileOpened(Result<(), String>),
     DismissNotification(u64),
     Dismiss,
     Retry,
@@ -135,10 +140,27 @@ impl Workbench {
             self.sidebar
                 .subscription(&state.workspace)
                 .map(Message::Sidebar),
-            self.details
-                .subscription(show_details)
-                .map(Message::Details),
+            if state.session.is_some()
+                && (self.details.visible(show_details) || self.right_panel.diff_visible())
+            {
+                self.checkout_path(state)
+                    .map_or_else(Subscription::none, |path| {
+                        Subscription::run_with(path.to_owned(), |path| {
+                            checkout_watch::changes(path)
+                        })
+                    })
+            } else {
+                Subscription::none()
+            },
         ])
+    }
+
+    fn checkout_path<'a>(&'a self, state: &'a Backend) -> Option<&'a Path> {
+        let thread = self
+            .thread
+            .as_ref()
+            .and_then(|id| state.workspace.threads.get(id));
+        conversation_directory(self.project.as_ref(), thread)
     }
 
     pub(super) fn current_path(&self) -> Option<&Path> {
@@ -382,14 +404,7 @@ impl Workbench {
                 {
                     self.search = search::Search::Closed;
                     self.right_panel
-                        .show_project_file(
-                            session,
-                            path.into(),
-                            self.thread
-                                .as_ref()
-                                .and_then(|id| state.workspace.threads.get(id))
-                                .and_then(|t| t.metadata.worktree_path.as_deref()),
-                        )
+                        .show_project_file(session, path.into())
                         .map(Message::RightPanel)
                 } else {
                     Task::none()
@@ -618,6 +633,21 @@ impl Workbench {
             Message::Agents(agents::Message::Transcript(transcript::Message::Inspect(
                 selection,
             ))) => self.open_gallery(selection, true),
+            Message::FileOpened(result) => {
+                if let Err(error) = result {
+                    self.notifications
+                        .show_error_message("Could not open file", error);
+                }
+                Task::none()
+            }
+            Message::Transcript(transcript::Message::OpenFileInEditor(link))
+            | Message::Agents(agents::Message::Transcript(
+                transcript::Message::OpenFileInEditor(link),
+            )) => self.open_file_in_editor(link),
+            Message::Transcript(transcript::Message::RevealFile(path))
+            | Message::Agents(agents::Message::Transcript(transcript::Message::RevealFile(path))) => {
+                Task::perform(file_actions::Open::Reveal.run(path), Message::FileOpened)
+            }
             Message::Transcript(transcript::Message::OpenLink(link))
             | Message::Agents(agents::Message::Transcript(transcript::Message::OpenLink(link))) => {
                 self.open_transcript_link(&link, state, settings.preferences.pull_requests_in_app)
@@ -688,6 +718,23 @@ impl Workbench {
                         .map(Message::Agents)
                 }
             }
+            Message::CheckoutChanged(path) => {
+                if self.checkout_path(state) == Some(path.as_path()) {
+                    let details = if self.details.visible(settings.preferences.show_details) {
+                        self.details.refresh().map(Message::Details)
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([
+                        details,
+                        self.right_panel
+                            .refresh_diff(state.session.as_ref())
+                            .map(Message::RightPanel),
+                    ])
+                } else {
+                    Task::none()
+                }
+            }
             Message::Details(details::Message::OpenDiff) => self.update_right_panel(
                 right_panel::Message::Open(Surface::Diff),
                 state,
@@ -702,7 +749,11 @@ impl Workbench {
                 )
                 .map(Message::Details),
             Message::RightPanel(message) => {
-                self.update_right_panel(message, state, settings.preferences.appearance)
+                if let Some(path) = self.right_panel.chat_mention(&message) {
+                    self.composer.append_file(path).map(Message::Composer)
+                } else {
+                    self.update_right_panel(message, state, settings.preferences.appearance)
+                }
             }
             Message::Terminal(message) => {
                 if matches!(message, terminal::Message::Toggle) && self.picker.is_some() {
@@ -933,6 +984,20 @@ impl Workbench {
         Task::batch([panel.map(Message::RightPanel), terminal])
     }
 
+    fn open_file_in_editor(&mut self, link: file_actions::Link) -> Task<Message> {
+        let Some(editor) = self.details.preferred_editor().cloned() else {
+            self.notifications.show_error_message(
+                "Could not open file",
+                "No supported local editor detected".into(),
+            );
+            return Task::none();
+        };
+        Task::perform(
+            backend::blocking(move || editor.open_at(&link.absolute, &link.position)),
+            Message::FileOpened,
+        )
+    }
+
     fn open_transcript_link(
         &mut self,
         link: &str,
@@ -958,19 +1023,16 @@ impl Workbench {
         let (Some(project), Some(session)) = (&self.project, &state.session) else {
             return Task::none();
         };
-        let Some(path) = transcript::file_link_path(link) else {
+        let checkout = self.checkout_path(state);
+        let Some(target) = file_actions::Link::resolve(link, checkout.unwrap_or(&project.root))
+        else {
             return Task::none();
         };
-        let path = if path.is_absolute() {
-            let Ok(relative) = path.strip_prefix(&project.root) else {
-                return Task::none();
-            };
-            relative.to_owned()
-        } else {
-            path
+        let Some(path) = target.relative else {
+            return self.open_file_in_editor(target);
         };
         self.right_panel
-            .show_project_file(session, path, None)
+            .show_project_file(session, path)
             .map(Message::RightPanel)
     }
 

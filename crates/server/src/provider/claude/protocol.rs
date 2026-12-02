@@ -166,6 +166,7 @@ pub(super) fn catalog(models: Vec<Model>) -> Vec<ProviderModel> {
                     .default_effort_level
                     .filter(|level| efforts.contains(level)),
                 reasoning_efforts: efforts,
+                fast_service_tier: None,
                 supports_fast: model.supports_fast_mode,
             }
         })

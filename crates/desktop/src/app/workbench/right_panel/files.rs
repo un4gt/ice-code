@@ -4,14 +4,19 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use super::super::{composer, file_actions};
 use iced::{
     Center, Color, Element, Fill, Font, Length, Task, clipboard,
     widget::{Column, Space, column, container, row, rule, scrollable, text, text_editor},
 };
 use shadcn_iced::{button::Size, icon::lucide, popover::popover_with_width, primitive::Align};
+use shadcn_iced::{
+    context_menu::context_menu,
+    menu::{item, menu},
+};
 use t3coder_server::local::{
     Editor, Session,
-    files::{Entry, Kind, Preview, WorkspaceFiles},
+    files::{DesktopFiles, Entry, Kind, Preview},
     installed_editors,
 };
 use uuid::Uuid;
@@ -27,6 +32,9 @@ pub(in crate::app) enum Message {
     ToggleDirectory(PathBuf),
     Select(PathBuf),
     Refresh,
+    OpenEntry(PathBuf, file_actions::Open),
+    CopyMention(PathBuf),
+    AddToChat(PathBuf),
     Copy,
     OpenInEditor(&'static str),
     DirectoryLoaded(PathBuf, u64, Result<Vec<Entry>, String>),
@@ -103,7 +111,7 @@ impl PreparedPreview {
 #[derive(Default)]
 pub(super) struct Panel {
     scope: Option<(Uuid, String)>,
-    checkout: Option<WorkspaceFiles>,
+    checkout: Option<PathBuf>,
     sequence: u64,
     expanded: HashSet<PathBuf>,
     directories: HashMap<PathBuf, Load<Vec<Entry>>>,
@@ -116,10 +124,10 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn set_checkout(&mut self, session: &Session, project: &str, path: Option<&Path>) {
         self.set_scope(session, project);
-        if self.checkout.as_ref().map(|root| root.0.as_path()) == path {
+        if self.checkout.as_deref() == path {
             return;
         }
-        self.checkout = path.map(|p| WorkspaceFiles(p.to_owned()));
+        self.checkout = path.map(Path::to_owned);
         self.directories.clear();
         self.expanded.clear();
         self.selection = None;
@@ -127,19 +135,22 @@ impl Panel {
         self.editor_error = None;
     }
 
-    fn workspace_files(&self, session: &Session, project: &str) -> std::io::Result<WorkspaceFiles> {
+    fn workspace_files(&self, session: &Session, project: &str) -> std::io::Result<DesktopFiles> {
         self.checkout
             .clone()
-            .map_or_else(|| session.project_files(project), Ok)
+            .map_or_else(|| session.project_files(project).map(|files| files.0), Ok)
+            .map(DesktopFiles)
     }
 
     pub(super) fn open(&mut self, session: &Session, project_id: &str) -> Task<Message> {
         self.set_scope(session, project_id);
-        if self.directories.contains_key(Path::new("")) {
+        let editors = self.discover_editors();
+        let listing = if self.directories.contains_key(Path::new("")) {
             Task::none()
         } else {
             self.load_directory(session, project_id, PathBuf::new())
-        }
+        };
+        Task::batch([listing, editors])
     }
 
     pub(super) fn open_file(
@@ -178,6 +189,13 @@ impl Panel {
             return Task::none();
         }
         match message {
+            Message::AddToChat(_) => {} // Routed to the active workbench composer.
+            Message::CopyMention(path) => {
+                return clipboard::write(composer::file_mention(mention_path(&path)));
+            }
+            Message::OpenEntry(relative, action) => {
+                return self.open_entry(session, project_id, relative, action);
+            }
             Message::ToggleDirectory(path) => {
                 if self.expanded.remove(&path) {
                     self.expanded.retain(|child| !child.starts_with(&path));
@@ -199,7 +217,7 @@ impl Panel {
                     .map(|selection| selection.path.clone())
                     .map(|path| self.select(session, project_id, path))
                     .unwrap_or_else(Task::none);
-                return Task::batch([directory, preview]);
+                return Task::batch([directory, preview, self.discover_editors()]);
             }
             Message::DirectoryLoaded(path, request, result) => {
                 if !matches!(self.directories.get(&path), Some(Load::Pending(id)) if *id == request)
@@ -341,18 +359,19 @@ impl Panel {
             }),
             move |result| Message::PreviewLoaded(request, result),
         );
+        Task::batch([preview, self.discover_editors()])
+    }
+
+    fn discover_editors(&mut self) -> Task<Message> {
         if self.editors.is_some() {
-            return preview;
+            return Task::none();
         }
         let request = self.next_request();
         self.editors = Some(Load::Pending(request));
-        Task::batch([
-            preview,
-            Task::perform(
-                backend::blocking(|| Ok(installed_editors())),
-                move |result| Message::EditorsLoaded(request, result),
-            ),
-        ])
+        Task::perform(
+            backend::blocking(|| Ok(installed_editors())),
+            move |result| Message::EditorsLoaded(request, result),
+        )
     }
 
     pub(super) fn language_changed(
@@ -389,13 +408,30 @@ impl Panel {
         if self.opening_editor.is_some() {
             return Task::none();
         }
-        let path = path.clone();
+        self.open_entry(
+            session,
+            project_id,
+            path.clone(),
+            file_actions::Open::Editor(editor),
+        )
+    }
+
+    fn open_entry(
+        &mut self,
+        session: &Session,
+        project_id: &str,
+        relative: PathBuf,
+        action: file_actions::Open,
+    ) -> Task<Message> {
         let request = self.next_request();
         self.opening_editor = Some(request);
         self.editor_error = None;
         let files = self.workspace_files(session, project_id);
         Task::perform(
-            backend::blocking(move || files?.open(&path, &editor)),
+            async move {
+                let path = backend::blocking(move || files?.entry_path(&relative)).await?;
+                action.run(path).await
+            },
             move |result| Message::EditorOpened(request, result),
         )
     }
@@ -421,6 +457,9 @@ impl Panel {
         let directory = scrolling::vertical(tree, |scroll| scroll.height(Fill).width(Fill));
         column![
             row![Space::new().width(Fill), refresh].padding([2, 8]),
+            self.editor_error
+                .as_ref()
+                .map(|error| text(error).size(12).color(colors.danger)),
             container(directory)
                 .padding([0, 8])
                 .width(Fill)
@@ -490,7 +529,36 @@ impl Panel {
             .padding_x(6.0)
             .width(Fill)
             .on_press(action);
-            tree = tree.push(row![Space::new().width(indent(depth)), button]);
+            let target = |action| Message::OpenEntry(entry.path.clone(), action);
+            let mut actions = menu()
+                .item(
+                    item("Open")
+                        .icon(lucide::PENCIL)
+                        .on_select(target(file_actions::Open::Default)),
+                )
+                .item(
+                    item(file_actions::REVEAL_LABEL)
+                        .icon(lucide::FOLDER_TREE)
+                        .on_select(target(file_actions::Open::Reveal)),
+                );
+            if let Some(Load::Done(Ok(editors))) = &self.editors
+                && !editors.is_empty()
+            {
+                let choices = editors.iter().fold(menu(), |options, editor| {
+                    options.item(
+                        item(editor.label)
+                            .on_select(target(file_actions::Open::Editor(editor.clone()))),
+                    )
+                });
+                actions = actions.sub("Open with", choices);
+            }
+            let actions = actions
+                .item(item("Copy mention").on_select(Message::CopyMention(entry.path.clone())))
+                .item(item("Add to chat").on_select(Message::AddToChat(entry.path.clone())));
+            tree = tree.push(row![
+                Space::new().width(indent(depth)),
+                context_menu(button, actions)
+            ]);
             if expanded {
                 tree = self.tree(tree, &entry.path, depth + 1, colors);
             }
@@ -525,9 +593,6 @@ impl Panel {
             ]
             .align_y(Center)
             .spacing(4),
-            self.editor_error
-                .as_ref()
-                .map(|error| text(error).size(12).color(colors.danger)),
             body,
         ]
         .spacing(5)
@@ -574,6 +639,11 @@ impl Panel {
         .close_on_select(true)
         .into()
     }
+}
+
+pub(super) fn mention_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 fn indent(depth: usize) -> f32 {
@@ -685,6 +755,52 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[tokio::test]
+    async fn right_click_an_unselected_entry_adds_that_entry_to_chat()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::app::workbench::interaction_tests::Interface;
+        use iced::{Event, Size, mouse};
+        let mut ui = Interface::new(Size::new(500.0, 500.0)).await?;
+        let colors = style::Appearance::Light.colors();
+        let mut panel = Panel::default();
+        let path = PathBuf::from("other file.rs");
+        panel.directories.insert(
+            PathBuf::new(),
+            Load::Done(Ok(vec![
+                Entry {
+                    path: PathBuf::from("src"),
+                    kind: Kind::Directory,
+                },
+                Entry {
+                    path: path.clone(),
+                    kind: Kind::File,
+                },
+            ])),
+        );
+        let (labels, _) = ui.prepare(panel.view(colors), None);
+        let row = labels.at("other file.rs").ok_or("missing file row")?;
+        let press = |b| Event::Mouse(mouse::Event::ButtonPressed(b));
+        let (_, messages) =
+            ui.prepare(panel.view(colors), Some((press(mouse::Button::Right), row)));
+        assert!(messages.is_empty());
+        let (labels, _) = ui.prepare(panel.view(colors), None);
+        let add = labels.at("Add to chat").ok_or("missing file menu")?;
+        ui.prepare(panel.view(colors), Some((press(mouse::Button::Left), add)));
+        let (_, messages) = ui.prepare(
+            panel.view(colors),
+            Some((
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                add,
+            )),
+        );
+        assert!(
+            matches!(messages.as_slice(), [Message::AddToChat(target)] if target == &path),
+            "{messages:?}"
+        );
+        assert!(panel.selection.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn toml_preview_draws_highlights_and_rejects_edits()

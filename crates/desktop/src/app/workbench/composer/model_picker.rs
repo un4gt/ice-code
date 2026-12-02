@@ -45,7 +45,7 @@ pub(super) enum Action {
 
 #[derive(Clone, Copy)]
 pub(super) struct Context<'a> {
-    catalogs: &'a ProviderCatalogs,
+    pub(super) catalogs: &'a ProviderCatalogs,
     pub(super) thread: Option<&'a Thread>,
     pub(super) favorites: &'a [ModelSelection],
     defaults: Defaults<'a>,
@@ -65,15 +65,20 @@ impl<'a> Defaults<'a> {
         }
     }
 
-    fn options(self, selection: &ModelSelection) -> Option<&'a TurnOptions> {
+    fn options(self, selected: Model<'_>) -> Option<&'a TurnOptions> {
         self.project
-            .filter(|project| project.default_model.as_ref() == Some(selection))
+            .filter(|project| {
+                project
+                    .default_model
+                    .as_ref()
+                    .is_some_and(|m| selected.matches(m))
+            })
             .and_then(|project| project.default_model_options.as_ref())
             .or_else(|| {
                 self.environment
                     .default_thread_model
                     .as_ref()
-                    .filter(|model| &model.selection == selection)
+                    .filter(|model| selected.matches(&model.selection))
                     .map(|model| &model.options)
             })
     }
@@ -96,9 +101,15 @@ impl<'a> Defaults<'a> {
 struct Model<'a> {
     catalog: &'a ProviderCatalog,
     entry: &'a ProviderModel,
+    selected_fast_alias: bool,
 }
 
 impl Model<'_> {
+    fn matches(self, selection: &ModelSelection) -> bool {
+        self.catalog.instance_id == selection.instance_id
+            && self.entry.matches_slug(&selection.model)
+    }
+
     fn selection(self) -> ModelSelection {
         ModelSelection {
             instance_id: self.catalog.instance_id.clone(),
@@ -155,7 +166,7 @@ impl<'a> Context<'a> {
                 .iter()
                 .any(|model| self.current_or_visible(catalog, &model.slug))
             && self.thread.is_none_or(|thread| {
-                (thread.native_id.is_none() && !super::is_running(Some(thread)))
+                (thread.native_id.is_none() && super::active_run(Some(thread)).is_none())
                     || thread.model.instance_id == catalog.instance_id
             })
     }
@@ -175,15 +186,19 @@ impl<'a> Context<'a> {
     fn find_model(self, choice: &ModelSelection) -> Option<Model<'a>> {
         let catalog = self.provider(&choice.instance_id)?;
         let entry = catalog.models.iter().find(|entry| {
-            entry.slug == choice.model && self.current_or_visible(catalog, &entry.slug)
+            entry.matches_slug(&choice.model) && self.current_or_visible(catalog, &choice.model)
         })?;
-        Some(Model { catalog, entry })
+        Some(Model {
+            catalog,
+            entry,
+            selected_fast_alias: entry.slug != choice.model,
+        })
     }
 
     fn is_favorite(self, model: Model<'_>) -> bool {
-        self.favorites.iter().any(|favorite| {
-            favorite.instance_id == model.catalog.instance_id && favorite.model == model.entry.slug
-        })
+        self.favorites
+            .iter()
+            .any(|favorite| model.matches(favorite))
     }
 }
 
@@ -224,7 +239,11 @@ impl Selection {
                     .iter()
                     .find(|model| context.visible(catalog, &model.slug))
             })?;
-        Some(Model { catalog, entry })
+        Some(Model {
+            catalog,
+            entry,
+            selected_fast_alias: false,
+        })
     }
 
     pub(super) fn request(&self, context: Context<'_>) -> Option<(ModelSelection, TurnOptions)> {
@@ -249,15 +268,12 @@ impl Selection {
         let defaults = context
             .thread
             .is_none()
-            .then(|| context.defaults.options(&model.selection()))
+            .then(|| context.defaults.options(model))
             .flatten();
         let last_model = context
             .thread
             .and_then(|thread| thread.runs.last())
-            .filter(|run| {
-                run.model.instance_id == model.catalog.instance_id
-                    && run.model.model == model.entry.slug
-            });
+            .filter(|run| model.matches(&run.model));
         let reasoning_effort = [
             self.options.reasoning_effort.as_ref(),
             last_model.and_then(|run| run.options.reasoning_effort.as_ref()),
@@ -268,18 +284,30 @@ impl Selection {
         .flatten()
         .find(|effort| model.entry.reasoning_efforts.contains(effort))
         .cloned();
-        let speed = if model.entry.supports_fast {
+        let speed = model.entry.supports_fast.then(|| {
             self.options
                 .speed
+                .or_else(|| {
+                    context
+                        .thread
+                        .filter(|thread| model.matches(&thread.model))
+                        .and_then(|thread| thread.metadata.model_options.as_ref()?.speed)
+                })
                 .or_else(|| last_model.and_then(|run| run.options.speed))
                 .or_else(|| defaults.and_then(|options| options.speed))
+                .or(model.selected_fast_alias.then_some(ModelSpeed::Fast))
+                .or_else(|| {
+                    model
+                        .entry
+                        .fast_service_tier
+                        .as_ref()
+                        .map(|tier| tier.default_speed())
+                })
                 .unwrap_or(ModelSpeed::Standard)
-        } else {
-            ModelSpeed::Standard
-        };
+        });
         TurnOptions {
             reasoning_effort,
-            speed: Some(speed),
+            speed,
             permissions: Some(self.permission_mode(model, context)),
             interaction_mode: last_model
                 .map_or(Default::default(), |run| run.options.interaction_mode),
@@ -298,7 +326,7 @@ impl Selection {
                 if context.thread.is_some() {
                     return None;
                 }
-                context.defaults.options(&model.selection())?.permissions
+                context.defaults.options(model)?.permissions
             })
             .unwrap_or_else(|| model.catalog.driver.default_permission())
     }
@@ -503,7 +531,11 @@ impl ModelPicker {
                     .models
                     .iter()
                     .filter(|entry| context.visible(catalog, &entry.slug))
-                    .map(|entry| Model { catalog, entry })
+                    .map(|entry| Model {
+                        catalog,
+                        entry,
+                        selected_fast_alias: false,
+                    })
                     .collect();
                 if let Some(prefs) = context
                     .defaults
@@ -528,4 +560,65 @@ impl ModelPicker {
 
 fn scroll_to(y: f32) -> Task<Message> {
     operation::scroll_to(LIST, AbsoluteOffset { x: 0.0, y })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{style::Appearance, workbench::interaction_tests::Interface};
+    use iced::{Event, Size, mouse};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn clicking_fast_then_standard_changes_the_submitted_tier()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalogs: ProviderCatalogs = serde_json::from_value(json!({"codex":{
+            "instance_id":"codex","display_name":"Codex","driver":"codex","enabled":true,
+            "available":true,"installed":true,"checked_at":"",
+            "models":[{"slug":"m","name":"Model","is_default":true,"reasoning_efforts":["high"],"default_reasoning_effort":"high",
+                "supports_fast":true,"fast_service_tier":{"id":"priority","is_default":false}}]
+        }}))?;
+        let workspace = Workspace::default();
+        let context =
+            Context::available(Some(&catalogs), None, &[], Defaults::new(&workspace, None))
+                .ok_or("catalog")?;
+        let mut picker = ModelPicker::default();
+        let mut selection = Selection::default();
+        let _ = picker.update(Message::Toggle, &mut selection, Some(context));
+        let size = Size::new(830.0, 600.0);
+        let mut ui = Interface::new(size).await?;
+        let colors = Appearance::Light.colors();
+        for (label, id) in [("Fast", "priority"), ("Standard", "default")] {
+            let (labels, _) = ui.prepare(
+                picker.view(&selection, Some(context), size, 13.0, colors),
+                None,
+            );
+            let point = labels.at(label).ok_or("missing speed button")?;
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                let (_, messages) = ui.prepare(
+                    picker.view(&selection, Some(context), size, 13.0, colors),
+                    Some((Event::Mouse(event), point)),
+                );
+                for message in messages {
+                    let _ = picker.update(message, &mut selection, Some(context));
+                }
+            }
+            let (model, options) = selection.request(context).ok_or("selection")?;
+            let config = t3coder_core::provider::catalog_model_config(&catalogs, &model, &options);
+            assert_eq!(
+                config["options"],
+                json!([
+                    {"id":"reasoningEffort","value":"high"}, {"id":"serviceTier","value":id}
+                ])
+            );
+            let parsed = serde_json::from_value::<t3coder_core::provider::ModelConfig>(config)?
+                .turn_options(options.permissions)?;
+            assert_eq!(parsed.reasoning_effort, options.reasoning_effort);
+            assert_eq!(parsed.speed, options.speed);
+        }
+        Ok(())
+    }
 }

@@ -22,7 +22,7 @@ const PREVIEW_PIXELS: u32 = 2048;
 
 #[derive(Default)]
 pub(in crate::app::workbench) struct Images {
-    directory: Option<PathBuf>,
+    pub(super) directory: Option<PathBuf>,
     entries: HashMap<String, ImageState>,
 }
 
@@ -102,28 +102,7 @@ impl Images {
 }
 
 pub(in crate::app::workbench) fn file_link_path(link: &str) -> Option<PathBuf> {
-    if let Ok(url) = Url::parse(link)
-        && url.scheme() == "file"
-    {
-        return url.to_file_path().ok();
-    }
-    let source = link.split('#').next().unwrap_or(link);
-    let decoded = percent_encoding::percent_decode_str(source)
-        .decode_utf8()
-        .ok()?;
-    let mut path = decoded.as_ref();
-    for _ in 0..2 {
-        if let Some((base, suffix)) = path.rsplit_once(':')
-            && !base.is_empty()
-            && suffix.parse::<u32>().is_ok()
-        {
-            path = base;
-        }
-    }
-    if cfg!(windows) && path.starts_with('/') && path.as_bytes().get(2) == Some(&b':') {
-        path = &path[1..];
-    }
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    super::super::file_actions::parse_link(link).map(|(path, _)| path)
 }
 
 pub(super) fn image_link(source: &str) -> bool {
@@ -354,6 +333,7 @@ mod tests {
             Default::default(),
             &code,
             &images,
+            &Default::default(),
         );
         let mut renderer =
             <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))

@@ -39,6 +39,7 @@ pub struct Codex {
     ice_tools: Option<Value>,
     active_turn: Option<(Turn, bool)>,
     native_thread: Option<String>,
+    pub(crate) fast_service_tier: Option<t3coder_core::orchestration::FastServiceTier>,
 }
 
 impl Codex {
@@ -58,6 +59,7 @@ impl Codex {
             ice_tools: None,
             active_turn: None,
             native_thread: None,
+            fast_service_tier: None,
         })
     }
 
@@ -81,6 +83,7 @@ impl Codex {
             ice_tools: None,
             active_turn: None,
             native_thread: None,
+            fast_service_tier: None,
         })
     }
 
@@ -300,6 +303,7 @@ struct CodexModel {
     supported_reasoning_efforts: Vec<CodexReasoningEffort>,
     #[serde(default)]
     service_tiers: Vec<CodexServiceTier>,
+    default_service_tier: Option<String>,
     #[serde(default)]
     additional_speed_tiers: Vec<String>,
 }
@@ -317,13 +321,18 @@ struct CodexServiceTier {
 
 impl From<CodexModel> for ProviderModel {
     fn from(model: CodexModel) -> Self {
-        let supports_fast = if model.service_tiers.is_empty() {
-            model
-                .additional_speed_tiers
-                .iter()
-                .any(|tier| tier == "fast")
+        use t3coder_core::orchestration::FastServiceTier;
+        let default = model.default_service_tier.as_deref();
+        let fast_service_tier = if model.service_tiers.is_empty() {
+            FastServiceTier::from_catalog(
+                model.additional_speed_tiers.iter().map(String::as_str),
+                default,
+            )
         } else {
-            model.service_tiers.iter().any(|tier| tier.id == "fast")
+            FastServiceTier::from_catalog(
+                model.service_tiers.iter().map(|tier| tier.id.as_str()),
+                default,
+            )
         };
         Self {
             slug: model.model,
@@ -335,7 +344,8 @@ impl From<CodexModel> for ProviderModel {
                 .map(|option| option.reasoning_effort)
                 .collect(),
             default_reasoning_effort: model.default_reasoning_effort,
-            supports_fast,
+            supports_fast: fast_service_tier.is_some(),
+            fast_service_tier,
         }
     }
 }
@@ -384,7 +394,7 @@ impl Provider for Codex {
 
     fn start_turn<'a>(&'a mut self, request: TurnRequest<'a>) -> BoxFuture<'a, io::Result<Turn>> {
         Box::pin(async move {
-            let mut params = turn_params(&request);
+            let mut params = turn_params(&request, self.fast_service_tier.as_ref());
             if let Some(side_chat) = &self.side_chat {
                 side_chat.turn_params(&mut params);
             } else if self.ice_tools.is_some() {
@@ -643,7 +653,10 @@ fn message_inputs(text: &str, files: &[FileInput]) -> Vec<Value> {
     input
 }
 
-fn turn_params(request: &TurnRequest<'_>) -> Value {
+fn turn_params(
+    request: &TurnRequest<'_>,
+    fast_tier: Option<&t3coder_core::orchestration::FastServiceTier>,
+) -> Value {
     let mut params = json!({
         "threadId": request.thread_id,
         "input": message_inputs(request.text, request.files),
@@ -668,10 +681,12 @@ fn turn_params(request: &TurnRequest<'_>) -> Value {
         params["cwd"] = json!(cwd);
     }
     if let Some(speed) = request.options.speed {
-        let tier = match speed {
-            ModelSpeed::Standard => "default",
-            ModelSpeed::Fast => "fast",
-        };
+        let tier = fast_tier
+            .map(|tier| tier.id_for(speed))
+            .unwrap_or(match speed {
+                ModelSpeed::Standard => "default",
+                ModelSpeed::Fast => "fast",
+            });
         params["serviceTier"] = json!(tier);
     }
 
@@ -753,8 +768,18 @@ fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent
             let status = match finished.turn.status.as_str() {
                 "completed" => TurnStatus::Completed,
                 "interrupted" => TurnStatus::Interrupted,
-                "failed" => TurnStatus::Failed {
-                    message: finished.turn.error.map(|error| error.message),
+                "failed" => match finished.turn.error {
+                    Some(error)
+                        if error.codex_error_info == "usageLimitExceeded"
+                            || error.codex_error_info["type"] == "usageLimitExceeded" =>
+                    {
+                        TurnStatus::UsageLimit {
+                            message: error.message,
+                        }
+                    }
+                    error => TurnStatus::Failed {
+                        message: error.map(|error| error.message),
+                    },
                 },
                 unknown => {
                     return Err(io::Error::new(
@@ -845,6 +870,8 @@ struct CompletedTurn {
 #[derive(Deserialize)]
 struct TurnError {
     message: String,
+    #[serde(default, rename = "codexErrorInfo")]
+    codex_error_info: Value,
 }
 
 #[cfg(test)]
@@ -854,6 +881,113 @@ mod tests {
     use t3coder_core::orchestration::TurnOptions;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a local Codex MCP server named by ICE_TEST_MCP_SERVER"]
+    async fn installed_codex_lists_profile_authenticated_mcp_tools() -> io::Result<()> {
+        let name = std::env::var("ICE_TEST_MCP_SERVER").map_err(io::Error::other)?;
+        let mut codex = Codex::connect("codex").await?;
+        let status = async {
+            let thread: Value = codex.connection.request("thread/start", json!({"ephemeral": true})).await?;
+            let id = thread["thread"]["id"].as_str().ok_or_else(|| io::Error::other("Missing thread id"))?;
+            let mut cursor: Option<String> = None;
+            loop {
+                let page: Value = codex.connection.request("mcpServerStatus/list",
+                    json!({"threadId": id, "limit": 100, "cursor": cursor, "detail": "toolsAndAuthOnly"})).await?;
+                if let Some(server) = page["data"].as_array().and_then(|rows| rows.iter().find(|row| row["name"] == name)) {
+                    return Ok(server["tools"].as_object().map_or(0, |tools| tools.len()));
+                }
+                cursor = page["nextCursor"].as_str().map(str::to_owned);
+                if cursor.is_none() {
+                    return Err(io::Error::other("MCP server was absent from Codex status"));
+                }
+            }
+        }.await;
+        codex.shutdown().await?;
+        let count = status?;
+        assert!(count > 0, "MCP server reported no tools");
+        println!("MCP tools listed: {count}");
+        Ok(())
+    }
+
+    #[test]
+    fn advertised_fast_tier_reaches_the_turn_request() -> io::Result<()> {
+        for (tiers, legacy, default, expected) in [
+            (
+                json!([{"id":"priority","name":"Fast"}]),
+                json!(["fast"]),
+                Some("priority"),
+                Some("priority"),
+            ),
+            (json!([]), json!(["fast"]), None, Some("fast")),
+            (json!([{"id":"flex"}]), json!(["fast"]), None, None),
+        ] {
+            let entry: CodexModel = serde_json::from_value(json!({
+                "model":"fixture", "displayName":"Fixture", "hidden":false, "isDefault":true,
+                "serviceTiers":tiers, "additionalSpeedTiers":legacy, "defaultServiceTier":default
+            }))?;
+            let model = ProviderModel::from(entry);
+            let tier = model.fast_service_tier.as_ref();
+            assert_eq!(tier.map(|t| t.id.as_str()), expected);
+            assert_eq!(model.supports_fast, expected.is_some());
+            if let Some(tier) = tier {
+                assert_eq!(tier.is_default, default.is_some());
+                for (speed, id) in [
+                    (ModelSpeed::Fast, tier.id.as_str()),
+                    (ModelSpeed::Standard, "default"),
+                ] {
+                    let options = TurnOptions {
+                        speed: Some(speed),
+                        ..Default::default()
+                    };
+                    let params = turn_params(
+                        &TurnRequest {
+                            thread_id: "t",
+                            text: "hello",
+                            model: Some("fixture"),
+                            workspace: None,
+                            files: &[],
+                            context: &[],
+                            output_instructions: None,
+                            options: &options,
+                        },
+                        Some(tier),
+                    );
+                    assert_eq!(params["serviceTier"], id);
+                    let config: t3coder_core::provider::ModelConfig = serde_json::from_value(
+                        json!({
+                            "instanceId":"codex","model":"fixture","options":[{"id":"serviceTier","value":id}]
+                        }),
+                    )?;
+                    assert_eq!(config.turn_options(None)?.speed, Some(speed));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_structured_usage_limits_with_localized_messages() -> io::Result<()> {
+        for info in [
+            json!("usageLimitExceeded"),
+            json!({"type":"usageLimitExceeded"}),
+        ] {
+            let event = provider_event(Notification {
+                method: "turn/completed".into(),
+                params: json!({"threadId":"t","turn":{"id":"r","status":"failed",
+                    "error":{"message":"已达到限额","codexErrorInfo":info}}}),
+            })?;
+            assert!(matches!(
+                event,
+                Some(ProviderEvent::TurnFinished {
+                    status: TurnStatus::UsageLimit { .. },
+                    ..
+                })
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn explicit_permissions_replace_the_previous_turn_policy() {
@@ -889,16 +1023,19 @@ mod tests {
                 permissions,
                 ..Default::default()
             };
-            let params = turn_params(&TurnRequest {
-                context: &[],
-                output_instructions: None,
-                files: &[],
-                thread_id: "resumed-thread",
-                text: "hello",
-                model: None,
-                workspace: Some(cwd),
-                options: &options,
-            });
+            let params = turn_params(
+                &TurnRequest {
+                    context: &[],
+                    output_instructions: None,
+                    files: &[],
+                    thread_id: "resumed-thread",
+                    text: "hello",
+                    model: None,
+                    workspace: Some(cwd),
+                    options: &options,
+                },
+                None,
+            );
             if approval == "granular" {
                 assert_eq!(
                     params["approvalPolicy"]["granular"]["mcp_elicitations"],

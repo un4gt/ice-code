@@ -15,7 +15,7 @@ use iced::{
 use super::*;
 
 #[derive(Default)]
-struct Labels {
+pub(super) struct Labels {
     text: Vec<(String, Point)>,
     focusable: Vec<Point>,
     composer_editor: Option<Rectangle>,
@@ -93,17 +93,110 @@ impl Operation for Labels {
 }
 
 impl Labels {
-    fn at(&self, text: &str) -> Option<Point> {
+    pub(super) fn at(&self, text: &str) -> Option<Point> {
         self.text
             .iter()
             .find_map(|(label, point)| (label == text).then_some(*point))
     }
 }
 
-struct Interface {
+pub(super) struct Interface {
     tree: Tree,
     renderer: Renderer,
     viewport: Size,
+}
+
+#[tokio::test]
+async fn late_command_updates_keep_the_live_indicator_after_the_reply()
+-> Result<(), Box<dyn std::error::Error>> {
+    use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};
+
+    let mut workspace = Workspace::default();
+    workspace.add_project(
+        "project".into(),
+        std::env::current_dir()?,
+        "Project".into(),
+        None,
+    )?;
+    workspace.open_thread(
+        "thread".into(),
+        "project".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = workspace.thread_mut("thread")?;
+    thread.begin("prompt".into(), "Run checks".into(), None)?;
+    let command = |name: &str, status| Activity {
+        id: name.into(),
+        kind: ActivityKind::Command,
+        title: name.into(),
+        status,
+        detail: None,
+        read_paths: Vec::new(),
+    };
+    let run = &mut thread.runs[0];
+    run.start();
+    run.record_activity(command("older", ActivityStatus::Running));
+    run.update_reply("progress".into(), "Checking the next case", true);
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer: <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+            .await
+            .ok_or("renderer")?,
+        viewport: Size::new(800.0, 700.0),
+    };
+    let transcript = transcript::Transcript::default();
+    let mut frame = |thread: &Thread| {
+        ui.prepare(
+            transcript.view(
+                Some(thread),
+                None,
+                Appearance::Light.colors(),
+                Default::default(),
+                transcript::MessageColumn {
+                    left: 0.0,
+                    width: 760.0,
+                },
+                transcript::ForkButton::Hidden,
+            ),
+            None,
+        )
+        .0
+    };
+
+    let labels = frame(thread);
+    let reply = labels.at("Checking the next case").ok_or("reply")?;
+    assert!(labels.at("Ran 1 command").ok_or("historical group")?.y < reply.y);
+    assert!(labels.at("Working…").ok_or("tail indicator")?.y > reply.y);
+    assert!(labels.at("Running older").is_none());
+
+    thread.runs[0].record_activity(command("newer", ActivityStatus::Running));
+    for (name, status) in [
+        ("newer", ActivityStatus::Running),
+        ("newer", ActivityStatus::Completed),
+        ("older", ActivityStatus::Completed),
+    ] {
+        thread.runs[0].record_activity(command(name, status));
+        let labels = frame(thread);
+        assert!(labels.at("Running newer").ok_or("latest command")?.y > reply.y);
+        assert!(labels.at("Running older").is_none());
+        assert!(labels.at("Working…").is_none());
+    }
+    thread.runs[0].finish(RunStatus::Completed, None);
+    let labels = frame(thread);
+    assert!(labels.at("Running newer").is_none());
+    assert_eq!(
+        labels
+            .text
+            .iter()
+            .filter(|(s, _)| s == "Ran 1 command")
+            .count(),
+        2
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -304,7 +397,16 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
 }
 
 impl Interface {
-    fn prepare<M>(
+    pub(super) async fn new(viewport: Size) -> Result<Self, &'static str> {
+        Ok(Self {
+            tree: Tree::empty(),
+            renderer: <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+                .await
+                .ok_or("renderer")?,
+            viewport,
+        })
+    }
+    pub(super) fn prepare<M>(
         &mut self,
         mut element: Element<'_, M>,
         input: Option<(Event, Point)>,
@@ -375,7 +477,50 @@ impl Interface {
 }
 
 #[tokio::test]
-async fn active_turn_shows_filenames_and_keeps_dispatch_controls_inside_the_composer()
+async fn stop_button_paints_a_white_square_on_a_red_circle()
+-> Result<(), Box<dyn std::error::Error>> {
+    use composer::primary_action::PrimaryAction;
+    use iced::advanced::Renderer as _;
+
+    let size = Size::new(32.0, 32.0);
+    let viewport = Rectangle::with_size(size);
+    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+        .await
+        .ok_or("missing renderer")?;
+    let mut view = PrimaryAction::Stop.button("Stop generation".into(), Some(()));
+    let mut tree = Tree::new(&view);
+    let widget = view.as_widget_mut();
+    let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+    renderer.reset(viewport);
+    widget.draw(
+        &tree,
+        &mut renderer,
+        &Appearance::Light.theme(),
+        &renderer::Style::default(),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let frame = image::RgbaImage::from_raw(
+        32,
+        32,
+        renderer.screenshot(Size::new(32, 32), 1.0, iced::Color::WHITE),
+    )
+    .ok_or("invalid screenshot")?;
+    assert_eq!(frame.get_pixel(0, 0).0, [255; 4]);
+    assert_eq!(frame.get_pixel(16, 16).0, [255; 4]);
+    for (x, y) in [(9, 16), (16, 9), (23, 16), (16, 23)] {
+        let [red, green, blue, _] = frame.get_pixel(x, y).0;
+        assert!(
+            red.saturating_sub(green.max(blue)) > 70,
+            "expected red at ({x}, {y})"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_active_turn()
 -> Result<(), Box<dyn std::error::Error>> {
     use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, ProviderModel};
     use t3coder_server::local::{ProviderCatalog, ProviderDriver};
@@ -417,6 +562,7 @@ async fn active_turn_shows_filenames_and_keeps_dispatch_controls_inside_the_comp
                     is_default: true,
                     reasoning_efforts: vec!["high".into()],
                     default_reasoning_effort: Some("high".into()),
+                    fast_service_tier: None,
                     supports_fast: false,
                 }],
             },
@@ -467,8 +613,12 @@ async fn active_turn_shows_filenames_and_keeps_dispatch_controls_inside_the_comp
         let labels = ui
             .prepare(wb.view(&state, &settings, ui.viewport, false), None)
             .0;
-        for label in ["Running rg pricing src", "pricing.md", "Pricing.tsx"] {
-            assert!(labels.at(label).is_some(), "missing {label}");
+        assert!(labels.at("Running rg pricing src").is_some());
+        for label in ["Open diff", "pricing.md", "Pricing.tsx"] {
+            assert!(
+                labels.at(label).is_none(),
+                "premature turn summary: {label}"
+            );
         }
         let bounds = |id| {
             labels
@@ -478,6 +628,7 @@ async fn active_turn_shows_filenames_and_keeps_dispatch_controls_inside_the_comp
         };
         assert!(!labels.containers.contains_key(&Id::from("composer-stop")));
         let send = bounds("composer-send")?;
+        assert_eq!(send.size(), Size::new(32.0, 32.0));
         let model = bounds("composer-model")?;
         let attach = bounds("composer-attach")?;
         let shell = bounds("composer-shell")?;
@@ -529,6 +680,60 @@ async fn active_turn_shows_filenames_and_keeps_dispatch_controls_inside_the_comp
         .0;
     assert!(layout.containers.contains_key(&Id::from("composer-stop")));
     assert!(!layout.containers.contains_key(&Id::from("composer-send")));
+    let run = state
+        .workspace
+        .thread_mut("t")?
+        .runs
+        .last_mut()
+        .ok_or("run")?;
+    for (id, text) in [("s1", "先看桌面端"), ("s2", "再看网页端")] {
+        run.record_steering(t3coder_core::orchestration::SteeredMessage {
+            id: id.into(),
+            text: text.into(),
+            created_at: run.requested_at.clone(),
+            attachments: vec![],
+        });
+    }
+    run.update_reply("done".into(), "已检查", true);
+    let _ = wb.sync(&state);
+    let layout = ui
+        .prepare(wb.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert_eq!(
+        layout
+            .text
+            .iter()
+            .filter(|(label, _)| label == "Steer")
+            .count(),
+        1
+    );
+    let first_steer = layout
+        .containers
+        .get(&transcript::navigation::message_id("t", "s1"))
+        .ok_or("steer message")?;
+    let marker = layout.at("Steer").ok_or("steer marker")?;
+    assert!(first_steer.contains(marker) && marker.y < first_steer.center().y);
+    assert!(layout.at("Open diff").is_none());
+    assert!(layout.containers.contains_key(&Id::from("composer-stop")));
+    state
+        .workspace
+        .thread_mut("t")?
+        .runs
+        .last_mut()
+        .ok_or("run")?
+        .finish(t3coder_core::orchestration::RunStatus::Completed, None);
+    let _ = wb.sync(&state);
+    let layout = ui
+        .prepare(wb.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    for label in ["Open diff", "2 changed files", "pricing.md", "Pricing.tsx"] {
+        assert!(
+            layout.at(label).is_some(),
+            "missing final turn summary: {label}"
+        );
+    }
+    assert!(layout.containers.contains_key(&Id::from("composer-send")));
+    assert!(!layout.containers.contains_key(&Id::from("composer-stop")));
     Ok(())
 }
 
@@ -794,6 +999,7 @@ async fn settings_editors_keep_their_confirm_buttons_visible()
 async fn provider_settings_adapt_to_window_width_without_focusing_search()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::app::settings::{Message as SettingsMessage, Page, providers};
+    use t3coder_core::orchestration::ProviderModel;
     use t3coder_server::local::{ProviderCatalog, ProviderDriver};
 
     let directory = tempfile::tempdir()?;
@@ -823,7 +1029,17 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
                     project_enabled: Default::default(),
                     custom_models: Vec::new(),
                     runtime: Default::default(),
-                    models: Vec::new(),
+                    models: (0..10)
+                        .map(|i| ProviderModel {
+                            slug: format!("model-{i}"),
+                            name: format!("Model {i}"),
+                            is_default: i == 0,
+                            reasoning_efforts: vec!["low".into(), "high".into()],
+                            default_reasoning_effort: Some("low".into()),
+                            fast_service_tier: None,
+                            supports_fast: true,
+                        })
+                        .collect(),
                     installed: false,
                     available: false,
                     checked_at: String::new(),
@@ -855,6 +1071,20 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
     let codex = labels.at("Codex").ok_or("missing Codex row")?;
     let runtime = labels.at("Runtime").ok_or("missing provider detail")?;
     assert!(runtime.x - codex.x > 220.0);
+    let name = labels.at("Model 0").ok_or("missing model name")?;
+    let slug = labels.at("model-0").ok_or("missing model ID")?;
+    let next = labels.at("Model 1").ok_or("missing next model")?;
+    assert!((name.y - slug.y).abs() < 4.0 && slug.x > name.x);
+    assert!((26.0..=30.0).contains(&(next.y - name.y)));
+    assert!(labels.at("Reasoning · low, high").is_none());
+    let _ = settings.update(SettingsMessage::Provider(providers::Message::ModelFilter(
+        "MODEL-3".into(),
+    )));
+    let (filtered, _) = wide(&mut ui, &settings, None);
+    assert!(filtered.at("Model 3").is_some() && filtered.at("Model 0").is_none());
+    let _ = settings.update(SettingsMessage::Provider(providers::Message::ModelFilter(
+        String::new(),
+    )));
 
     let search_field = Point::new(440.0, 86.0);
     wide(
@@ -1294,6 +1524,7 @@ async fn overflowing_thread_and_model_lists_keep_controls_clear_of_scrollbars()
                         is_default: number == 0,
                         reasoning_efforts: vec!["high".into()],
                         default_reasoning_effort: Some("high".into()),
+                        fast_service_tier: None,
                         supports_fast: false,
                     })
                     .collect();
@@ -1752,12 +1983,14 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
     let message = "请读一下这句 Ice Code。";
     thread.begin("prompt".into(), message.into(), None)?;
     let run = thread.runs.last_mut().ok_or("missing run")?;
-    run.record_steering(t3coder_core::orchestration::SteeredMessage {
-        id: "steer".into(),
-        text: message.into(),
-        attachments: Vec::new(),
-        created_at: run.requested_at.clone(),
-    });
+    for id in ["steer", "continued-steer"] {
+        run.record_steering(t3coder_core::orchestration::SteeredMessage {
+            id: id.into(),
+            text: message.into(),
+            attachments: Vec::new(),
+            created_at: run.requested_at.clone(),
+        });
+    }
     run.update_reply("reply".into(), "短回复。", true);
     run.finish(t3coder_core::orchestration::RunStatus::Completed, None);
     let id = run.replies.first().ok_or("missing reply")?.id;
@@ -1811,8 +2044,13 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
                     .map(|bounds| bounds.height)
                     .ok_or("missing user message")
             };
-            // The initial prompt uses Markdown and the steering message uses plain text.
-            assert_eq!(message_height("prompt")?, message_height("steer")?);
+            // Prompts and steers share their text layout. Only the first
+            // message in the steer group has an extra row for its marker.
+            assert_eq!(
+                message_height("prompt")?,
+                message_height("continued-steer")?
+            );
+            assert!(message_height("steer")? > message_height("continued-steer")?);
             assert!(editor.width > 0.0 && reply.width > 0.0);
             assert!(send.y >= editor.y + editor.height && send.y + send.height <= viewport.height);
             assert!(send.x >= editor.x && send.x + send.width <= viewport.width);

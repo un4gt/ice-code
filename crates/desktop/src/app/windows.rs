@@ -17,6 +17,7 @@ pub(super) enum Message {
     CloseRequested(window::Id),
     Closed(window::Id),
     Resized(window::Id, Size),
+    Focus(window::Id, bool),
     KeyPress(window::Id, KeyPress),
     CommandModifier(window::Id, bool),
     Titlebar(titlebar::Message),
@@ -123,6 +124,8 @@ impl Windows {
         find_bar_open: bool,
     ) -> Action {
         match message {
+            Message::Focus(id, false) if id == self.main => Action::CommandModifier(false),
+            Message::Focus(..) => Action::Task(Task::none()),
             Message::CloseRequested(id) | Message::Closed(id) if id == self.main => Action::Quit,
             Message::CloseRequested(_) | Message::Closed(_) => Action::Task(Task::none()),
             Message::Resized(id, size) => {
@@ -168,8 +171,9 @@ fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Mess
             return Some(Message::CommandModifier(id, modifiers.command()));
         }
         Event::Window(window::Event::Unfocused) => {
-            return Some(Message::CommandModifier(id, false));
+            return Some(Message::Focus(id, false));
         }
+        Event::Window(window::Event::Focused) => return Some(Message::Focus(id, true)),
         _ => {}
     }
     let Event::Keyboard(keyboard::Event::KeyPressed {

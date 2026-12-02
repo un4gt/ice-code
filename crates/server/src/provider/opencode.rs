@@ -12,7 +12,7 @@ use futures_util::future::BoxFuture;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{InteractionMode, ModelSpeed, PermissionMode};
+use t3coder_core::orchestration::{InteractionMode, PermissionMode};
 use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
@@ -22,6 +22,7 @@ use super::{FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, 
 mod api;
 mod events;
 mod instance;
+mod models;
 mod process;
 mod requests;
 mod stream;
@@ -34,7 +35,8 @@ pub(crate) use instance::{Instance, VERSION};
 
 use self::{
     api::{Api, protocol},
-    instance::{Location, ModelRef, SessionLease, canonical_directory, verify_location, wire_path},
+    instance::{Location, SessionLease, canonical_directory, verify_location, wire_path},
+    models::ModelRef,
     stream::Stream,
     turn::{ActiveTurn, session_running},
 };
@@ -209,12 +211,6 @@ impl OpenCode {
                 "OpenCode structured output needs Ice MCP tool registration",
             ));
         }
-        if request.options.speed == Some(ModelSpeed::Fast) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "OpenCode does not expose Ice Code's fast-mode option",
-            ));
-        }
         if let Some(cwd) = request.workspace
             && canonical_directory(cwd).await? != self.cwd
         {
@@ -263,7 +259,7 @@ impl OpenCode {
         let effort = request.options.reasoning_effort.as_deref();
         let model = match request.model {
             Some(model) => Some(ModelRef::parse(model, effort)?),
-            None if let Some(effort) = effort => {
+            None if effort.is_some() || request.options.speed.is_some() => {
                 let mut model = match info.model {
                     Some(model) => model,
                     None => instance
@@ -271,12 +267,19 @@ impl OpenCode {
                         .await?
                         .ok_or_else(|| invalid("OpenCode has no default model"))?,
                 };
-                model.variant = Some(effort.to_owned());
+                if let Some(effort) = effort {
+                    model.variant = Some(effort.to_owned());
+                }
                 Some(model)
             }
             None => None,
         };
-        if let Some(model) = model {
+        if let Some(mut model) = model {
+            if request.options.speed.is_some() || request.model.is_some() {
+                instance
+                    .apply_speed(&self.cwd, &mut model, request.options.speed)
+                    .await?;
+            }
             Api::empty(
                 api.request(Method::POST, &["session", session, "model"])
                     .json(&json!({"model": model})),

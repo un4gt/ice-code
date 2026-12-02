@@ -168,7 +168,10 @@ impl Workspace {
             }
             Message::Composer(composer::Message::Attach)
             | Message::Transcript(
-                transcript::Message::OpenLink(_) | transcript::Message::Inspect(_),
+                transcript::Message::OpenLink(_)
+                | transcript::Message::RevealFile(_)
+                | transcript::Message::OpenFileInEditor(_)
+                | transcript::Message::Inspect(_),
             )
             | Message::Sidebar(sidebar::Message::Usage)
             | Message::Terminal(_)

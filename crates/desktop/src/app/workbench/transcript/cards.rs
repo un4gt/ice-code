@@ -36,101 +36,229 @@ pub(super) struct UserMessage<'a> {
     pub(super) text: &'a str,
     pub(super) time: &'a str,
     pub(super) attachments: &'a [Attachment],
+    pub(super) show_steer_marker: bool,
 }
 
-pub(super) fn prompt<'a>(
-    thread: &str,
-    message: UserMessage<'a>,
-    formatted: Option<Element<'a, Message>>,
-    session: Option<&Session>,
-    preferences: Preferences,
-    width: f32,
-    cs: Colors,
-) -> Element<'a, Message> {
-    let typography = preferences.typography;
-    let size = typography.chat_size();
-    let mut card = column![].width(Fill).spacing(size * 0.5).align_x(Right);
-    if !message.attachments.is_empty() {
-        let max_width = (width * 0.78).min(322.0);
-        let mut files = column![].align_x(Right).spacing(size * 0.5).width(Fill);
-        let mut images = Vec::new();
-        let previews: Vec<_> = message
-            .attachments
-            .iter()
-            .map(|file| {
-                let session = session.filter(|_| file.kind == AttachmentKind::Image)?;
-                let thumb = session
-                    .attachment_preview(file)
-                    .filter(|path| path.is_file());
-                let original = session.attachment_file(file).filter(|path| path.is_file());
-                let path = original.or_else(|| thumb.clone())?;
-                let thumbnail = thumb.unwrap_or_else(|| path.clone());
-                let index = images.len();
-                images.push(gallery::Item {
-                    name: file.name.clone(),
-                    source: gallery::Source::Attachment(path),
-                });
-                Some((index, thumbnail))
-            })
-            .collect();
-        let images: std::sync::Arc<[_]> = images.into();
-        for (file, preview) in message.attachments.iter().zip(previews) {
-            if let Some((index, path)) = preview {
-                let thumb = image(path)
-                    .width(max_width.min(240.0))
-                    .height(144.0)
-                    .content_fit(ContentFit::Contain)
-                    .border_radius(10.0);
-                files = files.push(gallery::thumbnail(
-                    thumb,
-                    Message::Inspect(gallery::Selection {
-                        items: images.clone(),
-                        index,
-                    }),
-                ));
-            } else {
-                files = files.push(attachment_card(file, session, max_width));
-            }
+pub(super) struct Cards<'a> {
+    pub(super) selection: &'a super::selection::Document,
+    pub(super) preferences: Preferences,
+    pub(super) width: f32,
+    pub(super) colors: Colors,
+}
+
+impl Cards<'_> {
+    pub(super) fn prompt<'a>(
+        &self,
+        thread: &str,
+        message: UserMessage<'a>,
+        formatted: Option<Element<'a, Message>>,
+        session: Option<&Session>,
+    ) -> Element<'a, Message> {
+        let preferences = self.preferences;
+        let width = self.width;
+        let cs = self.colors;
+        let typography = preferences.typography;
+        let size = typography.chat_size();
+        let mut card = column![].width(Fill).spacing(size * 0.5).align_x(Right);
+        if message.show_steer_marker {
+            let label_size = (size * 0.85).max(8.0);
+            let marker = row![
+                lucide::REDO_2.sized(label_size).color(cs.muted),
+                text("Steer").size(label_size).color(cs.muted),
+            ]
+            .spacing(4)
+            .align_y(Center);
+            card = card.push(tooltip(
+                container(marker).padding([0, 4]),
+                "Steered the active turn",
+            ));
         }
-        card = card.push(container(files).align_right(Fill));
+        if !message.attachments.is_empty() {
+            let max_width = (width * 0.78).min(322.0);
+            let mut files = column![].align_x(Right).spacing(size * 0.5).width(Fill);
+            let mut images = Vec::new();
+            let previews: Vec<_> = message
+                .attachments
+                .iter()
+                .map(|file| {
+                    let session = session.filter(|_| file.kind == AttachmentKind::Image)?;
+                    let thumb = session
+                        .attachment_preview(file)
+                        .filter(|path| path.is_file());
+                    let original = session.attachment_file(file).filter(|path| path.is_file());
+                    let path = original.or_else(|| thumb.clone())?;
+                    let thumbnail = thumb.unwrap_or_else(|| path.clone());
+                    let index = images.len();
+                    images.push(gallery::Item {
+                        name: file.name.clone(),
+                        source: gallery::Source::Attachment(path),
+                    });
+                    Some((index, thumbnail))
+                })
+                .collect();
+            let images: std::sync::Arc<[_]> = images.into();
+            for (file, preview) in message.attachments.iter().zip(previews) {
+                if let Some((index, path)) = preview {
+                    let thumb = image(path)
+                        .width(max_width.min(240.0))
+                        .height(144.0)
+                        .content_fit(ContentFit::Contain)
+                        .border_radius(10.0);
+                    files = files.push(gallery::thumbnail(
+                        thumb,
+                        Message::Inspect(gallery::Selection {
+                            items: images.clone(),
+                            index,
+                        }),
+                    ));
+                } else {
+                    files = files.push(attachment_card(file, session, max_width));
+                }
+            }
+            card = card.push(container(files).align_right(Fill));
+        }
+        if !message.text.trim().is_empty() {
+            let body = formatted.unwrap_or_else(|| {
+                self.selection
+                    .plain(message.text, size, typography.chat_font.font(), None)
+            });
+            card = card.push(
+                container(body)
+                    .max_width(width * 0.8)
+                    .padding([size * 0.5, size * 0.8])
+                    .style(|theme| {
+                        bubble::style(
+                            theme,
+                            bubble::Variant::Secondary,
+                            iced::widget::button::Status::Active,
+                        )
+                    }),
+            );
+        }
+        let mut meta = row![].spacing(4).align_y(Center);
+        let show_time = preferences.show_timestamps && !message.time.is_empty();
+        if show_time {
+            meta = meta.push(time_label(message.time, preferences.time_format, cs));
+        }
+        if !message.text.is_empty() {
+            meta = meta.push(copy(message.text, "Copy message"));
+        }
+        if !message.text.is_empty() || show_time {
+            card = card.push(meta);
+        }
+        container(card)
+            .id(navigation::message_id(thread, message.id))
+            .width(Fill)
+            .into()
     }
-    if !message.text.trim().is_empty() {
-        let body = formatted.unwrap_or_else(|| {
-            text(message.text)
-                .font(typography.chat_font.font())
-                .size(size)
-                .line_height(super::prose::LINE_HEIGHT)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .into()
-        });
-        card = card.push(
-            container(body)
-                .max_width(width * 0.8)
-                .padding([size * 0.5, size * 0.8])
-                .style(|theme| {
-                    bubble::style(
-                        theme,
-                        bubble::Variant::Secondary,
-                        iced::widget::button::Status::Active,
-                    )
-                }),
-        );
+
+    pub(super) fn work<'a>(
+        &self,
+        run: &Run,
+        group: usize,
+        items: Vec<&'a Activity>,
+        live: Option<&Activity>,
+        expanded: &HashSet<Disclosure>,
+    ) -> Element<'a, Message> {
+        let cs = self.colors;
+        let font_size = self.preferences.typography.chat_size();
+        let selection = self.selection;
+        let key = Disclosure::Work(run.id, group);
+        let opened = expanded.contains(&key);
+        let label: Element<'_, Message> = if let Some(item) = live {
+            activity::animated(activity::current(item), font_size, cs)
+        } else if items.is_empty() && run.status.is_active() {
+            activity::animated(duration(run), font_size, cs)
+        } else {
+            let title = if items.is_empty() {
+                duration(run)
+            } else {
+                activity::summary(&items)
+            };
+            text(title).size(font_size).color(cs.muted).into()
+        };
+        let main: Element<'_, Message> = if items.is_empty() {
+            container(label).padding([3, 4]).into()
+        } else {
+            style::control_with(
+                row![
+                    label,
+                    if opened {
+                        lucide::CHEVRON_DOWN
+                    } else {
+                        lucide::CHEVRON_RIGHT
+                    }
+                    .sized(13)
+                    .color(cs.muted),
+                ]
+                .align_y(Center)
+                .spacing(5),
+                ButtonStyle::Quiet,
+            )
+            .size(Size::Xs)
+            .padding_x(4.0)
+            .on_press(Message::Toggle(key))
+            .into()
+        };
+        let mut card = column![main].spacing(4).width(Fill);
+        if opened {
+            card = card.push(
+                container(trace(items.into_iter().map(|item| {
+                    let icon = match item.kind {
+                        ActivityKind::Reasoning => lucide::BRAIN,
+                        ActivityKind::Plan => lucide::LIST_CHECKS,
+                        ActivityKind::Command => lucide::TERMINAL,
+                        ActivityKind::Edit => lucide::FILE_DIFF,
+                        ActivityKind::Tool => lucide::WRENCH,
+                        ActivityKind::Search => lucide::SEARCH,
+                        ActivityKind::Agent => lucide::BOT,
+                    };
+                    let status = match item.status {
+                        ActivityStatus::Completed => Status::Done,
+                        ActivityStatus::Running => Status::Running,
+                        ActivityStatus::Failed => Status::Error,
+                        ActivityStatus::Interrupted => Status::Pending,
+                    };
+                    let line = trace_line(super::super::sidebar::short(
+                        &item.title.replace('\n', " "),
+                        85,
+                    ))
+                    .icon(icon)
+                    .status(status);
+                    if let Some(detail) = &item.detail {
+                        let key = Disclosure::Activity(run.id, item.id.clone());
+                        let open = expanded.contains(&key);
+                        let detail: Element<'a, Message> = match item.kind {
+                            ActivityKind::Command | ActivityKind::Tool | ActivityKind::Edit => {
+                                selection.code(
+                                    detail,
+                                    shadcn_iced::style::text::SM,
+                                    code_block(detail)
+                                        .title(if item.kind == ActivityKind::Command {
+                                            "Output"
+                                        } else {
+                                            "Details"
+                                        })
+                                        .wrap(true)
+                                        .max_height(240.0)
+                                        .copy_button(Message::Copy(detail.clone()), false)
+                                        .into(),
+                                )
+                            }
+                            _ => selection.plain(detail, 13.0, iced::Font::DEFAULT, Some(cs.muted)),
+                        };
+                        line.collapsible(detail)
+                            .open(open, move |_| Message::Toggle(key.clone()))
+                            .into()
+                    } else {
+                        line.into()
+                    }
+                })))
+                .padding([6, 4]),
+            );
+        }
+        card.into()
     }
-    let mut meta = row![].spacing(4).align_y(Center);
-    let show_time = preferences.show_timestamps && !message.time.is_empty();
-    if show_time {
-        meta = meta.push(time_label(message.time, preferences.time_format, cs));
-    }
-    if !message.text.is_empty() {
-        meta = meta.push(copy(message.text, "Copy message"));
-    }
-    if !message.text.is_empty() || show_time {
-        card = card.push(meta);
-    }
-    container(card)
-        .id(navigation::message_id(thread, message.id))
-        .width(Fill)
-        .into()
 }
 
 fn attachment_card<'a>(
@@ -163,117 +291,6 @@ fn file_description(file: &Attachment) -> String {
     } else {
         format!("{:.1} MB", file.bytes as f64 / (1024.0 * 1024.0))
     }
-}
-
-pub(super) fn work<'a>(
-    run: &Run,
-    group: usize,
-    items: Vec<&'a Activity>,
-    expanded: &HashSet<Disclosure>,
-    font_size: f32,
-    cs: Colors,
-) -> Element<'a, Message> {
-    let key = Disclosure::Work(run.id, group);
-    let opened = expanded.contains(&key);
-    let live = run
-        .status
-        .is_active()
-        .then(|| {
-            items
-                .iter()
-                .rev()
-                .find(|item| item.status == ActivityStatus::Running)
-        })
-        .flatten();
-    let label: Element<'_, Message> = if let Some(item) = live {
-        activity::animated(activity::current(item), font_size, cs)
-    } else if items.is_empty() && run.status.is_active() {
-        activity::animated(duration(run), font_size, cs)
-    } else {
-        let title = if items.is_empty() {
-            duration(run)
-        } else {
-            activity::summary(&items)
-        };
-        text(title).size(font_size).color(cs.muted).into()
-    };
-    let main: Element<'_, Message> = if items.is_empty() {
-        container(label).padding([3, 4]).into()
-    } else {
-        style::control_with(
-            row![
-                label,
-                if opened {
-                    lucide::CHEVRON_DOWN
-                } else {
-                    lucide::CHEVRON_RIGHT
-                }
-                .sized(13)
-                .color(cs.muted),
-            ]
-            .align_y(Center)
-            .spacing(5),
-            ButtonStyle::Quiet,
-        )
-        .size(Size::Xs)
-        .padding_x(4.0)
-        .on_press(Message::Toggle(key))
-        .into()
-    };
-    let mut card = column![main].spacing(4).width(Fill);
-    if opened {
-        card = card.push(
-            container(trace(items.into_iter().map(|item| {
-                let icon = match item.kind {
-                    ActivityKind::Reasoning => lucide::BRAIN,
-                    ActivityKind::Plan => lucide::LIST_CHECKS,
-                    ActivityKind::Command => lucide::TERMINAL,
-                    ActivityKind::Edit => lucide::FILE_DIFF,
-                    ActivityKind::Tool => lucide::WRENCH,
-                    ActivityKind::Search => lucide::SEARCH,
-                    ActivityKind::Agent => lucide::BOT,
-                };
-                let status = match item.status {
-                    ActivityStatus::Completed => Status::Done,
-                    ActivityStatus::Running => Status::Running,
-                    ActivityStatus::Failed => Status::Error,
-                    ActivityStatus::Interrupted => Status::Pending,
-                };
-                let line = trace_line(super::super::sidebar::short(
-                    &item.title.replace('\n', " "),
-                    85,
-                ))
-                .icon(icon)
-                .status(status);
-                if let Some(detail) = &item.detail {
-                    let key = Disclosure::Activity(run.id, item.id.clone());
-                    let open = expanded.contains(&key);
-                    let detail: Element<'a, Message> = match item.kind {
-                        ActivityKind::Command | ActivityKind::Tool | ActivityKind::Edit => {
-                            code_block(detail)
-                                .title(if item.kind == ActivityKind::Command {
-                                    "Output"
-                                } else {
-                                    "Details"
-                                })
-                                .wrap(true)
-                                .max_height(240.0)
-                                .copy_button(Message::Copy(detail.clone()), false)
-                                .into()
-                        }
-                        _ => text(detail).size(13).color(cs.muted).into(),
-                    };
-                    line.collapsible(detail)
-                        .open(open, move |_| Message::Toggle(key.clone()))
-                        .into()
-                } else {
-                    line.into()
-                }
-            })))
-            .padding([6, 4]),
-        );
-    }
-    card.into()
 }
 
 pub(super) fn changed_files<'a>(

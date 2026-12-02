@@ -3,8 +3,8 @@ use iced::futures::{SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::io;
 use t3coder_core::orchestration::{
-    Activity, ActivityKind, Attachment, ModelSelection, QueuedRun, RunItem, SteeredMessage, Thread,
-    TurnOptions, Workspace,
+    Activity, ActivityKind, Attachment, QueuedRun, RunItem, SteeredMessage, Thread, TurnOptions,
+    Workspace,
 };
 use t3coder_server::local::MessageTarget;
 use uuid::Uuid;
@@ -34,7 +34,7 @@ fn project(p: &Value) -> io::Result<t3coder_core::orchestration::Project> {
     if !p["defaultModelSelection"].is_null() {
         let model: t3coder_core::provider::ModelConfig =
             serde_json::from_value(p["defaultModelSelection"].clone())?;
-        project.default_model_options = Some(model.turn_options(None)?);
+        project.default_model_options = Some(model.reported_options(None)?);
     }
     Ok(project)
 }
@@ -49,11 +49,14 @@ fn list<'a>(value: &'a Value, key: &str) -> io::Result<&'a Vec<Value>> {
 }
 
 fn thread_header(header: &Value) -> io::Result<Thread> {
+    let selection: t3coder_core::provider::ModelConfig =
+        serde_json::from_value(header["modelSelection"].clone())?;
+    let options = selection.reported_options(None)?;
     Ok(serde_json::from_value(json!({
         "id":header["id"], "project_id":header["projectId"], "title":header["title"],
         "model":header["modelSelection"], "runs":[], "created_at":header["createdAt"],
         "updated_at":header["updatedAt"], "branch":header["branch"],
-        "metadata":{"archived_at":header["archivedAt"], "settled_at":header["settledAt"],
+        "metadata":{"model_options":options, "archived_at":header["archivedAt"], "settled_at":header["settledAt"],
             "title_regeneration":header["titleRegeneration"], "last_title_regeneration":header["lastTitleRegeneration"]}
     }))?)
 }
@@ -70,7 +73,8 @@ fn projection(value: &Value) -> io::Result<Thread> {
         }))?;
         let model: t3coder_core::provider::ModelConfig =
             serde_json::from_value(entry["modelSelection"].clone())?;
-        run.options = model.turn_options(serde_json::from_value(entry["runtimeMode"].clone())?)?;
+        run.options =
+            model.reported_options(serde_json::from_value(entry["runtimeMode"].clone())?)?;
         if !entry["interactionMode"].is_null() {
             run.options.interaction_mode =
                 serde_json::from_value(entry["interactionMode"].clone())?;
@@ -250,13 +254,12 @@ impl Remote {
     pub(in crate::app) async fn send(
         &self,
         target: MessageTarget,
-        model: ModelSelection,
+        selection: Value,
         text: String,
         options: TurnOptions,
         dispatch: t3coder_core::provider::DispatchMode,
         fresh_context: bool,
     ) -> io::Result<String> {
-        let selection = t3coder_core::provider::model_config(&model, &options);
         let mut message = json!({"messageId":Uuid::new_v4(),"text":text,"attachments":[]});
         let command = Uuid::new_v4();
         if let Some(id) = target.thread_id {

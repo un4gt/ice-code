@@ -5,6 +5,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -65,9 +66,21 @@ impl Executable {
 static SHELLS: Mutex<BTreeMap<PathBuf, Option<ShellEnvironment>>> =
     Mutex::const_new(BTreeMap::new());
 
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
+
 pub(crate) async fn refresh() {
     SHELLS.lock().await.clear();
+    #[cfg(windows)]
+    windows::clear_mcp_cache().await;
+    REVISION.fetch_add(1, Ordering::Release);
 }
+
+#[cfg(windows)]
+pub(crate) use windows::apply_codex_profile;
 
 pub(crate) async fn resolve(
     program: &Path,
@@ -155,14 +168,7 @@ async fn resolve_from_shells(
 ) -> io::Result<Executable> {
     let mut cache = snapshots.lock().await;
     for shell in shells {
-        if !cache.contains_key(&shell) {
-            #[cfg(windows)]
-            let snapshot = windows::capture(&shell).await;
-            #[cfg(unix)]
-            let snapshot = unix::capture(&shell).await;
-            cache.insert(shell.clone(), snapshot);
-        }
-        if let Some(Some(snapshot)) = cache.get(&shell) {
+        if let Some(snapshot) = shell_snapshot(&mut cache, &shell).await {
             let mut merged = paths.to_vec();
             append_paths(&mut merged, env::split_paths(&snapshot.path));
             #[cfg(windows)]
@@ -201,6 +207,20 @@ async fn resolve_from_shells(
             program.display()
         ),
     ))
+}
+
+async fn shell_snapshot<'a>(
+    cache: &'a mut BTreeMap<PathBuf, Option<ShellEnvironment>>,
+    shell: &Path,
+) -> Option<&'a ShellEnvironment> {
+    if !cache.contains_key(shell) {
+        #[cfg(windows)]
+        let snapshot = windows::capture(shell).await;
+        #[cfg(unix)]
+        let snapshot = unix::capture(shell).await;
+        cache.insert(shell.to_owned(), snapshot);
+    }
+    cache.get(shell)?.as_ref()
 }
 
 fn located(

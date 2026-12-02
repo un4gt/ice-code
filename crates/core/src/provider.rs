@@ -1,4 +1,5 @@
 pub mod inventory;
+pub mod mcp_environment;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -29,6 +30,22 @@ impl ModelConfig {
         &self,
         permissions: Option<PermissionMode>,
     ) -> std::io::Result<TurnOptions> {
+        self.decode_options(permissions, true)
+    }
+
+    /// A remote provider may report additional traits that this client cannot edit.
+    pub fn reported_options(
+        &self,
+        permissions: Option<PermissionMode>,
+    ) -> std::io::Result<TurnOptions> {
+        self.decode_options(permissions, false)
+    }
+
+    fn decode_options(
+        &self,
+        permissions: Option<PermissionMode>,
+        strict: bool,
+    ) -> std::io::Result<TurnOptions> {
         let mut result = TurnOptions {
             permissions,
             ..Default::default()
@@ -38,6 +55,15 @@ impl ModelConfig {
                 ("reasoningEffort" | "effort", Value::String(effort)) => {
                     result.reasoning_effort = Some(effort.clone())
                 }
+                ("serviceTier", Value::String(tier))
+                    if matches!(tier.as_str(), "fast" | "priority" | "default") =>
+                {
+                    result.speed = Some(if tier == "default" {
+                        ModelSpeed::Standard
+                    } else {
+                        ModelSpeed::Fast
+                    });
+                }
                 ("fastMode", Value::Bool(fast)) => {
                     result.speed = Some(if *fast {
                         ModelSpeed::Fast
@@ -45,6 +71,7 @@ impl ModelConfig {
                         ModelSpeed::Standard
                     })
                 }
+                _ if !strict => continue,
                 _ => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -58,12 +85,49 @@ impl ModelConfig {
 }
 
 pub fn model_config(selection: &ModelSelection, options: &TurnOptions) -> Value {
+    config_with_tier(selection, options, None)
+}
+
+pub fn catalog_model_config(
+    catalogs: &ProviderCatalogs,
+    selection: &ModelSelection,
+    options: &TurnOptions,
+) -> Value {
+    let model = catalogs.get(&selection.instance_id).and_then(|catalog| {
+        catalog
+            .models
+            .iter()
+            .find(|m| m.matches_slug(&selection.model))
+    });
+    let tier = model.and_then(|m| m.fast_service_tier.as_ref());
+    if let Some(model) = model
+        && model.slug != selection.model
+    {
+        let base = ModelSelection {
+            model: model.slug.clone(),
+            ..selection.clone()
+        };
+        let mut options = options.clone();
+        options.speed.get_or_insert(ModelSpeed::Fast);
+        return config_with_tier(&base, &options, tier);
+    }
+    config_with_tier(selection, options, tier)
+}
+
+fn config_with_tier(
+    selection: &ModelSelection,
+    options: &TurnOptions,
+    tier: Option<&crate::orchestration::FastServiceTier>,
+) -> Value {
     let mut values = Vec::new();
     if let Some(effort) = &options.reasoning_effort {
         values.push(json!({"id":"reasoningEffort","value":effort}));
     }
     if let Some(speed) = options.speed {
-        values.push(json!({"id":"fastMode","value":speed == ModelSpeed::Fast}));
+        values.push(match tier {
+            Some(tier) => json!({"id":"serviceTier","value":tier.id_for(speed)}),
+            None => json!({"id":"fastMode","value":speed == ModelSpeed::Fast}),
+        });
     }
     json!({"instanceId": selection.instance_id, "model": selection.model, "options": values})
 }

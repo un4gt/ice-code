@@ -1,7 +1,7 @@
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf};
 
 use iced::{
-    Center, Element, Fill, Subscription, Task, clipboard,
+    Center, Element, Fill, Task, clipboard,
     widget::{Space, column, container, mouse_area, row, text},
 };
 use shadcn_iced::{card, icon::lucide, primitive::Side, separator::separator, tooltip};
@@ -40,7 +40,8 @@ pub(in crate::app) enum Message {
 
 #[derive(Default)]
 pub(super) struct Details {
-    visible: Option<bool>,
+    visibility: HashMap<String, bool>,
+    target: Option<String>,
     path: Option<PathBuf>,
     folder_error: Option<String>,
     editors: editors::Pane,
@@ -49,25 +50,28 @@ pub(super) struct Details {
 }
 
 impl Details {
+    pub(super) fn preferred_editor(&self) -> Option<&t3coder_server::local::Editor> {
+        self.editors.preferred()
+    }
+
     pub(super) fn visible(&self, default: bool) -> bool {
-        self.visible.unwrap_or(default)
+        self.target
+            .as_ref()
+            .and_then(|id| self.visibility.get(id))
+            .copied()
+            .unwrap_or(default)
     }
 
     pub(super) fn use_preference(&mut self) {
-        self.visible = None;
+        self.visibility.clear();
+    }
+
+    pub(super) fn refresh(&mut self) -> Task<Message> {
+        self.repository.refresh().map(Message::Repository)
     }
 
     pub(super) fn branch(&self) -> Option<&str> {
         self.repository.branch()
-    }
-
-    pub(super) fn subscription(&self, default_visibility: bool) -> Subscription<Message> {
-        if self.path.is_some() && self.visible(default_visibility) {
-            iced::time::every(Duration::from_secs(8))
-                .map(|_| Message::Repository(repository::Message::Refresh))
-        } else {
-            Subscription::none()
-        }
     }
 
     pub(super) fn sync(
@@ -76,7 +80,10 @@ impl Details {
         thread: Option<&Thread>,
         session: Option<&Session>,
     ) -> Task<Message> {
-        let next = project.map(|project| project.root.as_path());
+        let next = super::conversation_directory(project, thread);
+        self.target = thread
+            .map(|t| format!("thread/{}", t.id))
+            .or_else(|| project.map(|p| format!("draft/{}", p.id)));
         if self.path.as_deref() != next {
             self.path = next.map(ToOwned::to_owned);
             self.folder_error = None;
@@ -85,7 +92,7 @@ impl Details {
         let agents = self.agents.sync(thread, session).map(Message::Agents);
         let git = self
             .repository
-            .sync(project.map(|project| project.id.as_str()), thread, session)
+            .sync(next.filter(|_| session.is_some()), thread)
             .map(Message::Repository);
         let editors = if project.is_some() {
             self.editors.discover().map(Message::Editors)
@@ -105,9 +112,11 @@ impl Details {
             Message::OpenDiff => {}
             Message::Toggle => {
                 let visible = !self.visible(default_visibility);
-                self.visible = Some(visible);
+                if let Some(id) = &self.target {
+                    self.visibility.insert(id.clone(), visible);
+                }
                 if visible {
-                    return self.repository.refresh(session).map(Message::Repository);
+                    return self.repository.refresh().map(Message::Repository);
                 }
             }
             Message::OpenFolder => {
@@ -136,10 +145,7 @@ impl Details {
                     .map(Message::Editors);
             }
             Message::Repository(message) => {
-                return self
-                    .repository
-                    .update(message, session)
-                    .map(Message::Repository);
+                return self.repository.update(message).map(Message::Repository);
             }
             Message::Agents(message) => {
                 return self.agents.update(message, session).map(Message::Agents);

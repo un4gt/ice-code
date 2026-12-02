@@ -13,7 +13,7 @@ use rustix::fs::{self as linux_fs, Dir, FileType, Mode, OFlags, ResolveFlags, op
 use serde_json::{Value, json};
 use tokio::{process::Command, time::timeout};
 
-use super::{Connection, DISABLED_FEATURES, Runtime, VERSION, thread_params, verify_thread};
+use super::{Connection, DISABLED_FEATURES, Runtime, thread_params, verify_thread};
 
 const CWD: &str = "/workspace";
 const BWRAP: &str = "/usr/bin/bwrap";
@@ -34,18 +34,6 @@ pub(in super::super) async fn check(program: &OsStr, data: &Path) -> io::Result<
     fs::create_dir(&state)?;
     fs::create_dir(&workspace)?;
     fs::write(workspace.join("read.txt"), "ice-side-chat\n")?;
-    let output =
-        check_output(sandbox(&program, &state, &workspace, None).args([PROGRAM, "--version"]))
-            .await?;
-    if String::from_utf8_lossy(&output)
-        .trim()
-        .strip_prefix("codex-cli ")
-        != Some(VERSION)
-    {
-        return Err(unavailable(format!(
-            "Side chat requires codex-cli {VERSION} to verify read-only isolation"
-        )));
-    }
     check_output(sandbox(&program, &state, &workspace, None).args([
         "/bin/sh",
         "-c",
@@ -105,18 +93,6 @@ pub(super) async fn connect(
         ));
     }
     let auth = auth_file()?;
-    let output =
-        check_output(sandbox(&program, &state, &workspace, None).args([PROGRAM, "--version"]))
-            .await?;
-    if String::from_utf8_lossy(&output)
-        .trim()
-        .strip_prefix("codex-cli ")
-        != Some(VERSION)
-    {
-        return Err(unavailable(format!(
-            "Side chat requires codex-cli {VERSION} to verify read-only isolation"
-        )));
-    }
     let connection = launch(&program, &state, &workspace, Some(&auth)).await?;
     Ok((
         connection,
@@ -126,7 +102,7 @@ pub(super) async fn connect(
     ))
 }
 
-async fn check_output(command: &mut Command) -> io::Result<Vec<u8>> {
+async fn check_output(command: &mut Command) -> io::Result<()> {
     let result = timeout(CHECK_TIMEOUT, command.stderr(Stdio::null()).output())
         .await
         .map_err(|_| unavailable("The Linux read-only sandbox check timed out"))?
@@ -140,7 +116,7 @@ async fn check_output(command: &mut Command) -> io::Result<Vec<u8>> {
             "Linux could not verify the read-only workspace mount",
         ));
     }
-    Ok(result.stdout)
+    Ok(())
 }
 
 async fn launch(

@@ -17,6 +17,8 @@ use uuid::Uuid;
 use crate::runtime::RuntimePaths;
 
 mod endpoint;
+#[cfg(windows)]
+mod environment;
 pub use endpoint::Listener;
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -33,6 +35,9 @@ pub struct Request {
     kind: RequestKind,
     pub workspace_root: PathBuf,
     platform: Platform,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected_environment: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -63,7 +68,7 @@ impl Platform {
 impl Request {
     /// Check the request before looking up the workspace on the desktop host.
     pub fn validate(&self) -> Result<(), Response> {
-        if self.version != PROTOCOL_VERSION {
+        if self.version != PROTOCOL_VERSION && !(cfg!(windows) && self.version == 2) {
             return Err(self.reject(
                 FailureCode::InvalidRequest,
                 "Unsupported activation version",
@@ -83,7 +88,7 @@ impl Request {
 
     pub fn opened(&self) -> Response {
         Response {
-            version: PROTOCOL_VERSION,
+            version: self.version,
             request_id: self.request_id,
             ok: true,
             code: None,
@@ -92,7 +97,19 @@ impl Request {
     }
 
     pub fn reject(&self, code: FailureCode, message: impl Into<String>) -> Response {
-        Response::failure(self.request_id, code, message.into())
+        Response {
+            version: self.version,
+            ..Response::failure(self.request_id, code, message.into())
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn mcp_environment(&self) -> io::Result<crate::provider::mcp_environment::McpEnvironment> {
+        self.protected_environment
+            .as_deref()
+            .map(environment::decode)
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 }
 
@@ -133,8 +150,8 @@ impl Response {
         }
     }
 
-    fn confirm(self, request_id: Uuid) -> io::Result<()> {
-        if self.version != PROTOCOL_VERSION || self.request_id != request_id {
+    fn confirm(self, version: u32, request_id: Uuid) -> io::Result<()> {
+        if self.version != version || self.request_id != request_id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Desktop acknowledgement did not match this request",
@@ -163,8 +180,20 @@ impl Response {
 
 /// Ask the running desktop to open an absolute path and await its acknowledgement.
 pub async fn open_workspace(paths: &RuntimePaths, workspace_root: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let protected_environment =
+        environment::encode(&crate::provider::mcp_environment::McpEnvironment::from_process())?;
     let request = Request {
+        #[cfg(not(windows))]
         version: PROTOCOL_VERSION,
+        #[cfg(windows)]
+        version: if protected_environment.is_some() {
+            2
+        } else {
+            PROTOCOL_VERSION
+        },
+        #[cfg(windows)]
+        protected_environment,
         request_id: Uuid::new_v4(),
         kind: RequestKind::OpenWorkspace,
         workspace_root: workspace_root.to_owned(),
@@ -191,7 +220,7 @@ pub async fn open_workspace(paths: &RuntimePaths, workspace_root: &Path) -> io::
         };
         write_frame(&mut stream, &request).await?;
         let response: Response = read_frame(&mut stream).await?;
-        response.confirm(request.request_id)
+        response.confirm(request.version, request.request_id)
     })
     .await
     .map_err(|_| {

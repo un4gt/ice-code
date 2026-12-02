@@ -22,7 +22,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub(super) struct OpenWorkspace {
     pub(super) path: PathBuf,
-    pub(super) completed: oneshot::Sender<()>,
+    #[cfg(windows)]
+    pub(super) environment: t3coder_core::provider::mcp_environment::McpEnvironment,
+    pub(super) completed: oneshot::Sender<io::Result<()>>,
 }
 
 #[derive(Debug)]
@@ -98,14 +100,28 @@ async fn dispatch(request: &Request, output: &mut Sender<OpenWorkspace>) -> Resp
     let (completed, applied) = oneshot::channel();
     let command = OpenWorkspace {
         path: path.clone(),
+        #[cfg(windows)]
+        environment: match request.mcp_environment() {
+            Ok(environment) => environment,
+            Err(_) => {
+                return request.reject(
+                    FailureCode::InvalidRequest,
+                    "Could not read the workspace environment",
+                );
+            }
+        },
         completed,
     };
-    if output.send(command).await.is_ok() && applied.await.is_ok() {
-        request.opened()
-    } else {
-        request.reject(
-            FailureCode::WindowUnavailable,
-            "The ice code window is no longer available",
-        )
+    if output.send(command).await.is_ok()
+        && let Ok(result) = applied.await
+    {
+        return match result {
+            Ok(()) => request.opened(),
+            Err(error) => request.reject(FailureCode::WindowUnavailable, error.to_string()),
+        };
     }
+    request.reject(
+        FailureCode::WindowUnavailable,
+        "The ice code window is no longer available",
+    )
 }

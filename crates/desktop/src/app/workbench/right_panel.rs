@@ -1,7 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use iced::{
     Center, Element, Fill, Task,
@@ -38,7 +35,8 @@ const MIN_CONVERSATION_WIDTH: f32 = 252.0;
 const MIN_PANEL_WIDTH: f32 = 312.0;
 const LAUNCHER_WIDTH: f32 = 322.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
 pub(super) enum Layout {
     #[default]
     Closed,
@@ -136,6 +134,8 @@ pub(super) enum TerminalAction {
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 struct Tabs {
+    #[serde(default)]
+    layout: Layout,
     opened: Vec<Surface>,
     active: Option<Surface>,
 }
@@ -172,6 +172,8 @@ pub(in crate::app) struct SavedPanel {
 
 #[derive(Default)]
 struct Surfaces {
+    ratio: Option<f32>,
+    checkout: Option<PathBuf>,
     return_to_diff: bool,
     tabs: Tabs,
     files: files::Panel,
@@ -181,6 +183,7 @@ struct Surfaces {
 }
 
 struct Checkout {
+    root: Option<PathBuf>,
     environment: Uuid,
     project: String,
     result: Option<Result<bool, String>>,
@@ -188,8 +191,6 @@ struct Checkout {
 
 #[derive(Default)]
 pub(super) struct Panel {
-    layout: Layout,
-    ratio: Option<f32>,
     scope: Option<Scope>,
     surfaces: BTreeMap<Scope, Surfaces>,
     checkout: Option<Checkout>,
@@ -199,7 +200,10 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn restore(&mut self, saved: Vec<SavedPanel>) {
         for SavedPanel { scope, tabs } in saved {
-            let mut restored = Tabs::default();
+            let mut restored = Tabs {
+                layout: tabs.layout,
+                ..Tabs::default()
+            };
             for surface in tabs.opened {
                 if !restored.opened.contains(&surface) {
                     restored.opened.push(surface);
@@ -217,7 +221,7 @@ impl Panel {
         self.surfaces
             .iter()
             .filter(|(scope, state)| {
-                !state.tabs.opened.is_empty()
+                (state.tabs.layout != Layout::Closed || !state.tabs.opened.is_empty())
                     && workspace
                         .threads
                         .get(&scope.thread)
@@ -231,7 +235,7 @@ impl Panel {
     }
 
     pub(super) fn layout(&self) -> Layout {
-        self.layout
+        self.current().map_or(Layout::Closed, |v| v.tabs.layout)
     }
 
     pub(super) fn active(&self) -> Option<Surface> {
@@ -262,6 +266,27 @@ impl Panel {
         self.surfaces.get_mut(self.scope.as_ref()?)
     }
 
+    pub(super) fn diff_visible(&self) -> bool {
+        self.layout() != Layout::Closed && self.active() == Some(Surface::Diff)
+    }
+
+    pub(super) fn refresh_diff(&mut self, session: Option<&Session>) -> Task<Message> {
+        if !self.diff_visible() {
+            return Task::none();
+        }
+        let Some((scope, session)) = self.scope.clone().zip(session) else {
+            return Task::none();
+        };
+        if let Some(view) = self.surfaces.get_mut(&scope)
+            && let diff::Action::Task(task) =
+                view.diff
+                    .update(diff::Message::Refresh, session, &scope.project)
+        {
+            return task.map(move |m| Message::Surface(scope.clone(), SurfaceMessage::Diff(m)));
+        }
+        Task::none()
+    }
+
     pub(super) fn git_available(&self) -> bool {
         self.checkout
             .as_ref()
@@ -275,7 +300,10 @@ impl Panel {
         let upper = ((width - MIN_PANEL_WIDTH) / width).max(lower);
         let initial = (sidebar + (width - sidebar) * 0.57) / width;
         (
-            self.ratio.unwrap_or(initial).clamp(lower, upper),
+            self.current()
+                .and_then(|v| v.ratio)
+                .unwrap_or(initial)
+                .clamp(lower, upper),
             lower,
             upper,
         )
@@ -307,6 +335,18 @@ impl Panel {
             return Task::none();
         };
         let view = self.surfaces.entry(scope.clone()).or_default();
+        let checkout = workspace
+            .threads
+            .get(&scope.thread)
+            .and_then(|t| t.metadata.worktree_path.clone());
+        let checkout_changed = view.checkout != checkout;
+        if checkout_changed {
+            view.checkout = checkout;
+        }
+        if let Some(session) = session {
+            view.files
+                .set_checkout(session, &scope.project, view.checkout.as_deref());
+        }
         let side_chat = if view.tabs.opened.contains(&Surface::SideChat) {
             let scope = scope.clone();
             view.side_chat
@@ -317,7 +357,10 @@ impl Panel {
         } else {
             Task::none()
         };
-        let restore = if switched && self.layout != Layout::Closed && view.tabs.active.is_some() {
+        let restore = if (switched || checkout_changed)
+            && view.tabs.layout != Layout::Closed
+            && view.tabs.active.is_some()
+        {
             Task::done(Message::RestoreActive(scope.clone()))
         } else {
             Task::none()
@@ -329,14 +372,18 @@ impl Panel {
         let (Some(scope), Some(session)) = (self.scope.as_ref(), session.cloned()) else {
             return Task::none();
         };
+        let root = self.current().and_then(|v| v.checkout.clone());
         let same = self.checkout.as_ref().is_some_and(|checkout| {
-            checkout.environment == scope.environment && checkout.project == scope.project
+            checkout.environment == scope.environment
+                && checkout.project == scope.project
+                && checkout.root == root
         });
         if same && !refresh {
             return Task::none();
         }
         if !same {
             self.checkout = Some(Checkout {
+                root: root.clone(),
                 environment: scope.environment,
                 project: scope.project.clone(),
                 result: None,
@@ -346,7 +393,11 @@ impl Panel {
         let request = self.checkout_request;
         let project = scope.project.clone();
         Task::perform(
-            backend::blocking(move || session.has_git_checkout(&project)),
+            backend::blocking(move || {
+                session
+                    .checkout_files(&project, root.as_deref())?
+                    .has_git_checkout()
+            }),
             move |result| Message::CheckoutChecked { request, result },
         )
     }
@@ -358,36 +409,42 @@ impl Panel {
         workspace: &Workspace,
     ) -> (Task<Message>, Option<TerminalAction>) {
         match message {
-            Message::Toggle if self.layout == Layout::Closed => {
-                self.layout = Layout::Split;
+            Message::Toggle if self.layout() == Layout::Closed => {
+                let Some(view) = self.current_mut() else {
+                    return (Task::none(), None);
+                };
+                view.tabs.layout = Layout::Split;
                 let (task, terminal) = self.load_active(session, workspace);
                 return (Task::batch([task, self.probe(session, true)]), terminal);
             }
             Message::Toggle => {
-                self.layout = Layout::Closed;
-                if let Some(view) = self.current_mut()
-                    && view.tabs.opened.contains(&Surface::PullRequest)
-                {
-                    view.pull_request.close();
+                if let Some(view) = self.current_mut() {
+                    view.tabs.layout = Layout::Closed;
+                    if view.tabs.opened.contains(&Surface::PullRequest) {
+                        view.pull_request.close();
+                    }
                 }
             }
             Message::Expand => {
-                self.layout = match self.layout {
+                let Some(view) = self.current_mut() else {
+                    return (Task::none(), None);
+                };
+                view.tabs.layout = match view.tabs.layout {
                     Layout::Closed => Layout::Closed,
                     Layout::Split => Layout::Expanded,
                     Layout::Expanded => Layout::Split,
                 };
             }
-            Message::Resize(ratio) => self.ratio = Some(ratio),
+            Message::Resize(ratio) => {
+                if let Some(view) = self.current_mut() {
+                    view.ratio = Some(ratio);
+                }
+            }
             Message::Open(surface) => {
-                if let Some(scope) = &self.scope {
-                    self.surfaces
-                        .entry(scope.clone())
-                        .or_default()
-                        .tabs
-                        .activate(surface);
-                    if self.layout == Layout::Closed {
-                        self.layout = Layout::Split;
+                if let Some(view) = self.current_mut() {
+                    view.tabs.activate(surface);
+                    if view.tabs.layout == Layout::Closed {
+                        view.tabs.layout = Layout::Split;
                     }
                     return self.load_active(session, workspace);
                 }
@@ -406,7 +463,7 @@ impl Panel {
             }
             Message::Close(surface) => return self.close(surface, session, workspace),
             Message::RestoreActive(scope)
-                if self.scope.as_ref() == Some(&scope) && self.layout != Layout::Closed =>
+                if self.scope.as_ref() == Some(&scope) && self.layout() != Layout::Closed =>
             {
                 return self.load_active(session, workspace);
             }
@@ -521,7 +578,7 @@ impl Panel {
                 .map(SurfaceMessage::Files),
             Some(Surface::Diff) => view
                 .diff
-                .open(session, &scope.project)
+                .open(session, &scope.project, view.checkout.as_deref())
                 .map(SurfaceMessage::Diff),
             Some(Surface::PullRequest) => view
                 .pull_request
@@ -539,22 +596,28 @@ impl Panel {
         )
     }
 
-    pub(super) fn show_project_file(
-        &mut self,
-        session: &Session,
-        path: PathBuf,
-        checkout: Option<&Path>,
-    ) -> Task<Message> {
+    pub(super) fn chat_mention(&self, message: &Message) -> Option<String> {
+        if let Message::Surface(scope, SurfaceMessage::Files(files::Message::AddToChat(path))) =
+            message
+            && self.scope.as_ref() == Some(scope)
+            && self.current()?.tabs.active == Some(Surface::Files)
+        {
+            return Some(files::mention_path(path));
+        }
+        None
+    }
+
+    pub(super) fn show_project_file(&mut self, session: &Session, path: PathBuf) -> Task<Message> {
         let Some(scope) = self.scope.clone() else {
             return Task::none();
         };
         let Some(view) = self.surfaces.get_mut(&scope) else {
             return Task::none();
         };
-        if self.layout == Layout::Closed {
-            self.layout = Layout::Split;
+        if view.tabs.layout == Layout::Closed {
+            view.tabs.layout = Layout::Split;
         }
-        show_file(view, scope, path, session, checkout)
+        show_file(view, scope, path, session)
     }
 
     pub(super) fn show_pull_request_link(
@@ -566,8 +629,8 @@ impl Panel {
         let view = self.surfaces.get_mut(&scope)?;
         let task = view.pull_request.open_link(session, link)?;
         view.tabs.activate(Surface::PullRequest);
-        if self.layout == Layout::Closed {
-            self.layout = Layout::Split;
+        if view.tabs.layout == Layout::Closed {
+            view.tabs.layout = Layout::Split;
         }
         Some(task.map(move |message| {
             Message::Surface(scope.clone(), SurfaceMessage::PullRequest(message))
@@ -598,7 +661,7 @@ impl Panel {
                             && view.tabs.active == Some(Surface::Diff) =>
                     {
                         view.return_to_diff = true;
-                        return show_file(view, scope, path, session, None);
+                        return show_file(view, scope, path, session);
                     }
                     diff::Action::OpenFile(_) => Task::none(),
                 }
@@ -719,14 +782,9 @@ impl Panel {
     }
 }
 
-fn show_file(
-    view: &mut Surfaces,
-    scope: Scope,
-    path: PathBuf,
-    session: &Session,
-    checkout: Option<&Path>,
-) -> Task<Message> {
-    view.files.set_checkout(session, &scope.project, checkout);
+fn show_file(view: &mut Surfaces, scope: Scope, path: PathBuf, session: &Session) -> Task<Message> {
+    view.files
+        .set_checkout(session, &scope.project, view.checkout.as_deref());
     view.tabs.activate(Surface::Files);
     view.files
         .open_file(session, &scope.project, path)

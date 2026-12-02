@@ -88,6 +88,12 @@ impl ModelPicker {
                     .filter(|_| show_effort)
                     .map(|label| text(label.clone()).size(label_size).color(cs.muted)),
             )
+            .push(
+                selected
+                    .as_ref()
+                    .filter(|(_, _, opts)| opts.speed == Some(ModelSpeed::Fast))
+                    .map(|_| lucide::ZAP.sized(label_size).color(cs.muted)),
+            )
             .align_y(Center)
             .spacing(5),
             ButtonStyle::Plain,
@@ -149,11 +155,10 @@ impl ModelPicker {
 
         let footer = container(
             row![
-                speed_selector(
-                    options.speed.unwrap_or(ModelSpeed::Standard),
-                    model.entry.supports_fast,
-                    cs
-                ),
+                model
+                    .entry
+                    .supports_fast
+                    .then(|| speed_selector(options.speed.unwrap_or(ModelSpeed::Standard), cs)),
                 Space::new().width(Fill),
                 self.permissions
                     .view(
@@ -398,7 +403,7 @@ fn effort_label(effort: &str) -> String {
     }
 }
 
-fn speed_selector(speed: ModelSpeed, supports_fast: bool, cs: Colors) -> Element<'static, Message> {
+fn speed_selector(speed: ModelSpeed, cs: Colors) -> Element<'static, Message> {
     let standard = style::control("Standard", selection_style(speed == ModelSpeed::Standard))
         .size(Size::Sm)
         .text_size(12.0)
@@ -412,16 +417,7 @@ fn speed_selector(speed: ModelSpeed, supports_fast: bool, cs: Colors) -> Element
     )
     .size(Size::Sm)
     .padding_x(7.0)
-    .disabled(!supports_fast)
-    .on_press_maybe(supports_fast.then_some(Message::Speed(ModelSpeed::Fast)));
-    let fast = tooltip(
-        fast,
-        if supports_fast {
-            "Fast"
-        } else {
-            "Fast is unavailable for this model"
-        },
-    );
+    .on_press(Message::Speed(ModelSpeed::Fast));
     style::surface(row![standard, fast].spacing(1), cs.sidebar, 7.0)
         .padding(2)
         .into()
