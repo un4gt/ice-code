@@ -300,7 +300,7 @@ pub(crate) enum Commands {
     Status,
     /// Manage the ice code background service.
     Service,
-    /// Download a newer version of ice and switch to it, including the service if installed.
+    /// Update ice using the updater installed by the release installer.
     Update,
     /// Install this version as the ice command.
     Install,

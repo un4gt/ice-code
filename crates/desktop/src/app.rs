@@ -20,6 +20,8 @@ mod settings;
 mod style;
 mod syntax;
 mod titlebar;
+mod updater;
+mod updates;
 mod usage;
 mod windows;
 mod workbench;
@@ -28,6 +30,7 @@ use self::{backend::Backend, settings::Settings, windows::Windows, workbench::Wo
 
 #[derive(Debug)]
 enum Message {
+    Update(updates::Event),
     #[cfg(windows)]
     WorkspaceActivated(activation::OpenWorkspace, io::Result<String>),
     Notification(notifications::Event),
@@ -78,6 +81,10 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
         if let Some(error) = settings.take_error() {
             workbench.show_settings_error(error);
         }
+        if let Some(error) = settings.desktop_updates.error() {
+            workbench.show_settings_error(error.to_owned());
+        }
+        let check_updates = settings.desktop_updates.startup().map(Message::Update);
         let mut desktop = Desktop {
             #[cfg(windows)]
             pending_activation: None,
@@ -116,6 +123,7 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
             desktop,
             Task::batch([
                 main_window.map(Message::Window),
+                check_updates,
                 activation,
                 #[cfg(windows)]
                 listen.map(Message::Accessibility),
@@ -135,6 +143,11 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
         .subscription(|desktop: &Desktop| {
             iced::Subscription::batch([
                 Windows::subscription().map(Message::Window),
+                desktop
+                    .settings
+                    .desktop_updates
+                    .subscription()
+                    .map(Message::Update),
                 #[cfg(windows)]
                 desktop
                     .accessibility
@@ -212,6 +225,21 @@ impl Desktop {
             return Task::none();
         }
         match message {
+            Message::Update(event) => {
+                let updates = &mut self.settings.desktop_updates;
+                if matches!(event, updates::Event::InstallerStarted(Ok(()))) && updates.installing()
+                {
+                    return self.shutdown().chain(iced::exit());
+                }
+                let previous_error = updates.error().map(str::to_owned);
+                let task = updates.update(event);
+                if let Some(error) = updates.error()
+                    && Some(error) != previous_error.as_deref()
+                {
+                    self.workbench.show_settings_error(error.to_owned());
+                }
+                task.map(Message::Update)
+            }
             Message::Notification(event) => self.notification_event(event),
             #[cfg(windows)]
             Message::Accessibility(event) => {
@@ -490,6 +518,16 @@ impl Desktop {
             self.workbench.show_settings_error(error);
         }
         match action {
+            settings::Action::DesktopUpdate(command) => self
+                .settings
+                .desktop_updates
+                .command(command)
+                .map(Message::Update),
+            settings::Action::UpdateChannel(channel) => self
+                .settings
+                .desktop_updates
+                .change_channel(channel)
+                .map(Message::Update),
             settings::Action::None => Task::none(),
             settings::Action::Task(task) => {
                 task.map(|message| Message::Workbench(workbench::Message::Settings(message)))
@@ -646,6 +684,15 @@ impl Desktop {
     }
 
     fn update_window(&mut self, message: windows::Message) -> Task<Message> {
+        if self.settings.desktop_updates.confirming()
+            && let windows::Message::KeyPress(id, press) = &message
+            && self.windows.is_main(*id)
+        {
+            if press.key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
+                return Task::done(Message::Update(updates::Event::Confirmed(false)));
+            }
+            return Task::none();
+        }
         if let windows::Message::Focus(id, focused) = &message
             && self.windows.is_main(*id)
         {
@@ -727,6 +774,7 @@ impl Desktop {
                 self.remote.workbench.set_command_modifier(pressed);
                 Task::none()
             }
+            windows::Action::Quit if self.settings.desktop_updates.installing() => Task::none(),
             windows::Action::Quit => self.shutdown().chain(iced::exit()),
         }
     }
@@ -853,6 +901,17 @@ impl Desktop {
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         let base = self.workspace_view(id);
+        if let Some(dialog) = self
+            .settings
+            .desktop_updates
+            .confirmation(&self.backend.workspace)
+        {
+            return iced::widget::stack![
+                base,
+                dialog.map(|confirmed| Message::Update(updates::Event::Confirmed(confirmed)))
+            ]
+            .into();
+        }
         let Some((key, record)) = self.notifications.guide.as_ref() else {
             return base;
         };

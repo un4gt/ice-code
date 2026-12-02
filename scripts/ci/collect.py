@@ -1,0 +1,36 @@
+"""Collect exactly the files described by dist and the two native Desktop builds."""
+import hashlib
+import json
+import shutil
+import sys
+from pathlib import Path
+
+
+def collect(manifest, artifacts, output):
+    plan = json.loads(manifest.read_text(encoding="utf8"))
+    artifacts_by_name = {item["name"]: item for item in plan["artifacts"].values()}
+    names = set(artifacts_by_name)
+    names.update({
+        "ice-desktop-x86_64-pc-windows-msvc.exe",
+        "ice-desktop-x86_64-pc-windows-msvc.zip",
+        "ice-desktop-x86_64-unknown-linux-gnu",
+        "ice-desktop-x86_64-unknown-linux-gnu.tar.gz",
+    })
+    shutil.copyfile(manifest, output / "dist-manifest.json")
+    for name in sorted(names):
+        if Path(name).name != name or not (artifacts / name).stat().st_size:
+            raise ValueError(f"Invalid or empty release artifact: {name}")
+        shutil.copyfile(artifacts / name, output / name)
+    # Include Desktop and the update manifest in the release-wide checksum list.
+    with (output / "SHA256SUMS").open("w", encoding="utf8", newline="\n") as checksums:
+        for name in sorted(names | {"dist-manifest.json"}):
+            with (output / name).open("rb") as asset:
+                digest = hashlib.file_digest(asset, "sha256").hexdigest()
+            entry = artifacts_by_name.get(name, {})
+            if entry.get("checksum") and entry.get("checksums", {}).get("sha256") != digest:
+                raise ValueError(f"Release manifest checksum does not match {name}")
+            print(f"{digest}  {name}", file=checksums)
+
+
+if __name__ == "__main__":
+    collect(*map(Path, sys.argv[1:]))

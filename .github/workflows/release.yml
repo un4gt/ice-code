@@ -1,0 +1,197 @@
+name: Release
+on:
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      channel: ${{ steps.release.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: release
+        run: python scripts/ci/release.py
+
+  test:
+    uses: ./.github/workflows/ci.yml
+    needs: version
+
+  web:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      # The two Ice patches apply to this exact web source revision.
+      - uses: actions/checkout@v4
+        with:
+          repository: pingdotgg/t3code
+          ref: 024dba275d9e5ade1b29a0a240c5f8661cdbdb51
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: ice-source
+          persist-credentials: false
+      - run: |
+          git apply ice-source/scripts/patches/t3code-terminal-focus.patch
+          git apply ice-source/scripts/patches/t3code-follow-up.patch
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          # Web's license generator also reads Server and Desktop dependency metadata.
+          install-args: --frozen-lockfile --filter @t3tools/monorepo --filter @t3tools/web... --filter t3... --filter @t3tools/desktop... --filter ./scripts...
+      - run: |
+          vp run --filter @t3tools/web build
+          node ice-source/scripts/sync-web-icons.mjs apps/web/dist
+          test -s apps/web/dist/index.html
+          tar -C apps/web/dist -czf web.tar.gz .
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
+          VITE_RELEASE_CHANNEL: ${{ needs.version.outputs.channel }}
+          T3CODE_WEB_SOURCEMAP: '0'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: web.tar.gz
+          if-no-files-found: error
+
+  native:
+    needs: [version, web]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/rust
+      - uses: ./.github/actions/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: web
+      - run: |
+          python scripts/ci/release.py --prepare "$VERSION"
+          mkdir -p apps/web/dist
+          tar -C apps/web/dist -xzf web.tar.gz
+      - name: Build CLI and Server with cargo-dist
+        run: |
+          dist build --tag "$TAG" --artifacts=local --target "$TARGET" --output-format=json > local.json
+          mkdir upload
+          dist print-upload-files-from-manifest --manifest local.json > local-files.txt
+          while IFS= read -r path; do cp -- "${path%$'\r'}" upload/; done < local-files.txt
+          cp local.json "upload/$TARGET-dist-manifest.json"
+          python scripts/ci/smoke.py upload "$TARGET" "$VERSION"
+        env:
+          ICE_WEB_DIST: ${{ github.workspace }}/apps/web/dist
+          GH_TOKEN: ${{ github.token }}
+      - name: Build Desktop
+        run: |
+          cargo build --locked --profile desktop-release --target "$TARGET" --package ice-desktop
+          exe="target/$TARGET/desktop-release/ice-desktop"
+          if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
+          "$exe" --version | tr -d '\r' | grep -Fx "ice-desktop $VERSION"
+        env:
+          ICE_RELEASE_REPOSITORY: ${{ github.repository }}
+      - name: Package Windows Desktop
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = "target/$env:TARGET/desktop-release/ice-desktop.exe"
+          Copy-Item -LiteralPath $exe -Destination "upload/ice-desktop-$env:TARGET.exe"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $files = & $vswhere -latest -products '*' -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll'
+          $dll = $files | Get-Item | Sort-Object { $_.VersionInfo.FileVersionRaw } -Descending | Select-Object -First 1
+          if (!$dll) { throw 'Missing x64 Visual C++ runtime' }
+          Compress-Archive -LiteralPath $exe, $dll.FullName, 'LICENSE.t3code' -DestinationPath "upload/ice-desktop-$env:TARGET.zip"
+      - name: Package Linux Desktop
+        if: runner.os == 'Linux'
+        run: |
+          cp "target/$TARGET/desktop-release/ice-desktop" "upload/ice-desktop-$TARGET"
+          tar -czf "upload/ice-desktop-$TARGET.tar.gz" LICENSE.t3code -C "target/$TARGET/desktop-release" ice-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: upload/
+          if-no-files-found: error
+          compression-level: 0
+
+  installers:
+    needs: [version, native]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: target/distrib
+          merge-multiple: true
+      - name: Generate installers with both platforms' checksums
+        run: |
+          python scripts/ci/release.py --prepare "$VERSION"
+          dist build --tag "$TAG" --artifacts=global --output-format=json > target/distrib/global-dist-manifest.json.tmp
+          mv target/distrib/global-dist-manifest.json{.tmp,}
+          dist manifest --tag "$TAG" --artifacts=all --no-local-paths --output-format=json > dist-manifest.json
+          mkdir release
+          python scripts/ci/collect.py dist-manifest.json target/distrib release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [version, test, installers]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Publish complete release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
+        run: |
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then echo "$TAG is already published"; exit 0; fi
+          else
+            args=(--draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes)
+            if [[ "$CHANNEL" == nightly ]]; then args+=(--prerelease); else args+=(--verify-tag); fi
+            gh release create "$TAG" "${args[@]}"
+          fi
+          gh release upload "$TAG" release/* --clobber
+          latest=false
+          if [[ "$CHANNEL" == stable ]]; then latest=true; fi
+          gh release edit "$TAG" --draft=false --latest="$latest"

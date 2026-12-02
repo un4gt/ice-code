@@ -16,6 +16,7 @@ use super::{EnvironmentChange, Message, Page, Settings, group, setting};
 use crate::app::{
     backend::Backend,
     style::{self, ButtonStyle, Colors},
+    updater::{self, Channel},
 };
 
 pub(super) fn view<'a>(
@@ -46,7 +47,7 @@ pub(super) fn view<'a>(
         ),
         Page::Maintenance => maintenance(settings, backend),
         Page::Labs => labs(settings),
-        Page::About => about(cs),
+        Page::About => about(settings, cs),
         Page::Licenses => group(
             "T3 Code",
             container(
@@ -367,15 +368,49 @@ fn labs(settings: &Settings) -> Element<'_, Message> {
     )
 }
 
-fn about(cs: Colors) -> Element<'static, Message> {
+fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
+    let updates = &settings.desktop_updates;
+    let action = updates.action().map(Message::DesktopUpdate);
     column![
         group(
             "App",
             setting(
                 "Version",
                 "Ice Code Desktop",
-                text(env!("CARGO_PKG_VERSION")).size(13).color(cs.muted),
+                text(updater::VERSION).size(13).color(cs.muted),
             ),
+        ),
+        group(
+            "Updates",
+            column![
+                setting(
+                    "Update track",
+                    "Choose which releases Ice Code Desktop checks for.",
+                    select(Some(updates.channel()), Message::UpdateChannel)
+                        .options([Channel::Nightly, Channel::Stable])
+                        .disabled(!updates.can_change_channel())
+                        .width(145)
+                        .size(SelectSize::Sm),
+                ),
+                separator(),
+                setting(
+                    "Desktop updates",
+                    updates.description(),
+                    row![
+                        updates.notes_url().map(|_| style::control(
+                            "Release notes",
+                            ButtonStyle::Quiet
+                        )
+                        .size(ButtonSize::Sm)
+                        .on_press(Message::OpenReleaseNotes)),
+                        style::control(updates.label(), ButtonStyle::Quiet)
+                            .size(ButtonSize::Sm)
+                            .disabled(action.is_none())
+                            .on_press_maybe(action),
+                    ]
+                    .spacing(6),
+                )
+            ],
         ),
         group(
             "Legal",

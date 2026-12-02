@@ -1,12 +1,16 @@
 use std::{io, net::IpAddr, path::PathBuf};
 
 use clap::Parser;
-use t3coder_server::launch::{DEFAULT_PORT, LaunchOptions, run};
+use t3coder_server::launch::{DEFAULT_PORT, LaunchOptions, run, standalone_web_dir};
 use url::Url;
 
 #[derive(Parser)]
 #[command(name = "ice-server", version, about = "Run the local ice code server.")]
 struct Options {
+    /// Update ice-server using the updater installed by the release installer.
+    #[arg(long, exclusive = true)]
+    update: bool,
+
     /// Loopback address to bind.
     #[arg(long, default_value = "127.0.0.1")]
     host: IpAddr,
@@ -20,8 +24,8 @@ struct Options {
     base_dir: Option<PathBuf>,
 
     /// Directory containing the built React frontend.
-    #[arg(long, default_value = "apps/web/dist")]
-    web_dir: PathBuf,
+    #[arg(long)]
+    web_dir: Option<PathBuf>,
 
     /// Loopback Vite origin serving the React app in development.
     #[arg(long, env = "VITE_DEV_SERVER_URL")]
@@ -33,11 +37,14 @@ struct Options {
 
 fn main() -> io::Result<()> {
     let options = Options::parse();
+    if options.update {
+        return t3coder_core::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    }
     run(LaunchOptions {
         host: Some(options.host),
         port: Some(options.port),
         base_dir: options.base_dir,
-        web_dir: Some(options.web_dir),
+        web_dir: options.web_dir.or_else(standalone_web_dir),
         dev_url: options.dev_url,
         cwd: options.cwd,
         ..LaunchOptions::default()

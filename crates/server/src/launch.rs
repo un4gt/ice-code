@@ -26,6 +26,13 @@ use crate::{ServerState, auth, orchestration::Orchestration, rpc, web_app};
 
 pub use t3coder_core::runtime::DEFAULT_PORT;
 
+/// The standalone server historically serves this path relative to its working directory.
+pub fn standalone_web_dir() -> Option<PathBuf> {
+    web_app::BUNDLED
+        .is_empty()
+        .then(|| PathBuf::from("apps/web/dist"))
+}
+
 #[derive(Default)]
 pub struct LaunchOptions {
     pub mode: RuntimeMode,
@@ -48,7 +55,8 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
     let binding = RuntimeBinding::resolve(options.mode, options.host, options.port)?;
 
     let dev_url = options.dev_url.map(validate_dev_url).transpose()?;
-    let web_dir = if dev_url.is_none() {
+    let web_dir = if dev_url.is_none() && (options.web_dir.is_some() || web_app::BUNDLED.is_empty())
+    {
         Some(resolve_web_dir(options.web_dir)?)
     } else {
         None

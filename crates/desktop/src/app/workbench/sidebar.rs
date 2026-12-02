@@ -12,6 +12,7 @@ use shadcn_iced::{
     icon::lucide,
     input::input,
     separator::{separator, vertical_separator},
+    tooltip::tooltip,
 };
 use t3coder_core::{
     environment::EnvironmentIdentity,
@@ -24,7 +25,7 @@ use crate::app::{
     brand, scrolling,
     settings::ProjectOrder,
     style::{self, ButtonStyle, Colors},
-    titlebar,
+    titlebar, updates,
 };
 
 mod dialog;
@@ -56,6 +57,7 @@ pub(in crate::app) enum Message {
     Thread(String),
     Settings,
     Usage,
+    Update(updates::Command),
     ClearProjectFilter,
     Menu(menu::Message),
     Dialog(dialog::Message),
@@ -74,6 +76,7 @@ pub(super) enum Action {
     Settings,
     ProjectSettings(String),
     Usage,
+    Update(updates::Command),
     ThreadMutation {
         thread_id: String,
         mutation: ThreadMutation,
@@ -88,6 +91,7 @@ pub(super) enum Action {
 }
 
 pub(super) struct View<'a> {
+    pub(super) updates: &'a updates::State,
     pub(super) width: f32,
     pub(super) workspace: &'a Workspace,
     pub(super) project: Option<&'a str>,
@@ -209,6 +213,7 @@ impl Sidebar {
                 self.dismiss();
                 return Action::Usage;
             }
+            Message::Update(command) => return Action::Update(command),
             Message::ClearProjectFilter => self.filter = None,
             Message::Menu(message) => return self.update_menu(message),
             Message::Dialog(dialog::Message::Close) => self.dialog = None,
@@ -415,11 +420,38 @@ impl Sidebar {
             quiet,
             Some(Message::Usage),
         );
+        let update: Option<Element<'a, Message>> = view.updates.enabled().then(|| {
+            let action = view.updates.action().map(Message::Update);
+            let trigger: Element<_> = if !self.collapsed
+                && let Some(label) = view.updates.sidebar_label()
+            {
+                style::control(label, quiet)
+                    .size(Size::Sm)
+                    .disabled(action.is_none())
+                    .on_press_maybe(action)
+                    .into()
+            } else {
+                let icon = match view.updates.action() {
+                    Some(updates::Command::Download) => lucide::DOWNLOAD,
+                    Some(updates::Command::Restart) => lucide::ROTATE_CW,
+                    _ => lucide::REFRESH_CW,
+                };
+                style::icon_control(icon, quiet, action).into()
+            };
+            tooltip(trigger, view.updates.description()).into()
+        });
         let body: Element<_> = if self.collapsed {
-            column![open, compose, Space::new().height(Fill), settings, usage,]
-                .padding([7, 8])
-                .spacing(4)
-                .into()
+            column![
+                open,
+                compose,
+                Space::new().height(Fill),
+                settings,
+                usage,
+                update
+            ]
+            .padding([7, 8])
+            .spacing(4)
+            .into()
         } else {
             let search = input("Search", &self.search)
                 .id(SEARCH)
@@ -446,7 +478,7 @@ impl Sidebar {
                 .padding([4, 8])
                 .spacing(3)
                 .align_y(Center);
-            let footer = row![settings, usage]
+            let footer = row![settings, usage, update]
                 .align_y(Center)
                 .spacing(4)
                 .padding([3, 6]);

@@ -1,0 +1,20 @@
+name: Set up Rust and sccache
+description: Install native build dependencies and cache Rust compilations in Actions
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang cmake nasm pkg-config libssl-dev libfontconfig1-dev libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev
+    - shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --component rustfmt,clippy
+        rustup default stable
+    - shell: bash
+      run: |
+        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+    - uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9

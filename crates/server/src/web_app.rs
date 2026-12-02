@@ -7,6 +7,15 @@ use crate::ServerState;
 
 mod brand;
 
+pub(super) static BUNDLED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+
+fn embedded(key: &str) -> Option<&'static [u8]> {
+    BUNDLED
+        .binary_search_by_key(&key, |(name, _)| *name)
+        .ok()
+        .map(|i| BUNDLED[i].1)
+}
+
 pub(super) async fn file(
     request: HttpRequest,
     path: web::Path<String>,
@@ -27,7 +36,7 @@ pub(super) async fn file(
         let mut response = HttpResponse::Ok()
             .content_type(content_type)
             .body(web::Bytes::from_static(bytes));
-        set_asset_headers(&mut response);
+        set_asset_headers(&mut response, false);
         return Ok(response);
     }
 
@@ -52,6 +61,23 @@ pub(super) async fn file(
             .insert_header((header::LOCATION, redirect.as_str()))
             .finish());
     }
+    if state.web_dir.is_none() && state.dev_url.is_none() {
+        let key = relative
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let (name, bytes) = if let Some(bytes) = embedded(&key) {
+            (key.as_str(), bytes)
+        } else if use_index && let Some(index) = embedded("index.html") {
+            ("index.html", index)
+        } else {
+            return Ok(HttpResponse::NotFound().finish());
+        };
+        let mut response = HttpResponse::Ok()
+            .content_type(mime_guess::from_path(name).first_or_octet_stream().as_ref())
+            .body(web::Bytes::from_static(bytes));
+        set_asset_headers(&mut response, name.ends_with(".html"));
+        return Ok(response);
+    }
     let file = web::block(move || {
         let Some(web_dir) = &state.web_dir else {
             return Ok(None);
@@ -74,17 +100,17 @@ pub(super) async fn file(
         .extension()
         .is_some_and(|extension| extension == "html");
     let mut response = file.into_response(&request);
-    set_asset_headers(&mut response);
+    set_asset_headers(&mut response, is_html);
+    Ok(response)
+}
+
+fn set_asset_headers(response: &mut HttpResponse, is_html: bool) {
     if is_html {
         response.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
             header::HeaderValue::from_static("frame-ancestors 'none'"),
         );
     }
-    Ok(response)
-}
-
-fn set_asset_headers(response: &mut HttpResponse) {
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,

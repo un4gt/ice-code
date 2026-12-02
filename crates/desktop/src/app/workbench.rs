@@ -425,6 +425,9 @@ impl Workbench {
                 ))))
             }
             Message::Sidebar(message) => match self.sidebar.update(message) {
+                sidebar::Action::Update(command) => {
+                    return Action::Settings(settings::Action::DesktopUpdate(command));
+                }
                 sidebar::Action::Settings => {
                     self.composer.close_picker();
                     settings.show(None);
@@ -1215,6 +1218,7 @@ impl Workbench {
             )
         } else {
             let sidebar_view = sidebar::View {
+                updates: &settings.desktop_updates,
                 width: sidebar_width,
                 workspace: &state.workspace,
                 project: project.map(|project| project.id.as_str()),

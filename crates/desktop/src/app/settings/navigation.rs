@@ -145,7 +145,15 @@ const ROWS: &[(Page, &[&str])] = &[
             "Configuration file",
         ],
     ),
-    (Page::About, &["Version", "Open source licenses"]),
+    (
+        Page::About,
+        &[
+            "Version",
+            "Update track",
+            "Desktop updates",
+            "Open source licenses",
+        ],
+    ),
 ];
 
 pub(super) fn search(query: &str) -> impl Iterator<Item = SearchResult> + use<> {

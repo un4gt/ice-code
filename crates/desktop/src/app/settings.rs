@@ -37,7 +37,8 @@ use super::{
     backend::Backend,
     scrolling,
     style::{self, Appearance, ButtonStyle, Colors},
-    usage,
+    updater::Channel,
+    updates, usage,
     windows::KeyPress,
     workbench::{self, SavedPanel},
 };
@@ -350,6 +351,9 @@ impl Page {
 
 #[derive(Clone, Debug)]
 pub(super) enum Message {
+    DesktopUpdate(updates::Command),
+    UpdateChannel(Channel),
+    OpenReleaseNotes,
     Page(Page),
     Search(String),
     RecordBinding(Option<&'static str>),
@@ -419,6 +423,8 @@ pub(super) enum Message {
 }
 
 pub(super) enum Action {
+    DesktopUpdate(updates::Command),
+    UpdateChannel(Channel),
     None,
     Task(Task<Message>),
     OpenThread(String),
@@ -485,6 +491,7 @@ impl EnvironmentChange {
 }
 
 pub(super) struct Settings {
+    pub desktop_updates: updates::State,
     pub preferences: Preferences,
     pub system_theme: iced::theme::Mode,
     pub favorite_models: Vec<ModelSelection>,
@@ -528,6 +535,8 @@ impl ProjectSettings {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct DeviceSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_channel: Option<Channel>,
     #[serde(flatten)]
     preferences: Preferences,
     favorite_models: Vec<ModelSelection>,
@@ -684,6 +693,7 @@ impl Settings {
         }
         let saved = device.unwrap_or(legacy.device);
         Self {
+            desktop_updates: updates::State::new(saved.update_channel),
             preferences: saved.preferences,
             system_theme: iced::theme::Mode::None,
             favorite_models: saved.favorite_models,
@@ -763,6 +773,30 @@ impl Settings {
 
     pub(super) fn update(&mut self, message: Message) -> Action {
         match message {
+            Message::DesktopUpdate(command) => Action::DesktopUpdate(command),
+            Message::UpdateChannel(channel) => {
+                if !self.desktop_updates.can_change_channel()
+                    || channel == self.desktop_updates.channel()
+                {
+                    return Action::None;
+                }
+                if let Err(error) = self.edit_device(|device| device.update_channel = Some(channel))
+                {
+                    self.set_error(format!(
+                        "Could not save the desktop update channel: {error}"
+                    ));
+                    return Action::None;
+                }
+                Action::UpdateChannel(channel)
+            }
+            Message::OpenReleaseNotes => {
+                if let Some(url) = self.desktop_updates.notes_url()
+                    && let Err(error) = open::that_detached(url)
+                {
+                    self.set_error(format!("Could not open the release notes: {error}"));
+                }
+                Action::None
+            }
             Message::Dismiss => self.dismiss(),
             Message::Close => {
                 self.open = false;
@@ -1041,6 +1075,7 @@ impl Settings {
 
     fn edit_device(&mut self, edit: impl FnOnce(&mut DeviceSettings)) -> io::Result<()> {
         let initial = DeviceSettings {
+            update_channel: Some(self.desktop_updates.channel()),
             preferences: self.preferences,
             favorite_models: self.favorite_models.clone(),
             title_model: self.title_model.clone(),
@@ -1637,6 +1672,20 @@ mod tests {
                 assert_eq!(default.resolve(false, alternate), Queue);
             }
         }
+    }
+
+    #[test]
+    fn update_channel_survives_saving_other_desktop_preferences() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = directory.path().join("config.toml");
+        std::fs::write(&config, "[desktop]\nupdate_channel = \"stable\"\n")?;
+        let mut settings = Settings::load_for_test(directory.path());
+        assert_eq!(settings.desktop_updates.channel(), Channel::Stable);
+        settings.update(Message::ChatFontSize(16));
+        let settings = Settings::load_for_test(directory.path());
+        assert_eq!(settings.desktop_updates.channel(), Channel::Stable);
+        assert_eq!(settings.preferences.typography.chat_size, 16);
+        Ok(())
     }
 
     #[test]
