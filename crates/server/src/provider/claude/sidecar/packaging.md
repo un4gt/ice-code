@@ -1,33 +1,15 @@
-# Claude sidecar 发行和接线
+# Windows 便携包与可选 Claude sidecar
 
-在目标平台上将 `sidecar.mjs`、`sdk.mjs`、`input.mjs`、`package.json` 和 `package-lock.json` 放进安装资源目录，再从该目录执行 `npm ci --omit=dev --omit=optional --ignore-scripts`。安装时保留 `node_modules` 的目录结构。SDK 固定为 `0.3.321`。目标 server 从运行环境查找 Claude CLI，并把实际入口交给 SDK。
-
-Windows 桌面程序使用仓库的发行 profile 构建。
+Windows x64 便携包包含 Ice Desktop、CLI、Server、Web 静态文件、VC++ 运行库和许可文件。在仓库根目录准备好 release 二进制与 `apps/web/dist` 后，用 PowerShell 7 运行打包脚本。脚本按当天日期在 `target/dist` 新建 ZIP，同名旧包会在新包写完后替换。
 
 ```powershell
-cargo build --profile desktop-release -p ice-desktop
+cargo build --locked --release --workspace --bins
+./scripts/package-windows.ps1
 ```
 
-将 `target/desktop-release/ice-desktop.exe` 与下面的资源一起打包。Node 和 SDK 随包提供，Claude CLI 取自目标环境已有的安装。
+## 在目标环境启用 Claude
 
-Windows 发行目录示例
-
-```text
-ice-desktop.exe
-resources/
-  claude/
-    node.exe
-    sidecar.mjs
-    sdk.mjs
-    input.mjs
-    package.json
-    package-lock.json
-    node_modules/
-      @anthropic-ai/
-        claude-agent-sdk/
-```
-
-同一布局适用于 `ice-server`。Unix 的 Node 文件名为 `node`。如果发行包从 PATH 使用 Node，运行环境须已有 Node ≥ 18.14。工作树调试构建也可在源码的 sidecar 目录安装依赖后直接使用该目录。
+Claude 的运行依赖按需单独配置。准备本机 Claude CLI 和 Node ≥ 18.14，将本目录的 `sidecar.mjs`、`sdk.mjs`、`input.mjs`、`package.json`、`package-lock.json` 放在便携包之外的目录中，在该目录执行 `npm ci --omit=dev --omit=optional --ignore-scripts`，再将 Claude 实例的 `sidecar_path` 指向其中的 `sidecar.mjs`。SDK 版本由锁文件确定。
 
 适配器的 `Config` 包含可选字段 `node_path`、`sidecar_path` 和 `claude_path`。后者接受原生 CLI 或 Node 脚本入口。相对覆盖路径以 Ice 进程的启动目录解析。探测和运行使用同一个选定 CLI。Claude 使用进程继承的认证和会话存储环境，例如已有的 `CLAUDE_CONFIG_DIR`。探测仅检查本地认证配置和 SDK 初始化目录，在线可用性由推理请求验证。
 
