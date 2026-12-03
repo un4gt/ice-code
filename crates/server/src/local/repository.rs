@@ -327,6 +327,8 @@ fn compare(path: &Path, refs: &str, untracked: &[&[u8]]) -> io::Result<Compariso
     }
     let diff = command
         .args([
+            "-c",
+            "diff.autoRefreshIndex=false",
             "diff",
             "--no-ext-diff",
             "--no-textconv",

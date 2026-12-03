@@ -134,6 +134,18 @@ async fn thread_switch_and_checkout_edits_keep_panels_and_selected_patch_in_sync
     let events = super::super::super::checkout_watch::changes(&other);
     iced::futures::pin_mut!(events);
     events.next().await.ok_or("watcher stopped")?;
+    // Reading Changes in an idle linked worktree must not start another read on the old 8s cadence.
+    WorkspaceFiles(other.clone()).repository()?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(9), events.next())
+            .await
+            .is_err(),
+        "idle checkout requested another Git refresh"
+    );
+    git(&["branch", "from-main", "main"])?;
+    tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await?
+        .ok_or("missed shared ref change")?;
     fs::write(other.join("sample"), "external edit\n")?;
     fs::write(other.join("another"), "new file\n")?;
     tokio::time::timeout(Duration::from_secs(5), events.next())
