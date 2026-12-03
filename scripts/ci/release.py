@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tomllib
 from datetime import datetime, timezone
 
@@ -30,6 +31,40 @@ def nightly_tag():
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError("Invalid commit SHA")
     return f"nightly-{sha[:12]}"
+
+
+def release_source():
+    repo = os.environ["GITHUB_REPOSITORY"]
+
+    def api(path):
+        return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}"]))
+
+    run_id = os.environ.get("NATIVE_RUN")
+    if run_id:
+        if not run_id.isdecimal():
+            raise ValueError("Invalid source run")
+        run = api(f"actions/runs/{run_id}")
+        sha = run["head_sha"]
+        tag = f"nightly-{sha[:12]}"
+        if (run["path"] != ".github/workflows/release.yml" or run["event"] not in
+                {"push", "workflow_dispatch", "schedule"} or run["head_repository"]["full_name"] != repo
+                or api(f"git/ref/tags/{tag}")["object"]["sha"] != sha):
+            raise ValueError("Expected a Release workflow for the tagged commit in this repository")
+        jobs = api(f"actions/runs/{run_id}/jobs?per_page=100")["jobs"]
+        passed = {job["name"] for job in jobs if job["conclusion"] == "success"}
+        for os_name, target in [("ubuntu-24.04", "x86_64-unknown-linux-gnu"),
+                                ("windows-2022", "x86_64-pc-windows-msvc")]:
+            if {f"test / test ({os_name})", f"native ({os_name}, {target})"} - passed:
+                raise ValueError("Source run did not pass both native builds and test suites")
+        version = os.environ["NATIVE_VERSION"]
+        if "-nightly." not in version:
+            raise ValueError("Only nightly artifacts can be resumed")
+        return version, tag, sha, ""
+    version = release_version()
+    sha = os.environ["GITHUB_SHA"]
+    runs = api(f"actions/workflows/ci.yml/runs?event=push&head_sha={sha}&per_page=1")["workflow_runs"]
+    ci_run = runs[0]["id"] if runs and runs[0]["conclusion"] in {None, "success"} else ""
+    return version, nightly_tag() if "-nightly." in version else f"v{version}", sha, ci_run
 
 
 def prepare(version, repository):
@@ -92,10 +127,9 @@ if __name__ == "__main__":
             github["artifact_download_path"] = f"{base}/{tag}"
         args.set_download_tag.write_text(json.dumps(manifest), encoding="utf8")
     else:
-        version = release_version()
+        version, tag, sha, ci_run = release_source()
         if not re.fullmatch(VERSION, version):
             raise ValueError("Invalid release version")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
-            tag = nightly_tag() if "-nightly." in version else f"v{version}"
-            print(f"version={version}", f"tag={tag}",
+            print(f"version={version}", f"tag={tag}", f"sha={sha}", f"ci_run={ci_run}",
                   f"channel={'nightly' if '-nightly.' in version else 'stable'}", sep="\n", file=out)

@@ -11,10 +11,10 @@ runs:
         echo "version=$version" >> "$GITHUB_OUTPUT"
         if [[ "$RUNNER_OS" == Windows ]]; then
           file=cargo-dist-installer.ps1
-          sha=a3435e9944f1a1297add11c6a8ac1f543c14a5ea88879ee05b24ff8218d46d87
+          sha=cf7bb872ed5cd90d0c60c45ca2549a80b8fd6b1c225dfb8310cdc286949c8f06
         else
           file=cargo-dist-installer.sh
-          sha=b657cf8c04a8b7bc28f39d220f7e6dd11bbd2bdb072c552262bd9ccf597261b5
+          sha=b3244eb61c8ceee5a84516c9979aeec6e628e8c92853d6bd1f62e8cc09e4a863
         fi
         cd "$RUNNER_TEMP"
         curl --fail --location --retry 3 -o "$file" "https://github.com/axodotdev/cargo-dist/releases/download/v$version/$file"

@@ -2,7 +2,7 @@
 members = ["cargo:.", "dist:packaging/desktop"]
 
 [dist]
-cargo-dist-version = "0.32.0"
+cargo-dist-version = "0.30.4"
 targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 installers = ["shell", "powershell"]
 install-updater = true
