@@ -105,10 +105,16 @@ impl Composer {
         if active.is_some() && !has_content {
             return stop_button().into();
         }
-        let enabled =
-            has_content && picker.is_some() && permissions_ok && !draft.choosing && !draft.sending;
+        let enabled = has_content
+            && picker.is_some()
+            && permissions_ok
+            && !draft.choosing
+            && !draft.sending
+            && draft.pending.is_none();
         let shortcut = preferences.send_shortcut;
-        let (kind, label) = if draft.sending {
+        let (kind, label) = if draft.pending.is_some() {
+            (PrimaryAction::Send, "Starting…".into())
+        } else if draft.sending {
             (PrimaryAction::Sending, "Submitting message".into())
         } else if let Some(run) = active {
             let model = picker.and_then(|p| draft.selection.request(p));

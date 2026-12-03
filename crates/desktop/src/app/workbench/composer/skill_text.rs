@@ -203,6 +203,32 @@ impl DraftText {
         self.expand_files(&self.content.text(), Position { line: 0, column: 0 })
     }
 
+    pub(super) fn restore(&mut self, original: Self) {
+        if self.text().is_empty() {
+            *self = original;
+            return;
+        }
+        let prefix = original.text();
+        if prefix.is_empty() {
+            return;
+        }
+        let mut cursor = self.cursor();
+        self.move_to(Cursor {
+            position: Position { line: 0, column: 0 },
+            selection: None,
+        });
+        self.perform_edit_or_motion(Action::Edit(Edit::Paste(format!("{prefix}\n").into())));
+        let added_lines = self.cursor().position.line;
+        for mark in original.marks {
+            self.add_mark(mark);
+        }
+        cursor.position.line += added_lines;
+        if let Some(anchor) = &mut cursor.selection {
+            anchor.line += added_lines;
+        }
+        self.move_to(cursor);
+    }
+
     pub(super) fn append_file(&mut self, path: String) {
         let line = self.line_count().saturating_sub(1);
         let (column, needs_space) = self

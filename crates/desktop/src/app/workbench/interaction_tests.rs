@@ -152,7 +152,10 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
     let mut frame = |thread: &Thread| {
         ui.prepare(
             transcript.view(
-                Some(thread),
+                transcript::Conversation {
+                    thread: Some(thread),
+                    pending: None,
+                },
                 None,
                 Appearance::Light.colors(),
                 Default::default(),
@@ -270,7 +273,10 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
     let transcript = transcript::Transcript::default();
     let view = || {
         transcript.view(
-            Some(thread),
+            transcript::Conversation {
+                thread: Some(thread),
+                pending: None,
+            },
             Some(&session),
             Appearance::Light.colors(),
             Default::default(),
@@ -1244,7 +1250,10 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
     let transcript = transcript::Transcript::default();
     let view = || {
         transcript.view(
-            Some(thread),
+            transcript::Conversation {
+                thread: Some(thread),
+                pending: None,
+            },
             None,
             Appearance::Light.colors(),
             Default::default(),
@@ -1411,7 +1420,10 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
     let _ = transcript.sync(Some(thread), None);
     let view = |width| {
         transcript.view(
-            Some(thread),
+            transcript::Conversation {
+                thread: Some(thread),
+                pending: None,
+            },
             None,
             Appearance::Light.colors(),
             Default::default(),

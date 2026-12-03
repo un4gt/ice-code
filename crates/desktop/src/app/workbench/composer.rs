@@ -4,9 +4,11 @@ use std::{
 };
 
 use iced::{Task, widget::text_editor};
-use t3coder_core::orchestration::{ModelSelection, Run, Thread};
+use t3coder_core::orchestration::{ModelSelection, Run, Thread, Workspace, timestamp};
 use t3coder_core::provider::DispatchMode;
-use t3coder_server::local::{MAX_ATTACHMENTS, MessageTarget, ProviderCatalogs, Session};
+use t3coder_server::local::{
+    MAX_ATTACHMENTS, MessageTarget, OutgoingMessage, ProviderCatalogs, Session,
+};
 use uuid::Uuid;
 
 use crate::app::{backend, settings::FollowUpBehavior, windows::Shortcut};
@@ -18,6 +20,8 @@ mod file_mention;
 mod model_picker;
 mod preedit;
 pub(super) mod primary_action;
+#[cfg(test)]
+mod send_tests;
 mod skill_text;
 mod suggestions;
 pub(super) use model_picker::Defaults;
@@ -70,6 +74,7 @@ pub(in crate::app) enum Message {
 pub(super) enum Action {
     None,
     Task(Task<Message>),
+    Submitting(String, Task<Message>),
     Sent(String),
     SideChat(String),
     Preview(super::gallery::Selection),
@@ -158,8 +163,19 @@ struct Draft {
     choosing: bool,
     selection: model_picker::Selection,
     sending: bool,
+    pending: Option<PendingMessage>,
     stopping: Option<Uuid>,
     error: Option<String>,
+}
+
+pub(super) struct PendingMessage {
+    pub(super) thread: String,
+    pub(super) id: String,
+    pub(super) prompt: String,
+    pub(super) time: String,
+    pub(super) files: Vec<DraftFile>,
+    original: skill_text::DraftText,
+    confirmed: bool,
 }
 
 fn compact_command(prompt: &str) -> bool {
@@ -241,6 +257,18 @@ impl Composer {
     }
 
     pub(super) fn select(&mut self, project: Option<&str>, thread: Option<&str>) {
+        // A newly created thread can appear in the sidebar before its send task returns.
+        let thread = thread.filter(|id| {
+            !project.is_some_and(|project| {
+                self.drafts
+                    .get(&Target {
+                        project: project.into(),
+                        thread: None,
+                    })
+                    .and_then(|draft| draft.pending.as_ref())
+                    .is_some_and(|pending| pending.thread == *id)
+            })
+        });
         if self
             .active
             .as_ref()
@@ -325,6 +353,10 @@ impl Composer {
             .thread
             .as_deref()
             .or(self.current().id.as_deref())
+    }
+
+    pub(super) fn pending(&self) -> Option<&PendingMessage> {
+        self.current().pending.as_ref()
     }
 
     pub(super) fn close_picker(&mut self) {
@@ -589,19 +621,33 @@ impl Composer {
             return Action::None;
         };
         draft.sending = false;
+        let confirmed = draft.pending.as_ref().filter(|pending| pending.confirmed);
         let thread = match result {
             Ok(thread) => thread,
+            Err(_) if let Some(pending) = confirmed => pending.thread.clone(),
             Err(error) => {
+                if let Some(mut pending) = draft.pending.take() {
+                    draft.text.restore(pending.original);
+                    pending.files.append(&mut draft.files);
+                    draft.files = pending.files;
+                }
                 draft.error = Some(error);
                 return Action::None;
             }
         };
-        draft.files.clear();
+        if let Some(pending) = &mut draft.pending {
+            pending.thread.clone_from(&thread);
+            if pending.confirmed {
+                draft.pending = None;
+            }
+        } else {
+            draft.files.clear();
+            if draft.text.prompt().trim() == prompt {
+                draft.text = Default::default();
+            }
+        }
         draft.fresh_context = false;
         draft.command_notice = None;
-        if draft.text.prompt().trim() == prompt {
-            draft.text = Default::default();
-        }
         let active = self.active.as_ref() == Some(&target);
         if target.thread.is_none() {
             let new_target = Target {
@@ -630,7 +676,11 @@ impl Composer {
             return Action::None;
         };
         let prompt = draft.text.prompt().trim().to_owned();
-        if draft.sending || draft.choosing || (prompt.is_empty() && draft.files.is_empty()) {
+        if draft.sending
+            || draft.pending.is_some()
+            || draft.choosing
+            || (prompt.is_empty() && draft.files.is_empty())
+        {
             return Action::None;
         }
         if draft.files.is_empty() {
@@ -744,7 +794,6 @@ impl Composer {
             thread_id: target.thread.clone(),
             draft_id: draft.id.clone(),
         };
-        let text = prompt.clone();
         let files = draft.files.clone();
         let active = active_run(context.thread);
         let dispatch = active.map_or(DispatchMode::StartImmediately, |run| {
@@ -757,6 +806,24 @@ impl Composer {
             }
         });
         let fresh_context = draft.fresh_context;
+        let message = OutgoingMessage::new(prompt.clone(), options);
+        let pending_thread = if matches!(dispatch, DispatchMode::StartImmediately) {
+            target.thread.as_ref().or(draft.id.as_ref()).cloned()
+        } else {
+            None
+        };
+        if let Some(thread) = &pending_thread {
+            draft.pending = Some(PendingMessage {
+                thread: thread.clone(),
+                id: message.id.to_string(),
+                prompt: prompt.clone(),
+                time: timestamp(),
+                files: std::mem::take(&mut draft.files),
+                original: std::mem::take(&mut draft.text),
+                confirmed: false,
+            });
+            self.suggestions = None;
+        }
         let send = match context.service {
             Service::Local(session)
                 if (active.is_some() || fresh_context)
@@ -766,15 +833,7 @@ impl Composer {
                 Task::future(async move {
                     let paths = files.iter().map(|file| file.path().to_owned()).collect();
                     let result = session
-                        .send_follow_up_with_context(
-                            thread_id,
-                            model,
-                            text,
-                            options,
-                            paths,
-                            dispatch,
-                            fresh_context,
-                        )
+                        .dispatch_message(thread_id, model, message, paths, dispatch, fresh_context)
                         .await;
                     drop(files);
                     result.map_err(|e| e.to_string())
@@ -784,26 +843,33 @@ impl Composer {
                 let session = session.clone();
                 Task::future(backend::blocking(move || {
                     let paths = files.iter().map(|file| file.path().to_owned()).collect();
-                    session.send_with_attachments(request, model, text, options, title_model, paths)
+                    session.send_message(request, model, message, title_model, paths)
                 }))
             }
             Service::Remote(remote) => {
                 let remote = remote.clone();
-                let selection =
-                    t3coder_core::provider::catalog_model_config(picker.catalogs, &model, &options);
+                let selection = t3coder_core::provider::catalog_model_config(
+                    picker.catalogs,
+                    &model,
+                    &message.options,
+                );
                 Task::future(async move {
                     remote
-                        .send(request, selection, text, options, dispatch, fresh_context)
+                        .send(request, selection, message, dispatch, fresh_context)
                         .await
                         .map_err(|e| e.to_string())
                 })
             }
         };
-        Action::Task(send.map(move |result| Message::Sent {
+        let task = send.map(move |result| Message::Sent {
             target: target.clone(),
             prompt: prompt.clone(),
             result,
-        }))
+        });
+        match pending_thread {
+            Some(thread) => Action::Submitting(thread, task),
+            None => Action::Task(task),
+        }
     }
 
     fn stop(&mut self, context: Context<'_>) -> Action {
@@ -845,7 +911,26 @@ impl Composer {
         }))
     }
 
-    pub(super) fn sync(&mut self, thread: Option<&Thread>) {
+    pub(super) fn sync(&mut self, thread: Option<&Thread>, workspace: &Workspace) {
+        for draft in self.drafts.values_mut() {
+            if let Some(pending) = &mut draft.pending
+                && workspace
+                    .threads
+                    .get(&pending.thread)
+                    .is_some_and(|thread| {
+                        thread
+                            .runs
+                            .iter()
+                            .rev()
+                            .any(|run| run.message_id == pending.id)
+                    })
+            {
+                pending.confirmed = true;
+                if !draft.sending {
+                    draft.pending = None;
+                }
+            }
+        }
         self.approvals.sync(thread);
         self.questions.sync(thread);
         if let Some(draft) = self

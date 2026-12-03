@@ -3,10 +3,9 @@ use iced::futures::{SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::io;
 use t3coder_core::orchestration::{
-    Activity, ActivityKind, Attachment, QueuedRun, RunItem, SteeredMessage, Thread, TurnOptions,
-    Workspace,
+    Activity, ActivityKind, Attachment, QueuedRun, RunItem, SteeredMessage, Thread, Workspace,
 };
-use t3coder_server::local::MessageTarget;
+use t3coder_server::local::{MessageTarget, OutgoingMessage};
 use uuid::Uuid;
 
 pub(super) fn shell(value: &Value) -> io::Result<Workspace> {
@@ -255,12 +254,12 @@ impl Remote {
         &self,
         target: MessageTarget,
         selection: Value,
-        text: String,
-        options: TurnOptions,
+        outgoing: OutgoingMessage,
         dispatch: t3coder_core::provider::DispatchMode,
         fresh_context: bool,
     ) -> io::Result<String> {
-        let mut message = json!({"messageId":Uuid::new_v4(),"text":text,"attachments":[]});
+        let OutgoingMessage { id, text, options } = outgoing;
+        let mut message = json!({"messageId":id,"text":text,"attachments":[]});
         let command = Uuid::new_v4();
         if let Some(id) = target.thread_id {
             message["type"] = json!("message.dispatch");
