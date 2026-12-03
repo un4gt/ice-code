@@ -1,0 +1,105 @@
+use std::cell::Cell;
+
+use ::windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{InvalidateRect, ValidateRect},
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            GetClientRect, IsIconic, IsZoomed, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+            SW_RESTORE, ShowWindow, WM_NCDESTROY, WM_PAINT, WM_SIZE,
+        },
+    },
+};
+use iced::{Task, window};
+
+use crate::app::accessibility;
+
+// Only the main HWND installs this subclass. Its callbacks run on its owner thread.
+thread_local! {
+    static LAST_VISIBLE: Cell<Option<(u32, i32, i32)>> = const { Cell::new(None) };
+    static MINIMIZED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn install<M: Send + 'static>(id: window::Id, sender: accessibility::Sender) -> Task<M> {
+    with_hwnd(id, move |hwnd| {
+        // The runtime owns this hidden window and runs this callback on its UI thread.
+        unsafe {
+            let mut rect = RECT::default();
+            let kind = if IsZoomed(hwnd).as_bool() {
+                SIZE_MAXIMIZED
+            } else {
+                SIZE_RESTORED
+            };
+            LAST_VISIBLE.set(
+                GetClientRect(hwnd, &mut rect)
+                    .ok()
+                    .map(|()| (kind, rect.right, rect.bottom)),
+            );
+            MINIMIZED.set(false);
+            if !SetWindowSubclass(hwnd, Some(window_proc), 0, 0).as_bool() {
+                eprintln!("Could not install the main window resize handler");
+            }
+        }
+        accessibility::install(hwnd, sender);
+    })
+}
+
+pub(super) fn restore<M: Send + 'static>(id: window::Id) -> Task<M> {
+    with_hwnd(id, |hwnd| unsafe {
+        // Let Windows restore the saved placement exactly once, including maximized windows.
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    })
+}
+
+fn with_hwnd<M: Send + 'static>(id: window::Id, f: impl FnOnce(HWND) + Send + 'static) -> Task<M> {
+    window::run(id, move |win| {
+        if let Ok(handle) = win.window_handle()
+            && let window::raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw()
+        {
+            f(HWND(raw.hwnd.get() as _));
+        }
+    })
+    .discard()
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass_id: usize,
+    _: usize,
+) -> LRESULT {
+    match message {
+        WM_SIZE if wparam.0 == SIZE_MINIMIZED as usize => {
+            // Keep Iced's last drawable surface while Windows displays its thumbnail.
+            MINIMIZED.set(true);
+            return LRESULT(0);
+        }
+        WM_PAINT if MINIMIZED.get() => {
+            // A hidden window can still receive redraw requests from the workbench.
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            return LRESULT(0);
+        }
+        WM_SIZE => {
+            let width = i32::from(lparam.0 as u16);
+            let height = i32::from((lparam.0 >> 16) as u16);
+            let visible = Some((wparam.0 as u32, width, height));
+            let previous = LAST_VISIBLE.replace(visible);
+            if MINIMIZED.replace(false) && previous == visible {
+                // Reconfiguring the same swap chain can expose a black frame to DWM.
+                // Repaint any content that changed while minimized on the existing surface.
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                return LRESULT(0);
+            }
+        }
+        WM_NCDESTROY => {
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(window_proc), subclass_id) };
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}

@@ -12,6 +12,9 @@ use super::{
     workbench::Surface,
 };
 
+#[cfg(windows)]
+mod native;
+
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     CloseRequested(window::Id),
@@ -86,7 +89,7 @@ impl Windows {
                 resize.chain(window::set_mode(id, window::Mode::Windowed))
             });
             #[cfg(windows)]
-            let show = super::accessibility::install(id, sender.clone()).chain(show);
+            let show = native::install(id, sender.clone()).chain(show);
             show
         });
         (
@@ -113,7 +116,11 @@ impl Windows {
     }
 
     pub(super) fn focus_main(&self) -> Task<Message> {
-        window::minimize(self.main, false).chain(window::gain_focus(self.main))
+        #[cfg(windows)]
+        let restore = native::restore(self.main);
+        #[cfg(not(windows))]
+        let restore = window::minimize(self.main, false);
+        restore.chain(window::gain_focus(self.main))
     }
 
     pub(super) fn update(
