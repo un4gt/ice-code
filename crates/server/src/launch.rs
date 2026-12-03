@@ -1,7 +1,8 @@
 use std::{
     env, fs, io,
-    net::{IpAddr, TcpListener},
+    net::{IpAddr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
+    sync::Arc,
     task::Poll,
 };
 
@@ -28,14 +29,14 @@ pub use t3coder_core::runtime::DEFAULT_PORT;
 
 /// The standalone server historically serves this path relative to its working directory.
 pub fn standalone_web_dir() -> Option<PathBuf> {
-    web_app::BUNDLED
-        .is_empty()
+    (web_app::BUNDLED.is_empty() && Path::new("apps/web/dist/index.html").is_file())
         .then(|| PathBuf::from("apps/web/dist"))
 }
 
 #[derive(Default)]
 pub struct LaunchOptions {
     pub mode: RuntimeMode,
+    pub parent_stdin: bool,
     pub host: Option<IpAddr>,
     pub port: Option<u16>,
     pub base_dir: Option<PathBuf>,
@@ -55,8 +56,7 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
     let binding = RuntimeBinding::resolve(options.mode, options.host, options.port)?;
 
     let dev_url = options.dev_url.map(validate_dev_url).transpose()?;
-    let web_dir = if dev_url.is_none() && (options.web_dir.is_some() || web_app::BUNDLED.is_empty())
-    {
+    let web_dir = if dev_url.is_none() && options.web_dir.is_some() {
         Some(resolve_web_dir(options.web_dir)?)
     } else {
         None
@@ -78,6 +78,70 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
     if let Some(error) = &orchestration.configuration_error {
         eprintln!("{error}");
     }
+    let startup_credential = Uuid::new_v4();
+    let auth = auth::BrowserAuth::open(&state_dir, address.port(), Some(startup_credential))?;
+    let state = state_for(
+        address,
+        orchestration.clone(),
+        auth,
+        &state_dir,
+        cwd,
+        options.log_websocket_events,
+    )?;
+    let state = web::Data::new(ServerState {
+        web_dir,
+        dev_url: dev_url.clone(),
+        ..state
+    });
+    let mut server = HttpServer::new(move || {
+        App::new()
+            .app_data(state.clone())
+            .app_data(web::JsonConfig::default().limit(4096))
+            .wrap(middleware::Compress::default())
+            .wrap(middleware::from_fn(check_origin))
+            .configure(routes)
+    })
+    .listen(listener)?
+    .run();
+    // Actix starts the accept loop and installs its signal handlers on the first poll.
+    if let Poll::Ready(result) = futures_util::poll!(&mut server) {
+        return result;
+    }
+    orchestration.probe();
+    let browser_origin = dev_url.as_ref().map_or_else(
+        || format!("http://{address}"),
+        |url| url.origin().ascii_serialization(),
+    );
+    let pairing_url = format!("{browser_origin}/pair#token={startup_credential}");
+    println!("ice code listening on http://{address}");
+    println!("pairingUrl: {pairing_url}");
+    if options.open_browser
+        && let Err(error) = open_browser(&pairing_url)
+    {
+        eprintln!("Could not open the browser. Open the pairingUrl above: {error}");
+    }
+    if options.parent_stdin {
+        let handle = server.handle();
+        std::thread::Builder::new()
+            .name("ice-parent-stdin".into())
+            .spawn(move || {
+                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                actix_web::rt::System::new().block_on(handle.stop(true));
+            })?;
+    }
+    let result = server.await;
+    orchestration.shutdown().await;
+    result
+}
+
+pub(crate) fn state_for(
+    address: SocketAddr,
+    orchestration: Arc<Orchestration>,
+    auth: Arc<auth::BrowserAuth>,
+    state_dir: &Path,
+    cwd: PathBuf,
+    log_websocket_events: bool,
+) -> io::Result<ServerState> {
     let identity = orchestration.environment();
     let environment = json!({
         "environmentId": identity.id.to_string(),
@@ -87,8 +151,6 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
         "orchestrationProtocolVersion": 2,
         "capabilities": { "repositoryIdentity": false, "connectionProbe": true, "freshContext": true, "sideChats": true, "providerWorkspaceSnapshotsOnDemand": true }
     });
-    let startup_credential = Uuid::new_v4();
-    let auth = auth::BrowserAuth::new(address.port(), startup_credential);
     let project_name = cwd
         .file_name()
         .and_then(|name| name.to_str())
@@ -110,7 +172,7 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
         "availableEditors": [],
         "shellResumeCompletionMarker": true,
         "observability": {
-            "logsDirectoryPath": logs_dir.to_string_lossy(),
+            "logsDirectoryPath": state_dir.join("logs").to_string_lossy(),
             "localTracingEnabled": false,
             "otlpTracesEnabled": false,
             "otlpMetricsEnabled": false,
@@ -127,81 +189,55 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
             "environment": environment, "at": now
         }}),
     ];
-    let state = web::Data::new(ServerState {
+    Ok(ServerState {
         address,
-        web_dir,
-        dev_url: dev_url.clone(),
+        web_dir: None,
+        dev_url: None,
         auth,
         environment,
         config,
         lifecycle,
-        log_websocket_events: options.log_websocket_events,
+        log_websocket_events,
         cwd,
         orchestration: orchestration.clone(),
-    });
-
-    let mut server = HttpServer::new(move || {
-        App::new()
-            .app_data(state.clone())
-            .app_data(web::JsonConfig::default().limit(4096))
-            .wrap(middleware::Compress::default())
-            .wrap(middleware::from_fn(check_origin))
-            .route("/health", web::get().to(health))
-            .route("/.well-known/t3/environment", web::get().to(descriptor))
-            .route("/api/auth/session", web::get().to(auth::session_state))
-            .route("/api/auth/browser-session", web::post().to(auth::exchange))
-            .route(
-                "/api/orchestration/threads/{thread}/visualizations/{reply}",
-                web::get().to(rpc::visualization_document),
-            )
-            .route(
-                "/api/orchestration/shell",
-                web::get().to(rpc::shell_snapshot),
-            )
-            .route(
-                "/api/orchestration/threads/{thread_id}",
-                web::get().to(rpc::thread_snapshot),
-            )
-            .route(
-                "/api/orchestration/threads/{thread_id}/bounded",
-                web::get().to(rpc::bounded_thread_snapshot),
-            )
-            // The bundled client sends local traces even when no trace exporter is configured.
-            .route(
-                "/api/observability/v1/traces",
-                web::post().to(|| async { HttpResponse::NoContent().finish() }),
-            )
-            .route("/ws", web::get().to(rpc::upgrade))
-            .service(
-                web::resource("/{path:.*}")
-                    .route(web::get().to(web_app::file))
-                    .route(web::head().to(web_app::file)),
-            )
     })
-    .listen(listener)?
-    .run();
-    // Actix starts the accept loop and installs its signal handlers on the first poll.
-    if let Poll::Ready(result) = futures_util::poll!(&mut server) {
-        return result;
-    }
-    orchestration.probe();
-    let browser_origin = dev_url.as_ref().map_or_else(
-        || format!("http://{address}"),
-        |url| url.origin().ascii_serialization(),
-    );
-    let pairing_url = format!("{browser_origin}/pair#token={startup_credential}");
-    println!("ice code listening on http://{address}");
-    println!("pairingUrl: {pairing_url}");
-    if options.open_browser
-        && let Err(error) = open_browser(&pairing_url)
-    {
-        eprintln!("Could not open the browser. Open the pairingUrl above: {error}");
-    }
-    let result = server.await;
-    orchestration.shutdown().await;
-    result
 }
-
+pub(crate) fn routes(config: &mut web::ServiceConfig) {
+    auth::access::routes(config);
+    crate::mcp::shared::configure(config);
+    config
+        .route("/health", web::get().to(health))
+        .route("/.well-known/t3/environment", web::get().to(descriptor))
+        .route("/api/auth/session", web::get().to(auth::session_state))
+        .route("/api/auth/browser-session", web::post().to(auth::exchange))
+        .route(
+            "/api/orchestration/threads/{thread}/visualizations/{reply}",
+            web::get().to(rpc::visualization_document),
+        )
+        .route(
+            "/api/orchestration/shell",
+            web::get().to(rpc::shell_snapshot),
+        )
+        .route(
+            "/api/orchestration/threads/{thread_id}",
+            web::get().to(rpc::thread_snapshot),
+        )
+        .route(
+            "/api/orchestration/threads/{thread_id}/bounded",
+            web::get().to(rpc::bounded_thread_snapshot),
+        )
+        // The bundled client sends local traces even when no trace exporter is configured.
+        .route(
+            "/api/observability/v1/traces",
+            web::post().to(|| async { HttpResponse::NoContent().finish() }),
+        )
+        .route("/ws", web::get().to(rpc::upgrade))
+        .service(
+            web::resource("/{path:.*}")
+                .route(web::get().to(web_app::file))
+                .route(web::head().to(web_app::file)),
+        );
+}
 fn resolve_web_dir(path: Option<PathBuf>) -> io::Result<PathBuf> {
     let path =
         path.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist"));
@@ -281,7 +317,7 @@ async fn descriptor(state: web::Data<ServerState>) -> HttpResponse {
         .json(&state.environment)
 }
 
-async fn check_origin(
+pub(crate) async fn check_origin(
     request: ServiceRequest,
     next: Next<impl MessageBody>,
 ) -> Result<ServiceResponse<impl MessageBody>, Error> {
@@ -294,7 +330,8 @@ async fn check_origin(
         .and_then(|value| value.to_str().ok());
     let allowed_host = host.filter(|host| {
         *host == state.address.to_string()
-            || host.eq_ignore_ascii_case(&format!("localhost:{}", state.address.port()))
+            || (state.address.ip().is_loopback()
+                && host.eq_ignore_ascii_case(&format!("localhost:{}", state.address.port())))
             || state.dev_url.as_ref().is_some_and(|url| {
                 host.eq_ignore_ascii_case(&url[Position::BeforeHost..Position::AfterPort])
             })

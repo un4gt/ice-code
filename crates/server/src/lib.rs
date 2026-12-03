@@ -16,13 +16,15 @@ mod web_app;
 pub mod launch;
 pub mod local;
 pub mod provider;
+pub mod sharing;
 pub mod usage;
 
+#[derive(Clone)]
 struct ServerState {
     address: SocketAddr,
     web_dir: Option<PathBuf>,
     dev_url: Option<Url>,
-    auth: auth::BrowserAuth,
+    auth: Arc<auth::BrowserAuth>,
     environment: Value,
     config: Value,
     lifecycle: Vec<Value>,

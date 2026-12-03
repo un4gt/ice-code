@@ -35,7 +35,7 @@ tar = "0.4"
 t3coder-server = { path = "../server" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tree-sitter = { version = "0.27.2", features = ["wasm"] }
 tree-sitter-bash = "0.25.1"
 tree-sitter-c = "0.24.2"
@@ -60,7 +60,7 @@ clipboard-win = { version = "5.4", features = ["std"] }
 accesskit = "0.25.2"
 accesskit_windows = "0.35.2"
 winreg = "0.56"
-windows = { version = "0.62", features = ["Win32_Foundation","Win32_UI_HiDpi","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_System_Com","Data_Xml_Dom","UI_Notifications","Foundation","Win32_Media_Audio"] }
+windows = { version = "0.62", features = ["Win32_Foundation","Win32_Graphics_Gdi","Win32_UI_HiDpi","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_UI_WindowsAndMessaging","Win32_System_Com","Data_Xml_Dom","UI_Notifications","Foundation","Win32_Media_Audio"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

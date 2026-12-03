@@ -39,6 +39,38 @@ pub(super) struct Cards<'a> {
 }
 
 impl Cards<'_> {
+    pub(super) fn pending<'a>(&self, pending: &'a super::PendingMessage) -> Element<'a, Message> {
+        let size = self.preferences.typography.chat_size();
+        let mut content = column![].spacing(size * 0.8).width(Fill);
+        for file in &pending.files {
+            let path = file.path();
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            content = content.push(container(text(name).size(size)).align_right(Fill));
+        }
+        let prompt = self.prompt(
+            &pending.thread,
+            UserMessage {
+                id: &pending.id,
+                text: &pending.prompt,
+                time: &pending.time,
+                attachments: &[],
+                show_steer_marker: false,
+            },
+            None,
+            None,
+        );
+        content
+            .push(prompt)
+            .push(
+                container(activity::animated("Starting…".into(), size, self.colors))
+                    .padding([3, 4]),
+            )
+            .into()
+    }
+
     pub(super) fn prompt<'a>(
         &self,
         thread: &str,

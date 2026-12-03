@@ -54,6 +54,22 @@ pub struct MessageTarget {
     pub draft_id: Option<String>,
 }
 
+pub struct OutgoingMessage {
+    pub id: Uuid,
+    pub text: String,
+    pub options: TurnOptions,
+}
+
+impl OutgoingMessage {
+    pub fn new(text: String, options: TurnOptions) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            text,
+            options,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Session(pub(super) Arc<Orchestration>);
 
@@ -99,16 +115,36 @@ impl Session {
         mode: t3coder_core::provider::DispatchMode,
         fresh_context: bool,
     ) -> io::Result<String> {
+        self.dispatch_message(
+            thread_id,
+            model,
+            OutgoingMessage::new(text, options),
+            files,
+            mode,
+            fresh_context,
+        )
+        .await
+    }
+
+    pub async fn dispatch_message(
+        &self,
+        thread_id: String,
+        model: ModelSelection,
+        message: OutgoingMessage,
+        files: Vec<PathBuf>,
+        mode: t3coder_core::provider::DispatchMode,
+        fresh_context: bool,
+    ) -> io::Result<String> {
         let root = self.0.attachment_root();
         let staged = tokio::task::spawn_blocking(move || {
             attachments::StagedAttachments::stage(&root, files)
         })
         .await??;
         let prompt = Prompt {
-            id: Uuid::new_v4().to_string(),
+            id: message.id.to_string(),
             model: Some(model),
-            text,
-            options,
+            text: message.text,
+            options: message.options,
             attachments: staged.files.clone(),
             output_schema: None,
         };
@@ -534,13 +570,30 @@ impl Session {
         title_model: Option<String>,
         files: Vec<PathBuf>,
     ) -> io::Result<String> {
+        self.send_message(
+            target,
+            model,
+            OutgoingMessage::new(text, options),
+            title_model,
+            files,
+        )
+    }
+
+    pub fn send_message(
+        &self,
+        target: MessageTarget,
+        model: ModelSelection,
+        message: OutgoingMessage,
+        title_model: Option<String>,
+        files: Vec<PathBuf>,
+    ) -> io::Result<String> {
         let staged = attachments::StagedAttachments::stage(&self.0.attachment_root(), files)?;
         let mut prompt = Prompt {
-            id: Uuid::new_v4().to_string(),
-            text,
+            id: message.id.to_string(),
+            text: message.text,
             attachments: staged.files.clone(),
             model: None,
-            options,
+            options: message.options,
             output_schema: None,
         };
         if let Some(thread_id) = target.thread_id {

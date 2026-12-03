@@ -1,4 +1,8 @@
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use actix_web::{
     Error, HttpRequest, HttpResponse,
@@ -7,98 +11,328 @@ use actix_web::{
     http::header,
     web,
 };
-use serde::Deserialize;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::ServerState;
 
+pub(super) mod access;
+
 const SESSION_METHOD: &str = "browser-session-cookie";
-pub(super) const SESSION_SCOPES: [&str; 7] = [
-    "orchestration:read",
-    "orchestration:operate",
-    "providers:manage",
-    "settings:write",
-    "filesystem:read",
-    "terminal:read",
-    "terminal:operate",
+pub const SCOPES: &[(&str, &str)] = &[
+    ("orchestration:read", "View environment"),
+    ("orchestration:operate", "Operate tasks"),
+    ("settings:write", "Change environment settings"),
+    ("providers:manage", "Manage providers"),
+    ("environment:maintain", "Maintain environment"),
+    ("preview:operate", "Control previews"),
+    ("diagnostics:read", "View diagnostics and usage"),
+    ("terminal:read", "View terminals"),
+    ("terminal:operate", "Use terminals"),
+    ("source-control:write", "Change source control"),
+    ("filesystem:read", "Read files"),
+    ("filesystem:write", "Write files"),
+    ("access:read", "View access"),
+    ("access:write", "Manage access"),
+    ("relay:read", "View relay"),
+    ("relay:write", "Manage relay"),
+    ("relay:configure", "Configure relay (admin)"),
 ];
+const LINK_SECONDS: i64 = 15 * 60;
+const SESSION_SECONDS: i64 = 12 * 60 * 60;
 
-#[derive(Clone, Copy)]
-struct Credential {
-    token: Uuid,
-    expires_at: OffsetDateTime,
+pub fn standard_scopes() -> Vec<String> {
+    SCOPES
+        .iter()
+        .filter(|(scope, _)| *scope != "relay:configure")
+        .map(|(scope, _)| (*scope).to_owned())
+        .collect()
 }
 
-impl Credential {
-    fn matches(self, token: Uuid) -> bool {
-        self.expires_at > OffsetDateTime::now_utc() && self.token == token
+fn iso_time(seconds: i64) -> io::Result<String> {
+    OffsetDateTime::from_unix_timestamp(seconds)
+        .map_err(io::Error::other)?
+        .format(&Rfc3339)
+        .map_err(io::Error::other)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Client {
+    pub id: String,
+    pub label: String,
+    pub scopes: Vec<String>,
+    pub peer: String,
+    pub pending: bool,
+    pub expires: i64,
+}
+
+impl Client {
+    pub(crate) fn allows(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
     }
-}
+    fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let scopes: String = row.get(2)?;
+        Ok(Self {
+            id: row.get(0)?,
+            label: row.get(1)?,
+            scopes: scopes.split_whitespace().map(String::from).collect(),
+            peer: row.get(3)?,
+            pending: row.get(4)?,
+            expires: row.get(5)?,
+        })
+    }
+    fn legacy_scopes(&self) -> Vec<&str> {
+        self.scopes
+            .iter()
+            .map(String::as_str)
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "orchestration:read"
+                        | "orchestration:operate"
+                        | "terminal:operate"
+                        | "access:read"
+                        | "access:write"
+                        | "relay:read"
+                        | "relay:write"
+                )
+            })
+            .collect()
+    }
 
-struct Credentials {
-    startup: Option<Credential>,
-    session: Option<Credential>,
+    fn session_body(&self) -> Result<Value, Error> {
+        Ok(json!({
+            "authenticated": true, "permissions": self.scopes, "scopes": self.legacy_scopes(),
+            "sessionMethod": SESSION_METHOD, "sessionId": self.id,
+            "expiresAt": iso_time(self.expires).map_err(ErrorInternalServerError)?
+        }))
+    }
 }
 
 pub(super) struct BrowserAuth {
     cookie_name: String,
-    credentials: Mutex<Credentials>,
+    db: Mutex<Connection>,
+    pub(crate) changes: watch::Sender<u64>,
+}
+
+fn digest(token: Uuid) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
+        .as_ref()
+        .to_vec()
 }
 
 impl BrowserAuth {
-    pub(super) fn new(port: u16, startup_token: Uuid) -> Self {
-        Self {
+    pub(crate) fn open(
+        directory: &Path,
+        port: u16,
+        startup: Option<Uuid>,
+    ) -> io::Result<Arc<Self>> {
+        let db = Connection::open(directory.join("sharing.sqlite3")).map_err(io::Error::other)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS credentials (
+            id TEXT PRIMARY KEY, secret BLOB UNIQUE NOT NULL, label TEXT NOT NULL, scopes TEXT NOT NULL,
+            peer TEXT NOT NULL, pending INTEGER NOT NULL, expires INTEGER NOT NULL);
+            DELETE FROM credentials WHERE expires <= unixepoch();
+            CREATE TEMP TABLE connections (id TEXT PRIMARY KEY,sockets INTEGER NOT NULL,last_connected INTEGER NOT NULL);").map_err(io::Error::other)?;
+        let auth = Arc::new(Self {
             cookie_name: format!("ice_session_{port}"),
-            credentials: Mutex::new(Credentials {
-                startup: Some(Credential {
-                    token: startup_token,
-                    expires_at: OffsetDateTime::now_utc() + Duration::minutes(15),
-                }),
-                session: None,
-            }),
+            db: Mutex::new(db),
+            changes: watch::Sender::new(0),
+        });
+        if let Some(token) = startup {
+            auth.issue(
+                token,
+                "",
+                &SCOPES
+                    .iter()
+                    .map(|(scope, _)| scope.to_string())
+                    .collect::<Vec<_>>(),
+            )?;
         }
+        let weak = Arc::downgrade(&auth);
+        let mut changes = auth.changes.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let delay = {
+                    let Some(auth) = weak.upgrade() else { break };
+                    match auth.expire_credentials() {
+                        Ok(Some(delay)) => std::time::Duration::from_secs(u64::from(delay)),
+                        Ok(None) => {
+                            drop(auth);
+                            if changes.changed().await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => std::time::Duration::from_secs(60),
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    result = changes.changed() => if result.is_err() { break; }
+                }
+            }
+        });
+        Ok(auth)
     }
 
-    pub(super) fn descriptor(&self) -> Value {
-        // The scoped protocol treats the session's read scope as an exact grant.
-        json!({
-            "policy": "loopback-browser",
-            "bootstrapMethods": ["one-time-token"],
-            "sessionMethods": [SESSION_METHOD],
-            "sessionCookieName": self.cookie_name,
-            "serverUpdateScope": "environment:maintain"
-        })
+    fn expire_credentials(&self) -> io::Result<Option<u32>> {
+        let db = self.lock()?;
+        if db
+            .execute("DELETE FROM credentials WHERE expires<=unixepoch()", [])
+            .map_err(io::Error::other)?
+            > 0
+        {
+            self.changed();
+        }
+        db.query_row(
+            "SELECT max(0,min(expires)-unixepoch()) FROM credentials",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)
     }
-
-    fn credentials(&self) -> Result<MutexGuard<'_, Credentials>, Error> {
-        self.credentials
+    pub(crate) fn descriptor(&self) -> Value {
+        json!({"policy":"loopback-browser","bootstrapMethods":["one-time-token"],"sessionMethods":[SESSION_METHOD],
+        "sessionCookieName":self.cookie_name,"serverUpdateScope":"environment:maintain"})
+    }
+    pub(crate) fn set_lan(&self, lan: bool) -> io::Result<()> {
+        self.lock()?
+            .execute("UPDATE listener SET lan=?1 WHERE id=1", [lan])
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+    fn lock(&self) -> io::Result<MutexGuard<'_, Connection>> {
+        self.db
             .lock()
-            .map_err(|_| ErrorInternalServerError("Browser credentials are unavailable"))
+            .map_err(|_| io::Error::other("Access store is unavailable"))
     }
-
-    fn session(&self, request: &HttpRequest) -> Result<Option<Credential>, Error> {
+    fn changed(&self) {
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn issue(&self, token: Uuid, label: &str, scopes: &[String]) -> io::Result<Client> {
+        if scopes.is_empty()
+            || scopes
+                .iter()
+                .any(|scope| !SCOPES.iter().any(|(s, _)| s == scope))
+            || scopes
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != scopes.len()
+            || label.chars().count() > 160
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select valid permissions and a label of up to 160 characters",
+            ));
+        }
+        let db = self.lock()?;
+        db.execute("DELETE FROM credentials WHERE expires <= unixepoch()", [])
+            .map_err(io::Error::other)?;
+        let link = db
+            .query_row(
+                "INSERT INTO credentials (id,secret,label,scopes,peer,pending,expires)
+             VALUES (?1,?2,?3,?4,'',1,unixepoch()+?5)
+             RETURNING id,label,scopes,peer,pending,expires",
+                params![
+                    Uuid::new_v4().to_string(),
+                    digest(token),
+                    label.trim(),
+                    scopes.join(" "),
+                    LINK_SECONDS
+                ],
+                Client::row,
+            )
+            .map_err(io::Error::other)?;
+        self.changed();
+        Ok(link)
+    }
+    pub(crate) fn clients(&self) -> io::Result<Vec<Client>> {
+        let db = self.lock()?;
+        let mut stmt = db
+            .prepare(
+                "SELECT id,label,scopes,peer,pending,expires FROM credentials
+             WHERE expires > unixepoch() ORDER BY pending DESC,rowid DESC",
+            )
+            .map_err(io::Error::other)?;
+        stmt.query_map([], Client::row)
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)
+    }
+    pub(crate) fn revoke(
+        &self,
+        id: Option<&str>,
+        pending: Option<bool>,
+        keep: Option<&str>,
+    ) -> io::Result<usize> {
+        let count = self
+            .lock()?
+            .execute(
+                "DELETE FROM credentials WHERE (?1 IS NULL OR id=?1)
+             AND (?2 IS NULL OR pending=?2) AND (?3 IS NULL OR id<>?3)",
+                params![id, pending, keep],
+            )
+            .map_err(io::Error::other)?;
+        if count > 0 {
+            self.changed();
+        }
+        Ok(count)
+    }
+    pub(crate) fn session(&self, request: &HttpRequest) -> Result<Option<Client>, Error> {
         let Some(token) = request
             .cookie(&self.cookie_name)
-            .and_then(|cookie| Uuid::parse_str(cookie.value()).ok())
+            .and_then(|c| Uuid::parse_str(c.value()).ok())
         else {
             return Ok(None);
         };
-        Ok(self
-            .credentials()?
-            .session
-            .filter(|session| session.matches(token)))
+        self.lookup(token).map_err(ErrorInternalServerError)
+    }
+    pub(crate) fn lookup(&self, token: Uuid) -> io::Result<Option<Client>> {
+        self.lock()?
+            .query_row(
+                "SELECT id,label,scopes,peer,pending,expires FROM credentials
+             WHERE secret=?1 AND pending=0 AND expires>unixepoch()",
+                [digest(token)],
+                Client::row,
+            )
+            .optional()
+            .map_err(io::Error::other)
     }
 
-    pub(super) fn session_expiry(
-        &self,
-        request: &HttpRequest,
-    ) -> Result<Option<OffsetDateTime>, Error> {
-        Ok(self.session(request)?.map(|session| session.expires_at))
+    pub(crate) fn active(&self, id: &str) -> bool {
+        self.lock().and_then(|db| db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM credentials WHERE id=?1 AND pending=0 AND expires>unixepoch())",
+            [id], |row| row.get(0),
+        ).map_err(io::Error::other)).unwrap_or(false)
+    }
+
+    fn redeem(&self, token: Uuid, peer: &str, label: &str) -> io::Result<Option<(Uuid, Client)>> {
+        let bearer = Uuid::new_v4();
+        let client = self
+            .lock()?
+            .query_row(
+                "UPDATE credentials SET pending=0,secret=?2,peer=?3,
+             label=CASE WHEN label='' THEN ?4 ELSE label END,expires=unixepoch()+?5
+             WHERE secret=?1 AND pending=1 AND expires>unixepoch()
+             RETURNING id,label,scopes,peer,pending,expires",
+                params![digest(token), digest(bearer), peer, label, SESSION_SECONDS],
+                Client::row,
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        if client.is_some() {
+            self.changed();
+        }
+        Ok(client.map(|client| (bearer, client)))
     }
 }
-
 #[derive(Deserialize)]
 pub(super) struct BrowserSessionRequest {
     credential: String,
@@ -108,62 +342,51 @@ pub(super) async fn session_state(
     request: HttpRequest,
     state: web::Data<ServerState>,
 ) -> Result<HttpResponse, Error> {
-    let body = match state.auth.session(&request)? {
-        None => json!({ "authenticated": false, "auth": state.auth.descriptor() }),
-        Some(session) => json!({
-            "authenticated": true,
-            "auth": state.auth.descriptor(),
-            "scopes": SESSION_SCOPES,
-            "permissions": SESSION_SCOPES,
-            "sessionMethod": SESSION_METHOD,
-            "expiresAt": session.expires_at.format(&Rfc3339).map_err(ErrorInternalServerError)?
-        }),
+    let mut body = match state.auth.session(&request)? {
+        Some(client) => client.session_body()?,
+        None => json!({"authenticated":false}),
     };
+    body["auth"] = state.auth.descriptor();
     Ok(HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .json(body))
 }
 
 pub(super) async fn exchange(
+    request: HttpRequest,
     input: web::Json<BrowserSessionRequest>,
     state: web::Data<ServerState>,
 ) -> Result<HttpResponse, Error> {
-    let mut credentials = state.auth.credentials()?;
-    let valid = Uuid::parse_str(input.credential.trim()).is_ok_and(|token| {
-        credentials
-            .startup
-            .is_some_and(|startup| startup.matches(token))
-    });
-    if !valid {
+    let Some(token) = Uuid::parse_str(input.credential.trim()).ok() else {
         return Ok(unauthorized("invalid_credential"));
-    }
-
-    let session = Credential {
-        token: Uuid::new_v4(),
-        expires_at: OffsetDateTime::now_utc() + Duration::hours(12),
     };
-    let expires_at = session
-        .expires_at
-        .format(&Rfc3339)
-        .map_err(ErrorInternalServerError)?;
-    credentials.startup = None;
-    credentials.session = Some(session);
-    let cookie = Cookie::build(state.auth.cookie_name.clone(), session.token.to_string())
+    let peer = request
+        .peer_addr()
+        .map(|p| p.ip().to_string())
+        .unwrap_or_default();
+    let agent = request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|s| s.to_str().ok())
+        .unwrap_or("Desktop client");
+    let label = agent.chars().take(120).collect::<String>();
+    let Some((bearer, client)) = state
+        .auth
+        .redeem(token, &peer, &label)
+        .map_err(ErrorInternalServerError)?
+    else {
+        return Ok(unauthorized("invalid_credential"));
+    };
+    let cookie = Cookie::build(state.auth.cookie_name.clone(), bearer.to_string())
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
-        .expires(session.expires_at)
+        .max_age(Duration::hours(12))
         .finish();
     Ok(HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .cookie(cookie)
-        .json(json!({
-            "authenticated": true,
-            "scopes": SESSION_SCOPES,
-            "permissions": SESSION_SCOPES,
-            "sessionMethod": SESSION_METHOD,
-            "expiresAt": expires_at
-        })))
+        .json(client.session_body()?))
 }
 
 pub(super) fn unauthorized(reason: &str) -> HttpResponse {

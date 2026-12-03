@@ -23,7 +23,7 @@ use t3coder_server::local::{
 };
 use uuid::Uuid;
 
-use super::{gallery, right_panel::patch};
+use super::{composer::PendingMessage, gallery, right_panel::patch};
 use crate::app::style::{self, ButtonStyle, Colors};
 
 mod cards;
@@ -35,6 +35,11 @@ mod selection;
 mod visualization;
 
 pub(super) const RAIL_WIDTH: f32 = navigation::WIDTH;
+
+pub(super) struct Conversation<'a> {
+    pub(super) thread: Option<&'a Thread>,
+    pub(super) pending: Option<&'a PendingMessage>,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct MessageColumn {
@@ -276,6 +281,12 @@ impl Transcript {
         })
     }
 
+    pub(super) fn follow_latest(&mut self, thread: &str) -> Task<Message> {
+        self.pending_jump = None;
+        self.follow = true;
+        latest(thread)
+    }
+
     pub(super) fn update(
         &mut self,
         message: Message,
@@ -453,14 +464,22 @@ impl Transcript {
 
     pub(super) fn view<'a>(
         &'a self,
-        thread: Option<&'a Thread>,
+        conversation: Conversation<'a>,
         session: Option<&Session>,
         cs: Colors,
         preferences: crate::app::settings::Preferences,
         message_column: MessageColumn,
         fork: ForkButton,
     ) -> Element<'a, Message> {
-        let Some(thread) = thread.filter(|thread| !thread.runs.is_empty()) else {
+        let Conversation { thread, pending } = conversation;
+        let runs = thread.map_or(&[][..], |thread| thread.runs.as_slice());
+        let pending =
+            pending.filter(|pending| !runs.iter().rev().any(|run| run.message_id == pending.id));
+        let thread_id = thread
+            .filter(|_| !runs.is_empty())
+            .map(|thread| thread.id.as_str())
+            .or_else(|| pending.map(|message| message.thread.as_str()));
+        let Some(thread_id) = thread_id else {
             return message_column
                 .place(container(empty("New thread").icon(lucide::SQUARE_PEN)).center(Fill))
                 .height(Fill)
@@ -492,9 +511,9 @@ impl Transcript {
                 )
             })
         };
-        for run in &thread.runs {
+        for run in runs {
             let prompt = cards.prompt(
-                &thread.id,
+                thread_id,
                 cards::UserMessage {
                     id: &run.message_id,
                     text: &run.prompt,
@@ -529,7 +548,7 @@ impl Transcript {
                     TimelineEntry::Prompt => {}
                     TimelineEntry::Reply(reply) => {
                         content = content.push(self.reply(
-                            &thread.id,
+                            thread_id,
                             reply,
                             cs,
                             preferences.typography,
@@ -538,7 +557,7 @@ impl Transcript {
                     }
                     TimelineEntry::Steer(message) => {
                         content = content.push(cards.prompt(
-                            &thread.id,
+                            thread_id,
                             cards::UserMessage {
                                 id: &message.id,
                                 text: &message.text,
@@ -607,18 +626,21 @@ impl Transcript {
             }
             content = content.extend(cards::turn_footer(
                 run,
-                &thread.id,
+                thread_id,
                 fork,
                 preferences.time_format,
                 cs,
             ));
             turns = turns.push(content);
         }
+        if let Some(pending) = pending {
+            turns = turns.push(cards.pending(pending));
+        }
         let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
-        let timeline = scroll_area(selection.area(&thread.id, body.into()))
-            .id(navigation::transcript_id(&thread.id))
-            .on_scroll(|view| Message::Scrolled {
-                thread: thread.id.clone(),
+        let timeline = scroll_area(selection.area(thread_id, body.into()))
+            .id(navigation::transcript_id(thread_id))
+            .on_scroll(move |view| Message::Scrolled {
+                thread: thread_id.to_owned(),
                 remaining: view.content_bounds().height
                     - view.bounds().height
                     - view.absolute_offset().y,

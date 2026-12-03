@@ -93,7 +93,7 @@ pub(super) struct Orchestration {
     probe_revisions: tokio::sync::Mutex<HashMap<String, Uuid>>,
     inventories: inventory::Cache,
     runtime: Handle,
-    mcp: Mutex<Option<mcp::Server>>,
+    pub(super) mcp: Mutex<Option<mcp::Server>>,
     pub(super) uploads: mcp::Uploads,
     pub(super) mcp_launch: tokio::sync::Mutex<()>,
     pub(super) guide_start: tokio::sync::Mutex<()>,

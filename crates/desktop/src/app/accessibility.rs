@@ -41,24 +41,14 @@ impl ActionHandler for Handler {
     }
 }
 
-pub(super) fn install<M: Send + 'static>(id: window::Id, sender: Sender) -> Task<M> {
-    window::run(id, move |win| {
-        let Ok(handle) = win.window_handle() else {
-            return;
-        };
-        if let window::raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw() {
-            let hwnd = HWND(raw.hwnd.get() as _);
-            // The window is created hidden. Install on its owner thread before showing it.
-            ADAPTER.with(|a| {
-                *a.borrow_mut() = Some(SubclassingAdapter::new(
-                    hwnd,
-                    Handler(sender.clone()),
-                    Handler(sender),
-                ))
-            });
-        }
-    })
-    .discard()
+pub(super) fn install(hwnd: HWND, sender: Sender) {
+    ADAPTER.with(|a| {
+        *a.borrow_mut() = Some(SubclassingAdapter::new(
+            hwnd,
+            Handler(sender.clone()),
+            Handler(sender),
+        ))
+    });
 }
 
 #[derive(Clone, Debug)]

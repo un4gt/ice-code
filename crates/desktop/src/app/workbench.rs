@@ -254,7 +254,7 @@ impl Workbench {
             self.project.as_ref().map(|project| project.id.as_str()),
             self.thread.as_deref(),
         );
-        self.composer.sync(thread);
+        self.composer.sync(thread, &state.workspace);
         if state.remote.is_some() {
             return self.transcript.sync_remote(thread).map(Message::Transcript);
         }
@@ -1173,6 +1173,12 @@ impl Workbench {
             }
             composer::Action::None => Action::Task(Task::none()),
             composer::Action::Task(task) => Action::Task(task.map(Message::Composer)),
+            composer::Action::Submitting(thread, task) => Action::Task(Task::batch([
+                self.transcript
+                    .follow_latest(&thread)
+                    .map(Message::Transcript),
+                task.map(Message::Composer),
+            ])),
             composer::Action::ToggleFavorite(model) => Action::ToggleFavorite(model),
             composer::Action::Sent(thread) => {
                 self.thread = Some(thread);
@@ -1614,10 +1620,11 @@ impl Workbench {
             CONTENT_GUTTER
         };
         let viewing_agent = self.agents.active();
+        let pending = self.composer.pending().filter(|_| !viewing_agent);
         let displayed = if viewing_agent {
             self.agents.thread()
         } else {
-            thread
+            thread.or_else(|| state.workspace.threads.get(&pending?.thread))
         };
         let transcript_state = if viewing_agent {
             &self.agents.transcript
@@ -1626,7 +1633,8 @@ impl Workbench {
         };
         let rail = displayed.filter(|thread| !thread.runs.is_empty());
         let leading = rail.map_or(CONTENT_GUTTER, |_| transcript::RAIL_WIDTH + 3.0);
-        let (measure, comfortable_width) = if self.thread.is_none() {
+        let project_draft = self.thread.is_none() && pending.is_none() && !viewing_agent;
+        let (measure, comfortable_width) = if project_draft {
             (preferences.typography.input_size(), 50.0)
         } else {
             (preferences.typography.chat_size(), 59.0)
@@ -1651,10 +1659,7 @@ impl Workbench {
                 Message::Transcript(message)
             }
         };
-        let draft_project = self
-            .project
-            .as_ref()
-            .filter(|_| self.thread.is_none() && !viewing_agent);
+        let draft_project = self.project.as_ref().filter(|_| project_draft);
         let timeline: Element<'_, Message> = if let Some(project) = draft_project {
             let heading = sidebar::draft_heading(
                 project,
@@ -1694,7 +1699,10 @@ impl Workbench {
                 };
                 transcript_state
                     .view(
-                        displayed,
+                        transcript::Conversation {
+                            thread: displayed,
+                            pending,
+                        },
                         state.session.as_ref(),
                         cs,
                         preferences,

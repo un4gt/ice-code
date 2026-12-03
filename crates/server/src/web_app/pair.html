@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pair with Ice Code</title>
+<main><h1>Pair with Ice Code</h1><p id="status">Authorize this browser to access the environment.</p><button id="pair">Authorize browser</button></main>
+<script>
+const token = new URLSearchParams(location.hash.slice(1)).get("token");
+history.replaceState(null, "", location.pathname);
+const statusText = document.getElementById("status"), button = document.getElementById("pair");
+button.disabled = !token;
+button.onclick = async () => {
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/auth/browser-session", {method:"POST", headers:{"Content-Type":"application/json"},body:JSON.stringify({credential:token})});
+    statusText.textContent = response.ok ? "This browser is authorized." : "This link has expired or has already been used.";
+  } catch { statusText.textContent = "Could not reach the environment."; button.disabled = false; }
+};
+</script></html>

@@ -46,7 +46,7 @@ pub(in crate::app) struct Snapshot {
 }
 
 impl Remote {
-    pub(super) async fn pair(link: String) -> io::Result<Self> {
+    pub(in crate::app) async fn pair(link: String) -> io::Result<Self> {
         let mut origin =
             Url::parse(link.trim()).map_err(|_| io::Error::other("Invalid pairing URL"))?;
         if !matches!(origin.scheme(), "https" | "http")
@@ -568,12 +568,14 @@ mod tests {
             };
             let selection =
                 t3coder_core::provider::catalog_model_config(&first.providers, &model, &options);
+            use t3coder_server::local::OutgoingMessage;
+            let first_message = OutgoingMessage::new("remote first turn".into(), options.clone());
+            let mut expected_id = first_message.id.to_string();
             let thread_id = remote
                 .send(
                     target,
                     selection.clone(),
-                    "remote first turn".into(),
-                    options.clone(),
+                    first_message,
                     t3coder_core::provider::DispatchMode::StartImmediately,
                     false,
                 )
@@ -594,6 +596,7 @@ mod tests {
                         && !run.status.is_active()
                     {
                         assert_eq!(run.options.permissions, options.permissions);
+                        assert_eq!(run.message_id, expected_id);
                         assert_eq!(run.model, model);
                         assert!(
                             run.replies.iter().any(|reply| reply.text == expected),
@@ -604,6 +607,8 @@ mod tests {
                     }
                 }
                 if count == 1 {
+                    let message = OutgoingMessage::new("remote follow-up".into(), options.clone());
+                    expected_id = message.id.to_string();
                     let target = t3coder_server::local::MessageTarget {
                         project_id: project_id.clone(),
                         thread_id: Some(thread_id.clone()),
@@ -613,8 +618,7 @@ mod tests {
                         .send(
                             target,
                             selection.clone(),
-                            "remote follow-up".into(),
-                            options.clone(),
+                            message,
                             t3coder_core::provider::DispatchMode::StartImmediately,
                             false,
                         )

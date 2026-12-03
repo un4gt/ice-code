@@ -156,7 +156,10 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
     let mut frame = |thread: &Thread| {
         ui.prepare(
             transcript.view(
-                Some(thread),
+                transcript::Conversation {
+                    thread: Some(thread),
+                    pending: None,
+                },
                 None,
                 Appearance::Light.colors(),
                 Default::default(),
@@ -245,7 +248,10 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
         let labels = ui
             .prepare(
                 transcript.view(
-                    Some(thread),
+                    transcript::Conversation {
+                        thread: Some(thread),
+                        pending: None,
+                    },
                     None,
                     Appearance::Light.colors(),
                     prefs,
@@ -346,7 +352,10 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
     let transcript = transcript::Transcript::default();
     let view = || {
         transcript.view(
-            Some(thread),
+            transcript::Conversation {
+                thread: Some(thread),
+                pending: None,
+            },
             Some(&session),
             Appearance::Light.colors(),
             Default::default(),
@@ -1429,6 +1438,67 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
 }
 
 #[tokio::test]
+async fn sharing_dialog_creates_copyable_links_and_dismisses_inside_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::settings::{Message as SettingsMessage, Page, sharing::Message};
+    use t3coder_server::{local::Session, sharing::Sharing};
+
+    let directory = tempfile::tempdir()?;
+    let session = Session::open(directory.path())?;
+    let mut backend = Backend::default();
+    backend.sharing = Some(Sharing::start(&session, directory.path())?);
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.show(None);
+    let _ = settings.update(SettingsMessage::Page(Page::Access));
+    let workbench = Workbench::default();
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer: <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+            .await
+            .ok_or("tiny-skia renderer")?,
+        viewport: Size::new(1040.0, 740.0),
+    };
+    let draw = |ui: &mut Interface, settings: &Settings, backend: &Backend| {
+        ui.prepare(workbench.view(backend, settings, ui.viewport, true), None)
+            .0
+    };
+    let _ = settings.sharing.update(Message::Form(true), &mut backend);
+    assert!(
+        draw(&mut ui, &settings, &backend)
+            .at("Client label (optional)")
+            .is_some()
+    );
+    let _ = settings.dismiss();
+    assert!(settings.is_open());
+    assert!(
+        draw(&mut ui, &settings, &backend)
+            .at("Client label (optional)")
+            .is_none()
+    );
+    for label in ["Phone", "Tablet"] {
+        for action in [
+            Message::Form(true),
+            Message::Label(label.into()),
+            Message::Create,
+        ] {
+            let _ = settings.sharing.update(action, &mut backend);
+        }
+        let _ = backend.update(crate::app::backend::Message::AccessChanged);
+    }
+    let labels = draw(&mut ui, &settings, &backend);
+    assert!(labels.at("Phone").is_some() && labels.at("Tablet").is_some());
+    assert_eq!(
+        labels
+            .text
+            .iter()
+            .filter(|(label, _)| label == "Copy link")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn each_completed_turn_has_one_footer_below_its_replies()
 -> Result<(), Box<dyn std::error::Error>> {
     use t3coder_core::orchestration::RunStatus;
@@ -1465,7 +1535,10 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
     let transcript = transcript::Transcript::default();
     let view = || {
         transcript.view(
-            Some(thread),
+            transcript::Conversation {
+                thread: Some(thread),
+                pending: None,
+            },
             None,
             Appearance::Light.colors(),
             Default::default(),
@@ -1633,7 +1706,10 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
     let _ = transcript.sync(Some(thread), None);
     let view = |width| {
         transcript.view(
-            Some(thread),
+            transcript::Conversation {
+                thread: Some(thread),
+                pending: None,
+            },
             None,
             Appearance::Light.colors(),
             Default::default(),

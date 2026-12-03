@@ -37,14 +37,7 @@ pub(super) fn view<'a>(
         ),
         Page::Worktrees => worktrees(backend),
         Page::Environments => environments(settings, backend, cs),
-        Page::Access => group(
-            "This machine",
-            setting(
-                "Network access",
-                "The desktop uses the local service on this machine.",
-                text("Local only").size(13).color(cs.muted),
-            ),
-        ),
+        Page::Access => settings.sharing.view(backend, cs),
         Page::Maintenance => maintenance(settings, backend),
         Page::Labs => labs(settings),
         Page::About => about(settings, cs),
