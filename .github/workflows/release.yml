@@ -30,11 +30,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # The Ice patches apply to this exact web source revision.
-      - uses: actions/checkout@v4
-        with:
-          repository: pingdotgg/t3code
-          ref: 024dba275d9e5ade1b29a0a240c5f8661cdbdb51
-          persist-credentials: false
+      - name: Fetch pinned web source
+        run: |
+          git init -q
+          git fetch --no-tags --depth=1 https://github.com/pingdotgg/t3code.git 024dba275d9e5ade1b29a0a240c5f8661cdbdb51
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
       - uses: actions/checkout@v4
         with:
           path: ice-source
