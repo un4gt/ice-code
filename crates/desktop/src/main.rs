@@ -17,6 +17,8 @@ use windows_sys::Win32::{
 mod activation;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod app;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod grammar_api;
 
 #[derive(Parser)]
 #[command(version, about = "Open the ice code desktop.")]
@@ -24,6 +26,10 @@ struct Options {
     /// ice code data directory. Defaults to ICE_HOME or ~/.ice.
     #[arg(long, value_hint = ValueHint::DirPath)]
     base_dir: Option<PathBuf>,
+
+    /// Check that the installed language resources can be loaded.
+    #[arg(long)]
+    check_grammars: bool,
 
     /// Existing workspace directory to open on startup.
     #[arg(value_name = "WORKSPACE", value_hint = ValueHint::DirPath)]
@@ -68,6 +74,10 @@ fn report_startup_error(error: &dyn Error) {
 }
 
 fn start(options: Options) -> Result<(), Box<dyn Error>> {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if options.check_grammars {
+        return Ok(app::check_grammars()?);
+    }
     let paths = RuntimePaths::resolve(options.base_dir)?;
     let workspace = options.workspace.as_deref().map(resolve_path).transpose()?;
     if let Some(path) = &workspace

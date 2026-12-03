@@ -21,7 +21,7 @@ if (!$VCRuntimeDll) {
 }
 
 $files = [ordered]@{}
-foreach ($name in 'ice-desktop.exe', 'ice.exe', 'ice-server.exe') {
+foreach ($name in 'ice-desktop.exe', 'ice_grammars.dll', 'ice.exe', 'ice-server.exe') {
     $files[$name] = (Get-Item -LiteralPath (Join-Path $ReleaseDir $name)).FullName
 }
 $files['VCRUNTIME140.dll'] = (Get-Item -LiteralPath $VCRuntimeDll).FullName

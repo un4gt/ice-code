@@ -1,5 +1,6 @@
 """Derive release metadata and stamp manifests in a disposable GitHub Actions checkout."""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -14,13 +15,21 @@ VERSION = STABLE + r"(?:-nightly\.[0-9]{8}\.[1-9][0-9]*\.[1-9][0-9]*)?"
 def release_version():
     if os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ["GITHUB_REF_TYPE"] == "tag":
         tag = os.environ["GITHUB_REF_NAME"]
-        if not re.fullmatch("v" + STABLE, tag):
-            raise ValueError("A stable tag must be vMAJOR.MINOR.PATCH")
-        return tag[1:]
+        if re.fullmatch("v" + STABLE, tag):
+            return tag[1:]
+        if tag != nightly_tag():
+            raise ValueError("Nightly tag must match the first 12 characters of its commit SHA")
     manifest = tomllib.loads((BASE / "Cargo.toml").read_text(encoding="utf8"))
     base = manifest["workspace"]["package"]["version"]
     date = datetime.now(timezone.utc).strftime("%Y%m%d")
     return f"{base}-nightly.{date}.{os.environ['GITHUB_RUN_NUMBER']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
+
+
+def nightly_tag():
+    sha = os.environ["GITHUB_SHA"]
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("Invalid commit SHA")
+    return f"nightly-{sha[:12]}"
 
 
 def prepare(version, repository):
@@ -56,18 +65,34 @@ def prepare(version, repository):
             raise ValueError(f"Missing unique lockfile entry for {name}")
         contents = contents.replace(old, f'{prefix}{version}"')
     lock.write_text(contents, encoding="utf8")
+    desktop = BASE / "packaging/desktop/dist.toml"
+    source = desktop.read_text(encoding="utf8")
+    desktop.write_text(source.replace("[package]\n", f'[package]\nversion = "{version}"\n', 1),
+                       encoding="utf8")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--prepare", metavar="VERSION")
+    parser.add_argument("--set-download-tag", metavar="MANIFEST", type=Path)
     args = parser.parse_args()
     if args.prepare:
         prepare(args.prepare, os.environ["GITHUB_REPOSITORY"])
+    elif args.set_download_tag:
+        # dist selects packages by SemVer. Its global installer build reuses the
+        # hosting URLs from these native manifests, including the actual Git tag.
+        manifest = json.loads(args.set_download_tag.read_text(encoding="utf8"))
+        tag = os.environ["TAG"]
+        for release in manifest["releases"]:
+            github = release["hosting"]["github"]
+            base, _ = github["artifact_download_path"].rsplit("/", 1)
+            github["artifact_download_path"] = f"{base}/{tag}"
+        args.set_download_tag.write_text(json.dumps(manifest), encoding="utf8")
     else:
         version = release_version()
         if not re.fullmatch(VERSION, version):
             raise ValueError("Invalid release version")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
-            print(f"version={version}", f"tag=v{version}",
+            tag = nightly_tag() if "-nightly." in version else f"v{version}"
+            print(f"version={version}", f"tag={tag}",
                   f"channel={'nightly' if '-nightly.' in version else 'stable'}", sep="\n", file=out)

@@ -4,7 +4,7 @@ on:
     - cron: '17 19 * * *'
   workflow_dispatch:
   push:
-    tags: ['v*']
+    tags: ['v*', 'nightly-*']
 
 permissions:
   contents: read
@@ -94,41 +94,21 @@ jobs:
           python scripts/ci/release.py --prepare "$VERSION"
           mkdir -p apps/web/dist
           tar -C apps/web/dist -xzf web.tar.gz
-      - name: Build CLI and Server with cargo-dist
+      - name: Build CLI, Server and Desktop with cargo-dist
         run: |
-          dist build --tag "$TAG" --artifacts=local --target "$TARGET" --output-format=json > local.json
+          dist build --tag "v$VERSION" --artifacts=local --target "$TARGET" --output-format=json > local.json
           mkdir upload
           dist print-upload-files-from-manifest --manifest local.json > local-files.txt
           while IFS= read -r path; do cp -- "${path%$'\r'}" upload/; done < local-files.txt
+          python scripts/ci/release.py --set-download-tag local.json
           cp local.json "upload/$TARGET-dist-manifest.json"
           python scripts/ci/smoke.py upload "$TARGET" "$VERSION"
         env:
           ICE_WEB_DIST: ${{ github.workspace }}/apps/web/dist
           GH_TOKEN: ${{ github.token }}
-      - name: Build Desktop
-        run: |
-          cargo build --locked --profile desktop-release --target "$TARGET" --package ice-desktop
-          exe="target/$TARGET/desktop-release/ice-desktop"
-          if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
-          "$exe" --version | tr -d '\r' | grep -Fx "ice-desktop $VERSION"
-        env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
-      - name: Package Windows Desktop
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $exe = "target/$env:TARGET/desktop-release/ice-desktop.exe"
-          Copy-Item -LiteralPath $exe -Destination "upload/ice-desktop-$env:TARGET.exe"
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $files = & $vswhere -latest -products '*' -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll'
-          $dll = $files | Get-Item | Sort-Object { $_.VersionInfo.FileVersionRaw } -Descending | Select-Object -First 1
-          if (!$dll) { throw 'Missing x64 Visual C++ runtime' }
-          Compress-Archive -LiteralPath $exe, $dll.FullName, 'LICENSE.t3code' -DestinationPath "upload/ice-desktop-$env:TARGET.zip"
-      - name: Package Linux Desktop
-        if: runner.os == 'Linux'
-        run: |
-          cp "target/$TARGET/desktop-release/ice-desktop" "upload/ice-desktop-$TARGET"
-          tar -czf "upload/ice-desktop-$TARGET.tar.gz" LICENSE.t3code -C "target/$TARGET/desktop-release" ice-desktop
+      - name: Package Desktop portable and update archives
+        run: python scripts/ci/desktop_archives.py upload "$TARGET"
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.target }}
@@ -153,9 +133,9 @@ jobs:
       - name: Generate installers with both platforms' checksums
         run: |
           python scripts/ci/release.py --prepare "$VERSION"
-          dist build --tag "$TAG" --artifacts=global --output-format=json > target/distrib/global-dist-manifest.json.tmp
+          dist build --tag "v$VERSION" --artifacts=global --output-format=json > target/distrib/global-dist-manifest.json.tmp
           mv target/distrib/global-dist-manifest.json{.tmp,}
-          dist manifest --tag "$TAG" --artifacts=all --no-local-paths --output-format=json > dist-manifest.json
+          dist manifest --tag "v$VERSION" --artifacts=all --no-local-paths --output-format=json > dist-manifest.json
           mkdir release
           python scripts/ci/collect.py dist-manifest.json target/distrib release
       - uses: actions/upload-artifact@v4
@@ -165,8 +145,25 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  install-smoke:
+    needs: [version, installers]
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - run: python scripts/ci/install_desktop.py release "${{ needs.version.outputs.tag }}" "${{ needs.version.outputs.version }}"
+
   publish:
-    needs: [version, test, installers]
+    needs: [version, test, install-smoke]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -184,11 +181,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.version.outputs.tag }}
           CHANNEL: ${{ needs.version.outputs.channel }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
             if [[ "$draft" == false ]]; then echo "$TAG is already published"; exit 0; fi
           else
-            args=(--draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes)
+            args=(--draft --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes)
             if [[ "$CHANNEL" == nightly ]]; then args+=(--prerelease); else args+=(--verify-tag); fi
             gh release create "$TAG" "${args[@]}"
           fi

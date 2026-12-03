@@ -19,6 +19,7 @@ mod scrolling;
 mod settings;
 mod style;
 mod syntax;
+pub(crate) use syntax::check_grammars;
 mod titlebar;
 mod updater;
 mod updates;

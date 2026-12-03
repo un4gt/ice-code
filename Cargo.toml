@@ -21,6 +21,7 @@ url = "2.5.9"
 
 [profile.desktop-release]
 inherits = "release"
+opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"

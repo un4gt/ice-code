@@ -25,34 +25,62 @@ fn stage(download: &Download, target: &Path) -> io::Result<TempPath> {
     let directory = target
         .parent()
         .ok_or_else(|| io::Error::other("Missing installation directory"))?;
-    let mut staged = Builder::new()
-        .prefix(".ice-desktop-update-")
-        .suffix(".tmp")
-        .tempfile_in(directory)?;
     let mut input = File::open(download.file.as_ref())?;
     if input.metadata()?.len() != download.bytes {
-        return Err(io::Error::other("Downloaded file length changed"));
+        return Err(io::Error::other("Downloaded archive length changed"));
     }
     let mut hash = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    let mut bytes = 0u64;
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        bytes += count as u64;
-        if bytes > download.bytes {
-            return Err(io::Error::other("Downloaded file length changed"));
-        }
-        hash.update(&buffer[..count]);
-        staged.write_all(&buffer[..count])?;
-    }
-    if bytes != download.bytes || <[u8; 32]>::from(hash.finalize()) != download.sha256 {
+    io::copy(&mut input, &mut hash)?;
+    if <[u8; 32]>::from(hash.finalize()) != download.sha256 {
         return Err(io::Error::other(
-            "Downloaded file failed SHA-256 verification before install",
+            "Downloaded archive failed SHA-256 verification before install",
         ));
     }
+    use std::io::Seek;
+    input.rewind()?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(input));
+    let mut staged = Builder::new()
+        .prefix(".ice-desktop-update-")
+        .tempfile_in(directory)?;
+    let version = semver::Version::parse(&download.version).map_err(io::Error::other)?;
+    let resources = directory.join("ice-resources").join(version.to_string());
+    std::fs::create_dir_all(&resources)?;
+    let mut library = Builder::new().tempfile_in(&resources)?;
+    let library_name = libloading::library_filename("ice_grammars");
+    let exe_name = format!("ice-desktop{}", std::env::consts::EXE_SUFFIX);
+    let (mut found_exe, mut found_library) = (false, false);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file()
+            || entry.size() == 0
+            || entry.size() > super::MAX_EXECUTABLE_SIZE
+        {
+            return Err(io::Error::other("Invalid Desktop update archive entry"));
+        }
+        let path = entry.path()?;
+        let output = if path.as_ref() == Path::new(&exe_name) && !found_exe {
+            found_exe = true;
+            staged.as_file_mut()
+        } else if path.as_ref() == Path::new(&library_name) && !found_library {
+            found_library = true;
+            library.as_file_mut()
+        } else {
+            return Err(io::Error::other("Unexpected Desktop update archive entry"));
+        };
+        if io::copy(&mut entry, output)? != entry.size() {
+            return Err(io::Error::other("Incomplete Desktop update archive entry"));
+        }
+    }
+    if !found_exe || !found_library {
+        return Err(io::Error::other(
+            "Desktop update is missing its executable or grammar library",
+        ));
+    }
+    // The old executable continues using its own resources if restart or replacement fails.
+    library.as_file().sync_all()?;
+    library
+        .persist(resources.join(library_name))
+        .map_err(|e| e.error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

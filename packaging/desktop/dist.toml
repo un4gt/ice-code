@@ -1,0 +1,13 @@
+# release.py fills the package version from the workspace in the CI checkout.
+[package]
+name = "ice-code-desktop"
+binaries = ["ice-desktop"]
+cdylibs = ["ice_grammars"]
+repository = "https://github.com/un4gt/ice-code"
+build-command = ["python", "build.py"]
+out-dir = "../../target/desktop-dist"
+
+[dist]
+package-libraries = ["cdylib"]
+install-libraries = ["cdylib"]
+install-updater = false

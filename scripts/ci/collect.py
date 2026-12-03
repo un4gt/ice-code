@@ -13,9 +13,9 @@ def collect(manifest, artifacts, output):
     artifacts_by_name = {item["name"]: item for item in plan["artifacts"].values()}
     names = set(artifacts_by_name)
     names.update({
-        "ice-desktop-x86_64-pc-windows-msvc.exe",
+        "ice-desktop-update-x86_64-pc-windows-msvc.tar.gz",
         "ice-desktop-x86_64-pc-windows-msvc.zip",
-        "ice-desktop-x86_64-unknown-linux-gnu",
+        "ice-desktop-update-x86_64-unknown-linux-gnu.tar.gz",
         "ice-desktop-x86_64-unknown-linux-gnu.tar.gz",
     })
     shutil.copyfile(manifest, output / "dist-manifest.json")

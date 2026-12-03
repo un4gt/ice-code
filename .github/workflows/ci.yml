@@ -23,6 +23,7 @@ jobs:
       - uses: ./.github/actions/rust
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo build --locked -p ice-desktop --lib
       - run: cargo test --workspace --locked -- --test-threads=1
         env:
           GIT_CONFIG_GLOBAL: ${{ runner.os == 'Windows' && 'NUL' || '/dev/null' }}

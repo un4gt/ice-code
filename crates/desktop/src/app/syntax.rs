@@ -14,6 +14,18 @@ use iced::{
 use tree_sitter::Language;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
+pub(crate) fn check_grammars() -> std::io::Result<()> {
+    for grammar in builtin::LANGUAGES.iter().chain([&builtin::MARKDOWN_INLINE]) {
+        if grammar.configuration().is_none() {
+            return Err(std::io::Error::other(format!(
+                "Cannot load the {} grammar",
+                grammar.label
+            )));
+        }
+    }
+    Ok(())
+}
+
 mod builtin;
 mod pack;
 #[cfg(test)]

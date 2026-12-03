@@ -7,7 +7,7 @@ fn asset(name: &str) -> serde_json::Value {
 
 #[test]
 fn release_choice_checks_channel_and_exact_platform_asset() -> Result<(), String> {
-    let name = "ice-desktop-x86_64-pc-windows-msvc.exe";
+    let name = "ice-desktop-update-x86_64-pc-windows-msvc.tar.gz";
     for (tag, prerelease, draft, expected) in [
         (
             "v1.1.0-nightly.20261203.7",
@@ -19,11 +19,12 @@ fn release_choice_checks_channel_and_exact_platform_asset() -> Result<(), String
         ("v1.1.0", false, false, Some(Channel::Stable)),
         ("v1.1.0", false, true, None),
         ("v1.1.0-nightly.1", false, false, None),
+        ("nightly-0123456789ab", true, false, Some(Channel::Nightly)),
         ("nightly", true, false, None),
     ] {
         let published: Published =
             serde_json::from_value(json!({"tag_name":tag,"prerelease":prerelease,"draft":draft,
-        "assets":[asset("ice-server.exe"),asset(name)]}))
+        "name":"v1.1.0-nightly.20261203.7.1","assets":[asset("ice-server.exe"),asset(name)]}))
             .map_err(error)?;
         for channel in [Channel::Nightly, Channel::Stable] {
             let selected = published.version(channel);

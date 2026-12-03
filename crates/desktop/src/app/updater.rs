@@ -51,8 +51,8 @@ fn repository() -> Option<&'static str> {
 
 fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("ice-desktop-x86_64-pc-windows-msvc.exe"),
-        ("linux", "x86_64") => Some("ice-desktop-x86_64-unknown-linux-gnu"),
+        ("windows", "x86_64") => Some("ice-desktop-update-x86_64-pc-windows-msvc.tar.gz"),
+        ("linux", "x86_64") => Some("ice-desktop-update-x86_64-unknown-linux-gnu.tar.gz"),
         _ => None,
     }
 }
@@ -78,6 +78,8 @@ pub(super) struct Download {
 #[derive(Deserialize)]
 struct Published {
     tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
     draft: bool,
     prerelease: bool,
     assets: Vec<Asset>,
@@ -96,7 +98,17 @@ impl Published {
         if self.draft {
             return None;
         }
-        let version = Version::parse(self.tag_name.strip_prefix('v')?).ok()?;
+        let version = if let Some(hash) = self.tag_name.strip_prefix("nightly-") {
+            if !self.prerelease
+                || !(7..=40).contains(&hash.len())
+                || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            Version::parse(self.name.as_deref()?.strip_prefix('v')?).ok()?
+        } else {
+            Version::parse(self.tag_name.strip_prefix('v')?).ok()?
+        };
         match channel {
             Channel::Stable if !self.prerelease && version.pre.is_empty() => Some(version),
             Channel::Nightly if self.prerelease && version.pre.as_str().starts_with("nightly.") => {
