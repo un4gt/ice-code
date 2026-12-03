@@ -67,8 +67,11 @@ def prepare(version, repository):
     lock.write_text(contents, encoding="utf8")
     desktop = BASE / "packaging/desktop/dist.toml"
     source = desktop.read_text(encoding="utf8")
-    desktop.write_text(source.replace("[package]\n", f'[package]\nversion = "{version}"\n', 1),
-                       encoding="utf8")
+    updated, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{version}"', source)
+    if count != 1:
+        raise ValueError("Expected one Desktop distribution version")
+    desktop.write_text(updated.replace(tomllib.loads(source)["package"]["repository"],
+                                       f"https://github.com/{repository}"), encoding="utf8")
 
 
 if __name__ == "__main__":

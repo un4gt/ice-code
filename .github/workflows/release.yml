@@ -109,6 +109,16 @@ jobs:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
       - name: Package Desktop portable and update archives
         run: python scripts/ci/desktop_archives.py upload "$TARGET"
+      - name: Build cargo-dist updater with hash-tag support
+        run: |
+          git init -q "$RUNNER_TEMP/axoupdater"
+          git -C "$RUNNER_TEMP/axoupdater" fetch --depth=1 https://github.com/axodotdev/axoupdater.git 752f746fb72fdfab65b23bd02a6e2b0efe242bb8
+          git -C "$RUNNER_TEMP/axoupdater" checkout -q --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/axoupdater" apply "$GITHUB_WORKSPACE/scripts/patches/axoupdater-nightly-tag.patch"
+          cargo build --locked --release --target "$TARGET" -p axoupdater-cli --manifest-path "$RUNNER_TEMP/axoupdater/Cargo.toml"
+          helper="$RUNNER_TEMP/axoupdater/target/$TARGET/release/axoupdater"
+          if [[ "$RUNNER_OS" == Windows ]]; then helper+=.exe; fi
+          for file in upload/*-"$TARGET"-update; do cp "$helper" "$file"; done
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.target }}

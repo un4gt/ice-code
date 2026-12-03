@@ -1,0 +1,24 @@
+diff --git a/axoupdater/src/release/github.rs b/axoupdater/src/release/github.rs
+index 45063ba..c529c11 100644
+--- a/axoupdater/src/release/github.rs
++++ b/axoupdater/src/release/github.rs
+@@ -274,13 +274,17 @@ impl Release {
+         package_name: &str,
+         release: GithubRelease,
+     ) -> AxoupdateResult<Release> {
+-        // try to parse the github release's tag using axotag
++        // Hash-tagged Ice nightlies carry their sortable SemVer in the release title.
++        let hash_nightly = release.prerelease && release.tag_name.strip_prefix("nightly-")
++            .is_some_and(|s| s.len() == 12 && s.bytes().all(|c| c.is_ascii_hexdigit()))
++            && release.name.starts_with('v') && release.name.contains("-nightly.");
++        let version_tag = if hash_nightly { &release.name } else { &release.tag_name };
+         let announce = parse_tag(
+             &[axotag::Package {
+                 name: package_name.to_owned(),
+                 version: None,
+             }],
+-            &release.tag_name,
++            version_tag,
+         )?;
+         let version = match announce.release {
+             axotag::ReleaseType::None => unreachable!("parse_tag should never return None"),

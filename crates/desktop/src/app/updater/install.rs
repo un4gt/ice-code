@@ -237,6 +237,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn update_requires_the_matching_grammar_library() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = format!("ice-desktop{}", std::env::consts::EXE_SUFFIX);
+        let target = dir.path().join(&exe);
+        let library = libloading::library_filename("ice_grammars");
+        std::fs::write(&target, b"original")?;
+        for complete in [false, true] {
+            let file = tempfile::NamedTempFile::new()?;
+            {
+                let gz = flate2::write::GzEncoder::new(file.as_file(), flate2::Compression::fast());
+                let mut archive = tar::Builder::new(gz);
+                let mut append = |name: &Path, contents: &[u8]| -> io::Result<()> {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(contents.len() as u64);
+                    header.set_mode(0o755);
+                    archive.append_data(&mut header, name, contents)
+                };
+                append(Path::new(&exe), b"updated")?;
+                if complete {
+                    append(Path::new(&library), b"parsers")?;
+                }
+                archive.into_inner()?.finish()?;
+            }
+            let input = file.into_temp_path();
+            let data = std::fs::read(&input)?;
+            let download = Download {
+                version: "1.2.3".into(),
+                notes_url: String::new(),
+                file: std::sync::Arc::new(input),
+                bytes: data.len() as u64,
+                sha256: Sha256::digest(data).into(),
+            };
+            let staged = stage(&download, &target);
+            let installed = dir.path().join("ice-resources/1.2.3").join(&library);
+            if complete {
+                assert_eq!(std::fs::read(staged?)?, b"updated");
+                assert_eq!(std::fs::read(installed)?, b"parsers");
+            } else {
+                assert!(staged.is_err());
+                assert!(!installed.exists());
+            }
+            assert_eq!(std::fs::read(&target)?, b"original");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn staging_rejects_a_modified_download_without_touching_the_installation() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let target = directory.path().join("ice-desktop");

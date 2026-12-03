@@ -46,13 +46,18 @@ impl Builtin {
                         } else {
                             root.join(&name)
                         };
-                        // Cargo places a cdylib in deps when building only the debug binary.
-                        #[cfg(debug_assertions)]
-                        let installed = if installed.is_file() {
-                            installed
-                        } else {
-                            root.join("deps").join(name)
-                        };
+                        // Cargo test harnesses run inside the profile's build tree.
+                        #[cfg(test)]
+                        let installed = root
+                            .ancestors()
+                            .find(|path| {
+                                path.file_name()
+                                    .is_some_and(|n| n == "build" || n == "deps")
+                            })
+                            .and_then(Path::parent)
+                            .map(|profile| profile.join(&name))
+                            .filter(|candidate| candidate.is_file())
+                            .unwrap_or(installed);
                         // Only load the library at an absolute installation path. Keep it loaded
                         // for the lifetime of every Tree-sitter language and borrowed query.
                         unsafe { Library::new(installed).ok() }

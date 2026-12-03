@@ -134,15 +134,24 @@ fn ellipsize(format: text::Text<&str>, width: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced::{Font, advanced::renderer::Headless};
+    use iced::advanced::renderer::Headless;
 
     #[tokio::test]
     async fn long_titles_follow_row_width_and_keep_graphemes() -> Result<(), &'static str> {
-        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(12.0), Some("tiny-skia"))
-            .await
-            .ok_or("missing renderer")?;
+        {
+            let mut fonts = iced::advanced::graphics::text::font_system()
+                .write()
+                .map_err(|_| "could not load desktop fonts")?;
+            for font in shadcn_iced::font::all() {
+                fonts.load_font(font);
+            }
+        }
+        let renderer =
+            <Renderer as Headless>::new(shadcn_iced::font::sans(), Pixels(12.0), Some("tiny-skia"))
+                .await
+                .ok_or("missing renderer")?;
         let mut title = Title {
-            value: "按渠道和模型统计 Token 用量与 API 费用 👩🏽‍💻".into(),
+            value: "按渠道和模型统计 Token usage and API costs per provider 👩🏽‍💻".into(),
             color: Color::BLACK,
             width: iced::Fill,
         };

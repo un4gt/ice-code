@@ -1,6 +1,7 @@
-# release.py fills the package version from the workspace in the CI checkout.
+# Base version for local dist plans. release.py stamps all packages for publication.
 [package]
 name = "ice-code-desktop"
+version = "0.1.0"
 binaries = ["ice-desktop"]
 cdylibs = ["ice_grammars"]
 repository = "https://github.com/un4gt/ice-code"
