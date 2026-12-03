@@ -36,6 +36,10 @@ const MAX_ATTACHMENTS: usize = 8;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Config {
+    #[serde(skip)]
+    pub(crate) pinned_aliases: Vec<String>,
+    #[serde(skip)]
+    pub(crate) settings: t3coder_core::provider::instance::Settings,
     pub(crate) node_path: Option<PathBuf>,
     pub(crate) sidecar_path: Option<PathBuf>,
     pub(crate) claude_path: Option<PathBuf>,
@@ -158,16 +162,12 @@ impl Claude {
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let mut transport = boot(config, &working_directory(cwd)?, true, deadline, runtime).await?;
         let result = match receive_before(&mut transport, deadline).await {
-            Ok(Frame::Models { models, .. }) => {
+            Ok(Frame::Models {
+                models, auth_label, ..
+            }) => {
                 runtime.auth = t3coder_core::provider::AuthStatus::Authenticated;
-                let catalog = protocol::catalog(models);
-                if catalog.is_empty() {
-                    Err(io::Error::other(
-                        "Claude returned no models during initialization",
-                    ))
-                } else {
-                    Ok(catalog)
-                }
+                runtime.auth_label = auth_label;
+                protocol::catalog(models, runtime)
             }
             Ok(_) => Err(invalid_frame("Expected Claude model catalog")),
             Err(error) => Err(error),
@@ -584,6 +584,14 @@ async fn boot(
     let node = locate_node(config, &sidecar, &resources, &mut located).await?;
     let mut command = super::codex::command::configured(node.as_os_str())?;
     located.apply(&mut command);
+    discovery::apply_environment(&config.settings, &mut command)?;
+    if !config.settings.claude.home_path.trim().is_empty() {
+        command.env(
+            "CLAUDE_CONFIG_DIR",
+            t3coder_core::runtime::resolve_path(Path::new(&config.settings.claude.home_path))?,
+        );
+    }
+    let args = t3coder_core::provider::instance::launch_arguments(&config.settings.launch_args);
     command.arg(&sidecar).current_dir(cwd);
 
     let mut transport = Transport::spawn(command).await?;
@@ -592,6 +600,17 @@ async fn boot(
             probe,
             cwd,
             claude_path: &cli,
+            launch_args: &args,
+            pinned_aliases: &config.pinned_aliases,
+            sensitive_names: config
+                .settings
+                .environment
+                .iter()
+                .filter(|v| v.sensitive)
+                .map(|v| v.name.as_str())
+                .collect(),
+            auto_compact_window: config.settings.claude.auto_compact_window.parse().ok(),
+            idle_compaction: config.settings.claude.idle_compaction,
         })?;
         match receive_before(&mut transport, deadline).await? {
             Frame::Hello {
@@ -743,17 +762,21 @@ async fn locate_node(
         return Ok(node);
     }
     let name = if cfg!(windows) { "node.exe" } else { "node" };
-    for candidate in [sidecar.with_file_name(name), resources.join(name)] {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    located.dependency(name).await.map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("Node required by the Claude sidecar: {error}"),
-        )
-    })
+    let preferred = [sidecar.with_file_name(name), resources.join(name)]
+        .into_iter()
+        .find(|path| path.is_file());
+    let root = sidecar
+        .parent()
+        .ok_or_else(|| invalid_input("Missing Claude sidecar directory"))?;
+    located
+        .node_for_package(sidecar, root, preferred)
+        .await
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Node required by the Claude sidecar: {error}"),
+            )
+        })
 }
 
 fn existing_file(path: PathBuf, name: &str) -> io::Result<PathBuf> {

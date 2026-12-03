@@ -35,11 +35,21 @@ impl Orchestration {
         if *stop.borrow() {
             return Ok(TurnStatus::Interrupted);
         }
-        let configuration = registry::instances(&self.config)?
+        let mut configuration = registry::instances(&self.config)?
             .remove(&job.instance_id)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Provider instance unavailable")
             })?;
+        if configuration.driver == ProviderDriver::Claude {
+            let mut settings = configuration.resolved_instance_settings()?;
+            settings.claude.idle_compaction = settings.claude.idle_compaction.resolve(
+                self.lock()?
+                    .workspace
+                    .environment_preferences
+                    .idle_compaction,
+            );
+            configuration.instance_settings = Some(settings);
+        }
         let live = self.lock()?.idle_acp.remove(&job.thread_id);
         let (mut connection, native_id) = tokio::select! {
             biased;

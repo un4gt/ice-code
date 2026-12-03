@@ -5,9 +5,35 @@ use iced::{
         Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer,
         widget::{Operation, Tree, tree},
     },
+    widget::column,
     window,
 };
 use std::time::{Duration, Instant};
+
+pub(super) fn thought_preview(item: &Activity) -> Option<String> {
+    use pulldown_cmark::{Event, Parser};
+    if item.kind != ActivityKind::Reasoning {
+        return None;
+    }
+    let line = item
+        .detail
+        .as_deref()?
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())?;
+    let mut plain = String::new();
+    for event in Parser::new(line) {
+        if let Event::Text(s) | Event::Code(s) = event {
+            plain.push_str(&s);
+        }
+    }
+    let label = if plain.trim().is_empty() {
+        line
+    } else {
+        plain.trim()
+    };
+    Some(super::super::super::sidebar::short(label, 120))
+}
 
 pub(super) fn current(item: &Activity) -> String {
     if let Some((integration, tool)) = item.integration() {
@@ -17,7 +43,7 @@ pub(super) fn current(item: &Activity) -> String {
         return "Reading files…".into();
     }
     match item.kind {
-        ActivityKind::Reasoning => "Thinking…".into(),
+        ActivityKind::Reasoning => thought_preview(item).unwrap_or_else(|| "Thinking…".into()),
         ActivityKind::Command => format!(
             "Running {}",
             super::super::super::sidebar::short(display_command(&item.title), 64)
@@ -103,7 +129,11 @@ pub(super) fn summary(items: &[&Activity]) -> String {
         }
     }
     let Some(last) = parts.pop() else {
-        return "Reasoning".into();
+        return items
+            .iter()
+            .rev()
+            .find_map(|item| thought_preview(item))
+            .unwrap_or_else(|| "Reasoning".into());
     };
     let mut title = match parts.len() {
         0 => last,
@@ -112,6 +142,100 @@ pub(super) fn summary(items: &[&Activity]) -> String {
     };
     title[..1].make_ascii_uppercase();
     title
+}
+
+pub(super) fn entry<'a>(
+    cards: &Cards<'_>,
+    item: &'a Activity,
+    run: Uuid,
+    expanded: &HashSet<Disclosure>,
+) -> Element<'a, Message> {
+    let cs = cards.colors;
+    let size = cards.preferences.typography.chat_size();
+    let gap = size * 0.45;
+    let icon = match item.kind {
+        ActivityKind::Reasoning => lucide::BRAIN,
+        ActivityKind::Plan => lucide::LIST_CHECKS,
+        ActivityKind::Command => lucide::TERMINAL,
+        ActivityKind::Edit => lucide::FILE_DIFF,
+        ActivityKind::Tool => lucide::WRENCH,
+        ActivityKind::Search => lucide::SEARCH,
+        ActivityKind::Agent => lucide::BOT,
+    };
+    let color = match item.status {
+        ActivityStatus::Failed => cs.danger,
+        ActivityStatus::Interrupted => cs.muted.scale_alpha(0.6),
+        _ => cs.muted,
+    };
+    let title = thought_preview(item)
+        .unwrap_or_else(|| super::super::super::sidebar::short(&item.title.replace('\n', " "), 85));
+    let mut header = row![
+        icon.sized(size).color(color),
+        container(
+            text(title)
+                .size(size)
+                .color(color)
+                .wrapping(text::Wrapping::None)
+        )
+        .clip(true),
+    ]
+    .align_y(Center)
+    .spacing(gap);
+    let Some(detail) = item.detail.as_deref() else {
+        return container(header).padding([gap * 0.5, gap]).into();
+    };
+    let key = Disclosure::Activity(run, item.id.clone());
+    let open = expanded.contains(&key);
+    let arrow = if open {
+        lucide::CHEVRON_DOWN
+    } else {
+        lucide::CHEVRON_RIGHT
+    };
+    header = header.push(arrow.sized(size).color(color));
+    let toggle = change_row(header, Message::Toggle(key), gap);
+    if !open {
+        return toggle;
+    }
+    let body = match item.kind {
+        ActivityKind::Command | ActivityKind::Tool | ActivityKind::Edit => {
+            let title = if item.kind == ActivityKind::Command {
+                "Output"
+            } else {
+                "Details"
+            };
+            let output = cards
+                .selection
+                .plain(detail, size, shadcn_iced::font::mono(), None);
+            let scroll = crate::app::scrolling::vertical(output, |scroll| scroll.width(Fill));
+            style::surface(
+                column![
+                    row![
+                        text(title).size(size).color(cs.muted),
+                        Space::new().width(Fill),
+                        copy(detail, "Copy output")
+                    ]
+                    .align_y(Center),
+                    container(scroll).max_height(240.0),
+                ]
+                .spacing(gap),
+                cs.muted.scale_alpha(0.055),
+                gap,
+            )
+            .padding(gap * 1.5)
+            .into()
+        }
+        _ => cards.selection.plain(
+            detail,
+            size,
+            cards.preferences.typography.chat_font.font(),
+            Some(cs.muted),
+        ),
+    };
+    column![
+        toggle,
+        container(body).padding(iced::Padding::ZERO.left(size + 2.0 * gap).bottom(gap))
+    ]
+    .into()
 }
 
 pub(super) fn animated(label: String, size: f32, colors: Colors) -> Element<'static, Message> {
@@ -230,6 +354,11 @@ mod tests {
         let read = item(ActivityKind::Tool, "Read", &["a", "b", "a", "c", "d"]);
         let command = item(ActivityKind::Command, "cargo check", &[]);
         let reasoning = item(ActivityKind::Reasoning, "Reasoning", &[]);
+        let mut public_thought = reasoning.clone();
+        public_thought.detail = Some("**检查生成的图表**\n\n第二段摘要".into());
+        assert_eq!(current(&public_thought), "检查生成的图表");
+        assert_eq!(summary(&[&public_thought]), "检查生成的图表");
+        assert_eq!(current(&reasoning), "Thinking…");
         let mut group = vec![&mcp, &mcp, &reasoning, &read];
         group.extend(std::iter::repeat_n(&command, 23));
         assert_eq!(

@@ -12,14 +12,12 @@ use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     breadcrumb::breadcrumb,
     button::Size as ButtonSize,
-    card::{Size as CardSize, card},
-    dialog,
-    field::{Orientation, field},
+    dialog, font,
     icon::lucide,
     input::input,
     kbd::kbd,
     primitive::{
-        Layer,
+        Labelled, Layer,
         layer::{Animation, auto_focus},
     },
     select::{Size as SelectSize, select},
@@ -53,6 +51,15 @@ pub(super) mod providers;
 pub(super) mod scheduled;
 pub(super) mod threads;
 pub(super) mod typography;
+
+// T3 expresses Settings layout in rem. Keep the desktop density in logical
+// pixels so Iced can apply the window's display scale exactly once.
+const fn rem(value: f32) -> f32 {
+    12.8 * value
+}
+
+const TEXT_SM: f32 = rem(0.875);
+const TEXT_XS: f32 = rem(0.75);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
@@ -444,7 +451,7 @@ pub(super) enum Action {
     Environment(EnvironmentChange),
     RefreshProviders,
     LanguageChanged(&'static str),
-    ConfigureProvider(providers::Change),
+    ConfigureProvider(providers::Change, Option<uuid::Uuid>),
     ReviewGuides(bool),
     RenameProject {
         id: String,
@@ -459,6 +466,7 @@ pub(super) enum EnvironmentChange {
     WorktreeDirectory(Option<PathBuf>),
     ProviderUpdateChecks(bool),
     IncludeOtherProviderUsage(bool),
+    IdleCompaction(t3coder_core::provider::claude::IdleCompaction),
     BackgroundProfile(BackgroundProfile),
     WritingStyle(WritingStyleMode),
     WritingInstructions(String),
@@ -473,6 +481,7 @@ impl EnvironmentChange {
             }
             Self::WorktreeDirectory(path) => preferences.worktree_directory = path,
             Self::ProviderUpdateChecks(value) => preferences.enable_provider_update_checks = value,
+            Self::IdleCompaction(value) => preferences.idle_compaction = value,
             Self::IncludeOtherProviderUsage(value) => {
                 preferences.include_other_provider_usage = value
             }
@@ -1116,11 +1125,15 @@ impl Settings {
         backend: &'a Backend,
         cs: Colors,
     ) -> Element<'a, workbench::Message> {
-        let inset = if viewport.width >= 1024.0 { 40.0 } else { 24.0 };
+        let inset = if viewport.width.min(viewport.height) >= rem(64.0) {
+            rem(2.5)
+        } else {
+            rem(1.5)
+        };
         let panel: Element<'a, Message> = if self.open {
             let size = Size::new(
-                (viewport.width - 2.0 * inset).clamp(1.0, 1280.0),
-                (viewport.height - 2.0 * inset).clamp(1.0, 960.0),
+                (viewport.width - 2.0 * inset).clamp(1.0, rem(80.0)),
+                (viewport.height - 2.0 * inset).clamp(1.0, rem(60.0)),
             );
             container(self.view(backend, cs, size, viewport.height))
                 .id("settings-dialog")
@@ -1129,7 +1142,7 @@ impl Settings {
                 .padding(1)
                 .style(move |theme| iced::widget::container::Style {
                     background: Some(cs.background.into()),
-                    border: iced::border::rounded(16.0)
+                    border: iced::border::rounded(rem(1.0))
                         .color(shadcn_iced::tokens(theme).palette.border)
                         .width(1),
                     ..Default::default()
@@ -1156,19 +1169,23 @@ impl Settings {
         let providers = backend.providers.as_ref();
         let nav = navigation::sidebar(self.page, &self.query, cs);
         let content_area = size.width - 2.0 - navigation::SIDEBAR_WIDTH;
-        let horizontal_padding = if content_area >= 908.0 { 24.0 } else { 30.0 };
-        let content_width = (content_area - 2.0 * horizontal_padding).clamp(1.0, 848.0);
+        let horizontal_padding = if size.width >= rem(40.0) {
+            rem(1.5)
+        } else {
+            rem(1.25)
+        };
+        let content_width = (content_area.min(rem(56.0)) - 2.0 * horizontal_padding).max(1.0);
         let header = row![
             breadcrumb()
                 .separator(lucide::SLASH)
-                .item(text("Settings").size(14).color(cs.muted))
-                .page(self.page.name()),
+                .item(text("Settings").size(TEXT_SM).color(cs.muted))
+                .item(text(self.page.name()).size(TEXT_SM).color(cs.text)),
             Space::new().width(Fill),
             (self.page == Page::General).then(|| {
                 style::control_with(
                     row![
                         lucide::ROTATE_CCW.sized(13),
-                        text("Restore device defaults").size(13)
+                        text("Restore device defaults").size(TEXT_XS)
                     ]
                     .spacing(6)
                     .align_y(Center),
@@ -1191,9 +1208,9 @@ impl Settings {
         ]
         .spacing(9)
         .align_y(Center)
-        .height(47)
-        .padding(Padding::ZERO.left(20).right(8));
-        let mut body = column![].spacing(32).width(Fill);
+        .height(rem(3.0) - 1.0)
+        .padding(Padding::ZERO.left(rem(1.25)).right(rem(0.5)));
+        let mut body = column![].spacing(rem(2.0)).width(Fill);
         match self.page {
             Page::General => {
                 body = body
@@ -1340,7 +1357,7 @@ impl Settings {
                         "Ctrl + Enter for single-line prompts or Ctrl + Shift + Enter for multiline prompts"
                     }
                 };
-                body = body.push(providers::section(
+                body = body.push(group(
                     "Composer",
                     column![providers::detail_row(
                         "Send shortcut",
@@ -1365,7 +1382,7 @@ impl Settings {
                             switch(self.preferences.show_skills_in_slash_menu).on_toggle(Message::SlashSkills),
                         ),
                     )],
-                )).push(providers::section(
+                )).push(group(
                     "Follow-ups",
                     providers::detail_row(
                         "Follow-up behavior",
@@ -1397,7 +1414,7 @@ impl Settings {
                         viewport_height,
                     ));
                 if !self.provider_editor.use_remote {
-                    body = body.push(providers::section(
+                    body = body.push(group(
                     "Usage",
                     setting(
                         "Include other provider usage",
@@ -1409,6 +1426,28 @@ impl Settings {
                             }),
                     ),
                 ));
+                    use t3coder_core::provider::claude::IdleCompaction;
+                    body = body.push(group(
+                        "Advanced",
+                        setting(
+                            "Compact idle threads",
+                            "Default idle compaction behavior for Claude instances.",
+                            providers::claude::idle_compaction_select(
+                                backend
+                                    .workspace
+                                    .environment_preferences
+                                    .idle_compaction
+                                    .resolve(IdleCompaction::Default),
+                                &[
+                                    IdleCompaction::OnReturn,
+                                    IdleCompaction::BeforeCacheExpires,
+                                    IdleCompaction::Off,
+                                ],
+                                backend.session.is_some(),
+                                |v| Message::Environment(EnvironmentChange::IdleCompaction(v)),
+                            ),
+                        ),
+                    ));
                     let mut title_models = vec![TitleModelOption {
                         slug: None,
                         label: "Follow thread model".into(),
@@ -1429,7 +1468,7 @@ impl Settings {
                                 label: format!("{slug} (unavailable)"),
                             })
                         });
-                    body = body.push(providers::section(
+                    body = body.push(group(
                         "Text generators",
                         setting(
                             "Thread title model",
@@ -1527,8 +1566,8 @@ impl Settings {
             container(body)
                 .max_width(content_width + 2.0 * horizontal_padding)
                 .padding(Padding {
-                    top: 24.0,
-                    bottom: 48.0,
+                    top: rem(1.5),
+                    bottom: rem(3.0),
                     left: horizontal_padding,
                     right: horizontal_padding,
                 }),
@@ -1567,16 +1606,31 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T
 }
 
 fn group<'a>(title: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    let card = card()
-        .title(title)
-        .size(CardSize::Sm)
-        .content(content)
-        .content_padding([0, 6])
-        .width(Fill);
-    container(card)
+    let heading = container(text(title).size(rem(1.0)).font(font::semibold()))
+        .padding([0.0, rem(1.0)])
+        .height(rem(1.75))
+        .align_y(Center);
+    container(column![heading, card(content)].spacing(rem(0.625)))
         .id(navigation::row_id(title))
         .width(Fill)
         .into()
+}
+
+fn card<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Container<'a, Message> {
+    container(content)
+        .width(Fill)
+        .padding(1)
+        .clip(true)
+        .style(|theme| {
+            let palette = shadcn_iced::tokens(theme).palette;
+            container::Style {
+                background: Some(palette.background.into()),
+                border: iced::border::rounded(rem(0.75))
+                    .width(1)
+                    .color(palette.border),
+                ..Default::default()
+            }
+        })
 }
 
 fn diff_layout_select(layout: DiffLayout) -> Element<'static, Message> {
@@ -1627,13 +1681,27 @@ fn setting<'a>(
     description: impl Into<String>,
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    container(
-        field(title, control)
-            .description(description)
-            .orientation(Orientation::Responsive),
-    )
+    let label = column![
+        text(title)
+            .size(TEXT_SM)
+            .font(font::medium())
+            .line_height(1.43),
+        text(description.into())
+            .size(TEXT_XS)
+            .line_height(1.5)
+            .style(|theme| text::Style {
+                color: Some(shadcn_iced::tokens(theme).palette.muted_foreground),
+            }),
+    ]
+    .width(Fill)
+    .spacing(rem(0.25));
+    container(Labelled::new(
+        row![label, control.into()]
+            .spacing(rem(1.0))
+            .align_y(Center),
+    ))
     .id(navigation::row_id(title))
-    .padding([12, 10])
+    .padding([rem(0.75), rem(1.0)])
     .width(Fill)
     .into()
 }

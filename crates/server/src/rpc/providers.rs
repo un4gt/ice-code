@@ -38,14 +38,15 @@ pub(super) fn instances(state: &ServerState) -> io::Result<Value> {
         if let Some(program) = instance.command() {
             config["binaryPath"] = json!(program);
         }
-        values.insert(
-            id,
-            json!({
-                "driver":instance.driver.driver_kind(),
-                "displayName":instance.display_name.as_deref().unwrap_or(instance.driver.label()),
-                "enabled":instance.enabled(), "config":config
-            }),
-        );
+        let mut entry = json!({
+            "driver":instance.driver.driver_kind(),
+            "displayName":instance.display_name.as_deref().unwrap_or(instance.driver.label()),
+            "enabled":instance.enabled(), "config":config
+        });
+        if instance.driver.has_launch_settings() {
+            instance.instance_settings().write_instance(&mut entry);
+        }
+        values.insert(id, entry);
     }
     Ok(values.into())
 }
@@ -107,8 +108,35 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
                     enabled,
                     create: false,
                     custom_models: custom,
+                    instance_settings: catalog
+                        .instance_settings
+                        .map(|c| c.read_instance(instance))
+                        .transpose()?,
                 },
             )
+            .await?;
+    } else if let Some(mutation) = payload.get("projectProviderMutation") {
+        if !patch.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unexpected project settings patch",
+            ));
+        }
+        let project = mutation["projectId"]
+            .as_str()
+            .ok_or_else(|| super::commands::missing("Project ID"))?;
+        let id = mutation["instanceId"]
+            .as_str()
+            .ok_or_else(|| super::commands::missing("Provider ID"))?;
+        let enabled = serde_json::from_value(
+            mutation
+                .get("enabled")
+                .ok_or_else(|| super::commands::missing("Enabled"))?
+                .clone(),
+        )?;
+        state
+            .orchestration
+            .set_project_provider(&[project.to_owned()], id, enabled)
             .await?;
     } else if patch.len() == 1
         && let Some(projects) = patch.get("projectSettingsOverrides")
@@ -119,6 +147,10 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
             .await?;
     } else {
         let mut patch = patch.clone();
+        let idle = patch
+            .remove("idleCompaction")
+            .map(serde_json::from_value)
+            .transpose()?;
         let guides: Option<bool> = patch
             .remove("reviewGuidesEnabled")
             .map(serde_json::from_value)
@@ -126,6 +158,9 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
         let prefs: t3coder_core::provider::ModelPreferencesPatch =
             serde_json::from_value(Value::Object(patch))?;
         state.orchestration.update_environment(|_, settings| {
+            if let Some(mode) = idle {
+                settings.preferences.idle_compaction = mode;
+            }
             if let Some(enabled) = guides {
                 settings.review_guides_enabled = enabled;
             }

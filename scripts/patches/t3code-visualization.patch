@@ -1,0 +1,186 @@
+diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
+index 2edc4be1f..e8870a7ba 100644
+--- a/apps/web/src/components/ChatMarkdown.tsx
++++ b/apps/web/src/components/ChatMarkdown.tsx
+@@ -203,6 +203,7 @@ import {
+   renderHastWithIslands,
+   withProperties,
+ } from "./chat/markdownIslands";
++import { useEnvironmentHttpBaseUrl } from "~/state/environments";
+ import type { Element as HastElement } from "hast";
+ import { matchInlineSkills } from "@t3tools/shared/inlineSkills";
+ import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
+@@ -237,6 +238,7 @@ import { reportMarkdownActionFailure } from "./chat/markdownActionFailure";
+ const isAssetNotFoundError = Schema.is(AssetWorkspaceAssetNotFoundError);
+ 
+ interface ChatMarkdownProps {
++  visualizationMessageId?: string;
+   renderInsights?: boolean;
+   /** Compact markdown transforms remove blocks before rendering inside a label. */
+   inline?: boolean;
+@@ -1120,6 +1122,66 @@ const ChatMarkdownRendererContext = React.createContext<
+ // Isolate streamed source text from the renderer context; only offset-based renderers need it.
+ const ChatMarkdownTextContext = React.createContext("");
+ 
++const VisualizationMessageContext = React.createContext<string | undefined>(undefined);
++const VISUALIZATION_START = "\uE200visualize\uE202";
++const VISUALIZATION_END = "\uE201";
++
++function visualizationPath(source: string): string | null {
++  const marker = source.trim();
++  if (!marker.startsWith(VISUALIZATION_START) || !marker.endsWith(VISUALIZATION_END)) return null;
++  try {
++    const value: unknown = JSON.parse(marker.slice(VISUALIZATION_START.length, -1));
++    return value && typeof value === "object" && "path" in value && typeof value.path === "string"
++      ? value.path
++      : null;
++  } catch {
++    return null;
++  }
++}
++
++function VisualizationFrame(props: { thread: ScopedThreadRef; reply: string; path: string }) {
++  const base = useEnvironmentHttpBaseUrl(props.thread.environmentId);
++  const [document, setDocument] = useState<string | null>(null);
++  const [error, setError] = useState(false);
++  useEffect(() => {
++    if (!base) return;
++    const controller = new AbortController();
++    const url = new URL(
++      `/api/orchestration/threads/${encodeURIComponent(props.thread.threadId)}/visualizations/${encodeURIComponent(props.reply)}`,
++      base,
++    );
++    url.searchParams.set("path", props.path);
++    void fetch(url, { credentials: "include", signal: controller.signal })
++      .then(async (response) => {
++        if (!response.ok) throw new Error(String(response.status));
++        const html: unknown = await response.json();
++        if (typeof html !== "string") throw new Error("Invalid visualization");
++        if (!controller.signal.aborted) setDocument(html);
++      })
++      .catch(() => {
++        if (!controller.signal.aborted) setError(true);
++      });
++    return () => controller.abort();
++  }, [base, props.thread.threadId, props.reply, props.path]);
++  if (!document) {
++    return (
++      <span className="text-muted-foreground">
++        {error ? "Visualization unavailable" : "Loading visualization…"}
++      </span>
++    );
++  }
++  return (
++    <iframe
++      title={props.path.split(/[\\/]/).at(-1) || "Visualization"}
++      sandbox="allow-scripts"
++      referrerPolicy="no-referrer"
++      loading="lazy"
++      srcDoc={document}
++      className="my-3 h-[min(32rem,65vh)] w-full rounded-lg border border-border"
++    />
++  );
++}
++
+ // A quote card is a block. These say nothing else shares its paragraph or list item on that side.
+ const LIST_MARKER = String.raw`(?:[-*+]|\d+[.)])[ \t]+`;
+ const CITATION_LEADS_BLOCK = new RegExp(
+@@ -1162,8 +1224,36 @@ const CHAT_MARKDOWN_COMPONENTS = {
+     }
+     return <div {...props}>{children}</div>;
+   },
+-  p: function MarkdownParagraph({ node: _node, children, ...props }) {
++  p: function MarkdownParagraph({ node, children, ...props }) {
+     const { skills, threadRef, environmentId } = use(ChatMarkdownRendererContext);
++    const reply = use(VisualizationMessageContext);
++    const source = use(ChatMarkdownTextContext);
++    if (
++      reply &&
++      threadRef &&
++      node?.children[0]?.type === "text" &&
++      node.children[0].value.startsWith(VISUALIZATION_START)
++    ) {
++      const label = hastPlainTextDeep(node).trim();
++      // The static Markdown parser may omit positions and unescape JSON backslashes.
++      const original = node.position
++        ? source.slice(node.position.start.offset, node.position.end.offset)
++        : source
++            .split("\n")
++            .find(
++              (line) => line.trim() === label || line.trim().replaceAll("\\\\", "\\") === label,
++            );
++      const path = visualizationPath(original ?? label);
++      if (path)
++        return (
++          <VisualizationFrame
++            key={JSON.stringify([threadRef.environmentId, threadRef.threadId, reply, path])}
++            thread={threadRef}
++            reply={reply}
++            path={path}
++          />
++        );
++    }
+     return (
+       <p {...props}>
+         {renderSkillInlineMarkdownChildren(children, skills, threadRef, environmentId)}
+@@ -1970,6 +2060,11 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
+           );
+         }
+         case "p":
++          return (
++            node.children.some(
++              (child) => child.type === "text" && child.value.includes(VISUALIZATION_START),
++            ) || hastTextHasChip(node, skills)
++          );
+         case "li":
+           return hastTextHasChip(node, skills);
+         default:
+@@ -2045,6 +2140,7 @@ function ChatMarkdown({
+   lineBreaks = false,
+   parseRawHtml = true,
+   extensions = NO_EXTENSIONS,
++  visualizationMessageId,
+   renderInsights = false,
+   ...props
+ }: ChatMarkdownProps) {
+@@ -2082,16 +2178,18 @@ function ChatMarkdown({
+     >
+       <ChatMarkdownRendererContext value={componentState}>
+         <SharedTooltipProvider>
+-          {blocks.map((source, index) => (
+-            <MarkdownSource
+-              // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
+-              key={index}
+-              text={source}
+-              markdown={markdown}
+-              // Every block before the last is finished, so its parse can be reused.
+-              cache={!props.isStreaming || index < blocks.length - 1}
+-            />
+-          ))}
++          <VisualizationMessageContext value={visualizationMessageId}>
++            {blocks.map((source, index) => (
++              <MarkdownSource
++                // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
++                key={index}
++                text={source}
++                markdown={markdown}
++                // Every block before the last is finished, so its parse can be reused.
++                cache={!props.isStreaming || index < blocks.length - 1}
++              />
++            ))}
++          </VisualizationMessageContext>
+         </SharedTooltipProvider>
+       </ChatMarkdownRendererContext>
+       {localMediaPreview ? (
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 72fcf7901..eb28596e9 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -70,6 +70,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
+           >
+             <ChatMarkdown
+               text={messageText}
++              visualizationMessageId={row.message.id}
+               renderInsights
+               cwd={ctx.markdownCwd}
+               agentDirectories={() =>

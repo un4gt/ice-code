@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::Arc,
+};
 
 use t3coder_core::provider::ProjectProviderPatch;
 
@@ -13,7 +17,7 @@ impl Orchestration {
         enabled: bool,
     ) -> io::Result<()> {
         registry::set_instance_enabled(&self.config, id, enabled)?;
-        self.publish_provider_settings().await
+        self.publish_provider_settings(id).await
     }
 
     pub(crate) async fn configure_provider(
@@ -22,13 +26,22 @@ impl Orchestration {
         edit: registry::InstanceEdit,
     ) -> io::Result<()> {
         registry::update_instance(&self.config, id, edit)?;
-        self.publish_provider_settings().await
+        self.publish_provider_settings(id).await
     }
 
-    pub(crate) async fn publish_provider_settings(self: &Arc<Self>) -> io::Result<()> {
+    pub(crate) async fn publish_provider_settings(self: &Arc<Self>, id: &str) -> io::Result<()> {
         self.update_environment(|_, _| Ok(()))?;
-        self.reload_catalog().await;
+        self.refresh_instance(id).await;
         Ok(())
+    }
+
+    async fn refresh_instance(self: &Arc<Self>, id: &str) {
+        self.inventories
+            .lock()
+            .await
+            .retain(|(instance, _), _| instance != id);
+        self.refresh_instances(Some(id)).await;
+        self.resume_provider_queues();
     }
 
     pub(crate) async fn set_project_provider(
@@ -54,7 +67,7 @@ impl Orchestration {
             }
             Ok(())
         })?;
-        self.reload_catalog().await;
+        self.refresh_instance(id).await;
         Ok(())
     }
 
@@ -62,21 +75,36 @@ impl Orchestration {
         self: &Arc<Self>,
         patch: BTreeMap<String, Option<ProjectProviderPatch>>,
     ) -> io::Result<()> {
-        self.update_environment(|workspace, settings| {
+        let changed = self.update_environment(|workspace, settings| {
+            let mut changed = BTreeSet::new();
             for (project, entry) in patch {
                 if !workspace.projects.contains_key(&project) {
                     return Err(io::Error::new(io::ErrorKind::NotFound, "Unknown project"));
                 }
                 let overrides = &mut settings.preferences.project_settings_overrides;
+                let previous = overrides.get(&project).cloned().unwrap_or_default();
                 if let Some(entry) = entry {
-                    entry.apply(overrides.entry(project).or_default());
+                    entry.apply(overrides.entry(project.clone()).or_default());
                 } else {
                     overrides.remove(&project);
                 }
+                let next = overrides.get(&project);
+                for id in previous.provider_instances.keys().chain(
+                    next.into_iter()
+                        .flat_map(|record| record.provider_instances.keys()),
+                ) {
+                    if previous.provider_instances.get(id).and_then(|v| v.enabled)
+                        != next
+                            .and_then(|r| r.provider_instances.get(id))
+                            .and_then(|v| v.enabled)
+                    {
+                        changed.insert(id.clone());
+                    }
+                }
             }
-            Ok(())
+            Ok(changed)
         })?;
-        self.reload_catalog().await;
+        futures_util::future::join_all(changed.iter().map(|id| self.refresh_instance(id))).await;
         Ok(())
     }
 }

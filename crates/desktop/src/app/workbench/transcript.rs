@@ -32,6 +32,7 @@ pub(super) mod media;
 pub(super) mod navigation;
 mod prose;
 mod selection;
+mod visualization;
 
 pub(super) const RAIL_WIDTH: f32 = navigation::WIDTH;
 
@@ -88,6 +89,13 @@ pub(in crate::app) enum Message {
     WrapCode(prose::CodeKey),
     Inspect(gallery::Selection),
     InlineImage(usize),
+    ChartLoaded {
+        path: String,
+        request: Uuid,
+        result: Result<std::sync::Arc<visualization::Document>, String>,
+    },
+    SelectChart(Uuid, usize, usize),
+    OpenVisualization(std::sync::Arc<visualization::Document>),
     ImageLoaded {
         source: String,
         request: Uuid,
@@ -109,11 +117,7 @@ enum Preview {
     Diff(Uuid, Option<usize>),
 }
 
-#[derive(Default)]
-struct Reply {
-    source: String,
-    document: markdown::Content,
-}
+use visualization::{Block, Reply};
 
 struct Changes {
     source: String,
@@ -128,6 +132,7 @@ pub(super) struct Transcript {
     pending_jump: Option<String>,
     prompts: HashMap<String, (Uuid, markdown::Content)>,
     replies: HashMap<Uuid, Reply>,
+    charts: visualization::Charts,
     pub(super) images: media::Images,
     changes: HashMap<Uuid, Changes>,
     expanded: HashSet<Disclosure>,
@@ -145,6 +150,7 @@ impl Default for Transcript {
             pending_jump: None,
             prompts: HashMap::new(),
             replies: HashMap::new(),
+            charts: Default::default(),
             images: media::Images::default(),
             changes: HashMap::new(),
             expanded: HashSet::new(),
@@ -188,7 +194,9 @@ impl Transcript {
         let Some(thread) = thread else {
             return Task::none();
         };
-        self.images.set_directory(directory);
+        if self.images.set_directory(directory) {
+            self.charts = Default::default();
+        }
         for run in &thread.runs {
             self.prompts
                 .entry(run.message_id.clone())
@@ -218,22 +226,14 @@ impl Transcript {
             }
             for reply in &run.replies {
                 let cached = self.replies.entry(reply.id).or_default();
-                if cached.source == reply.text {
-                    continue;
-                }
-                if let Some(delta) = reply.text.strip_prefix(&cached.source) {
-                    cached.document.push_str(delta);
-                } else {
-                    cached.document = markdown::Content::parse(&reply.text);
-                }
-                cached.source.clone_from(&reply.text);
+                cached.sync(&reply.text);
             }
         }
         let sources = self
             .prompts
             .values()
             .map(|(_, document)| document)
-            .chain(self.replies.values().map(|reply| &reply.document));
+            .chain(self.replies.values().flat_map(|reply| reply.documents()));
         let images = Task::batch(
             sources
                 .filter(|_| load_images)
@@ -245,7 +245,13 @@ impl Transcript {
         } else {
             Task::none()
         };
-        Task::batch([images, scroll])
+        let charts = Task::batch(
+            self.replies
+                .values()
+                .flat_map(|reply| reply.paths())
+                .filter_map(|path| self.charts.load(directory?, path)),
+        );
+        Task::batch([images, charts, scroll])
     }
 
     pub(super) fn resume(&self) -> Task<Message> {
@@ -379,6 +385,7 @@ impl Transcript {
                 }
             }
             Message::OpenFileInEditor(_)
+            | Message::OpenVisualization(_)
             | Message::RevealFile(_)
             | Message::OpenLink(_)
             | Message::Fork { .. } => {}
@@ -394,6 +401,27 @@ impl Transcript {
             }
             // The workbench opens image galleries over the whole window.
             Message::Inspect(_) | Message::InlineImage(_) => {}
+            Message::ChartLoaded {
+                path,
+                request,
+                result,
+            } => {
+                if self.charts.finish(path, request, result)
+                    && self.follow
+                    && let Some(thread) = &self.thread
+                {
+                    return latest(thread);
+                }
+            }
+            Message::SelectChart(reply, block, index) => {
+                if let Some(Block::Chart { selected, .. }) = self
+                    .replies
+                    .get_mut(&reply)
+                    .and_then(|reply| reply.blocks.get_mut(block))
+                {
+                    *selected = index;
+                }
+            }
             Message::ImageLoaded {
                 source,
                 request,
@@ -482,7 +510,16 @@ impl Transcript {
                 .width(Fill);
             let mut group = 0;
             let mut has_live_group = false;
-            let mut items = run.timeline().into_iter().peekable();
+            let mut items = run
+                .timeline()
+                .into_iter()
+                .filter(|entry| {
+                    !matches!(entry, TimelineEntry::Activity(item) if
+                    item.kind == t3coder_core::orchestration::ActivityKind::Reasoning &&
+                    item.status == ActivityStatus::Completed &&
+                    item.detail.as_deref().is_none_or(|s| s.trim().is_empty()))
+                })
+                .peekable();
             let mut previous_was_steer = false;
             while let Some(item) = items.next() {
                 let show_steer_marker =
@@ -622,15 +659,34 @@ impl Transcript {
         selection: &selection::Document,
     ) -> Element<'a, Message> {
         let body = match self.replies.get(&reply.id) {
-            Some(cached) if !cached.document.items().is_empty() => prose::view(
-                cached.document.items(),
-                reply.id,
-                cs,
-                typography,
-                &self.wrap_overrides,
-                &self.images,
-                selection,
-            ),
+            Some(cached) if !cached.blocks.is_empty() => column(
+                cached
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, block)| match block {
+                        Block::Markdown(document) => prose::view(
+                            document.items(),
+                            reply.id,
+                            cs,
+                            typography,
+                            &self.wrap_overrides,
+                            &self.images,
+                            selection,
+                        ),
+                        Block::Chart { path, selected } => self.charts.view(
+                            path,
+                            *selected,
+                            reply.id,
+                            i,
+                            typography.chat_size(),
+                            cs,
+                        ),
+                    }),
+            )
+            .spacing(typography.chat_size() * 0.75)
+            .width(Fill)
+            .into(),
             _ => selection.plain(
                 &reply.text,
                 typography.chat_size(),

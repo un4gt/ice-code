@@ -38,6 +38,7 @@ async function workspace(t) {
 
 function client(cwd, override) {
   const child = spawn(process.execPath, [sidecar], {
+    env: { ...process.env, CLAUDE_CONFIG_DIR: join(cwd, "test-config"), ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
     cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
   });
   let stderr = "";
@@ -74,8 +75,8 @@ function client(cwd, override) {
   };
 }
 
-async function boot(host, isProbe) {
-  host.send("boot", { probe: isProbe, claude_path: host.override, cwd: host.cwd });
+async function boot(host, isProbe, overrides = {}) {
+  host.send("boot", { probe: isProbe, claude_path: host.override, cwd: host.cwd, ...overrides });
   assert.deepEqual(await host.next(), {
     v: 1, type: "hello", sdk_version: "0.3.321", cli_version: "2.1.321",
   });
@@ -105,6 +106,31 @@ async function finish(host, turn, status) {
 }
 
 const jsonFile = async (cwd, name) => JSON.parse(await readFile(join(cwd, name), "utf8"));
+
+test("returns the chosen resume action to the SDK and skips the question when disabled", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  for (const mode of ["onReturn", "off"]) {
+    const host = connect();
+    await boot(host, false, { idle_compaction: mode });
+    const turn = start(host, randomUUID(), "resume dialog");
+    if (mode === "onReturn") {
+      let event;
+      do {
+        event = await host.next();
+        assert.equal(event.type, "event");
+        assert.notEqual(event.event, "finished");
+      } while (event.event !== "questions");
+      const [question] = event.questions;
+      assert.match(question.question, /185,000/);
+      host.send("respond", { turn_id: turn, id: event.id, approved: true,
+        answers: { [question.id]: { answers: ["Compact"] } } });
+    }
+    await finish(host, turn, "completed");
+    assert.deepEqual(await jsonFile(cwd, "fixture-dialog.json"), {
+      behavior: "completed", result: mode === "onReturn" ? "compact" : "continue",
+    });
+  }
+});
 
 test("probes the SDK without delivering a prompt and reports missing local auth", async (t) => {
   const { cwd, connect } = await workspace(t);
@@ -174,7 +200,8 @@ test("streams attachments and maps SDK approvals, answers, interrupt and resume"
   assert.ok(args.includes("--effort=xhigh"));
   assert.ok(args.includes("--permission-mode=default"));
   assert.ok(!args.includes("--allow-dangerously-skip-permissions"));
-  const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+  const settingArg = args.find((arg) => arg.startsWith("--settings="));
+  const settings = JSON.parse(settingArg ? settingArg.slice("--settings=".length) : args[args.indexOf("--settings") + 1]);
   assert.ok(settings.permissions.ask.includes("Bash"));
   assert.ok(settings.permissions.ask.includes("Write"));
 
@@ -233,4 +260,17 @@ test("only full access enables bypass and a plan requires approval to enter its 
   const fullArgs = await jsonFile(cwd, "fixture-initialize.json");
   assert.ok(fullArgs.includes("--permission-mode=bypassPermissions"));
   assert.ok(fullArgs.includes("--allow-dangerously-skip-permissions"));
+});
+
+test("passes instance launch arguments as argv and merges the compaction threshold with turn settings", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, true, { launch_args: ["--add-dir", "folder with spaces"], auto_compact_window: 786432 });
+  assert.equal((await host.next()).type, "models");
+  const args = await jsonFile(cwd, "fixture-initialize.json");
+  assert.equal(args[args.indexOf("--add-dir") + 1], "folder with spaces");
+  const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+  assert.equal(settings.autoCompactWindow, 786432);
+  assert.equal(settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "786432");
+  assert.equal(settings.disableAllHooks, true);
 });

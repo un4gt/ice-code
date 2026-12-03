@@ -1,5 +1,5 @@
 use iced::{
-    Border, Center, Color, Element, Fill, Pixels, Size, Theme, border,
+    Border, Center, Color, Element, Fill, Pixels, Shadow, Size, Theme, Vector, border,
     keyboard::{Key, key::Named},
     widget::{Space, column, container, row, text, text_editor},
 };
@@ -19,6 +19,7 @@ use crate::app::{
 };
 
 pub(super) const EDITOR: &str = "composer-editor";
+const SHELL_RADIUS: f32 = 12.0;
 
 impl Composer {
     pub(in crate::app::workbench) fn workspace_access(
@@ -210,7 +211,8 @@ impl Composer {
         let shell = focus::FocusWithin::new(body.push(controls), shell_style)
             .padding([input_size * 0.45, input_size * 0.65])
             .width(Fill);
-        let mut layers = iced::widget::stack![container(shell).id("composer-shell")];
+        let mut layers =
+            iced::widget::stack![container(shell).id("composer-shell").style(shell_surface)];
         if let Some(menu) = &self.suggestions {
             layers = layers.push(super::suggestions::popup::view(
                 menu.view(cs),
@@ -221,18 +223,35 @@ impl Composer {
     }
 }
 
+fn shell_surface(theme: &Theme) -> container::Style {
+    let fill = if theme.extended_palette().is_dark {
+        tokens(theme).palette.card
+    } else {
+        Color::WHITE
+    };
+    container::Style {
+        background: Some(fill.into()),
+        border: border::rounded(SHELL_RADIUS),
+        shadow: Shadow {
+            color: Color::BLACK.scale_alpha(0.055),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
+        },
+        ..Default::default()
+    }
+}
+
 fn shell_style(theme: &Theme, status: focus::Status) -> focus::Style {
     let palette = tokens(theme).palette;
     focus::Style {
-        background: Some(palette.card.into()),
         border: Border {
             color: if status.focused {
-                shadcn_iced::theme::alpha(palette.foreground, 0.32)
+                palette.ring.scale_alpha(0.55)
             } else {
-                palette.border
+                palette.border.scale_alpha(0.6)
             },
             width: 1.0,
-            radius: border::radius(12.0),
+            radius: border::radius(SHELL_RADIUS),
         },
         ..focus::Style::default()
     }

@@ -80,9 +80,7 @@ impl Pi {
                 .ok_or_else(|| invalid("Invalid Pi extension path"))?
                 .into(),
         ]);
-        let mut rpc = launch
-            .start(&cwd, Some(&session_dir), &mut Default::default())
-            .await?;
+        let mut rpc = launch.start(&cwd, Some(&session_dir), None).await?;
         let initial = match State::read(&mut rpc)
             .await
             .and_then(|state| Session::from_state(state, &canonical_sessions))
@@ -161,7 +159,7 @@ impl Pi {
         cwd: &Path,
     ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
         use t3coder_core::provider::inventory::{Inventory, Skill};
-        let mut rpc = config.start(cwd, None, &mut Default::default()).await?;
+        let mut rpc = config.start(cwd, None, None).await?;
         let response = timeout(
             Duration::from_secs(30),
             rpc.call(serde_json::json!({"type":"get_commands"})),
@@ -223,11 +221,15 @@ impl Pi {
         runtime: &mut super::registry::ProviderRuntime,
     ) -> io::Result<Vec<ProviderModel>> {
         let cwd = absolute_dir(cwd)?;
-        let mut rpc = config.start(&cwd, None, runtime).await?;
+        let mut rpc = config.start(&cwd, None, Some(runtime)).await?;
         let result = timeout(Duration::from_secs(45), catalog::discover(&mut rpc)).await;
         let closed = rpc.shutdown().await;
         let models = result.map_err(|_| timed_out("model discovery"))??;
         closed?;
+        if !models.is_empty() {
+            runtime.auth = t3coder_core::provider::AuthStatus::Authenticated;
+            runtime.auth_label = Some("pi".into());
+        }
         Ok(models)
     }
 

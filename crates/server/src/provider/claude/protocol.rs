@@ -23,6 +23,11 @@ pub(super) enum Command<'a> {
         probe: bool,
         cwd: &'a Path,
         claude_path: &'a Path,
+        launch_args: &'a [String],
+        pinned_aliases: &'a [String],
+        sensitive_names: Vec<&'a str>,
+        auto_compact_window: Option<u32>,
+        idle_compaction: t3coder_core::provider::claude::IdleCompaction,
     },
     Start {
         turn_id: &'a str,
@@ -70,6 +75,8 @@ pub(super) enum Frame {
     },
     Models {
         models: Vec<Model>,
+        #[serde(default)]
+        auth_label: Option<String>,
         #[serde(default)]
         commands: Vec<serde_json::Value>,
         #[serde(default)]
@@ -135,6 +142,8 @@ pub(super) enum Outcome {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Model {
     value: String,
+    resolved_model: Option<String>,
+    backend_slug: Option<String>,
     display_name: String,
     #[serde(default)]
     is_default: bool,
@@ -146,7 +155,83 @@ pub(super) struct Model {
     supports_fast_mode: bool,
 }
 
-pub(super) fn catalog(models: Vec<Model>) -> Vec<ProviderModel> {
+// Bundled fallback from T3's Claude model-manifest (43dc7ddc9). Runtime gateway
+// routes and explicitly configured custom models remain independently selectable.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogEntry {
+    slug: String,
+    name: String,
+    aliases: Vec<String>,
+    minimum: Option<String>,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+    fast: bool,
+    default: bool,
+}
+pub(super) fn catalog(
+    models: Vec<Model>,
+    runtime: &mut super::ProviderRuntime,
+) -> std::io::Result<Vec<ProviderModel>> {
+    let version = runtime
+        .version
+        .as_deref()
+        .and_then(|v| semver::Version::parse(v).ok());
+    let entries: Vec<CatalogEntry> = serde_json::from_str(include_str!("catalog.json"))?;
+    let mut known = std::collections::BTreeMap::new();
+    let mut catalog = Vec::new();
+    for entry in entries {
+        if entry
+            .minimum
+            .as_deref()
+            .and_then(|v| semver::Version::parse(v).ok())
+            .is_some_and(|min| version.as_ref().is_none_or(|v| *v < min))
+        {
+            continue;
+        }
+        known.insert(entry.slug.to_lowercase(), entry.slug.clone());
+        for alias in entry.aliases {
+            known.insert(alias.to_lowercase(), entry.slug.clone());
+        }
+        catalog.push(ProviderModel {
+            slug: entry.slug,
+            name: entry.name,
+            is_default: entry.default,
+            supports_fast: entry.fast,
+            fast_service_tier: None,
+            reasoning_efforts: entry.efforts,
+            default_reasoning_effort: entry.default_effort,
+        });
+    }
+    let models = models.into_iter().filter_map(|mut model| {
+        if model.value == "default" {
+            return None;
+        }
+        if let Some(slug) = model
+            .backend_slug
+            .as_ref()
+            .and_then(|s| known.get(&s.to_lowercase()))
+        {
+            runtime
+                .claude_model_routes
+                .entry(slug.clone())
+                .or_insert(model.value);
+            return None;
+        }
+        if known.contains_key(&model.value.to_lowercase()) {
+            let resolved = model.resolved_model.take()?;
+            if resolved.is_empty() || known.contains_key(&resolved.to_lowercase()) {
+                return None;
+            }
+            model.value = resolved;
+        }
+        Some(model)
+    });
+    catalog.extend(reported_models(models));
+    Ok(catalog)
+}
+
+fn reported_models(models: impl Iterator<Item = Model>) -> Vec<ProviderModel> {
     let mut seen = HashSet::new();
     models
         .into_iter()

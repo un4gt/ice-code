@@ -268,6 +268,7 @@ impl Orchestration {
                 .map(|task| task.id)
                 .collect()
         };
+        self.compact_idle_threads(&mut store, now.timestamp())?;
         for task in tasks {
             self.start_scheduled(&mut store, task, true)?;
         }

@@ -19,7 +19,7 @@ pub(super) enum Message {
     Resized(window::Id, Size),
     Focus(window::Id, bool),
     KeyPress(window::Id, KeyPress),
-    CommandModifier(window::Id, bool),
+    Modifiers(window::Id, Modifiers),
     Titlebar(titlebar::Message),
     MainMaximized(bool),
 }
@@ -48,7 +48,7 @@ pub(super) enum Shortcut {
     UsageMetric(Metric),
     UsagePeriod(Period),
     ModelPicker,
-    ModelPickerJump(u8),
+    NumberedJump(u8),
     ModelPickerStep(bool),
     Back,
     Forward,
@@ -58,7 +58,7 @@ pub(super) enum Shortcut {
 pub(super) enum Action {
     Task(Task<Message>),
     Shortcut(Shortcut),
-    CommandModifier(bool),
+    Modifiers(Modifiers),
     Quit,
 }
 
@@ -124,7 +124,7 @@ impl Windows {
         find_bar_open: bool,
     ) -> Action {
         match message {
-            Message::Focus(id, false) if id == self.main => Action::CommandModifier(false),
+            Message::Focus(id, false) if id == self.main => Action::Modifiers(Modifiers::empty()),
             Message::Focus(..) => Action::Task(Task::none()),
             Message::CloseRequested(id) | Message::Closed(id) if id == self.main => Action::Quit,
             Message::CloseRequested(_) | Message::Closed(_) => Action::Task(Task::none()),
@@ -143,10 +143,8 @@ impl Windows {
             Message::KeyPress(id, press) if id == self.main => press
                 .shortcut(keybindings, usage_open, find_bar_open)
                 .map_or_else(|| Action::Task(Task::none()), Action::Shortcut),
-            Message::CommandModifier(id, pressed) if id == self.main => {
-                Action::CommandModifier(pressed)
-            }
-            Message::CommandModifier(..) | Message::KeyPress(..) => Action::Task(Task::none()),
+            Message::Modifiers(id, modifiers) if id == self.main => Action::Modifiers(modifiers),
+            Message::Modifiers(..) | Message::KeyPress(..) => Action::Task(Task::none()),
         }
     }
 
@@ -168,7 +166,7 @@ impl Windows {
 fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
     match &event {
         Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-            return Some(Message::CommandModifier(id, modifiers.command()));
+            return Some(Message::Modifiers(id, *modifiers));
         }
         Event::Window(window::Event::Unfocused) => {
             return Some(Message::Focus(id, false));
@@ -273,7 +271,9 @@ impl Shortcut {
                 (
                     Key::Character(digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")),
                     false,
-                ) => Some(Self::ModelPickerJump(digit.as_bytes()[0] - b'1')),
+                ) if modifiers == Modifiers::COMMAND => {
+                    Some(Self::NumberedJump(digit.as_bytes()[0] - b'1'))
+                }
                 _ => None,
             };
         }

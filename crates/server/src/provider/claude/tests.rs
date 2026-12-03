@@ -8,6 +8,104 @@ use super::*;
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[test]
+fn cache_expiry_tracks_the_latest_request_start_and_its_own_usage() {
+    let mut projection = events::Projection::default();
+    let turn = Turn {
+        thread_id: "t".into(),
+        turn_id: "r".into(),
+    };
+    let mut events = VecDeque::new();
+    let mut check = |frame, expected_tokens, ttl: Option<i64>| {
+        let before = time::OffsetDateTime::now_utc().unix_timestamp();
+        projection.message(&turn, frame, &mut events);
+        let Some(ProviderEvent::ClaudeCache {
+            used_tokens,
+            expires_at,
+            ..
+        }) = events.pop_front()
+        else {
+            panic!("expected per-request cache information");
+        };
+        assert_eq!(used_tokens, expected_tokens);
+        if let Some(ttl) = ttl {
+            assert!(expires_at.is_some_and(|end| (before - 2..=before + 2).contains(&(end - ttl))));
+        } else {
+            assert_eq!(expires_at, None);
+        }
+    };
+    let start = |id, usage| json!({"type":"stream_event","event":{"type":"message_start","message":{"id":id,"usage":usage}}});
+    check(
+        start(
+            "m",
+            json!({"input_tokens":199999,"cache_creation":{"ephemeral_1h_input_tokens":10,"ephemeral_5m_input_tokens":5}}),
+        ),
+        199999,
+        Some(3600),
+    );
+    check(
+        json!({"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":2}}}),
+        200001,
+        Some(3600),
+    );
+    check(
+        start("next", json!({"cache_read_input_tokens":210000})),
+        210000,
+        None,
+    );
+    check(
+        json!({"type":"assistant","message":{"id":"unstreamed","usage":{"input_tokens":201000}}}),
+        0,
+        None,
+    );
+}
+
+#[test]
+fn launch_args_keep_windows_paths_and_empty_arguments() {
+    assert_eq!(
+        t3coder_core::provider::instance::launch_arguments(
+            r#"--add-dir E:\Projects\ice --add-dir "C:\more files" --option ''"#
+        ),
+        [
+            "--add-dir",
+            r"E:\Projects\ice",
+            "--add-dir",
+            r"C:\more files",
+            "--option",
+            ""
+        ]
+    );
+}
+
+#[test]
+fn model_catalog_filters_by_cli_version_and_preserves_gateway_routes() -> io::Result<()> {
+    let mut runtime = ProviderRuntime {
+        version: Some("2.1.279".into()),
+        ..Default::default()
+    };
+    let wire = "us.anthropic.claude-opus-4-6-v1:0";
+    let models = serde_json::from_value(json!([
+        {"value":wire, "displayName":"Bedrock Opus", "backendSlug":"claude-opus-4-6"},
+        {"value":"default", "displayName":"Default"},
+        {"value":"custom-router", "displayName":"Gateway"}
+    ]))?;
+    let catalog = protocol::catalog(models, &mut runtime)?;
+    assert_eq!(
+        runtime
+            .claude_model_routes
+            .get("claude-opus-4-6")
+            .map(String::as_str),
+        Some(wire)
+    );
+    assert!(
+        catalog
+            .iter()
+            .all(|m| !matches!(m.slug.as_str(), "default" | "claude-opus-5-5") && m.slug != wire)
+    );
+    assert!(catalog.iter().any(|m| m.slug == "custom-router"));
+    Ok(())
+}
+
 fn fixture() -> Config {
     Config {
         claude_path: Some(
@@ -74,12 +172,18 @@ async fn probes_runtime_status_and_only_advertises_declared_model_options() -> i
     let models = Claude::probe(&config, cwd, &mut runtime).await?;
     assert_eq!(runtime.resolved_path, config.claude_path);
     assert!(runtime.version.is_some());
-    assert_eq!(models.len(), 2);
-    assert!(models[0].is_default);
-    assert_eq!(models[0].reasoning_efforts, ["low", "xhigh", "max"]);
-    assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("xhigh"));
-    assert!(models[1].reasoning_efforts.is_empty());
-    assert!(models[1].supports_fast);
+    assert!(
+        models
+            .iter()
+            .any(|m| m.is_default && m.slug.starts_with("claude-"))
+    );
+    assert!(models.iter().all(|m| m.slug != "default"));
+    let custom = models
+        .iter()
+        .filter(|m| m.slug == "custom")
+        .collect::<Vec<_>>();
+    assert_eq!(custom.len(), 1);
+    assert!(custom[0].reasoning_efforts.is_empty() && custom[0].supports_fast);
 
     for (path, kind) in [
         ("no-auth", io::ErrorKind::PermissionDenied),

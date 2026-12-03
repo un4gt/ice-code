@@ -29,7 +29,7 @@ jobs:
     needs: version
     runs-on: ubuntu-24.04
     steps:
-      # The two Ice patches apply to this exact web source revision.
+      # The Ice patches apply to this exact web source revision.
       - uses: actions/checkout@v4
         with:
           repository: pingdotgg/t3code
@@ -42,6 +42,7 @@ jobs:
       - run: |
           git apply ice-source/scripts/patches/t3code-terminal-focus.patch
           git apply ice-source/scripts/patches/t3code-follow-up.patch
+          git apply ice-source/scripts/patches/t3code-visualization.patch
       - uses: ./.github/actions/setup-ci-deps
         with:
           # Web's license generator also reads Server and Desktop dependency metadata.

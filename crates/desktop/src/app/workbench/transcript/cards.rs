@@ -4,15 +4,7 @@ use iced::{
     Center, ContentFit, Element, Fill, Right,
     widget::{Space, column, container, image, row, text},
 };
-use shadcn_iced::{
-    attachment::attachment,
-    bubble,
-    button::Size,
-    code_block::code_block,
-    icon::lucide,
-    tooltip::tooltip,
-    trace::{Status, trace, trace_line},
-};
+use shadcn_iced::{attachment::attachment, bubble, button::Size, icon::lucide, tooltip::tooltip};
 use t3coder_core::orchestration::{
     Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, Run, RunStatus,
 };
@@ -162,7 +154,6 @@ impl Cards<'_> {
     ) -> Element<'a, Message> {
         let cs = self.colors;
         let font_size = self.preferences.typography.chat_size();
-        let selection = self.selection;
         let key = Disclosure::Work(run.id, group);
         let opened = expanded.contains(&key);
         let label: Element<'_, Message> = if let Some(item) = live {
@@ -180,81 +171,33 @@ impl Cards<'_> {
         let main: Element<'_, Message> = if items.is_empty() {
             container(label).padding([3, 4]).into()
         } else {
-            style::control_with(
-                row![
-                    label,
-                    if opened {
-                        lucide::CHEVRON_DOWN
-                    } else {
-                        lucide::CHEVRON_RIGHT
-                    }
-                    .sized(13)
-                    .color(cs.muted),
-                ]
-                .align_y(Center)
-                .spacing(5),
-                ButtonStyle::Quiet,
+            let arrow = if opened {
+                lucide::CHEVRON_DOWN
+            } else {
+                lucide::CHEVRON_RIGHT
+            };
+            shadcn_iced::primitive::Pressable::new(
+                row![label, arrow.sized(font_size).color(cs.muted)]
+                    .align_y(Center)
+                    .spacing(font_size * 0.4),
             )
-            .size(Size::Xs)
-            .padding_x(4.0)
+            .padding([font_size * 0.25, 4.0])
+            .focusable(true)
+            .style(|theme, status| {
+                shadcn_iced::button::style(theme, status, shadcn_iced::button::Variant::Ghost)
+            })
             .on_press(Message::Toggle(key))
             .into()
         };
-        let mut card = column![main].spacing(4).width(Fill);
+        let mut card = column![main].spacing(font_size * 0.3).width(Fill);
         if opened {
+            let entries = items
+                .into_iter()
+                .map(|item| activity::entry(self, item, run.id, expanded));
             card = card.push(
-                container(trace(items.into_iter().map(|item| {
-                    let icon = match item.kind {
-                        ActivityKind::Reasoning => lucide::BRAIN,
-                        ActivityKind::Plan => lucide::LIST_CHECKS,
-                        ActivityKind::Command => lucide::TERMINAL,
-                        ActivityKind::Edit => lucide::FILE_DIFF,
-                        ActivityKind::Tool => lucide::WRENCH,
-                        ActivityKind::Search => lucide::SEARCH,
-                        ActivityKind::Agent => lucide::BOT,
-                    };
-                    let status = match item.status {
-                        ActivityStatus::Completed => Status::Done,
-                        ActivityStatus::Running => Status::Running,
-                        ActivityStatus::Failed => Status::Error,
-                        ActivityStatus::Interrupted => Status::Pending,
-                    };
-                    let line = trace_line(super::super::sidebar::short(
-                        &item.title.replace('\n', " "),
-                        85,
-                    ))
-                    .icon(icon)
-                    .status(status);
-                    if let Some(detail) = &item.detail {
-                        let key = Disclosure::Activity(run.id, item.id.clone());
-                        let open = expanded.contains(&key);
-                        let detail: Element<'a, Message> = match item.kind {
-                            ActivityKind::Command | ActivityKind::Tool | ActivityKind::Edit => {
-                                selection.code(
-                                    detail,
-                                    shadcn_iced::style::text::SM,
-                                    code_block(detail)
-                                        .title(if item.kind == ActivityKind::Command {
-                                            "Output"
-                                        } else {
-                                            "Details"
-                                        })
-                                        .wrap(true)
-                                        .max_height(240.0)
-                                        .copy_button(Message::Copy(detail.clone()), false)
-                                        .into(),
-                                )
-                            }
-                            _ => selection.plain(detail, 13.0, iced::Font::DEFAULT, Some(cs.muted)),
-                        };
-                        line.collapsible(detail)
-                            .open(open, move |_| Message::Toggle(key.clone()))
-                            .into()
-                    } else {
-                        line.into()
-                    }
-                })))
-                .padding([6, 4]),
+                iced::widget::Column::with_children(entries)
+                    .padding([0, 4])
+                    .width(Fill),
             );
         }
         card.into()

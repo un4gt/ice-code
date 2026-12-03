@@ -263,6 +263,8 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_cache_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<RunOutput>,
@@ -669,6 +671,7 @@ impl Run {
             started_at: None,
             completed_at: None,
             token_usage: None,
+            claude_cache_expires_at: None,
             output_schema: None,
             output: None,
             delivery: None,

@@ -8,7 +8,7 @@ const readline = require("node:readline");
 
 const [, , ...args] = process.argv;
 if (args.includes("--version")) {
-  console.log(process.env.ICE_PI_FIXTURE_VERSION ?? "1.6.1");
+  console.error(process.env.ICE_PI_FIXTURE_VERSION ?? "v1.7.3");
   process.exit(0);
 }
 
@@ -45,7 +45,7 @@ let hung = false;
 let prompt;
 const steers = [];
 const models = [
-  { provider: "group/region", id: "beta", name: "图像", input: ["text", "image"], serviceTiers: [{id:"priority"}] },
+  { provider: "group/region", id: "beta", name: "图像", input: ["text", "image"], reasoning: true, thinkingLevelMap: { off: null, minimal: null, medium: null, high: null, xhigh: "xhigh", max: "max" }, serviceTiers: [{id:"priority"}] },
   { provider: "group", id: "region/beta", name: "文本", input: ["text"] },
   { provider: "fixture", id: "unavailable", name: "不可用", input: ["text"] },
 ];
@@ -121,6 +121,9 @@ input.on("line", async (line) => {
       reply(request, { summary: "Fixture summary" });
       break;
     case "get_state":
+      if (process.env.ICE_PI_FIXTURE_GATE) {
+        while (!fs.existsSync(process.env.ICE_PI_FIXTURE_GATE)) await new Promise(resolve => setTimeout(resolve, 10));
+      }
       reply(request, { model, thinkingLevel, sessionId, sessionFile, isStreaming: busy, isCompacting: false, pendingMessageCount: 0 });
       break;
     case "get_available_models":

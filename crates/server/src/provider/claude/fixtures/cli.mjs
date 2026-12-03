@@ -69,6 +69,11 @@ if (args[0] === "--version") {
         request("question", "AskUserQuestion", {
           questions: [{ question: "Choose options", header: "Options", options: [{ label: "A" }, { label: "B" }], multiSelect: true }],
         });
+      } else if (text === "resume dialog") {
+        send({ type: "control_request", request_id: "dialog", request: {
+          subtype: "request_user_dialog", dialog_kind: "resume_return",
+          payload: { sessionAgeMinutes: 45, estimatedTokens: 185000 },
+        } });
       } else if (text === "plan") {
         request("plan", "ExitPlanMode", { plan: "Implement the fixture" });
       } else {
@@ -79,6 +84,9 @@ if (args[0] === "--version") {
       if (decisions.approve && decisions.question) {
         writeFileSync("fixture-decisions.json", JSON.stringify(decisions));
         result("decisions received");
+      } else if (decisions.dialog) {
+        writeFileSync("fixture-dialog.json", JSON.stringify(decisions.dialog));
+        result("dialog received");
       } else if (decisions.plan) {
         writeFileSync("fixture-decisions.json", JSON.stringify(decisions));
         result("plan decision received");

@@ -162,25 +162,43 @@ async fn probes_usable_models_with_exact_thinking_levels() -> io::Result<()> {
     let mut runtime = crate::provider::registry::ProviderRuntime::default();
     let models = Pi::probe(&fixture.config, fixture.root(), &mut runtime).await?;
     assert!(runtime.resolved_path.is_some_and(|path| path.is_file()));
-    assert!(runtime.version.is_some());
-    assert_eq!(models.len(), 2);
-    assert_eq!(models[0].slug, IMAGE_MODEL);
+    assert_eq!(runtime.version.as_deref(), Some("1.7.3"));
+    assert_eq!(models.len(), 4);
+    assert_eq!(models[0].slug, "default");
+    assert!(models[0].is_default);
+    assert_eq!(models[1].slug, IMAGE_MODEL);
     assert_eq!(
-        models[0]
+        models[1]
             .fast_service_tier
             .as_ref()
             .map(|tier| tier.id.as_str()),
         Some("priority")
     );
-    assert_eq!(models[0].reasoning_efforts, ["low", "xhigh", "max"]);
-    assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("xhigh"));
-    assert_eq!(models[1].slug, TEXT_MODEL);
-    assert!(models[1].is_default);
-    assert!(!models[1].supports_fast);
-    assert_eq!(models[1].reasoning_efforts, ["off"]);
+    assert_eq!(models[1].reasoning_efforts, ["low", "xhigh", "max"]);
+    assert_eq!(models[2].slug, TEXT_MODEL);
+    assert!(!models[2].supports_fast);
+    assert!(models[2].reasoning_efforts.is_empty());
+    let wire = fixture.wire()?;
+    assert_eq!(
+        wire.iter()
+            .filter_map(|entry| entry["type"].as_str())
+            .collect::<Vec<_>>(),
+        ["launch", "get_state", "get_available_models"]
+    );
     assert!(!fixture.root().join("providers").exists());
 
     let mut config = fixture.config.clone();
+    config
+        .env
+        .insert("ICE_PI_FIXTURE_VERSION".into(), "unknown".into());
+    let mut runtime = Default::default();
+    assert_eq!(
+        Pi::probe(&config, fixture.root(), &mut runtime)
+            .await?
+            .len(),
+        4
+    );
+    assert!(runtime.version.is_none());
     config
         .env
         .insert("ICE_PI_FIXTURE_INVALID_MODELS".into(), "1".into());
@@ -416,6 +434,50 @@ async fn settles_handled_failed_and_steered_turns_in_order() -> io::Result<()> {
     pi.shutdown().await
 }
 
+#[tokio::test]
+#[ignore = "requires a local Pi installation with configured models"]
+async fn installed_pi_catalog() -> io::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    let mut runtime = Default::default();
+    let config = crate::provider::registry::ProviderInstanceConfig::builtin(
+        t3coder_core::provider::ProviderDriver::Pi,
+    );
+    let providers = crate::provider::native::NativeProviders::default();
+    let models = providers
+        .probe(&config, cwd.path(), cwd.path(), "pi", &mut runtime)
+        .await?;
+    let version = runtime
+        .version
+        .ok_or_else(|| io::Error::other("Missing installed Pi version"))?;
+    assert!(models.len() > 1 && models[0].is_default);
+    if let Some(path) = std::env::var_os("ICE_TEST_PI_MODELS") {
+        let config: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let providers = config["providers"]
+            .as_object()
+            .ok_or_else(|| io::Error::other("Invalid Pi models.json"))?;
+        let mut count = 0;
+        for (provider, config) in providers {
+            for model in config["models"].as_array().into_iter().flatten() {
+                let id = model["id"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("Missing model ID"))?;
+                let slug = format!("{}/{id}", provider.replace('%', "%25").replace('/', "%2F"));
+                assert!(
+                    models.iter().any(|model| model.slug == slug),
+                    "Configured model missing from RPC catalog"
+                );
+                count += 1;
+            }
+        }
+        eprintln!("Matched {count} configured model entries");
+    }
+    eprintln!(
+        "Installed Pi {version}: {} discovered models + Pi default",
+        models.len() - 1
+    );
+    Ok(())
+}
+
 #[actix_web::test]
 #[ignore = "需要通过 ICE_TEST_PI_BIN 指定隔离的 Pi 1.6.1"]
 async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
@@ -493,9 +555,8 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
     let result = async {
         let models = Pi::probe(&config, cwd, &mut Default::default()).await?;
         assert!(models.iter().any(|model| model.slug == "ice-fixture/smoke"
-            && model.is_default
             && model.supports_fast
-            && model.reasoning_efforts == ["off"]));
+            && model.reasoning_efforts.is_empty()));
         let mut pi = Pi::connect(&config, cwd, cwd, INSTANCE).await?;
         let thread = pi
             .open_thread(ThreadRequest::New { cwd, model: None })
@@ -710,6 +771,127 @@ async fn wait_for_process_exit(pid: u32) -> io::Result<()> {
     })
     .await
     .map_err(|_| timed_out("fixture process tree exit"))?
+}
+
+#[tokio::test]
+async fn saved_pi_launch_settings_reach_the_rpc_process() -> io::Result<()> {
+    use crate::provider::{native::NativeProviders, registry};
+    use t3coder_core::{
+        config::ConfigFile,
+        provider::{
+            ProviderDriver,
+            instance::{Settings, Variable},
+        },
+    };
+    let fixture = Fixture::new()?;
+    let file = ConfigFile::new(fixture.root().join("config.toml"));
+    let log = fixture
+        .root()
+        .join("wire.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    registry::update_instance(
+        &file,
+        "pi",
+        registry::InstanceEdit {
+            driver: ProviderDriver::Pi,
+            display_name: "Pi".into(),
+            command: fixture.config.binary_path.to_string_lossy().into_owned(),
+            enabled: true,
+            create: false,
+            custom_models: None,
+            instance_settings: Some(Settings {
+                launch_args: "--no-tools --model 'fixture model'".into(),
+                environment: vec![Variable {
+                    name: "ICE_PI_FIXTURE_LOG".into(),
+                    value: log,
+                    sensitive: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        },
+    )?;
+    let config = &registry::instances(&file)?["pi"];
+    assert!(config.instance_settings().environment[0].value_redacted);
+    let providers = NativeProviders::default();
+    assert!(
+        !providers
+            .probe(
+                config,
+                fixture.root(),
+                fixture.root(),
+                "pi",
+                &mut Default::default()
+            )
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        fixture.wire()?[0]["args"]
+            .as_array()
+            .and_then(|args| args.get(..3)),
+        Some(
+            &[
+                json!("--no-tools"),
+                json!("--model"),
+                json!("fixture model")
+            ][..]
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_instances_during_a_slow_probe_discards_only_the_stale_result() -> io::Result<()>
+{
+    use crate::orchestration::Orchestration;
+    use t3coder_core::config::ConfigFile;
+    let slow = Fixture::new()?;
+    let other = Fixture::new()?;
+    let gate = slow.root().join("release");
+    let mut env = slow.config.env.clone();
+    env.insert(
+        "ICE_PI_FIXTURE_GATE".into(),
+        gate.to_string_lossy().into_owned(),
+    );
+    let config = ConfigFile::new(slow.root().join("config.toml"));
+    config.update_section("providers", json!({
+        "pi":{"driver":"pi", "enabled":false, "binary_path":slow.config.binary_path, "env":env},
+        "other":{"driver":"pi", "enabled":false, "binary_path":other.config.binary_path, "env":other.config.env}
+    }), |_| Ok(()))?;
+    let service = Orchestration::open_with_config(slow.root(), config)?;
+    let enabling = {
+        let service = service.clone();
+        tokio::spawn(async move { service.set_provider_enabled("pi", true).await })
+    };
+    timeout(Duration::from_secs(10), async {
+        while !slow
+            .wire()
+            .is_ok_and(|wire| wire.iter().any(|f| f["type"] == "get_state"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| timed_out("fixture probe"))?;
+    service.set_provider_enabled("other", true).await?;
+    assert!(service.catalog.borrow()["other"].available);
+    service.set_provider_enabled("pi", false).await?;
+    fs::write(gate, [])?;
+    enabling.await.map_err(io::Error::other)??;
+    let catalog = service.catalog.borrow();
+    assert!(!catalog["pi"].enabled && !catalog["pi"].available);
+    assert!(catalog["other"].enabled && catalog["other"].available);
+    assert_eq!(
+        other
+            .wire()?
+            .iter()
+            .filter(|f| f["type"] == "launch")
+            .count(),
+        1
+    );
+    Ok(())
 }
 
 #[tokio::test]

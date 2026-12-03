@@ -17,7 +17,6 @@ use super::{
 #[serde(rename_all = "camelCase")]
 pub(super) struct State {
     pub(super) model: Option<ModelId>,
-    pub(super) thinking_level: String,
     pub(super) session_id: Uuid,
     pub(super) session_file: Option<PathBuf>,
     is_streaming: bool,

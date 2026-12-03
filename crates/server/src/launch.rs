@@ -151,6 +151,10 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
             .route("/api/auth/session", web::get().to(auth::session_state))
             .route("/api/auth/browser-session", web::post().to(auth::exchange))
             .route(
+                "/api/orchestration/threads/{thread}/visualizations/{reply}",
+                web::get().to(rpc::visualization_document),
+            )
+            .route(
                 "/api/orchestration/shell",
                 web::get().to(rpc::shell_snapshot),
             )

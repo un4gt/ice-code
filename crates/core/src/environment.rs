@@ -54,6 +54,7 @@ pub struct Preferences {
     pub worktree_directory: Option<PathBuf>,
     pub enable_provider_update_checks: bool,
     pub include_other_provider_usage: bool,
+    pub idle_compaction: crate::provider::claude::IdleCompaction,
     pub background_activity: BackgroundActivity,
     pub source_control_writing_style: WritingStyle,
 }
@@ -71,6 +72,7 @@ impl Default for Preferences {
             worktree_directory: None,
             enable_provider_update_checks: true,
             include_other_provider_usage: false,
+            idle_compaction: crate::provider::claude::IdleCompaction::OnReturn,
             background_activity: BackgroundActivity::default(),
             source_control_writing_style: WritingStyle::default(),
         }

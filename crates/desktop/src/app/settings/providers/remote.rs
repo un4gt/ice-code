@@ -23,6 +23,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(in crate::app) struct Remote {
     origin: Url,
     cookie: String,
+    project_edits: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for Remote {
@@ -37,6 +38,7 @@ impl fmt::Debug for Remote {
 pub(in crate::app) struct Snapshot {
     pub notification_threads: Option<BTreeMap<String, crate::app::notifications::Observation>>,
     pub label: String,
+    pub(super) project_provider_mutation: bool,
     pub preferences: Preferences,
     pub providers: ProviderCatalogs,
     pub workspace: t3coder_core::orchestration::Workspace,
@@ -90,7 +92,11 @@ impl Remote {
             .filter(|value| value.contains('='))
             .ok_or_else(|| io::Error::other("Remote server did not issue a session cookie"))?
             .to_owned();
-        Ok(Self { origin, cookie })
+        Ok(Self {
+            origin,
+            cookie,
+            project_edits: Default::default(),
+        })
     }
 
     async fn socket(&self) -> io::Result<Socket> {
@@ -113,6 +119,31 @@ impl Remote {
             .map_err(io::Error::other)?
             .map(|(socket, _)| socket)
             .map_err(io::Error::other)
+    }
+
+    pub(super) async fn set_project_provider(
+        &self,
+        project: String,
+        id: String,
+        enabled: Option<bool>,
+    ) -> io::Result<()> {
+        // This wire format replaces the entire project record. Read it under the same
+        // lock as the write so a second pending switch preserves the first one.
+        let _edit = self.project_edits.lock().await;
+        let settings = self.request("server.getSettings", json!({})).await?;
+        let mut record: t3coder_core::provider::ProjectProviderSettings = serde_json::from_value(
+            settings["projectSettingsOverrides"]
+                .get(&project)
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        )?;
+        record.set_enabled(&id, enabled);
+        let entry = (!record.is_empty()).then_some(record);
+        self.call(
+            "server.updateSettings",
+            json!({"patch":{"projectSettingsOverrides":{project:entry}}}),
+        )
+        .await
     }
 
     pub(in crate::app) async fn call(&self, method: &str, payload: Value) -> io::Result<()> {
@@ -174,6 +205,9 @@ impl Remote {
                                 });
                         } else if event["type"] == "snapshot" {
                             let config = &event["config"];
+                            state.project_provider_mutation = config["environment"]["capabilities"]
+                                ["projectProviderMutation"]
+                                == true;
                             state.label = config["environment"]["label"]
                                 .as_str()
                                 .unwrap_or("Remote environment")
@@ -306,6 +340,13 @@ impl Snapshot {
             catalogs.insert(
                 id.clone(),
                 ProviderCatalog {
+                    instance_settings: driver
+                        .has_launch_settings()
+                        .then(|| {
+                            t3coder_core::provider::instance::Settings::default()
+                                .read_instance(&self.instances[&id])
+                        })
+                        .transpose()?,
                     instance_id: id,
                     display_name: status.display_name.unwrap_or_else(|| driver.label().into()),
                     driver,
@@ -318,6 +359,8 @@ impl Snapshot {
                         version: status.version,
                         resolved_path: status.resolved_path,
                         discovery_source: status.discovery_source,
+                        claude_model_routes: Default::default(),
+                        auth_label: raw["auth"]["label"].as_str().map(str::to_owned),
                         auth: serde_json::from_value(raw["auth"]["status"].clone())
                             .unwrap_or_default(),
                     },
@@ -341,20 +384,14 @@ impl Snapshot {
         use super::Change;
         match change {
             Change::Preferences(patch) => Ok(json!({"patch":patch})),
-            Change::Project(project, id, enabled) => {
-                let mut record = self
-                    .preferences
-                    .project_settings_overrides
-                    .get(&project)
-                    .cloned()
-                    .unwrap_or_default();
-                record.set_enabled(&id, enabled);
-                let entry = (!record.is_empty()).then_some(record);
-                Ok(json!({"patch":{"projectSettingsOverrides":{project:entry}}}))
-            }
+            Change::Project(..) => Err(io::Error::other(
+                "Project edits require the latest settings",
+            )),
             other => {
                 let id = match &other {
-                    Change::Toggle(id, _) | Change::Custom(id, ..) => id,
+                    Change::NameCustom(id, ..) | Change::Toggle(id, _) | Change::Custom(id, ..) => {
+                        id
+                    }
                     Change::Configure(d) => &d.id,
                     _ => unreachable!(),
                 };
@@ -368,9 +405,26 @@ impl Snapshot {
                         instance["config"]["enabled"] = json!(enabled);
                     }
                     Change::Configure(d) => {
+                        if let Some(settings) = &d.instance_settings {
+                            settings.write_instance(&mut instance);
+                        }
                         instance["displayName"] = json!(d.display_name);
                         instance["config"]["binaryPath"] = json!(d.command);
                         instance["enabled"] = json!(d.enabled);
+                    }
+                    Change::NameCustom(_, slug, name) => {
+                        let mut models = self
+                            .providers
+                            .get(id)
+                            .ok_or_else(|| io::Error::other("Unknown provider"))?
+                            .custom_models
+                            .clone();
+                        let model = models
+                            .iter_mut()
+                            .find(|m| m.slug() == slug)
+                            .ok_or_else(|| io::Error::other("Custom model was removed"))?;
+                        model.set_display_name(name);
+                        instance["config"]["customModels"] = json!(models);
                     }
                     Change::Custom(_, slug, add) => {
                         let mut models = self

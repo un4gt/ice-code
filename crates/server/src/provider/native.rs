@@ -9,7 +9,7 @@ use super::{
     acp::Acp,
     claude::Claude,
     opencode::{self, OpenCode},
-    pi::Pi,
+    pi::{self, Pi},
     registry::{ProviderDriver, ProviderInstanceConfig, ProviderRuntime},
 };
 
@@ -63,9 +63,11 @@ impl NativeProviders {
         instance_id: &str,
     ) -> io::Result<Connected> {
         match config.driver {
-            ProviderDriver::Claude => Claude::connect(&decode(config)?, cwd, userdata, instance_id)
-                .await
-                .map(Connected::Claude),
+            ProviderDriver::Claude => {
+                Claude::connect(&claude_config(config)?, cwd, userdata, instance_id)
+                    .await
+                    .map(Connected::Claude)
+            }
             ProviderDriver::OpenCode => self
                 .opencode(
                     config,
@@ -78,7 +80,7 @@ impl NativeProviders {
                 .attach(cwd)
                 .await
                 .map(Connected::OpenCode),
-            ProviderDriver::Pi => Pi::connect(&decode(config)?, cwd, userdata, instance_id)
+            ProviderDriver::Pi => Pi::connect(&pi_config(config)?, cwd, userdata, instance_id)
                 .await
                 .map(Connected::Pi),
             ProviderDriver::Acp => Acp::connect(&decode(config)?, cwd, userdata, instance_id)
@@ -99,14 +101,14 @@ impl NativeProviders {
         id: &str,
     ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
         match config.driver {
-            ProviderDriver::Claude => Claude::inventory(&decode(config)?, cwd).await,
+            ProviderDriver::Claude => Claude::inventory(&claude_config(config)?, cwd).await,
             ProviderDriver::OpenCode => {
                 self.opencode(config, cwd, userdata, id, &mut Default::default())
                     .await?
                     .inventory(cwd)
                     .await
             }
-            ProviderDriver::Pi => Pi::inventory(&decode(config)?, cwd).await,
+            ProviderDriver::Pi => Pi::inventory(&pi_config(config)?, cwd).await,
             ProviderDriver::Acp => Acp::inventory(&decode(config)?, cwd, userdata, id).await,
             ProviderDriver::Codex => Err(io::Error::other("Expected a native provider")),
         }
@@ -121,14 +123,14 @@ impl NativeProviders {
         runtime: &mut ProviderRuntime,
     ) -> io::Result<Vec<ProviderModel>> {
         match config.driver {
-            ProviderDriver::Claude => Claude::probe(&decode(config)?, cwd, runtime).await,
+            ProviderDriver::Claude => Claude::probe(&claude_config(config)?, cwd, runtime).await,
             ProviderDriver::OpenCode => {
                 self.opencode(config, cwd, userdata, instance_id, runtime)
                     .await?
                     .catalog(cwd)
                     .await
             }
-            ProviderDriver::Pi => Pi::probe(&decode(config)?, cwd, runtime).await,
+            ProviderDriver::Pi => Pi::probe(&pi_config(config)?, cwd, runtime).await,
             ProviderDriver::Acp => Acp::probe(&decode(config)?, cwd, userdata, instance_id).await,
             ProviderDriver::Codex => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -185,6 +187,43 @@ impl NativeProviders {
         }))
         .await;
     }
+}
+
+fn pi_config(config: &ProviderInstanceConfig) -> io::Result<pi::Config> {
+    let settings = config.resolved_instance_settings()?;
+    let mut runtime = pi::Config {
+        settings,
+        agent_dir: config
+            .options
+            .get("agent_dir")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()?,
+        ..Default::default()
+    };
+    if let Some(path) = config.command() {
+        runtime.binary_path = path.into();
+    }
+    runtime.launch_args =
+        t3coder_core::provider::instance::launch_arguments(&runtime.settings.launch_args);
+    for var in &runtime.settings.environment {
+        if var.secret.is_none() {
+            runtime.env.insert(var.name.clone(), var.value.clone());
+        }
+    }
+    Ok(runtime)
+}
+
+fn claude_config(config: &ProviderInstanceConfig) -> io::Result<super::claude::Config> {
+    let mut runtime: super::claude::Config = decode(config)?;
+    runtime.settings = config.resolved_instance_settings()?;
+    runtime.pinned_aliases = config
+        .custom_models
+        .iter()
+        .map(|m| m.slug())
+        .filter(|s| matches!(*s, "opus" | "sonnet" | "haiku" | "fable"))
+        .map(str::to_owned)
+        .collect();
+    Ok(runtime)
 }
 
 fn decode<T: DeserializeOwned>(config: &ProviderInstanceConfig) -> io::Result<T> {

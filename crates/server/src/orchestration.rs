@@ -48,6 +48,7 @@ mod codex_sessions;
 mod delegation;
 mod delivery;
 mod environment_settings;
+mod idle_compaction;
 mod inventory;
 #[cfg(test)]
 mod mcp_tests;
@@ -89,6 +90,7 @@ pub(super) struct Orchestration {
     native_providers: NativeProviders,
     codex_override: Option<OsString>,
     last_probe: tokio::sync::Mutex<Option<Instant>>,
+    probe_revisions: tokio::sync::Mutex<HashMap<String, Uuid>>,
     inventories: inventory::Cache,
     runtime: Handle,
     mcp: Mutex<Option<mcp::Server>>,
@@ -247,6 +249,7 @@ impl Orchestration {
             ),
             codex_override,
             last_probe: tokio::sync::Mutex::new(None),
+            probe_revisions: Default::default(),
             inventories: Default::default(),
             runtime: Handle::current(),
             mcp: Mutex::new(None),
@@ -368,6 +371,14 @@ impl Orchestration {
         if last_probe.is_some_and(|time| time.elapsed() < Duration::from_secs(30)) {
             return;
         }
+        self.refresh_instances(None).await;
+        *last_probe = Some(Instant::now());
+    }
+
+    async fn refresh_instances(&self, only: Option<&str>) {
+        // Claim revisions together with the settings snapshot. A slower probe cannot
+        // overwrite a newer edit, even when a manual refresh and a toggle overlap.
+        let mut revisions = self.probe_revisions.lock().await;
         let instances = match registry::instances(&self.config) {
             Ok(instances) => instances,
             Err(error) => {
@@ -387,35 +398,77 @@ impl Orchestration {
                 return;
             }
         };
-        let overrides = &overrides;
-        let catalogs = stream::iter(instances.into_iter().map(|(id, config)| async move {
+        let mut jobs = Vec::new();
+        if only.is_none() {
+            revisions.retain(|id, _| instances.contains_key(id));
+            self.catalog.send_if_modified(|catalogs| {
+                let before = catalogs.len();
+                catalogs.retain(|id, _| instances.contains_key(id));
+                catalogs.len() != before
+            });
+        }
+        for (id, config) in instances {
+            if only.is_some_and(|target| target != id) {
+                continue;
+            }
+            let rev = Uuid::new_v4();
+            revisions.insert(id.clone(), rev);
             let mut catalog = registry::catalog(&id, &config);
             catalog.project_enabled = overrides
                 .iter()
                 .filter_map(|(project, settings)| {
-                    let enabled = settings.provider_instances.get(&id)?.enabled?;
-                    Some((project.clone(), enabled))
+                    Some((
+                        project.clone(),
+                        settings.provider_instances.get(&id)?.enabled?,
+                    ))
                 })
                 .collect();
-            if catalog.enabled_in_any_project() {
-                catalog = self.probe_provider(catalog, &config).await;
-                if let Some(previous) = self.catalog.borrow().get(&id)
-                    && previous.driver == catalog.driver
-                    && previous.command == catalog.command
-                    && (previous.runtime.resolved_path == catalog.runtime.resolved_path
-                        || catalog.runtime.resolved_path.is_none())
-                {
-                    registry::retain_models(&mut catalog, previous);
-                }
-            }
+            let enabled = catalog.enabled_in_any_project();
             registry::include_custom_models(&mut catalog);
-            (id, catalog)
-        }))
-        .buffer_unordered(4)
-        .collect::<ProviderCatalogs>()
-        .await;
-        *last_probe = Some(Instant::now());
-        self.catalog.send_replace(catalogs);
+            if !enabled || only.is_some() {
+                self.catalog.send_modify(|entries| {
+                    if enabled
+                        && let Some(previous) = entries.get_mut(&id)
+                        && previous.driver == catalog.driver
+                        && previous.command == catalog.command
+                        && previous.instance_settings == catalog.instance_settings
+                    {
+                        previous.enabled = catalog.enabled;
+                        previous
+                            .project_enabled
+                            .clone_from(&catalog.project_enabled);
+                        previous.display_name.clone_from(&catalog.display_name);
+                    } else {
+                        entries.insert(id.clone(), catalog.clone());
+                    }
+                });
+            }
+            if enabled {
+                jobs.push((id, rev, config, catalog));
+            }
+        }
+        drop(revisions);
+        stream::iter(jobs)
+            .for_each_concurrent(4, |(id, rev, config, catalog)| async move {
+                let mut probed = self.probe_provider(catalog, &config).await;
+                let revisions = self.probe_revisions.lock().await;
+                if revisions.get(&id) != Some(&rev) {
+                    return;
+                }
+                self.catalog.send_modify(|entries| {
+                    if let Some(previous) = entries.get(&id)
+                        && previous.driver == probed.driver
+                        && previous.command == probed.command
+                        && (previous.runtime.resolved_path == probed.runtime.resolved_path
+                            || probed.runtime.resolved_path.is_none())
+                    {
+                        registry::retain_models(&mut probed, previous);
+                    }
+                    registry::include_custom_models(&mut probed);
+                    entries.insert(id, probed);
+                });
+            })
+            .await;
     }
 
     async fn probe_provider(
@@ -1005,12 +1058,22 @@ impl Orchestration {
                 })
                 .collect::<Vec<_>>()
         })?;
+        let wire_model = self.catalog.borrow().get(&job.instance_id).and_then(|c| {
+            if c.custom_models
+                .iter()
+                .any(|entry| entry.slug() == job.model)
+            {
+                None
+            } else {
+                c.runtime.claude_model_routes.get(&job.model).cloned()
+            }
+        });
         let turn = provider
             .start_turn(TurnRequest {
                 thread_id: native_id,
                 text: &job.text,
                 files: &files,
-                model: Some(&job.model),
+                model: Some(wire_model.as_deref().unwrap_or(&job.model)),
                 workspace: Some(&job.directory),
                 options: &job.options,
                 output_instructions: output_instructions.as_deref(),
@@ -1135,6 +1198,13 @@ impl Orchestration {
                     patch,
                 } if current == turn => {
                     run.diff = (!patch.is_empty()).then_some(patch);
+                }
+                ProviderEvent::ClaudeCache {
+                    turn: current,
+                    used_tokens,
+                    expires_at,
+                } if current == turn => {
+                    run.claude_cache_expires_at = expires_at.filter(|_| used_tokens >= 200_000);
                 }
                 ProviderEvent::Usage {
                     turn: current,

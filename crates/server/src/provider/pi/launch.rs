@@ -7,12 +7,14 @@ use std::{
 use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 
-use super::rpc::{COMMAND_TIMEOUT, Rpc, timed_out};
+use super::rpc::Rpc;
 use crate::provider::{codex::command, discovery, registry::ProviderRuntime};
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub(crate) struct Config {
+    #[serde(skip)]
+    pub(crate) settings: t3coder_core::provider::instance::Settings,
     pub(crate) binary_path: PathBuf,
     pub(crate) launch_args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
@@ -22,6 +24,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            settings: Default::default(),
             binary_path: PathBuf::from("pi"),
             launch_args: Vec::new(),
             env: BTreeMap::new(),
@@ -35,7 +38,7 @@ impl Config {
         &self,
         cwd: &Path,
         session_dir: Option<&Path>,
-        runtime: &mut ProviderRuntime,
+        mut runtime: Option<&mut ProviderRuntime>,
     ) -> io::Result<Rpc> {
         validate_args(&self.launch_args)?;
         let path = self
@@ -58,12 +61,16 @@ impl Config {
         let mut located =
             discovery::resolve_with_extensions(&self.binary_path, path, &["exe", "cmd"], pathext)
                 .await?;
-        located.report(runtime);
+        if let Some(report) = runtime.as_deref_mut() {
+            located.report(report);
+        }
         #[cfg(windows)]
         let (program, entry) = windows::resolve(&mut located).await?;
         #[cfg(not(windows))]
         let (program, entry) = (located.program.clone(), None::<PathBuf>);
-        runtime.resolved_path = Some(entry.as_ref().unwrap_or(&program).clone());
+        if let Some(report) = runtime.as_deref_mut() {
+            report.resolved_path = Some(entry.as_ref().unwrap_or(&program).clone());
+        }
         let make_command = || -> io::Result<Command> {
             let mut command = command::configured(program.as_os_str())?;
             located.apply(&mut command);
@@ -74,26 +81,12 @@ impl Config {
                 .current_dir(cwd)
                 .envs(&self.env)
                 .env("PATH", &located.path);
+            discovery::apply_environment(&self.settings, &mut command)?;
             if let Some(dir) = &self.agent_dir {
                 command.env("PI_CODING_AGENT_DIR", std::path::absolute(dir)?);
             }
             Ok(command)
         };
-        let mut version = Rpc::spawn(make_command()?.arg("--version")).await?;
-        let result = timeout(COMMAND_TIMEOUT, async {
-            let line = version
-                .line()
-                .await?
-                .ok_or_else(|| io::Error::other("Pi did not report its version"))?;
-            // Drain through exit so a wrapper that prints a version and hangs still times out.
-            while version.line().await?.is_some() {}
-            check_version(&line)
-        })
-        .await;
-        let closed = version.shutdown().await;
-        runtime.version = Some(result.map_err(|_| timed_out("--version"))??);
-        closed?;
-
         let mut command = make_command()?;
         command.args(&self.launch_args).args(["--mode", "rpc"]);
         if let Some(session_dir) = session_dir {
@@ -101,7 +94,39 @@ impl Config {
         } else {
             command.args(["--offline", "--no-session"]);
         }
-        Rpc::spawn(&mut command).await
+        let Some(runtime) = runtime else {
+            return Rpc::spawn(&mut command).await;
+        };
+        let mut version = make_command()?;
+        version
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let (output, rpc) = tokio::join!(
+            timeout(std::time::Duration::from_secs(10), version.output()),
+            Rpc::spawn(&mut command),
+        );
+        // Launchers may print a banner or write their version to stderr.
+        if let Ok(Ok(output)) = output
+            && output.status.success()
+            && let Some(number) = output
+                .stdout
+                .split(|b| *b == b'\n')
+                .chain(output.stderr.split(|b| *b == b'\n'))
+                .find_map(parse_version)
+        {
+            runtime.version = Some(number.to_string());
+            if number < semver::Version::new(1, 6, 1) {
+                if let Ok(mut rpc) = rpc {
+                    let _ = rpc.shutdown().await;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Pi RPC requires Pi 1.6.1 or newer",
+                ));
+            }
+        }
+        rpc
     }
 }
 
@@ -162,27 +187,11 @@ fn validate_args(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn check_version(line: &[u8]) -> io::Result<String> {
-    let version = std::str::from_utf8(line)
-        .ok()
-        .map(str::trim)
-        .unwrap_or_default();
-    let version = version.strip_prefix('v').unwrap_or(version);
-    let version = version
-        .split_once('+')
-        .map_or(version, |(version, _)| version);
-    let mut parts = version.split('.').map(str::parse::<u64>);
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None)
-            if (major, minor, patch) >= (1, 6, 1) =>
-        {
-            Ok(version.to_owned())
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Pi RPC requires Pi 1.6.1 or newer",
-        )),
-    }
+fn parse_version(line: &[u8]) -> Option<semver::Version> {
+    std::str::from_utf8(line)
+        .ok()?
+        .split_whitespace()
+        .find_map(|word| semver::Version::parse(word.trim_start_matches('v')).ok())
 }
 
 #[cfg(windows)]
@@ -229,16 +238,14 @@ mod windows {
                     )
                 })?;
             let adjacent_node = directory.join("node.exe");
-            let node = if adjacent_node.is_file() {
-                adjacent_node
-            } else {
-                located.dependency("node.exe").await.map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("Node required by the Pi npm shim: {error}"),
-                    )
-                })?
-            };
+            let modules = directory.join("node_modules");
+            let node = located
+                .node_for_package(
+                    &script,
+                    &modules,
+                    adjacent_node.is_file().then_some(adjacent_node),
+                )
+                .await?;
             return Ok((node, Some(script)));
         }
         if program

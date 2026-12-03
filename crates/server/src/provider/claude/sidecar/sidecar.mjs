@@ -101,7 +101,28 @@ async function permission(run, mode, tool, input, { signal, toolUseID, decisionR
   };
 }
 
-function optionsFor(run, start) {
+async function resumeDialog(mode, run, request, { signal }) {
+  if (request.dialogKind !== "resume_return") throw new Error("Unsupported Claude dialog");
+  if (mode === "off") return { behavior: "completed", result: "continue" };
+  const { estimatedTokens, sessionAgeMinutes } = request.payload ?? {};
+  const details = [
+    Number.isFinite(sessionAgeMinutes) && `${Math.max(0, Math.floor(sessionAgeMinutes))} minutes idle`,
+    Number.isFinite(estimatedTokens) && `${Math.max(0, Math.floor(estimatedTokens)).toLocaleString("en-US")} estimated tokens`,
+  ].filter(Boolean);
+  const question = `Compact the previous conversation before resuming${details.length ? " (" + details.join(", ") + ")" : ""}?`;
+  const questions = questionsFor({ questions: [{ header: "Resume session", question, options: [
+    { label: "Compact", description: "Resume with a summary." },
+    { label: "Keep full history", description: "Resume without changing the conversation." },
+    { label: "Never ask again", description: "Skip future resume prompts." },
+  ] }] });
+  const response = await ask(run, signal, "questions", { questions });
+  const choice = response?.approved && questionAnswers(questions, response.answers)?.[question];
+  if (!choice) return { behavior: "cancelled" };
+  const result = choice === "Compact" ? "compact" : choice === "Never ask again" ? "never" : "continue";
+  return { behavior: "completed", result };
+}
+
+function optionsFor(run, start, sdk) {
   const mode = MODES[start.permissions];
   if (!mode) throw new Error("Invalid Claude permission mode");
   const askFor = start.permissions === "supervised"
@@ -121,6 +142,8 @@ function optionsFor(run, start) {
       ...(start.fast != null ? { fastMode: start.fast } : {}),
       permissions: { ask: [...askFor, "ExitPlanMode"] },
     },
+    supportedDialogKinds: ["resume_return"],
+    onUserDialog: (request, context) => resumeDialog(sdk.idleCompaction, run, request, context),
     canUseTool: (tool, input, context) => permission(run, mode, tool, input, context),
   };
 }
@@ -211,7 +234,7 @@ async function turn(sdk, run, start) {
       : [];
     if (skillCommand) content.push({ type: "text", text: skillCommand });
     if (run.stopping) return;
-    run.query = openQuery(sdk, prompt(run, start, content), run.controller, optionsFor(run, start));
+    run.query = openQuery(sdk, prompt(run, start, content), run.controller, optionsFor(run, start, sdk));
     while (true) {
       const next = await run.query.runtime.next();
       if (next.done) throw new Error("Claude CLI closed the stream before sending a result");
@@ -255,7 +278,11 @@ async function main() {
   if (first.done) return;
   const boot = read(first.value);
   if (boot.type !== "boot") throw new Error("Expected a Claude sidecar boot frame");
-  const sdk = await loadSdk(boot.claude_path, boot.cwd, host.signal);
+  const sdk = await loadSdk(boot.claude_path, boot.cwd, host.signal, boot.sensitive_names);
+  sdk.pinnedAliases = boot.pinned_aliases ?? [];
+  sdk.launchArgs = boot.launch_args ?? [];
+  sdk.autoCompactWindow = boot.auto_compact_window;
+  sdk.idleCompaction = boot.idle_compaction;
   send({ type: "hello", sdk_version: sdk.sdkVersion, cli_version: sdk.cliVersion });
   if (boot.probe) {
     send({ type: "models", ...await probe(sdk, host.signal) });

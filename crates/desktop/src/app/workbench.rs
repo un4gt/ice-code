@@ -117,8 +117,10 @@ pub(super) struct Workbench {
 }
 
 impl Workbench {
-    pub(super) fn set_command_modifier(&mut self, pressed: bool) {
-        self.composer.command_modifier = pressed;
+    pub(super) fn set_modifiers(&mut self, modifiers: iced::keyboard::Modifiers) {
+        self.composer.command_modifier = modifiers.command();
+        self.sidebar
+            .hold_jump_modifier(modifiers == iced::keyboard::Modifiers::COMMAND);
     }
 
     pub(super) fn restore(&mut self, settings: &Settings) {
@@ -307,7 +309,12 @@ impl Workbench {
         self.usage.is_open()
     }
 
-    pub(super) fn shortcut(&self, shortcut: Shortcut, state: &Backend) -> Option<Message> {
+    pub(super) fn shortcut(
+        &self,
+        shortcut: Shortcut,
+        state: &Backend,
+        settings: &Settings,
+    ) -> Option<Message> {
         if self.usage.is_open() {
             return self.usage.shortcut(shortcut).map(Message::Usage);
         }
@@ -349,7 +356,10 @@ impl Workbench {
                 return Some(Message::RightPanel(right_panel::Message::Open(surface)));
             }
             Shortcut::Surface(_) => return None,
-            Shortcut::ModelPicker | Shortcut::ModelPickerJump(_) | Shortcut::ModelPickerStep(_) => {
+            Shortcut::NumberedJump(index) if self.can_jump() => self
+                .sidebar
+                .jump(index, &self.sidebar_view(state, settings))?,
+            Shortcut::ModelPicker | Shortcut::NumberedJump(_) | Shortcut::ModelPickerStep(_) => {
                 if self.picker.is_some() || self.agents.active() {
                     return None;
                 }
@@ -378,7 +388,10 @@ impl Workbench {
                 let before = settings.preferences.show_details;
                 let provider_saved = matches!(
                     &message,
-                    settings::Message::Provider(settings::providers::Message::Saved(Ok(())))
+                    settings::Message::Provider(settings::providers::Message::Saved(
+                        Some(_),
+                        Ok(())
+                    ))
                 );
                 let action = settings.update(message);
                 if before != settings.preferences.show_details {
@@ -643,6 +656,13 @@ impl Workbench {
                 }
                 Task::none()
             }
+            Message::Transcript(transcript::Message::OpenVisualization(document))
+            | Message::Agents(agents::Message::Transcript(
+                transcript::Message::OpenVisualization(document),
+            )) => Task::perform(
+                crate::app::backend::blocking(move || document.open()),
+                Message::FileOpened,
+            ),
             Message::Transcript(transcript::Message::OpenFileInEditor(link))
             | Message::Agents(agents::Message::Transcript(
                 transcript::Message::OpenFileInEditor(link),
@@ -1162,6 +1182,42 @@ impl Workbench {
         }
     }
 
+    fn sidebar_view<'a>(&'a self, state: &'a Backend, settings: &'a Settings) -> sidebar::View<'a> {
+        sidebar::View {
+            updates: &settings.desktop_updates,
+            jump_enabled: self.can_jump()
+                && !settings.is_open()
+                && !settings.desktop_updates.confirming(),
+            keybindings: &settings.keybindings,
+            workspace: &state.workspace,
+            project: self.project.as_ref().map(|project| project.id.as_str()),
+            thread: self.thread.as_deref(),
+            drafts: self.composer.draft_rows(&self.terminal),
+            group_threads: settings.preferences.group_threads,
+            project_order: settings.preferences.project_order,
+            working_section: settings.preferences.working_section,
+            confirm_unpin: settings.preferences.confirm_unpin,
+            confirm_archive: settings.preferences.confirm_archive,
+            confirm_delete: settings.preferences.confirm_delete,
+            environment: state.session.as_ref().map(|session| session.environment()),
+            auto_settle: settings.preferences.auto_settle_threads,
+            branches: &self.thread_actions.branches,
+            regenerating: &self.thread_actions.regenerating,
+        }
+    }
+
+    fn can_jump(&self) -> bool {
+        self.sidebar.can_jump()
+            && self.right_panel.layout() != right_panel::Layout::Expanded
+            && !self.composer.picker_open()
+            && matches!(
+                self.search,
+                search::Search::Closed | search::Search::Find { .. }
+            )
+            && !self.usage.is_open()
+            && self.gallery.is_none()
+    }
+
     pub(super) fn view<'a>(
         &'a self,
         state: &'a Backend,
@@ -1217,27 +1273,13 @@ impl Workbench {
                 ),
             )
         } else {
-            let sidebar_view = sidebar::View {
-                updates: &settings.desktop_updates,
-                width: sidebar_width,
-                workspace: &state.workspace,
-                project: project.map(|project| project.id.as_str()),
-                thread: self.thread.as_deref(),
-                drafts: self.composer.draft_rows(&self.terminal),
-                group_threads: preferences.group_threads,
-                project_order: preferences.project_order,
-                working_section: preferences.working_section,
-                confirm_unpin: preferences.confirm_unpin,
-                confirm_archive: preferences.confirm_archive,
-                confirm_delete: preferences.confirm_delete,
-                environment: state.session.as_ref().map(|session| session.environment()),
-                auto_settle: preferences.auto_settle_threads,
-                branches: &self.thread_actions.branches,
-                regenerating: &self.thread_actions.regenerating,
-            };
-            let sidebar = self.sidebar.view(&sidebar_view, cs).map(Message::Sidebar);
+            let sidebar_view = self.sidebar_view(state, settings);
+            let sidebar = self
+                .sidebar
+                .view(&sidebar_view, sidebar_width, cs)
+                .map(Message::Sidebar);
             let header = self.header(
-                &sidebar_view,
+                (&sidebar_view, sidebar_width),
                 thread,
                 show_details,
                 preferences.appearance,
@@ -1322,7 +1364,7 @@ impl Workbench {
 
     fn header<'a>(
         &'a self,
-        sidebar_view: &sidebar::View<'_>,
+        (sidebar_view, sidebar_width): (&sidebar::View<'_>, f32),
         thread: Option<&'a Thread>,
         show_details: Option<bool>,
         appearance: Appearance,
@@ -1335,7 +1377,7 @@ impl Workbench {
             .header(self.history.can_go_back(), self.history.can_go_forward())
             .map(Message::Sidebar);
         let brand = titlebar::drag_region(
-            titlebar::brand(brand, sidebar_view.width, appearance),
+            titlebar::brand(brand, sidebar_width, appearance),
             Message::Titlebar,
         );
 
@@ -1595,7 +1637,8 @@ impl Workbench {
             settings::ChatWidth::Full => f32::INFINITY,
         };
         let lane_width = (width - trailing - leading).max(1.0);
-        let chat_width = lane_width.min(max_width);
+        let draft_width_bonus = if self.thread.is_none() { 72.0 } else { 0.0 };
+        let chat_width = lane_width.min(max_width + draft_width_bonus);
         let left = leading + (lane_width - chat_width) / 2.0;
         let message_column = transcript::MessageColumn {
             left,

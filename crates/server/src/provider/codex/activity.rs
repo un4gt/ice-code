@@ -13,6 +13,13 @@ pub(super) fn event(method: &str, params: &Value) -> Option<ProviderEvent> {
             let item = item(&params["item"], method == "item/started")?;
             Some(ProviderEvent::Activity { turn, item })
         }
+        "item/reasoning/summaryPartAdded" if params["summaryIndex"].as_u64()? > 0 => {
+            Some(ProviderEvent::ActivityDelta {
+                turn,
+                item_id: params["itemId"].as_str()?.to_owned(),
+                delta: "\n\n".into(),
+            })
+        }
         "item/commandExecution/outputDelta"
         | "item/plan/delta"
         | "item/reasoning/summaryTextDelta" => Some(ProviderEvent::ActivityDelta {
@@ -41,7 +48,7 @@ pub(crate) fn item(entry: &Value, started: bool) -> Option<Activity> {
             "Reasoning".into(),
             entry["summary"]
                 .as_array()
-                .map(|summary| join(summary.iter().filter_map(Value::as_str))),
+                .map(|summary| join(summary.iter().filter_map(Value::as_str), "\n\n")),
         ),
         "plan" => (ActivityKind::Plan, "Plan".into(), info(entry, "text")),
         "commandExecution" => (
@@ -55,9 +62,12 @@ pub(crate) fn item(entry: &Value, started: bool) -> Option<Activity> {
         "fileChange" => (
             ActivityKind::Edit,
             "Edit files".into(),
-            entry["changes"]
-                .as_array()
-                .map(|changes| join(changes.iter().filter_map(|change| change["path"].as_str()))),
+            entry["changes"].as_array().map(|changes| {
+                join(
+                    changes.iter().filter_map(|change| change["path"].as_str()),
+                    "\n",
+                )
+            }),
         ),
         "mcpToolCall" => {
             let server = entry["server"].as_str().unwrap_or("MCP");
@@ -154,11 +164,11 @@ fn arguments(entry: &Value) -> Option<String> {
     ))
 }
 
-fn join<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+fn join<'a>(lines: impl Iterator<Item = &'a str>, separator: &str) -> String {
     let mut joined = String::new();
     for line in lines {
         if !joined.is_empty() {
-            joined.push('\n');
+            joined.push_str(separator);
         }
         joined.push_str(&limit(line, DETAIL_BYTES.saturating_sub(joined.len())));
         if joined.len() >= DETAIL_BYTES - 4 {

@@ -125,6 +125,11 @@ pub enum ProviderEvent {
         turn: Turn,
         patch: String,
     },
+    ClaudeCache {
+        turn: Turn,
+        used_tokens: u64,
+        expires_at: Option<i64>,
+    },
     Usage {
         turn: Turn,
         total: TokenUsage,

@@ -327,6 +327,10 @@ impl Composer {
             .or(self.current().id.as_deref())
     }
 
+    pub(super) fn picker_open(&self) -> bool {
+        self.model_picker.open
+    }
+
     pub(super) fn close_picker(&mut self) {
         self.model_picker.close();
     }
@@ -334,7 +338,7 @@ impl Composer {
     pub(super) fn shortcut(&self, shortcut: Shortcut) -> Option<Message> {
         let message = match shortcut {
             Shortcut::ModelPicker => model_picker::Message::Toggle,
-            Shortcut::ModelPickerJump(index) if self.model_picker.open => {
+            Shortcut::NumberedJump(index) if self.model_picker.open => {
                 model_picker::Message::Jump(index)
             }
             Shortcut::ModelPickerStep(forward) if self.model_picker.open => {

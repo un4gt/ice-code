@@ -45,6 +45,7 @@ fn discover_uses_configured_or_used_providers_by_default() -> io::Result<()> {
             enabled: true,
             create: false,
             custom_models: None,
+            instance_settings: None,
         },
     )?;
     assert_eq!(registry::configured_instances(&config)?.len(), 1);
@@ -85,7 +86,33 @@ fn discover_uses_configured_or_used_providers_by_default() -> io::Result<()> {
 
     let broad = super::sources::discover(directory.path(), &config, &used, true)?;
     assert!(broad.contains(&used_root));
-    assert!(broad.contains(&disabled_root));
+    assert!(
+        !broad.contains(&disabled_root),
+        "a broad scan still requires Claude instance consent"
+    );
+    registry::update_instance(
+        &config,
+        "old-claude",
+        registry::InstanceEdit {
+            driver: ProviderDriver::Claude,
+            display_name: "Old Claude".into(),
+            command: String::new(),
+            enabled: false,
+            create: false,
+            custom_models: None,
+            instance_settings: Some(t3coder_core::provider::instance::Settings {
+                claude: t3coder_core::provider::claude::Settings {
+                    home_path: claude_home.display().to_string(),
+                    usage_access: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        },
+    )?;
+    assert!(
+        super::sources::discover(directory.path(), &config, &used, true)?.contains(&disabled_root)
+    );
     assert!(broad.contains(&removed_root));
     Ok(())
 }

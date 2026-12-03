@@ -45,6 +45,7 @@ pub(in crate::app) enum Message {
     Match(String, String),
     Toggle,
     ToggleProjects,
+    ToggleActive,
     ToggleWorking,
     ToggleSettled,
     ToggleSnoozed,
@@ -92,7 +93,8 @@ pub(super) enum Action {
 
 pub(super) struct View<'a> {
     pub(super) updates: &'a updates::State,
-    pub(super) width: f32,
+    pub(super) jump_enabled: bool,
+    pub(super) keybindings: &'a crate::app::settings::keybindings::Keybindings,
     pub(super) workspace: &'a Workspace,
     pub(super) project: Option<&'a str>,
     pub(super) thread: Option<&'a str>,
@@ -112,8 +114,10 @@ pub(super) struct View<'a> {
 pub(super) struct Sidebar {
     pub(in crate::app) search: String,
     pub(super) remote_hits: BTreeMap<String, super::search::Hit>,
+    jump_hint_at: Option<OffsetDateTime>,
     collapsed: bool,
     projects: bool,
+    active: bool,
     working: bool,
     settled: bool,
     snoozed: bool,
@@ -128,8 +132,10 @@ impl Default for Sidebar {
         Self {
             search: String::new(),
             remote_hits: BTreeMap::new(),
+            jump_hint_at: None,
             collapsed: false,
             projects: false,
+            active: true,
             working: true,
             settled: false,
             snoozed: false,
@@ -152,27 +158,43 @@ impl Sidebar {
         }
     }
 
+    pub(super) fn hold_jump_modifier(&mut self, held: bool) {
+        if held {
+            self.jump_hint_at.get_or_insert_with(|| {
+                OffsetDateTime::now_utc() + time::Duration::milliseconds(200)
+            });
+        } else {
+            self.jump_hint_at = None;
+        }
+    }
+
+    pub(super) fn can_jump(&self) -> bool {
+        !self.collapsed && self.dialog.is_none() && self.menu.is_none()
+    }
+
     pub(super) fn dismiss(&mut self) -> bool {
         let dialog_open = self.dialog.take().is_some();
         self.menu.take().is_some() || dialog_open
     }
 
     pub(super) fn subscription(&self, workspace: &Workspace) -> Subscription<Message> {
+        let now = OffsetDateTime::now_utc();
+        let hint = self.jump_hint_at.filter(|deadline| *deadline > now);
         if workspace.threads.is_empty() {
-            return Subscription::none();
+            return hint.map_or_else(Subscription::none, |at| Subscription::run_with(at, wake_at));
         }
         let running = workspace
             .threads
             .values()
             .any(|thread| thread.runs.last().is_some_and(|run| run.status.is_active()));
         let cadence = Duration::from_secs(if running { 1 } else { 30 });
-        let now = OffsetDateTime::now_utc();
         let wake = workspace
             .threads
             .values()
             .filter_map(|thread| thread.metadata.snoozed_until.as_deref())
             .filter_map(|until| OffsetDateTime::parse(until, &Rfc3339).ok())
             .filter(|until| *until > now)
+            .chain(hint)
             .min();
         let tick = iced::time::every(cadence).map(|_| Message::Tick);
         if let Some(wake) = wake {
@@ -195,6 +217,7 @@ impl Sidebar {
                 self.collapsed = !self.collapsed;
             }
             Message::ToggleProjects => self.projects = !self.projects,
+            Message::ToggleActive => self.active = !self.active,
             Message::ToggleWorking => self.working = !self.working,
             Message::ToggleSettled => self.settled = !self.settled,
             Message::ToggleSnoozed => self.snoozed = !self.snoozed,
@@ -397,7 +420,12 @@ impl Sidebar {
         header.padding([0, 14]).into()
     }
 
-    pub(super) fn view<'a>(&'a self, view: &View<'a>, cs: Colors) -> Element<'a, Message> {
+    pub(super) fn view<'a>(
+        &'a self,
+        view: &View<'a>,
+        width: f32,
+        cs: Colors,
+    ) -> Element<'a, Message> {
         let now = OffsetDateTime::now_utc();
         let quiet = ButtonStyle::Quiet;
         let open = style::icon_button(
@@ -497,7 +525,7 @@ impl Sidebar {
         };
         let base = row![
             style::surface(body, cs.sidebar, 0.0)
-                .width(view.width - 1.0)
+                .width(width - 1.0)
                 .height(Fill),
             vertical_separator(),
         ]

@@ -11,6 +11,7 @@ use std::{
 
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex, time::timeout};
 
+mod node;
 #[cfg(windows)]
 mod registry;
 #[cfg(unix)]
@@ -324,6 +325,41 @@ async fn capture_output(shell: &Path, args: &[&str]) -> Option<Vec<u8>> {
         let _ = child.wait().await;
         None
     }
+}
+
+pub(super) fn apply_environment(
+    settings: &t3coder_core::provider::instance::Settings,
+    command: &mut Command,
+) -> io::Result<()> {
+    settings.validate()?;
+    let overrides = settings
+        .environment
+        .iter()
+        .map(|var| {
+            let value = if let Some(reference) = &var.secret {
+                let inherited = command
+                    .as_std()
+                    .get_envs()
+                    .find(|(key, _)| {
+                        if cfg!(windows) {
+                            key.eq_ignore_ascii_case(&reference.reference)
+                        } else {
+                            key == &std::ffi::OsStr::new(&reference.reference)
+                        }
+                    })
+                    .and_then(|(_, v)| v.map(ToOwned::to_owned))
+                    .or_else(|| env::var_os(&reference.reference));
+                inherited.ok_or_else(|| {
+                    io::Error::other(format!("Missing environment reference for {}", var.name))
+                })?
+            } else {
+                std::ffi::OsString::from(&var.value)
+            };
+            Ok::<_, io::Error>((&var.name, value))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    command.envs(overrides);
+    Ok(())
 }
 
 #[cfg(test)]

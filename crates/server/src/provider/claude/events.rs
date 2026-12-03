@@ -10,6 +10,10 @@ const DETAIL_BYTES: usize = 24 * 1024;
 #[derive(Default)]
 pub(super) struct Projection {
     message_id: Option<String>,
+    request_started: i64,
+    request_ttl: Option<i64>,
+    request_input: u64,
+    request_output: u64,
     text: BTreeMap<(String, u64), TextBlock>,
     tools: BTreeMap<String, Activity>,
     seen: HashSet<String>,
@@ -70,6 +74,15 @@ impl Projection {
         let text = match event["type"].as_str() {
             Some("message_start") => {
                 self.message_id = event["message"]["id"].as_str().map(str::to_owned);
+                self.request_started = time::OffsetDateTime::now_utc().unix_timestamp();
+                self.request_ttl = None;
+                self.request_input = 0;
+                self.request_output = 0;
+                self.cache_usage(turn, &event["message"]["usage"], events);
+                return;
+            }
+            Some("message_delta") => {
+                self.cache_usage(turn, &event["usage"], events);
                 return;
             }
             Some("content_block_start") if event["content_block"]["type"] == "text" => {
@@ -98,8 +111,42 @@ impl Projection {
         }
     }
 
+    fn cache_usage(&mut self, turn: &Turn, report: &Value, events: &mut VecDeque<ProviderEvent>) {
+        let last_message = report["iterations"]
+            .as_array()
+            .and_then(|items| items.iter().rev().find(|i| i["type"] == "message"));
+        if let Some(sample) = usage(last_message.unwrap_or(report)) {
+            // Stream deltas can omit input, and assistant snapshots sometimes repeat it as zero.
+            self.request_input = self.request_input.max(sample.input_tokens);
+            self.request_output = self.request_output.max(sample.output_tokens);
+        }
+        let cache = &report["cache_creation"];
+        if cache["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0 {
+            self.request_ttl = Some(3600);
+        } else if self.request_ttl.is_none()
+            && cache["ephemeral_5m_input_tokens"].as_u64().unwrap_or(0) > 0
+        {
+            self.request_ttl = Some(300);
+        }
+        events.push_back(ProviderEvent::ClaudeCache {
+            turn: turn.clone(),
+            used_tokens: self.request_input.saturating_add(self.request_output),
+            expires_at: self.request_ttl.map(|s| self.request_started + s),
+        });
+    }
+
     fn assistant(&mut self, turn: &Turn, frame: &Value, events: &mut VecDeque<ProviderEvent>) {
         let message = &frame["message"];
+        if self.message_id.is_some() && self.message_id.as_deref() == message["id"].as_str() {
+            self.cache_usage(turn, &message["usage"], events);
+        } else {
+            // A snapshot without message_start gives us no reliable cache start time.
+            events.push_back(ProviderEvent::ClaudeCache {
+                turn: turn.clone(),
+                used_tokens: 0,
+                expires_at: None,
+            });
+        }
         let Some(content) = message["content"].as_array() else {
             return;
         };

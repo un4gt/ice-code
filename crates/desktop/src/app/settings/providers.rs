@@ -1,3 +1,5 @@
+pub(super) mod claude;
+mod launch;
 mod models;
 pub(in crate::app) mod remote;
 
@@ -28,7 +30,9 @@ use t3coder_core::{
 use t3coder_server::local::{ProviderCatalog, ProviderDriver, Session};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{Action, Message as SettingsMessage, Settings, navigation, setting};
+use super::{
+    Action, Message as SettingsMessage, Settings, TEXT_SM, TEXT_XS, card, navigation, rem, setting,
+};
 use crate::app::{
     backend::Backend,
     brand, scrolling,
@@ -46,6 +50,7 @@ pub(in crate::app) struct Draft {
     command: String,
     enabled: bool,
     create: bool,
+    instance_settings: Option<t3coder_core::provider::instance::Settings>,
 }
 
 impl Draft {
@@ -57,10 +62,14 @@ impl Draft {
             command: catalog.command.clone().unwrap_or_default(),
             enabled: catalog.enabled,
             create: false,
+            instance_settings: catalog
+                .driver
+                .has_launch_settings()
+                .then(|| catalog.instance_settings.clone().unwrap_or_default()),
         }
     }
 
-    fn acp() -> Self {
+    fn new_provider() -> Self {
         Self {
             id: String::new(),
             driver: ProviderDriver::Acp,
@@ -68,6 +77,7 @@ impl Draft {
             command: String::new(),
             enabled: true,
             create: true,
+            instance_settings: None,
         }
     }
 }
@@ -86,6 +96,8 @@ pub(in crate::app) enum Message {
     Inherit(String),
     ModelFilter(String),
     ModelInput(Option<String>),
+    ModelLabel(Option<(String, String)>),
+    AccentPicker,
     MoveModel {
         provider: String,
         order: std::sync::Arc<[String]>,
@@ -94,10 +106,10 @@ pub(in crate::app) enum Message {
     },
     Apply(Change),
     Edit(Draft),
-    AddAcp,
+    AddProvider,
     Toggle(String, bool),
     Save,
-    Saved(Result<(), String>),
+    Saved(Option<uuid::Uuid>, Result<(), String>),
     Cancel,
 }
 
@@ -106,24 +118,41 @@ pub(in crate::app) enum Change {
     Preferences(ModelPreferencesPatch),
     Custom(String, String, bool),
     Configure(Draft),
+    NameCustom(String, String, String),
     Toggle(String, bool),
     Project(String, String, Option<bool>),
 }
 
 impl Change {
+    fn instance(&self) -> Option<&str> {
+        match self {
+            Self::Configure(draft) => Some(&draft.id),
+            Self::Toggle(id, _)
+            | Self::Custom(id, ..)
+            | Self::NameCustom(id, ..)
+            | Self::Project(_, id, _) => Some(id),
+            Self::Preferences(_) => None,
+        }
+    }
+
     pub(in crate::app) async fn apply(self, session: &Session) -> io::Result<()> {
         match self {
             Self::Preferences(patch) => session.set_model_preferences(patch),
             Self::Custom(id, slug, add) => session.set_custom_model(&id, &slug, add).await,
+            Self::NameCustom(id, slug, name) => session.name_custom_model(&id, &slug, &name).await,
             Self::Configure(draft) => {
                 session
-                    .configure_provider(
+                    .configure_instance(
                         draft.id.trim().to_owned(),
-                        draft.driver,
-                        draft.display_name,
-                        draft.command,
-                        draft.enabled,
-                        draft.create,
+                        t3coder_server::local::InstanceEdit {
+                            driver: draft.driver,
+                            display_name: draft.display_name,
+                            command: draft.command,
+                            enabled: draft.enabled,
+                            create: draft.create,
+                            instance_settings: draft.instance_settings,
+                            custom_models: None,
+                        },
                     )
                     .await
             }
@@ -140,6 +169,8 @@ pub(super) struct Editor {
     project: Option<String>,
     model_filter: String,
     model_input: Option<String>,
+    model_label: Option<(String, String)>,
+    accent_open: bool,
     pairing: String,
     connecting: bool,
     remote: Option<remote::Remote>,
@@ -149,10 +180,35 @@ pub(super) struct Editor {
     watch: Option<iced::task::Handle>,
     selected: Option<String>,
     draft: Option<Draft>,
-    pending: Option<Change>,
+    pending: std::collections::BTreeMap<uuid::Uuid, Change>,
 }
 
 impl Editor {
+    fn busy(&self, id: Option<&str>) -> bool {
+        self.pending.values().any(|change| change.instance() == id)
+    }
+
+    fn enabled(&self, catalog: &ProviderCatalog) -> bool {
+        self.pending
+            .values()
+            .find_map(|change| match change {
+                Change::Toggle(id, enabled) if id == &catalog.instance_id => Some(
+                    self.project
+                        .as_ref()
+                        .and_then(|project| catalog.project_enabled.get(project))
+                        .copied()
+                        .unwrap_or(*enabled),
+                ),
+                Change::Project(project, id, enabled)
+                    if id == &catalog.instance_id && self.project.as_ref() == Some(project) =>
+                {
+                    Some(enabled.unwrap_or(catalog.enabled))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| catalog.enabled_for(self.project.as_deref()))
+    }
+
     pub(super) fn connection(&self) -> Element<'_, SettingsMessage> {
         if self.remote.is_some() {
             return setting(
@@ -160,8 +216,11 @@ impl Editor {
                 self.remote_snapshot
                     .as_ref()
                     .map_or("Connecting…", |s| &s.label),
-                style::control("Disconnect", ButtonStyle::Quiet)
-                    .on_press_maybe(self.pending.is_none().then(|| message(Message::Disconnect))),
+                style::control("Disconnect", ButtonStyle::Quiet).on_press_maybe(
+                    self.pending
+                        .is_empty()
+                        .then(|| message(Message::Disconnect)),
+                ),
             );
         }
         setting(
@@ -195,27 +254,59 @@ impl Editor {
         self.selected = None;
         self.draft = None;
         self.model_input = None;
+        self.model_label = None;
+        self.accent_open = false;
         self.model_filter.clear();
     }
 
     fn save(&mut self, change: Change) -> Action {
-        self.pending = Some(change.clone());
-        if !self.use_remote {
-            return Action::ConfigureProvider(change);
+        if self.busy(change.instance()) {
+            return Action::None;
         }
-        let payload = self
-            .remote_snapshot
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Remote environment is unavailable"))
-            .and_then(|snapshot| snapshot.patch(change));
+        let ticket = uuid::Uuid::new_v4();
+        self.pending.insert(ticket, change.clone());
+        if !self.use_remote {
+            return Action::ConfigureProvider(change, Some(ticket));
+        }
+        let snapshot = self.remote_snapshot.as_ref();
+        enum Request {
+            Project(String, String, Option<bool>),
+            Settings(serde_json::Value),
+        }
+        let patch = match change {
+            Change::Project(project, id, enabled)
+                if snapshot.is_some_and(|s| s.project_provider_mutation) =>
+            {
+                Ok(Request::Settings(
+                    serde_json::json!({"patch": {}, "projectProviderMutation":{"projectId":project,"instanceId":id,"enabled":enabled}}),
+                ))
+            }
+            Change::Project(project, id, enabled) => Ok(Request::Project(project, id, enabled)),
+            other => snapshot
+                .ok_or_else(|| io::Error::other("Remote environment is unavailable"))
+                .and_then(|snapshot| snapshot.patch(other))
+                .map(Request::Settings),
+        };
         let remote = self.remote.clone();
         Action::Task(iced::Task::perform(
             async move {
                 let remote =
                     remote.ok_or_else(|| io::Error::other("Remote environment disconnected"))?;
-                remote.call("server.updateSettings", payload?).await
+                match patch? {
+                    Request::Settings(payload) => {
+                        remote.call("server.updateSettings", payload).await
+                    }
+                    Request::Project(project, id, enabled) => {
+                        remote.set_project_provider(project, id, enabled).await
+                    }
+                }
             },
-            |result| message(Message::Saved(result.map_err(|e| e.to_string()))),
+            move |result| {
+                message(Message::Saved(
+                    Some(ticket),
+                    result.map_err(|e| e.to_string()),
+                ))
+            },
         ))
     }
 
@@ -230,20 +321,42 @@ impl Editor {
         let Some(draft) = self.draft.as_ref().filter(|draft| draft.create) else {
             return base;
         };
-        let saving = self.pending.is_some();
+        let saving = self.busy(Some(&draft.id));
+        let discover = draft.driver.has_launch_settings();
         let can_save = !saving
             && !draft.id.trim().is_empty()
-            && (!draft.enabled || !draft.command.trim().is_empty());
+            && (discover || !draft.enabled || !draft.command.trim().is_empty());
+        let provider = draft.clone();
         let id = draft.clone();
         let name = draft.clone();
         let command = draft.clone();
         let activation = draft.clone();
         dialog(base, true)
             .title(ADD_PROVIDER)
-            .description("Connect an ACP agent using its local command.")
             .width(480.0)
             .on_close(message(Message::Cancel))
             .content(column![
+                setting(
+                    "Provider",
+                    "The driver used by this instance.",
+                    select(Some(draft.driver.label()), move |kind| {
+                        let mut draft = provider.clone();
+                        if matches!(kind, "Claude" | "Pi") {
+                            draft.driver = if kind == "Claude" {
+                                ProviderDriver::Claude
+                            } else {
+                                ProviderDriver::Pi
+                            };
+                            draft.instance_settings = Some(Default::default());
+                        } else {
+                            draft.driver = ProviderDriver::Acp;
+                            draft.instance_settings = None;
+                        }
+                        message(Message::Edit(draft))
+                    })
+                    .options(["ACP", "Claude", "Pi"])
+                    .disabled(saving),
+                ),
                 setting(
                     "Provider ID",
                     "Identifier used in configuration and model selections.",
@@ -259,18 +372,22 @@ impl Editor {
                 setting(
                     "Display name",
                     "Name shown in the model picker.",
-                    input("ACP", &draft.display_name).on_input_maybe((!saving).then_some(
-                        move |value| {
+                    input(draft.driver.label(), &draft.display_name).on_input_maybe(
+                        (!saving).then_some(move |value| {
                             message(Message::Edit(Draft {
                                 display_name: value,
                                 ..name.clone()
                             }))
-                        }
-                    )),
+                        })
+                    ),
                 ),
                 setting(
-                    "Command",
-                    "Executable and arguments used to start the agent.",
+                    if discover { "Binary path" } else { "Command" },
+                    if discover {
+                        "Leave empty to discover the provider binary."
+                    } else {
+                        "Executable and arguments used to start the agent."
+                    },
                     input("", &draft.command).on_input_maybe((!saving).then_some(move |value| {
                         message(Message::Edit(Draft {
                             command: value,
@@ -360,10 +477,12 @@ impl Settings {
                     Err(error) => self.set_error(error),
                 }
             }
-            Message::Saved(result) => {
-                let pending = editor.pending.take();
+            Message::Saved(ticket, result) => {
+                let pending = ticket.and_then(|ticket| editor.pending.remove(&ticket));
                 match (pending, result) {
-                    (Some(Change::Configure(draft)), Ok(())) => {
+                    (Some(Change::Configure(draft)), Ok(()))
+                        if editor.draft.as_ref().is_some_and(|d| d.id == draft.id) =>
+                    {
                         editor.selected = Some(draft.id.trim().to_owned());
                         editor.draft = None;
                     }
@@ -373,11 +492,20 @@ impl Settings {
                         }
                     }
                     (_, Err(error)) => self.set_error(error),
-                    (Some(Change::Custom(_, _, true)), Ok(())) => editor.model_input = None,
+                    (Some(Change::NameCustom(id, ..)), Ok(()))
+                        if editor.selected.as_ref() == Some(&id) || editor.selected.is_none() =>
+                    {
+                        editor.model_label = None
+                    }
+                    (Some(Change::Custom(id, _, true)), Ok(()))
+                        if editor.selected.as_ref() == Some(&id) || editor.selected.is_none() =>
+                    {
+                        editor.model_input = None
+                    }
                     (_, Ok(())) => {}
                 }
             }
-            _ if editor.pending.is_some() => {}
+            Message::Remote(_) | Message::Disconnect if !editor.pending.is_empty() => {}
             Message::Connect if !editor.connecting => {
                 editor.connecting = true;
                 let link = std::mem::take(&mut editor.pairing);
@@ -405,6 +533,7 @@ impl Settings {
                         },
                         |result| {
                             SettingsMessage::Provider(Message::Saved(
+                                None,
                                 result.map_err(|e| e.to_string()),
                             ))
                         },
@@ -428,12 +557,16 @@ impl Settings {
                     ..Default::default()
                 }));
             }
+            Message::ModelLabel(label) => editor.model_label = label,
+            Message::AccentPicker => editor.accent_open = !editor.accent_open,
             Message::ModelInput(input) => editor.model_input = input,
             Message::Apply(change) => {
                 return editor.save(change);
             }
             Message::Select(id) => {
                 if editor.selected.as_deref() != Some(&id) {
+                    editor.model_label = None;
+                    editor.accent_open = false;
                     editor.model_filter.clear();
                     editor.model_input = None;
                     if editor.draft.as_ref().is_some_and(|draft| draft.id != id) {
@@ -447,7 +580,7 @@ impl Settings {
                 }
             }
             Message::Edit(draft) => editor.draft = Some(draft),
-            Message::AddAcp => editor.draft = Some(Draft::acp()),
+            Message::AddProvider => editor.draft = Some(Draft::new_provider()),
             Message::Cancel => editor.draft = None,
             Message::Project(project) => {
                 editor.project = project;
@@ -466,6 +599,12 @@ impl Settings {
             }
             Message::Save => {
                 if let Some(draft) = editor.draft.clone() {
+                    if let Some(settings) = &draft.instance_settings
+                        && let Err(error) = settings.validate()
+                    {
+                        self.set_error(error.to_string());
+                        return Action::None;
+                    }
                     return editor.save(Change::Configure(draft));
                 }
             }
@@ -549,14 +688,14 @@ pub(super) fn scope(
         .cloned();
     container(
         row![
-            text("Applying settings for").size(14).color(cs.muted),
+            text("Applying settings for").size(TEXT_SM).color(cs.muted),
             select(selected, |scope: Scope| message(Message::Project(
                 scope.project
             )))
             .options(scopes)
             .size(SelectSize::Sm)
             .width(160),
-            text("on").size(14).color(cs.muted),
+            text("on").size(TEXT_SM).color(cs.muted),
             if editor.remote.is_some() || editor.use_remote {
                 Element::from(
                     select(Some(target), |scope: Scope| {
@@ -567,14 +706,13 @@ pub(super) fn scope(
                     .width(170),
                 )
             } else {
-                scope_label(text(environment).size(14))
+                scope_label(text(environment).size(TEXT_SM))
             }
         ]
         .spacing(6)
         .align_y(Center),
     )
-    .padding([0, 16])
-    .height(28)
+    .padding([0.0, rem(1.0)])
     .width(Fill)
     .into()
 }
@@ -635,15 +773,15 @@ pub(super) fn view<'a>(
         })
         .or_else(|| catalogs.first().copied());
     let selected_id = selected.map(|catalog| catalog.instance_id.as_str());
-    let can_edit = (if editor.use_remote {
+    let can_edit = if editor.use_remote {
         editor.remote.is_some()
     } else {
         backend.session.is_some()
-    }) && editor.pending.is_none();
-    let add = (can_edit && !editor.use_remote).then_some(message(Message::AddAcp));
+    };
+    let add = (can_edit && !editor.use_remote).then_some(message(Message::AddProvider));
     let checked = last_checked(catalogs.iter().copied());
     let toolbar = row![
-        text("Providers").size(16).font(font::semibold()),
+        text("Providers").size(rem(1.0)).font(font::semibold()),
         shadcn_iced::tooltip::tooltip(
             style::icon_control(lucide::PLUS, ButtonStyle::Quiet, add.clone()).size(Size::IconXs),
             ADD_PROVIDER
@@ -660,8 +798,8 @@ pub(super) fn view<'a>(
     ]
     .spacing(3)
     .align_y(Center)
-    .padding([0, 16])
-    .height(28);
+    .padding([0.0, rem(1.0)])
+    .height(rem(1.75).max(Size::IconXs.height()));
 
     let mut list = column![];
     for catalog in catalogs {
@@ -669,8 +807,8 @@ pub(super) fn view<'a>(
             .push(provider_row(
                 catalog,
                 selected_id == Some(&catalog.instance_id),
-                can_edit,
-                editor.project.as_deref(),
+                can_edit && !editor.busy(Some(&catalog.instance_id)),
+                editor.enabled(catalog),
                 cs,
             ))
             .push(separator());
@@ -679,17 +817,17 @@ pub(super) fn view<'a>(
         container(
             row![
                 lucide::PLUS.sized(15).color(cs.muted),
-                text(ADD_PROVIDER).size(14).color(cs.muted)
+                text(ADD_PROVIDER).size(TEXT_SM).color(cs.muted)
             ]
-            .spacing(11)
+            .spacing(rem(0.6875))
             .align_y(Center),
         )
         .height(Fill)
         .align_y(Center),
     )
     .width(Fill)
-    .height(44)
-    .padding([0, 16])
+    .height(rem(2.75))
+    .padding([0.0, rem(1.0)])
     .focusable(true)
     .disabled(add.is_none())
     .focus_style(list_button_style)
@@ -699,23 +837,36 @@ pub(super) fn view<'a>(
     }
     let detail = selected.map_or_else(
         || {
-            container(text("Waiting for provider status").size(14).color(cs.muted))
-                .padding(16)
-                .into()
+            container(
+                text("Waiting for provider status")
+                    .size(TEXT_SM)
+                    .color(cs.muted),
+            )
+            .padding(16)
+            .into()
         },
-        |catalog| detail(catalog, editor, can_edit, preferences, device_favorites, cs),
+        |catalog| {
+            detail(
+                catalog,
+                editor,
+                can_edit && !editor.busy(Some(&catalog.instance_id)),
+                preferences,
+                device_favorites,
+                cs,
+            )
+        },
     );
     let list_background = |theme: &iced::Theme| container::Style {
         background: Some(tokens(theme).palette.muted.scale_alpha(0.10).into()),
         ..Default::default()
     };
-    let panes: Element<'_, SettingsMessage> = if content_width >= 768.0 {
-        let height = (viewport_height - 176.0).clamp(512.0, 704.0);
+    let panes: Element<'_, SettingsMessage> = if content_width >= rem(48.0) {
+        let height = (viewport_height - rem(11.0)).clamp(rem(32.0), rem(44.0));
         row![
             container(scrolling::vertical(list, |scroll| scroll.height(Fill)))
                 .style(list_background)
                 .height(Fill)
-                .width(271),
+                .width(rem(17.0) - 1.0),
             vertical_separator(),
             scrolling::vertical(detail, |scroll| scroll.id(DETAIL).height(Fill).width(Fill)),
         ]
@@ -731,56 +882,25 @@ pub(super) fn view<'a>(
         .width(Fill)
         .into()
     };
-    container(column![toolbar, card(panes)].spacing(10))
+    container(column![toolbar, card(panes)].spacing(rem(0.625)))
         .id(navigation::row_id("Providers"))
         .width(Fill)
         .into()
-}
-
-pub(super) fn section<'a>(
-    title: &'static str,
-    content: impl Into<Element<'a, SettingsMessage>>,
-) -> Element<'a, SettingsMessage> {
-    let heading = container(text(title).size(16).font(font::semibold()))
-        .padding([0, 16])
-        .height(28)
-        .align_y(Center);
-    container(column![heading, card(content)].spacing(10))
-        .id(navigation::row_id(title))
-        .width(Fill)
-        .into()
-}
-
-fn card<'a>(
-    content: impl Into<Element<'a, SettingsMessage>>,
-) -> iced::widget::Container<'a, SettingsMessage> {
-    container(content)
-        .width(Fill)
-        .padding(1)
-        .clip(true)
-        .style(|theme| {
-            let palette = tokens(theme).palette;
-            container::Style {
-                background: Some(palette.background.into()),
-                border: iced::border::rounded(12.0).width(1).color(palette.border),
-                ..Default::default()
-            }
-        })
 }
 
 fn provider_row<'a>(
     catalog: &'a ProviderCatalog,
     selected: bool,
     can_edit: bool,
-    project: Option<&str>,
+    enabled: bool,
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
-    let enabled = catalog.enabled_for(project);
     let foreground = if enabled { cs.text } else { cs.muted };
+    let available_status = available_status(catalog);
     let status = if !enabled {
         "Disabled"
     } else if catalog.available {
-        "Available"
+        &available_status
     } else if catalog.error.is_some() {
         if catalog.installed {
             "Unavailable"
@@ -793,26 +913,36 @@ fn provider_row<'a>(
     let label = column![
         row![
             text(&catalog.display_name)
-                .size(14)
+                .size(TEXT_SM)
                 .font(font::medium())
                 .color(foreground),
             version(catalog.runtime.version.as_deref(), cs),
         ]
         .spacing(6)
         .align_y(Center),
-        text(status).size(12).color(cs.muted),
+        text(status.to_owned()).size(TEXT_XS).color(cs.muted),
     ]
     .spacing(3)
     .width(Fill);
     let name = Pressable::new(
         row![
-            brand::provider_icon(Some(catalog.driver), foreground, 16),
+            brand::provider_icon(
+                Some(catalog.driver),
+                launch::accent(catalog, foreground),
+                16
+            ),
             label
         ]
-        .spacing(11),
+        .spacing(rem(0.6875)),
     )
     .width(Fill)
-    .padding(Padding::ZERO.left(16).right(8).top(16).bottom(16))
+    .padding(
+        Padding::ZERO
+            .left(rem(1.0))
+            .right(rem(0.5))
+            .top(rem(1.0))
+            .bottom(rem(1.0)),
+    )
     .focusable(true)
     .focus_style(list_button_style)
     .on_press(message(Message::Select(catalog.instance_id.clone())));
@@ -823,7 +953,7 @@ fn provider_row<'a>(
                 message(Message::Toggle(catalog.instance_id.clone(), enabled))
             }),
     )
-    .padding(Padding::ZERO.right(16));
+    .padding(Padding::ZERO.right(rem(1.0)));
     container(row![name, toggle].align_y(Center))
         .width(Fill)
         .style(move |theme| container::Style {
@@ -862,11 +992,22 @@ fn last_checked<'a>(catalogs: impl Iterator<Item = &'a ProviderCatalog>) -> Stri
     }
 }
 
+fn available_status(catalog: &ProviderCatalog) -> String {
+    if catalog.runtime.auth == t3coder_core::provider::AuthStatus::Authenticated {
+        catalog.runtime.auth_label.as_ref().map_or_else(
+            || "Authenticated".into(),
+            |label| format!("Authenticated · {label}"),
+        )
+    } else {
+        "Available".into()
+    }
+}
+
 fn version(version: Option<&str>, cs: Colors) -> Option<Element<'static, SettingsMessage>> {
     version.map(|version| {
         text(format!("v{version}"))
             .font(font::mono())
-            .size(12)
+            .size(TEXT_XS)
             .color(cs.muted)
             .into()
     })
@@ -888,10 +1029,11 @@ fn detail<'a>(
     let values = draft.unwrap_or(&saved);
     let name = values.clone();
     let command = values.clone();
-    let status = if !catalog.enabled_for(editor.project.as_deref()) {
+    let available_status = available_status(catalog);
+    let status = if !editor.enabled(catalog) {
         "Disabled"
     } else if catalog.available {
-        "Available"
+        &available_status
     } else {
         catalog.error.as_deref().unwrap_or("Checking…")
     };
@@ -921,7 +1063,7 @@ fn detail<'a>(
             style::control("Cancel", ButtonStyle::Quiet)
                 .on_press_maybe(can_edit.then_some(message(Message::Cancel))),
             style::control(
-                if editor.pending.is_some() {
+                if editor.busy(Some(&catalog.instance_id)) {
                     "Saving…"
                 } else {
                     "Save changes"
@@ -935,14 +1077,16 @@ fn detail<'a>(
     });
     let content = column![
         row![
-            brand::provider_icon(Some(catalog.driver), cs.text, 16),
-            text(&catalog.display_name).size(16).font(font::semibold()),
+            brand::provider_icon(Some(catalog.driver), launch::accent(catalog, cs.text), 16),
+            text(&catalog.display_name)
+                .size(rem(1.0))
+                .font(font::semibold()),
             Space::new().width(Fill),
             version(catalog.runtime.version.as_deref(), cs),
         ]
         .spacing(8)
         .align_y(Center)
-        .padding([4, 16]),
+        .padding([rem(0.25), rem(1.0)]),
         Space::new().height(10),
         detail_row("Status", Some(status.to_owned()), None, cs),
         editor.project.as_ref().map(|project| {
@@ -973,26 +1117,48 @@ fn detail<'a>(
             "Display name",
             None,
             Some(
-                input(catalog.driver.label(), &values.display_name)
-                    .on_input_maybe(can_edit.then_some(move |value| {
-                        message(Message::Edit(Draft {
-                            display_name: value,
-                            ..name.clone()
+                row![
+                    values
+                        .instance_settings
+                        .as_ref()
+                        .map(|_| style::icon_control(
+                            lucide::PLUS,
+                            ButtonStyle::Quiet,
+                            can_edit.then(|| message(Message::AccentPicker))
+                        )
+                        .size(Size::IconXs)),
+                    input(catalog.driver.label(), &values.display_name)
+                        .text_size(TEXT_SM)
+                        .on_input_maybe(can_edit.then_some(move |value| {
+                            message(Message::Edit(Draft {
+                                display_name: value,
+                                ..name.clone()
+                            }))
                         }))
-                    }))
-                    .on_submit(message(Message::Save))
-                    .width(224)
-                    .padding([4, 8])
-                    .into()
+                        .on_submit(message(Message::Save))
+                        .width(rem(14.0))
+                        .padding([4, 8])
+                ]
+                .spacing(rem(0.5))
+                .align_y(Center)
+                .into()
             ),
             cs,
         ),
+        values
+            .instance_settings
+            .as_ref()
+            .filter(|_| catalog.driver == ProviderDriver::Claude)
+            .map(|settings| claude::usage(values, settings, can_edit, cs)),
+        (editor.accent_open && values.instance_settings.is_some())
+            .then(|| launch::colors(values, can_edit, cs)),
         detail_heading("Runtime"),
         detail_row(
             command_label,
             Some(description),
             Some(
                 input(command_placeholder, &values.command)
+                    .text_size(TEXT_SM)
                     .on_input_maybe(can_edit.then_some(move |value| {
                         message(Message::Edit(Draft {
                             command: value,
@@ -1000,17 +1166,25 @@ fn detail<'a>(
                         }))
                     }))
                     .on_submit(message(Message::Save))
-                    .width(224)
+                    .width(rem(14.0))
                     .padding([4, 8])
                     .into()
             ),
             cs,
         ),
+        values
+            .instance_settings
+            .as_ref()
+            .map(|settings| launch::runtime(values, settings, can_edit, cs)),
         catalog
             .runtime
             .resolved_path
             .as_ref()
             .map(|path| detail_row("Detected CLI", Some(path.display().to_string()), None, cs)),
+        values
+            .instance_settings
+            .as_ref()
+            .map(|settings| launch::environment(values, settings, can_edit, cs)),
         changes,
     ];
     content
@@ -1023,14 +1197,20 @@ fn detail<'a>(
             device_favorites,
             cs,
         ))
-        .padding([16, 0])
+        .padding([rem(1.0), 0.0])
         .width(Fill)
         .into()
 }
 
 fn detail_heading(title: &'static str) -> Element<'static, SettingsMessage> {
-    container(text(title).size(16).font(font::semibold()))
-        .padding(Padding::ZERO.top(24).bottom(7).left(16).right(16))
+    container(text(title).size(rem(1.0)).font(font::semibold()))
+        .padding(
+            Padding::ZERO
+                .top(rem(1.5))
+                .bottom(rem(0.4375))
+                .left(rem(1.0))
+                .right(rem(1.0)),
+        )
         .into()
 }
 
@@ -1041,14 +1221,42 @@ pub(super) fn detail_row<'a>(
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
     let label = column![
-        text(title).size(14),
-        description.map(|description| text(description).size(12).color(cs.muted)),
+        text(title).size(TEXT_SM),
+        description.map(|description| text(description).size(TEXT_XS).color(cs.muted)),
     ]
     .spacing(4)
     .width(Fill);
     container(row![label, control].spacing(16).align_y(Center))
         .id(navigation::row_id(title))
-        .padding([12, 16])
+        .padding([rem(0.75), rem(1.0)])
         .width(Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_saves_can_finish_out_of_order() {
+        let mut editor = Editor::default();
+        let Action::ConfigureProvider(_, Some(pi)) = editor.save(Change::Toggle("pi".into(), true))
+        else {
+            panic!("Pi toggle did not start")
+        };
+        assert!(!editor.busy(Some("opencode")));
+        let Action::ConfigureProvider(_, Some(opencode)) =
+            editor.save(Change::Toggle("opencode".into(), true))
+        else {
+            panic!("OpenCode toggle did not start")
+        };
+        assert!(matches!(
+            editor.save(Change::Toggle("pi".into(), false)),
+            Action::None
+        ));
+        editor.pending.remove(&opencode);
+        assert!(!editor.busy(Some("opencode")) && editor.busy(Some("pi")));
+        editor.pending.remove(&pi);
+        assert!(editor.pending.is_empty());
+    }
 }

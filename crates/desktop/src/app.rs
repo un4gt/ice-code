@@ -469,6 +469,7 @@ impl Desktop {
                         );
                         self.update_settings(settings::Action::ConfigureProvider(
                             settings::providers::Change::Preferences(patch),
+                            None,
                         ))
                     }
                     workbench::Action::Retry => self
@@ -617,7 +618,7 @@ impl Desktop {
                 .workbench
                 .language_changed(id, self.backend.session.as_ref())
                 .map(Message::Workbench),
-            settings::Action::ConfigureProvider(change) => {
+            settings::Action::ConfigureProvider(change, ticket) => {
                 let session = self.backend.session.clone();
                 Task::perform(
                     async move {
@@ -628,10 +629,10 @@ impl Desktop {
                             .await
                             .map_err(|error| error.to_string())
                     },
-                    |result| {
+                    move |result| {
                         Message::Workbench(workbench::Message::Settings(
                             settings::Message::Provider(settings::providers::Message::Saved(
-                                result,
+                                ticket, result,
                             )),
                         ))
                     },
@@ -750,7 +751,7 @@ impl Desktop {
                 let generation = self.remote.generation;
                 self.remote
                     .workbench
-                    .shortcut(shortcut, &self.remote.backend)
+                    .shortcut(shortcut, &self.remote.backend, &self.settings)
                     .map_or_else(Task::none, |m| {
                         Task::done(Message::Remote(
                             generation,
@@ -765,13 +766,13 @@ impl Desktop {
             }
             windows::Action::Shortcut(shortcut) => self
                 .workbench
-                .shortcut(shortcut, &self.backend)
+                .shortcut(shortcut, &self.backend, &self.settings)
                 .map_or_else(Task::none, |message| {
                     Task::done(Message::Workbench(message))
                 }),
-            windows::Action::CommandModifier(pressed) => {
-                self.workbench.set_command_modifier(pressed);
-                self.remote.workbench.set_command_modifier(pressed);
+            windows::Action::Modifiers(modifiers) => {
+                self.workbench.set_modifiers(modifiers);
+                self.remote.workbench.set_modifiers(modifiers);
                 Task::none()
             }
             windows::Action::Quit if self.settings.desktop_updates.installing() => Task::none(),

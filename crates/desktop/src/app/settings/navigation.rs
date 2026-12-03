@@ -4,7 +4,7 @@ use iced::{
 };
 use shadcn_iced::{button::Size as ButtonSize, icon::lucide, input::input, kbd::kbd};
 
-use super::{Message, Page};
+use super::{Message, Page, TEXT_SM, TEXT_XS, rem};
 use crate::app::{
     scrolling,
     style::{self, ButtonStyle, Colors},
@@ -12,7 +12,7 @@ use crate::app::{
 
 pub(super) const CONTENT: Id = Id::new("settings-content");
 pub(in crate::app) const SEARCH: Id = Id::new("settings-search");
-pub(super) const SIDEBAR_WIDTH: f32 = 240.0;
+pub(super) const SIDEBAR_WIDTH: f32 = rem(15.0);
 
 #[cfg(test)]
 mod tests;
@@ -181,9 +181,10 @@ pub(super) fn search(query: &str) -> impl Iterator<Item = SearchResult> + use<> 
 
 pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Message> {
     let search_box = row![
-        lucide::SEARCH.sized(15).color(cs.muted),
+        lucide::SEARCH.sized(rem(1.0)).color(cs.muted),
         input("Search", query)
             .id(SEARCH)
+            .text_size(TEXT_SM)
             .chromeless(true)
             .padding([4, 0])
             .on_input(Message::Search)
@@ -205,10 +206,12 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
     let search_box = container(search_box).padding([2, 8]);
     let body = if query.trim().is_empty() {
         column(SECTIONS.iter().map(|(heading, pages)| {
-            let mut group = column![].spacing(4);
+            let mut group = column![].spacing(rem(0.25));
             if let Some(heading) = heading {
-                group =
-                    group.push(container(text(*heading).size(12).color(cs.muted)).padding([2, 7]));
+                group = group.push(
+                    container(text(*heading).size(TEXT_XS).color(cs.muted))
+                        .padding([0.0, rem(0.5)]),
+                );
             }
             for target in *pages {
                 let selected =
@@ -218,9 +221,9 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
                     style::control_with(
                         row![
                             icon(*target, ink),
-                            text(target.name()).size(14).color(ink).width(Fill),
+                            text(target.name()).size(TEXT_SM).color(ink).width(Fill),
                         ]
-                        .spacing(9)
+                        .spacing(rem(0.5))
                         .align_y(iced::Center),
                         if selected {
                             ButtonStyle::Selected
@@ -228,25 +231,27 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
                             ButtonStyle::Plain
                         },
                     )
-                    .size(ButtonSize::Default)
-                    .padding_x(10.0)
+                    .size(ButtonSize::Xs)
+                    .padding_x(rem(0.625))
                     .width(Fill)
                     .on_press(Message::Page(*target)),
                 );
             }
             group.into()
         }))
-        .spacing(16)
+        .spacing(rem(1.0))
     } else {
         let mut results = search(query).peekable();
         if results.peek().is_none() {
-            column![container(text("No matching settings").size(13).color(cs.muted)).padding(8)]
+            column![
+                container(text("No matching settings").size(TEXT_SM).color(cs.muted)).padding(8)
+            ]
         } else {
             column(results.map(|result| {
                 let label = column![
-                    text(result.title).size(13),
+                    text(result.title).size(TEXT_SM),
                     (result.title != result.page.name())
-                        .then(|| text(result.page.name()).size(11).color(cs.muted)),
+                        .then(|| text(result.page.name()).size(TEXT_XS).color(cs.muted)),
                 ]
                 .width(Fill);
                 style::control_with(
@@ -256,7 +261,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
                     ButtonStyle::Plain,
                 )
                 .width(Fill)
-                .padding_x(10.0)
+                .padding_x(rem(0.625))
                 .on_press(Message::Reveal(result.page, result.title))
                 .into()
             }))
@@ -266,9 +271,11 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
     style::surface(
         column![
             search_box,
-            scrolling::vertical(body, |scroll| scroll.height(Fill))
+            scrolling::vertical(body, |scroll| scroll
+                .id("settings-sidebar-scroll")
+                .height(Fill))
         ]
-        .padding([8, 9])
+        .padding(rem(0.5))
         .spacing(7),
         cs.sidebar,
         0.0,
@@ -305,13 +312,13 @@ fn icon(page: Page, color: Color) -> Element<'static, Message> {
             return svg(svg::Handle::from_memory(
                 include_bytes!("../../../../../assets/settings/snapshot.svg").as_slice(),
             ))
-            .width(16)
-            .height(16)
+            .width(rem(1.0))
+            .height(rem(1.0))
             .style(move |_, _| svg::Style { color: Some(color) })
             .into();
         }
     };
-    icon.sized(16).color(color).into()
+    icon.sized(rem(1.0)).color(color).into()
 }
 
 pub(super) fn row_id(title: &str) -> Id {

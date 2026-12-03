@@ -436,6 +436,15 @@ impl Provider for Codex {
                     }
                 }
             }
+            let config: Option<Value> = self
+                .connection
+                .request(
+                    "config/read",
+                    json!({"cwd": params["cwd"], "includeLayers": false}),
+                )
+                .await
+                .ok();
+            params["summary"] = json!(reasoning_summary(config.as_ref()));
             let reply: TurnResponse = self.connection.request("turn/start", params).await?;
             let turn = Turn {
                 thread_id: request.thread_id.to_owned(),
@@ -651,6 +660,12 @@ fn message_inputs(text: &str, files: &[FileInput]) -> Vec<Value> {
             .map(|file| json!({ "type": "localImage", "path": file.path })),
     );
     input
+}
+
+fn reasoning_summary(config: Option<&Value>) -> &str {
+    config
+        .and_then(|reply| reply["config"]["model_reasoning_summary"].as_str())
+        .unwrap_or("auto")
 }
 
 fn turn_params(
@@ -908,6 +923,38 @@ mod tests {
         let count = status?;
         assert!(count > 0, "MCP server reported no tools");
         println!("MCP tools listed: {count}");
+        Ok(())
+    }
+
+    #[test]
+    fn uses_configured_reasoning_summary_and_preserves_streamed_public_parts() -> io::Result<()> {
+        assert_eq!(reasoning_summary(None), "auto");
+        assert_eq!(reasoning_summary(Some(&json!({"config":{}}))), "auto");
+        for mode in ["none", "auto", "concise", "detailed"] {
+            assert_eq!(
+                reasoning_summary(Some(&json!({"config":{"model_reasoning_summary":mode}}))),
+                mode
+            );
+        }
+        let params = json!({"threadId":"t", "turnId":"r", "itemId":"i", "summaryIndex":1});
+        let Some(ProviderEvent::ActivityDelta { delta, .. }) =
+            activity::event("item/reasoning/summaryPartAdded", &params)
+        else {
+            return Err(io::Error::other("missing public paragraph boundary"));
+        };
+        assert_eq!(delta, "\n\n");
+        let mut update = params;
+        update["delta"] = json!("Second");
+        assert!(
+            matches!(activity::event("item/reasoning/summaryTextDelta", &update), Some(ProviderEvent::ActivityDelta { delta, .. }) if delta == "Second")
+        );
+        assert!(activity::event("item/reasoning/textDelta", &update).is_none());
+        let completed = activity::item(
+            &json!({"type":"reasoning","id":"i","summary":["First","Second"]}),
+            false,
+        )
+        .ok_or_else(|| io::Error::other("missing final summary"))?;
+        assert_eq!(completed.detail.as_deref(), Some("First\n\nSecond"));
         Ok(())
     }
 

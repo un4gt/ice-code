@@ -18,6 +18,8 @@ export class StartupError extends Error {
   }
 }
 
+const privateVariables = new Set();
+
 const env = {
   ...process.env,
   ENABLE_CLAUDEAI_MCP_SERVERS: "false",
@@ -27,7 +29,8 @@ const env = {
 delete env.CLAUDECODE;
 delete env.FORCE_CODE_TERMINAL;
 
-export async function loadSdk(override, cwd, signal) {
+export async function loadSdk(override, cwd, signal, sensitiveNames = []) {
+  for (const name of sensitiveNames) privateVariables.add(name);
   if (typeof cwd !== "string" || !isAbsolute(cwd)) {
     throw new StartupError("initialization", "Claude requires an absolute working directory");
   }
@@ -92,6 +95,20 @@ async function skillMetadata(cwd, name) {
   }
 }
 
+async function endpointFor(cwd) {
+  const paths = [
+    join(cwd, ".claude", "settings.local.json"), join(cwd, ".claude", "settings.json"),
+    join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "settings.json"),
+  ];
+  for (const path of paths) {
+    try {
+      const settings = JSON.parse(await readFile(path, "utf8"));
+      if (typeof settings?.env?.ANTHROPIC_BASE_URL === "string") return settings.env.ANTHROPIC_BASE_URL;
+    } catch { /* Missing settings or a CLI-supported non-JSON format. */ }
+  }
+  return env.ANTHROPIC_BASE_URL;
+}
+
 export async function probe(sdk, signal) {
   const { stdout, code } = await sdk.invoke(["auth", "status", "--json"]);
   let auth;
@@ -100,10 +117,15 @@ export async function probe(sdk, signal) {
   } catch (cause) {
     throw new StartupError("incompatible", "Claude CLI did not return JSON for auth status", { cause });
   }
-  if (auth?.loggedIn === false) {
+  let customEndpoint = false;
+  try {
+    const endpoint = new URL(await endpointFor(sdk.cwd));
+    customEndpoint = endpoint.origin !== "https://api.anthropic.com";
+  } catch { /* Stock endpoint or no override. */ }
+  if (!customEndpoint && auth?.loggedIn === false) {
     throw new StartupError("auth", "Claude has no configured authentication");
   }
-  if (auth?.loggedIn !== true || code !== undefined) {
+  if (!customEndpoint && (auth?.loggedIn !== true || code !== undefined)) {
     throw new StartupError("initialization", "Claude auth status could not verify the local credential configuration");
   }
 
@@ -125,7 +147,14 @@ export async function probe(sdk, signal) {
     }));
     const hidden = new Set(skills.filter((skill) => skill?.userInvocable === false).map((skill) => skill.name));
     return {
-      models: result.models ?? [],
+      auth_label: customEndpoint ? "Custom API endpoint"
+        : auth?.apiProvider === "bedrock" ? "Amazon Bedrock"
+        : /api.?key/i.test(auth?.authMethod ?? "") ? "API key" : undefined,
+      models: (result.models ?? []).map((model) => {
+        const wire = (model.resolvedModel || model.value).replace(/\[[^\]]*\]$/, "");
+        const base = wire.replace(/^(?:[a-z-]+\.)?anthropic\./, "").replace(/-v\d+(?::\d+)?$/, "").replace(/@[^@]*$/, "");
+        return base === wire ? model : { ...model, backendSlug: base };
+      }),
       commands: commands.filter((command) => !hidden.has(command.name)),
       skills: skills.filter((skill) => skill && !hidden.has(skill.name)),
     };
@@ -150,13 +179,23 @@ export function openQuery(sdk, prompt, controller, options) {
       settingSources: ["user", "project", "local"],
       strictMcpConfig: true,
       mcpServers: {},
-      env,
-      settings: { ...options.settings, disableAllHooks: true },
+      env: sdk.pinnedAliases?.includes(options.model)
+        ? {...env, [`ANTHROPIC_DEFAULT_${options.model.toUpperCase()}_MODEL`]:options.model} : env,
+      settings: {
+        ...options.settings,
+        ...(sdk.autoCompactWindow ? {
+          autoCompactWindow: sdk.autoCompactWindow,
+          env: { ...options.settings?.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(sdk.autoCompactWindow) },
+        } : {}),
+        disableAllHooks: true,
+      },
       stderr(data) {
         stderr = (stderr + data).slice(-8_192);
       },
       spawnClaudeCodeProcess({ command, args, cwd, env: childEnv, signal }) {
-        cli = spawn(sdk.script ? process.execPath : command, args, {
+        const index = sdk.script ? Math.max(0, args.indexOf(sdk.cli) + 1) : 0;
+        const launch = [...args.slice(0, index), ...(sdk.launchArgs ?? []), ...args.slice(index)];
+        cli = spawn(sdk.script ? process.execPath : command, launch, {
           cwd, env: childEnv, signal, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
         });
         exited = new Promise((resolve) => cli.once("close", () => resolve(true)));
@@ -193,6 +232,7 @@ export function untilAbort(signal) {
 export function diagnostic(error) {
   let message = String(error?.message ?? error);
   for (const key of [
+    ...privateVariables,
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY",
   ]) {

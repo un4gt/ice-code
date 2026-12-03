@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, io};
 
+mod instance_settings;
 use serde::{Deserialize, Serialize};
+use t3coder_core::provider::instance::Settings as InstanceSettings;
 use t3coder_core::{config::ConfigFile, orchestration::timestamp};
 
 pub use t3coder_core::provider::{
@@ -26,6 +28,16 @@ pub struct ProviderInstanceConfig {
     pub(crate) enabled: Option<bool>,
     #[serde(default, alias = "customModels", skip_serializing_if = "Vec::is_empty")]
     pub custom_models: Vec<t3coder_core::provider::CustomModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) instance_settings: Option<InstanceSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_settings: Option<InstanceSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secret_snapshot: Option<uuid::Uuid>,
+    #[serde(skip)]
+    config_directory: std::path::PathBuf,
+    #[serde(skip)]
+    private_file: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
     #[serde(flatten)]
     pub(crate) options: BTreeMap<String, serde_json::Value>,
 }
@@ -42,6 +54,11 @@ impl ProviderInstanceConfig {
             display_name: None,
             enabled: None,
             custom_models: Vec::new(),
+            instance_settings: None,
+            claude_settings: None,
+            secret_snapshot: None,
+            config_directory: Default::default(),
+            private_file: None,
             options: BTreeMap::new(),
         }
     }
@@ -77,7 +94,35 @@ const BUILTINS: [(&str, ProviderDriver); 4] = [
 pub(crate) fn configured_instances(
     config: &ConfigFile,
 ) -> io::Result<BTreeMap<String, ProviderInstanceConfig>> {
-    Ok(config.read_section("providers")?.unwrap_or_default())
+    // Pin the immutable private file before a concurrent settings save retires it.
+    // Only consumers launching Claude or discovering its history read the contents.
+    let read = || {
+        config
+            .read_section::<BTreeMap<String, ProviderInstanceConfig>>("providers")
+            .map(Option::unwrap_or_default)
+    };
+    let instances = read()?;
+    if instances.values().all(|i| i.secret_snapshot.is_none()) {
+        return Ok(instances);
+    }
+    config.with_read_lock(|| {
+        let mut instances = read()?;
+        for instance in instances.values_mut() {
+            instance.config_directory = config
+                .path()
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_owned();
+            if let Some(id) = instance.secret_snapshot {
+                instance.private_file =
+                    crate::orchestration::SecretStore::open(&instance.config_directory)
+                        .and_then(|s| s.provider_file(id))
+                        .ok()
+                        .map(|file| std::sync::Arc::new(std::sync::Mutex::new(file)));
+            }
+        }
+        Ok(instances)
+    })
 }
 
 pub(crate) fn with_builtins(
@@ -102,6 +147,10 @@ pub(crate) fn catalog(id: &str, config: &ProviderInstanceConfig) -> ProviderCata
         enabled: config.enabled(),
         project_enabled: BTreeMap::new(),
         custom_models: config.custom_models.clone(),
+        instance_settings: config
+            .driver
+            .has_launch_settings()
+            .then(|| config.instance_settings()),
         command: config.command().map(str::to_owned),
         runtime: ProviderRuntime::default(),
         models: Vec::new(),
@@ -114,7 +163,7 @@ pub(crate) fn catalog(id: &str, config: &ProviderInstanceConfig) -> ProviderCata
 
 pub(crate) fn retain_models(catalog: &mut ProviderCatalog, previous: &ProviderCatalog) {
     let retain = match catalog.driver {
-        ProviderDriver::Claude => true,
+        ProviderDriver::Claude => !catalog.available,
         ProviderDriver::OpenCode => catalog.installed && !catalog.available,
         ProviderDriver::Codex => {
             catalog.installed
@@ -210,13 +259,14 @@ pub(crate) fn edit_custom_models(
     Ok(())
 }
 
-pub(crate) struct InstanceEdit {
+pub struct InstanceEdit {
     pub driver: ProviderDriver,
     pub display_name: String,
     pub command: String,
     pub enabled: bool,
     pub create: bool,
     pub custom_models: Option<Vec<t3coder_core::provider::CustomModel>>,
+    pub instance_settings: Option<InstanceSettings>,
 }
 
 pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -> io::Result<()> {
@@ -227,6 +277,7 @@ pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -
         enabled,
         create,
         custom_models,
+        instance_settings,
     } = edit;
     let valid_id = (1..=64).contains(&id.len())
         && id
@@ -240,7 +291,8 @@ pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -
     }
     validate_command(driver, &command, enabled)?;
     let builtin = builtin_driver(id);
-    file.update_section::<BTreeMap<String, ProviderInstanceConfig>, _>(
+    let mut snapshots = instance_settings::SnapshotEdit::default();
+    let result = file.update_section::<BTreeMap<String, ProviderInstanceConfig>, _>(
         "providers",
         BTreeMap::new(),
         |configured| {
@@ -263,6 +315,9 @@ pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -
             let instance = configured
                 .entry(id.to_owned())
                 .or_insert_with(|| ProviderInstanceConfig::builtin(driver));
+            if let Some(settings) = instance_settings {
+                snapshots.apply(file, instance, settings)?;
+            }
             instance.enabled = Some(enabled);
             instance.display_name =
                 (!display_name.trim().is_empty()).then(|| display_name.trim().to_owned());
@@ -272,8 +327,9 @@ pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -
             }
             Ok(())
         },
-    )?;
-    Ok(())
+    );
+    snapshots.finish(result.is_ok());
+    result.map(|_| ())
 }
 
 fn builtin_driver(id: &str) -> Option<ProviderDriver> {

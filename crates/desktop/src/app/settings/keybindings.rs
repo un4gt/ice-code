@@ -127,6 +127,27 @@ impl Keybindings {
         })
     }
 
+    pub(in crate::app) fn jump_label(&self, slot: usize) -> Option<String> {
+        if slot > 9 {
+            return None;
+        }
+        let digit = Key::Character(slot.to_string().into());
+        matches!(
+            self.shortcut(&digit, Modifiers::COMMAND),
+            Some(Shortcut::NumberedJump(_))
+        )
+        .then(|| {
+            format!(
+                "{}+{slot}",
+                if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Ctrl"
+                }
+            )
+        })
+    }
+
     pub(super) fn conflict(&self, id: &str, chord: &str) -> Option<&'static str> {
         COMMANDS
             .iter()

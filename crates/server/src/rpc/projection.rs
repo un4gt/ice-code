@@ -71,6 +71,9 @@ fn provider(catalog: &ProviderCatalog) -> Value {
         "showInteractionModeToggle": false,
         "supportsTextGeneration": false,
     });
+    if let Some(label) = &catalog.runtime.auth_label {
+        provider["auth"]["label"] = json!(label);
+    }
     if let Some(limits) = &catalog.runtime.usage_limits {
         provider["usageLimits"] = json!(limits);
         if let Some(commands) = provider["slashCommands"].as_array_mut() {

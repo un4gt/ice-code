@@ -68,6 +68,25 @@ impl SecretStore {
         Ok(Self(path))
     }
 
+    pub(crate) fn save_provider_values(
+        &self,
+        values: &BTreeMap<String, String>,
+    ) -> io::Result<Uuid> {
+        let id = Uuid::new_v4();
+        self.write(&self.0.join(format!("provider-{id}")), |file| {
+            serde_json::to_writer(file, values).map_err(io::Error::other)
+        })?;
+        Ok(id)
+    }
+
+    pub(crate) fn provider_file(&self, id: Uuid) -> io::Result<File> {
+        File::open(self.0.join(format!("provider-{id}")))
+    }
+
+    pub(crate) fn remove_provider_values(&self, id: Uuid) {
+        let _ = fs::remove_file(self.0.join(format!("provider-{id}")));
+    }
+
     fn id(&self, kind: &str, request: Uuid, field: &str) -> io::Result<String> {
         let key_path = self.0.join("request-key");
         let key = match fs::read(&key_path) {

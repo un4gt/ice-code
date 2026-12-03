@@ -33,6 +33,19 @@ impl ConfigFile {
         self.read()?.remove(name).map(decode).transpose()
     }
 
+    /// Hold a consistent view while opening files referenced by the configuration.
+    pub fn with_read_lock<T>(&self, read: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let lock = fs::File::open(self.path.with_extension("toml.lock")).or_else(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                self.lock_file()
+            } else {
+                Err(error)
+            }
+        })?;
+        lock.lock_shared()?;
+        read()
+    }
+
     /// Apply an edit to the latest version on disk. An absent section is seeded
     /// from the caller's defaults or its legacy settings.
     pub fn update_section<T: DeserializeOwned + Serialize, R>(
@@ -41,24 +54,12 @@ impl ConfigFile {
         initial: T,
         edit: impl FnOnce(&mut T) -> io::Result<R>,
     ) -> io::Result<(T, R)> {
+        let lock = self.lock_file()?;
+        lock.lock()?;
         let directory = self
             .path
             .parent()
-            .filter(|directory| !directory.as_os_str().is_empty())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Expected a configuration directory",
-                )
-            })?;
-        fs::create_dir_all(directory)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path.with_extension("toml.lock"))?;
-        lock.lock()?;
+            .ok_or_else(|| io::Error::other("Missing configuration directory"))?;
 
         let mut document = self.read()?;
         let mut section = document
@@ -95,6 +96,26 @@ impl ConfigFile {
         file.as_file().sync_all()?;
         file.persist(&self.path).map_err(|error| error.error)?;
         Ok((section, result))
+    }
+
+    fn lock_file(&self) -> io::Result<fs::File> {
+        let directory = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected a configuration directory",
+                )
+            })?;
+        fs::create_dir_all(directory)?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("toml.lock"))
     }
 
     fn read(&self) -> io::Result<Table> {

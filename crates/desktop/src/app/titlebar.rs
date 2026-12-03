@@ -18,7 +18,7 @@ mod drag;
 
 pub(super) const HEIGHT: f32 = style::TEXT_SIZE as f32 * 4.2;
 pub(super) const RESIZE_BORDER: f32 = 5.0;
-pub(super) const BRAND_TEXT: Color = color!(0xfff6f1);
+pub(super) const BRAND_TEXT: Color = color!(0xf3f8f5);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Message {
@@ -46,7 +46,7 @@ pub(super) fn brand<'a, M: 'a>(
     appearance: Appearance,
 ) -> iced::widget::Container<'a, M> {
     let (shade, glow, edge) = match appearance {
-        Appearance::Light => (color!(0x32130e), color!(0x894327), color!(0xc78b6d)),
+        Appearance::Light => (color!(0x19362e), color!(0x284a3f), color!(0x36594c)),
         Appearance::Forest => (color!(0x152720), color!(0x315c4a), color!(0x628a72)),
         Appearance::Graphite => (color!(0x171c26), color!(0x34485e), color!(0x638199)),
     };

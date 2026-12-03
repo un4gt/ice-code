@@ -106,7 +106,19 @@ pub(super) fn discover(
     let instances = registry::with_builtins(configured);
     let home = resolve_path(Path::new("~")).ok();
     let mut sources = BTreeSet::new();
+    let mut denied = BTreeSet::new();
     for (id, instance) in instances {
+        if instance.driver == ProviderDriver::Claude
+            && !instance.instance_settings().claude.usage_access
+        {
+            add_provider(
+                &mut denied,
+                Provider::Claude,
+                home.as_deref(),
+                Some(&instance),
+            )?;
+            continue;
+        }
         let in_scope = if declared.contains(&id) {
             instance.enabled()
         } else {
@@ -135,12 +147,15 @@ pub(super) fn discover(
             _ => {}
         }
         if include_other || matches!(provider, Provider::Codex | Provider::Claude) {
-            add_provider(&mut sources, provider, home.as_deref(), Some(&instance));
+            add_provider(&mut sources, provider, home.as_deref(), Some(&instance))?;
         }
     }
     if include_other {
         for provider in Provider::READERS {
-            add_provider(&mut sources, provider, home.as_deref(), None);
+            if provider == Provider::Claude {
+                continue;
+            }
+            add_provider(&mut sources, provider, home.as_deref(), None)?;
         }
         for directory in data_directories(&userdata.join("opencode"))? {
             add_managed_opencode(&mut sources, directory);
@@ -150,6 +165,13 @@ pub(super) fn discover(
         }
     }
     // Configured paths may be aliases or nested under another root.
+    sources.retain(|source| {
+        !denied.iter().any(|blocked| {
+            source.provider == blocked.provider
+                && (source.root.starts_with(&blocked.root)
+                    || blocked.root.starts_with(&source.root))
+        })
+    });
     let all = sources.clone();
     sources.retain(|source| {
         source.format == Format::Database
@@ -189,9 +211,28 @@ fn add_provider(
     provider: Provider,
     home: Option<&Path>,
     instance: Option<&ProviderInstanceConfig>,
-) {
+) -> io::Result<()> {
+    let launch_settings = instance
+        .filter(|i| i.driver.has_launch_settings())
+        .map(|i| i.resolved_instance_settings())
+        .transpose()?;
     let options = instance.map(|instance| &instance.options);
     let environment = |key: &str| -> Option<String> {
+        if let Some(var) = launch_settings.as_ref().and_then(|settings| {
+            settings.environment.iter().find(|v| {
+                if cfg!(windows) {
+                    v.name.eq_ignore_ascii_case(key)
+                } else {
+                    v.name == key
+                }
+            })
+        }) {
+            return if let Some(reference) = &var.secret {
+                env::var(&reference.reference).ok()
+            } else {
+                Some(var.value.clone())
+            };
+        }
         options
             .and_then(|options| options.get("env"))
             .and_then(serde_json::Value::as_object)
@@ -228,7 +269,10 @@ fn add_provider(
             } else {
                 ("CLAUDE_CONFIG_DIR", ".claude", "projects")
             };
-            let selected = configured("home_path")
+            let selected = launch_settings
+                .as_ref()
+                .and_then(|s| path(&s.claude.home_path))
+                .or_else(|| configured("home_path"))
                 .or_else(|| configured("homePath"))
                 .or_else(|| from_env(variable))
                 .or_else(|| {
@@ -284,6 +328,7 @@ fn add_provider(
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn add_opencode(sources: &mut BTreeSet<Source>, directory: PathBuf) {

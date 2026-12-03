@@ -21,13 +21,16 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 jsonschema = { version = "0.33.0", default-features = false }
 memchr = "2"
 mime_guess = "2"
+node-semver = "2.2"
 octocrab = { version = "0.54.9", default-features = false, features = ["default-client", "rustls", "rustls-ring", "timeout"] }
 portable-pty = "0.9"
+pulldown-cmark = { version = "0.12", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 ring = "0.17"
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 t3coder-core = { path = "../core" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }

@@ -1,3 +1,5 @@
+pub mod claude;
+pub mod instance;
 pub mod inventory;
 pub mod mcp_environment;
 
@@ -145,6 +147,10 @@ pub enum ProviderDriver {
 }
 
 impl ProviderDriver {
+    pub fn has_launch_settings(self) -> bool {
+        matches!(self, Self::Claude | Self::Pi)
+    }
+
     pub fn supports_steer(self) -> bool {
         matches!(self, Self::Codex | Self::OpenCode | Self::Pi)
     }
@@ -222,6 +228,10 @@ pub struct ProviderRuntime {
     pub discovery_source: Option<String>,
     #[serde(default)]
     pub auth: AuthStatus,
+    #[serde(default)]
+    pub auth_label: Option<String>,
+    #[serde(skip)]
+    pub claude_model_routes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -235,6 +245,8 @@ pub struct ProviderCatalog {
     #[serde(default)]
     pub custom_models: Vec<CustomModel>,
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_settings: Option<instance::Settings>,
     #[serde(flatten)]
     pub runtime: ProviderRuntime,
     pub models: Vec<ProviderModel>,
@@ -528,6 +540,20 @@ pub enum CustomModel {
 }
 
 impl CustomModel {
+    pub fn set_display_name(&mut self, name: &str) {
+        let name = (!name.trim().is_empty()).then(|| name.trim().to_owned());
+        match self {
+            Self::Slug(slug) => {
+                *self = Self::Named {
+                    slug: slug.clone(),
+                    name,
+                    capabilities: None,
+                }
+            }
+            Self::Named { name: stored, .. } => *stored = name,
+        }
+    }
+
     pub fn slug(&self) -> &str {
         match self {
             Self::Slug(slug) | Self::Named { slug, .. } => slug,

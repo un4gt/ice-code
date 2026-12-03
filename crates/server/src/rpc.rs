@@ -76,6 +76,62 @@ pub(super) async fn bounded_thread_snapshot(
     serve_thread_snapshot(request, &thread_id, &state, true)
 }
 
+#[derive(Deserialize)]
+pub(super) struct VisualizationQuery {
+    path: String,
+}
+
+pub(super) async fn visualization_document(
+    request: HttpRequest,
+    ids: web::Path<(String, uuid::Uuid)>,
+    query: web::Query<VisualizationQuery>,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    use crate::local::visualization;
+    if state.auth.session_expiry(&request)?.is_none() {
+        return Ok(auth::unauthorized("missing_credential"));
+    }
+    let (thread_id, reply_id) = ids.into_inner();
+    let reply = state
+        .orchestration
+        .read(|ws| {
+            let thread = ws.threads.get(&thread_id)?;
+            let root = thread
+                .metadata
+                .worktree_path
+                .as_ref()
+                .or_else(|| ws.projects.get(&thread.project_id).map(|p| &p.root))?;
+            let reply = thread
+                .runs
+                .iter()
+                .flat_map(|r| &r.replies)
+                .find(|r| r.id == reply_id)?;
+            Some((root.clone(), reply.text.clone()))
+        })
+        .map_err(ErrorInternalServerError)?;
+    let Some((root, source)) = reply else {
+        return Ok(HttpResponse::NotFound().finish());
+    };
+    let document = web::block(move || {
+        if !visualization::references(&source).any(|(_, path)| path == query.path) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Unknown visualization",
+            ));
+        }
+        visualization::read(&root, std::path::Path::new(&query.path))
+    })
+    .await
+    .map_err(ErrorInternalServerError)?;
+    let Ok(document) = document else {
+        return Ok(HttpResponse::NotFound().finish());
+    };
+    Ok(HttpResponse::Ok()
+        .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .json(visualization::frame_document(&document)))
+}
+
 fn serve_thread_snapshot(
     request: HttpRequest,
     thread_id: &str,
@@ -256,6 +312,7 @@ fn config(state: &ServerState) -> Value {
         config["settings"] = settings;
         config["environmentThemes"] = themes;
         config["environment"]["capabilities"]["environmentThemes"] = json!(true);
+        config["environment"]["capabilities"]["projectProviderMutation"] = json!(true);
     }
     config
 }

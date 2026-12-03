@@ -27,6 +27,10 @@ pub(super) struct Model {
     api: String,
     #[serde(default, rename = "serviceTiers")]
     service_tiers: Value,
+    #[serde(default)]
+    reasoning: bool,
+    #[serde(default, rename = "thinkingLevelMap")]
+    thinking_levels: Value,
 }
 
 impl Model {
@@ -85,29 +89,34 @@ pub(super) async fn available(rpc: &mut Rpc) -> io::Result<Vec<Model>> {
 }
 
 pub(super) async fn discover(rpc: &mut Rpc) -> io::Result<Vec<ProviderModel>> {
-    let mut state = State::read(rpc).await?;
-    let default = state.model.as_ref().map(ModelId::slug);
-    let models = available(rpc).await?;
-    let mut catalog: Vec<ProviderModel> = Vec::with_capacity(models.len());
-    for model in models {
+    let state = rpc
+        .call(json!({"type":"get_state"}))
+        .await?
+        .data("get_state")?;
+    let current: Option<ModelId> = serde_json::from_value(state["model"].clone()).ok();
+    let mut catalog = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for model in available(rpc).await? {
         let slug = model.identity.slug();
-        if catalog.iter().any(|item| item.slug == slug) {
+        if !seen.insert(slug.clone()) {
             continue;
         }
-        let is_default = default.as_ref() == Some(&slug);
-        if state.model.as_ref() != Some(&model.identity) {
-            if matches!(model.identity.select(rpc).await?, Reply::Rejected) {
-                continue;
-            }
-            state = State::read(rpc).await?;
-            if state.model.as_ref() != Some(&model.identity) {
-                return Err(invalid("Pi did not select the requested model"));
-            }
-        }
-        let levels = thinking_levels(rpc).await?;
-        let default_reasoning_effort = levels
-            .contains(&state.thinking_level)
-            .then(|| state.thinking_level.clone());
+        let levels: Vec<String> = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .filter(|level| {
+                model.reasoning
+                    && match model.thinking_levels.get(*level) {
+                        Some(value) => !value.is_null(),
+                        None => !matches!(*level, "xhigh" | "max"),
+                    }
+            })
+            .map(str::to_owned)
+            .collect();
+        let is_active = current.as_ref() == Some(&model.identity);
+        let default_reasoning_effort = state["thinkingLevel"]
+            .as_str()
+            .filter(|v| is_active && levels.iter().any(|e| e == v))
+            .map(str::to_owned);
         let fast_service_tier = model.fast_tier();
         catalog.push(ProviderModel {
             name: if model.name.is_empty() {
@@ -116,12 +125,26 @@ pub(super) async fn discover(rpc: &mut Rpc) -> io::Result<Vec<ProviderModel>> {
                 model.name
             },
             slug,
-            is_default,
+            is_default: false,
             reasoning_efforts: levels,
             default_reasoning_effort,
             supports_fast: fast_service_tier.is_some(),
             fast_service_tier,
         });
+    }
+    if !catalog.is_empty() {
+        catalog.insert(
+            0,
+            ProviderModel {
+                slug: "default".into(),
+                name: "Pi default".into(),
+                is_default: true,
+                reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+                supports_fast: false,
+                fast_service_tier: None,
+            },
+        );
     }
     Ok(catalog)
 }
@@ -135,7 +158,7 @@ pub(super) async fn configure(
     let models = available(rpc).await?;
     let model = models
         .into_iter()
-        .find(|model| match slug {
+        .find(|model| match slug.filter(|v| *v != "default") {
             Some(slug) => model.identity.slug() == slug,
             None => state.model.as_ref() == Some(&model.identity),
         })

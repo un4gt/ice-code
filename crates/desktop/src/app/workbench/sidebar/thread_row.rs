@@ -8,7 +8,7 @@ use shadcn_iced::{
     sidebar::button_style,
     tokens,
 };
-use t3coder_core::orchestration::{Project, Thread};
+use t3coder_core::orchestration::Project;
 use t3coder_server::local::ProviderDriver;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -27,14 +27,15 @@ fn title(value: &str, color: iced::Color) -> Element<'static, Message> {
 }
 
 pub(super) fn view<'a>(
-    thread: &'a Thread,
-    project: &'a Project,
+    entry: &super::list::Entry<'a>,
     context: &View<'a>,
     now: OffsetDateTime,
     menu_open: bool,
-    hit: Option<&super::super::search::Hit>,
+    shortcut: Option<String>,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let thread = entry.thread;
+    let project = entry.project;
     let active = thread.runs.last().filter(|run| run.status.is_active());
     let regenerating = context.regenerating.contains(&thread.id);
     let hint = match active {
@@ -59,13 +60,18 @@ pub(super) fn view<'a>(
     let header = row![
         style::project_icon(&project.title),
         label(directory, 12, 20, cs.muted),
-        text(hint).size(11).wrapping(text::Wrapping::None).color(
-            if active.is_some() || regenerating {
-                cs.accent
-            } else {
-                cs.muted
-            }
-        ),
+        match shortcut {
+            Some(label) => shortcut_badge(label),
+            None => text(hint)
+                .size(11)
+                .wrapping(text::Wrapping::None)
+                .color(if active.is_some() || regenerating {
+                    cs.accent
+                } else {
+                    cs.muted
+                })
+                .into(),
+        },
     ]
     .align_y(Center)
     .spacing(5);
@@ -94,7 +100,10 @@ pub(super) fn view<'a>(
         column![
             header,
             title,
-            hit.map(|h| text(h.snippet.clone()).size(11).color(cs.muted)),
+            entry
+                .hit
+                .as_ref()
+                .map(|h| text(h.snippet.clone()).size(11).color(cs.muted)),
             footer
         ]
         .spacing(4)
@@ -102,10 +111,7 @@ pub(super) fn view<'a>(
         selected,
         menu_open,
         cs,
-        hit.map_or_else(
-            || Message::Thread(thread.id.clone()),
-            |h| Message::Match(thread.id.clone(), h.message.clone()),
-        ),
+        entry.target(),
     ))
     .id(format!("thread-row/{}", thread.id))
     .width(Fill)
@@ -116,12 +122,14 @@ pub(super) fn draft<'a>(
     draft: &DraftRow<'_>,
     project: &Project,
     menu_open: bool,
+    shortcut: Option<String>,
     cs: Colors,
 ) -> Element<'a, Message> {
     let header = row![
         lucide::SQUARE_PEN.sized(12).color(cs.muted),
         style::project_icon(&project.title),
         label(&project.title, 12, 24, cs.muted),
+        shortcut.map(shortcut_badge),
     ]
     .align_y(Center)
     .spacing(5);
@@ -138,6 +146,14 @@ pub(super) fn draft<'a>(
         cs,
         Message::Project(project.id.clone()),
     )
+}
+
+fn shortcut_badge(label: String) -> Element<'static, Message> {
+    container(text(label).size(11).wrapping(text::Wrapping::None))
+        .center_y(16)
+        .padding([0, 4])
+        .style(shadcn_iced::kbd::style)
+        .into()
 }
 
 fn pressable<'a>(

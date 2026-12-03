@@ -25,6 +25,7 @@ use crate::mcp::worktrees;
 use crate::orchestration::{CODEX_INSTANCE, NewThread, Orchestration, Prompt};
 
 pub use crate::orchestration::SecretAnswer;
+pub use crate::provider::registry::InstanceEdit;
 pub use crate::provider::registry::{
     ProviderCatalog, ProviderCatalogs, ProviderDriver, ProviderInstanceConfig,
 };
@@ -39,6 +40,7 @@ pub mod pull_request;
 pub(super) mod repository;
 mod side_chat;
 mod terminal;
+pub mod visualization;
 
 pub use crate::terminal::Attachment as TerminalAttachment;
 pub use attachments::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};
@@ -279,19 +281,23 @@ impl Session {
         enabled: bool,
         create: bool,
     ) -> io::Result<()> {
-        self.0
-            .configure_provider(
-                &id,
-                crate::provider::registry::InstanceEdit {
-                    driver,
-                    display_name: name,
-                    command,
-                    enabled,
-                    create,
-                    custom_models: None,
-                },
-            )
-            .await
+        self.configure_instance(
+            id,
+            crate::provider::registry::InstanceEdit {
+                driver,
+                display_name: name,
+                command,
+                enabled,
+                create,
+                custom_models: None,
+                instance_settings: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn configure_instance(&self, id: String, edit: InstanceEdit) -> io::Result<()> {
+        self.0.configure_provider(&id, edit).await
     }
 
     pub async fn set_provider_enabled(&self, id: String, enabled: bool) -> io::Result<()> {
@@ -316,7 +322,24 @@ impl Session {
             }
             Ok(())
         })?;
-        self.0.publish_provider_settings().await
+        self.0.publish_provider_settings(provider).await
+    }
+
+    pub async fn name_custom_model(
+        &self,
+        provider: &str,
+        slug: &str,
+        name: &str,
+    ) -> io::Result<()> {
+        crate::provider::registry::edit_custom_models(&self.0.config, provider, |models| {
+            let model = models
+                .iter_mut()
+                .find(|m| m.slug() == slug)
+                .ok_or_else(|| io::Error::other("Custom model was removed"))?;
+            model.set_display_name(name);
+            Ok(())
+        })?;
+        self.0.publish_provider_settings(provider).await
     }
 
     pub fn set_model_preferences(

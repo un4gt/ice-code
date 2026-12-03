@@ -16,7 +16,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Labels {
-    text: Vec<(String, Point)>,
+    text: Vec<(String, Rectangle)>,
     focusable: Vec<Point>,
     composer_editor: Option<Rectangle>,
     containers: std::collections::HashMap<Id, Rectangle>,
@@ -51,7 +51,7 @@ impl Operation for Labels {
     }
 
     fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
-        self.text.push((text.to_owned(), bounds.center()));
+        self.text.push((text.to_owned(), bounds));
     }
 
     fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, focus: &mut dyn Focusable) {
@@ -94,9 +94,13 @@ impl Operation for Labels {
 
 impl Labels {
     pub(super) fn at(&self, text: &str) -> Option<Point> {
+        self.text_bounds(text).map(|bounds| bounds.center())
+    }
+
+    fn text_bounds(&self, text: &str) -> Option<Rectangle> {
         self.text
             .iter()
-            .find_map(|(label, point)| (label == text).then_some(*point))
+            .find_map(|(label, bounds)| (label == text).then_some(*bounds))
     }
 }
 
@@ -196,6 +200,78 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
             .count(),
         2
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn std::error::Error>>
+{
+    use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};
+    let mut workspace = Workspace::default();
+    workspace.add_project("p".into(), std::env::current_dir()?, "Project".into(), None)?;
+    workspace.open_thread(
+        "t".into(),
+        "p".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = workspace.thread_mut("t")?;
+    thread.begin("m".into(), "Run checks".into(), None)?;
+    let run = &mut thread.runs[0];
+    run.record_activity(Activity {
+        id: "cmd".into(),
+        kind: ActivityKind::Command,
+        title: "cargo check".into(),
+        status: ActivityStatus::Completed,
+        detail: Some("Build finished".into()),
+        read_paths: vec![],
+    });
+    run.finish(RunStatus::Completed, None);
+    let mut transcript = transcript::Transcript::default();
+    for key in [
+        transcript::Disclosure::Work(run.id, 0),
+        transcript::Disclosure::Activity(run.id, "cmd".into()),
+    ] {
+        let _ = transcript.update(transcript::Message::Toggle(key), Some(thread), None);
+    }
+    let mut ui = Interface::new(Size::new(800.0, 700.0)).await?;
+    let mut previous_output_width = 0.0;
+    for size in [8, 10, 24] {
+        let mut prefs = settings::Preferences::default();
+        prefs.typography.chat_size = size;
+        let labels = ui
+            .prepare(
+                transcript.view(
+                    Some(thread),
+                    None,
+                    Appearance::Light.colors(),
+                    prefs,
+                    transcript::MessageColumn {
+                        left: 0.0,
+                        width: 760.0,
+                    },
+                    transcript::ForkButton::Hidden,
+                ),
+                None,
+            )
+            .0;
+        let summary = labels.text_bounds("Ran 1 command").ok_or("summary")?;
+        for label in ["cargo check", "Output"] {
+            assert_eq!(
+                labels.text_bounds(label).ok_or("expanded row")?.height,
+                summary.height
+            );
+        }
+        let output_width = labels
+            .text_bounds("Build finished")
+            .ok_or("command output")?
+            .width;
+        assert!(output_width > previous_output_width);
+        previous_output_width = output_width;
+    }
     Ok(())
 }
 
@@ -544,6 +620,7 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
         [(
             "codex".into(),
             ProviderCatalog {
+                instance_settings: None,
                 instance_id: "codex".into(),
                 display_name: "Codex".into(),
                 driver: ProviderDriver::Codex,
@@ -643,7 +720,11 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
         assert!(send.x + send.width < width);
         let point = send.center();
         for alternate in [false, true, false] {
-            wb.set_command_modifier(alternate);
+            wb.set_modifiers(if alternate {
+                iced::keyboard::Modifiers::COMMAND
+            } else {
+                iced::keyboard::Modifiers::empty()
+            });
             let mut emitted = Vec::new();
             for event in [
                 mouse::Event::CursorMoved { position: point },
@@ -786,13 +867,149 @@ async fn chat_settings_offer_queue_then_steer_below_composer()
     assert!(
         menu.text
             .iter()
-            .any(|(label, point)| label == "Steer" && point.y > queue.y)
+            .any(|(label, bounds)| label == "Steer" && bounds.center_y() > queue.y)
     );
     let _ = click(queue, &mut wb, &mut settings);
     assert_eq!(
         settings.preferences.follow_up_behavior,
         FollowUpBehavior::Queue
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sidebar_collapsing_sections_renumbers_only_visible_threads()
+-> Result<(), Box<dyn std::error::Error>> {
+    use iced::keyboard::{Key, Modifiers};
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.group_threads = true;
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    for index in 0..11 {
+        let id = format!("thread-{index}");
+        state.workspace.open_thread(
+            id.clone(),
+            "project".into(),
+            id.clone(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "test".into(),
+            },
+        )?;
+        if index < 2 {
+            let thread = state.workspace.thread_mut(&id)?;
+            thread.begin(format!("prompt-{index}"), "work".into(), None)?;
+            thread.start_run()?;
+        }
+    }
+    let mut wb = Workbench {
+        thread: Some("thread-0".into()),
+        ..Default::default()
+    };
+    let mut ui = Interface::new(Size::new(1280.0, 1000.0)).await?;
+    let frame = |ui: &mut Interface, wb: &Workbench, settings: &Settings| {
+        ui.prepare(
+            wb.sidebar
+                .view(
+                    &wb.sidebar_view(&state, settings),
+                    220.0,
+                    Appearance::Light.colors(),
+                )
+                .map(Message::Sidebar),
+            None,
+        )
+        .0
+    };
+    let jump = |wb: &Workbench, slot: usize, settings: &Settings| {
+        let shortcut = settings
+            .keybindings
+            .shortcut(&Key::Character(slot.to_string().into()), Modifiers::COMMAND)?;
+        match wb.shortcut(shortcut, &state, settings)? {
+            Message::Sidebar(sidebar::Message::Thread(id)) => Some(id),
+            _ => None,
+        }
+    };
+    let initial = frame(&mut ui, &wb, &settings);
+    assert!(initial.at("Active").is_some() && initial.at("9").is_some());
+    assert!(initial.at("Working").is_some() && initial.at("2").is_some());
+    let first_hint = settings.keybindings.jump_label(1).ok_or("jump label")?;
+    wb.set_modifiers(Modifiers::COMMAND);
+    assert!(frame(&mut ui, &wb, &settings).at(&first_hint).is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(210)).await;
+    let labels = frame(&mut ui, &wb, &settings);
+    let mut previous_y = 0.0;
+    for slot in 1..=9 {
+        let label = settings.keybindings.jump_label(slot).ok_or("jump label")?;
+        let point = labels.at(&label).ok_or("visible shortcut")?;
+        let id = jump(&wb, slot, &settings).ok_or("jump target")?;
+        assert!(point.y > previous_y);
+        assert!(labels.containers[&Id::from(format!("thread-row/{id}"))].contains(point));
+        previous_y = point.y;
+    }
+    let _ = wb.sidebar.update(sidebar::Message::ToggleActive);
+    let labels = frame(&mut ui, &wb, &settings);
+    assert!(labels.at(&first_hint).is_some());
+    assert!(jump(&wb, 3, &settings).is_none());
+    let first = jump(&wb, 1, &settings).ok_or("first working thread")?;
+    assert!(first == "thread-0" || first == "thread-1");
+
+    // Click both sides of the disclosure, including while its selected thread is hidden.
+    for label in ["Working", "2 working…"] {
+        let labels = frame(&mut ui, &wb, &settings);
+        let point = labels.at(label).ok_or("working disclosure")?;
+        if label == "2 working…" {
+            assert!(jump(&wb, 1, &settings).is_none());
+            assert!(
+                !labels
+                    .containers
+                    .contains_key(&Id::from("thread-row/thread-0"))
+            );
+            assert!(
+                !labels
+                    .containers
+                    .contains_key(&Id::from("thread-row/thread-1"))
+            );
+        }
+        let mut toggled = false;
+        for event in [
+            mouse::Event::CursorMoved { position: point },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            let (_, messages) = ui.prepare(
+                wb.sidebar.view(
+                    &wb.sidebar_view(&state, &settings),
+                    220.0,
+                    Appearance::Light.colors(),
+                ),
+                Some((Event::Mouse(event), point)),
+            );
+            for message in messages {
+                toggled |= matches!(message, sidebar::Message::ToggleWorking);
+                let _ = wb.sidebar.update(message);
+            }
+        }
+        assert!(toggled);
+    }
+    assert_eq!(jump(&wb, 1, &settings), Some(first));
+    wb.set_modifiers(Modifiers::empty());
+    assert!(frame(&mut ui, &wb, &settings).at(&first_hint).is_none());
+    settings.preferences.working_section = false;
+    let _ = wb.sidebar.update(sidebar::Message::ToggleActive);
+    let labels = frame(&mut ui, &wb, &settings);
+    assert!(labels.at("Working").is_none() && labels.at("11").is_some());
+    let _ = wb
+        .sidebar
+        .update(sidebar::Message::Search("thread-1".into()));
+    assert!(jump(&wb, 2, &settings).is_some());
+    assert!(jump(&wb, 3, &settings).is_none());
     Ok(())
 }
 
@@ -831,7 +1048,7 @@ async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
     let files =
         |wb: &mut Workbench, settings: &mut Settings| -> Result<(), Box<dyn std::error::Error>> {
             let open = wb
-                .shortcut(shortcut, &state)
+                .shortcut(shortcut, &state, settings)
                 .ok_or("file picker shortcut")?;
             let _ = wb.update(open, &state, settings);
             let search::Search::Files(picker) = &wb.search else {
@@ -1021,6 +1238,7 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
             (
                 instance_id.clone(),
                 ProviderCatalog {
+                    instance_settings: None,
                     instance_id,
                     display_name: name.to_owned(),
                     driver,
@@ -1056,11 +1274,27 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
     let mut ui = Interface {
         tree: Tree::empty(),
         renderer,
-        viewport: Size::new(1920.0, 1080.0),
+        viewport: Size::new(1280.0, 784.0),
     };
     let wide = |ui: &mut Interface, settings: &Settings, input| {
         ui.prepare(workbench.view(&backend, settings, ui.viewport, true), input)
     };
+    let _ = settings.update(SettingsMessage::Page(Page::General));
+    let general = wide(&mut ui, &settings, None).0;
+    let last_row = general
+        .containers
+        .get(&Id::from("settings-row/Delete confirmation"))
+        .ok_or("missing last general setting")?;
+    let dialog = general
+        .containers
+        .get(&Id::new("settings-dialog"))
+        .ok_or("missing settings dialog")?;
+    assert!(
+        last_row.y + last_row.height <= dialog.y + dialog.height,
+        "{last_row:?}, {dialog:?}"
+    );
+    let _ = settings.update(SettingsMessage::Page(Page::Providers));
+
     let redraw = Event::Window(iced::window::Event::RedrawRequested(
         iced::time::Instant::now(),
     ));
@@ -1070,12 +1304,12 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
     assert!(!labels.focused.contains(&search));
     let codex = labels.at("Codex").ok_or("missing Codex row")?;
     let runtime = labels.at("Runtime").ok_or("missing provider detail")?;
-    assert!(runtime.x - codex.x > 220.0);
+    assert!(runtime.x - codex.x > 175.0);
     let name = labels.at("Model 0").ok_or("missing model name")?;
     let slug = labels.at("model-0").ok_or("missing model ID")?;
     let next = labels.at("Model 1").ok_or("missing next model")?;
     assert!((name.y - slug.y).abs() < 4.0 && slug.x > name.x);
-    assert!((26.0..=30.0).contains(&(next.y - name.y)));
+    assert!((23.0..=25.0).contains(&(next.y - name.y)));
     assert!(labels.at("Reasoning · low, high").is_none());
     let _ = settings.update(SettingsMessage::Provider(providers::Message::ModelFilter(
         "MODEL-3".into(),
@@ -1086,7 +1320,26 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
         String::new(),
     )));
 
-    let search_field = Point::new(440.0, 86.0);
+    let dialog = labels
+        .containers
+        .get(&Id::new("settings-dialog"))
+        .ok_or("missing dialog")?;
+    let archive = labels
+        .at("Archive")
+        .ok_or("missing last Settings navigation item")?;
+    assert!(
+        archive.y + 10.0 < dialog.y + dialog.height,
+        "{archive:?}, {dialog:?}"
+    );
+    let sidebar_scroll = Id::new("settings-sidebar-scroll");
+    assert!(
+        !labels
+            .vertical_scroll
+            .iter()
+            .any(|scroll| scroll.id.as_ref() == Some(&sidebar_scroll)),
+        "full navigation should fit at 125% display scale"
+    );
+    let search_field = Point::new(dialog.x + 65.0, dialog.y + 18.0);
     wide(
         &mut ui,
         &settings,
@@ -1118,8 +1371,31 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
             .at("Path to the Claude binary used by this instance.")
             .is_some()
     );
+    for field in [
+        "Usage access",
+        "CLAUDE_CONFIG_DIR path",
+        "Auto-compact after",
+        "Compact idle threads",
+        "Launch arguments",
+        "Variables",
+    ] {
+        assert!(
+            labels.at(field).is_some(),
+            "Missing Claude setting: {field}"
+        );
+    }
+    let value = labels
+        .text_bounds("Use default")
+        .ok_or("missing idle compaction value")?;
+    let title = labels
+        .text_bounds("Compact idle threads")
+        .ok_or("missing idle compaction label")?;
+    assert!(
+        (value.height - title.height).abs() < 1.0,
+        "value {value:?}, label {title:?}"
+    );
 
-    ui.viewport = Size::new(1040.0, 740.0);
+    ui.viewport = Size::new(850.0, 545.0);
     let (labels, _) = ui.prepare(
         workbench.view(&backend, &settings, ui.viewport, false),
         None,
@@ -1129,8 +1405,14 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
         .ok_or("missing provider add row")?;
     let runtime = labels.at("Runtime").ok_or("missing provider detail")?;
     assert!(runtime.y > add.y);
+    assert!(
+        labels
+            .vertical_scroll
+            .iter()
+            .any(|scroll| scroll.id.as_ref() == Some(&sidebar_scroll))
+    );
 
-    let _ = settings.update(SettingsMessage::Provider(providers::Message::AddAcp));
+    let _ = settings.update(SettingsMessage::Provider(providers::Message::AddProvider));
     let (labels, _) = ui.prepare(
         workbench.view(&backend, &settings, ui.viewport, false),
         None,
@@ -1209,7 +1491,8 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
     assert!(copy.x < fork.x && fork.x < 120.0);
     assert!(copy.y > response_point.y);
     assert_eq!(copy.y, fork.y);
-    assert!(layout.text.iter().any(|(time, point)| {
+    assert!(layout.text.iter().any(|(time, bounds)| {
+        let point = bounds.center();
         time.len() == 5 && time.as_bytes()[2] == b':' && point.x > fork.x && point.y == fork.y
     }));
 
@@ -1531,6 +1814,7 @@ async fn overflowing_thread_and_model_lists_keep_controls_clear_of_scrollbars()
                 (
                     instance_id.clone(),
                     ProviderCatalog {
+                        instance_settings: None,
                         instance_id,
                         display_name: format!("Codex {provider:02}"),
                         driver: ProviderDriver::Codex,
@@ -1862,6 +2146,7 @@ async fn composer_adapts_to_type_size_available_space_and_multiline_input()
         .containers
         .get(&Id::from("composer-shell"))
         .ok_or("missing shell")?;
+    assert!((shell.width - 622.0).abs() < 1.0, "{shell:?}");
     let cursor = compact.center();
     for event in [
         mouse::Event::CursorMoved { position: cursor },
