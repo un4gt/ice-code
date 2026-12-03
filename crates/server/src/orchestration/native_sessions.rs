@@ -13,6 +13,7 @@ use crate::provider::{
 mod tests;
 
 pub(super) struct LiveAcp {
+    servers: std::collections::BTreeMap<String, serde_json::Value>,
     connection: Connected,
     native_id: String,
     directory: PathBuf,
@@ -51,10 +52,27 @@ impl Orchestration {
             configuration.instance_settings = Some(settings);
         }
         let live = self.lock()?.idle_acp.remove(&job.thread_id);
+        let mut servers = if job.side_chat.is_some() {
+            Default::default()
+        } else {
+            crate::mcp::configuration::effective(self, &job.project_id)?
+        };
+        let grant = if job.side_chat.is_none()
+            && matches!(
+                configuration.driver,
+                ProviderDriver::Claude | ProviderDriver::Pi | ProviderDriver::OpenCode
+            ) {
+            Some(self.grant_mcp(job)?)
+        } else {
+            None
+        };
+        if let Some(grant) = &grant {
+            servers.insert("ice-code".into(),serde_json::json!({"url":grant.url(),"headers":{"Authorization":grant.authorization()}}));
+        }
         let (mut connection, native_id) = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(TurnStatus::Interrupted),
-            result = self.open_native(job, &configuration, live) => result?,
+            result = self.open_native(job, &configuration, live, &servers) => result?,
         };
         let outcome = self
             .run(connection.provider(), &native_id, job, stop, commands)
@@ -73,6 +91,7 @@ impl Orchestration {
                 store.idle_acp.insert(
                     job.thread_id.clone(),
                     LiveAcp {
+                        servers,
                         connection,
                         native_id,
                         directory: job.directory.clone(),
@@ -96,12 +115,14 @@ impl Orchestration {
         job: &Job,
         configuration: &ProviderInstanceConfig,
         live: Option<LiveAcp>,
+        servers: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> io::Result<(Connected, String)> {
         if let Some(live) = live {
             if job.native_id.as_deref() == Some(&live.native_id)
                 && job.directory == live.directory
                 && configuration.driver == live.configuration.driver
                 && configuration.options == live.configuration.options
+                && servers == &live.servers
             {
                 return Ok((live.connection, live.native_id));
             }
@@ -114,6 +135,7 @@ impl Orchestration {
                 &job.directory,
                 self.userdata(),
                 &job.instance_id,
+                servers,
             )
             .await?;
         let request = match &job.native_id {
@@ -123,6 +145,12 @@ impl Orchestration {
                 model: Some(&job.model),
             },
         };
+        if let Connected::OpenCode(provider) = &mut connection
+            && let Err(e) = provider.register_servers(servers).await
+        {
+            let _ = connection.close().await;
+            return Err(e);
+        }
         match connection.provider().open_thread(request).await {
             Ok(id) => Ok((connection, id)),
             Err(error) => {

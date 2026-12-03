@@ -18,10 +18,12 @@ use uuid::Uuid;
 use crate::orchestration::Orchestration;
 
 mod attachments;
+pub(crate) mod configuration;
 mod environment;
 mod forge;
 mod issues;
 mod orchestrator;
+mod preview;
 pub(crate) mod projects;
 pub(super) mod pull_requests;
 mod scheduled;
@@ -339,11 +341,7 @@ async fn post(request: HttpRequest, body: web::Bytes, state: web::Data<Endpoint>
                 .expect("MCP audit lock")
                 .push((name.to_owned(), outcome.is_ok()));
             match outcome {
-                Ok(output) => json!({
-                    "content": [{ "type": "text", "text": output.to_string() }],
-                    "structuredContent": output,
-                    "isError": false,
-                }),
+                Ok(output) => json!(ice_code_mcp::tool_result(output)),
                 Err(error) => {
                     let output = error.json();
                     json!({

@@ -69,7 +69,7 @@ pub(super) use delegation::{
 };
 pub(super) use delivery::DeliveryMode;
 pub(super) use output::validate_output_request;
-pub(super) use scheduled::update_schedule_deadline;
+pub(super) use scheduled::{next_scheduled_run, update_schedule_deadline};
 pub use secrets::SecretAnswer;
 pub(super) use secrets::SecretStore;
 pub use side_chat::SideChatDraft;
@@ -95,6 +95,8 @@ pub(super) struct Orchestration {
     runtime: Handle,
     pub(super) mcp: Mutex<Option<mcp::Server>>,
     pub(super) uploads: mcp::Uploads,
+    pub(super) previews: ice_code_mcp::preview::Previews,
+    pub(super) workflows: Arc<crate::workflows::Workflows>,
     pub(super) mcp_launch: tokio::sync::Mutex<()>,
     pub(super) guide_start: tokio::sync::Mutex<()>,
     pub(super) usage: crate::usage::Service,
@@ -116,6 +118,10 @@ struct ActiveRun {
 }
 
 enum RunControl {
+    Background(
+        crate::provider::BackgroundCommand,
+        crate::provider::BackgroundReply,
+    ),
     Approval {
         id: Uuid,
         approved: bool,
@@ -163,6 +169,24 @@ struct Job {
 }
 
 impl Orchestration {
+    pub(crate) async fn background(
+        &self,
+        run: Uuid,
+        command: crate::provider::BackgroundCommand,
+    ) -> io::Result<serde_json::Value> {
+        let (send, receive) = oneshot::channel();
+        self.lock()?
+            .active
+            .get(&run)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No active provider run"))?
+            .control
+            .send(RunControl::Background(command, send))
+            .map_err(|_| io::Error::other("Provider finished"))?;
+        timeout(Duration::from_secs(15), receive)
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?
+    }
     #[cfg(test)]
     pub(super) fn open(directory: &Path) -> io::Result<Arc<Self>> {
         Self::open_with_config(
@@ -254,11 +278,14 @@ impl Orchestration {
             runtime: Handle::current(),
             mcp: Mutex::new(None),
             uploads: mcp::Uploads::default(),
+            previews: Default::default(),
+            workflows: crate::workflows::Workflows::open(directory)?,
             mcp_launch: tokio::sync::Mutex::new(()),
             guide_start: tokio::sync::Mutex::new(()),
             usage: crate::usage::Service::default(),
         });
         result.start_scheduler();
+        result.workflows.start(&result);
         result.start_pull_request_watches();
         result.start_secret_cleanup();
         Ok(result)
@@ -868,6 +895,7 @@ impl Orchestration {
     }
 
     pub(super) async fn shutdown(self: &Arc<Self>) {
+        self.workflows.shutdown().await;
         let mut changes = self.subscribe();
         let (idle, idle_acp) = self
             .lock()
@@ -1119,6 +1147,7 @@ impl Orchestration {
                     }
                     Some(command) = commands.recv() => {
                         match command {
+                            RunControl::Background(command,response)=>provider.background(&turn,command,response),
                             RunControl::Approval { id, approved } => {
                                 if let Some(native_id) = pending_approvals.iter()
                                     .find(|(_, pending)| **pending == id)

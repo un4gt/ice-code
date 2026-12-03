@@ -46,6 +46,8 @@ pub(crate) struct Config {
 }
 
 pub(crate) struct Claude {
+    pub(crate) mcp_servers: Value,
+    background_replies: HashMap<Uuid, super::BackgroundReply>,
     transport: Transport,
     cwd: PathBuf,
     thread: Option<Thread>,
@@ -95,6 +97,8 @@ impl Claude {
             thread: None,
             active: None,
             events: VecDeque::new(),
+            mcp_servers: serde_json::json!({}),
+            background_replies: Default::default(),
             failure: None,
         })
     }
@@ -239,6 +243,19 @@ impl Claude {
         };
         let turn = &active.turn;
         let projected = match event {
+            Event::BackgroundReply {
+                request_id,
+                result,
+                error,
+            } => {
+                if let Some(reply) = self.background_replies.remove(&request_id) {
+                    let _ = reply.send(match error {
+                        Some(message) => Err(io::Error::new(io::ErrorKind::InvalidInput, message)),
+                        None => Ok(result.unwrap_or(Value::Null)),
+                    });
+                }
+                return Ok(());
+            }
             Event::Session { session_id } => {
                 if session_id != turn.thread_id {
                     return Err(invalid_frame("Claude initialized a different session"));
@@ -335,6 +352,26 @@ impl ActiveTurn {
 }
 
 impl Provider for Claude {
+    fn background(
+        &mut self,
+        turn: &Turn,
+        command: super::BackgroundCommand,
+        reply: super::BackgroundReply,
+    ) {
+        let request_id = Uuid::new_v4();
+        match self.transport.send(Command::Background {
+            turn_id: &turn.turn_id,
+            request_id,
+            command: &command,
+        }) {
+            Ok(()) => {
+                self.background_replies.insert(request_id, reply);
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
     fn open_thread<'a>(
         &'a mut self,
         request: ThreadRequest<'a>,
@@ -421,6 +458,7 @@ impl Provider for Claude {
                 PermissionMode::FullAccess => "full_access",
             };
             self.transport.send(Command::Start {
+                mcp_servers: &self.mcp_servers,
                 turn_id: &turn.turn_id,
                 session_id: &turn.thread_id,
                 resume: thread.resume,
@@ -592,9 +630,29 @@ async fn boot(
         );
     }
     let args = t3coder_core::provider::instance::launch_arguments(&config.settings.launch_args);
-    command.arg(&sidecar).current_dir(cwd);
+    // A managed install can outlive the binary that installed its SDK. Keep
+    // the wire peer at the host's version while reusing the installed SDK.
+    let bridge = if config.sidecar_path.is_none() {
+        let dir = tempfile::tempdir()?;
+        for (name, source) in [
+            ("sidecar.mjs", include_str!("claude/sidecar/sidecar.mjs")),
+            ("sdk.mjs", include_str!("claude/sidecar/sdk.mjs")),
+            ("input.mjs", include_str!("claude/sidecar/input.mjs")),
+        ] {
+            std::fs::write(dir.path().join(name), source)?;
+        }
+        command
+            .env("ICE_CLAUDE_SDK_ENTRY", &sidecar)
+            .arg(dir.path().join("sidecar.mjs"));
+        Some(dir)
+    } else {
+        command.arg(&sidecar);
+        None
+    };
+    command.current_dir(cwd);
 
     let mut transport = Transport::spawn(command).await?;
+    transport.bridge = bridge;
     let hello = async {
         transport.send(Command::Boot {
             probe,

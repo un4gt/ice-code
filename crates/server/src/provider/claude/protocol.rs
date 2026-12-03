@@ -30,6 +30,7 @@ pub(super) enum Command<'a> {
         idle_compaction: t3coder_core::provider::claude::IdleCompaction,
     },
     Start {
+        mcp_servers: &'a Value,
         turn_id: &'a str,
         session_id: &'a str,
         resume: bool,
@@ -44,6 +45,11 @@ pub(super) enum Command<'a> {
     },
     Interrupt {
         turn_id: &'a str,
+    },
+    Background {
+        turn_id: &'a str,
+        request_id: uuid::Uuid,
+        command: &'a crate::provider::BackgroundCommand,
     },
     Respond {
         turn_id: &'a str,
@@ -96,6 +102,11 @@ pub(super) enum Frame {
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(super) enum Event {
+    BackgroundReply {
+        request_id: uuid::Uuid,
+        result: Option<Value>,
+        error: Option<String>,
+    },
     Session {
         session_id: String,
     },

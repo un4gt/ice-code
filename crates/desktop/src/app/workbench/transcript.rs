@@ -178,18 +178,20 @@ impl Transcript {
         &mut self,
         thread: Option<&Thread>,
         directory: Option<&Path>,
+        userdata: Option<&Path>,
     ) -> Task<Message> {
-        self.sync_conversation(thread, directory, true)
+        self.sync_conversation(thread, directory, userdata, true)
     }
 
     pub(super) fn sync_remote(&mut self, thread: Option<&Thread>) -> Task<Message> {
-        self.sync_conversation(thread, None, false)
+        self.sync_conversation(thread, None, None, false)
     }
 
     fn sync_conversation(
         &mut self,
         thread: Option<&Thread>,
         directory: Option<&Path>,
+        userdata: Option<&Path>,
         load_images: bool,
     ) -> Task<Message> {
         if self.thread.as_deref() != thread.map(|thread| thread.id.as_str()) {
@@ -250,11 +252,21 @@ impl Transcript {
         } else {
             Task::none()
         };
+        let published = userdata.map(|root| {
+            t3coder_server::local::visualization::published_directory(root, &thread.id)
+        });
         let charts = Task::batch(
             self.replies
                 .values()
                 .flat_map(|reply| reply.paths())
-                .filter_map(|path| self.charts.load(directory?, path)),
+                .filter_map(|path| {
+                    let root = if t3coder_server::local::visualization::published_name(path) {
+                        published.as_deref()
+                    } else {
+                        directory
+                    };
+                    self.charts.load(root?, path)
+                }),
         );
         Task::batch([images, charts, scroll])
     }

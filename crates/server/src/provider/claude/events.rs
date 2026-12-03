@@ -42,6 +42,45 @@ impl Projection {
         }
 
         match message["type"].as_str() {
+            Some("system") => {
+                use t3coder_core::orchestration::{Subagent, SubagentStatus};
+                let Some(id) = message["task_id"].as_str() else {
+                    return;
+                };
+                let started = message["subtype"] == "task_started";
+                if started
+                    && !matches!(
+                        message["task_type"].as_str(),
+                        Some("local_workflow" | "local_agent")
+                    )
+                {
+                    return;
+                }
+                let status = if started {
+                    SubagentStatus::Running
+                } else if message["subtype"] == "task_notification" {
+                    match message["status"].as_str() {
+                        Some("completed") => SubagentStatus::Completed,
+                        Some("failed") => SubagentStatus::Failed,
+                        Some("stopped") => SubagentStatus::Interrupted,
+                        _ => return,
+                    }
+                } else {
+                    return;
+                };
+                events.push_back(ProviderEvent::Subagents {
+                    parent: turn.thread_id.clone(),
+                    discover: started,
+                    agents: vec![Subagent {
+                        id: id.into(),
+                        title: message["description"].as_str().map(str::to_owned),
+                        path: None,
+                        model: None,
+                        parent: message["parent_task_id"].as_str().map(str::to_owned),
+                        status,
+                    }],
+                });
+            }
             Some("stream_event") => self.stream(turn, &message["event"], events),
             Some("assistant") => self.assistant(turn, &message, events),
             Some("user") => self.tool_results(turn, &message["message"]["content"], events),

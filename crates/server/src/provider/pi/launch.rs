@@ -14,6 +14,8 @@ use crate::provider::{codex::command, discovery, registry::ProviderRuntime};
 #[serde(default)]
 pub(crate) struct Config {
     #[serde(skip)]
+    pub(crate) mcp_servers: BTreeMap<String, serde_json::Value>,
+    #[serde(skip)]
     pub(crate) settings: t3coder_core::provider::instance::Settings,
     pub(crate) binary_path: PathBuf,
     pub(crate) launch_args: Vec<String>,
@@ -24,6 +26,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mcp_servers: Default::default(),
             settings: Default::default(),
             binary_path: PathBuf::from("pi"),
             launch_args: Vec::new(),

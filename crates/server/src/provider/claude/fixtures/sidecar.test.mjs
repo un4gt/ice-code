@@ -262,6 +262,27 @@ test("only full access enables bypass and a plan requires approval to enter its 
   assert.ok(fullArgs.includes("--allow-dangerously-skip-permissions"));
 });
 
+test("waits for named background tasks and stops only the named workflow", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const turn = start(host, randomUUID(), "workflow controls");
+  while ((await host.next()).event !== "approval") {}
+  async function control(command) {
+    const id = randomUUID();
+    host.send("background", {turn_id:turn,request_id:id,command});
+    const reply = await host.next();
+    assert.equal(reply.request_id, id);
+    assert.equal(reply.error, undefined);
+    return reply.result;
+  }
+  assert.deepEqual(await control({kind:"wait",ids:["release","missing"],waiting:true}), {matched:["release"],unmatched:["missing"]});
+  await control({kind:"stop_workflow",id:"release"});
+  assert.equal(await jsonFile(cwd,"fixture-stopped.json"),"release");
+  host.send("interrupt", {turn_id:turn});
+  await finish(host, turn, "interrupted");
+});
+
 test("passes instance launch arguments as argv and merges the compaction threshold with turn settings", async (t) => {
   const { cwd, connect } = await workspace(t);
   const host = connect();

@@ -53,6 +53,7 @@ pub(crate) struct Config {
 /// Owns the agent process and one session. Keep it with the local thread to
 /// continue conversations with agents that have no cross-connection recovery.
 pub(crate) struct Acp {
+    servers: Vec<Value>,
     connection: Connection,
     cwd: PathBuf,
     capabilities: Capabilities,
@@ -90,6 +91,18 @@ struct PermissionOption {
 }
 
 impl Acp {
+    pub(crate) fn set_servers(&mut self, servers: &BTreeMap<String, Value>) {
+        let variables = |v: &Value| {
+            v.as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| json!({"name":name,"value":value}))
+                .collect::<Vec<_>>()
+        };
+        self.servers=servers.iter().map(|(name,s)|if s["url"].is_string(){
+            json!({"name":name,"type":"http","url":s["url"],"headers":variables(&s["headers"])})
+        }else{json!({"name":name,"command":s["command"],"args":s["args"],"env":variables(&s["env"])})}).collect();
+    }
     pub(crate) async fn connect(
         config: &Config,
         cwd: &Path,
@@ -103,6 +116,7 @@ impl Acp {
             connection,
             cwd,
             capabilities: Capabilities::default(),
+            servers: Vec::new(),
             auth_methods: Vec::new(),
             auth_method_id: config.auth_method_id.clone(),
             auth_attempted: false,
@@ -270,7 +284,7 @@ impl Acp {
     }
 
     async fn setup(&mut self, method: &str, session: &mut Session) -> io::Result<()> {
-        let mut params = json!({"cwd": cwd_text(&session.cwd)?, "mcpServers": []});
+        let mut params = json!({"cwd": cwd_text(&session.cwd)?, "mcpServers": self.servers});
         if method != "session/new" {
             params["sessionId"] = json!(session.id);
         }

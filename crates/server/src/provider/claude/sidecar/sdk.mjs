@@ -4,11 +4,12 @@ import { createRequire } from "node:module";
 import { dirname, extname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 const SDK = "@anthropic-ai/claude-agent-sdk";
 const SDK_VERSION = "0.3.321";
-const require = createRequire(import.meta.url);
+const require = createRequire(process.env.ICE_CLAUDE_SDK_ENTRY ?? import.meta.url);
 const exec = promisify(execFile);
 
 export class StartupError extends Error {
@@ -27,6 +28,7 @@ const env = {
   CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1",
 };
 delete env.CLAUDECODE;
+delete env.ICE_CLAUDE_SDK_ENTRY;
 delete env.FORCE_CODE_TERMINAL;
 
 export async function loadSdk(override, cwd, signal, sensitiveNames = []) {
@@ -74,7 +76,7 @@ export async function loadSdk(override, cwd, signal, sensitiveNames = []) {
   if (!cliVersion) {
     throw new StartupError("incompatible", `Could not read the Claude CLI version from ${cli}`);
   }
-  const api = await import(SDK);
+  const api = await import(pathToFileURL(entry).href);
   return { api, cli, cliVersion, cwd, script, invoke, sdkVersion: SDK_VERSION };
 }
 
@@ -178,7 +180,7 @@ export function openQuery(sdk, prompt, controller, options) {
       pathToClaudeCodeExecutable: sdk.cli,
       settingSources: ["user", "project", "local"],
       strictMcpConfig: true,
-      mcpServers: {},
+      mcpServers: options.mcpServers ?? {},
       env: sdk.pinnedAliases?.includes(options.model)
         ? {...env, [`ANTHROPIC_DEFAULT_${options.model.toUpperCase()}_MODEL`]:options.model} : env,
       settings: {

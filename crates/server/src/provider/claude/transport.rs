@@ -20,6 +20,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 const DIAGNOSTIC_BYTES: usize = 8 * 1024;
 
 pub(super) struct Transport {
+    pub(super) bridge: Option<tempfile::TempDir>,
     input: Option<mpsc::Sender<Vec<u8>>>,
     output: mpsc::Receiver<io::Result<Frame>>,
     closing: Option<oneshot::Sender<()>>,
@@ -76,6 +77,7 @@ impl Transport {
         let worker = tokio::spawn(supervise(child, tree, close, [writer, reader, stderr]));
 
         Ok(Self {
+            bridge: None,
             input: Some(input),
             output,
             closing: Some(closing),

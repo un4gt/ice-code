@@ -12,6 +12,7 @@ mod orchestration;
 mod rpc;
 mod terminal;
 mod web_app;
+mod workflows;
 
 pub mod launch;
 pub mod local;

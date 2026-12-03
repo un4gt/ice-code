@@ -25,6 +25,7 @@ if-addrs = "0.15"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jsonschema = { version = "0.33.0", default-features = false }
 memchr = "2"
+lol_html = "2"
 mime_guess = "2"
 node-semver = "2.2"
 octocrab = { version = "0.54.9", default-features = false, features = ["default-client", "rustls", "rustls-ring", "timeout"] }

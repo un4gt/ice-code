@@ -131,6 +131,7 @@ function optionsFor(run, start, sdk) {
   return {
     ...(start.resume ? { resume: start.session_id } : { sessionId: start.session_id }),
     persistSession: true,
+    mcpServers: start.mcp_servers ?? {},
     ...(start.model ? { model: start.model } : {}),
     ...(start.effort ? { effort: start.effort } : {}),
     tools: { type: "preset", preset: "claude_code" },
@@ -161,6 +162,23 @@ async function* prompt(run, start, content) {
 }
 
 function sdkMessage(run, start, message) {
+  if (message.type === "system") {
+    if (message.subtype === "background_tasks_changed") {
+      run.tasks = new Map(message.tasks.map(task => [task.task_id, task.task_type]));
+      for (const task of message.tasks) {
+        if (["local_workflow", "local_agent"].includes(task.task_type)) {
+          event(run, "message", {message:{type:"system", subtype:"task_started", ...task}});
+        }
+      }
+      for (const id of run.awaited) if (!run.tasks.has(id)) run.awaited.delete(id);
+    } else if (message.subtype === "task_started" && message.task_id && message.is_backgrounded !== false) {
+      run.tasks.set(message.task_id, message.task_type);
+    } else if (message.subtype === "task_notification") {
+      run.tasks.delete(message.task_id);
+      run.awaited.delete(message.task_id);
+    }
+    if (["task_started","task_notification"].includes(message.subtype)) event(run,"message",{message});
+  }
   if (message.parent_tool_use_id != null || message.isReplay === true) return;
   if (message.session_id && message.session_id !== start.session_id) {
     throw new Error("Claude returned a different session ID");
@@ -236,14 +254,16 @@ async function turn(sdk, run, start) {
     if (run.stopping) return;
     run.query = openQuery(sdk, prompt(run, start, content), run.controller, optionsFor(run, start, sdk));
     while (true) {
-      const next = await run.query.runtime.next();
+      const next = result ? await Promise.race([run.query.runtime.next(), run.released]) : await run.query.runtime.next();
+      if (!next) break;
       if (next.done) throw new Error("Claude CLI closed the stream before sending a result");
       const message = next.value;
       sdkMessage(run, start, message);
       if (message.type === "result") {
+        run.resultSeen = true;
         result = run.stopping ? { status: "interrupted" } : resultStatus(message);
-        break;
       }
+      if (result && (!run.awaited.size || run.stopping)) break;
       if (process.stdout.writableNeedDrain) await once(process.stdout, "drain", { signal: host.signal });
     }
   } catch (error) {
@@ -293,7 +313,8 @@ async function main() {
     switch (frame.type) {
       case "start": {
         if (active) throw new Error("Claude already has an active turn");
-        const run = { id: frame.turn_id, controller: new AbortController(), pending: new Map() };
+        const run = { id: frame.turn_id, controller: new AbortController(), pending: new Map(), tasks: new Map(), awaited: new Set() };
+        run.released = new Promise(resolve => { run.release = resolve; });
         active = run;
         run.done = turn(sdk, run, frame);
         break;
@@ -304,6 +325,30 @@ async function main() {
       case "interrupt":
         if (active?.id === frame.turn_id) stop(active);
         break;
+      case "background": {
+        const run = active;
+        if (run?.id !== frame.turn_id) break;
+        try {
+          let result = {};
+          const cmd = frame.command;
+          if (cmd.kind === "stop_workflow") {
+            if (run.tasks.get(cmd.id) !== "local_workflow") throw Error("No active workflow with that task id");
+            await run.query.runtime.stopTask(cmd.id);
+          } else {
+            const matched = cmd.ids.filter(id => run.tasks.has(id));
+            for (const id of matched) {
+              if (cmd.waiting) run.awaited.add(id);
+              else run.awaited.delete(id);
+            }
+            result = { matched, unmatched: cmd.ids.filter(id => !run.tasks.has(id)) };
+            if (!cmd.waiting && !run.awaited.size && run.resultSeen) run.release();
+          }
+          event(run, "background_reply", {request_id: frame.request_id, result});
+        } catch (error) {
+          event(run, "background_reply", {request_id: frame.request_id, error: diagnostic(error)});
+        }
+        break;
+      }
       default:
         throw new Error("Unexpected Claude sidecar command");
     }

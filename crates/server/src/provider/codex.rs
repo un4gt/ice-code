@@ -130,6 +130,15 @@ impl Codex {
         }));
     }
 
+    pub(crate) fn set_project_servers(
+        &mut self,
+        servers: std::collections::BTreeMap<String, serde_json::Value>,
+    ) {
+        if let Some(config) = self.ice_tools.as_mut().and_then(|v| v.as_object_mut()) {
+            config.extend(servers);
+        }
+    }
+
     pub(crate) async fn inventory(
         &mut self,
         cwd: &Path,

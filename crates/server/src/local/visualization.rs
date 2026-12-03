@@ -10,6 +10,17 @@ use std::{
 pub const PREFIX: &str = "\u{e200}visualize\u{e202}";
 pub const END: char = '\u{e201}';
 
+pub fn published_directory(userdata: &Path, thread: &str) -> std::path::PathBuf {
+    let scope = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, thread.as_bytes());
+    userdata.join("html-renders").join(scope.to_string())
+}
+
+pub fn published_name(name: &str) -> bool {
+    name.strip_prefix("ice-render-")
+        .and_then(|id| id.strip_suffix(".html"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
 #[derive(Deserialize)]
 struct Reference {
     path: String,
@@ -94,15 +105,22 @@ pub fn read(root: &Path, path: &Path) -> io::Result<String> {
         }
     }
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return Err(io::Error::other("Expected an HTML file up to 2 MiB"));
+    let limit = if path.to_str().is_some_and(published_name) {
+        25 * 1024 * 1024
+    } else {
+        MAX_BYTES
+    };
+    if !meta.is_file() || meta.len() > limit {
+        return Err(io::Error::other(
+            "Expected an HTML file within the size limit",
+        ));
     }
     let mut source = String::new();
     fs::File::open(file)?
-        .take(MAX_BYTES + 1)
+        .take(limit + 1)
         .read_to_string(&mut source)?;
-    if source.len() as u64 > MAX_BYTES {
-        return Err(io::Error::other("Visualization exceeds 2 MiB"));
+    if source.len() as u64 > limit {
+        return Err(io::Error::other("Visualization exceeds the size limit"));
     }
     Ok(source)
 }

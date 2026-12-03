@@ -21,6 +21,12 @@ struct Access {
     mode: Exposure,
 }
 
+#[derive(Clone)]
+struct WorkflowAccess {
+    service: Arc<crate::workflows::Workflows>,
+    client: crate::auth::Client,
+}
+
 fn authenticate(req: &ServiceRequest, state: &ServerState) -> actix_web::Result<()> {
     let token = req
         .headers()
@@ -39,6 +45,21 @@ fn authenticate(req: &ServiceRequest, state: &ServerState) -> actix_web::Result<
         Some((auth, format!("http://{}", endpoint.address)))
     });
     let Some((auth, origin)) = authorized else {
+        let client = if let Some(token) = token {
+            state
+                .auth
+                .lookup(token)
+                .map_err(actix_web::error::ErrorInternalServerError)?
+        } else {
+            state.auth.session(req.request())?
+        };
+        if let Some(client) = client.filter(|c| c.allows("orchestration:read")) {
+            req.extensions_mut().insert(WorkflowAccess {
+                service: state.orchestration.workflows.clone(),
+                client,
+            });
+            return Ok(());
+        }
         return Err(actix_web::error::ErrorUnauthorized(
             "MCP credential required",
         ));
@@ -68,6 +89,9 @@ pub(crate) fn configure(config: &mut web::ServiceConfig) {
         .json_response(true)
         .on_request_fn(|req, ext| {
             if let Some(access) = req.extensions().get::<Access>() {
+                ext.insert(access.clone());
+            }
+            if let Some(access) = req.extensions().get::<WorkflowAccess>() {
                 ext.insert(access.clone());
             }
         })
@@ -148,6 +172,13 @@ impl ServerHandler for Handler {
         _: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        if on_request_extensions(&ctx.extensions)
+            .is_some_and(|e| e.get::<WorkflowAccess>().is_some())
+        {
+            return Ok(ListToolsResult::with_all_items(vec![
+                DEFINITIONS["t3_workflow"].clone(),
+            ]));
+        }
         let a = access(&ctx)?;
         let mut tools = a.available().await;
         if a.mode != Exposure::Direct {
@@ -171,6 +202,29 @@ impl ServerHandler for Handler {
         req: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if let Some(a) = on_request_extensions(&ctx.extensions)
+            .and_then(|e| e.get::<WorkflowAccess>())
+            .cloned()
+        {
+            if req.name != "t3_workflow" {
+                return Err(ErrorData::invalid_params("Unknown tool", None));
+            }
+            let args = Value::Object(req.arguments.unwrap_or_default());
+            validate_arguments("t3_workflow", &args)?;
+            if !matches!(
+                args["action"].as_str(),
+                Some("list" | "read" | "questions" | "store")
+            ) && !(a.client.allows("environment:maintain")
+                && a.client.allows("terminal:operate"))
+            {
+                return Ok(CallToolResult::structured_error(ice_code_mcp::Error::denied("Changing workflows requires environment maintenance and terminal permissions").json()).into());
+            }
+            return Ok(match a.service.call(&args, &a.client.label).await {
+                Ok(value) => CallToolResult::structured(value),
+                Err(e) => CallToolResult::structured_error(ice_code_mcp::Error::from(e).json()),
+            }
+            .into());
+        }
         let a = access(&ctx)?;
         let mut name = req.name.into_owned();
         let mut args = Value::Object(req.arguments.unwrap_or_default());
@@ -201,7 +255,7 @@ impl ServerHandler for Handler {
             return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
         }
         match tools::call(&a.service, &a.auth.caller, &a.origin, &name, args).await {
-            Ok(value) => Ok(CallToolResult::structured(value).into()),
+            Ok(value) => Ok(ice_code_mcp::tool_result(value).into()),
             Err(e) => Ok(CallToolResult::structured_error(e.json()).into()),
         }
     }

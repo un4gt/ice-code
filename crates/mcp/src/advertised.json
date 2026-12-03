@@ -3426,5 +3426,971 @@
       "idempotentHint": false,
       "openWorldHint": true
     }
+  },
+  "html_preview": {
+    "name": "html_preview",
+    "description": "Check HTML before html_render. Returns PNG, contentHeight, and console output. Self-contained: inline <style> and <script>. Local images as absolute paths are inlined. Remote URLs load as-is. Theme and layout rules are in html_render.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute .html file path."
+        },
+        "html": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512000,
+          "description": "Inline HTML."
+        },
+        "width": {
+          "type": "integer",
+          "description": "CSS pixels, 240 to 1600. Default 728. Use about 390 for phones."
+        },
+        "appearance": {
+          "type": "string",
+          "enum": [
+            "dark",
+            "light"
+          ],
+          "description": "Override viewer mode."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Preview HTML",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  "html_render": {
+    "name": "html_render",
+    "description": "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute .html file path."
+        },
+        "html": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512000,
+          "description": "Inline HTML."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "height": {
+          "type": "integer",
+          "description": "Frame height in CSS pixels, 80 to 2000. Use the contentHeight from html_preview."
+        }
+      },
+      "required": [
+        "title",
+        "height"
+      ]
+    },
+    "annotations": {
+      "title": "Render HTML",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "preview_snapshot": {
+    "name": "preview_snapshot",
+    "description": "Use it only when the current request asks for browser work, including checking an edit in the browser. Never use it unasked to verify your own edit, or to repeat a snapshot from an earlier turn. Works on a tab the user is driving. Returns page state, elements, diagnostics, and screenshot size. Target one element with `locator='aria-ref=<ref>'` from `accessibilityTree`, even in frames. Refs die on navigation, a new snapshot, or handoff. Text caps near 20 KB; on your own or an unclaimed tab, `preview_evaluate` reads more. To show a screenshot when asked: `save=true`, then embed ![alt](screenshotPath).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        },
+        "includeImage": {
+          "type": "boolean",
+          "description": "Default false. True only to see the page."
+        },
+        "save": {
+          "type": "boolean",
+          "description": "Write PNG, return `screenshotPath`."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Inspect browser page",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "preview_dialog": {
+    "name": "preview_dialog",
+    "description": "Answer `preview_status` dialogs with `promptText` for prompts. HTTP sign-in is user-only. Dismiss it with its `authChallengeId`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        },
+        "accept": {
+          "type": "boolean"
+        },
+        "promptText": {
+          "type": "string"
+        },
+        "authChallengeId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "accept"
+      ]
+    },
+    "annotations": {
+      "title": "Resolve browser dialog",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "preview_status": {
+    "name": "preview_status",
+    "description": "Report tab state: owner, dialog, URL, title, loading and viewport. No tab (`tabId:null`): try `preview_open`. `tabs`: thread tabs; `profiles`: logins. Read any tab; act on yours or unclaimed tabs without human control.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Get preview status",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  "preview_open": {
+    "name": "preview_open",
+    "description": "Open a preview tab in this thread and show it. For a dev server, pass `target` instead of `url`. `open=false` keeps it in the background. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel subagents in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
+          "minLength": 1,
+          "maxLength": 2048,
+          "description": "First page URL. Absolute http(s) URL, or a bare host (https; http for loopback). Omit to open a blank tab."
+        },
+        "open": {
+          "type": "boolean",
+          "description": "Show the preview to the user. Default true. False for background only."
+        },
+        "show": {
+          "type": "boolean",
+          "description": "Old alias for `open`."
+        },
+        "reuseExistingTab": {
+          "type": "boolean",
+          "description": "Reuse `tabId`, or your current tab. Default true. False makes a new tab."
+        },
+        "profileId": {
+          "type": "string",
+          "description": "Profile id or name from preview_status, for a new tab. Default: the user's. A tab keeps its profile."
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "environment-port"
+              ]
+            },
+            "port": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "exclusiveMaximum": 65536,
+              "description": "Dev-server port here."
+            },
+            "protocol": {
+              "type": "string",
+              "enum": [
+                "http",
+                "https"
+              ],
+              "description": "Default http."
+            },
+            "path": {
+              "type": "string",
+              "description": "Path, query, and fragment, such as /settings?tab=account."
+            }
+          },
+          "required": [
+            "kind",
+            "port"
+          ]
+        }
+      }
+    },
+    "annotations": {
+      "title": "Open browser preview",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "preview_navigate": {
+    "name": "preview_navigate",
+    "description": "Navigate the chosen tab. Pass `url` for a website, or `target:{kind:'environment-port',port}` for a dev server. Exactly one of `url` and `target`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
+          "minLength": 1,
+          "maxLength": 2048,
+          "description": "Website URL. Absolute http(s) URL, or a bare host (https; http for loopback). For public pages."
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "url",
+                "environment-port"
+              ]
+            },
+            "url": {
+              "type": "string",
+              "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
+              "minLength": 1,
+              "maxLength": 2048,
+              "description": "Website URL. Absolute http(s) URL, or a bare host (https; http for loopback)."
+            },
+            "port": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "exclusiveMaximum": 65536,
+              "description": "Dev-server port here."
+            },
+            "protocol": {
+              "type": "string",
+              "enum": [
+                "http",
+                "https"
+              ],
+              "description": "Default http."
+            },
+            "path": {
+              "type": "string",
+              "description": "Path, query, and fragment, such as /settings?tab=account."
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        "readiness": {
+          "type": "string",
+          "enum": [
+            "load",
+            "domContentLoaded",
+            "none"
+          ],
+          "description": "Default 'load'. 'none': return at once."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "maximum": 60000,
+          "exclusiveMinimum": 0,
+          "description": "Default 15000."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Navigate browser preview",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "preview_resize": {
+    "name": "preview_resize",
+    "description": "Resize the chosen tab: {mode:'fill'}, {mode:'freeform',width,height}, or {mode:'preset',preset,orientation}. Changes CSS size only, not the user agent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "fill",
+            "freeform",
+            "preset"
+          ]
+        },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "iphone-se",
+            "iphone-xr",
+            "iphone-12-pro",
+            "iphone-14-pro-max",
+            "pixel-7",
+            "samsung-galaxy-s8-plus",
+            "samsung-galaxy-s20-ultra",
+            "ipad-mini",
+            "ipad-air",
+            "ipad-pro",
+            "surface-pro-7",
+            "surface-duo",
+            "galaxy-z-fold-5",
+            "asus-zenbook-fold",
+            "samsung-galaxy-a51-71",
+            "nest-hub",
+            "nest-hub-max"
+          ]
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 3840
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 3840
+        },
+        "orientation": {
+          "type": "string",
+          "enum": [
+            "portrait",
+            "landscape"
+          ]
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "maximum": 60000,
+          "exclusiveMinimum": 0,
+          "description": "Default 15000."
+        }
+      },
+      "required": [
+        "mode"
+      ]
+    },
+    "annotations": {
+      "title": "Resize browser viewport",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  "preview_set_appearance": {
+    "name": "preview_set_appearance",
+    "description": "Set `prefers-color-scheme` for the chosen tab: 'dark', 'light', or 'system' to clear the override.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        },
+        "colorScheme": {
+          "type": "string",
+          "enum": [
+            "system",
+            "light",
+            "dark"
+          ]
+        }
+      },
+      "required": [
+        "colorScheme"
+      ]
+    },
+    "annotations": {
+      "title": "Set preview appearance",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  "preview_act": {
+    "name": "preview_act",
+    "description": "Act on the chosen tab. Target with `locator='aria-ref=<ref>'` from `preview_snapshot`; `x` and `y` go together. `timeoutMs` defaults to 15000. click: `button`, `clickCount` 1 to 3. type: literal `text`, `clear=true` replaces it. hover: shows menus or tooltips. select: `values` in one native <select>, by value or label; for a custom dropdown, click it open, then click the option. drag: `source` onto `target`. upload: absolute `paths` answer the file picker `preview_status` reports, [] cancels it, or a `locator` sets an <input type=file>. press: one `key`, such as 'Enter', with `modifiers`, to the focused element; click a field first to focus it. scroll: the tab, or one container with a locator; positive `deltaY` scrolls down, positive `deltaX` right.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "click",
+            "type",
+            "hover",
+            "select",
+            "drag",
+            "upload",
+            "press",
+            "scroll"
+          ]
+        },
+        "tabId": {
+          "type": "string"
+        },
+        "locator": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right",
+            "middle"
+          ]
+        },
+        "clickCount": {
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "clear": {
+          "type": "boolean"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "source": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key": {
+          "type": "string"
+        },
+        "modifiers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "Alt",
+              "Control",
+              "Meta",
+              "Shift"
+            ]
+          }
+        },
+        "deltaX": {
+          "type": "number"
+        },
+        "deltaY": {
+          "type": "number"
+        },
+        "timeoutMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    },
+    "annotations": {
+      "title": "Act in preview page",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "preview_evaluate": {
+    "name": "preview_evaluate",
+    "description": "Run JavaScript in the page. It can change page state. Returns `{value}`, up to 64 KB. Needs your tab, or an unclaimed one. To read a tab the user drives, use `preview_snapshot`. Page tools write only on user request. Show results with `html_render`, never page tools.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        },
+        "expression": {
+          "type": "string",
+          "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
+          "minLength": 1,
+          "maxLength": 64000
+        },
+        "awaitPromise": {
+          "type": "boolean",
+          "description": "Default true."
+        }
+      },
+      "required": [
+        "expression"
+      ]
+    },
+    "annotations": {
+      "title": "Evaluate JavaScript in preview",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "preview_wait_for": {
+    "name": "preview_wait_for",
+    "description": "Wait until all given locator, selector, text, and URL conditions match in the chosen tab.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "locator": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "description": "Case counts."
+        },
+        "urlIncludes": {
+          "type": "string"
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "maximum": 60000,
+          "exclusiveMinimum": 0,
+          "description": "Default 15000."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Wait for preview page condition",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  "t3_preview_list": {
+    "name": "t3_preview_list",
+    "description": "List this thread's preview tabs. Only `runtime:'server'` entries can be automated here. Others are in the user's local desktop app. Never pass a non-server `tabId` to a `preview_*` tool. Tell the user that tab is on their local desktop and this environment cannot reach it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "t3_preview_close": {
+    "name": "t3_preview_close",
+    "description": "Close one preview tab this thread owns. Use it on a tab you opened for your own check when you finish.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tabId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tabId"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "t3_workflow": {
+    "name": "t3_workflow",
+    "description": "Durable workflow runs on this server. start: `workflow`, `input`, `idempotencyKey` (same key, same run). list: runs, by `status`, `tag` and `subject` (the web address or thread id a run is about). read: one run and its steps. questions: what runs ask a person, by `kind`. hooks: the URL paths that start runs. store: what workflows keep, under keys starting with `key`; store_set a `key` to `value`; store_delete. signal: wake a wait with `value`, addressed by `runId` and `wait`, or by `workflow` and `channel`; answers a question as `{choice, reason?}`. withdraw: end the question `wait` of `runId` unanswered, with an optional `reason`; its run goes on as if the question timed out. resume: run a paused run's failed step again. cancel.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "read",
+            "questions",
+            "store",
+            "hooks",
+            "start",
+            "signal",
+            "resume",
+            "cancel",
+            "withdraw",
+            "store_set",
+            "store_delete"
+          ]
+        },
+        "workflow": {
+          "type": "string"
+        },
+        "input": {},
+        "idempotencyKey": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "waiting",
+            "paused",
+            "completed",
+            "stopped",
+            "skipped",
+            "cancelled"
+          ]
+        },
+        "tag": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "wait": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "value": {},
+        "signalId": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    },
+    "annotations": {
+      "title": "Workflow runs",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "t3_workflow_stop": {
+    "name": "t3_workflow_stop",
+    "description": "Stop a running Claude workflow in a thread. `subagentId`: coordinator from `t3_thread_read` 'activity'. Stops only the workflow, not the thread.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "subagentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId",
+        "subagentId"
+      ]
+    },
+    "annotations": {
+      "title": "Stop a workflow",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "t3_background_wait": {
+    "name": "t3_background_wait",
+    "description": "Keep thread Working for a background shell/Monitor: pass `taskIds` once started (not subagents, delegates, dev servers). `waiting=false` clears.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "taskIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 20
+        },
+        "waiting": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "taskIds"
+      ]
+    },
+    "annotations": {
+      "title": "Wait on background work",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "t3_mcp_servers_read": {
+    "name": "t3_mcp_servers_read",
+    "description": "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "t3_mcp_server_update": {
+    "name": "t3_mcp_server_update",
+    "description": "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "server": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "args": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "env": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "secretRef": {
+                            "type": "string"
+                          },
+                          "prefix": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "secretRef"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "stored": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "stored"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "url": {
+                  "type": "string"
+                },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "secretRef": {
+                            "type": "string"
+                          },
+                          "prefix": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "secretRef"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "stored": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "stored"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "oauth": {
+                  "type": "object",
+                  "properties": {
+                    "clientId": {
+                      "type": "string"
+                    },
+                    "clientSecret": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "secretRef": {
+                              "type": "string"
+                            },
+                            "prefix": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "secretRef"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "stored": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "stored"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "clientId"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "server"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
   }
 }

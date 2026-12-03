@@ -79,6 +79,8 @@ macro_rules! call {
     }};
 }
 
+mod local_services;
+
 #[actix_web::test]
 async fn secret_answers_stay_private_and_references_are_spent_by_schedule_save() -> io::Result<()> {
     use crate::orchestration::SecretAnswer;
@@ -286,18 +288,12 @@ async fn only_registered_tools_can_be_discovered_and_loaded() -> io::Result<()> 
     assert!(normal.iter().all(|tool| {
         let name = tool["name"].as_str().expect("tool name");
         !name.starts_with("t3_")
-            && !name.starts_with("preview_")
-            && !name.starts_with("ice_preview_")
+            && !name.starts_with("preview_recording_")
             && !name.starts_with("device_")
-            && !name.starts_with("html_")
             && !name.starts_with("ci_")
     }));
     assert!(!normal.iter().any(|tool| tool["name"] == "tool_search"));
-    assert!(
-        !normal
-            .iter()
-            .any(|tool| tool["name"] == "ice_workflow_stop")
-    );
+    assert!(!normal.iter().any(|tool| tool["name"] == "ice_workflow"));
     let proxy_call = |args: Value| {
         request(
             &grant,

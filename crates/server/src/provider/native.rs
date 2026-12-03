@@ -61,12 +61,16 @@ impl NativeProviders {
         cwd: &Path,
         userdata: &Path,
         instance_id: &str,
+        servers: &BTreeMap<String, serde_json::Value>,
     ) -> io::Result<Connected> {
         match config.driver {
             ProviderDriver::Claude => {
                 Claude::connect(&claude_config(config)?, cwd, userdata, instance_id)
                     .await
-                    .map(Connected::Claude)
+                    .map(|mut provider| {
+                        provider.mcp_servers = crate::mcp::configuration::sdk_servers(servers);
+                        Connected::Claude(provider)
+                    })
             }
             ProviderDriver::OpenCode => self
                 .opencode(
@@ -80,12 +84,19 @@ impl NativeProviders {
                 .attach(cwd)
                 .await
                 .map(Connected::OpenCode),
-            ProviderDriver::Pi => Pi::connect(&pi_config(config)?, cwd, userdata, instance_id)
-                .await
-                .map(Connected::Pi),
+            ProviderDriver::Pi => {
+                let mut config = pi_config(config)?;
+                config.mcp_servers = servers.clone();
+                Pi::connect(&config, cwd, userdata, instance_id)
+                    .await
+                    .map(Connected::Pi)
+            }
             ProviderDriver::Acp => Acp::connect(&decode(config)?, cwd, userdata, instance_id)
                 .await
-                .map(|provider| Connected::Acp(Box::new(provider))),
+                .map(|mut provider| {
+                    provider.set_servers(servers);
+                    Connected::Acp(Box::new(provider))
+                }),
             ProviderDriver::Codex => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Use the Codex session adapter for Codex",

@@ -205,6 +205,11 @@ pub(crate) fn state_for(
 pub(crate) fn routes(config: &mut web::ServiceConfig) {
     auth::access::routes(config);
     crate::mcp::shared::configure(config);
+    config.service(
+        web::resource("/api/workflow-hooks/{token}")
+            .app_data(web::PayloadConfig::new(1024 * 1024))
+            .route(web::post().to(crate::workflows::receive)),
+    );
     config
         .route("/health", web::get().to(health))
         .route("/.well-known/t3/environment", web::get().to(descriptor))

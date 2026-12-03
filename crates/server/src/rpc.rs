@@ -115,6 +115,11 @@ pub(super) async fn visualization_document(
     let Some((root, source)) = reply else {
         return Ok(HttpResponse::NotFound().finish());
     };
+    let root = if visualization::published_name(&query.path) {
+        visualization::published_directory(state.orchestration.userdata(), &thread_id)
+    } else {
+        root
+    };
     let document = web::block(move || {
         if !visualization::references(&source).any(|(_, path)| path == query.path) {
             return Err(io::Error::new(

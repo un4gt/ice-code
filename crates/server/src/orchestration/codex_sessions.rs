@@ -137,6 +137,7 @@ impl Orchestration {
             },
         };
         let idle = self.lock()?.idle_codex.remove(&job.thread_id);
+        let servers = crate::mcp::configuration::effective(self, &job.project_id)?;
         if let Some(idle) = idle {
             let expired = idle.deadline <= Instant::now()
                 || idle.environment.as_deref() != environment
@@ -148,6 +149,7 @@ impl Orchestration {
                 && let Ok(Ok(native_id)) = timeout(REATTACH_TIMEOUT, async {
                     codex.detach_thread().await?;
                     codex.enable_ice_tools(grant.url(), grant.authorization());
+                    codex.set_project_servers(crate::mcp::configuration::codex_servers(&servers));
                     let id = codex.open_thread(request()).await?;
                     if !grant.wait_for_initialize().await {
                         return Err(io::Error::other(
@@ -177,6 +179,7 @@ impl Orchestration {
         };
         if let Some(grant) = grant {
             codex.enable_ice_tools(grant.url(), grant.authorization());
+            codex.set_project_servers(crate::mcp::configuration::codex_servers(&servers));
         }
         match codex.open_thread(request()).await {
             Ok(id) => Ok((codex, id)),

@@ -175,6 +175,7 @@ pub(super) async fn available(
         .await
         .is_ok_and(|scope| !scope.repos.is_empty());
     ice_code_mcp::tools()
+        .filter(|tool| tool.name != "t3_workflow")
         .filter(|tool| !child || !hidden_from_child(&tool.name))
         .filter(|tool| forge || !pull_requests::forge_only(&tool.name))
         .collect()
@@ -249,9 +250,9 @@ pub(super) async fn call(
     }
     let local = ice_code_mcp::ice_name(name);
     let name = local.as_ref();
-    if name == "ice_workflow_stop" {
+    if name == "ice_workflow" {
         return Err(Error::denied(
-            "Workflow control is unavailable in this environment.",
+            "Workflows require an authenticated client outside a thread",
         ));
     }
     let reference = ice_code_mcp::reference_name(name);
@@ -269,6 +270,52 @@ pub(super) async fn call(
         }
     }
     match name {
+        "ice_background_wait" | "ice_workflow_stop" => {
+            use crate::provider::BackgroundCommand;
+            let waiting = arguments["waiting"].as_bool().unwrap_or(true);
+            let (target, command) = if name == "ice_workflow_stop" {
+                let target = arguments["threadId"]
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("Missing threadId"))?;
+                (
+                    target,
+                    BackgroundCommand::StopWorkflow {
+                        id: decode(arguments["subagentId"].clone())?,
+                    },
+                )
+            } else {
+                (
+                    caller.thread_id.as_str(),
+                    BackgroundCommand::Wait {
+                        ids: decode(arguments["taskIds"].clone())?,
+                        waiting,
+                    },
+                )
+            };
+            let id = service.read(|ws| {
+                context
+                    .write_thread(ws, target)?
+                    .runs
+                    .last()
+                    .filter(|r| r.status.is_active())
+                    .map(|r| r.id)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No live provider turn"))
+            })??;
+            let value = service.background(id, command).await.map_err(|e| {
+                if e.kind() == io::ErrorKind::Unsupported {
+                    Error::invalid(e.to_string())
+                } else {
+                    e.into()
+                }
+            })?;
+            if waiting && value["matched"].as_array().is_some_and(Vec::is_empty) {
+                return Err(Error::code(
+                    "task_not_found",
+                    "No matching background tasks",
+                ));
+            }
+            Ok(value)
+        }
         "orchestrator_capabilities"
         | "delegate_task"
         | "task_status"
@@ -276,6 +323,17 @@ pub(super) async fn call(
         | "create_threads" => orchestrator::call(&context, name, arguments).await,
         "send_to_user" => send_to_user(&context, decode(arguments)?),
         "request_secret" => secrets::call(&context, arguments).await,
+        "ice_mcp_servers_read" | "ice_mcp_server_update" => {
+            super::configuration::call(&context, name, arguments)
+        }
+        name if name.starts_with("preview_")
+            || matches!(
+                name,
+                "ice_preview_list" | "ice_preview_close" | "html_preview" | "html_render"
+            ) =>
+        {
+            super::preview::call(&context, name, arguments).await
+        }
         "ice_environment_read" | "ice_environment_preferences_update" => {
             environment::call(&context, name, arguments)
         }

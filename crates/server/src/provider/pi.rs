@@ -73,6 +73,17 @@ impl Pi {
         let extension = extension_dir.path().join("ice-service-tier.js");
         fs::write(&extension, include_bytes!("pi/service-tier.js"))?;
         let mut launch = config.clone();
+        if !config.mcp_servers.is_empty() {
+            let path = extension_dir.path().join("ice-mcp.mjs");
+            fs::write(&path, include_str!("pi/mcp.mjs"))?;
+            fs::write(
+                extension_dir.path().join("servers.json"),
+                serde_json::to_vec(&config.mcp_servers)?,
+            )?;
+            launch
+                .launch_args
+                .extend(["--extension".into(), path.to_string_lossy().into_owned()]);
+        }
         launch.launch_args.extend([
             "--extension".into(),
             extension

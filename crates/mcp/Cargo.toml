@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+headless_chrome = "1.0.22"
+base64 = "0.22"
+url.workspace = true
+uuid = { version = "1", features = ["v4"] }
 jsonschema = { version = "0.33.0", default-features = false }
 rmcp = { version = "3.10", features = ["server"] }
 serde = { version = "1", features = ["derive"] }

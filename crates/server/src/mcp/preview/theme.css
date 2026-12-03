@@ -1,0 +1,37 @@
+:where(:root) {
+  color-scheme: light dark;
+  --background: light-dark(#fff, #151619);
+  --foreground: light-dark(#1d2025, #eceef1);
+  --muted: light-dark(#f0f1f3, #282b30);
+  --muted-foreground: light-dark(#57616c, #aab2be);
+  --card: var(--background);
+  --popover: var(--card);
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --secondary: var(--muted);
+  --secondary-foreground: var(--foreground);
+  --border: light-dark(#d7dce2, #454950);
+  --primary: light-dark(#305bb0, #9cbbff);
+  --primary-foreground: var(--background);
+  --accent: var(--primary);
+  --accent-foreground: var(--primary-foreground);
+  --ring: var(--primary);
+  --destructive: light-dark(#b42318, #ff9b92);
+  --warning: light-dark(#905815, #eebf7d);
+  --success: light-dark(#167453, #80d8b5);
+  --info: var(--primary);
+  --code-background: var(--muted);
+  --chart-1: var(--primary);
+  --chart-2: var(--success);
+  --chart-3: var(--warning);
+  --chart-4: light-dark(#8252a8, #cf9ceb);
+  --chart-5: light-dark(#287c84, #88cdd0);
+  --chart-6: var(--destructive);
+  --radius: 8px;
+  --font-sans: system-ui, sans-serif;
+  --font-mono: ui-monospace, monospace;
+  font-family: var(--font-sans);
+  color: var(--foreground);
+  padding: 8px;
+}
+:where(body) { margin: 0; }

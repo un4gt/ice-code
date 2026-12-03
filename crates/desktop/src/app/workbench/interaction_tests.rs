@@ -1703,7 +1703,7 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
     run.update_reply("response".into(), &response, true);
 
     let mut transcript = transcript::Transcript::default();
-    let _ = transcript.sync(Some(thread), None);
+    let _ = transcript.sync(Some(thread), None, None);
     let view = |width| {
         transcript.view(
             transcript::Conversation {

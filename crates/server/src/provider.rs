@@ -20,9 +20,23 @@ pub(crate) mod registry;
 
 pub use codex::Codex;
 
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BackgroundCommand {
+    StopWorkflow { id: String },
+    Wait { ids: Vec<String>, waiting: bool },
+}
+pub type BackgroundReply = tokio::sync::oneshot::Sender<io::Result<serde_json::Value>>;
+
 /// A connected provider. The caller selects and connects the adapter before
 /// calling these methods, so provider-specific configuration stays local.
 pub trait Provider: Send {
+    fn background(&mut self, _turn: &Turn, _command: BackgroundCommand, reply: BackgroundReply) {
+        let _ = reply.send(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This provider does not manage native background tasks",
+        )));
+    }
     fn open_thread<'a>(
         &'a mut self,
         request: ThreadRequest<'a>,

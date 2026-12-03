@@ -38,6 +38,9 @@ struct Reference {
 }
 
 impl SecretStore {
+    pub(crate) fn mcp_database(&self) -> PathBuf {
+        self.0.join("mcp-servers.sqlite")
+    }
     pub(crate) fn open(userdata: &Path) -> io::Result<Self> {
         let path = userdata.join("secrets");
         #[cfg(unix)]

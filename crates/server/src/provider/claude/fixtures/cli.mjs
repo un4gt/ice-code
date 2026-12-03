@@ -52,6 +52,9 @@ if (args[0] === "--version") {
         interrupted = true;
         answer(frame.request_id);
         result("interrupt acknowledged");
+      } else if (frame.request.subtype === "stop_task") {
+        writeFileSync("fixture-stopped.json", JSON.stringify(frame.request.task_id));
+        answer(frame.request_id);
       } else {
         answer(frame.request_id);
       }
@@ -64,7 +67,10 @@ if (args[0] === "--version") {
       message({ type: "system", subtype: "init" });
       const text = frame.message.content.find((block) => block.type === "text")?.text ?? "";
       appendFileSync(transcript, text + "\n");
-      if (text === "interact" || text === "interrupt") {
+      if (text === "workflow controls") {
+        message({ type: "system", subtype: "background_tasks_changed", tasks: [{task_id:"release",task_type:"local_workflow",description:"Release"}] });
+        request("approve","Bash",{command:"echo fixture"});
+      } else if (text === "interact" || text === "interrupt") {
         request("approve", "Bash", { command: "echo fixture" });
         request("question", "AskUserQuestion", {
           questions: [{ question: "Choose options", header: "Options", options: [{ label: "A" }, { label: "B" }], multiSelect: true }],

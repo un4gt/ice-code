@@ -4,6 +4,25 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 pub mod delegation;
+pub mod preview;
+
+pub fn tool_result(value: Value) -> rmcp::model::CallToolResult {
+    use rmcp::model::{CallToolResult, ContentBlock};
+    let Some(data) = value["screenshot"]["data"]
+        .as_str()
+        .filter(|_| value["screenshot"]["mimeType"] == "image/png")
+    else {
+        return CallToolResult::structured(value);
+    };
+    let image = ContentBlock::image(data, "image/png");
+    let mut metadata = value.clone();
+    if let Some(image) = metadata["screenshot"].as_object_mut() {
+        image.remove("data");
+    }
+    let mut result = CallToolResult::success(vec![ContentBlock::text(metadata.to_string()), image]);
+    result.structured_content = Some(value);
+    result
+}
 mod exposure;
 pub use exposure::Exposure;
 mod error;

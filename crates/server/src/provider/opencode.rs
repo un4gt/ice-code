@@ -81,6 +81,7 @@ impl Config {
 }
 
 pub(crate) struct OpenCode {
+    managed_servers: Vec<String>,
     instance: Option<Arc<Instance>>,
     cwd: PathBuf,
     session: Option<SessionLease>,
@@ -148,6 +149,17 @@ impl OpenCode {
             None => Ok(()),
         };
         self.active = None;
+        for name in self.managed_servers.drain(..) {
+            let request = instance
+                .api
+                .request(Method::DELETE, &["experimental", "mcp", &name])
+                .query(&[("location[directory]", wire_path(&self.cwd)?)]);
+            if let Err(error) = Api::empty(request).await
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("Could not disconnect OpenCode MCP server {name}: {error}");
+            }
+        }
         self.session = None;
         self.instance = None;
         result
@@ -156,6 +168,7 @@ impl OpenCode {
     fn attached(instance: Arc<Instance>, cwd: PathBuf) -> Self {
         Self {
             instance: Some(instance),
+            managed_servers: Vec::new(),
             cwd,
             session: None,
             active: None,
@@ -166,6 +179,45 @@ impl OpenCode {
         self.instance.clone().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "OpenCode connection is closed")
         })
+    }
+    fn permissions(&self, mode: Option<PermissionMode>, plan: bool) -> Vec<Value> {
+        let mut rules = permissions(mode, plan);
+        rules.push(json!({"action":"ice-mcp-*","resource":"*","effect":"deny"}));
+        for name in &self.managed_servers {
+            rules.push(json!({"action":format!("{name}_*"),"resource":"*","effect":if !plan && mode==Some(PermissionMode::FullAccess){"allow"}else{"ask"}}));
+        }
+        rules
+    }
+
+    pub(crate) async fn register_servers(
+        &mut self,
+        servers: &std::collections::BTreeMap<String, Value>,
+    ) -> io::Result<()> {
+        let instance = self.instance()?;
+        for (label, s) in servers {
+            let name = format!(
+                "ice-mcp-{}-{}",
+                Uuid::new_v4().simple(),
+                label.chars().take(20).collect::<String>()
+            );
+            let config = if let Some(cmd) = s["command"].as_str() {
+                let mut argv = vec![json!(cmd)];
+                argv.extend(s["args"].as_array().into_iter().flatten().cloned());
+                json!({"type":"local","command":argv,"environment":s["env"]})
+            } else {
+                json!({"type":"remote","url":s["url"],"headers":s["headers"],"oauth":s.get("oauth").cloned().unwrap_or(Value::Bool(false))})
+            };
+            self.managed_servers.push(name.clone());
+            Api::empty(
+                instance
+                    .api
+                    .request(Method::PUT, &["experimental", "mcp", &name])
+                    .query(&[("location[directory]", wire_path(&self.cwd)?)])
+                    .json(&json!({"config":config})),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     fn active(&mut self, turn: &Turn) -> io::Result<&mut ActiveTurn> {
@@ -235,7 +287,7 @@ impl OpenCode {
         Api::empty(
             api.request(Method::PATCH, &["session", session])
                 .json(&json!({
-                    "permissions": permissions(request.options.permissions, plan),
+                    "permissions": self.permissions(request.options.permissions, plan),
                 })),
         )
         .await?;
@@ -312,7 +364,7 @@ impl Provider for OpenCode {
                     }
                     let mut body = json!({
                         "location": { "directory": wire_path(&self.cwd)? },
-                        "permissions": permissions(None, false),
+                        "permissions": self.permissions(None, false),
                     });
                     if let Some(model) = model {
                         body["model"] = json!(ModelRef::parse(model, None)?);
