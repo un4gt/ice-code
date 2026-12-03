@@ -51,6 +51,7 @@ mod navigation;
 mod panels;
 pub(super) mod providers;
 pub(super) mod scheduled;
+pub(super) mod sharing;
 pub(super) mod threads;
 pub(super) mod typography;
 
@@ -351,6 +352,7 @@ impl Page {
 
 #[derive(Clone, Debug)]
 pub(super) enum Message {
+    Sharing(sharing::Message),
     DesktopUpdate(updates::Command),
     UpdateChannel(Channel),
     OpenReleaseNotes,
@@ -423,6 +425,7 @@ pub(super) enum Message {
 }
 
 pub(super) enum Action {
+    Sharing(sharing::Message),
     DesktopUpdate(updates::Command),
     UpdateChannel(Channel),
     None,
@@ -491,6 +494,7 @@ impl EnvironmentChange {
 }
 
 pub(super) struct Settings {
+    pub sharing: sharing::State,
     pub desktop_updates: updates::State,
     pub preferences: Preferences,
     pub system_theme: iced::theme::Mode,
@@ -548,6 +552,8 @@ struct DeviceSettings {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct SavedState {
+    #[cfg(windows)]
+    wsl: sharing::wsl::Target,
     right_panel_tabs: Vec<SavedPanel>,
     usage: usage::Preferences,
 }
@@ -574,6 +580,10 @@ impl std::fmt::Display for TitleModelOption {
 }
 
 impl Settings {
+    #[cfg(windows)]
+    pub(super) fn start_wsl(&mut self) -> Task<Message> {
+        self.sharing.start_wsl(self.state.wsl.clone())
+    }
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
@@ -632,6 +642,9 @@ impl Settings {
     }
 
     pub(super) fn dismiss(&mut self) -> Action {
+        if self.page == Page::Access && self.sharing.dismiss() {
+            return Action::None;
+        }
         if self.recording_binding.is_some() {
             return self.update(Message::RecordBinding(None));
         }
@@ -707,6 +720,7 @@ impl Settings {
             delete_thread: None,
             provider_editor: providers::Editor::default(),
             languages: languages::State::load(userdata),
+            sharing: sharing::State::default(),
             scheduled: scheduled::State::default(),
             theme_editor: appearance::Editor::default(),
             thread_scope: None,
@@ -773,6 +787,17 @@ impl Settings {
 
     pub(super) fn update(&mut self, message: Message) -> Action {
         match message {
+            #[cfg(windows)]
+            Message::Sharing(sharing::Message::Wsl(target)) => {
+                let mut saved = self.state.clone();
+                saved.wsl = target.clone();
+                if let Err(e) = self.save_state(saved) {
+                    self.set_error(e.to_string());
+                    return Action::None;
+                }
+                Action::Sharing(sharing::Message::Wsl(target))
+            }
+            Message::Sharing(message) => Action::Sharing(message),
             Message::DesktopUpdate(command) => Action::DesktopUpdate(command),
             Message::UpdateChannel(channel) => {
                 if !self.desktop_updates.can_change_channel()
@@ -1551,6 +1576,7 @@ impl Settings {
             Page::ScheduledTasks => self.scheduled.overlay(view, backend, cs, size.height),
             Page::Appearance => self.theme_editor.overlay(view, cs, size.height),
             Page::Providers => self.provider_editor.add_dialog(view),
+            Page::Access => self.sharing.overlay(view, size.height),
             _ => view,
         }
     }

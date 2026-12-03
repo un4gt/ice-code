@@ -108,8 +108,11 @@ fn snapshot_access(
     state: &ServerState,
     request: &HttpRequest,
 ) -> Result<Option<HttpResponse>, Error> {
-    if state.auth.session_expiry(request)?.is_none() {
+    let Some(client) = state.auth.session(request)? else {
         return Ok(Some(auth::unauthorized("missing_credential")));
+    };
+    if !client.allows("orchestration:read") {
+        return Ok(Some(HttpResponse::Forbidden().finish()));
     }
     Ok((!request
         .headers()
@@ -147,16 +150,22 @@ pub(super) async fn upgrade(
     body: web::Payload,
     state: web::Data<ServerState>,
 ) -> Result<HttpResponse, Error> {
-    let Some(expires_at) = state.auth.session_expiry(&request)? else {
+    let mut access_changes = state.auth.changes.subscribe();
+    let Some(client) = state.auth.session(&request)? else {
         return Ok(auth::unauthorized("missing_credential"));
     };
     let (response, mut session, input) = actix_ws::handle(&request, body)?;
+    let connection = state
+        .auth
+        .connected(&client.id)
+        .map_err(ErrorInternalServerError)?;
     let mut messages = input
         .max_frame_size(MAX_MESSAGE_BYTES)
         .aggregate_continuations()
         .max_continuation_size(MAX_MESSAGE_BYTES);
     actix_web::rt::spawn(async move {
-        let mut subscriptions = HashMap::new();
+        let _connection = connection;
+        let mut subscriptions: HashMap<RequestId, Subscription> = HashMap::new();
         let mut changes = state.orchestration.subscribe();
         let mut settings = state
             .orchestration
@@ -165,12 +174,24 @@ pub(super) async fn upgrade(
         let mut catalog = state.orchestration.catalog.subscribe();
         let mut terminal_events = state.orchestration.terminals.events();
         let mut terminal_metadata = state.orchestration.terminals.metadata();
-        let expiry =
-            sleep(Duration::try_from(expires_at - OffsetDateTime::now_utc()).unwrap_or_default());
+        let expiry = sleep(Duration::from_secs(
+            (client.expires - OffsetDateTime::now_utc().unix_timestamp()).max(0) as u64,
+        ));
         tokio::pin!(expiry);
         loop {
             let message = tokio::select! {
+                biased;
                 _ = &mut expiry => break,
+                _ = access_changes.changed() => {
+                    if !state.auth.active(&client.id) { break; }
+                    for (id, subscription) in &subscriptions {
+                        if matches!(subscription, Subscription::Access(_)) {
+                            let Ok(update) = snapshot(&state, subscription) else { return };
+                            if !send(&mut session, &state, chunk(id.clone(), [update])).await { return; }
+                        }
+                    }
+                    continue;
+                }
                 Ok(()) = changes.changed() => {
                     if !push_changes(&mut session, &state, &subscriptions, false).await { return; }
                     let next=state.orchestration.read(|workspace|workspace.settings_revision).ok();
@@ -217,7 +238,10 @@ pub(super) async fn upgrade(
                     if matches!(frame, ClientMessage::Eof) {
                         break;
                     }
-                    if let Some(reply) = reply(frame, &state, &mut subscriptions).await
+                    if !state.auth.active(&client.id) {
+                        break;
+                    }
+                    if let Some(reply) = reply(frame, &client, &state, &mut subscriptions).await
                         && !send(&mut session, &state, reply).await
                     {
                         return;
@@ -242,6 +266,7 @@ pub(super) async fn upgrade(
 }
 
 enum Subscription {
+    Access(String),
     Config,
     Shell { guide_notifications: bool },
     Thread(String),
@@ -296,6 +321,7 @@ fn environment_config(state: &ServerState) -> io::Result<(Value, Value)> {
 
 fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Value> {
     match subscription {
+        Subscription::Access(current) => state.auth.snapshot(current),
         Subscription::Config => {
             Ok(json!({ "version": 1, "type": "snapshot", "config": config(state) }))
         }
@@ -372,6 +398,7 @@ async fn push_changes(
 
 async fn reply(
     frame: ClientMessage,
+    client: &auth::Client,
     state: &ServerState,
     subscriptions: &mut HashMap<RequestId, Subscription>,
 ) -> Option<Value> {
@@ -395,9 +422,54 @@ async fn reply(
                 return None;
             }
             if let Some(operation) = terminal::Operation::parse(&tag) {
+                if !client.allows(operation.scope()) {
+                    return Some(defect(id, "Terminal access is required"));
+                }
                 return Some(terminal::reply(operation, id, payload, state, subscriptions).await);
             }
+            if tag == "secrets.answerRequest"
+                && payload["answer"]["type"] == "reference"
+                && !client.allows("providers:manage")
+            {
+                return Some(defect(id, "Permission required: providers:manage"));
+            }
+            let required = match tag.as_str() {
+                "server.probe"
+                | "server.reportClientActivity"
+                | "subscribeServerLifecycle"
+                | "server.refreshProviders" => "orchestration:read",
+                "server.updateSettings" if payload.get("providerInstanceMutation").is_some() => {
+                    "providers:manage"
+                }
+                "server.updateSettings" => "settings:write",
+                "filesystem.browse" | "workspace.referenceFiles" => "filesystem:read",
+                "subscribeAuthAccess" => "access:read",
+                "provider.uploadFeedback" => "orchestration:operate",
+                "orchestration.dispatchCommand"
+                | "orchestration.launchThread"
+                | "projects.mutate"
+                | "secrets.answerRequest"
+                | "pullRequests.generateReviewGuide" => "orchestration:operate",
+                "subscribeServerConfig"
+                | "orchestration.subscribeShell"
+                | "orchestration.subscribeThread"
+                | "server.getConfig"
+                | "server.getSettings"
+                | "pullRequests.reviewGuide"
+                | "agentSessions.scan"
+                | "server.discoverSourceControl"
+                | "subscribeProjectClones"
+                | "orchestration.searchMessages"
+                | "orchestration.getThreadProjection"
+                | "orchestration.getArchivedShellSnapshot"
+                | "subscribeDeviceState" => "orchestration:read",
+                _ => return Some(defect(id, format!("Unsupported operation: {tag}"))),
+            };
+            if !client.allows(required) {
+                return Some(defect(id, format!("Permission required: {required}")));
+            }
             let subscription = match tag.as_str() {
+                "subscribeAuthAccess" => Some(Subscription::Access(client.id.clone())),
                 "subscribeServerConfig" => Some(Subscription::Config),
                 "orchestration.subscribeShell" => Some(Subscription::Shell {
                     guide_notifications: payload["includeReviewGuideStatuses"] == true,

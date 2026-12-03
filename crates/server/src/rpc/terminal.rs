@@ -12,7 +12,7 @@ use t3coder_core::terminal::{Event, EventKind, Key, MAX_HISTORY_BYTES, Size, Sna
 
 use super::{RequestId, Subscription, chunk, commands, defect, send, success};
 use crate::{
-    ServerState, auth,
+    ServerState,
     orchestration::CODEX_INSTANCE,
     terminal::{Launch, Lease, OpenMode},
 };
@@ -51,7 +51,7 @@ impl Operation {
         }
     }
 
-    fn scope(self) -> &'static str {
+    pub(super) fn scope(self) -> &'static str {
         match self {
             Self::Observe | Self::Metadata => "terminal:read",
             _ => "terminal:operate",
@@ -128,14 +128,6 @@ async fn handle(
     state: &ServerState,
     subscriptions: &mut HashMap<RequestId, Subscription>,
 ) -> io::Result<Value> {
-    // This dispatch runs inside a paired browser WebSocket, with the grants
-    // advertised by the same browser-session exchange.
-    if !auth::SESSION_SCOPES.contains(&operation.scope()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Terminal access is required",
-        ));
-    }
     let service = &state.orchestration;
     match operation {
         Operation::Open | Operation::Attach | Operation::Observe => {

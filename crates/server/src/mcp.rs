@@ -25,6 +25,7 @@ pub(crate) mod projects;
 pub(super) mod pull_requests;
 mod scheduled;
 pub(crate) mod secrets;
+pub(super) mod shared;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -61,6 +62,7 @@ struct Endpoint {
 struct Authorized {
     caller: Caller,
     initialized: watch::Sender<bool>,
+    discovered: Arc<Mutex<HashSet<String>>>,
 }
 
 pub(super) struct Server {
@@ -107,6 +109,7 @@ impl Server {
                 Authorized {
                     caller,
                     initialized,
+                    discovered: Default::default(),
                 },
             );
         Ok(Grant {
@@ -204,6 +207,7 @@ async fn post(request: HttpRequest, body: web::Bytes, state: web::Data<Endpoint>
         Authorized {
             caller,
             initialized,
+            ..
         },
     )) = token.and_then(|token| {
         state

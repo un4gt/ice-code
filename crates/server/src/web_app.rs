@@ -62,6 +62,13 @@ pub(super) async fn file(
             .finish());
     }
     if state.web_dir.is_none() && state.dev_url.is_none() {
+        if relative == std::path::Path::new("pair") && BUNDLED.is_empty() {
+            return Ok(HttpResponse::Ok()
+                .insert_header((header::CACHE_CONTROL, "no-store"))
+                .insert_header(("Referrer-Policy", "no-referrer"))
+                .content_type("text/html; charset=utf-8")
+                .body(include_str!("web_app/pair.html")));
+        }
         let key = relative
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/");

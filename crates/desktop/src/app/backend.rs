@@ -7,10 +7,19 @@ use iced::{
 };
 use t3coder_core::orchestration::{RunStatus, Workspace};
 use t3coder_server::local::{ProviderCatalogs, Session};
+use t3coder_server::sharing::Sharing;
+
+#[derive(Debug)]
+pub(super) struct Connection {
+    session: Session,
+    workspace: Workspace,
+    sharing: Result<Sharing, String>,
+}
 
 #[derive(Debug)]
 pub(super) enum Message {
-    Connected(Result<(Session, Box<Workspace>), String>),
+    Connected(Result<Box<Connection>, String>),
+    AccessChanged,
     Workspace(Result<Box<Workspace>, String>),
     Providers(ProviderCatalogs),
 }
@@ -24,6 +33,9 @@ pub(super) enum Action {
 #[derive(Default)]
 pub(super) struct Backend {
     pub session: Option<Session>,
+    pub sharing: Option<Sharing>,
+    pub sharing_error: Option<String>,
+    pub clients: Vec<t3coder_server::sharing::Client>,
     pub remote: Option<super::settings::providers::remote::Remote>,
     pub workspace: Workspace,
     pub providers: Option<ProviderCatalogs>,
@@ -42,7 +54,12 @@ impl Backend {
             blocking(move || {
                 let session = Session::open(&userdata)?;
                 let workspace = session.snapshot()?;
-                Ok((session, Box::new(workspace)))
+                let sharing = Sharing::start(&session, &userdata).map_err(|e| e.to_string());
+                Ok(Box::new(Connection {
+                    session,
+                    workspace,
+                    sharing,
+                }))
             }),
             Message::Connected,
         )
@@ -50,15 +67,52 @@ impl Backend {
 
     pub(super) fn update(&mut self, message: Message) -> Action {
         match message {
-            Message::Connected(Ok((session, workspace))) => {
+            Message::Connected(Ok(connection)) => {
+                let Connection {
+                    session,
+                    workspace,
+                    sharing,
+                } = *connection;
                 self.connecting = false;
                 self.session = Some(session.clone());
-                self.workspace = *workspace;
-                Action::Connected(Task::run(events(session), |message| message))
+                self.workspace = workspace;
+                let mut updates = Task::run(events(session), |message| message);
+                match sharing {
+                    Ok(sharing) => {
+                        let mut changes = sharing.changes();
+                        match sharing.clients() {
+                            Ok(clients) => self.clients = clients,
+                            Err(error) => self.sharing_error = Some(error.to_string()),
+                        }
+                        let access = stream::channel(1, async move |mut output| {
+                            while changes.changed().await.is_ok() {
+                                if output.send(Message::AccessChanged).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        self.sharing = Some(sharing);
+                        updates = Task::batch([updates, Task::run(access, |msg| msg)]);
+                    }
+                    Err(error) => self.sharing_error = Some(error),
+                }
+                Action::Connected(updates)
             }
             Message::Connected(Err(error)) => {
                 self.connecting = false;
                 self.error = Some(error);
+                Action::None
+            }
+            Message::AccessChanged => {
+                if let Some(sharing) = &self.sharing {
+                    match sharing.clients() {
+                        Ok(list) => {
+                            self.clients = list;
+                            self.sharing_error = None;
+                        }
+                        Err(e) => self.sharing_error = Some(e.to_string()),
+                    }
+                }
                 Action::None
             }
             Message::Workspace(result) => {
@@ -109,6 +163,7 @@ impl Backend {
     }
 
     pub(super) fn shutdown(&mut self) -> Task<Message> {
+        self.sharing.take();
         let Some(session) = self.session.take() else {
             return Task::none();
         };

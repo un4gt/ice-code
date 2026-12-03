@@ -44,7 +44,7 @@ pub(in crate::app) struct Snapshot {
 }
 
 impl Remote {
-    pub(super) async fn pair(link: String) -> io::Result<Self> {
+    pub(in crate::app) async fn pair(link: String) -> io::Result<Self> {
         let mut origin =
             Url::parse(link.trim()).map_err(|_| io::Error::other("Invalid pairing URL"))?;
         if !matches!(origin.scheme(), "https" | "http")

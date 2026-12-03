@@ -91,7 +91,7 @@ pub(super) struct Orchestration {
     last_probe: tokio::sync::Mutex<Option<Instant>>,
     inventories: inventory::Cache,
     runtime: Handle,
-    mcp: Mutex<Option<mcp::Server>>,
+    pub(super) mcp: Mutex<Option<mcp::Server>>,
     pub(super) uploads: mcp::Uploads,
     pub(super) mcp_launch: tokio::sync::Mutex<()>,
     pub(super) guide_start: tokio::sync::Mutex<()>,

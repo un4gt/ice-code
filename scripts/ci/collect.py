@@ -3,6 +3,8 @@ import hashlib
 import json
 import shutil
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
 
@@ -21,6 +23,13 @@ def collect(manifest, artifacts, output):
         if Path(name).name != name or not (artifacts / name).stat().st_size:
             raise ValueError(f"Invalid or empty release artifact: {name}")
         shutil.copyfile(artifacts / name, output / name)
+    # Ship the matching Linux backend beside the Windows desktop for WSL.
+    linux_server = artifacts / "t3coder-server-x86_64-unknown-linux-gnu.tar.xz"
+    desktop_zip = output / "ice-desktop-x86_64-pc-windows-msvc.zip"
+    with tarfile.open(linux_server) as archive, zipfile.ZipFile(desktop_zip, "a", zipfile.ZIP_DEFLATED) as desktop:
+        server, = (m for m in archive if m.isfile() and Path(m.name).name == "ice-server")
+        with archive.extractfile(server) as source, desktop.open("wsl/ice-server", "w") as dest:
+            shutil.copyfileobj(source, dest)
     # Include Desktop and the update manifest in the release-wide checksum list.
     with (output / "SHA256SUMS").open("w", encoding="utf8", newline="\n") as checksums:
         for name in sorted(names | {"dist-manifest.json"}):

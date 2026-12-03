@@ -11,6 +11,10 @@ struct Options {
     #[arg(long, exclusive = true)]
     update: bool,
 
+    /// Shut down when the parent closes standard input.
+    #[arg(long)]
+    parent_stdin: bool,
+
     /// Loopback address to bind.
     #[arg(long, default_value = "127.0.0.1")]
     host: IpAddr,
@@ -41,6 +45,7 @@ fn main() -> io::Result<()> {
         return t3coder_core::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     }
     run(LaunchOptions {
+        parent_stdin: options.parent_stdin,
         host: Some(options.host),
         port: Some(options.port),
         base_dir: options.base_dir,

@@ -353,6 +353,10 @@ impl Desktop {
                             .map_or_else(Task::none, |open| {
                                 Task::done(Message::Activation(activation::Message::Open(open)))
                             }),
+                        #[cfg(windows)]
+                        self.settings
+                            .start_wsl()
+                            .map(|m| Message::Workbench(workbench::Message::Settings(m))),
                         notices.map(Message::Notification),
                         events.map(Message::Backend),
                         self.workbench
@@ -518,6 +522,11 @@ impl Desktop {
             self.workbench.show_settings_error(error);
         }
         match action {
+            settings::Action::Sharing(message) => self
+                .settings
+                .sharing
+                .update(message, &mut self.backend)
+                .map(|m| Message::Workbench(workbench::Message::Settings(m))),
             settings::Action::DesktopUpdate(command) => self
                 .settings
                 .desktop_updates

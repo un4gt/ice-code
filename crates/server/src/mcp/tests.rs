@@ -466,3 +466,90 @@ async fn local_project_theme_and_pr_changes_survive_the_workspace_commit() -> io
     service.shutdown().await;
     Ok(())
 }
+
+/// Set MCP_INSPECTOR_CLI to the official Inspector CLI JavaScript entry point.
+#[actix_web::test]
+#[ignore = "requires Node and the MCP Inspector CLI"]
+async fn inspector_sharing_transport() -> io::Result<()> {
+    let inspector = std::env::var_os("MCP_INSPECTOR_CLI")
+        .ok_or_else(|| io::Error::other("Set MCP_INSPECTOR_CLI"))?;
+    let home = tempfile::tempdir()?;
+    let (service, grant) = fixture(home.path())?;
+    let sharing = crate::sharing::Sharing::start(&crate::local::Session(service), home.path())?;
+    let url = format!("http://{}/mcp", sharing.address());
+    let token = grant.authorization();
+    let invoke = |mode: &str, args: &[&str]| {
+        let mut cmd = tokio::process::Command::new("node");
+        cmd.arg(&inspector)
+            .arg(&url)
+            .arg("--header")
+            .arg(format!("Authorization: {token}"))
+            .arg(format!("T3-Tool-Exposure: {mode}"))
+            .args(args)
+            .env("MCP_CATALOG_PATH", home.path().join("catalog.json"))
+            .kill_on_drop(true);
+        async move {
+            let output =
+                tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await??;
+            if !output.status.success() {
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&output.stderr).to_string(),
+                ));
+            }
+            serde_json::from_slice::<Value>(&output.stdout).map_err(io::Error::other)
+        }
+    };
+    let list = ["--method", "tools/list"];
+    let catalog: Value = serde_json::from_str(include_str!("advertised.json"))?;
+    let direct = invoke("direct", &list).await?;
+    let tools = direct["tools"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("Inspector tools/list returned no tools"))?;
+    assert!(tools.len() > 30);
+    for tool in tools {
+        assert_eq!(*tool, catalog[tool["name"].as_str().expect("tool name")]);
+    }
+    let deferred = invoke("deferred", &list).await?;
+    assert_eq!(deferred["tools"].as_array().map(Vec::len), Some(4));
+    let search = [
+        "--method",
+        "tools/call",
+        "--tool-name",
+        "tool_search",
+        "--tool-arg",
+        "query=t3_project_list",
+    ];
+    let results = invoke("deferred", &search).await?;
+    assert_eq!(
+        results["structuredContent"]["tools"][0]["name"],
+        "t3_project_list"
+    );
+    let promoted = invoke("deferred", &list).await?;
+    assert!(
+        promoted["tools"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|t| t["name"] == "t3_project_list"))
+    );
+    let proxy = invoke("deferred-proxy", &list).await?;
+    assert_eq!(proxy["tools"].as_array().map(Vec::len), Some(5));
+    let search = invoke("deferred-proxy", &search).await?;
+    assert_eq!(
+        search["structuredContent"]["tools"][0]["inputSchema"],
+        catalog["t3_project_list"]["inputSchema"]
+    );
+    let call = invoke(
+        "deferred-proxy",
+        &[
+            "--method",
+            "tools/call",
+            "--tool-name",
+            "tool_call",
+            "--tool-arg",
+            "name=t3_project_list",
+        ],
+    )
+    .await?;
+    assert_ne!(call["isError"], true, "{call}");
+    assert!(call["structuredContent"].to_string().contains("Fixture"));
+    Ok(())
+}

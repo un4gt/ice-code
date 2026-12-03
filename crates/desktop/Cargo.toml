@@ -33,7 +33,7 @@ tar = "0.4"
 t3coder-server = { path = "../server" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tree-sitter = { version = "0.27.2", features = ["wasm"] }
 tree-sitter-bash = "0.25.1"
 tree-sitter-c = "0.24.2"
