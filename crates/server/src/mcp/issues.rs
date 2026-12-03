@@ -7,73 +7,6 @@ use super::{
 };
 use crate::local::pull_request::Repository;
 
-pub(super) fn definitions() -> Vec<Value> {
-    let string = json!({"type":"string"});
-    let target = json!({"url":string,"key":string,"projectId":string});
-    let thread_target = forge::object_with(target.clone(), json!({"threadId":string}));
-    let def = tools::local_definition;
-    vec![
-        def(
-            "list_issues",
-            "List issues in a project's tracker.",
-            json!({"projectId":string,
-            "state":{"enum":["all","open","closed"]},"query":string,"limit":{"type":"integer","minimum":1,"maximum":100},"cursors":{"type":"object"}}),
-            &[],
-            true,
-        ),
-        def(
-            "read_issue",
-            "Read the issue, comments, labels, and states.",
-            target.clone(),
-            &[],
-            true,
-        ),
-        def(
-            "create_issue",
-            "Create a new issue in the project's tracker.",
-            json!({"projectId":string,"scope":string,
-            "title":string,"body":string,"labels":{"type":"array","items":string},"assignees":{"type":"array","items":string}}),
-            &["title"],
-            false,
-        ),
-        def(
-            "comment_on_issue",
-            "Post a comment on an issue.",
-            forge::object_with(target.clone(), json!({"body":string})),
-            &["body"],
-            false,
-        ),
-        def(
-            "set_issue_state",
-            "Move an issue to one of the states shown by read_issue.",
-            forge::object_with(target, json!({"state":string})),
-            &["state"],
-            false,
-        ),
-        def(
-            "link_issue",
-            "Link an issue to a thread.",
-            thread_target.clone(),
-            &[],
-            false,
-        ),
-        def(
-            "unlink_issue",
-            "Remove the issue link from a thread.",
-            thread_target,
-            &[],
-            false,
-        ),
-        def(
-            "list_thread_issues",
-            "Read the issues linked to a thread.",
-            json!({"threadId":string}),
-            &[],
-            true,
-        ),
-    ]
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Input {
@@ -84,6 +17,7 @@ struct Input {
     scope: Option<String>,
     title: Option<String>,
     body: Option<String>,
+    audience: Option<String>,
     labels: Option<Vec<String>>,
     assignees: Option<Vec<String>>,
     state: Option<String>,
@@ -94,6 +28,11 @@ struct Input {
 
 pub(super) async fn call(context: &Context<'_>, name: &str, args: Value) -> Result<Value> {
     let input: Input = tools::decode(args)?;
+    if name == "comment_on_issue" && input.audience.as_deref() == Some("internal") {
+        return Err(Error::invalid(
+            "GitHub issues do not support internal notes.",
+        ));
+    }
     let thread = context.thread_id(input.thread_id.as_deref());
     if name == "list_thread_issues" {
         return Ok(context.service.read(|workspace| {
@@ -181,12 +120,18 @@ pub(super) async fn call(context: &Context<'_>, name: &str, args: Value) -> Resu
     let route = format!("/repos/{repo}/issues/{number}");
     let writable = scope.repos.contains(&repo);
     let client = forge::client()?;
-    if name == "comment_on_issue" || name == "set_issue_state" {
-        if !writable {
-            return Err(Error::denied(
-                "This issue is outside the project's tracker.",
-            ));
-        }
+    let mutating = matches!(name, "comment_on_issue" | "set_issue_state");
+    if mutating && !writable {
+        return Err(Error::denied(
+            "This issue is outside the project's tracker.",
+        ));
+    }
+    // GitHub shares the issues REST route with pull requests, including for writes.
+    let (issue, _) = forge::request(&client, "GET", &route, None).await?;
+    if !issue["pull_request"].is_null() {
+        return Err(Error::invalid("The target is a pull request."));
+    }
+    if mutating {
         if name == "comment_on_issue" {
             let body = tools::text(input.body.as_deref().unwrap_or_default(), "body", 65_536)?;
             forge::request(
@@ -209,10 +154,6 @@ pub(super) async fn call(context: &Context<'_>, name: &str, args: Value) -> Resu
             forge::request(&client, "PATCH", &route, Some(data)).await?;
         }
         return Ok(id);
-    }
-    let (issue, _) = forge::request(&client, "GET", &route, None).await?;
-    if !issue["pull_request"].is_null() {
-        return Err(Error::invalid("The target is a pull request."));
     }
     if name == "link_issue" {
         let (already,_)=context.service.edit(|workspace| {

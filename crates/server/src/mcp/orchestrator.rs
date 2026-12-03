@@ -1,10 +1,9 @@
 use std::{io, time::Duration};
 
+use ice_code_mcp::delegation::{self, ProviderTarget};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{
-    ApprovalKind, DelegatedTask, InteractionMode, PermissionMode, ProviderModel,
-};
+use t3coder_core::orchestration::{ApprovalKind, DelegatedTask, InteractionMode, PermissionMode};
 use uuid::Uuid;
 
 use super::{
@@ -18,65 +17,6 @@ use crate::orchestration::{
 
 pub(super) const COMPLETION_NEXT: &str =
     "Completion wakes this thread. Continue other work and end your turn when none is left.";
-
-pub(super) fn definitions() -> Vec<Value> {
-    let string = json!({"type":"string"});
-    let target = json!({"type":"object","properties":{
-        "providerInstanceId":string,"driverKind":string,"model":string,"projectId":string,"environmentId":string,
-        "options":{"type":"array","items":{"type":"object","properties":{"id":string,"value":{}},"required":["id","value"]}}
-    }});
-    let runtime =
-        json!({"enum":["inherit","approval-required","auto-accept-edits","auto","full-access"]});
-    let interaction = json!({"enum":["inherit","default","plan"]});
-    vec![
-        tools::definition(
-            "orchestrator_capabilities",
-            "Inspect inherited provider, model and modes, plus available provider model options and orchestration features.",
-            json!({"search":{"type":"string","description":"Match model ids and labels."}}),
-            &[],
-            true,
-        ),
-        tools::local_definition(
-            "delegate_task",
-            "Delegate a task to a child thread. Shared uses your checkout. Worktree uses a new checkout from its committed HEAD.",
-            json!({"task":string,"title":string,"role":{"enum":["implementation","research","review","design","test","general"]},
-            "target":target,"isolation":{"enum":["shared","worktree"]},"mode":{"enum":["async","wait"]},"timeoutMs":{"type":"number"},
-            "clientRequestId":string,"runtimeMode":runtime,"interactionMode":interaction}),
-            &["task"],
-            false,
-        ),
-        tools::local_definition(
-            "task_status",
-            "Read a delegated task's status, summary and pending question or approval.",
-            json!({"taskId":string}),
-            &["taskId"],
-            true,
-        ),
-        tools::local_definition(
-            "task_cancel",
-            "Cancel an active task delegated by this thread.",
-            json!({"taskId":string,"reason":string,"clientRequestId":string}),
-            &["taskId"],
-            false,
-        ),
-        tools::local_definition(
-            "create_threads",
-            "Create one to twenty top-level threads. Omit the prompt to leave a thread idle.",
-            json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{
-            "prompt":string,"title":string,"target":target,"runtimeMode":runtime,"interactionMode":interaction
-        }}},"clientRequestId":string}),
-            &["threads"],
-            false,
-        ),
-        tools::definition(
-            "ice_workflow_stop",
-            "Stop a Claude workflow by its coordinator ID.",
-            json!({"threadId":string,"subagentId":string}),
-            &["threadId", "subagentId"],
-            false,
-        ),
-    ]
-}
 
 #[derive(Deserialize)]
 struct Capabilities {
@@ -101,32 +41,18 @@ pub(super) fn capabilities(context: &Context<'_>, arguments: Value) -> Result<Va
         ))
     })??;
     let catalogs = context.service.catalog.borrow();
-    let modes = modes_below(
-        options
-            .permissions
-            .unwrap_or(PermissionMode::AutoAcceptEdits),
-    );
-    let providers: Vec<_> = catalogs.values().filter(|catalog| catalog.available && catalog.enabled_for(Some(&project_id))).map(|catalog| {
-        let same_instance = catalog.instance_id == model.instance_id;
-        let mut models: Vec<_> = catalog.models.iter().filter(|entry| {
-            search.as_ref().is_none_or(|search| {
-                entry.slug.to_lowercase().contains(search) || entry.name.to_lowercase().contains(search)
-            })
-        }).collect();
-        let limit = if search.is_some() { 25 } else { 8 };
-        if search.is_none() {
-            models.sort_by_key(|entry| (!same_instance || entry.slug != model.model, !entry.is_default));
-        }
-        let omitted = models.len().saturating_sub(limit);
-        models.truncate(limit);
-        json!({"providerInstanceId":catalog.instance_id,"driverKind":catalog.driver.driver_kind(),
-            "displayName":catalog.display_name,"models":models.into_iter().map(describe_model).collect::<Vec<_>>(),
-            "omittedModels":omitted,"runtimeModes":modes,"canRunChildTask":same_instance,
-            "canRunCrossProviderChildTask":false,"constraints":[]})
-    }).collect();
+    let mode = options
+        .permissions
+        .unwrap_or(PermissionMode::AutoAcceptEdits);
+    let providers: Vec<_> = catalogs
+        .values()
+        .map(|catalog| {
+            delegation::provider_capabilities(catalog, &model, &project_id, mode, search.as_deref())
+        })
+        .collect();
     Ok(json!({
         "parentThreadId":thread_id,"inheritedProviderInstanceId":model.instance_id,
-        "inheritedModel":model.model,"inheritedOptions":threads::model_config(&model,&options)["options"],
+        "inheritedModel":model.model,"inheritedOptions":delegation::model_config(&catalogs,&model,&options)["options"],
         "runtimeMode":options.permissions.unwrap_or(PermissionMode::AutoAcceptEdits),"interactionMode":options.interaction_mode,
         "providers":providers,
         "features":{"appOwnedSubagents":true,"asyncPolling":true,"cancellation":true,
@@ -135,49 +61,11 @@ pub(super) fn capabilities(context: &Context<'_>, arguments: Value) -> Result<Va
     }))
 }
 
-fn modes_below(mode: PermissionMode) -> &'static [PermissionMode] {
-    let modes = &[
-        PermissionMode::Supervised,
-        PermissionMode::AutoAcceptEdits,
-        PermissionMode::Auto,
-        PermissionMode::FullAccess,
-    ];
-    let count = modes
-        .iter()
-        .position(|candidate| *candidate == mode)
-        .expect("declared permission mode");
-    &modes[..=count]
-}
-
-fn describe_model(model: &ProviderModel) -> Value {
-    let mut options = Vec::new();
-    if !model.reasoning_efforts.is_empty() {
-        let mut effort = json!({"id":"reasoningEffort","values":model.reasoning_efforts});
-        if let Some(default) = &model.default_reasoning_effort {
-            effort["default"] = json!(default);
-        }
-        options.push(effort);
-    }
-    if model.supports_fast {
-        options.push(json!({"id":"fastMode","values":[true,false],"default":false}));
-    }
-    let mut output = json!({"id":model.slug});
-    if model.name != model.slug {
-        output["label"] = json!(model.name);
-    }
-    if !options.is_empty() {
-        output["options"] = json!(options);
-    }
-    output
-}
-
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Target {
-    provider_instance_id: Option<String>,
-    driver_kind: Option<String>,
-    model: Option<String>,
-    options: Option<TargetOptions>,
+    #[serde(flatten)]
+    provider: ProviderTarget,
     project_id: Option<String>,
     environment_id: Option<Uuid>,
 }
@@ -187,13 +75,6 @@ struct Target {
 enum TargetInput {
     Object(Target),
     Json(String),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TargetOptions {
-    Selections(Vec<Value>),
-    Values(std::collections::BTreeMap<String, Value>),
 }
 
 #[derive(Deserialize)]
@@ -269,16 +150,14 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
                 return Err(Error::invalid("reason accepts at most 2000 characters"));
             }
             threads::command_id(context, "cancel", input.client_request_id.as_deref())?;
-            let status = context.service.cancel_task(
-                &context.caller.thread_id,
-                input.task_id,
-                |workspace| context.active_caller(workspace).map(|_| ()),
-            )?;
+            let status = context
+                .service
+                .cancel_task(&context.caller.thread_id, input.task_id, |workspace| {
+                    context.active_caller(workspace).map(|_| ())
+                })
+                .map_err(task_error)?;
             Ok(json!({"taskId":input.task_id,"status":status}))
         }
-        "ice_workflow_stop" => Err(Error::denied(
-            "The target provider does not support Claude workflow control.",
-        )),
         _ => Err(Error::invalid("Unknown Ice Code orchestration tool.")),
     }
 }
@@ -287,13 +166,14 @@ fn target(
     context: &Context<'_>,
     selection: Option<TargetInput>,
     inherited: &t3coder_core::orchestration::Thread,
-) -> Result<(Option<String>, Option<threads::ModelConfig>)> {
+    requested: Option<PermissionMode>,
+) -> Result<(Option<String>, threads::ModelConfig, PermissionMode)> {
     let target: Target = match selection {
         Some(TargetInput::Object(target)) => target,
         Some(TargetInput::Json(json)) => {
             serde_json::from_str(&json).map_err(|error| Error::invalid(error.to_string()))?
         }
-        None => return Ok((None, None)),
+        None => Target::default(),
     };
     if target
         .environment_id
@@ -302,44 +182,29 @@ fn target(
         return Err(Error::denied("The requested environment is not linked."));
     }
     let catalogs = context.service.catalog.borrow();
-    if target.driver_kind.as_deref().is_some_and(|driver| {
-        catalogs
-            .get(&inherited.model.instance_id)
-            .is_none_or(|catalog| driver != catalog.driver.driver_kind())
-    }) || target
-        .provider_instance_id
-        .as_deref()
-        .is_some_and(|instance| instance != inherited.model.instance_id)
-    {
-        return Err(Error::code(
+    let model = target.provider.resolve(
+        &catalogs,
+        &inherited.model,
+        &context.caller.options,
+        &inherited.project_id,
+        target
+            .project_id
+            .as_deref()
+            .unwrap_or(&inherited.project_id),
+    )?;
+    let catalog = catalogs.get(&model.selection.instance_id).ok_or_else(|| {
+        Error::code(
             "provider_unavailable",
-            "The requested provider is unavailable.",
-        ));
-    }
-    let model = if target.model.is_some() || target.options.is_some() {
-        let model = target.model.as_deref().unwrap_or(&inherited.model.model);
-        let options = match target.options {
-            Some(TargetOptions::Selections(options)) => options,
-            Some(TargetOptions::Values(options)) => options
-                .into_iter()
-                .map(|(id, value)| json!({"id":id,"value":value}))
-                .collect(),
-            None if model == inherited.model.model => {
-                let defaults = threads::defaults(inherited);
-                threads::model_config(&inherited.model, &defaults)["options"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-            }
-            None => Vec::new(),
-        };
-        Some(tools::decode(
-            json!({"instanceId":inherited.model.instance_id,"model":model,"options":options}),
-        )?)
-    } else {
-        None
-    };
-    Ok((target.project_id, model))
+            "The target instance is unavailable.",
+        )
+    })?;
+    let parent = context
+        .caller
+        .options
+        .permissions
+        .unwrap_or(PermissionMode::AutoAcceptEdits);
+    let runtime = delegation::runtime_mode(catalog.driver, parent, requested)?;
+    Ok((target.project_id, model, runtime))
 }
 
 fn parse_mode<T: serde::de::DeserializeOwned>(value: Option<String>) -> Result<Option<T>> {
@@ -372,7 +237,12 @@ async fn delegate(context: &Context<'_>, input: Delegate) -> Result<Value> {
     })??;
     let wait = matches!(input.mode, Some(Mode::Wait));
     if !exists {
-        let (project, model) = target(context, input.target, &parent)?;
+        let (project, model, runtime) = target(
+            context,
+            input.target,
+            &parent,
+            parse_mode(input.runtime_mode)?,
+        )?;
         let same_project = project
             .as_ref()
             .is_none_or(|project| *project == parent.project_id);
@@ -434,8 +304,8 @@ async fn delegate(context: &Context<'_>, input: Delegate) -> Result<Value> {
                 title,
                 message: Some(prompt),
                 generate_title: false,
-                model_selection: model,
-                runtime_mode: parse_mode(input.runtime_mode)?,
+                model_selection: Some(model),
+                runtime_mode: Some(runtime),
                 interaction_mode: parse_mode(input.interaction_mode)?,
                 workspace_strategy: Some(strategy),
                 client_request_id: Some(format!("delegate-task:{task_id}")),
@@ -483,6 +353,14 @@ async fn delegate(context: &Context<'_>, input: Delegate) -> Result<Value> {
     }
 }
 
+fn task_error(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::NotFound {
+        Error::code("task_not_found", error.to_string())
+    } else {
+        error.into()
+    }
+}
+
 fn result(
     context: &Context<'_>,
     task_id: Uuid,
@@ -513,7 +391,7 @@ fn result(
             "latestTerminalRunId":terminal.map(|run| run.id),"latestTerminalStatus":terminal.map(|run| delegated_status(task,run)),
             "latestTerminalSummary":terminal.and_then(task_result_summary),"latestTerminalResultContextTransferId":null,
             "providerInstanceId":current.model.instance_id,"model":current.model.model,
-            "options":threads::model_config(&current.model,&current.options)["options"],
+            "options":delegation::model_config(&context.service.catalog.borrow(),&current.model,&current.options)["options"],
             "summary":finished.and_then(task_result_summary),"resultContextTransferId":null,
             "hasPendingQuestion":!current.questions.is_empty(),"pendingApproval":approval,
             "waitTimedOut":timed_out && finished.is_none(),
@@ -522,7 +400,7 @@ fn result(
             result["next"] = json!(COMPLETION_NEXT);
         }
         Ok(result)
-    })?.map_err(|error| if error.kind()==io::ErrorKind::NotFound { Error::code("task_not_found",error.to_string()) } else { error.into() })?;
+    })?.map_err(task_error)?;
     if acknowledge && value["workState"] == "result_available" {
         context.service.edit(|workspace| {
             context.active_caller(workspace)?;
@@ -553,7 +431,12 @@ async fn create_threads(context: &Context<'_>, input: Batch) -> Result<Value> {
     let key = threads::command_id(context, "batch", input.client_request_id.as_deref())?;
     let mut requests = Vec::new();
     for (index, request) in input.threads.into_iter().enumerate() {
-        let (project, model) = target(context, request.target, &parent)?;
+        let (project, model, runtime) = target(
+            context,
+            request.target,
+            &parent,
+            parse_mode(request.runtime_mode)?,
+        )?;
         let title = request.title.unwrap_or_else(|| {
             request
                 .prompt
@@ -565,22 +448,18 @@ async fn create_threads(context: &Context<'_>, input: Batch) -> Result<Value> {
                 )
         });
         tools::text(&title, "title", 512)?;
-        let runtime = parse_mode::<PermissionMode>(request.runtime_mode)?;
         let interaction = parse_mode::<InteractionMode>(request.interaction_mode)?;
-        threads::target_mode(context, runtime)?;
         threads::target_interaction(context, interaction)?;
-        if let Some(model) = &model {
-            context
-                .service
-                .validate_options(&model.selection, &model.turn_options(runtime)?)?;
-        }
+        context
+            .service
+            .validate_options(&model.selection, &model.turn_options(Some(runtime))?)?;
         requests.push(threads::Launch {
             project_id: project,
             title,
             message: request.prompt,
             generate_title: false,
-            model_selection: model,
-            runtime_mode: runtime,
+            model_selection: Some(model),
+            runtime_mode: Some(runtime),
             interaction_mode: interaction,
             workspace_strategy: None,
             client_request_id: Some(format!("batch:{key}:{index}")),

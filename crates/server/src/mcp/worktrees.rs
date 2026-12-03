@@ -21,36 +21,6 @@ use crate::{
     terminal::{Launch, OpenMode},
 };
 
-pub(super) fn definitions() -> Vec<Value> {
-    let field = json!({"type":"string"});
-    vec![
-        tools::local_definition(
-            "ice_worktree_status",
-            "Report this thread's workspace, branch, and startFromOrigin default.",
-            json!({}),
-            &[],
-            true,
-        ),
-        tools::definition(
-            "ice_worktree_list",
-            "List branch refs and checkout paths for a thread's project.",
-            json!({"threadId":field,"query":field,"cursor":{"type":"integer","minimum":0},
-                "limit":{"type":"integer","minimum":1,"maximum":200},"refKind":{"enum":["all","local","remote"]},
-                "includeMatchingRemoteRefs":{"type":"boolean"}}),
-            &[],
-            true,
-        ),
-        tools::local_definition(
-            "ice_worktree_handoff",
-            "Move this thread into a new Git worktree and end the live turn. Pass continuationPrompt to resume there automatically.",
-            json!({"branch":field,"baseRef":field,"startFromOrigin":{"type":"boolean"},
-                "runSetupScript":{"type":"boolean"},"continuationPrompt":field}),
-            &["branch"],
-            false,
-        ),
-    ]
-}
-
 #[derive(Deserialize)]
 #[serde(
     tag = "type",
@@ -71,14 +41,6 @@ pub(crate) enum Strategy {
         start_from_origin: Option<bool>,
         repositories: Option<Vec<Value>>,
     },
-}
-
-pub(super) fn strategy_schema() -> Value {
-    json!({"type":"object","properties":{
-        "type":{"enum":["root","existing_worktree","worktree"]},"branch":{"type":"string"},
-        "worktreePath":{"type":"string"},"baseRef":{"type":"string"},"startFromOrigin":{"type":"boolean"},
-        "repositories":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
-        "required":["type"]})
 }
 
 pub(crate) struct Checkout {

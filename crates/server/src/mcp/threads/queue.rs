@@ -5,19 +5,6 @@ use uuid::Uuid;
 
 use super::{Context, Error, Result, io, tools};
 
-pub(super) fn definition() -> Value {
-    tools::definition(
-        "ice_queue",
-        "List, read, edit, cancel, reorder, or steer a thread's queued messages. Omit threadId for this thread.",
-        json!({"threadId":{"type":"string"},"action":{"enum":["list","read","edit","cancel","reorder","promote_to_steer"]},
-            "queuedRunId":{"type":"string"},"text":{"type":"string","maxLength":100000},
-            "beforeRunId":{"type":["string","null"]},"targetRunId":{"type":"string"},
-            "cursor":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}}),
-        &["action"],
-        false,
-    )
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Input {

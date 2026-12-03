@@ -196,17 +196,17 @@ fn project_item(thread: &Thread, item: &Item<'_>, offset: usize, limit: usize) -
         ),
     };
     let sliced = text.map(|text| text_page(text, offset, limit));
-    let author = match item.entry {
-        Entry::Prompt if thread.metadata.created_by_agent => Some("agent"),
-        Entry::Prompt => Some("user"),
-        Entry::Steer(_) => Some("agent"),
-        Entry::Reply(_) => Some("provider"),
-        Entry::Activity(_) => None,
+    let (author, source) = match item.entry {
+        Entry::Prompt if thread.metadata.created_by_agent => (Some("agent"), Some("mcp")),
+        Entry::Prompt => (Some("user"), Some("server")),
+        Entry::Steer(_) => (Some("agent"), Some("mcp")),
+        Entry::Reply(_) => (Some("agent"), Some("provider")),
+        Entry::Activity(_) => (None, None),
     };
     json!({"position":item.position,"visibility":if item.inherited {"inherited"} else {"local"},
         "sourceThreadId":if item.inherited {thread.metadata.parent_thread.as_deref().unwrap_or(&thread.id)} else {&thread.id},
         "itemId":item.id(),"runId":item.run.id,"messageId":message,"createdBy":author,
-        "creationSource":author.map(|_| if thread.metadata.created_by_agent {"mcp"} else {"ui"}),
+        "creationSource":source,
         "type":kind,"status":if item.run.status.is_active() && kind != "user_message" {"running"} else {"completed"},
         "title":area_title(title),"text":sliced.map(|(text, _)| text),
         "textTruncated":sliced.is_some_and(|(_, next)| next.is_some()),

@@ -1,5 +1,4 @@
 //! Streamable HTTP endpoint on the desktop/standalone listener.
-//! advertised.json contains the reference toolkits' advertisedJsonSchema and annotations.
 use actix_web::{HttpMessage, dev::ServiceRequest, http::header, web};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext,
@@ -7,24 +6,13 @@ use rmcp::{
 };
 use rmcp_actix_web::transport::{StreamableHttpService, on_request_extensions};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, LazyLock},
-};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use super::{Authorized, tools};
 use crate::{ServerState, orchestration::Orchestration};
+use ice_code_mcp::{DEFINITIONS, Exposure, validate_arguments};
 
-static DEFINITIONS: LazyLock<BTreeMap<String, Tool>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("advertised.json")).expect("built-in MCP definitions")
-});
-#[derive(Clone, Copy, PartialEq)]
-enum Exposure {
-    Direct,
-    Deferred,
-    Proxy,
-}
 #[derive(Clone)]
 struct Access {
     service: Arc<Orchestration>,
@@ -55,15 +43,11 @@ fn authenticate(req: &ServiceRequest, state: &ServerState) -> actix_web::Result<
             "MCP credential required",
         ));
     };
-    let mode = match req
-        .headers()
-        .get("t3-tool-exposure")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some("deferred") => Exposure::Deferred,
-        Some("deferred-proxy") => Exposure::Proxy,
-        _ => Exposure::Direct,
-    };
+    let mode = Exposure::from_header(
+        req.headers()
+            .get("t3-tool-exposure")
+            .and_then(|v| v.to_str().ok()),
+    );
     req.extensions_mut().insert(Access {
         service: state.orchestration.clone(),
         auth,
@@ -116,18 +100,7 @@ fn access(ctx: &RequestContext<RoleServer>) -> Result<Access, ErrorData> {
 
 impl Access {
     async fn available(&self) -> Vec<&'static Tool> {
-        tools::listed(&self.service, &self.auth.caller)
-            .await
-            .into_iter()
-            .filter_map(|tool| {
-                let local = tool["name"].as_str()?;
-                if let Some(suffix) = local.strip_prefix("ice_") {
-                    DEFINITIONS.get(&format!("t3_{suffix}"))
-                } else {
-                    DEFINITIONS.get(local)
-                }
-            })
-            .collect()
+        tools::available(&self.service, &self.auth.caller).await
     }
     async fn search(
         &self,
@@ -140,65 +113,7 @@ impl Access {
                 None,
             ));
         }
-        let lower = query.to_ascii_lowercase();
-        let mut words = lower
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        if self.mode == Exposure::Proxy
-            && words
-                .iter()
-                .any(|s| matches!(*s, "remind" | "reminder" | "reminders"))
-        {
-            words.push("schedule_task");
-        }
-        let mut matches = self
-            .available()
-            .await
-            .into_iter()
-            .filter_map(|tool| {
-                let desc = tool
-                    .description
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let score: u32 = words
-                    .iter()
-                    .map(|w| {
-                        if *w == tool.name {
-                            100
-                        } else if tool.name.contains(w) {
-                            3
-                        } else if desc.contains(w) {
-                            1
-                        } else {
-                            0
-                        }
-                    })
-                    .sum();
-                (score > 0).then_some((score, tool))
-            })
-            .collect::<Vec<_>>();
-        matches.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
-        let mut results = Vec::new();
-        for (_, tool) in matches.into_iter().take(10) {
-            let mut entry = json!({"name":tool.name,"description":tool.description});
-            if self.mode == Exposure::Proxy {
-                entry["inputSchema"] = json!(tool.input_schema);
-                results.push(entry);
-                if json!({"tools":results}).to_string().len() > 8000 {
-                    if let Some(v) = results.last_mut().and_then(Value::as_object_mut) {
-                        v.remove("inputSchema");
-                    }
-                    if json!({"tools":results}).to_string().len() > 8000 {
-                        results.pop();
-                        break;
-                    }
-                }
-            } else {
-                results.push(entry);
-            }
-        }
+        let results = self.mode.search(&self.available().await, query, false);
         if self.mode == Exposure::Deferred && !results.is_empty() {
             {
                 let mut discovered =
@@ -241,12 +156,7 @@ impl ServerHandler for Handler {
                 .discovered
                 .lock()
                 .map_err(|_| ErrorData::internal_error("MCP discovery unavailable", None))?;
-            tools.retain(|t| {
-                matches!(
-                    t.name.as_ref(),
-                    "orchestrator_capabilities" | "delegate_task" | "task_status"
-                ) || a.mode == Exposure::Deferred && loaded.contains(t.name.as_ref())
-            });
+            tools.retain(|tool| a.mode.lists(&tool.name, Some(&loaded)));
             tools.push(&DEFINITIONS["tool_search"]);
             if a.mode == Exposure::Proxy {
                 tools.push(&DEFINITIONS["tool_call"]);
@@ -290,64 +200,9 @@ impl ServerHandler for Handler {
             let message = format!("{}\nExpected inputSchema: {}", error.message, json!(schema));
             return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
         }
-        let local = name
-            .strip_prefix("t3_")
-            .map(|s| format!("ice_{s}"))
-            .unwrap_or(name);
-        match tools::call(&a.service, &a.auth.caller, &a.origin, &local, args).await {
+        match tools::call(&a.service, &a.auth.caller, &a.origin, &name, args).await {
             Ok(value) => Ok(CallToolResult::structured(value).into()),
             Err(e) => Ok(CallToolResult::structured_error(e.json()).into()),
         }
-    }
-}
-
-fn validate_arguments(name: &str, args: &Value) -> Result<(), ErrorData> {
-    static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-        DEFINITIONS
-            .iter()
-            .map(|(name, tool)| {
-                let mut schema = json!(tool.input_schema);
-                schema["additionalProperties"] = Value::Bool(false);
-                // T3's advertised schema omits the null branch of optional fields.
-                let required = tool.input_schema.get("required").and_then(Value::as_array);
-                if let Some(properties) =
-                    schema.get_mut("properties").and_then(Value::as_object_mut)
-                {
-                    for (key, field) in properties {
-                        if !required.is_some_and(|keys| keys.iter().any(|value| value == key)) {
-                            *field = json!({"anyOf":[field.take(), {"type":"null"}]});
-                        }
-                    }
-                }
-                (
-                    name.clone(),
-                    jsonschema::validator_for(&schema).expect("built-in advertised schema"),
-                )
-            })
-            .collect()
-    });
-    let validator = VALIDATORS
-        .get(name)
-        .ok_or_else(|| ErrorData::invalid_params("Unknown tool", None))?;
-    validator.validate(args).map_err(|e| {
-        ErrorData::invalid_params(
-            format!(
-                "Invalid arguments at {}: {}",
-                e.instance_path, e.schema_path
-            ),
-            None,
-        )
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_and_optional_tool_arguments_follow_the_reference_schema() {
-        assert!(validate_arguments("t3_worktree_status", &json!({})).is_ok());
-        assert!(validate_arguments("t3_project_list", &json!({"cursor": null})).is_ok());
-        assert!(validate_arguments("t3_worktree_status", &json!({"cursor": null})).is_err());
     }
 }

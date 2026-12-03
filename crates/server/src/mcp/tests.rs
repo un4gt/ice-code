@@ -5,7 +5,7 @@ use t3coder_core::orchestration::{ModelSelection, PermissionMode};
 
 use super::*;
 
-fn fixture(home: &Path) -> io::Result<(Arc<Orchestration>, Grant)> {
+pub(super) fn fixture(home: &Path) -> io::Result<(Arc<Orchestration>, Grant)> {
     let service = Orchestration::open(home)?;
     service.catalog.send_modify(|catalogs| {
         catalogs
@@ -49,11 +49,32 @@ fn request(grant: &Grant, method: &str, params: Value) -> test::TestRequest {
         .set_json(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
 }
 
+// The reference contracts are optional so ordinary Cargo tests work without the TS checkout.
+fn check_reference_result(name: &str, result: &Value) {
+    static SCHEMAS: std::sync::LazyLock<Option<Value>> = std::sync::LazyLock::new(|| {
+        let path = std::env::var_os("ICE_MCP_RESULT_SCHEMAS")?;
+        let data = std::fs::read(path).expect("read reference MCP result schemas");
+        Some(serde_json::from_slice(&data).expect("parse reference MCP result schemas"))
+    });
+    if let Some(schemas) = SCHEMAS.as_ref() {
+        let name = ice_code_mcp::reference_name(name);
+        let schema = &schemas[name.as_ref()];
+        let validator = jsonschema::validator_for(schema).expect("reference MCP result validator");
+        if let Err(error) = validator.validate(result) {
+            panic!(
+                "{name} response differs at {}: {error}",
+                error.instance_path
+            );
+        }
+    }
+}
+
 macro_rules! call {
     ($app:expr,$grant:expr,$name:literal,$arguments:expr) => {{
         let request=request($grant,"tools/call",json!({"name":$name,"arguments":$arguments})).to_request();
         let response:Value=test::call_and_read_body_json($app,request).await;
         assert_eq!(response["result"]["isError"],false,"{}: {response}",$name);
+        check_reference_result($name, &response["result"]["structuredContent"]);
         response["result"]["structuredContent"].clone()
     }};
 }
@@ -272,6 +293,49 @@ async fn only_registered_tools_can_be_discovered_and_loaded() -> io::Result<()> 
             && !name.starts_with("ci_")
     }));
     assert!(!normal.iter().any(|tool| tool["name"] == "tool_search"));
+    assert!(
+        !normal
+            .iter()
+            .any(|tool| tool["name"] == "ice_workflow_stop")
+    );
+    let proxy_call = |args: Value| {
+        request(
+            &grant,
+            "tools/call",
+            json!({"name":"tool_call","arguments":args}),
+        )
+        .insert_header((DEFERRED_HEADER, "deferred-proxy"))
+        .to_request()
+    };
+    let reply: Value = test::call_and_read_body_json(
+        &app,
+        proxy_call(json!({
+            "name":"t3_thread_list","arguments":{"allProjects":null,"includeSubagents":null}
+        })),
+    )
+    .await;
+    assert_eq!(
+        reply["result"]["structuredContent"]["currentThreadId"], "caller",
+        "{reply}"
+    );
+    let invalid: Value = test::call_and_read_body_json(
+        &app,
+        proxy_call(json!({
+            "name":"ice_thread_list","unexpected":true
+        })),
+    )
+    .await;
+    assert_eq!(invalid["result"]["isError"], true);
+    let private_note: Value = test::call_and_read_body_json(&app, request(
+        &grant, "tools/call", json!({"name":"comment_on_issue","arguments":{
+            "url":"https://github.com/example/repo/issues/1","body":"internal note","audience":"internal"
+        }})).to_request()).await;
+    assert_eq!(private_note["result"]["isError"], true);
+    assert!(
+        private_note["result"]["structuredContent"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("internal notes"))
+    );
     let response: Value = test::call_and_read_body_json(
         &app,
         request(&grant, "tools/list", json!({}))
@@ -500,7 +564,7 @@ async fn inspector_sharing_transport() -> io::Result<()> {
         }
     };
     let list = ["--method", "tools/list"];
-    let catalog: Value = serde_json::from_str(include_str!("advertised.json"))?;
+    let catalog: Value = serde_json::from_str(ice_code_mcp::ADVERTISED)?;
     let direct = invoke("direct", &list).await?;
     let tools = direct["tools"]
         .as_array()
@@ -551,5 +615,243 @@ async fn inspector_sharing_transport() -> io::Result<()> {
     .await?;
     assert_ne!(call["isError"], true, "{call}");
     assert!(call["structuredContent"].to_string().contains("Fixture"));
+    Ok(())
+}
+#[actix_web::test]
+async fn local_tool_results_follow_the_reference_through_both_name_prefixes() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (service, grant) = fixture(home.path())?;
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::from(grant.endpoint.clone()))
+            .configure(routes),
+    )
+    .await;
+    for (name, args) in [
+        ("t3_environment_read", json!({})),
+        ("t3_project_list", json!({})),
+        ("ice_project_read", json!({"projectId":"project"})),
+        ("t3_worktree_list", json!({})),
+        ("ice_worktree_status", json!({})),
+        ("t3_thread_list", json!({"includeSubagents":null})),
+        ("ice_thread_read", json!({"threadId":"caller"})),
+        ("t3_thread_search", json!({"query":"Caller"})),
+        ("t3_pending_request", json!({"action":"list"})),
+        ("ice_queue", json!({"action":"list"})),
+        ("t3_thread_transfer", json!({"action":"status"})),
+        ("list_thread_issues", json!({})),
+        ("list_scheduled_tasks", json!({})),
+        (
+            "t3_thread_launch",
+            json!({"title":"An idle thread","scratch":null,"attachments":null}),
+        ),
+    ] {
+        let reply: Value = test::call_and_read_body_json(
+            &app,
+            request(&grant, "tools/call", json!({"name":name,"arguments":args})).to_request(),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        check_reference_result(name, &reply["result"]["structuredContent"]);
+    }
+    service.shutdown().await;
+    Ok(())
+}
+
+#[actix_web::test]
+async fn cross_provider_targets_use_the_pi_catalog_and_respect_parent_permissions() -> io::Result<()>
+{
+    use t3coder_core::{orchestration::ProviderModel, provider::ProviderDriver};
+    let home = tempfile::tempdir()?;
+    let (service, grant) = fixture(home.path())?;
+    service.catalog.send_modify(|catalogs| {
+        let pi = catalogs.get_mut("pi").expect("built-in Pi");
+        pi.driver = ProviderDriver::Pi;
+        pi.enabled = true;
+        pi.available = true;
+        pi.models = vec![ProviderModel {
+            slug: "deepseek/deepseek-flash".into(),
+            name: "DeepSeek V4.1 Flash".into(),
+            is_default: true,
+            reasoning_efforts: vec!["max".into()],
+            default_reasoning_effort: None,
+            supports_fast: false,
+            fast_service_tier: None,
+        }];
+    });
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::from(grant.endpoint.clone()))
+            .configure(routes),
+    )
+    .await;
+    let caps = call!(
+        &app,
+        &grant,
+        "orchestrator_capabilities",
+        json!({"search":"Pi V4.1 flash"})
+    );
+    let pi = caps["providers"]
+        .as_array()
+        .and_then(|v| v.iter().find(|p| p["providerInstanceId"] == "pi"))
+        .expect("Pi capabilities");
+    assert_eq!(pi["canRunCrossProviderChildTask"], true);
+    assert_eq!(pi["runtimeModes"], json!(["full-access"]));
+    assert_eq!(
+        pi["models"][0]["options"][0],
+        json!({"id":"thinking","values":["max"]})
+    );
+    let run_id = service.read(|workspace| workspace.threads["caller"].runs[0].id)?;
+    let restricted = service.mcp_credential(
+        "caller",
+        run_id,
+        &TurnOptions {
+            permissions: Some(PermissionMode::AutoAcceptEdits),
+            ..Default::default()
+        },
+    )?;
+    let caps = call!(
+        &app,
+        &restricted,
+        "orchestrator_capabilities",
+        json!({"search":"pi"})
+    );
+    let pi = caps["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .find(|provider| provider["providerInstanceId"] == "pi")
+        .expect("Pi");
+    assert_eq!(pi["canRunChildTask"], false);
+    let rejected: Value = test::call_and_read_body_json(&app, request(&restricted, "tools/call",
+        json!({"name":"delegate_task","arguments":{"task":"Must not start","target":{"driverKind":"pi"}}})).to_request()).await;
+    assert_eq!(
+        rejected["result"]["structuredContent"]["code"],
+        "runtime_mode_escalation_denied"
+    );
+    let result = call!(
+        &app,
+        &grant,
+        "create_threads",
+        json!({"threads":[{"title":"Pi idle","target":{"driverKind":"pi","options":{"thinking":"max"}}}]})
+    );
+    let id = result["threads"][0]["threadId"]
+        .as_str()
+        .expect("Pi thread ID");
+    service.read(|workspace| {
+        let child = &workspace.threads[id];
+        assert_eq!(child.model.instance_id, "pi");
+        assert_eq!(child.model.model, "deepseek/deepseek-flash");
+        assert_eq!(
+            child
+                .metadata
+                .model_options
+                .as_ref()
+                .and_then(|o| o.reasoning_effort.as_deref()),
+            Some("max")
+        );
+    })?;
+    let denied = |target: Value| {
+        request(
+            &grant,
+            "tools/call",
+            json!({"name":"delegate_task","arguments":{"task":"must not start","target":target}}),
+        )
+        .to_request()
+    };
+    for (target, code) in [
+        (
+            json!({"providerInstanceId":"pi","driverKind":"codex"}),
+            "invalid_request",
+        ),
+        (
+            json!({"providerInstanceId":"pi","model":"missing"}),
+            "model_unavailable",
+        ),
+        (
+            json!({"providerInstanceId":"pi","options":{"thinking":"invalid"}}),
+            "invalid_request",
+        ),
+        (
+            json!({"providerInstanceId":"pi","options":[{"id":"reasoningEffort","value":"max"},{"id":"thinking","value":"max"}]}),
+            "invalid_request",
+        ),
+    ] {
+        let result: Value = test::call_and_read_body_json(&app, denied(target)).await;
+        assert_eq!(
+            result["result"]["structuredContent"]["code"], code,
+            "{result}"
+        );
+    }
+    service.catalog.send_modify(|catalogs| {
+        catalogs
+            .get_mut("pi")
+            .expect("Pi")
+            .project_enabled
+            .insert("project".into(), false);
+    });
+    let result: Value =
+        test::call_and_read_body_json(&app, denied(json!({"providerInstanceId":"pi"}))).await;
+    assert_eq!(
+        result["result"]["structuredContent"]["code"],
+        "provider_unavailable"
+    );
+    assert!(service.read(|workspace| workspace.delegated_tasks.is_empty())?);
+    service.shutdown().await;
+    Ok(())
+}
+
+#[actix_web::test]
+#[ignore = "Runs a real Pi DeepSeek V4.1 Flash inference through the local MCP endpoint"]
+async fn real_delegate_pi_flash_max_returns_child_output() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (service, grant) = fixture(home.path())?;
+    service.set_provider_enabled("pi", true).await?;
+    let client = reqwest::Client::new();
+    let invoke = |name: &'static str, arguments: Value| {
+        let req = client.post(grant.url())
+            .header("Authorization", grant.authorization())
+            .json(&json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":name,"arguments":arguments}}));
+        async move {
+            let reply: Value = req
+                .send()
+                .await
+                .map_err(io::Error::other)?
+                .error_for_status()
+                .map_err(io::Error::other)?
+                .json()
+                .await
+                .map_err(io::Error::other)?;
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            let result = reply["result"]["structuredContent"].clone();
+            check_reference_result(name, &result);
+            Ok::<_, io::Error>(result)
+        }
+    };
+    let result = invoke("delegate_task", json!({
+            "task":"Calculate 137 times 29. Reply with just the integer. Do not use tools.",
+            "target":{"providerInstanceId":"pi","model":"deepseek/deepseek-flash","options":{"reasoningEffort":"max"}},
+            "mode":"wait","timeoutMs":45000
+    })).await?;
+    let task = result["taskId"].clone();
+    if result["waitTimedOut"] == true {
+        invoke(
+            "ice_thread_wait",
+            json!({"threadId":result["childThreadId"],"timeoutMs":45000}),
+        )
+        .await?;
+    }
+    let status = invoke("task_status", json!({"taskId":task})).await?;
+    service.shutdown().await;
+    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(status["providerInstanceId"], "pi");
+    assert_eq!(status["model"], "deepseek/deepseek-flash");
+    assert_eq!(status["options"], json!([{"id":"thinking","value":"max"}]));
+    assert!(
+        status["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("3973")),
+        "{status}"
+    );
     Ok(())
 }

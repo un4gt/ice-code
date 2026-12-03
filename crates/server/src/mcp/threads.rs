@@ -22,125 +22,17 @@ mod queue;
 mod timeline;
 mod transfer;
 
-pub(super) fn definitions() -> Vec<Value> {
-    let field = json!({"type": "string"});
-    let flag = json!({"type": "boolean"});
-    let int = json!({"type": "integer"});
-    let model = json!({
-        "type": "object",
-        "properties": {"instanceId": field, "model": field, "options": {"type": "array", "items": {
-            "type": "object", "properties": {"id": field, "value": {}}, "required": ["id", "value"]
-        }}},
-        "required": ["instanceId", "model"]
-    });
-    let def = tools::definition;
-    let mut tools = vec![
-        def(
-            "ice_thread_list",
-            "List threads in your project, or across projects with allProjects.",
-            json!({"projectId":field,"allProjects":flag,"statuses":{"type":"array","items":field},
-                   "titleContains":field,"settled":flag,"snoozed":flag,"includeSubagents":flag,
-                   "cursor":int,"limit":int}),
-            &[],
-            true,
-        ),
-        def(
-            "ice_thread_read",
-            "Read messages or activity from a thread. Omit cursors for the newest page.",
-            json!({"threadId":field,"itemId":field,"textOffset":int,
-                   "view":{"enum":["messages","activity"]},"afterPosition":int,"beforePosition":int,
-                   "limit":int,"runLimit":int,"maxCharsPerItem":int}),
-            &["threadId"],
-            true,
-        ),
-        def(
-            "ice_thread_search",
-            "Search active thread titles and messages.",
-            json!({"query":field,"projectId":field,"limit":int}),
-            &["query"],
-            true,
-        ),
-        def(
-            "ice_thread_update",
-            "Rename a thread or regenerate its title. Omit threadId for this thread.",
-            json!({"threadId":field,"action":{"enum":["rename","regenerate_title"]},
-                   "title":field,"clientRequestId":field}),
-            &["action"],
-            false,
-        ),
-        def(
-            "ice_thread_configure",
-            "Read or change a thread's model and model options. Omit threadId for this thread.",
-            json!({"threadId":field,"modelSelection":model}),
-            &[],
-            false,
-        ),
-        def(
-            "ice_thread_organize",
-            "Pin, snooze, settle, archive, or mark a thread unread.",
-            json!({"threadId":field,"action":{"enum":["pin","unpin","snooze","unsnooze","settle",
-                   "unsettle","archive","unarchive","mark_unread"]},"snoozedUntil":field}),
-            &["action"],
-            false,
-        ),
-        def(
-            "ice_thread_launch",
-            "Create a top-level thread in a project or Scratch. Omit the message and attachments for an idle thread.",
-            json!({"projectId":field,"title":field,"message":field,"generateTitle":flag,
-                   "modelSelection":model,"runtimeMode":field,"interactionMode":{"enum":["default","plan"]},
-                   "workspaceStrategy":worktrees::strategy_schema(),"scratch":flag,"attachments":attachments::schema(0),
-                   "clientRequestId":field,"outputSchema":{"type":"object"}}),
-            &["title"],
-            false,
-        ),
-        def(
-            "ice_thread_send",
-            "Send a message to a thread. Auto steers an active run, queue waits, and restart interrupts and starts again. freshContext or outputSchema requires a separate turn.",
-            json!({"threadId":field,"message":field,"mode":{"enum":["auto","queue","restart","steer"]},
-                   "freshContext":flag,"outputSchema":{"type":"object"},"clientRequestId":field}),
-            &["threadId", "message"],
-            false,
-        ),
-        def(
-            "ice_thread_wait",
-            "Wait for a thread's run, or return its current status on timeout.",
-            json!({"threadId":field,"runId":field,"timeoutMs":{"type":"number"},
-                   "untilDelegatedWorkSettled":flag,"untilOutput":flag}),
-            &["threadId"],
-            true,
-        ),
-        def(
-            "ice_thread_interrupt",
-            "Interrupt a thread's active run or check the status of a completed run.",
-            json!({"threadId":field,"runId":field,"reason":field,"stop":flag,"clientRequestId":field}),
-            &["threadId"],
-            false,
-        ),
-        tools::local_definition(
-            "ice_submit_output",
-            "Submit a requested result as JSON text matching the output schema provided with the message.",
-            json!({"json":{"type":"string","maxLength":200000}}),
-            &["json"],
-            true,
-        ),
-    ];
-    tools.push(queue::definition());
-    tools.push(questions::definition());
-    tools.push(transfer::definition());
-    tools
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct List {
     project_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     all_projects: bool,
     statuses: Option<Vec<String>>,
     title_contains: Option<String>,
     settled: Option<bool>,
     snoozed: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     include_subagents: bool,
     cursor: Option<usize>,
     limit: Option<usize>,
@@ -207,16 +99,16 @@ pub(super) struct Launch {
     pub(super) project_id: Option<String>,
     pub(super) title: String,
     pub(super) message: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     pub(super) generate_title: bool,
     pub(super) model_selection: Option<ModelConfig>,
     pub(super) runtime_mode: Option<PermissionMode>,
     pub(super) interaction_mode: Option<InteractionMode>,
     pub(super) workspace_strategy: Option<worktrees::Strategy>,
     pub(super) client_request_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     pub(super) scratch: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     pub(super) attachments: Vec<attachments::Reference>,
     pub(super) output_schema: Option<Value>,
 }
@@ -227,7 +119,7 @@ struct Send {
     thread_id: String,
     message: String,
     mode: Option<DeliveryMode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     fresh_context: bool,
     client_request_id: Option<String>,
     output_schema: Option<Value>,
@@ -239,9 +131,9 @@ struct Wait {
     thread_id: String,
     run_id: Option<Uuid>,
     timeout_ms: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     until_delegated_work_settled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     until_output: bool,
 }
 
@@ -250,7 +142,7 @@ struct Wait {
 struct Interrupt {
     thread_id: String,
     run_id: Option<Uuid>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     stop: bool,
     reason: Option<String>,
     client_request_id: Option<String>,
@@ -269,7 +161,14 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
         "ice_thread_update" => update(context, tools::decode(arguments)?),
         "ice_thread_configure" => configure(context, tools::decode(arguments)?),
         "ice_thread_organize" => organize(context, tools::decode(arguments)?),
-        "ice_thread_launch" => launch(context, tools::decode(arguments)?).await,
+        "ice_thread_launch" => {
+            if !arguments["delegatedFrom"].is_null() || !arguments["workflowRun"].is_null() {
+                return Err(Error::denied(
+                    "Only the orchestrator may set delegatedFrom or workflowRun.",
+                ));
+            }
+            launch(context, tools::decode(arguments)?).await
+        }
         "ice_thread_send" => send(context, tools::decode(arguments)?).await,
         "ice_thread_wait" => wait(context, tools::decode(arguments)?).await,
         "ice_thread_interrupt" => interrupt(context, tools::decode(arguments)?),
@@ -420,7 +319,7 @@ fn summary(context: &Context<'_>, thread: &Thread, now: OffsetDateTime) -> Value
     let agent = thread.metadata.created_by_agent;
     let mut result = json!({
         "threadId":thread.id, "projectId":thread.project_id, "title":thread.title, "link":context.link(&thread.id),
-        "createdBy":if agent {"agent"} else {"user"}, "creationSource":if agent {"mcp"} else {"ui"},
+        "createdBy":if agent {"agent"} else {"user"}, "creationSource":if agent {"mcp"} else {"server"},
         "status":status(thread), "latestRunId":thread.local_runs().last().map(|run| run.id),
         "providerInstanceId":thread.model.instance_id, "model":thread.model.model,
         "runtimeMode":permissions(thread), "interactionMode":defaults(thread).interaction_mode, "linkedPullRequest":null,
@@ -494,7 +393,7 @@ fn search(context: &Context<'_>, input: Search) -> Result<Value> {
                 let mut value = json!({"threadId":thread.id,"projectId":thread.project_id,
                 "title":thread.title,"source":kind,"link":context.link(&thread.id)});
                 if let Some(matched) = matched {
-                    value["snippet"] = json!(matched.chars().take(320).collect::<String>());
+                    value["snippet"] = json!(matched.chars().take(240).collect::<String>());
                     value["messageCreatedAt"] = json!(created);
                 }
                 Some(value)
@@ -557,9 +456,6 @@ fn configure(context: &Context<'_>, input: Configure) -> Result<Value> {
     let id = context.thread_id(input.thread_id.as_deref());
     if let Some(model) = input.model_selection {
         let mut options = model.turn_options(None)?;
-        context
-            .service
-            .validate_options(&model.selection, &options)?;
         let (_, sequence) = context.service.edit(|workspace| {
             context.write_thread(workspace, id)?;
             let thread = workspace.thread_mut(id)?;
@@ -568,6 +464,9 @@ fn configure(context: &Context<'_>, input: Configure) -> Result<Value> {
                 .validate_model(&model.selection, Some(&thread.project_id))?;
             options.permissions = Some(permissions(thread));
             options.interaction_mode = defaults(thread).interaction_mode;
+            context
+                .service
+                .validate_options(&model.selection, &options)?;
             thread.select_model(model.selection)?;
             thread.metadata.model_options = Some(options);
             Ok(())
@@ -577,7 +476,7 @@ fn configure(context: &Context<'_>, input: Configure) -> Result<Value> {
     Ok(context.service.read(|workspace| -> io::Result<_> {
         let thread = tools::thread(workspace, id)?;
         Ok(
-            json!({"threadId":id,"modelSelection":model_config(&thread.model, &defaults(thread)),
+            json!({"threadId":id,"modelSelection":ice_code_mcp::delegation::model_config(&context.service.catalog.borrow(),&thread.model, &defaults(thread)),
                   "runtimeMode":permissions(thread),"interactionMode":defaults(thread).interaction_mode}),
         )
     })??)
@@ -832,7 +731,7 @@ pub(super) fn scratch_project_id(context: &Context<'_>) -> String {
 fn launch_result(context: &Context<'_>, thread: &Thread, id: &str) -> Value {
     let run = thread.runs.iter().find(|run| run.message_id == id);
     json!({"threadId":id,"projectId":thread.project_id,"link":context.link(id),
-              "modelSelection":model_config(&thread.model, &defaults(thread)),
+              "modelSelection":ice_code_mcp::delegation::model_config(&context.service.catalog.borrow(), &thread.model, &defaults(thread)),
               "runId":run.map(|run| run.id),"status":run.map(run_status)})
 }
 

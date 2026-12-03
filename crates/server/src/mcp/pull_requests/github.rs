@@ -27,6 +27,30 @@ pub(super) async fn call(context: &Context<'_>, name: &str, args: Value) -> Resu
     let route = format!("/repos/{repo}/pulls/{number}");
     let (pull, _) = forge::request(&client, "GET", &route, None).await?;
     let id = identity(&repo, number);
+    if matches!(name, "ci_logs" | "ci_rerun") {
+        let sha = pull["head"]["sha"]
+            .as_str()
+            .ok_or_else(|| Error::invalid("GitHub omitted the pull request head."))?;
+        let checks = super::ci::call(context, &client, &repo, sha, name, &args).await?;
+        if name == "ci_rerun" && checks.iter().any(|c| c["rerun"] == true) {
+            // The rerun has already been accepted. A watch update must not prompt a retry.
+            if let Err(error) = context.service.edit(|workspace| {
+                let thread = workspace.thread_mut(thread)?;
+                if let Some(link) = thread
+                    .metadata
+                    .pull_requests
+                    .iter_mut()
+                    .find(|link| same(link, &id) && link["watching"] == true)
+                {
+                    link["observed"]["checks"] = json!("pending");
+                }
+                Ok(())
+            }) {
+                eprintln!("Could not update the pull request watch after a CI rerun: {error}");
+            }
+        }
+        return Ok(forge::object_with(id, json!({"checks":checks})));
+    }
     if name == "pull_request_read" {
         sync_link(context, thread, &id, &pull, None)?;
         return read(&client, &repo, number, pull, &args).await;
@@ -38,7 +62,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, args: Value) -> Resu
         "pull_request_update" => update(&client, &repo, number, &route, &pull, &args).await?,
         "pull_request_respond" => return respond(&client, &repo, number, id, &args).await,
         "pull_request_review" => {
-            review(&client, &route, &args).await?;
+            review(&client, &route, &pull, &args).await?;
             return Ok(id);
         }
         "pull_request_merge" => {
@@ -82,20 +106,43 @@ async fn branch_pull(
     let Some(branch) = branch else {
         return Ok(None);
     };
-    let head = head_repo.as_ref().map_or_else(
-        || format!("{}:{branch}", repo.owner),
-        |(repo, branch)| format!("{}:{branch}", repo.owner),
-    );
-    let route = forge::query(
-        &format!("/repos/{repo}/pulls"),
-        &[("state", "open"), ("head", &head), ("per_page", "2")],
-    );
+    let (head_repo, branch) = head_repo.unwrap_or_else(|| (repo.clone(), branch));
+    Ok(open_pull(client, repo, &head_repo, &branch, None)
+        .await?
+        .and_then(|pull| pull["number"].as_u64()))
+}
+
+async fn open_pull(
+    client: &Github,
+    repo: &Repository,
+    head_repo: &Repository,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<Option<Value>> {
+    let head = format!("{}:{branch}", head_repo.owner);
+    let mut query = vec![
+        ("state", "open"),
+        ("head", head.as_str()),
+        ("per_page", "100"),
+    ];
+    if let Some(base) = base {
+        query.push(("base", base));
+    }
+    let route = forge::query(&format!("/repos/{repo}/pulls"), &query);
     let (rows, _) = forge::request(client, "GET", &route, None).await?;
     Ok(rows
         .as_array()
         .into_iter()
         .flatten()
-        .find_map(|pull| pull["number"].as_u64()))
+        .find(|row| {
+            row["head"]["ref"] == branch
+                && row["head"]["repo"]["full_name"]
+                    .as_str()
+                    .and_then(Repository::parse)
+                    .as_ref()
+                    == Some(head_repo)
+        })
+        .cloned())
 }
 
 fn sync_link(
@@ -159,54 +206,82 @@ async fn create(
     context
         .service
         .read(|workspace| context.write_thread(workspace, thread).map(|_| ()))??;
-    if let Some(number) = branch_pull(client, repo, &scope.root).await? {
-        let id = identity(repo, number);
-        let (pull, _) = forge::request(
-            client,
-            "GET",
-            &format!("/repos/{repo}/pulls/{number}"),
-            None,
-        )
-        .await?;
-        sync_link(context, thread, &id, &pull, Some("created"))?;
-        let mut result = forge::object_with(id, json!({"created":false}));
-        super::child_report(context, thread, &mut result)?;
-        return Ok(result);
-    }
-    let base = if let Some(base) = args["base"].as_str() {
-        tools_text(base, "base")?.to_owned()
-    } else {
-        let (info, _) = forge::request(client, "GET", &format!("/repos/{repo}"), None).await?;
-        info["default_branch"]
-            .as_str()
-            .ok_or_else(|| Error::invalid("The repository has no default branch."))?
-            .to_owned()
-    };
+    let labels = names(&args["labels"], "labels")?;
+    let requested = args["head"].as_str().map(str::to_owned);
     let root = scope.root.clone();
-    let (head_repo, published_branch) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-        let branch = repository::current_branch(&root)
-            .ok_or_else(|| io::Error::other("Check out a branch before creating a pull request"))?;
-        let head = repository::current_push_repository(&root)
+    let (branch, head_repo, published) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let branch = requested
+            .or_else(|| repository::current_branch(&root))
+            .ok_or_else(|| io::Error::other("Select a local branch to create a pull request."))?;
+        let reference = format!("refs/heads/{branch}");
+        repository::checked(&root, &["check-ref-format", &reference])?;
+        repository::checked(&root, &["show-ref", "--verify", &reference])?;
+        let (repo, published) = repository::push_repository(&root, &branch)
             .ok_or_else(|| io::Error::other("No GitHub push remote for this branch"))?;
-        repository::push(&root, &branch)?;
-        Ok(head)
+        Ok((branch, repo, published))
     })
     .await
     .map_err(io::Error::other)??;
-    let head = if head_repo == *repo {
-        published_branch
+    let head = format!("{}:{published}", head_repo.owner);
+    let requested_base = args["base"].as_str();
+    let existing = open_pull(client, repo, &head_repo, &published, requested_base).await?;
+    let mut notes = Vec::new();
+    let (created, pull) = if let Some(pull) = existing {
+        (false, pull)
     } else {
-        format!("{}:{published_branch}", head_repo.owner)
+        let base = if let Some(base) = args["base"].as_str() {
+            tools_text(base, "base")?.to_owned()
+        } else {
+            let (info, _) = forge::request(client, "GET", &format!("/repos/{repo}"), None).await?;
+            info["default_branch"]
+                .as_str()
+                .ok_or_else(|| Error::invalid("The repository has no default branch."))?
+                .to_owned()
+        };
+        let root = scope.root.clone();
+        let allow_hooks = context.caller.options.permissions
+            == Some(t3coder_core::orchestration::PermissionMode::FullAccess);
+        tokio::task::spawn_blocking(move || repository::push_branch(&root, &branch, allow_hooks))
+            .await
+            .map_err(io::Error::other)??;
+        if !allow_hooks {
+            notes.push("The branch was pushed with pre-push hooks disabled in this runtime mode.");
+        }
+        let data = json!({
+            "title":title,"body":body,"base":base,"head":if head_repo == *repo { &published } else { &head },
+            "draft":args["draft"].as_bool().unwrap_or_default()
+        });
+        match forge::request(client, "POST", &format!("/repos/{repo}/pulls"), Some(data)).await {
+            Ok((pull, _)) => (true, pull),
+            Err(error) => {
+                match open_pull(client, repo, &head_repo, &published, Some(&base)).await {
+                    Ok(Some(pull)) => (false, pull),
+                    _ => return Err(error),
+                }
+            }
+        }
     };
-    let (pull,_)=forge::request(client,"POST",&format!("/repos/{repo}/pulls"),Some(json!({
-        "title":title,"body":body,"base":base,"head":head,"draft":args["draft"].as_bool().unwrap_or_default()
-    }))).await?;
     let number = pull["number"]
         .as_u64()
         .ok_or_else(|| Error::invalid("GitHub returned no pull request number."))?;
     let id = identity(repo, number);
     sync_link(context, thread, &id, &pull, Some("created"))?;
-    let mut result = forge::object_with(id, json!({"created":true}));
+    let mut result = forge::object_with(id, json!({"created":created,"headBranch":published}));
+    if !labels.is_empty()
+        && forge::request(
+            client,
+            "POST",
+            &format!("/repos/{repo}/issues/{number}/labels"),
+            Some(json!({"labels":labels})),
+        )
+        .await
+        .is_err()
+    {
+        notes.push("The pull request is open, but GitHub did not confirm its labels.");
+    }
+    if !notes.is_empty() {
+        result["note"] = json!(notes.join(" "));
+    }
     super::child_report(context, thread, &mut result)?;
     Ok(result)
 }
@@ -389,7 +464,7 @@ async fn read(
     Ok(result)
 }
 
-async fn checks(client: &Github, repo: &Repository, sha: &str) -> (Vec<Value>, bool) {
+pub(super) async fn checks(client: &Github, repo: &Repository, sha: &str) -> (Vec<Value>, bool) {
     if sha.is_empty() || !sha.bytes().all(|ch| ch.is_ascii_hexdigit()) {
         return (Vec::new(), true);
     }
@@ -597,6 +672,16 @@ async fn update(
     let reviewers = names(&args["requestReviewers"], "requestReviewers")?;
     let add = names(&args["addLabels"], "addLabels")?;
     let remove = names(&args["removeLabels"], "removeLabels")?;
+    if changes.is_empty()
+        && args["ready"].is_null()
+        && reviewers.is_empty()
+        && add.is_empty()
+        && remove.is_empty()
+    {
+        return Err(Error::invalid(
+            "Pass a title, body, state, ready flag, label change, or reviewer.",
+        ));
+    }
     let mut result = pull.clone();
     if !changes.is_empty() {
         result = forge::request(client, "PATCH", route, Some(Value::Object(changes)))
@@ -698,7 +783,13 @@ async fn respond(
             let query = format!(
                 "mutation($id:ID!){{{field}(input:{{threadId:$id}}){{thread{{id isResolved}}}}}}"
             );
-            graphql(client, &query, json!({"id":thread})).await?;
+            graphql(client, &query, json!({"id":thread})).await.map_err(|error| {
+                if body.is_some() {
+                    Error::code("orchestration_error", format!("The reply was posted, but setting resolved failed: {}. Retry without body.", error.into_message()))
+                } else {
+                    error
+                }
+            })?;
         }
     } else {
         if resolved.is_some() {
@@ -720,7 +811,7 @@ async fn respond(
     ))
 }
 
-async fn review(client: &Github, route: &str, args: &Value) -> Result<()> {
+async fn review(client: &Github, route: &str, pull: &Value, args: &Value) -> Result<()> {
     let event = match args["verdict"].as_str() {
         Some("approve") => "APPROVE",
         Some("request-changes") => "REQUEST_CHANGES",
@@ -755,13 +846,18 @@ async fn review(client: &Github, route: &str, args: &Value) -> Result<()> {
         }
     }
     let body = args["body"].as_str().unwrap_or_default();
-    forge::request(
-        client,
-        "POST",
-        &format!("{route}/reviews"),
-        Some(json!({"event":event,"body":body,"comments":comments})),
-    )
-    .await?;
+    let mut payload = json!({"event":event,"body":body,"comments":comments});
+    if let Some(sha) = args["expectedHeadSha"].as_str() {
+        if pull["head"]["sha"] != sha {
+            return Err(Error::invalid("The pull request head moved."));
+        }
+        payload["commit_id"] = json!(sha);
+    } else if event == "APPROVE" {
+        return Err(Error::invalid(
+            "Approving requires expectedHeadSha from pull_request_read.",
+        ));
+    }
+    forge::request(client, "POST", &format!("{route}/reviews"), Some(payload)).await?;
     Ok(())
 }
 
@@ -780,8 +876,8 @@ async fn merge(client: &Github, route: &str, pull: &Value, args: &Value) -> Resu
         ));
     }
     if args["auto"] == true {
-        graphql(client,"mutation($id:ID!,$method:PullRequestMergeMethod!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method}){pullRequest{merged}}}",
-            json!({"id":pull["node_id"],"method":method.to_ascii_uppercase()})).await?;
+        graphql(client,"mutation($id:ID!,$method:PullRequestMergeMethod!,$head:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method,expectedHeadOid:$head}){pullRequest{merged}}}",
+            json!({"id":pull["node_id"],"method":method.to_ascii_uppercase(),"head":head})).await?;
         return Ok(false);
     }
     let (result, _) = forge::request(

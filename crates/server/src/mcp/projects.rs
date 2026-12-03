@@ -19,66 +19,6 @@ use super::{
 };
 use crate::local::{Session, repository};
 
-pub(super) fn definitions() -> Vec<Value> {
-    let field = json!({"type":"string"});
-    let flag = json!({"type":"boolean"});
-    let integer = json!({"type":"integer"});
-    let scripts = json!({"type":"array","items":{"type":"object"}});
-    let model = json!({"type":["object","null"],"properties":{"instanceId":field,"model":field,
-        "options":{"type":"array","items":{"type":"object","properties":{"id":field,"value":{}},"required":["id","value"]}}},
-        "required":["instanceId","model"]});
-    let folders = json!({"type":"array","maxItems":128,"items":{"type":"object","properties":{"path":field,"name":field},"required":["path","name"]}});
-    let def = tools::definition;
-    vec![
-        def(
-            "ice_project_list",
-            "List registered projects. Pages can shift.",
-            json!({"cursor":integer,"limit":integer}),
-            &[],
-            true,
-        ),
-        def(
-            "ice_project_read",
-            "Read one project's workspace and saved scripts.",
-            json!({"projectId":field}),
-            &["projectId"],
-            true,
-        ),
-        def(
-            "ice_project_create",
-            "Register a folder, or create a new local Git project from a title.",
-            json!({"title":field,"workspaceRoot":field,"createWorkspaceRootIfMissing":flag,
-                   "defaultModelSelection":{"type":"null"},"scripts":scripts,"trackedFolders":folders}),
-            &["title"],
-            false,
-        ),
-        def(
-            "ice_project_update",
-            "Update a project's title, workspace, default model or scripts.",
-            json!({"projectId":field,"title":field,"workspaceRoot":field,
-                   "defaultModelSelection":model,"scripts":scripts,"trackedFolders":folders,
-                   "defaultThreadEnvMode":{"enum":["local","worktree",null]},"projectIcon":{"type":["object","null"]},
-                   "faviconPath":{"type":["string","null"]},"pinned":flag,"archived":flag,"autoPull":flag}),
-            &["projectId"],
-            false,
-        ),
-        def(
-            "ice_project_delete",
-            "Delete the project record. Nonempty projects need force. Files stay on disk.",
-            json!({"projectId":field,"force":flag}),
-            &["projectId"],
-            false,
-        ),
-        def(
-            "ice_project_clone",
-            "Clone a Git URL into a new or empty destination. Register it with ice_project_create.",
-            json!({"remoteUrl":field,"destinationPath":field,"provider":field,"repository":field,"protocol":{"enum":["auto","ssh","https"]}}),
-            &["destinationPath"],
-            false,
-        ),
-    ]
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct List {
@@ -107,7 +47,7 @@ struct Create {
 struct TrackedFolder {
     path: PathBuf,
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     discovered: bool,
 }
 
@@ -151,7 +91,7 @@ struct Update {
 #[serde(rename_all = "camelCase")]
 struct Delete {
     project_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     force: bool,
 }
 
@@ -305,9 +245,15 @@ async fn create(context: &Context<'_>, input: Create) -> Result<Value> {
         ));
     }
     let Some(root) = input.workspace_root else {
-        if input.scripts.is_some()
+        if input
+            .scripts
+            .as_ref()
+            .is_some_and(|items| !items.is_empty())
             || input.create_workspace_root_if_missing.is_some()
-            || input.tracked_folders.is_some()
+            || input
+                .tracked_folders
+                .as_ref()
+                .is_some_and(|items| !items.is_empty())
         {
             return Err(Error::invalid(
                 "A new Git project from a title accepts only title.",

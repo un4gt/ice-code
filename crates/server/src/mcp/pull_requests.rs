@@ -10,147 +10,10 @@ use super::{
 };
 use crate::local::pull_request::{Repository, github::Github};
 
+mod ci;
 mod github;
 mod guides;
 pub(crate) use guides::guide_for_client;
-
-pub(super) fn definitions() -> Vec<Value> {
-    let string = json!({"type":"string"});
-    let flag = json!({"type":"boolean"});
-    let number = json!({"type":"integer","minimum":1});
-    let target =
-        json!({"threadId":string,"url":string,"repository":string,"number":number,"host":string});
-    let own = json!({"repository":string,"number":number});
-    let words = json!({"type":"array","items":string});
-    let states = json!({"type":"array","items":{"enum":["open","closed","merged"]}});
-    let def = tools::definition;
-    let mut definitions = vec![
-        def(
-            "link_pull_request",
-            "Link a pull request to a thread.",
-            target.clone(),
-            &[],
-            false,
-        ),
-        def(
-            "link_pull_requests",
-            "Link several pull request URLs to a thread.",
-            json!({"threadId":string,"urls":words}),
-            &["urls"],
-            false,
-        ),
-        def(
-            "unlink_pull_request",
-            "Remove a pull request link from a thread.",
-            target.clone(),
-            &[],
-            false,
-        ),
-        def(
-            "unlink_pull_requests",
-            "Remove links whose last known state matches.",
-            json!({"threadId":string,"states":states}),
-            &["states"],
-            false,
-        ),
-        def(
-            "list_thread_pull_requests",
-            "List a thread's linked pull requests and stack order.",
-            json!({"threadId":string,"states":states,"cursor":string}),
-            &[],
-            true,
-        ),
-        def(
-            "watch_pull_request",
-            "Watch a pull request for changes and wake the calling thread.",
-            forge::object_with(
-                target.clone(),
-                json!({"until":{"enum":["checks","merged"]}}),
-            ),
-            &[],
-            false,
-        ),
-        def(
-            "unwatch_pull_request",
-            "Stop watching a pull request and keep it linked.",
-            target,
-            &[],
-            false,
-        ),
-        def(
-            "pull_request_read",
-            "Read a pull request's state, checks and requested detail.",
-            forge::object_with(
-                own.clone(),
-                json!({"include":{"type":"array","items":{"enum":["body","checks","threads","comments","diff"]}},
-                "includeResolved":flag,"cursor":string}),
-            ),
-            &[],
-            true,
-        ),
-        def(
-            "pull_request_list",
-            "List pull requests in this thread's repository.",
-            json!({"state":{"enum":["open","closed","merged","all"]},"involvement":{"enum":["all","reviewing","authored"]},
-                "query":string,"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":string}),
-            &[],
-            true,
-        ),
-        def(
-            "pull_request_create",
-            "Publish this thread's branch, open its pull request, and link it.",
-            json!({"title":string,"body":string,"base":string,"draft":flag,"private":flag}),
-            &["title", "body"],
-            false,
-        ),
-        def(
-            "pull_request_update",
-            "Update a pull request's metadata, labels or reviewers.",
-            forge::object_with(
-                own.clone(),
-                json!({"title":string,"body":string,"ready":flag,
-                "state":{"enum":["open","closed"]},"addLabels":words,"removeLabels":words,"requestReviewers":words}),
-            ),
-            &[],
-            false,
-        ),
-        def(
-            "pull_request_respond",
-            "Reply to a review thread, resolve it, or comment on a pull request.",
-            forge::object_with(
-                own.clone(),
-                json!({"reviewThreadId":string,"body":string,"resolved":flag}),
-            ),
-            &[],
-            false,
-        ),
-        def(
-            "pull_request_review",
-            "Submit a review with optional line comments.",
-            forge::object_with(
-                own.clone(),
-                json!({"verdict":{"enum":["approve","request-changes","comment"]},"body":string,
-                "comments":{"type":"array","maxItems":50,"items":{"type":"object","properties":{
-                    "path":string,"line":number,"startLine":number,"side":{"enum":["old","new"]},"body":string},
-                    "required":["path","line","body"]}}}),
-            ),
-            &["verdict"],
-            false,
-        ),
-        def(
-            "pull_request_merge",
-            "Merge a pull request with the specified head SHA as a precondition.",
-            forge::object_with(
-                own,
-                json!({"expectedHeadSha":string,"method":{"enum":["merge","squash","rebase","fast-forward"]},"auto":flag,"stack":flag}),
-            ),
-            &["expectedHeadSha"],
-            false,
-        ),
-    ];
-    definitions.extend(guides::definitions());
-    definitions
-}
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,7 +37,7 @@ struct Links {
 }
 
 pub(super) fn forge_only(name: &str) -> bool {
-    name.starts_with("pull_request_")
+    name.starts_with("pull_request_") || matches!(name, "ci_logs" | "ci_rerun")
 }
 
 pub(super) async fn call(context: &Context<'_>, name: &str, args: Value) -> Result<Value> {

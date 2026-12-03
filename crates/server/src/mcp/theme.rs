@@ -11,29 +11,6 @@ use super::tools::{self, Context, Error, Result};
 
 const GUIDE: &str = "Set a theme's appearance to light or dark. Use canvas and accent for base colors. +    Palette overrides belong in colors or variants.light and variants.dark. Common roles are canvas, chrome, surface, +    surfaceRaised, text, textMuted, border, input, accent, accentForeground, focus, sidebar, sidebarForeground, +    sidebarBorder, sidebarRowSelected, error, codeBackground, terminalBackground and terminalForeground. +    Web styles may use css. Existing styles can be restored by selecting t3-code.";
 
-pub(super) fn definitions() -> Vec<Value> {
-    let field = json!({"type":"string"});
-    vec![
-        tools::local_definition(
-            "ice_theme_read",
-            "Read built-in and published themes and the current selection.",
-            json!({"themeId":field}),
-            &[],
-            true,
-        ),
-        tools::local_definition(
-            "ice_theme_set",
-            "Publish or select an environment theme, or change light/dark appearance.",
-            json!({"themeId":field,"appearance":{"enum":["light","dark","system"]},"theme":{"type":"object",
-                "properties":{"version":{"const":1},"name":field,"appearance":{"enum":["light","dark"]},"canvas":field,
-                    "accent":field,"colors":{"type":"object"},"variants":{"type":"object"},"css":field},
-                "required":["name","appearance"]}}),
-            &[],
-            false,
-        ),
-    ]
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Input {

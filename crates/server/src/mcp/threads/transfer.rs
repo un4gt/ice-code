@@ -6,19 +6,6 @@ use uuid::Uuid;
 use super::{Context, Error, Result, io, tools};
 use crate::orchestration::transfer::{portable_context, stable_runs};
 
-pub(super) fn definition() -> Value {
-    tools::definition(
-        "ice_thread_transfer",
-        "Fork a thread's context, merge it back into a related thread, or read its context transfers.",
-        json!({"action":{"enum":["fork","merge_back","status"]},"threadId":{"type":"string"},
-            "sourcePoint":{"type":"object","properties":{"type":{"enum":["latest_stable","run","checkpoint"]},
-                "runId":{"type":"string"},"checkpointId":{"type":"string"}},"required":["type"]},
-            "targetThreadId":{"type":"string"},"title":{"type":"string"}}),
-        &["action"],
-        false,
-    )
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Input {

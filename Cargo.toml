@@ -5,6 +5,7 @@ members = [
     "crates/core",
     "crates/desktop",
     "crates/server",
+    "crates/mcp",
 ]
 
 [workspace.package]

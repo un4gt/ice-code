@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 pub struct ModelConfig {
     #[serde(flatten)]
     pub selection: ModelSelection,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "model_options")]
     options: Vec<ModelOption>,
 }
 
@@ -25,6 +25,25 @@ pub struct ModelConfig {
 struct ModelOption {
     id: String,
     value: Value,
+}
+
+fn model_options<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ModelOption>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Options {
+        List(Vec<ModelOption>),
+        Map(BTreeMap<String, Value>),
+    }
+    Ok(match Option::<Options>::deserialize(deserializer)? {
+        Some(Options::List(list)) => list,
+        Some(Options::Map(map)) => map
+            .into_iter()
+            .map(|(id, value)| ModelOption { id, value })
+            .collect(),
+        None => Vec::new(),
+    })
 }
 
 impl ModelConfig {
@@ -54,7 +73,7 @@ impl ModelConfig {
         };
         for option in &self.options {
             match (option.id.as_str(), &option.value) {
-                ("reasoningEffort" | "effort", Value::String(effort)) => {
+                ("reasoningEffort" | "effort" | "thinking", Value::String(effort)) => {
                     result.reasoning_effort = Some(effort.clone())
                 }
                 ("serviceTier", Value::String(tier))

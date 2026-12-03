@@ -38,41 +38,6 @@ struct Pending {
     data: Option<StagedAttachments>,
 }
 
-pub(super) fn definitions() -> Vec<Value> {
-    let field = json!({"type":"string"});
-    vec![
-        tools::local_definition(
-            "ice_attachment_prepare_upload",
-            "Issue an upload URL. POST the exact bytes there, then send the attachment.",
-            json!({"upload":{"type":"object","properties":{"name":field,"type":{"enum":["file","image"]},
-                "mimeType":field,"sizeBytes":{"type":"integer","minimum":1}}, "required":["name","mimeType","sizeBytes"]}}),
-            &["upload"],
-            false,
-        ),
-        tools::local_definition(
-            "ice_attachment_discard",
-            "Discard a pending attachment upload.",
-            json!({"attachmentId":field}),
-            &["attachmentId"],
-            false,
-        ),
-        tools::local_definition(
-            "ice_thread_send_attachments",
-            "Send 1–8 uploaded attachments as a new message to a thread.",
-            json!({"threadId":field,"message":field,"attachments":schema(1)}),
-            &["attachments"],
-            false,
-        ),
-    ]
-}
-
-pub(super) fn schema(minimum: usize) -> Value {
-    json!({"type":"array","minItems":minimum,"maxItems":MAX_ATTACHMENTS,"items":{
-        "type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},
-            "type":{"enum":["image","file"]},"mimeType":{"type":"string"},"sizeBytes":{"type":"integer","minimum":1}},
-        "required":["id","type","name","mimeType","sizeBytes"]}})
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Upload {

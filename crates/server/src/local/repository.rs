@@ -432,21 +432,35 @@ fn git_path(bytes: &[u8]) -> io::Result<&Path> {
 }
 
 pub(crate) fn push(path: &Path, branch: &str) -> io::Result<()> {
+    push_branch(path, branch, true)
+}
+
+pub(crate) fn push_branch(path: &Path, branch: &str, allow_hooks: bool) -> io::Result<()> {
     let (remote, target, tracked) = push_destination(path, branch)?;
     let refspec = format!("refs/heads/{branch}:{target}");
-    if tracked {
-        checked(path, &["push", "--", &remote, &refspec])?;
-    } else {
-        checked(path, &["push", "--set-upstream", "--", &remote, &refspec])?;
+    let mut args = vec!["push"];
+    if !allow_hooks {
+        args.push("--no-verify");
     }
+    if !tracked {
+        args.push("--set-upstream");
+    }
+    args.extend(["--", &remote, &refspec]);
+    checked(path, &args)?;
     Ok(())
 }
 
 pub(crate) fn current_push_repository(
     path: &Path,
 ) -> Option<(super::pull_request::Repository, String)> {
-    let branch = current_branch(path)?;
-    let (remote, target, _) = push_destination(path, &branch).ok()?;
+    push_repository(path, &current_branch(path)?)
+}
+
+pub(crate) fn push_repository(
+    path: &Path,
+    branch: &str,
+) -> Option<(super::pull_request::Repository, String)> {
+    let (remote, target, _) = push_destination(path, branch).ok()?;
     let urls = value(path, &["remote", "get-url", "--push", "--all", &remote])
         .ok()
         .flatten()?;

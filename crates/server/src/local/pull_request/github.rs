@@ -33,7 +33,7 @@ impl Github {
         Self::build(API_URL, token)
     }
 
-    fn build(base: &str, token: Option<String>) -> Result<Self, Error> {
+    pub(crate) fn build(base: &str, token: Option<String>) -> Result<Self, Error> {
         if token
             .as_ref()
             .is_some_and(|value| !value.bytes().all(|byte| byte.is_ascii_graphic()))
@@ -347,7 +347,7 @@ impl Github {
                     })
                 })
             });
-            let value = if code == 204 {
+            let value = if code == 204 || number("content-length") == Some(0) {
                 serde_json::from_value(Value::Null).map_err(|_| Error::InvalidResponse)?
             } else {
                 T::from_response(response)

@@ -4,29 +4,6 @@ use t3coder_core::environment::{BackgroundActivity, Preferences, WritingStyleMod
 
 use super::tools::{self, Context, Result};
 
-pub(super) fn definitions() -> Vec<Value> {
-    vec![
-        tools::definition(
-            "ice_environment_read",
-            "Read the environment's identity and preferences.",
-            json!({}),
-            &[],
-            true,
-        ),
-        tools::definition(
-            "ice_environment_preferences_update",
-            "Update environment-wide preferences. Omitted fields are unchanged.",
-            json!({"defaultThreadEnvMode":{"enum":["local","worktree",null]},
-                "newWorktreesStartFromOrigin":{"type":"boolean"},"enableProviderUpdateChecks":{"type":"boolean"},
-                "backgroundActivity":{"type":"object","properties":{"profile":{"enum":["balanced","performance","battery-saver"]}},"required":["profile"]},
-                "sourceControlWritingStyle":{"type":"object","properties":{"mode":{"enum":["repo_conventions","conventional_commits","custom"]},
-                    "customInstructions":{"type":"string"},"followChangeRequestTemplates":{"type":"boolean"}}}}),
-            &[],
-            false,
-        ),
-    ]
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Patch {

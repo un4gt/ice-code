@@ -11,6 +11,7 @@ name = "ice-server"
 path = "src/main.rs"
 
 [dependencies]
+ice-code-mcp = { path = "../mcp" }
 actix-files = "0.7.5"
 actix-web.workspace = true
 actix-ws = "0.4.1"

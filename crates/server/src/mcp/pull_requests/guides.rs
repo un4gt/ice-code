@@ -8,28 +8,6 @@ use crate::{
     orchestration::review_guides::{self, Request},
 };
 
-pub(super) fn definitions() -> [Value; 2] {
-    let target = json!({"url":{"type":"string"},"repository":{"type":"string"},
-        "host":{"type":"string"},"number":{"type":"integer","minimum":1}});
-    [
-        tools::definition(
-            "write_pull_request_guides",
-            "Start review guides for 1–20 pull requests in temporary checkouts. Reuses a running guide for the same head. Read it with read_pull_request_guide. Requires review guides to be enabled in Settings.",
-            json!({"pullRequests":{"type":"array","minItems":1,"maxItems":20,
-                "items":{"type":"object","properties":target}}}),
-            &["pullRequests"],
-            false,
-        ),
-        tools::definition(
-            "read_pull_request_guide",
-            "Read a pull request's stored guide, its current head, and the generation status.",
-            target,
-            &[],
-            true,
-        ),
-    ]
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Batch {

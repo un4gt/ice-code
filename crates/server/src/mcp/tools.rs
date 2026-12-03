@@ -18,60 +18,7 @@ pub(super) const INSTRUCTIONS: &str = "Use Ice Code tools for registered project
     retrying a mutation. Use the link returned by a tool when referring to a thread. \
     A delegated child receives only the task and the role you pass it. When a tool returns next, follow its guidance.";
 
-pub(super) struct Error {
-    code: &'static str,
-    message: String,
-}
-
-pub(super) type Result<T> = std::result::Result<T, Error>;
-
-impl Error {
-    pub(super) fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            code: "invalid_request",
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn denied(message: impl Into<String>) -> Self {
-        Self {
-            code: "capability_denied",
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn code(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(super) fn json(self) -> Value {
-        json!({ "_tag": "OrchestratorMcpFailure", "code": self.code, "message": self.message })
-    }
-
-    pub(super) fn into_message(self) -> String {
-        self.message
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(error: io::Error) -> Self {
-        let code = match error.kind() {
-            io::ErrorKind::InvalidInput
-            | io::ErrorKind::NotFound
-            | io::ErrorKind::AlreadyExists
-            | io::ErrorKind::WouldBlock => "invalid_request",
-            io::ErrorKind::PermissionDenied => "capability_denied",
-            _ => "orchestration_error",
-        };
-        Self {
-            code,
-            message: error.to_string(),
-        }
-    }
-}
+pub(super) use ice_code_mcp::{Error, Result};
 
 pub(super) struct Context<'a> {
     pub(super) service: &'a Arc<Orchestration>,
@@ -159,14 +106,7 @@ impl Context<'_> {
     }
 }
 
-pub(super) fn runtime_rank(mode: PermissionMode) -> u8 {
-    match mode {
-        PermissionMode::Supervised => 0,
-        PermissionMode::AutoAcceptEdits => 1,
-        PermissionMode::Auto => 2,
-        PermissionMode::FullAccess => 3,
-    }
-}
+pub(super) use ice_code_mcp::delegation::runtime_rank;
 
 pub(super) fn thread<'a>(workspace: &'a Workspace, id: &str) -> io::Result<&'a Thread> {
     workspace
@@ -178,6 +118,18 @@ pub(super) fn thread<'a>(workspace: &'a Workspace, id: &str) -> io::Result<&'a T
 
 pub(super) fn decode<T: DeserializeOwned>(arguments: Value) -> Result<T> {
     serde_json::from_value(arguments).map_err(|error| Error::invalid(error.to_string()))
+}
+
+pub(super) fn default_on_null<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn hidden_from_child(name: &str) -> bool {
+    matches!(name, "watch_pull_request" | "unwatch_pull_request")
 }
 
 pub(super) fn text<'a>(value: &'a str, name: &str, max: usize) -> Result<&'a str> {
@@ -198,71 +150,33 @@ pub(super) fn page_limit(limit: Option<usize>, default: usize, max: usize) -> Re
     Ok(limit.min(max))
 }
 
-pub(super) fn definition(
-    name: &str,
-    description: &str,
-    mut fields: Value,
-    required: &[&str],
-    read_only: bool,
-) -> Value {
-    fields["environmentId"] =
-        json!({ "type": "string", "description": "Omit for this environment." });
-    local_definition(name, description, fields, required, read_only)
-}
-
-pub(super) fn local_definition(
-    name: &str,
-    description: &str,
-    fields: Value,
-    required: &[&str],
-    read_only: bool,
-) -> Value {
-    json!({
-        "name": name, "description": description,
-        "inputSchema": { "type": "object", "properties": fields, "required": required },
-        "annotations": { "readOnlyHint": read_only, "destructiveHint": !read_only },
-    })
-}
-
-pub(super) fn list() -> Vec<Value> {
-    let mut tools = projects::definitions();
-    tools.extend(threads::definitions());
-    tools.extend(orchestrator::definitions());
-    tools.extend(environment::definitions());
-    tools.extend(worktrees::definitions());
-    tools.extend(attachments::definitions());
-    tools.extend(scheduled::definitions());
-    tools.extend(issues::definitions());
-    tools.extend(pull_requests::definitions());
-    tools.extend(theme::definitions());
-    tools.push(secrets::definition());
-    tools.push(local_definition(
-        "send_to_user",
-        "Show the user a Markdown message verbatim in this thread before your turn ends.",
-        json!({"message":{"type":"string","minLength":1,"maxLength":4000}}),
-        &["message"],
-        true,
-    ));
-    tools
-}
-
 #[derive(Deserialize)]
 struct Search {
     query: String,
 }
 
-pub(super) async fn listed(service: &Arc<Orchestration>, caller: &Caller) -> Vec<Value> {
+pub(super) async fn available(
+    service: &Arc<Orchestration>,
+    caller: &Caller,
+) -> Vec<&'static rmcp::model::Tool> {
     let context = Context {
         service,
         caller,
         origin: "",
     };
+    let Ok(Ok(child)) = service.read(|workspace| {
+        context
+            .active_caller(workspace)
+            .map(|t| t.metadata.delegated_task.is_some())
+    }) else {
+        return Vec::new();
+    };
     let forge = forge::project(&context, None, None)
         .await
         .is_ok_and(|scope| !scope.repos.is_empty());
-    list()
-        .into_iter()
-        .filter(|tool| forge || !tool["name"].as_str().is_some_and(pull_requests::forge_only))
+    ice_code_mcp::tools()
+        .filter(|tool| !child || !hidden_from_child(&tool.name))
+        .filter(|tool| forge || !pull_requests::forge_only(&tool.name))
         .collect()
 }
 
@@ -270,6 +184,7 @@ pub(super) async fn search(
     service: &Arc<Orchestration>,
     caller: &Caller,
     arguments: Value,
+    mode: ice_code_mcp::Exposure,
 ) -> Result<Vec<Value>> {
     let context = Context {
         service,
@@ -277,50 +192,11 @@ pub(super) async fn search(
         origin: "",
     };
     service.read(|workspace| context.active_caller(workspace).map(|_| ()))??;
+    ice_code_mcp::validate_arguments("tool_search", &arguments)
+        .map_err(|error| Error::invalid(error.message.to_string()))?;
     let input: Search = decode(arguments)?;
-    let query = text(&input.query, "query", 200)?.to_ascii_lowercase();
-    let terms = query
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>();
-    let mut matches = listed(service, caller)
-        .await
-        .into_iter()
-        .filter_map(|tool| {
-            let name = tool["name"].as_str().expect("registered tool name");
-            let description = tool["description"]
-                .as_str()
-                .expect("registered description");
-            let lower = description.to_ascii_lowercase();
-            let score: u32 = terms
-                .iter()
-                .map(|term| {
-                    if *term == name {
-                        100
-                    } else if name.contains(term) {
-                        3
-                    } else if lower.contains(term) {
-                        1
-                    } else {
-                        0
-                    }
-                })
-                .sum();
-            (score > 0).then(|| (score, json!({"name": name,"description":description})))
-        })
-        .collect::<Vec<_>>();
-    matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    Ok(matches.into_iter().take(10).map(|(_, tool)| tool).collect())
-}
-
-pub(super) fn search_definition() -> Value {
-    local_definition(
-        "tool_search",
-        "Find Ice Code tools by name or purpose and add the matches to this session's tool list.",
-        json!({"query":{"type":"string"}}),
-        &["query"],
-        true,
-    )
+    let query = text(&input.query, "query", 500)?;
+    Ok(mode.search(&available(service, caller).await, query, true))
 }
 
 #[derive(Deserialize)]
@@ -361,10 +237,26 @@ pub(super) async fn call(
         caller,
         origin,
     };
-    service.read(|workspace| context.active_caller(workspace).map(|_| ()))??;
-    if !arguments.is_object() {
-        return Err(Error::invalid("Tool arguments must be an object"));
+    let child = service.read(|workspace| {
+        context
+            .active_caller(workspace)
+            .map(|t| t.metadata.delegated_task.is_some())
+    })??;
+    if child && hidden_from_child(name) {
+        return Err(Error::denied(
+            "Watch pull requests from a top-level thread.",
+        ));
     }
+    let local = ice_code_mcp::ice_name(name);
+    let name = local.as_ref();
+    if name == "ice_workflow_stop" {
+        return Err(Error::denied(
+            "Workflow control is unavailable in this environment.",
+        ));
+    }
+    let reference = ice_code_mcp::reference_name(name);
+    ice_code_mcp::validate_arguments(&reference, &arguments)
+        .map_err(|error| Error::invalid(error.message.to_string()))?;
     if let Some(environment) = arguments
         .get("environmentId")
         .filter(|value| !value.is_null())
@@ -381,8 +273,7 @@ pub(super) async fn call(
         | "delegate_task"
         | "task_status"
         | "task_cancel"
-        | "create_threads"
-        | "ice_workflow_stop" => orchestrator::call(&context, name, arguments).await,
+        | "create_threads" => orchestrator::call(&context, name, arguments).await,
         "send_to_user" => send_to_user(&context, decode(arguments)?),
         "request_secret" => secrets::call(&context, arguments).await,
         "ice_environment_read" | "ice_environment_preferences_update" => {
@@ -418,6 +309,8 @@ pub(super) async fn call(
         | "pull_request_update"
         | "pull_request_respond"
         | "pull_request_review"
+        | "ci_logs"
+        | "ci_rerun"
         | "pull_request_merge" => pull_requests::call(&context, name, arguments).await,
         name if name.starts_with("ice_project_") => projects::call(&context, name, arguments).await,
         _ => threads::call(&context, name, arguments).await,

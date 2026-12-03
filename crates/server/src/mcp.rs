@@ -8,6 +8,7 @@ use std::{
 };
 
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, dev::ServerHandle, http::header, web};
+use ice_code_mcp::{DEFINITIONS, Exposure, ice_definition};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3coder_core::orchestration::TurnOptions;
@@ -221,10 +222,13 @@ async fn post(request: HttpRequest, body: web::Bytes, state: web::Data<Endpoint>
     else {
         return HttpResponse::Unauthorized().finish();
     };
-    let deferred = headers
-        .get(DEFERRED_HEADER)
-        .or_else(|| headers.get("t3-tool-exposure"))
-        .is_some_and(|value| value == "deferred");
+    let mode = Exposure::from_header(
+        headers
+            .get(DEFERRED_HEADER)
+            .or_else(|| headers.get("t3-tool-exposure"))
+            .and_then(|value| value.to_str().ok()),
+    );
+    let deferred = mode != Exposure::Direct;
     let can_stream = headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
@@ -267,18 +271,19 @@ async fn post(request: HttpRequest, body: web::Bytes, state: web::Data<Endpoint>
         }
         "ping" => json!({}),
         "tools/list" => {
-            let mut definitions = tools::listed(&service, &caller).await;
+            let available = tools::available(&service, &caller).await;
+            let loaded = state.loaded_tools.lock().ok();
+            let loaded = loaded.as_ref().and_then(|sessions| sessions.get(&token));
+            let mut definitions: Vec<_> = available
+                .into_iter()
+                .filter(|tool| mode.lists(&ice_code_mcp::ice_name(&tool.name), loaded))
+                .map(ice_definition)
+                .collect();
             if deferred {
-                let loaded = state.loaded_tools.lock().ok();
-                let loaded = loaded.as_ref().and_then(|sessions| sessions.get(&token));
-                definitions.retain(|tool| {
-                    let name = tool["name"].as_str().expect("registered tool name");
-                    matches!(
-                        name,
-                        "orchestrator_capabilities" | "delegate_task" | "task_status"
-                    ) || loaded.is_some_and(|names| names.contains(name))
-                });
-                definitions.push(tools::search_definition());
+                definitions.push(ice_definition(&DEFINITIONS["tool_search"]));
+            }
+            if mode == Exposure::Proxy {
+                definitions.push(ice_definition(&DEFINITIONS["tool_call"]));
             }
             json!({ "tools": definitions })
         }
@@ -291,11 +296,13 @@ async fn post(request: HttpRequest, body: web::Bytes, state: web::Data<Endpoint>
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let outcome = if name == "tool_search" {
-                tools::search(&service, &caller, arguments)
+            let outcome = if name == "tool_search" && deferred {
+                tools::search(&service, &caller, arguments, mode)
                     .await
                     .map(|results| {
-                        if let Ok(mut loaded) = state.loaded_tools.lock() {
+                        if mode == Exposure::Deferred
+                            && let Ok(mut loaded) = state.loaded_tools.lock()
+                        {
                             let loaded = loaded.entry(token).or_default();
                             let count = loaded.len();
                             loaded.extend(
@@ -309,7 +316,21 @@ async fn post(request: HttpRequest, body: web::Bytes, state: web::Data<Endpoint>
                     })
             } else {
                 let origin = format!("http://{}", state.address);
-                tools::call(&service, &caller, &origin, name, arguments).await
+                if name == "tool_call" && mode == Exposure::Proxy {
+                    match ice_code_mcp::validate_arguments(name, &arguments) {
+                        Ok(()) => {
+                            let target = arguments["name"].as_str().unwrap_or_default();
+                            let args = arguments
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            tools::call(&service, &caller, &origin, target, args).await
+                        }
+                        Err(error) => Err(tools::Error::invalid(error.message)),
+                    }
+                } else {
+                    tools::call(&service, &caller, &origin, name, arguments).await
+                }
             };
             #[cfg(test)]
             state

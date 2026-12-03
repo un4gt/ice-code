@@ -13,25 +13,6 @@ use super::{
     tools::{self, Context, Error, Result},
 };
 
-pub(super) fn definition() -> Value {
-    tools::local_definition(
-        "request_secret",
-        "Open a private card for user secrets. Returns a one-use secretRef by default. Use delivery file for shell use and read the returned file only inside the command. Each field is a single input. Pass an HTTP(S) setup page in url. Use value only for a secret already pasted by the user in this thread.",
-        json!({
-            "label":{"type":"string"},"reason":{"type":"string"},"url":{"type":"string"},
-            "placeholder":{"type":"string"},"delivery":{"enum":["secretRef","file"]},
-            "fields":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
-                "name":{"type":"string"},"label":{"type":"string"},"placeholder":{"type":"string"},
-                "secret":{"type":"boolean"}
-            },"required":["name","label"]}},
-            "value":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1000,"maximum":3600000},
-            "clientRequestId":{"type":"string"}
-        }),
-        &["label", "reason"],
-        false,
-    )
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Input {

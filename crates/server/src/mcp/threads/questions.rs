@@ -4,17 +4,6 @@ use uuid::Uuid;
 
 use super::{Context, Error, Result, io, tools};
 
-pub(super) fn definition() -> Value {
-    tools::definition(
-        "ice_pending_request",
-        "List, read, or answer pending user questions in a thread. Omit threadId for this thread.",
-        json!({"action":{"enum":["list","read","respond"]},"threadId":{"type":"string"},
-            "requestId":{"type":"string"},"answers":{"type":"object"}}),
-        &["action"],
-        false,
-    )
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Input {

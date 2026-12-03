@@ -11,47 +11,6 @@ use super::{
 };
 use crate::orchestration::{SecretStore, update_schedule_deadline};
 
-pub(super) fn definitions() -> Vec<Value> {
-    let field = json!({"type":"string"});
-    let flag = json!({"type":"boolean"});
-    vec![
-        tools::definition(
-            "schedule_task",
-            "Create or update a scheduled prompt. Triggers include interval, fixed_time, once, and webhook.",
-            json!({"projectId":field,"scheduledTaskId":field,"prompt":field,"title":field,"enabled":flag,
-                "bindToCurrentThread":flag,"freshSession":flag,"clientRequestId":field,
-                "schedule":{"type":"object","properties":{"type":{"enum":["interval","fixed_time","once","webhook"]},
-                    "everyMs":{"type":"integer","minimum":60000},"timeOfDay":field,"weekdays":{"type":"array","items":{"type":"integer","minimum":0,"maximum":6}},
-                    "runAt":field,"signature":{"type":["object","null"],"properties":{
-                        "header":field,"encoding":{"enum":["hex","base64"]},"prefix":field,"secretRef":field,"secret":field
-                    },"required":["header","encoding","prefix"]}},"required":["type"]}}),
-            &[],
-            false,
-        ),
-        tools::definition(
-            "list_scheduled_tasks",
-            "Read scheduled tasks for the project.",
-            json!({"projectId":field,"scheduledTaskId":field}),
-            &[],
-            true,
-        ),
-        tools::definition(
-            "delete_scheduled_task",
-            "Delete a scheduled task.",
-            json!({"scheduledTaskId":field}),
-            &["scheduledTaskId"],
-            false,
-        ),
-        tools::definition(
-            "run_scheduled_task_now",
-            "Run a saved scheduled task now.",
-            json!({"taskId":field}),
-            &["taskId"],
-            false,
-        ),
-    ]
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Save {
