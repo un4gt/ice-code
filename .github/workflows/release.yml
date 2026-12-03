@@ -127,7 +127,7 @@ jobs:
         run: python scripts/ci/desktop_archives.py upload "$TARGET"
       - name: Fetch verified hash-aware updater built by Release
         run: |
-          curl --fail --location --retry 3 -o updater "https://github.com/un4gt/ice-code/releases/download/nightly-0df256b01117/t3coder-$TARGET-update"
+          curl --fail --location --retry 3 -o updater "https://github.com/un4gt/ice-code/releases/download/nightly-0df256b01117/ice-code-desktop-$TARGET-update"
           case "$TARGET" in
             x86_64-pc-windows-msvc) digest=334c2f57309653df8fb0d8347fd4234389e14be7516ca071547302c44112eb5e ;;
             x86_64-unknown-linux-gnu) digest=916eac36998692fcf25d3e72d48a7ebe0f64b22372f4f1ad5cc3bd754572e340 ;;

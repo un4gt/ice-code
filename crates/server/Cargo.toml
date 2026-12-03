@@ -1,7 +1,10 @@
 [package]
-name = "t3coder-server"
+name = "ice-code-server"
 version.workspace = true
 edition.workspace = true
+
+[lib]
+name = "t3coder_server"
 
 [[bin]]
 name = "ice-server"

@@ -65,7 +65,7 @@ def smoke(exe, args, directory, version):
 
 
 def verify(artifacts, target, version):
-    for package, binary, args in (("t3coder", "ice", ["serve"]), ("t3coder-server", "ice-server", [])):
+    for package, binary, args in (("ice-code-cli", "ice", ["serve"]), ("ice-code-server", "ice-server", [])):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
             if "windows" in target:

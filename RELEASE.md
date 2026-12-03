@@ -15,12 +15,14 @@ GitHub Actions 为 Windows x64（MSVC）和 Linux x86-64（Ubuntu 24.04 构建�
 
 | 程序 | Windows | Linux | 安装后更新 |
 | --- | --- | --- | --- |
-| CLI | `t3coder-installer.ps1` | `t3coder-installer.sh` | `ice update` |
-| Server | `t3coder-server-installer.ps1` | `t3coder-server-installer.sh` | `ice-server --update` |
+| CLI | `ice-code-cli-installer.ps1` | `ice-code-cli-installer.sh` | `ice update` |
+| Server | `ice-code-server-installer.ps1` | `ice-code-server-installer.sh` | `ice-server --update` |
+
+`nightly-0df256b01117` 的 CLI 和 Server 使用旧安装包名 `t3coder` 和 `t3coder-server`。从该版本迁移时，运行新版对应的安装脚本一次，以便更新器使用新的包名查找后续版本。
 
 安装脚本将更新器放在程序旁。Stable 安装默认检查正式版。Nightly 安装向 cargo-dist 更新器传入 `--prerelease`，允许选择预发布版本。手动解压 CLI 或 Server 归档的用户可以再次下载归档，或运行同一版本的安装脚本以启用更新。替换正在使用的 Server 前请先停止服务。
 
-Windows 会先退出主程序，再由更新器完成替换。自动化脚本需要等待更新结果时，可直接运行 `t3coder-update.exe` 或 `t3coder-server-update.exe`。Nightly 需要加上 `--prerelease`。
+Windows 会先退出主程序，再由更新器完成替换。自动化脚本需要等待更新结果时，可直接运行 `ice-code-cli-update.exe` 或 `ice-code-server-update.exe`。Nightly 需要加上 `--prerelease`。
 
 ## Desktop
 

@@ -37,7 +37,7 @@ serde_json = "1"
 sha2 = "0.10"
 shadcn-iced = { version = "0.3.1", default-features = false, features = ["geist", "lucide"] }
 tar = "0.4"
-t3coder-server = { path = "../server" }
+ice-code-server = { path = "../server" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }

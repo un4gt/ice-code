@@ -24,7 +24,7 @@ def collect(manifest, artifacts, output):
             raise ValueError(f"Invalid or empty release artifact: {name}")
         shutil.copyfile(artifacts / name, output / name)
     # Ship the matching Linux backend beside the Windows desktop for WSL.
-    linux_server = artifacts / "t3coder-server-x86_64-unknown-linux-gnu.tar.xz"
+    linux_server = artifacts / "ice-code-server-x86_64-unknown-linux-gnu.tar.xz"
     desktop_zip = output / "ice-desktop-x86_64-pc-windows-msvc.zip"
     with tarfile.open(linux_server) as archive, zipfile.ZipFile(desktop_zip, "a", zipfile.ZIP_DEFLATED) as desktop:
         server, = (m for m in archive if m.isfile() and Path(m.name).name == "ice-server")

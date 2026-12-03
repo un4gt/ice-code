@@ -22,5 +22,5 @@ Claude 的运行依赖按需单独配置。准备本机 Claude CLI 和 Node ≥ 
 ```powershell
 npm ci --prefix crates/server/src/provider/claude/sidecar --omit=dev --omit=optional --ignore-scripts
 node --test crates/server/src/provider/claude/fixtures/sidecar.test.mjs
-cargo test -j 1 -p t3coder-server --lib provider::claude::tests -- --include-ignored
+cargo test -j 1 -p ice-code-server --lib provider::claude::tests -- --include-ignored
 ```

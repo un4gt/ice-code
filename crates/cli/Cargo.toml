@@ -1,5 +1,5 @@
 [package]
-name = "t3coder"
+name = "ice-code-cli"
 version.workspace = true
 edition.workspace = true
 
@@ -11,7 +11,7 @@ path = "src/main.rs"
 clap = { workspace = true, features = ["derive", "env"] }
 clap_complete.workspace = true
 t3coder-core = { path = "../core" }
-t3coder-server = { path = "../server" }
+ice-code-server = { path = "../server" }
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 url.workspace = true
 

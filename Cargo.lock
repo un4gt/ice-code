@@ -2943,6 +2943,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "ice-code-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "ice-code-server",
+ "t3coder-core",
+ "tokio",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ice-code-server"
+version = "0.1.0"
+dependencies = [
+ "actix-files",
+ "actix-web",
+ "actix-ws",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures-util",
+ "git2",
+ "hostname",
+ "if-addrs",
+ "image",
+ "jsonschema",
+ "memchr",
+ "mime_guess",
+ "node-semver",
+ "octocrab",
+ "open",
+ "portable-pty",
+ "pulldown-cmark",
+ "reqwest",
+ "ring",
+ "rmcp",
+ "rmcp-actix-web",
+ "rusqlite",
+ "rustix 1.1.6",
+ "semver",
+ "serde",
+ "serde_json",
+ "t3coder-core",
+ "tempfile",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
 name = "ice-desktop"
 version = "0.1.0"
 dependencies = [
@@ -2954,6 +3009,7 @@ dependencies = [
  "cosmic-text",
  "embed-resource",
  "flate2",
+ "ice-code-server",
  "iced",
  "iced_runtime",
  "image",
@@ -2973,7 +3029,6 @@ dependencies = [
  "sha2 0.10.9",
  "shadcn-iced",
  "t3coder-core",
- "t3coder-server",
  "tar",
  "tempfile",
  "time",
@@ -6883,19 +6938,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "t3coder"
-version = "0.1.0"
-dependencies = [
- "clap",
- "clap_complete",
- "t3coder-core",
- "t3coder-server",
- "tokio",
- "url",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "t3coder-core"
 version = "0.1.0"
 dependencies = [
@@ -6912,48 +6954,6 @@ dependencies = [
  "toml",
  "uuid",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "t3coder-server"
-version = "0.1.0"
-dependencies = [
- "actix-files",
- "actix-web",
- "actix-ws",
- "base64 0.22.1",
- "chrono",
- "clap",
- "futures-util",
- "git2",
- "hostname",
- "if-addrs",
- "image",
- "jsonschema",
- "memchr",
- "mime_guess",
- "node-semver",
- "octocrab",
- "open",
- "portable-pty",
- "pulldown-cmark",
- "reqwest",
- "ring",
- "rmcp",
- "rmcp-actix-web",
- "rusqlite",
- "rustix 1.1.6",
- "semver",
- "serde",
- "serde_json",
- "t3coder-core",
- "tempfile",
- "time",
- "tokio",
- "url",
- "uuid",
- "windows-sys 0.61.2",
- "zstd",
 ]
 
 [[package]]

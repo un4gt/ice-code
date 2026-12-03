@@ -107,7 +107,7 @@ def main():
                 if not name.upper().startswith(("OPENAI_", "CODEX_", "ICE_CODEX_"))
             }
             environment.update(CODEX_HOME=str(fixture), NO_PROXY="127.0.0.1")
-            command = ["rustup", "run", "stable", "cargo", "test", "--locked", "-p", "t3coder-server", "--lib"]
+            command = ["rustup", "run", "stable", "cargo", "test", "--locked", "-p", "ice-code-server", "--lib"]
             if options.target_dir is not None:
                 command.extend(["--target-dir", str(options.target_dir.resolve())])
             command.extend(["windows_side_chat_sends_and_resumes_the_isolated_thread", "--", "--ignored"])
