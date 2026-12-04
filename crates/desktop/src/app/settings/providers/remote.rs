@@ -3,9 +3,9 @@ mod chat;
 use std::{collections::BTreeMap, fmt, io, time::Duration};
 
 use iced::futures::{SinkExt, Stream, StreamExt};
-use reqwest::{Url, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use t3coder_core::http::{Client, Method, Options, header};
 use t3coder_core::{
     environment::Preferences,
     orchestration::ProviderModel,
@@ -16,6 +16,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use url::Url;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -67,23 +68,22 @@ impl Remote {
         origin.set_fragment(None);
         origin.set_query(None);
         origin.set_path("/");
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(12))
-            .build()
-            .map_err(io::Error::other)?;
+        let client = Client::new(Options {
+            use_env_proxy: true,
+            timeout: Some(Duration::from_secs(12)),
+            ..Options::default()
+        })?;
         let res = client
-            .post(
+            .request(
+                Method::POST,
                 origin
                     .join("api/auth/browser-session")
                     .map_err(io::Error::other)?,
             )
             .json(&json!({"credential":token}))
             .send()
-            .await
-            .map_err(io::Error::other)?
-            .error_for_status()
-            .map_err(io::Error::other)?;
+            .await?
+            .error_for_status()?;
         let cookie = res
             .headers()
             .get(header::SET_COOKIE)

@@ -5,6 +5,7 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
+use t3coder_core::http::{self, Client, Options};
 
 use iced::{
     ContentFit, Element, Length, Task,
@@ -152,25 +153,28 @@ async fn load_image(source: &str, directory: Option<&Path>) -> Result<Handle, St
 }
 
 async fn download(url: Url) -> Result<(Vec<u8>, bool), String> {
-    static CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(20))
-            .build()
+    static CLIENT: LazyLock<io::Result<Client>> = LazyLock::new(|| {
+        Client::new(Options {
+            use_env_proxy: true,
+            follow_redirects: true,
+            connect_timeout: Some(Duration::from_secs(6)),
+            timeout: Some(Duration::from_secs(20)),
+            ..Options::default()
+        })
     });
     let client = CLIENT.as_ref().map_err(ToString::to_string)?;
     let mut response = client
         .get(url)
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| error.without_url().to_string())?;
+        .and_then(http::Response::error_for_status)
+        .map_err(|error| error.to_string())?;
     let is_svg = Path::new(response.url().path())
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
         || response
             .headers()
-            .get(reqwest::header::CONTENT_TYPE)
+            .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("image/svg+xml"));
     if response
@@ -180,11 +184,7 @@ async fn download(url: Url) -> Result<(Vec<u8>, bool), String> {
         return Err("The image exceeds 16 MiB".into());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| error.without_url().to_string())?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
         if chunk.len() > IMAGE_BYTES - bytes.len() {
             return Err("The image exceeds 16 MiB".into());
         }

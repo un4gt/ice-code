@@ -5,6 +5,7 @@ use std::{
     sync::OnceLock,
     time::Duration,
 };
+use t3coder_core::http::{self, Client, Options};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -77,19 +78,20 @@ impl Package {
     }
 
     async fn download(&self) -> io::Result<Vec<u8>> {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(io::Error::other)?;
+        let client = Client::new(Options {
+            https_only: true,
+            use_env_proxy: true,
+            follow_redirects: true,
+            timeout: Some(Duration::from_secs(60)),
+            ..Options::default()
+        })?;
         let mut response = client
             .get(self.url())
             .send()
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(io::Error::other)?;
+            .and_then(http::Response::error_for_status)?;
         let mut archive = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+        while let Some(chunk) = response.chunk().await? {
             if archive.len() + chunk.len() > MAX_ARCHIVE {
                 return Err(invalid("Language package exceeds the download size limit"));
             }

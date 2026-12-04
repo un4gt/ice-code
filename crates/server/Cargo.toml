@@ -26,10 +26,8 @@ jsonschema = { version = "0.33.0", default-features = false }
 memchr = "2"
 mime_guess = "2"
 node-semver = "2.2"
-octocrab = { version = "0.54.9", default-features = false, features = ["default-client", "rustls", "rustls-ring", "timeout"] }
 portable-pty = "0.9"
 pulldown-cmark = { version = "0.12", default-features = false }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 ring = "0.17"
 rmcp = { version = "3.10", features = ["server"] }
 rmcp-actix-web = "0.13.6"
@@ -44,6 +42,9 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "r
 url.workspace = true
 uuid = { version = "1", features = ["v4", "v5"] }
 zstd = "0.14"
+
+[dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 open = "5"

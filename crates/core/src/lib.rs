@@ -4,6 +4,7 @@ pub mod config;
 pub mod desktop_activation;
 pub mod desktop_ipc;
 pub mod environment;
+pub mod http;
 pub mod orchestration;
 pub mod provider;
 pub mod runtime;

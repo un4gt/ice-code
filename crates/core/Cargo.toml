@@ -4,7 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+base64 = "0.22"
+bytes.workspace = true
+http-body-util.workspace = true
+hyper-http-proxy = { version = "1.2", default-features = false, features = ["native-tls"] }
+hyper-tls.workspace = true
+hyper-util.workspace = true
+hyper.workspace = true
 ignore = "0.4"
+native-tls.workspace = true
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -12,6 +20,8 @@ tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { workspace = true, features = ["io-util", "time"] }
 toml = "1"
+tower-service = "0.3"
+url.workspace = true
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
@@ -23,7 +33,6 @@ rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
-base64 = "0.22"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
