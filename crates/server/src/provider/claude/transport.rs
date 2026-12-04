@@ -221,7 +221,7 @@ async fn supervise(
 }
 
 #[cfg(windows)]
-use crate::provider::codex::process_tree::ProcessTree;
+use crate::provider::process_tree::ProcessTree;
 
 #[cfg(unix)]
 struct ProcessTree(rustix::process::Pid);

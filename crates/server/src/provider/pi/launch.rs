@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 
 use super::rpc::Rpc;
-use crate::provider::{codex::command, discovery, registry::ProviderRuntime};
+use crate::provider::{command, discovery, registry::ProviderRuntime};
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]

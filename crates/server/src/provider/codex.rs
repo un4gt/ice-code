@@ -27,8 +27,6 @@ pub(crate) mod subagents;
 use connection::{Connection, Event, Notification};
 
 pub(crate) mod command;
-#[cfg(windows)]
-pub(crate) mod process_tree;
 
 /// A connected Codex app-server child process.
 pub struct Codex {

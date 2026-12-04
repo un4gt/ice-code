@@ -8,7 +8,7 @@ use ice::orchestration::{ApprovalKind, ApprovalPrompt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::provider::{ProviderEvent, RequestId, Turn, codex::activity::DETAIL_BYTES};
+use crate::provider::{DETAIL_BYTES, ProviderEvent, RequestId, Turn};
 
 use super::{api::Api, native_id};
 

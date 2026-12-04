@@ -14,10 +14,10 @@ use tokio::{
     time::timeout,
 };
 
-use crate::provider::{codex::command, discovery::Executable};
+use crate::provider::{command, discovery::Executable};
 
 #[cfg(windows)]
-use crate::provider::codex::process_tree::ProcessTree;
+use crate::provider::process_tree::ProcessTree;
 
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);

@@ -28,20 +28,20 @@ struct ShellEnvironment {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Executable {
-    pub(crate) program: PathBuf,
-    pub(crate) path: OsString,
-    pub(super) source: String,
+pub struct Executable {
+    pub program: PathBuf,
+    pub path: OsString,
+    pub source: String,
     shell: ShellEnvironment,
 }
 
 impl Executable {
-    pub(crate) fn report(&self, runtime: &mut super::registry::ProviderRuntime) {
+    pub fn report(&self, runtime: &mut ice::provider::ProviderRuntime) {
         runtime.resolved_path = Some(self.program.clone());
         runtime.discovery_source = Some(self.source.clone());
     }
 
-    pub(crate) async fn dependency(&mut self, name: &str) -> io::Result<PathBuf> {
+    pub async fn dependency(&mut self, name: &str) -> io::Result<PathBuf> {
         let dependency = resolve(Path::new(name), Some(&self.path), &["exe"]).await?;
         self.path = dependency.path;
         for (key, value) in dependency.shell.variables {
@@ -50,7 +50,7 @@ impl Executable {
         Ok(dependency.program)
     }
 
-    pub(crate) fn apply(&self, command: &mut Command) {
+    pub fn apply(&self, command: &mut Command) {
         // A normalized npm launcher can already have prepended its native helpers to PATH.
         if !command
             .as_std()
@@ -69,11 +69,11 @@ static SHELLS: Mutex<BTreeMap<PathBuf, Option<ShellEnvironment>>> =
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn revision() -> u64 {
+pub fn revision() -> u64 {
     REVISION.load(Ordering::Acquire)
 }
 
-pub(crate) async fn refresh() {
+pub async fn refresh() {
     SHELLS.lock().await.clear();
     #[cfg(windows)]
     windows::clear_mcp_cache().await;
@@ -81,9 +81,9 @@ pub(crate) async fn refresh() {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::apply_codex_profile;
+pub use windows::apply_codex_profile;
 
-pub(crate) async fn resolve(
+pub async fn resolve(
     program: &Path,
     path_override: Option<&OsStr>,
     extensions: &[&str],
@@ -91,7 +91,7 @@ pub(crate) async fn resolve(
     resolve_with_extensions(program, path_override, extensions, None).await
 }
 
-pub(crate) async fn resolve_with_extensions(
+pub async fn resolve_with_extensions(
     program: &Path,
     path_override: Option<&OsStr>,
     extensions: &[&str],
@@ -308,7 +308,7 @@ async fn capture_output(shell: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .spawn()
         .ok()?;
     #[cfg(windows)]
-    let _tree = match super::codex::process_tree::ProcessTree::attach(&child) {
+    let _tree = match crate::process_tree::ProcessTree::attach(&child) {
         Ok(tree) => tree,
         Err(_) => {
             let _ = child.kill().await;
@@ -340,7 +340,7 @@ async fn capture_output(shell: &Path, args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
-pub(super) fn apply_environment(
+pub fn apply_environment(
     settings: &ice::provider::instance::Settings,
     command: &mut Command,
 ) -> io::Result<()> {

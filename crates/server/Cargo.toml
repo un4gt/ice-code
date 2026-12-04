@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 ice-code-mcp = { path = "../mcp" }
+ice-provider = { path = "../providers/common" }
 actix-files = "0.7.5"
 actix-web.workspace = true
 actix-ws = "0.4.1"
@@ -27,7 +28,6 @@ jsonschema = { version = "0.33.0", default-features = false }
 memchr = "2"
 lol_html = "2"
 mime_guess = "2"
-node-semver = "2.2"
 portable-pty = "0.9"
 pulldown-cmark = { version = "0.12", default-features = false }
 ring = "0.17"

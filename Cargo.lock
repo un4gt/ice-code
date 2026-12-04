@@ -3062,13 +3062,13 @@ dependencies = [
  "hostname",
  "ice",
  "ice-code-mcp",
+ "ice-provider",
  "if-addrs",
  "image",
  "jsonschema",
  "lol_html",
  "memchr",
  "mime_guess",
- "node-semver",
  "open",
  "portable-pty",
  "pulldown-cmark",
@@ -3151,6 +3151,23 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg 0.56.0",
  "zbus",
+]
+
+[[package]]
+name = "ice-provider"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "ice",
+ "node-semver",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

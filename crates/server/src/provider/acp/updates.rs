@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use ice::orchestration::{Activity, ActivityKind, ActivityStatus, ApprovalKind, ApprovalPrompt};
 use serde_json::Value;
 
-use crate::provider::{ProviderEvent, Turn, codex::activity::DETAIL_BYTES};
+use crate::provider::{DETAIL_BYTES, ProviderEvent, Turn};
 
 #[derive(Default)]
 pub(super) struct Updates {

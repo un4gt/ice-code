@@ -14,7 +14,7 @@ use semver::Version;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use super::{acp, codex::command, discovery, registry::ProviderInstanceConfig};
+use super::{acp, command, discovery, registry::ProviderInstanceConfig};
 
 pub(crate) mod children;
 pub(crate) mod installation;

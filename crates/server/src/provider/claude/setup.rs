@@ -216,7 +216,7 @@ async fn prepare(config: &Config, root: &Path, log: &mut File) -> Result<(), Set
 }
 
 fn npm_command(npm: &discovery::Executable, node: &Path) -> io::Result<tokio::process::Command> {
-    use crate::provider::codex::command::configured;
+    use crate::provider::command::configured;
     // Prefer the JS entry so timeout kills npm itself and an explicit node_path is honored.
     let sibling = npm
         .program

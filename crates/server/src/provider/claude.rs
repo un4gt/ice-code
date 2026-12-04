@@ -621,7 +621,7 @@ async fn boot(
     runtime.resolved_path = Some(cli.clone());
     let sidecar = locate_sidecar(config, &resources)?;
     let node = locate_node(config, &sidecar, &resources, &mut located).await?;
-    let mut command = super::codex::command::configured(node.as_os_str())?;
+    let mut command = super::command::configured(node.as_os_str())?;
     located.apply(&mut command);
     discovery::apply_environment(&config.settings, &mut command)?;
     if !config.settings.claude.home_path.trim().is_empty() {

@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::provider::{RequestId, codex::command};
+use crate::provider::{RequestId, command};
 
 use super::Config;
 
@@ -24,7 +24,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
-use crate::provider::codex::process_tree::ProcessTree;
+use crate::provider::process_tree::ProcessTree;
 
 #[cfg(not(windows))]
 struct ProcessTree {

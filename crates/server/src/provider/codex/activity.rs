@@ -1,7 +1,7 @@
 use ice::orchestration::{Activity, ActivityKind, ActivityStatus};
 use serde_json::Value;
 
-use crate::provider::{ProviderEvent, Turn};
+use crate::provider::{DETAIL_BYTES, ProviderEvent, Turn};
 
 pub(super) fn event(method: &str, params: &Value) -> Option<ProviderEvent> {
     let turn = Turn {
@@ -37,8 +37,6 @@ pub(super) fn event(method: &str, params: &Value) -> Option<ProviderEvent> {
         _ => None,
     }
 }
-
-pub(crate) const DETAIL_BYTES: usize = 24 * 1024;
 
 pub(crate) fn item(entry: &Value, started: bool) -> Option<Activity> {
     let kind = entry["type"].as_str()?;

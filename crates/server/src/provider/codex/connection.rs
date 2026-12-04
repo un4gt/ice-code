@@ -12,7 +12,7 @@ use crate::provider::RequestId;
 
 use super::approval;
 #[cfg(windows)]
-use super::process_tree::ProcessTree;
+use crate::provider::process_tree::ProcessTree;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);

@@ -8,7 +8,7 @@ pub(super) async fn clear_mcp_cache() {
     MCP.lock().await.clear();
 }
 
-pub(crate) async fn apply_codex_profile(command: &mut Command, workspace: &McpEnvironment) {
+pub async fn apply_codex_profile(command: &mut Command, workspace: &McpEnvironment) {
     let paths = env::var_os("PATH")
         .map(|p| env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default();

@@ -12,12 +12,12 @@ use windows_sys::Win32::System::JobObjects::{
 };
 
 /// Owns the private job that terminates provider descendants when its handle closes.
-pub(crate) struct ProcessTree {
+pub struct ProcessTree {
     job: OwnedHandle,
 }
 
 impl ProcessTree {
-    pub(crate) fn attach(child: &Child) -> io::Result<Self> {
+    pub fn attach(child: &Child) -> io::Result<Self> {
         let process = child
             .raw_handle()
             .ok_or_else(|| io::Error::other("The provider process has already exited"))?;

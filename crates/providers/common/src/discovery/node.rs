@@ -4,7 +4,7 @@ use node_semver::{Range, Version};
 impl Executable {
     /// An npm shim found in Explorer's PATH can point at the same script as the
     /// terminal while picking an older Node. Honor the installed package's engines.
-    pub(crate) async fn node_for_package(
+    pub async fn node_for_package(
         &mut self,
         entry: &Path,
         package_root: &Path,

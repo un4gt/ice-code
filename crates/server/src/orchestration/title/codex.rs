@@ -20,7 +20,7 @@ mod unix;
 
 use crate::provider::codex::command;
 #[cfg(windows)]
-use crate::provider::codex::process_tree::ProcessTree;
+use crate::provider::process_tree::ProcessTree;
 
 const TIMEOUT: Duration = Duration::from_secs(90);
 const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(15);

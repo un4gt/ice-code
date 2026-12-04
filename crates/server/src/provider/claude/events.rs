@@ -3,9 +3,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use ice::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
 use serde_json::Value;
 
-use crate::provider::{ProviderEvent, Turn, TurnStatus};
-
-const DETAIL_BYTES: usize = 24 * 1024;
+use crate::provider::{DETAIL_BYTES, ProviderEvent, Turn, TurnStatus};
 
 #[derive(Default)]
 pub(super) struct Projection {
