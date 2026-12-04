@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use ice::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
 use serde_json::Value;
 
-use crate::provider::{DETAIL_BYTES, ProviderEvent, Turn, TurnStatus};
+use ice_provider::{DETAIL_BYTES, ProviderEvent, Turn, TurnStatus};
 
 use super::stream::Event;
 

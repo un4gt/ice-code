@@ -10,6 +10,7 @@ members = [
     "crates/providers/antigravity",
     "crates/providers/claude",
     "crates/providers/common",
+    "crates/providers/opencode",
     "crates/ui",
 ]
 

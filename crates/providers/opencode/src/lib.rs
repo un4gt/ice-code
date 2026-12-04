@@ -17,7 +17,9 @@ use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
 
-use super::{FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest};
+use ice_provider::{
+    FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, discovery,
+};
 
 mod api;
 mod events;
@@ -31,7 +33,7 @@ mod turn;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use instance::{Instance, VERSION};
+pub use instance::{Instance, VERSION};
 
 use self::{
     api::{Api, protocol},
@@ -43,7 +45,7 @@ use self::{
 
 const ATTACHMENT_LIMIT: u64 = 20 * 1024 * 1024;
 
-pub(crate) fn data_directory(userdata: &Path, instance_id: &str) -> PathBuf {
+pub fn data_directory(userdata: &Path, instance_id: &str) -> PathBuf {
     userdata
         .join("opencode")
         .join(Uuid::new_v5(&Uuid::NAMESPACE_OID, instance_id.as_bytes()).to_string())
@@ -51,8 +53,8 @@ pub(crate) fn data_directory(userdata: &Path, instance_id: &str) -> PathBuf {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
-pub(crate) struct Config {
-    pub(crate) command: PathBuf,
+pub struct Config {
+    pub command: PathBuf,
 }
 
 impl Default for Config {
@@ -64,7 +66,7 @@ impl Default for Config {
 }
 
 impl Config {
-    pub(crate) async fn executable(&self) -> io::Result<super::discovery::Executable> {
+    pub async fn executable(&self) -> io::Result<discovery::Executable> {
         #[cfg(windows)]
         if self
             .command
@@ -76,11 +78,11 @@ impl Config {
                 "OpenCode requires the native Windows executable (.exe)",
             ));
         }
-        super::discovery::resolve(&self.command, None, &["exe"]).await
+        discovery::resolve(&self.command, None, &["exe"]).await
     }
 }
 
-pub(crate) struct OpenCode {
+pub struct OpenCode {
     managed_servers: Vec<String>,
     instance: Option<Arc<Instance>>,
     cwd: PathBuf,
@@ -125,7 +127,7 @@ impl OpenCode {
             .collect())
     }
 
-    pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
+    pub async fn shutdown(&mut self) -> io::Result<()> {
         let Some(instance) = self.instance.clone() else {
             return Ok(());
         };
@@ -189,7 +191,7 @@ impl OpenCode {
         rules
     }
 
-    pub(crate) async fn register_servers(
+    pub async fn register_servers(
         &mut self,
         servers: &std::collections::BTreeMap<String, Value>,
     ) -> io::Result<()> {

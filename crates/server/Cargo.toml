@@ -13,6 +13,7 @@ ice-provider = { path = "../providers/common" }
 ice-provider-acp = { path = "../providers/acp" }
 ice-provider-antigravity = { path = "../providers/antigravity" }
 ice-provider-claude = { path = "../providers/claude" }
+ice-provider-opencode = { path = "../providers/opencode" }
 actix-files = "0.7.5"
 actix-web.workspace = true
 actix-ws = "0.4.1"

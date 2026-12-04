@@ -14,12 +14,12 @@ use ice::orchestration::{ActivityStatus, ModelSpeed, TokenUsage, TurnOptions};
 use serde_json::Value;
 use tokio::{process::Command, sync::mpsc};
 
-use crate::provider::TurnStatus;
+use ice_provider::TurnStatus;
 
 use super::*;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
-const FIXTURE_CHILD: &str = "provider::opencode::tests::fixture_child";
+const FIXTURE_CHILD: &str = "tests::fixture_child";
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -661,7 +661,7 @@ async fn location_catalog_prompt_approvals_and_final_events() -> io::Result<()> 
             _ => None,
         })
         .expect("turn patch");
-    assert_eq!(crate::local::diff::turn_files(patch)?.len(), 1);
+    assert_eq!(patch, PATCH);
     assert!(
         timeout(Duration::from_millis(50), provider.next_event())
             .await

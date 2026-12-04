@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
-use crate::provider::{ProviderEvent, Turn, TurnStatus};
+use ice_provider::{ProviderEvent, Turn, TurnStatus};
 
 use super::{
     api::{Api, protocol},

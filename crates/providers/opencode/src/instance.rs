@@ -19,12 +19,12 @@ use super::{
     process::{self, Process, STARTUP_TIMEOUT},
 };
 
-pub(crate) const VERSION: &str = "2.4.2";
+pub const VERSION: &str = "2.4.2";
 const CATALOG_ATTEMPTS: usize = 8;
 
 /// The owner is shared by all checkouts of one provider instance.
 /// A separate instance ID gets a separate database and process.
-pub(crate) struct Instance {
+pub struct Instance {
     pub(super) api: Api,
     process: Process,
     sessions: Arc<Mutex<HashSet<String>>>,
@@ -75,8 +75,8 @@ impl Instance {
         })
     }
 
-    pub(crate) async fn start(
-        executable: &crate::provider::discovery::Executable,
+    pub async fn start(
+        executable: &ice_provider::discovery::Executable,
         cwd: &Path,
         userdata: &Path,
         instance_id: &str,
@@ -119,15 +119,12 @@ impl Instance {
 
     /// Create a connection scoped to a checked-out directory. Shutdown on that
     /// connection releases its session without stopping this owner.
-    pub(crate) async fn attach(self: &Arc<Self>, cwd: &Path) -> io::Result<OpenCode> {
+    pub async fn attach(self: &Arc<Self>, cwd: &Path) -> io::Result<OpenCode> {
         let directory = self.resolve_location(cwd).await?;
         Ok(OpenCode::attached(self.clone(), directory))
     }
 
-    pub(crate) async fn inventory(
-        &self,
-        cwd: &Path,
-    ) -> io::Result<ice::provider::inventory::Inventory> {
+    pub async fn inventory(&self, cwd: &Path) -> io::Result<ice::provider::inventory::Inventory> {
         use ice::provider::inventory::{Inventory, Skill};
         let directory = self.resolve_location(cwd).await?;
         let directory_arg = wire_path(&directory)?;
@@ -193,7 +190,7 @@ impl Instance {
         Ok(Models::new(models))
     }
 
-    pub(crate) async fn catalog(&self, cwd: &Path) -> io::Result<Vec<ProviderModel>> {
+    pub async fn catalog(&self, cwd: &Path) -> io::Result<Vec<ProviderModel>> {
         let directory = self.resolve_location(cwd).await?;
         let models = self.enabled_models(&directory).await?;
         if models.is_empty() {
@@ -227,11 +224,11 @@ impl Instance {
         }
     }
 
-    pub(crate) async fn shutdown(&self) -> io::Result<()> {
+    pub async fn shutdown(&self) -> io::Result<()> {
         self.process.shutdown().await
     }
 
-    pub(crate) fn is_running(&self) -> bool {
+    pub fn is_running(&self) -> bool {
         !self.process.exited()
     }
 
@@ -293,7 +290,7 @@ fn lock_instance(data: &Path) -> io::Result<File> {
 }
 
 async fn verify_cli(
-    executable: &crate::provider::discovery::Executable,
+    executable: &ice_provider::discovery::Executable,
     cwd: &Path,
     data: &Path,
 ) -> io::Result<()> {
