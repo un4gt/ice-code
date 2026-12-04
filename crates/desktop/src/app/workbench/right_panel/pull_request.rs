@@ -1,17 +1,17 @@
 use std::collections::BTreeMap;
 
-use iced::{
-    Center, Element, Fill, Task, task,
-    widget::{Space, column, container, row, scrollable, text},
-};
-use shadcn_iced::{button::Size, font};
-use t3coder_server::local::{
+use ice_code_server::local::{
     Session,
     pull_request::{
         Candidate, Check, Checkout, Comment, CommitStatus, Error, File, Lookup, Page, PageEnd,
         Summary, Unavailable,
     },
 };
+use iced::{
+    Center, Element, Fill, Task, task,
+    widget::{Space, column, container, row, scrollable, text},
+};
+use shadcn_iced::{button::Size, font};
 
 use crate::app::{
     settings::DiffLayout,

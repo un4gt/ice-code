@@ -1,12 +1,9 @@
 use std::fmt;
 
+use ice_ui::select::{Size, select};
 use iced::{Element, Font, font, widget::column};
 use serde::{Deserialize, Serialize};
-use shadcn_iced::{
-    select::{Size, select},
-    separator::separator,
-    switch::switch,
-};
+use shadcn_iced::{separator::separator, switch::switch};
 
 use super::{Message, group, setting};
 

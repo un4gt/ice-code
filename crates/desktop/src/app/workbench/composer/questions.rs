@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fmt};
 
+use ice_code_server::local::SecretAnswer;
 use iced::{
     Element, Fill, Task,
     widget::{Space, column, container, row, text, text_input},
@@ -7,7 +8,6 @@ use iced::{
 use serde_json::json;
 use shadcn_iced::button::Size;
 use t3coder_core::orchestration::{PendingQuestion, SecretRequest, SecretStatus, Thread};
-use t3coder_server::local::SecretAnswer;
 use uuid::Uuid;
 
 use super::Context;
@@ -24,6 +24,11 @@ pub(in crate::app) enum Message {
         answer: AnswerText,
     },
     Send(Uuid),
+    Toggle {
+        request: Uuid,
+        question: String,
+        answer: AnswerText,
+    },
     Decline(Uuid),
     OpenUrl(Uuid),
     Sent {
@@ -59,6 +64,7 @@ impl Request<'_> {
 pub(super) struct Panel {
     request: Option<Uuid>,
     answers: BTreeMap<String, String>,
+    choices: BTreeMap<String, Vec<String>>,
     sending: bool,
     error: Option<String>,
 }
@@ -87,6 +93,18 @@ impl Panel {
             } if self.request == Some(request) && !self.sending => {
                 self.answers.insert(question, answer.0);
             }
+            Message::Toggle {
+                request,
+                question,
+                answer,
+            } if self.request == Some(request) && !self.sending => {
+                let selected = self.choices.entry(question).or_default();
+                if selected.contains(&answer.0) {
+                    selected.retain(|value| value != &answer.0);
+                } else {
+                    selected.push(answer.0);
+                }
+            }
             Message::OpenUrl(id) if self.request == Some(id) => {
                 if let Some(Request::Secret(request)) = pending(context.and_then(|ctx| ctx.thread))
                     && request.id == id
@@ -111,10 +129,6 @@ impl Panel {
                     return Task::none();
                 };
                 let thread = thread.id.clone();
-                let super::Service::Local(service) = context.service else {
-                    return Task::none();
-                };
-                let service = service.clone();
                 let answers: BTreeMap<_, _> = self
                     .answers
                     .iter()
@@ -125,36 +139,83 @@ impl Panel {
                 let decline = matches!(action, Message::Decline(_));
                 self.sending = true;
                 self.error = None;
-                return Task::perform(
-                    backend::blocking(move || {
-                        if secret {
-                            let answer = if decline {
-                                SecretAnswer::Decline
-                            } else {
-                                SecretAnswer::Save(answers)
-                            };
-                            service.answer_secret(&thread, id, answer)
+                let done = move |result: Result<(), String>| Message::Sent {
+                    request: id,
+                    error: result.err(),
+                };
+                if secret {
+                    if let super::Service::Local(service) = context.service {
+                        let service = service.clone();
+                        return Task::perform(
+                            backend::blocking(move || {
+                                let answer = if decline {
+                                    SecretAnswer::Decline
+                                } else {
+                                    SecretAnswer::Save(answers)
+                                };
+                                service.answer_secret(&thread, id, answer)
+                            }),
+                            done,
+                        );
+                    }
+                    self.sending = false;
+                    return Task::none();
+                }
+                let Request::Question(pending) = request else {
+                    return Task::none();
+                };
+                let answers = pending
+                    .questions
+                    .iter()
+                    .filter_map(|field| {
+                        let id = field["id"].as_str()?;
+                        let text = answers.get(id);
+                        let value = if field["multiSelect"] == true {
+                            let mut values = self.choices.get(id).cloned().unwrap_or_default();
+                            if let Some(text) = text
+                                && !values.contains(text)
+                            {
+                                values.push(text.clone());
+                            }
+                            if values.is_empty() {
+                                return None;
+                            }
+                            json!(values)
                         } else {
-                            service.answer_questions(
-                                &thread,
-                                id,
-                                answers
-                                    .into_iter()
-                                    .map(|(id, value)| (id, json!(value)))
-                                    .collect(),
-                            )
-                        }
-                    }),
-                    move |result| Message::Sent {
-                        request: id,
-                        error: result.err(),
-                    },
-                );
+                            json!(text?)
+                        };
+                        Some((id.to_owned(), value))
+                    })
+                    .collect::<serde_json::Map<_, _>>();
+                return match context.service {
+                    super::Service::Local(service) => {
+                        let service = service.clone();
+                        Task::perform(
+                            backend::blocking(move || {
+                                service.answer_questions(&thread, id, answers)
+                            }),
+                            done,
+                        )
+                    }
+                    super::Service::Remote(remote) => {
+                        let remote = remote.clone();
+                        Task::perform(
+                            async move {
+                                remote.call("orchestration.dispatchCommand", json!({
+                                "type":"runtime-request.respond","commandId":Uuid::new_v4(),
+                                "threadId":thread,"requestId":id,"answers":answers
+                            })).await.map_err(|e| e.to_string())
+                            },
+                            done,
+                        )
+                    }
+                };
             }
             Message::Sent { request, error } if self.request == Some(request) => {
                 self.sending = false;
                 if error.is_none() {
                     self.answers.clear();
+                    self.choices.clear();
                 }
                 self.error = error;
             }
@@ -179,7 +240,11 @@ impl Panel {
                 continue;
             };
             let value = self.answers.get(id).map_or("", String::as_str);
-            valid &= !value.trim().is_empty();
+            let multiple = question["multiSelect"] == true;
+            let selected = self.choices.get(id).map_or(&[][..], Vec::as_slice);
+            valid &= question["optional"] == true
+                || !value.trim().is_empty()
+                || multiple && !selected.is_empty();
             let mut content = column![
                 text(question["header"].as_str().unwrap_or("Question")).size(13),
                 text(question["question"].as_str().unwrap_or_default()).size(13)
@@ -193,17 +258,27 @@ impl Panel {
                 content = content.push(
                     style::control(
                         label,
-                        if answer == value {
+                        if (!multiple && answer == value) || selected.iter().any(|s| s == answer) {
                             ButtonStyle::Selected
                         } else {
                             ButtonStyle::Plain
                         },
                     )
                     .size(Size::Sm)
-                    .on_press_maybe((!self.sending).then(|| Message::Edit {
-                        request: pending.id,
-                        question: id.to_owned(),
-                        answer: AnswerText(answer.to_owned()),
+                    .on_press_maybe((!self.sending).then(|| {
+                        if multiple {
+                            Message::Toggle {
+                                request: pending.id,
+                                question: id.to_owned(),
+                                answer: AnswerText(answer.to_owned()),
+                            }
+                        } else {
+                            Message::Edit {
+                                request: pending.id,
+                                question: id.to_owned(),
+                                answer: AnswerText(answer.to_owned()),
+                            }
+                        }
                     })),
                 );
                 if let Some(description) = option["description"]

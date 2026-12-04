@@ -1,22 +1,19 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
+use ice_code_server::local::Session;
+use ice_ui::{
+    dropdown_menu,
+    menu::{item, menu},
+};
 use iced::{
     Center, Element, Fill, Task,
     widget::{Space, column, container, row, scrollable, text},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
-    Icon,
-    button::Size,
-    dropdown_menu::dropdown_menu,
-    icon::lucide,
-    kbd::kbd,
-    menu::{item, menu},
-    primitive::Align,
-    separator::separator,
+    Icon, button::Size, icon::lucide, kbd::kbd, primitive::Align, separator::separator,
 };
 use t3coder_core::orchestration::Workspace;
-use t3coder_server::local::Session;
 use uuid::Uuid;
 
 use crate::app::{

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::orchestration::Orchestration;
 
-mod attachments;
+pub(crate) mod attachments;
 mod environment;
 mod forge;
 mod issues;

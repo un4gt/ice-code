@@ -51,6 +51,23 @@ pub(super) fn instances(state: &ServerState) -> io::Result<Value> {
     Ok(values.into())
 }
 
+pub(super) async fn antigravity_action(
+    state: &ServerState,
+    payload: Value,
+    owner: &str,
+) -> io::Result<Value> {
+    let id = payload["instanceId"]
+        .as_str()
+        .ok_or_else(|| super::commands::missing("Provider instance"))?;
+    let action = serde_json::from_value(payload["action"].clone())?;
+    Ok(json!(
+        state
+            .orchestration
+            .antigravity_action(id, action, Some(owner))
+            .await?
+    ))
+}
+
 pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Value> {
     let patch = payload["patch"]
         .as_object()
@@ -65,12 +82,23 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
         let id = mutation["instanceId"]
             .as_str()
             .ok_or_else(|| super::commands::missing("Provider ID"))?;
+        let create = mutation["create"].as_bool() == Some(true);
         let catalog = state
             .orchestration
             .catalog
             .borrow()
             .get(id)
             .cloned()
+            .or_else(|| {
+                if !create {
+                    return None;
+                }
+                let driver = serde_json::from_value(mutation["instance"]["driver"].clone()).ok()?;
+                Some(crate::provider::registry::catalog(
+                    id,
+                    &crate::provider::registry::ProviderInstanceConfig::builtin(driver),
+                ))
+            })
             .ok_or_else(|| super::commands::missing("Provider"))?;
         let instance = &mutation["instance"];
         if instance["driver"] != catalog.driver.driver_kind() {
@@ -106,7 +134,7 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
                     display_name: name.into(),
                     command: command.into(),
                     enabled,
-                    create: false,
+                    create,
                     custom_models: custom,
                     instance_settings: catalog
                         .instance_settings

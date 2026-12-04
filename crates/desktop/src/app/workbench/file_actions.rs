@@ -1,8 +1,8 @@
+use ice_code_server::local::Editor;
 use std::{
     io,
     path::{Path, PathBuf},
 };
-use t3coder_server::local::Editor;
 
 #[cfg(windows)]
 pub(super) const REVEAL_LABEL: &str = "Reveal in File Explorer";

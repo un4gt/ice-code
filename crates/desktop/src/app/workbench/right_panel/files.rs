@@ -5,20 +5,20 @@ use std::{
 };
 
 use super::super::{composer, file_actions};
+use ice_code_server::local::{
+    Editor, Session,
+    files::{DesktopFiles, Entry, Kind, Preview},
+    installed_editors,
+};
+use ice_ui::{
+    context_menu,
+    menu::{item, menu},
+};
 use iced::{
     Center, Color, Element, Fill, Font, Length, Task, clipboard,
     widget::{Column, Space, column, container, row, rule, scrollable, text, text_editor},
 };
 use shadcn_iced::{button::Size, icon::lucide, popover::popover_with_width, primitive::Align};
-use shadcn_iced::{
-    context_menu::context_menu,
-    menu::{item, menu},
-};
-use t3coder_server::local::{
-    Editor, Session,
-    files::{DesktopFiles, Entry, Kind, Preview},
-    installed_editors,
-};
 use uuid::Uuid;
 
 use crate::app::{

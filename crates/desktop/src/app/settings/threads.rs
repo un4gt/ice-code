@@ -1,11 +1,8 @@
 use std::fmt;
 
+use ice_ui::select::{Size, select};
 use iced::{Element, widget::column};
-use shadcn_iced::{
-    select::{Size, select},
-    separator::separator,
-    switch::switch,
-};
+use shadcn_iced::{separator::separator, switch::switch};
 use t3coder_core::{
     environment::{ThreadEnvironmentMode, ThreadModel},
     orchestration::{ModelSelection, TurnOptions},

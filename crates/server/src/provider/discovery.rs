@@ -31,7 +31,7 @@ struct ShellEnvironment {
 pub(crate) struct Executable {
     pub(crate) program: PathBuf,
     pub(crate) path: OsString,
-    source: String,
+    pub(super) source: String,
     shell: ShellEnvironment,
 }
 
@@ -168,10 +168,16 @@ async fn resolve_from_shells(
     snapshots: &Mutex<BTreeMap<PathBuf, Option<ShellEnvironment>>>,
 ) -> io::Result<Executable> {
     let mut cache = snapshots.lock().await;
+    #[cfg(unix)]
+    let mut inaccessible = paths.iter().any(|dir| dir.join(program).is_file());
     for shell in shells {
         if let Some(snapshot) = shell_snapshot(&mut cache, &shell).await {
             let mut merged = paths.to_vec();
             append_paths(&mut merged, env::split_paths(&snapshot.path));
+            #[cfg(unix)]
+            {
+                inaccessible |= merged.iter().any(|dir| dir.join(program).is_file());
+            }
             #[cfg(windows)]
             if let Some(found) = program
                 .to_str()
@@ -200,6 +206,13 @@ async fn resolve_from_shells(
                 );
             }
         }
+    }
+    #[cfg(unix)]
+    if inaccessible {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} was found but is not executable", program.display()),
+        ));
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,

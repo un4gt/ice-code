@@ -10,7 +10,24 @@ pub struct Settings {
     pub launch_args: String,
     #[serde(flatten, skip_serializing_if = "claude::Settings::is_empty")]
     pub claude: claude::Settings,
+    #[serde(skip_serializing_if = "AntigravityAuth::is_personal")]
+    pub antigravity_auth: AntigravityAuth,
     pub environment: Vec<Variable>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AntigravityAuth {
+    #[default]
+    #[serde(rename = "oauth-personal")]
+    GoogleAccount,
+    #[serde(rename = "gemini-api-key")]
+    GeminiApiKey,
+}
+
+impl AntigravityAuth {
+    fn is_personal(&self) -> bool {
+        *self == Self::GoogleAccount
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +114,11 @@ impl Settings {
         if let Some(value) = config.get("launchArgs") {
             self.launch_args = serde_json::from_value(value.clone())?;
         }
+        if instance["driver"] == "antigravity"
+            && let Some(auth) = config.get("authMethod")
+        {
+            self.antigravity_auth = serde_json::from_value(auth.clone())?;
+        }
         if instance["driver"] == "claudeAgent" {
             if let Some(value) = config.get("homePath") {
                 self.claude.home_path = serde_json::from_value(value.clone())?;
@@ -120,6 +142,9 @@ impl Settings {
     pub fn write_instance(&self, instance: &mut serde_json::Value) {
         use serde_json::json;
         let claude = instance["driver"] == "claudeAgent";
+        if instance["driver"] == "antigravity" {
+            instance["config"]["authMethod"] = json!(self.antigravity_auth);
+        }
         let config = &mut instance["config"];
         config["launchArgs"] = json!(self.launch_args);
         if claude {

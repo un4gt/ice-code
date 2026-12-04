@@ -19,9 +19,11 @@ embed-resource = "3"
 alacritty_terminal = { version = "0.26", default-features = false }
 cosmic-text = "0.15"
 flate2 = "1"
+ice-ui = { path = "../ui" }
 iced = { workspace = true, features = ["advanced", "tiny-skia", "wgpu", "tokio", "advanced-shaping", "x11", "canvas", "markdown", "svg", "image"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 notify = "8"
+mime_guess = "2"
 open = "5"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.12", default-features = false }
@@ -34,7 +36,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-shadcn-iced = { version = "0.3.1", default-features = false, features = ["geist", "lucide"] }
+shadcn-iced = { workspace = true, features = ["geist", "lucide"] }
 tar = "0.4"
 ice-code-server = { path = "../server" }
 tempfile = "3"

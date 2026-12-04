@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use ice_code_server::local::Session;
 use iced::Task;
 use t3coder_core::orchestration::ThreadMutation;
-use t3coder_server::local::Session;
 use uuid::Uuid;
 
 use crate::app::backend;

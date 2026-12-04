@@ -1,9 +1,9 @@
 use std::{collections::BTreeSet, sync::LazyLock};
 
 use iced::{
-    Center, Color, Element, Fill, Pixels,
+    Center, Color, Element, Fill,
     font::Weight,
-    widget::{Space, Text, container, image, row, svg, text},
+    widget::{Space, Text, container, row, svg, text},
 };
 use shadcn_iced::{
     button::Size,
@@ -80,7 +80,7 @@ pub(super) fn dropdown<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let anchor = style::control_with(
         row![
-            text(label).size(13),
+            text(label).size(ice_ui::DEFAULT_TEXT_SIZE),
             lucide::CHEVRON_DOWN.sized(14).color(cs.muted)
         ]
         .spacing(5)
@@ -112,7 +112,7 @@ pub(super) fn checked_row<'a, M: 'a>(
     checked: bool,
     trailing: Option<Element<'a, M>>,
 ) -> listbox::ItemRow<'a, M> {
-    let check = container(checked.then(|| lucide::CHECK.sized(16))).center(16);
+    let check = container(checked.then(|| lucide::CHECK.sized(14))).center(14);
     listbox::row(
         row![check, content.into()].spacing(8).align_y(Center),
         trailing,
@@ -122,7 +122,7 @@ pub(super) fn checked_row<'a, M: 'a>(
 }
 
 pub(super) fn filter_label(label: impl iced::widget::text::IntoFragment<'static>) -> Text<'static> {
-    text(label).size(14).line_height(Pixels(20.0))
+    text(label).size(ice_ui::DEFAULT_TEXT_SIZE)
 }
 
 pub(super) fn environment_menu<M: Clone + 'static>(
@@ -222,17 +222,7 @@ pub(super) fn provider_mark<M: 'static>(
         OpenCode => mark!("opencode"),
         Pi => mark!("pi"),
         Muse => mark!("muse"),
-        Antigravity => {
-            static MARK: LazyLock<image::Handle> = LazyLock::new(|| {
-                image::Handle::from_bytes(
-                    include_bytes!("../../../../../assets/providers/antigravity.png").as_slice(),
-                )
-            });
-            return image::Image::new(MARK.clone())
-                .width(size)
-                .height(size)
-                .into();
-        }
+        Antigravity => return crate::app::brand::antigravity_icon(size),
     };
     svg::Svg::new(mark)
         .width(size)

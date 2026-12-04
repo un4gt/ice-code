@@ -302,9 +302,9 @@ impl Projection {
                 item.status = match status {
                     TurnStatus::Completed => ActivityStatus::Completed,
                     TurnStatus::Interrupted => ActivityStatus::Interrupted,
-                    TurnStatus::Failed { .. } | TurnStatus::UsageLimit { .. } => {
-                        ActivityStatus::Failed
-                    }
+                    TurnStatus::Failed { .. }
+                    | TurnStatus::UsageLimit { .. }
+                    | TurnStatus::InvalidHistory { .. } => ActivityStatus::Failed,
                 };
                 events.push_back(ProviderEvent::Activity {
                     turn: turn.clone(),

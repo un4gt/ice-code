@@ -172,6 +172,11 @@ impl Request<'_> {
         self
     }
 
+    pub fn body(mut self, data: Vec<u8>) -> Self {
+        self.body = Ok(Bytes::from(data));
+        self
+    }
+
     pub fn json(mut self, value: &impl Serialize) -> Self {
         self.body = serde_json::to_vec(value)
             .map(Bytes::from)

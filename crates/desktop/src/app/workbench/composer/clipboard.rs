@@ -6,8 +6,8 @@ use std::{
 };
 
 use clipboard_win::{Clipboard, formats, get, raw};
+use ice_code_server::local::MAX_ATTACHMENT_BYTES;
 use image::{DynamicImage, ImageDecoder, ImageFormat, Limits, codecs::bmp::BmpDecoder};
-use t3coder_server::local::MAX_ATTACHMENT_BYTES;
 
 use super::DraftFile;
 

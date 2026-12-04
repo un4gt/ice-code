@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Padding, Size as Viewport, Subscription, Task,
     widget::{Space, Stack, column, container, row, text},
@@ -14,7 +15,6 @@ use shadcn_iced::{
 use t3coder_core::orchestration::{
     ModelSelection, Project, Thread, ThreadMutation, ThreadSection, Workspace,
 };
-use t3coder_server::local::Session;
 use time::OffsetDateTime;
 
 use super::{
@@ -713,6 +713,7 @@ impl Workbench {
                         parent,
                         state.session.as_ref(),
                         conversation_directory(self.project.as_ref(), parent),
+                        state.remote.as_ref(),
                     )
                     .map(Message::Agents);
                 if returning {
@@ -737,6 +738,7 @@ impl Workbench {
                             parent,
                             state.session.as_ref(),
                             conversation_directory(self.project.as_ref(), parent),
+                            state.remote.as_ref(),
                         )
                         .map(Message::Agents)
                 }
@@ -1742,6 +1744,24 @@ impl Workbench {
             ]
         } else {
             let mut dock = column![composer].spacing(measure * 0.35).width(Fill);
+            if state.remote.is_some()
+                && let Some(thread) = thread
+                && !thread.subagents.is_empty()
+            {
+                let mut children = row![].spacing(4);
+                for child in &thread.subagents {
+                    children = children.push(
+                        style::control(
+                            child.title.as_deref().unwrap_or(&child.id),
+                            ButtonStyle::Quiet,
+                        )
+                        .on_press(Message::Agents(agents::Message::Open(
+                            agents::path_to(&child.id, &thread.subagents),
+                        ))),
+                    );
+                }
+                dock = dock.push(children.wrap());
+            }
             if draft_project.is_some() {
                 dock = dock.push(self.execution_context(
                     chat_width,

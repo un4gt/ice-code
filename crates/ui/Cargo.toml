@@ -1,0 +1,8 @@
+[package]
+name = "ice-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iced = { workspace = true }
+shadcn-iced = { workspace = true, features = ["geist", "lucide"] }

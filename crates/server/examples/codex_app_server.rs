@@ -4,7 +4,7 @@ use std::{
 };
 
 use clap::Parser;
-use t3coder_server::provider::{
+use ice_code_server::provider::{
     Codex, Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus,
 };
 

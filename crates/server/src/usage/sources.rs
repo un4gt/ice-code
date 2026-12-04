@@ -132,7 +132,7 @@ pub(super) fn discover(
             ProviderDriver::Claude => Provider::Claude,
             ProviderDriver::OpenCode => Provider::OpenCode,
             ProviderDriver::Pi => Provider::Pi,
-            ProviderDriver::Acp => continue,
+            ProviderDriver::Acp | ProviderDriver::Antigravity => continue,
         };
         match provider {
             Provider::OpenCode => {

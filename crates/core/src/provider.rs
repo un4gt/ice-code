@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod claude;
 pub mod instance;
 pub mod inventory;
@@ -141,6 +142,7 @@ pub enum ProviderDriver {
     #[serde(alias = "claudeAgent")]
     Claude,
     OpenCode,
+    Antigravity,
     Pi,
     #[serde(alias = "acpRegistry")]
     Acp,
@@ -148,11 +150,14 @@ pub enum ProviderDriver {
 
 impl ProviderDriver {
     pub fn has_launch_settings(self) -> bool {
-        matches!(self, Self::Claude | Self::Pi)
+        matches!(self, Self::Claude | Self::Pi | Self::Antigravity)
     }
 
     pub fn supports_steer(self) -> bool {
-        matches!(self, Self::Codex | Self::OpenCode | Self::Pi)
+        matches!(
+            self,
+            Self::Codex | Self::OpenCode | Self::Pi | Self::Antigravity
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -162,11 +167,12 @@ impl ProviderDriver {
             Self::OpenCode => "OpenCode",
             Self::Pi => "Pi",
             Self::Acp => "ACP",
+            Self::Antigravity => "Antigravity",
         }
     }
 
     pub fn default_enabled(self) -> bool {
-        !matches!(self, Self::Pi | Self::OpenCode)
+        !matches!(self, Self::Pi | Self::OpenCode | Self::Antigravity)
     }
 
     pub fn driver_kind(self) -> &'static str {
@@ -176,13 +182,16 @@ impl ProviderDriver {
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
             Self::Acp => "acpRegistry",
+            Self::Antigravity => "antigravity",
         }
     }
 
     pub fn permissions(self) -> &'static [PermissionMode] {
         use PermissionMode::*;
         match self {
-            Self::Codex | Self::Claude => &[Supervised, AutoAcceptEdits, Auto, FullAccess],
+            Self::Codex | Self::Claude | Self::Antigravity => {
+                &[Supervised, AutoAcceptEdits, Auto, FullAccess]
+            }
             Self::OpenCode => &[Supervised, AutoAcceptEdits, FullAccess],
             Self::Pi => &[FullAccess],
             Self::Acp => &[Supervised],
@@ -191,7 +200,7 @@ impl ProviderDriver {
 
     pub fn default_permission(self) -> PermissionMode {
         match self {
-            Self::Pi | Self::Acp => PermissionMode::Supervised,
+            Self::Pi | Self::Acp | Self::Antigravity => PermissionMode::Supervised,
             _ => PermissionMode::AutoAcceptEdits,
         }
     }
@@ -223,6 +232,14 @@ pub struct ProviderRuntime {
     pub inventory: inventory::Inventory,
     #[serde(default)]
     pub usage_limits: Option<UsageLimits>,
+    #[serde(default)]
+    pub usage_status: Option<String>,
+    #[serde(default)]
+    pub runtime_missing: bool,
+    #[serde(default)]
+    pub managed_runtime: bool,
+    #[serde(default)]
+    pub install_bytes: Option<u64>,
     pub resolved_path: Option<PathBuf>,
     pub version: Option<String>,
     pub discovery_source: Option<String>,
@@ -230,6 +247,8 @@ pub struct ProviderRuntime {
     pub auth: AuthStatus,
     #[serde(default)]
     pub auth_label: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub environment_auth: bool,
     #[serde(skip)]
     pub claude_model_routes: BTreeMap<String, String>,
 }

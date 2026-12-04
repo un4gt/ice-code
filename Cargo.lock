@@ -2898,8 +2898,10 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "flate2",
  "futures-util",
  "git2",
+ "hex",
  "hostname",
  "if-addrs",
  "image",
@@ -2919,6 +2921,7 @@ dependencies = [
  "serde",
  "serde_json",
  "t3coder-core",
+ "tar",
  "tempfile",
  "time",
  "tokio",
@@ -2941,10 +2944,12 @@ dependencies = [
  "embed-resource",
  "flate2",
  "ice-code-server",
+ "ice-ui",
  "iced",
  "iced_runtime",
  "image",
  "libloading",
+ "mime_guess",
  "notify",
  "open",
  "percent-encoding",
@@ -2987,6 +2992,14 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg 0.56.0",
  "zbus",
+]
+
+[[package]]
+name = "ice-ui"
+version = "0.1.0"
+dependencies = [
+ "iced",
+ "shadcn-iced",
 ]
 
 [[package]]

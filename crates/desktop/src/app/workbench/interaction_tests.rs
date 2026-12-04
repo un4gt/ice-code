@@ -607,8 +607,8 @@ async fn stop_button_paints_a_white_square_on_a_red_circle()
 #[tokio::test]
 async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_active_turn()
 -> Result<(), Box<dyn std::error::Error>> {
+    use ice_code_server::local::{ProviderCatalog, ProviderDriver};
     use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, ProviderModel};
-    use t3coder_server::local::{ProviderCatalog, ProviderDriver};
     let dir = tempfile::tempdir()?;
     let mut state = Backend::default();
     let mut settings = Settings::load_for_test(dir.path());
@@ -1225,8 +1225,8 @@ async fn settings_editors_keep_their_confirm_buttons_visible()
 async fn provider_settings_adapt_to_window_width_without_focusing_search()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::app::settings::{Message as SettingsMessage, Page, providers};
+    use ice_code_server::local::{ProviderCatalog, ProviderDriver};
     use t3coder_core::orchestration::ProviderModel;
-    use t3coder_server::local::{ProviderCatalog, ProviderDriver};
 
     let directory = tempfile::tempdir()?;
     let mut settings = Settings::load_for_test(directory.path());
@@ -1441,7 +1441,7 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
 async fn sharing_dialog_creates_copyable_links_and_dismisses_inside_settings()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::app::settings::{Message as SettingsMessage, Page, sharing::Message};
-    use t3coder_server::{local::Session, sharing::Sharing};
+    use ice_code_server::{local::Session, sharing::Sharing};
 
     let directory = tempfile::tempdir()?;
     let session = Session::open(directory.path())?;
@@ -1841,8 +1841,8 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
 #[tokio::test]
 async fn overflowing_thread_and_model_lists_keep_controls_clear_of_scrollbars()
 -> Result<(), Box<dyn std::error::Error>> {
+    use ice_code_server::local::{ProviderCatalog, ProviderDriver};
     use t3coder_core::{config::ConfigFile, orchestration::ProviderModel};
-    use t3coder_server::local::{ProviderCatalog, ProviderDriver};
 
     let folder = tempfile::tempdir()?;
     let mut settings = Settings::load_for_test(folder.path());

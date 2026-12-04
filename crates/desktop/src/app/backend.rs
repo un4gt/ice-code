@@ -1,13 +1,13 @@
 use std::{io, path::PathBuf};
 
+use ice_code_server::local::{ProviderCatalogs, Session};
+use ice_code_server::sharing::Sharing;
 use iced::{
     Task,
     futures::{SinkExt, Stream},
     stream,
 };
 use t3coder_core::orchestration::{RunStatus, Workspace};
-use t3coder_server::local::{ProviderCatalogs, Session};
-use t3coder_server::sharing::Sharing;
 
 #[derive(Debug)]
 pub(super) struct Connection {
@@ -35,7 +35,7 @@ pub(super) struct Backend {
     pub session: Option<Session>,
     pub sharing: Option<Sharing>,
     pub sharing_error: Option<String>,
-    pub clients: Vec<t3coder_server::sharing::Client>,
+    pub clients: Vec<ice_code_server::sharing::Client>,
     pub remote: Option<super::settings::providers::remote::Remote>,
     pub workspace: Workspace,
     pub providers: Option<ProviderCatalogs>,

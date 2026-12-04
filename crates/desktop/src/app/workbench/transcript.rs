@@ -3,6 +3,10 @@ use std::{
     path::Path,
 };
 
+use ice_code_server::local::{
+    Session,
+    diff::{self, TurnFile},
+};
 use iced::{
     Element, Fill, Padding, Task, clipboard,
     widget::{Container, Space, Stack, column, container, image, markdown, row, scrollable, text},
@@ -16,10 +20,6 @@ use shadcn_iced::{
 };
 use t3coder_core::orchestration::{
     ActivityStatus, AssistantMessage, Attachment, Thread, TimelineEntry,
-};
-use t3coder_server::local::{
-    Session,
-    diff::{self, TurnFile},
 };
 use uuid::Uuid;
 

@@ -33,6 +33,7 @@ enum TitleKind {
 struct TitleRequest {
     revision: u64,
     first_run_id: Uuid,
+    project_id: String,
     model: ModelSelection,
     prompt: String,
 }
@@ -81,7 +82,7 @@ impl Orchestration {
             if !self.title_provider_available(Some(&draft.threads[thread_id].project_id)) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
-                    "Enable and connect Codex to generate a thread title",
+                    "Enable a provider that supports title generation",
                 ));
             }
             let request = prepare_title(&mut draft, thread_id, TitleKind::Regeneration)?;
@@ -109,13 +110,7 @@ impl Orchestration {
             let service = Arc::clone(self);
             let thread_id = thread_id.to_owned();
             self.runtime.spawn(async move {
-                let model = service.title_model(None, &request.model);
-                let result = codex::generate(
-                    &service.codex_executable(),
-                    model.as_deref(),
-                    &request.prompt,
-                )
-                .await;
+                let result = service.generate_title_text(&request, None).await;
                 if let Err(error) = service.finish_requested_title(&thread_id, &request, result) {
                     eprintln!("Could not persist the thread title: {error}");
                 }
@@ -208,21 +203,110 @@ impl Orchestration {
         if !self.title_provider_available(project.as_deref()) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "Enable and connect Codex to generate a thread title",
+                "Enable a provider that supports title generation",
             ));
         }
         let request = self.reserve_title(thread_id, kind)?;
-        let model = self.title_model(title_model.as_deref(), &request.model);
-        let title =
-            codex::generate(&self.codex_executable(), model.as_deref(), &request.prompt).await?;
+        let title = self
+            .generate_title_text(&request, title_model.as_deref())
+            .await?;
         self.complete_title(thread_id, &request, title)
     }
 
     fn title_provider_available(&self, project: Option<&str>) -> bool {
-        self.catalog
+        self.catalog.borrow().values().any(|c| {
+            c.available
+                && c.enabled_for(project)
+                && (c.instance_id == CODEX_INSTANCE
+                    || (c.driver == crate::local::ProviderDriver::Antigravity
+                        && crate::provider::antigravity::profile::helpers_allowed(
+                            &crate::provider::antigravity::profile::active_root(
+                                self.userdata(),
+                                &c.instance_id,
+                                c.runtime.environment_auth,
+                            ),
+                        )))
+        })
+    }
+
+    async fn generate_title_text(
+        &self,
+        request: &TitleRequest,
+        selected: Option<&str>,
+    ) -> io::Result<String> {
+        self.generate_subject(
+            &request.project_id,
+            &request.model,
+            &request.prompt,
+            selected,
+        )
+        .await
+    }
+
+    pub(crate) async fn generate_subject(
+        &self,
+        project: &str,
+        selection: &ModelSelection,
+        prompt: &str,
+        selected: Option<&str>,
+    ) -> io::Result<String> {
+        use crate::provider::{antigravity, registry};
+        let mut providers: Vec<_> = self
+            .catalog
             .borrow()
-            .get(CODEX_INSTANCE)
-            .is_some_and(|catalog| catalog.available && catalog.enabled_for(project))
+            .values()
+            .filter(|c| {
+                c.available
+                    && c.enabled_for(Some(project))
+                    && (c.driver == crate::local::ProviderDriver::Antigravity
+                        || c.instance_id == CODEX_INSTANCE)
+            })
+            .cloned()
+            .collect();
+        providers.sort_by_key(|c| {
+            (
+                c.instance_id != selection.instance_id,
+                c.instance_id != CODEX_INSTANCE,
+            )
+        });
+        for catalog in providers {
+            if catalog.instance_id == CODEX_INSTANCE {
+                let model = self.title_model(selected, selection);
+                return codex::generate(&self.codex_executable(), model.as_deref(), prompt).await;
+            }
+            let Some(config) = registry::instances(&self.config)?.remove(&catalog.instance_id)
+            else {
+                continue;
+            };
+            let Some(model) = catalog
+                .models
+                .iter()
+                .find(|m| catalog.instance_id == selection.instance_id && m.slug == selection.model)
+                .or_else(|| catalog.models.iter().find(|m| m.is_default))
+            else {
+                continue;
+            };
+            let prompt = format!(
+                "{}\nReturn JSON containing one string field named title.",
+                prompt
+            );
+            match antigravity::text::generate(
+                &config,
+                self.userdata(),
+                &catalog.instance_id,
+                &model.slug,
+                &prompt,
+            )
+            .await
+            {
+                Ok(title) => return codex::clean_title(&title),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other(
+            "No enabled provider is available for text generation",
+        ))
     }
 
     fn reserve_title(&self, thread_id: &str, kind: TitleKind) -> io::Result<TitleRequest> {
@@ -337,6 +421,7 @@ fn prepare_title(
     Ok(TitleRequest {
         revision: thread.title_revision,
         first_run_id: first_run.id,
+        project_id: thread.project_id.clone(),
         model,
         prompt: format!("{instruction}\n{TITLE_RULES}\n\n{context}"),
     })

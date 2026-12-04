@@ -8,11 +8,11 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint, builder::BoolishValueParser};
+use ice_code_server::launch::LaunchOptions;
 use t3coder_core::{
     desktop_activation,
     runtime::{RuntimeMode, RuntimePaths, resolve_path},
 };
-use t3coder_server::launch::LaunchOptions;
 use url::Url;
 
 #[derive(Parser)]

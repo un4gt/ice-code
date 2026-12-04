@@ -1,3 +1,4 @@
+use ice_code_server::local::ProviderDriver;
 use iced::{
     Center, Element, Fill,
     widget::{button::Status, column, container, row, text},
@@ -9,7 +10,6 @@ use shadcn_iced::{
     tokens,
 };
 use t3coder_core::orchestration::Project;
-use t3coder_server::local::ProviderDriver;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{DraftRow, Message, View, short};
@@ -215,6 +215,7 @@ fn provider_icon(instance_id: &str, cs: Colors) -> Element<'static, Message> {
         "claude" => Some(ProviderDriver::Claude),
         "opencode" => Some(ProviderDriver::OpenCode),
         "pi" => Some(ProviderDriver::Pi),
+        "antigravity" => Some(ProviderDriver::Antigravity),
         _ => None,
     };
     brand::provider_icon(driver, cs.muted, 13)
