@@ -383,6 +383,9 @@ impl Snapshot {
     pub(super) fn patch(&self, change: super::Change) -> io::Result<Value> {
         use super::Change;
         match change {
+            Change::InstallClaudeRuntime(id) => Ok(
+                json!({"patch": {}, "providerInstanceMutation": {"operation": "installClaudeRuntime", "instanceId": id}}),
+            ),
             Change::Preferences(patch) => Ok(json!({"patch":patch})),
             Change::Project(..) => Err(io::Error::other(
                 "Project edits require the latest settings",

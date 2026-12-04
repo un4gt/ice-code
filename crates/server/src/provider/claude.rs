@@ -22,6 +22,7 @@ use super::{
 
 mod events;
 mod protocol;
+pub(crate) mod setup;
 mod transport;
 
 use super::{discovery, registry::ProviderRuntime};
@@ -36,6 +37,8 @@ const MAX_ATTACHMENTS: usize = 8;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Config {
+    #[serde(skip)]
+    pub(crate) managed_runtime: Option<PathBuf>,
     #[serde(skip)]
     pub(crate) pinned_aliases: Vec<String>,
     #[serde(skip)]
@@ -767,14 +770,19 @@ fn locate_sidecar(config: &Config, resources: &Path) -> io::Result<PathBuf> {
     if packaged.is_file() {
         return Ok(packaged);
     }
+    if let Some(root) = &config.managed_runtime
+        && let Some(entry) = setup::installed(root)
+    {
+        return Ok(entry);
+    }
     if cfg!(debug_assertions) {
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/claude/sidecar/sidecar.mjs");
-        if source.is_file() {
+        if source.is_file() && source.with_file_name("node_modules").is_dir() {
             return Ok(source);
         }
     }
-    existing_file(packaged, "Claude sidecar")
+    Err(io::Error::new(io::ErrorKind::NotFound, setup::REQUIRED))
 }
 
 #[cfg(windows)]

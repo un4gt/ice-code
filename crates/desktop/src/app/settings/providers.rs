@@ -118,6 +118,7 @@ pub(in crate::app) enum Change {
     Preferences(ModelPreferencesPatch),
     Custom(String, String, bool),
     Configure(Draft),
+    InstallClaudeRuntime(String),
     NameCustom(String, String, String),
     Toggle(String, bool),
     Project(String, String, Option<bool>),
@@ -127,7 +128,8 @@ impl Change {
     fn instance(&self) -> Option<&str> {
         match self {
             Self::Configure(draft) => Some(&draft.id),
-            Self::Toggle(id, _)
+            Self::InstallClaudeRuntime(id)
+            | Self::Toggle(id, _)
             | Self::Custom(id, ..)
             | Self::NameCustom(id, ..)
             | Self::Project(_, id, _) => Some(id),
@@ -156,6 +158,7 @@ impl Change {
                     )
                     .await
             }
+            Self::InstallClaudeRuntime(id) => session.install_claude_runtime(&id).await,
             Self::Toggle(id, enabled) => session.set_provider_enabled(id, enabled).await,
             Self::Project(project, id, enabled) => {
                 session.set_project_provider(&[project], &id, enabled).await
@@ -1037,6 +1040,29 @@ fn detail<'a>(
     } else {
         catalog.error.as_deref().unwrap_or("Checking…")
     };
+    let setup = status
+        .strip_prefix(t3coder_core::provider::claude::SETUP_REQUIRED)
+        .filter(|_| catalog.driver == ProviderDriver::Claude);
+    let setup_button = setup.map(|reason| {
+        style::control(
+            if reason.trim().is_empty() {
+                "Install runtime"
+            } else {
+                "Retry"
+            },
+            ButtonStyle::Quiet,
+        )
+        .on_press_maybe(can_edit.then(|| {
+            message(Message::Apply(Change::InstallClaudeRuntime(
+                catalog.instance_id.clone(),
+            )))
+        }))
+        .into()
+    });
+    let status = setup
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or(status);
     let command_label = if catalog.driver == ProviderDriver::Acp {
         "Command"
     } else {
@@ -1088,7 +1114,7 @@ fn detail<'a>(
         .align_y(Center)
         .padding([rem(0.25), rem(1.0)]),
         Space::new().height(10),
-        detail_row("Status", Some(status.to_owned()), None, cs),
+        detail_row("Status", Some(status.to_owned()), setup_button, cs),
         editor.project.as_ref().map(|project| {
             let overridden = catalog.project_enabled.contains_key(project);
             detail_row(

@@ -56,6 +56,13 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
         .as_object()
         .ok_or_else(|| super::commands::missing("Settings patch"))?;
     if let Some(mutation) = payload.get("providerInstanceMutation") {
+        if patch.is_empty() && mutation["operation"] == "installClaudeRuntime" {
+            let id = mutation["instanceId"]
+                .as_str()
+                .ok_or_else(|| super::commands::missing("Provider ID"))?;
+            state.orchestration.install_claude_runtime(id).await?;
+            return super::environment_config(state).map(|(settings, _)| settings);
+        }
         if !patch.is_empty() || mutation["operation"] != "upsert" {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

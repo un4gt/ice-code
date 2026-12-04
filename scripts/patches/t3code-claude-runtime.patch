@@ -1,0 +1,79 @@
+--- a/apps/web/src/components/settings/ProviderInstanceCard.tsx
++++ b/apps/web/src/components/settings/ProviderInstanceCard.tsx
+@@ -40,6 +40,7 @@
+ } from "@t3tools/shared/model";
+ import { cn } from "../../lib/utils";
+ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
++import { usePersistEnvironmentProviderInstanceMutation } from "../../hooks/useSettings";
+ import { useStableCallback } from "../../hooks/useStableCallback";
+ import { normalizeProviderAccentColor } from "../../providerInstances";
+ import { Badge } from "../ui/badge";
+@@ -88,6 +89,35 @@
+ } from "./providerStatus";
+ 
+ const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
++
++function ClaudeRuntimeSetup({ environmentId, instanceId, reason, readOnly }: {
++  environmentId: EnvironmentId;
++  instanceId: ProviderInstanceId;
++  reason: string;
++  readOnly: boolean;
++}) {
++  const gt = useGT();
++  const install = usePersistEnvironmentProviderInstanceMutation(environmentId);
++  const [pending, setPending] = useState(false);
++  const [requestFailed, setRequestFailed] = useState(false);
++  const start = async () => {
++    setPending(true);
++    try {
++      const result = await install({ operation: "installClaudeRuntime", instanceId });
++      setRequestFailed(result._tag === "Failure");
++    } finally {
++      setPending(false);
++    }
++  };
++  return (
++    <div className="flex items-center gap-2 text-xs" aria-live="polite">
++      <span>{requestFailed ? gt("Could not start setup. Reconnect and retry.") : reason || gt("Claude runtime setup required.")}</span>
++      <Button size="xs" variant="outline" disabled={pending || readOnly} onClick={() => void start()}>
++        {reason || requestFailed ? gt("Retry") : gt("Install runtime")}
++      </Button>
++    </div>
++  );
++}
+ 
+ function ProviderStatusDiagnostic({
+   detail,
+@@ -1288,7 +1318,18 @@
+   );
+ 
+   // Provider status gets its own row instead of hanging under the name field.
+-  const statusContent = (
++  const runtimePrefix = "Claude runtime setup required.";
++  const runtimeStatus = enabled && instance.driver === "claudeAgent" ? liveProvider?.message : undefined;
++  const statusContent = runtimeStatus?.startsWith(runtimePrefix) && environmentId ? (
++    <ClaudeRuntimeSetup
++      environmentId={environmentId}
++      instanceId={instanceId}
++      reason={runtimeStatus.slice(runtimePrefix.length).trim()}
++      readOnly={readOnly}
++    />
++  ) : runtimeStatus === "Installing Claude runtime…" ? (
++    <span className="flex items-center gap-2 text-xs" role="status"><Spinner size="sm" />{runtimeStatus}</span>
++  ) : (
+     <>
+       <ProviderStatusDiagnostic detail={statusDiagnostic}>
+         <div
+--- a/packages/contracts/src/providerInstance.ts
++++ b/packages/contracts/src/providerInstance.ts
+@@ -84,6 +84,10 @@
+ 
+ export const ProviderInstanceMutation = Schema.Union([
+   Schema.Struct({
++    operation: Schema.Literal("installClaudeRuntime"),
++    instanceId: ProviderInstanceId,
++  }),
++  Schema.Struct({
+     operation: Schema.Literal("create"),
+     instanceId: ProviderInstanceId,
+     instance: ProviderInstanceConfig,

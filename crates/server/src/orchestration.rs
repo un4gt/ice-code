@@ -110,6 +110,7 @@ struct Store {
     idle_acp: HashMap<String, native_sessions::LiveAcp>,
     shutting_down: bool,
     secret_waiters: HashMap<Uuid, usize>,
+    claude_setup: HashMap<String, crate::provider::claude::setup::Status>,
 }
 
 struct ActiveRun {
@@ -261,6 +262,7 @@ impl Orchestration {
                 idle_acp: HashMap::new(),
                 shutting_down: false,
                 secret_waiters: HashMap::new(),
+                claude_setup: HashMap::new(),
             }),
             changes: watch::Sender::new(sequence),
             terminals: terminal::Manager::new(),
@@ -452,6 +454,23 @@ impl Orchestration {
                 .collect();
             let enabled = catalog.enabled_in_any_project();
             registry::include_custom_models(&mut catalog);
+            let setup = if enabled
+                && config.driver == ProviderDriver::Claude
+                && !config.options.contains_key("sidecar_path")
+            {
+                self.lock()
+                    .ok()
+                    .and_then(|store| store.claude_setup.get(&id).copied())
+            } else {
+                None
+            };
+            if setup == Some(crate::provider::claude::setup::Status::Installing) {
+                catalog.error = Some(crate::provider::claude::setup::INSTALLING.into());
+                self.catalog.send_modify(|entries| {
+                    entries.insert(id.clone(), catalog);
+                });
+                continue;
+            }
             if !enabled || only.is_some() {
                 self.catalog.send_modify(|entries| {
                     if enabled
@@ -471,13 +490,24 @@ impl Orchestration {
                 });
             }
             if enabled {
-                jobs.push((id, rev, config, catalog));
+                jobs.push((id, rev, config, catalog, setup));
             }
         }
         drop(revisions);
         stream::iter(jobs)
-            .for_each_concurrent(4, |(id, rev, config, catalog)| async move {
+            .for_each_concurrent(4, |(id, rev, config, catalog, setup)| async move {
                 let mut probed = self.probe_provider(catalog, &config).await;
+                if let Some(crate::provider::claude::setup::Status::Failed(reason)) = setup
+                    && !probed.available
+                    && (probed.runtime.resolved_path.is_none()
+                        || probed.error.as_deref()
+                            == Some(crate::provider::claude::setup::REQUIRED))
+                {
+                    probed.error = Some(format!(
+                        "{} {reason}",
+                        crate::provider::claude::setup::REQUIRED
+                    ));
+                }
                 let revisions = self.probe_revisions.lock().await;
                 if revisions.get(&id) != Some(&rev) {
                     return;

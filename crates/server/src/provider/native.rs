@@ -64,14 +64,17 @@ impl NativeProviders {
         servers: &BTreeMap<String, serde_json::Value>,
     ) -> io::Result<Connected> {
         match config.driver {
-            ProviderDriver::Claude => {
-                Claude::connect(&claude_config(config)?, cwd, userdata, instance_id)
-                    .await
-                    .map(|mut provider| {
-                        provider.mcp_servers = crate::mcp::configuration::sdk_servers(servers);
-                        Connected::Claude(provider)
-                    })
-            }
+            ProviderDriver::Claude => Claude::connect(
+                &claude_config(config, userdata)?,
+                cwd,
+                userdata,
+                instance_id,
+            )
+            .await
+            .map(|mut provider| {
+                provider.mcp_servers = crate::mcp::configuration::sdk_servers(servers);
+                Connected::Claude(provider)
+            }),
             ProviderDriver::OpenCode => self
                 .opencode(
                     config,
@@ -112,7 +115,9 @@ impl NativeProviders {
         id: &str,
     ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
         match config.driver {
-            ProviderDriver::Claude => Claude::inventory(&claude_config(config)?, cwd).await,
+            ProviderDriver::Claude => {
+                Claude::inventory(&claude_config(config, userdata)?, cwd).await
+            }
             ProviderDriver::OpenCode => {
                 self.opencode(config, cwd, userdata, id, &mut Default::default())
                     .await?
@@ -134,7 +139,9 @@ impl NativeProviders {
         runtime: &mut ProviderRuntime,
     ) -> io::Result<Vec<ProviderModel>> {
         match config.driver {
-            ProviderDriver::Claude => Claude::probe(&claude_config(config)?, cwd, runtime).await,
+            ProviderDriver::Claude => {
+                Claude::probe(&claude_config(config, userdata)?, cwd, runtime).await
+            }
             ProviderDriver::OpenCode => {
                 self.opencode(config, cwd, userdata, instance_id, runtime)
                     .await?
@@ -224,8 +231,12 @@ fn pi_config(config: &ProviderInstanceConfig) -> io::Result<pi::Config> {
     Ok(runtime)
 }
 
-fn claude_config(config: &ProviderInstanceConfig) -> io::Result<super::claude::Config> {
+pub(crate) fn claude_config(
+    config: &ProviderInstanceConfig,
+    userdata: &Path,
+) -> io::Result<super::claude::Config> {
     let mut runtime: super::claude::Config = decode(config)?;
+    runtime.managed_runtime = Some(userdata.join("providers/claude"));
     runtime.settings = config.resolved_instance_settings()?;
     runtime.pinned_aliases = config
         .custom_models

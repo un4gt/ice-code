@@ -304,6 +304,10 @@ impl Session {
         Ok(target)
     }
 
+    pub async fn install_claude_runtime(&self, id: &str) -> io::Result<()> {
+        self.0.install_claude_runtime(id).await
+    }
+
     pub async fn refresh_providers(&self) {
         self.0.reload_catalog().await;
     }

@@ -47,3 +47,6 @@ impl Settings {
         self == &Self::default()
     }
 }
+
+/// Status text also sent to older clients through the provider catalog.
+pub const SETUP_REQUIRED: &str = "Claude runtime setup required.";
