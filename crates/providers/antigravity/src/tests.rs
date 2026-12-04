@@ -1,11 +1,9 @@
-use super::super::{
-    Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus, registry::ProviderDriver,
-};
 use super::*;
 use ice::{orchestration::TurnOptions, provider::instance::Variable};
+use ice_provider::{FileInput, Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus};
 
-fn fixture(root: &Path) -> io::Result<ProviderInstanceConfig> {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/antigravity/mock.py");
+fn fixture(root: &Path) -> io::Result<Config> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mock.py");
     let executable = root.join(if cfg!(windows) { "agy.cmd" } else { "agy" });
     #[cfg(windows)]
     fs::write(
@@ -23,9 +21,10 @@ fn fixture(root: &Path) -> io::Result<ProviderInstanceConfig> {
         )?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
     }
-    let mut config = ProviderInstanceConfig::builtin(ProviderDriver::Antigravity);
-    config.set_command(executable.to_string_lossy().into_owned());
-    Ok(config)
+    Ok(Config {
+        binary_path: Some(executable.to_string_lossy().into_owned()),
+        ..Config::default()
+    })
 }
 
 #[tokio::test]
@@ -99,7 +98,7 @@ async fn default_provider_uses_the_environment_login_and_quota() -> io::Result<(
 #[ignore = "requires an authenticated agy on PATH with subscription quota support"]
 async fn installed_agy_authenticates_a_fresh_ice_profile() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
-    let config = ProviderInstanceConfig::builtin(ProviderDriver::Antigravity);
+    let config = Config::default();
     let mut runtime = ProviderRuntime::default();
     let models = probe(&config, temp.path(), "antigravity", &mut runtime).await?;
     assert!(!models.is_empty());
@@ -114,7 +113,7 @@ async fn account_login_and_quota_are_scoped_to_profile() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let mut config = fixture(root)?;
-    config.instance_settings = Some(Settings {
+    config.settings = Settings {
         environment: vec![
             Variable {
                 name: "geMini_apI_Key".into(),
@@ -128,7 +127,7 @@ async fn account_login_and_quota_are_scoped_to_profile() -> io::Result<()> {
             },
         ],
         ..Default::default()
-    });
+    };
     let a = Launch::prepare_profile_launch(
         &config,
         root,
@@ -256,7 +255,7 @@ async fn gateway_is_used_only_for_prompts_in_new_and_resumed_sessions() -> io::R
         Ok::<_, io::Error>(())
     });
     let mut config = fixture(root)?;
-    config.instance_settings = Some(Settings {
+    config.settings = Settings {
         antigravity_auth: AntigravityAuth::GeminiApiKey,
         environment: vec![
             Variable {
@@ -272,7 +271,7 @@ async fn gateway_is_used_only_for_prompts_in_new_and_resumed_sessions() -> io::R
             },
         ],
         ..Default::default()
-    });
+    };
     let mut runtime = ProviderRuntime::default();
     let launch = Launch::prepare_profile_launch(
         &config,
@@ -426,7 +425,7 @@ async fn attachments_follow_capabilities_and_preserve_path_fallback() -> io::Res
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let mut total = 0;
-    let text = super::super::FileInput {
+    let text = FileInput {
         path: "notes.txt".into(),
         image: false,
     };
@@ -441,7 +440,7 @@ async fn attachments_follow_capabilities_and_preserve_path_fallback() -> io::Res
         prompt::attachment(&text, root, &caps, &mut total).await?["type"],
         "text"
     );
-    let pdf = super::super::FileInput {
+    let pdf = FileInput {
         path: "file.pdf".into(),
         image: false,
     };
@@ -455,7 +454,7 @@ async fn attachments_follow_capabilities_and_preserve_path_fallback() -> io::Res
         "text"
     );
     assert_eq!(total, 9);
-    let image = super::super::FileInput {
+    let image = FileInput {
         path: "large.png".into(),
         image: true,
     };
@@ -471,92 +470,6 @@ async fn attachments_follow_capabilities_and_preserve_path_fallback() -> io::Res
             .is_err()
     );
     Ok(())
-}
-
-#[tokio::test]
-async fn daemon_wake_opens_a_continuation_for_approval() -> io::Result<()> {
-    use crate::orchestration::{NewThread, Orchestration, Prompt};
-    use ice::orchestration::{ActivityStatus, ModelSelection, PermissionMode, RunStatus};
-    let workspace = tempfile::tempdir()?;
-    let root = workspace.path();
-    let mut instance = fixture(root)?;
-    instance.enabled = Some(true);
-    let config = ice::config::ConfigFile::new(root.join("config.toml"));
-    config.update_section("providers", json!({
-        "fixture":instance,
-        "codex":{"driver":"codex","enabled":false}, "claude":{"driver":"claude","enabled":false},
-        "opencode":{"driver":"opencode","enabled":false}, "pi":{"driver":"pi","enabled":false}
-    }), |_| Ok(()))?;
-    let directory = profile_path(root, "fixture").join("antigravity-acp");
-    fs::create_dir_all(&directory)?;
-    fs::write(directory.join("antigravity-oauth-token"), "fixture-account")?;
-    let service = Orchestration::open_with_config(root, config)?;
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        service.refresh_catalog().await;
-        service.edit(|workspace| {
-            workspace.add_project("project".into(), root.into(), "Fixture".into(), None)
-        })?;
-        let model = ModelSelection {
-            instance_id: "fixture".into(),
-            model: "fixture-model".into(),
-        };
-        let mut changes = service.subscribe();
-        service.open_thread(
-            NewThread {
-                id: "wake".into(),
-                project_id: "project".into(),
-                title: "Background approval".into(),
-                model,
-                branch: None,
-            },
-            Some(Prompt {
-                id: "message".into(),
-                text: "wake for permission".into(),
-                attachments: vec![],
-                model: None,
-                options: TurnOptions {
-                    permissions: Some(PermissionMode::Supervised),
-                    ..Default::default()
-                },
-                output_schema: None,
-            }),
-        )?;
-        loop {
-            let runs = service.read(|workspace| workspace.threads["wake"].runs.clone())?;
-            if let [first, second] = runs.as_slice() {
-                assert_eq!(first.status, RunStatus::Completed);
-                if let Some(approval) = second.approvals.first() {
-                    assert_eq!(approval.prompt.directory.as_deref(), Some("fixture-dir"));
-                    assert!(
-                        approval
-                            .prompt
-                            .detail
-                            .as_deref()
-                            .is_some_and(|d| d.contains("echo ready"))
-                    );
-                    service.respond_to_approval("wake", second.id, approval.id, true)?;
-                }
-                if second.status == RunStatus::Completed {
-                    assert_eq!(first.activities.len(), 1);
-                    assert_eq!(first.activities[0].status, ActivityStatus::Completed);
-                    assert!(first.activities[0].detail.as_deref().is_some_and(|d| {
-                        d.contains("worker finished") && d.contains("Exit code: 0")
-                    }));
-                    assert_eq!(second.replies[0].text, "continued");
-                    assert!(second.activities.is_empty());
-                    break;
-                }
-            }
-            if let Some(error) = runs.last().and_then(|r| r.error.as_ref()) {
-                return Err(io::Error::other(error.clone()));
-            }
-            changes.changed().await.map_err(io::Error::other)?;
-        }
-        Ok(())
-    })
-    .await;
-    service.shutdown().await;
-    result.map_err(io::Error::other)?
 }
 
 #[test]

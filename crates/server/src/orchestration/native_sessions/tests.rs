@@ -107,3 +107,117 @@ async fn completed(service: &Orchestration, thread_id: &str) -> io::Result<Strin
     .await
     .map_err(io::Error::other)?
 }
+
+#[tokio::test]
+async fn daemon_wake_opens_a_continuation_for_approval() -> io::Result<()> {
+    use crate::provider::{
+        antigravity::profile_path,
+        registry::{ProviderDriver, ProviderInstanceConfig},
+    };
+    use ice::orchestration::{ActivityStatus, ModelSelection, PermissionMode, RunStatus};
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/antigravity/src/mock.py");
+    let executable = root.join(if cfg!(windows) { "agy.cmd" } else { "agy" });
+    #[cfg(windows)]
+    fs::write(
+        &executable,
+        format!("@echo off\r\npython -I -u \"{}\" %*\r\n", script.display()),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::copy(script, &executable)?;
+        let content = fs::read(&executable)?;
+        fs::write(
+            &executable,
+            [b"#!/usr/bin/env python3\n".as_slice(), &content].concat(),
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut instance = ProviderInstanceConfig::builtin(ProviderDriver::Antigravity);
+    instance.set_command(executable.to_string_lossy().into_owned());
+    instance.enabled = Some(true);
+    let config = ConfigFile::new(root.join("config.toml"));
+    config.update_section(
+        "providers",
+        json!({
+            "fixture": instance,
+            "codex": {"driver": "codex", "enabled": false},
+            "claude": {"driver": "claude", "enabled": false},
+            "opencode": {"driver": "opencode", "enabled": false},
+            "pi": {"driver": "pi", "enabled": false}
+        }),
+        |_| Ok(()),
+    )?;
+    let directory = profile_path(root, "fixture").join("antigravity-acp");
+    fs::create_dir_all(&directory)?;
+    fs::write(directory.join("antigravity-oauth-token"), "fixture-account")?;
+    let service = Orchestration::open_with_config(root, config)?;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        service.refresh_catalog().await;
+        service.edit(|workspace| {
+            workspace.add_project("project".into(), root.into(), "Fixture".into(), None)
+        })?;
+        let model = ModelSelection {
+            instance_id: "fixture".into(),
+            model: "fixture-model".into(),
+        };
+        let mut changes = service.subscribe();
+        service.open_thread(
+            NewThread {
+                id: "wake".into(),
+                project_id: "project".into(),
+                title: "Background approval".into(),
+                model,
+                branch: None,
+            },
+            Some(Prompt {
+                id: "message".into(),
+                text: "wake for permission".into(),
+                attachments: vec![],
+                model: None,
+                options: TurnOptions {
+                    permissions: Some(PermissionMode::Supervised),
+                    ..Default::default()
+                },
+                output_schema: None,
+            }),
+        )?;
+        loop {
+            let runs = service.read(|workspace| workspace.threads["wake"].runs.clone())?;
+            if let [first, second] = runs.as_slice() {
+                assert_eq!(first.status, RunStatus::Completed);
+                if let Some(approval) = second.approvals.first() {
+                    assert_eq!(approval.prompt.directory.as_deref(), Some("fixture-dir"));
+                    assert!(
+                        approval
+                            .prompt
+                            .detail
+                            .as_deref()
+                            .is_some_and(|d| d.contains("echo ready"))
+                    );
+                    service.respond_to_approval("wake", second.id, approval.id, true)?;
+                }
+                if second.status == RunStatus::Completed {
+                    assert_eq!(first.activities.len(), 1);
+                    assert_eq!(first.activities[0].status, ActivityStatus::Completed);
+                    assert!(first.activities[0].detail.as_deref().is_some_and(|d| {
+                        d.contains("worker finished") && d.contains("Exit code: 0")
+                    }));
+                    assert_eq!(second.replies[0].text, "continued");
+                    assert!(second.activities.is_empty());
+                    break;
+                }
+            }
+            if let Some(error) = runs.last().and_then(|r| r.error.as_ref()) {
+                return Err(io::Error::other(error.clone()));
+            }
+            changes.changed().await.map_err(io::Error::other)?;
+        }
+        Ok(())
+    })
+    .await;
+    service.shutdown().await;
+    result.map_err(io::Error::other)?
+}

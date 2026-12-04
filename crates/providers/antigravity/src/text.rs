@@ -1,9 +1,9 @@
 use super::*;
-use crate::provider::{Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus};
 use ice::orchestration::TurnOptions;
+use ice_provider::{Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus};
 
-pub(crate) async fn generate(
-    config: &ProviderInstanceConfig,
+pub async fn generate(
+    config: &Config,
     userdata: &Path,
     id: &str,
     model: &str,

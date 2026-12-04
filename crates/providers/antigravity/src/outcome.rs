@@ -1,4 +1,4 @@
-use crate::provider::TurnStatus;
+use ice_provider::TurnStatus;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
     path::{Path, PathBuf},
@@ -79,7 +79,7 @@ impl Baseline {
     }
 }
 
-impl crate::provider::acp::TurnOutcome for Baseline {
+impl ice_provider_acp::TurnOutcome for Baseline {
     fn failure(&self) -> Option<TurnStatus> {
         self.failure()
     }

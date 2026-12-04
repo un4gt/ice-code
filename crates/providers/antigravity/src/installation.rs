@@ -1,6 +1,9 @@
-use super::discovery::{self, Executable};
 use flate2::read::GzDecoder;
 use ice::http::{Client, Options};
+use ice_provider::{
+    command,
+    discovery::{self, Executable},
+};
 use ring::digest::{Context, SHA512};
 use semver::Version;
 use serde::Deserialize;
@@ -19,7 +22,7 @@ const ASSETS: &str = "https://storage.googleapis.com/antigravity-public/antigrav
 fn directory(userdata: &Path) -> PathBuf {
     userdata.join("runtimes").join("antigravity")
 }
-pub(crate) fn present(userdata: &Path) -> bool {
+pub fn present(userdata: &Path) -> bool {
     directory(userdata).join("active").is_file()
 }
 fn binary() -> &'static str {
@@ -64,7 +67,7 @@ pub(super) fn lease(userdata: &Path, program: &Path) -> io::Result<Option<fs::Fi
     Ok(Some(lease))
 }
 
-pub(crate) fn remove<'a>(userdata: &Path, paths: impl Iterator<Item = &'a str>) -> io::Result<()> {
+pub fn remove<'a>(userdata: &Path, paths: impl Iterator<Item = &'a str>) -> io::Result<()> {
     let _lock = lock(userdata)?;
     let users = lock_file(userdata, "antigravity-use.lock")?;
     users.try_lock().map_err(|_| {
@@ -88,7 +91,7 @@ pub(crate) fn remove<'a>(userdata: &Path, paths: impl Iterator<Item = &'a str>) 
     fs::remove_dir_all(root)
 }
 
-pub(crate) async fn resolve(custom: Option<&str>, userdata: &Path) -> io::Result<Executable> {
+pub async fn resolve(custom: Option<&str>, userdata: &Path) -> io::Result<Executable> {
     let custom = custom.filter(|p| !p.trim().is_empty());
     match discovery::resolve(Path::new(custom.unwrap_or("agy")), None, &["exe"]).await {
         Err(e) if custom.is_none() && e.kind() == io::ErrorKind::NotFound => {
@@ -198,7 +201,7 @@ fn available_space(path: &Path) -> io::Result<u64> {
     Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 
-pub(crate) async fn install(userdata: &Path, progress: impl Fn(u64)) -> io::Result<()> {
+pub async fn install(userdata: &Path, progress: impl Fn(u64)) -> io::Result<()> {
     let target = target()?;
     let root = directory(userdata);
     let _lock = lock(userdata)?;
@@ -320,7 +323,7 @@ async fn install_asset(
             fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))?;
         }
     }
-    let executable = super::command::configured(destination.as_os_str())?
+    let executable = command::configured(destination.as_os_str())?
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .arg("--version")
         .kill_on_drop(true)

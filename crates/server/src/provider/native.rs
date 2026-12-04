@@ -96,7 +96,7 @@ impl NativeProviders {
             }
             ProviderDriver::Antigravity => {
                 let launch = super::antigravity::Launch::prepare(
-                    config,
+                    &antigravity_config(config)?,
                     userdata,
                     instance_id,
                     &mut Default::default(),
@@ -142,7 +142,7 @@ impl NativeProviders {
             ProviderDriver::Pi => Pi::inventory(&pi_config(config)?, cwd).await,
             ProviderDriver::Antigravity => {
                 let launch = super::antigravity::Launch::prepare(
-                    config,
+                    &antigravity_config(config)?,
                     userdata,
                     id,
                     &mut Default::default(),
@@ -189,7 +189,13 @@ impl NativeProviders {
             }
             ProviderDriver::Pi => Pi::probe(&pi_config(config)?, cwd, runtime).await,
             ProviderDriver::Antigravity => {
-                super::antigravity::probe(config, userdata, instance_id, runtime).await
+                super::antigravity::probe(
+                    &antigravity_config(config)?,
+                    userdata,
+                    instance_id,
+                    runtime,
+                )
+                .await
             }
             ProviderDriver::Acp => Acp::probe(&decode(config)?, cwd, userdata, instance_id).await,
             ProviderDriver::Codex => Err(io::Error::new(
@@ -270,6 +276,15 @@ fn pi_config(config: &ProviderInstanceConfig) -> io::Result<pi::Config> {
         }
     }
     Ok(runtime)
+}
+
+pub(crate) fn antigravity_config(
+    config: &ProviderInstanceConfig,
+) -> io::Result<super::antigravity::Config> {
+    Ok(super::antigravity::Config {
+        binary_path: config.command().map(str::to_owned),
+        settings: config.resolved_instance_settings()?,
+    })
 }
 
 pub(crate) fn claude_config(

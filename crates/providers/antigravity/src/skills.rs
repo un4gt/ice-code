@@ -171,11 +171,7 @@ impl Scanner {
     }
 }
 
-pub(in crate::provider) fn discover(
-    cwd: &Path,
-    profile: &Path,
-    home: Option<&Path>,
-) -> io::Result<Vec<Skill>> {
+pub fn discover(cwd: &Path, profile: &Path, home: Option<&Path>) -> io::Result<Vec<Skill>> {
     let mut scan = Scanner {
         skills: Vec::new(),
         bytes: 8_000_000,

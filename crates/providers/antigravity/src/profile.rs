@@ -14,14 +14,14 @@ pub(super) fn environment_root() -> Option<PathBuf> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".gemini")))
 }
 
-pub(crate) fn active_root(userdata: &Path, id: &str, environment_auth: bool) -> PathBuf {
+pub fn active_root(userdata: &Path, id: &str, environment_auth: bool) -> PathBuf {
     if environment_auth && let Some(root) = environment_root() {
         return root;
     }
     super::profile_path(userdata, id)
 }
 
-pub(crate) fn app_data_name(environment_auth: bool) -> &'static str {
+pub fn app_data_name(environment_auth: bool) -> &'static str {
     if environment_auth {
         "antigravity-cli"
     } else {
@@ -93,7 +93,7 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-pub(crate) fn helpers_allowed(profile: &Path) -> bool {
+pub fn helpers_allowed(profile: &Path) -> bool {
     [("hooks.json", "hooks"), ("mcp_config.json", "mcpServers")]
         .iter()
         .all(

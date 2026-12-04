@@ -1,6 +1,6 @@
-use super::super::FileInput;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ice::provider::inventory::Inventory;
+use ice_provider::FileInput;
 use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::AsyncReadExt;

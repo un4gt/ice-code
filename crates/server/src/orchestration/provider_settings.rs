@@ -192,7 +192,7 @@ impl Orchestration {
                 self.stop_antigravity(id).await?;
                 let result = async {
                     let launch = Launch::for_auth_change(
-                        config,
+                        &crate::provider::native::antigravity_config(config)?,
                         self.userdata(),
                         id,
                         matches!(action, Action::Login),

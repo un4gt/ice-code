@@ -19,19 +19,32 @@ use semver::Version;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use super::{FileInput, acp, command, discovery, registry::ProviderInstanceConfig};
+use ice_provider::{FileInput, command, discovery};
+use ice_provider_acp as acp;
 
-pub(crate) mod children;
-pub(crate) mod installation;
-pub(crate) mod login;
-pub(super) mod outcome;
-pub(crate) mod profile;
-pub(super) mod prompt;
-pub(super) mod skills;
+pub mod children;
+pub mod installation;
+pub mod login;
+mod outcome;
+pub mod profile;
+mod prompt;
+pub mod skills;
 #[cfg(test)]
 mod tests;
-pub(crate) mod text;
+pub mod text;
 mod usage;
+
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    pub binary_path: Option<String>,
+    pub settings: Settings,
+}
+
+impl Config {
+    fn command(&self) -> Option<&str> {
+        self.binary_path.as_deref()
+    }
+}
 
 const KEY: &str = "GEMINI_API_KEY";
 const GATEWAY: &str = "GOOGLE_GEMINI_BASE_URL";
@@ -58,9 +71,9 @@ const PRIVATE_ENV: &[&str] = &[
     "GEMINI_BASE_URL",
 ];
 
-pub(crate) struct Launch {
+pub struct Launch {
     executable: discovery::Executable,
-    pub(super) profile: PathBuf,
+    pub profile: PathBuf,
     environment_auth: bool,
     settings: Settings,
     _runtime_lease: Option<fs::File>,
@@ -75,8 +88,8 @@ enum ProfileAccess {
 }
 
 impl Launch {
-    pub(crate) async fn prepare(
-        config: &ProviderInstanceConfig,
+    pub async fn prepare(
+        config: &Config,
         userdata: &Path,
         id: &str,
         runtime: &mut ProviderRuntime,
@@ -92,8 +105,8 @@ impl Launch {
         .await
     }
 
-    pub(crate) async fn for_auth_change(
-        config: &ProviderInstanceConfig,
+    pub async fn for_auth_change(
+        config: &Config,
         userdata: &Path,
         id: &str,
         login: bool,
@@ -114,7 +127,7 @@ impl Launch {
     }
 
     async fn prepare_profile_launch(
-        config: &ProviderInstanceConfig,
+        config: &Config,
         userdata: &Path,
         id: &str,
         runtime: &mut ProviderRuntime,
@@ -129,7 +142,7 @@ impl Launch {
                     && !runtime.managed_runtime;
             })?;
         executable.report(runtime);
-        let settings = config.resolved_instance_settings()?;
+        let settings = config.settings.clone();
         let profile = profile_path(userdata, id);
         let lease = installation::lease(userdata, &executable.program)?;
         let profile_lease = if access != ProfileAccess::Run {
@@ -284,7 +297,7 @@ impl Launch {
             .ok_or_else(|| io::Error::other("Unrecognized Antigravity CLI version"))
     }
 
-    pub(super) fn command(&self) -> io::Result<Command> {
+    pub(crate) fn command(&self) -> io::Result<Command> {
         let mut cmd = self.version_command()?;
         let mut settings = self.settings.clone();
         let mut instance_key = None;
@@ -338,7 +351,7 @@ impl Launch {
         Ok(cmd)
     }
 
-    pub(super) fn acp_command(&self) -> io::Result<Command> {
+    pub(crate) fn acp_command(&self) -> io::Result<Command> {
         let mut cmd = self.command()?;
         cmd.arg("acp").arg("--gemini-dir").arg(&self.profile).args([
             "--app-data-dir",
@@ -347,12 +360,12 @@ impl Launch {
         Ok(cmd)
     }
 
-    pub(super) fn app_data(&self) -> PathBuf {
+    pub(crate) fn app_data(&self) -> PathBuf {
         self.profile
             .join(profile::app_data_name(self.environment_auth))
     }
 
-    pub(crate) fn config(self: &Arc<Self>) -> acp::Config {
+    pub fn config(self: &Arc<Self>) -> acp::Config {
         acp::Config {
             auth_method_id: (!self.environment_auth).then(|| {
                 match self.settings.antigravity_auth {
@@ -457,7 +470,7 @@ fn reserved(name: &str) -> bool {
     PRIVATE_ENV.iter().any(|key| name.eq_ignore_ascii_case(key))
 }
 
-pub(super) fn safe_path(path: &Path) -> io::Result<()> {
+pub(crate) fn safe_path(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -511,7 +524,7 @@ async fn exclusive_profile(profile: &Path) -> io::Result<fs::File> {
     .map_err(|_| io::Error::other("This Antigravity instance is still in use"))?
 }
 
-pub(crate) async fn reset_profile(
+pub async fn reset_profile(
     userdata: &Path,
     id: &str,
     reset: impl FnOnce() -> io::Result<()>,
@@ -541,13 +554,13 @@ pub(crate) async fn reset_profile(
     retired.close()
 }
 
-pub(crate) fn profile_path(userdata: &Path, id: &str) -> PathBuf {
+pub fn profile_path(userdata: &Path, id: &str) -> PathBuf {
     let key = hex::encode(digest(&SHA256, id.as_bytes()).as_ref());
     userdata.join("providers").join("antigravity").join(key)
 }
 
-pub(super) async fn probe(
-    config: &ProviderInstanceConfig,
+pub async fn probe(
+    config: &Config,
     userdata: &Path,
     id: &str,
     runtime: &mut ProviderRuntime,

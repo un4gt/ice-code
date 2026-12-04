@@ -108,7 +108,7 @@ fn json_records(directory: &Path, limit: usize) -> io::Result<Vec<(String, Value
     Ok(records)
 }
 
-pub(crate) fn list(profile: &Path, parent: &str) -> io::Result<Vec<Subagent>> {
+pub fn list(profile: &Path, parent: &str) -> io::Result<Vec<Subagent>> {
     if !valid_id(parent) {
         return Ok(Vec::new());
     }
@@ -257,7 +257,7 @@ fn swarm_members(directory: &Path, parent: &str) -> io::Result<Vec<Subagent>> {
     Ok(agents)
 }
 
-pub(crate) fn history(
+pub fn history(
     profile: &Path,
     root: &str,
     path: &[String],

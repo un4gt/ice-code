@@ -3064,6 +3064,7 @@ dependencies = [
  "ice-code-mcp",
  "ice-provider",
  "ice-provider-acp",
+ "ice-provider-antigravity",
  "if-addrs",
  "image",
  "jsonschema",
@@ -3182,6 +3183,33 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ice-provider-antigravity"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
+ "futures-util",
+ "hex",
+ "ice",
+ "ice-provider",
+ "ice-provider-acp",
+ "mime_guess",
+ "ring",
+ "rusqlite",
+ "rustix 1.1.6",
+ "semver",
+ "serde",
+ "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "url",

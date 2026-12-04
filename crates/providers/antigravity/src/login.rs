@@ -9,7 +9,7 @@ use tokio::{
 use uuid::Uuid;
 
 #[derive(Default)]
-pub(crate) struct Logins(Mutex<BTreeMap<String, Pending>>);
+pub struct Logins(Mutex<BTreeMap<String, Pending>>);
 struct Pending {
     owner: Option<String>,
     id: Uuid,
@@ -63,7 +63,7 @@ fn valid_response(response: &str, state: &str) -> bool {
 }
 
 impl Logins {
-    pub(crate) async fn start(
+    pub async fn start(
         &self,
         id: &str,
         launch: &std::sync::Arc<Launch>,
@@ -178,7 +178,7 @@ impl Logins {
         }
     }
 
-    pub(crate) async fn finish(
+    pub async fn finish(
         &self,
         id: &str,
         flow: &str,
@@ -232,7 +232,7 @@ impl Logins {
         }
     }
 
-    pub(crate) async fn stop(&self, id: &str) {
+    pub async fn stop(&self, id: &str) {
         let flow = self
             .0
             .lock()

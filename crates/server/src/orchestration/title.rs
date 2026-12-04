@@ -291,7 +291,7 @@ impl Orchestration {
                 prompt
             );
             match antigravity::text::generate(
-                &config,
+                &crate::provider::native::antigravity_config(&config)?,
                 self.userdata(),
                 &catalog.instance_id,
                 &model.slug,
