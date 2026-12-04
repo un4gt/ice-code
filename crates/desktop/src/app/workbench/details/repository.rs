@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice::orchestration::Thread;
 use ice_code_server::local::{
     Branch, Comparison, Repository, RepositoryAction, files::WorkspaceFiles,
 };
@@ -18,7 +19,6 @@ use shadcn_iced::{
     button::Size, checkbox::checkbox, dialog::dialog, icon::lucide, input::input,
     popover::popover_with_width, primitive::Align,
 };
-use t3coder_core::orchestration::Thread;
 
 use super::{control, error_text, label, placeholder};
 use crate::app::{

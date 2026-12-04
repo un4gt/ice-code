@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
+use ice::orchestration::Workspace;
 use ice_code_server::local::Session;
 use ice_ui::{
     dropdown_menu,
@@ -13,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     Icon, button::Size, icon::lucide, kbd::kbd, primitive::Align, separator::separator,
 };
-use t3coder_core::orchestration::Workspace;
 use uuid::Uuid;
 
 use crate::app::{

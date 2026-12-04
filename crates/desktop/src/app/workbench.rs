@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use ice::orchestration::{
+    ModelSelection, Project, Thread, ThreadMutation, ThreadSection, Workspace,
+};
 use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Padding, Size as Viewport, Subscription, Task,
@@ -11,9 +14,6 @@ use shadcn_iced::{
     empty::empty,
     icon::lucide,
     resizable::{Axis, resizable},
-};
-use t3coder_core::orchestration::{
-    ModelSelection, Project, Thread, ThreadMutation, ThreadSection, Workspace,
 };
 use time::OffsetDateTime;
 
@@ -1831,7 +1831,7 @@ impl Workbench {
         width: f32,
         backend: &Backend,
         thread: Option<&Thread>,
-        favorites: &[t3coder_core::orchestration::ModelSelection],
+        favorites: &[ice::orchestration::ModelSelection],
         cs: Colors,
     ) -> Element<'_, Message> {
         let mut context = row![

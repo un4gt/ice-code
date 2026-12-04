@@ -4,6 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice::{
+    config::ConfigFile,
+    environment::{BackgroundProfile, Preferences as EnvironmentPreferences, WritingStyleMode},
+    orchestration::{ModelSelection, Project, ThreadMutation},
+};
 use ice_ui::select::select;
 use iced::{
     Center, Element, Fill, Padding, Size, Task,
@@ -23,11 +28,6 @@ use shadcn_iced::{
     },
     separator::{separator, vertical_separator},
     switch::switch,
-};
-use t3coder_core::{
-    config::ConfigFile,
-    environment::{BackgroundProfile, Preferences as EnvironmentPreferences, WritingStyleMode},
-    orchestration::{ModelSelection, Project, ThreadMutation},
 };
 use uuid::Uuid;
 
@@ -439,11 +439,11 @@ pub(super) enum Action {
     SaveTask(
         Option<Uuid>,
         Uuid,
-        Box<t3coder_core::orchestration::ScheduledTaskSettings>,
+        Box<ice::orchestration::ScheduledTaskSettings>,
     ),
     DeleteTask(Uuid),
     Theme(appearance::Change),
-    SaveTheme(String, Box<t3coder_core::environment::ThemeFile>),
+    SaveTheme(String, Box<ice::environment::ThemeFile>),
     ThreadDefaults(threads::Change),
     Environment(EnvironmentChange),
     RefreshProviders,
@@ -464,7 +464,7 @@ pub(super) enum EnvironmentChange {
     WorktreeDirectory(Option<PathBuf>),
     ProviderUpdateChecks(bool),
     IncludeOtherProviderUsage(bool),
-    IdleCompaction(t3coder_core::provider::claude::IdleCompaction),
+    IdleCompaction(ice::provider::claude::IdleCompaction),
     BackgroundProfile(BackgroundProfile),
     WritingStyle(WritingStyleMode),
     WritingInstructions(String),
@@ -1435,7 +1435,7 @@ impl Settings {
                             }),
                     ),
                 ));
-                    use t3coder_core::provider::claude::IdleCompaction;
+                    use ice::provider::claude::IdleCompaction;
                     body = body.push(group(
                         "Advanced",
                         setting(

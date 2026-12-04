@@ -1,4 +1,5 @@
 use super::{Message, file_mention::FileMention};
+use ice::provider::inventory::Skill;
 use iced::{
     Border, Element, Fill, Font, Pixels, Size, Theme,
     advanced::{
@@ -16,7 +17,6 @@ use iced::{
     },
 };
 use std::{cell::RefCell, ops::Deref};
-use t3coder_core::provider::inventory::Skill;
 
 #[derive(Default)]
 pub(super) struct DraftText {

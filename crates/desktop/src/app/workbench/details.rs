@@ -1,15 +1,15 @@
 use std::{collections::HashMap, path::PathBuf};
 
+use ice::{
+    environment::EnvironmentIdentity,
+    orchestration::{Project, Subagent, Thread},
+};
 use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Task, clipboard,
     widget::{Space, column, container, mouse_area, row, text},
 };
 use shadcn_iced::{card, icon::lucide, primitive::Side, separator::separator, tooltip};
-use t3coder_core::{
-    environment::EnvironmentIdentity,
-    orchestration::{Project, Subagent, Thread},
-};
 
 use crate::app::{
     backend, scrolling,

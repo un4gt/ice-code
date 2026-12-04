@@ -1,9 +1,9 @@
+use ice::orchestration::{ApprovalKind, PendingApproval, Run, Thread};
 use iced::{
     Center, Element, Fill, Task,
     widget::{Space, column, container, row, text},
 };
 use shadcn_iced::{button::Size, icon::lucide, scroll_area::scroll_area};
-use t3coder_core::orchestration::{ApprovalKind, PendingApproval, Run, Thread};
 
 use super::Context;
 use crate::app::{

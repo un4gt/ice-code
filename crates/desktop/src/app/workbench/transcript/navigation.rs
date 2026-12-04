@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use ice::orchestration::Thread;
 use iced::{
     Color, Element, Event, Fill, Length, Rectangle, Renderer, Size, Task, Theme,
     advanced::{
@@ -11,7 +12,6 @@ use iced::{
     widget::{self, column, container, tooltip},
 };
 use shadcn_iced::{primitive::Pressable, tokens};
-use t3coder_core::orchestration::Thread;
 
 use super::Message;
 use crate::app::{

@@ -1,3 +1,4 @@
+use ice::orchestration::Project;
 use ice_code_server::local::ProviderDriver;
 use iced::{
     Center, Element, Fill,
@@ -9,7 +10,6 @@ use shadcn_iced::{
     sidebar::button_style,
     tokens,
 };
-use t3coder_core::orchestration::Project;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{DraftRow, Message, View, short};

@@ -3,15 +3,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice::terminal::{DEFAULT_ID, Event, EventKind, Key, MAX_WRITE_BYTES, Size, Snapshot, Status};
 use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Task,
     widget::{Space, column, container, row, scrollable, text},
 };
 use shadcn_iced::{icon::lucide, tooltip::tooltip};
-use t3coder_core::terminal::{
-    DEFAULT_ID, Event, EventKind, Key, MAX_WRITE_BYTES, Size, Snapshot, Status,
-};
 use tokio::sync::mpsc;
 
 use crate::app::style::{self, Appearance, ButtonStyle};

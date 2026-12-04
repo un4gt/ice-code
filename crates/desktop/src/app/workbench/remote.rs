@@ -1,5 +1,5 @@
+use ice::orchestration::Thread;
 use iced::{Task, task::Handle};
-use t3coder_core::orchestration::Thread;
 
 use super::{Action, Backend, Message, Settings, Workbench, composer, sidebar, transcript};
 use crate::app::settings::providers::remote::{Remote, Snapshot};

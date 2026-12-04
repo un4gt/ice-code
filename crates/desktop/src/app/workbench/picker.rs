@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
 
+use ice::{
+    orchestration::Project,
+    workspace::{self, DirectoryListing},
+};
 use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Task,
@@ -10,10 +14,6 @@ use shadcn_iced::{
     input::input,
     primitive::Pressable,
     sidebar::button_style,
-};
-use t3coder_core::{
-    orchestration::Project,
-    workspace::{self, DirectoryListing},
 };
 use uuid::Uuid;
 

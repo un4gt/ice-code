@@ -1,3 +1,4 @@
+use ice::environment::WritingStyleMode;
 use ice_ui::select::select;
 use iced::{
     Center, Element, Fill,
@@ -6,7 +7,6 @@ use iced::{
 use shadcn_iced::{
     button::Size as ButtonSize, icon::lucide, input::input, separator::separator, switch::switch,
 };
-use t3coder_core::environment::WritingStyleMode;
 
 use super::{EnvironmentChange, Message, Page, Settings, group, setting};
 use crate::app::{

@@ -3,7 +3,7 @@
 use std::{error::Error, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, ValueHint};
-use t3coder_core::runtime::{RuntimePaths, resolve_path};
+use ice::runtime::{RuntimePaths, resolve_path};
 #[cfg(all(windows, not(debug_assertions)))]
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,

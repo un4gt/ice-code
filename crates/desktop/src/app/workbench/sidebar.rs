@@ -3,6 +3,10 @@ use std::{
     time::Duration,
 };
 
+use ice::{
+    environment::EnvironmentIdentity,
+    orchestration::{Project, Thread, ThreadMutation, Workspace},
+};
 use iced::{
     Center, Element, Fill, Subscription, Task,
     widget::{Space, column, container, row, text},
@@ -13,10 +17,6 @@ use shadcn_iced::{
     input::input,
     separator::{separator, vertical_separator},
     tooltip::tooltip,
-};
-use t3coder_core::{
-    environment::EnvironmentIdentity,
-    orchestration::{Project, Thread, ThreadMutation, Workspace},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 

@@ -1,16 +1,16 @@
 use std::sync::Arc;
 
+use ice::{
+    environment::Preferences,
+    orchestration::{ModelSelection, ProviderModel},
+    provider::{ModelPreferencesPatch, VisibilityChange},
+};
 use ice_code_server::local::{ProviderCatalog, ProviderDriver};
 use iced::{
     Center, Element, Fill, Padding,
     widget::{column, container, row, text},
 };
 use shadcn_iced::{button::Size, font, icon::lucide, input::input, switch, tooltip::tooltip};
-use t3coder_core::{
-    environment::Preferences,
-    orchestration::{ModelSelection, ProviderModel},
-    provider::{ModelPreferencesPatch, VisibilityChange},
-};
 
 use super::super::{TEXT_XS, rem};
 use super::{Change, Editor, Message, SettingsMessage, message};

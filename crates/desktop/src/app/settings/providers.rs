@@ -6,6 +6,10 @@ pub(in crate::app) mod remote;
 
 use std::io;
 
+use ice::{
+    orchestration::ModelSelection,
+    provider::{ModelOrder, ModelPreferencesPatch},
+};
 use ice_code_server::local::{ProviderCatalog, ProviderDriver, Session};
 use ice_ui::select::select;
 use iced::{
@@ -24,10 +28,6 @@ use shadcn_iced::{
     separator::{separator, vertical_separator},
     switch::switch,
     tokens,
-};
-use t3coder_core::{
-    orchestration::ModelSelection,
-    provider::{ModelOrder, ModelPreferencesPatch},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -51,7 +51,7 @@ pub(in crate::app) struct Draft {
     command: String,
     enabled: bool,
     create: bool,
-    instance_settings: Option<t3coder_core::provider::instance::Settings>,
+    instance_settings: Option<ice::provider::instance::Settings>,
 }
 
 impl Draft {
@@ -923,10 +923,9 @@ fn provider_row<'a>(
     } else if catalog.available {
         &available_status
     } else if catalog.driver == ProviderDriver::Antigravity
-        && catalog.runtime.auth == t3coder_core::provider::AuthStatus::Unauthenticated
+        && catalog.runtime.auth == ice::provider::AuthStatus::Unauthenticated
         && catalog.instance_settings.as_ref().is_some_and(|settings| {
-            settings.antigravity_auth
-                == t3coder_core::provider::instance::AntigravityAuth::GoogleAccount
+            settings.antigravity_auth == ice::provider::instance::AntigravityAuth::GoogleAccount
         })
     {
         "Sign-in required"
@@ -1022,7 +1021,7 @@ fn last_checked<'a>(catalogs: impl Iterator<Item = &'a ProviderCatalog>) -> Stri
 }
 
 fn available_status(catalog: &ProviderCatalog) -> String {
-    if catalog.runtime.auth == t3coder_core::provider::AuthStatus::Authenticated {
+    if catalog.runtime.auth == ice::provider::AuthStatus::Authenticated {
         catalog.runtime.auth_label.as_ref().map_or_else(
             || "Authenticated".into(),
             |label| format!("Authenticated · {label}"),
@@ -1046,7 +1045,7 @@ fn detail<'a>(
     catalog: &'a ProviderCatalog,
     editor: &'a Editor,
     can_edit: bool,
-    preferences: &'a t3coder_core::environment::Preferences,
+    preferences: &'a ice::environment::Preferences,
     device_favorites: &'a [ModelSelection],
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
@@ -1067,7 +1066,7 @@ fn detail<'a>(
         catalog.error.as_deref().unwrap_or("Checking…")
     };
     let setup = status
-        .strip_prefix(t3coder_core::provider::claude::SETUP_REQUIRED)
+        .strip_prefix(ice::provider::claude::SETUP_REQUIRED)
         .filter(|_| catalog.driver == ProviderDriver::Claude);
     let setup_button = setup.map(|reason| {
         style::control(

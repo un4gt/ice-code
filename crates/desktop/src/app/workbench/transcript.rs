@@ -3,6 +3,7 @@ use std::{
     path::Path,
 };
 
+use ice::orchestration::{ActivityStatus, AssistantMessage, Attachment, Thread, TimelineEntry};
 use ice_code_server::local::{
     Session,
     diff::{self, TurnFile},
@@ -17,9 +18,6 @@ use shadcn_iced::{
     icon::lucide,
     primitive::{Layer, layer::Animation},
     scroll_area::scroll_area,
-};
-use t3coder_core::orchestration::{
-    ActivityStatus, AssistantMessage, Attachment, Thread, TimelineEntry,
 };
 use uuid::Uuid;
 
@@ -546,7 +544,7 @@ impl Transcript {
                 .into_iter()
                 .filter(|entry| {
                     !matches!(entry, TimelineEntry::Activity(item) if
-                    item.kind == t3coder_core::orchestration::ActivityKind::Reasoning &&
+                    item.kind == ice::orchestration::ActivityKind::Reasoning &&
                     item.status == ActivityStatus::Completed &&
                     item.detail.as_deref().is_none_or(|s| s.trim().is_empty()))
                 })

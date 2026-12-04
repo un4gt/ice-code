@@ -1,12 +1,12 @@
 use std::{error::Error, io, path::PathBuf, sync::mpsc};
 
+use ice::{config::ConfigFile, runtime::RuntimePaths};
 use iced::{
     Element, Task, Theme,
     widget::{Space, button, column, container, text},
     window,
 };
 use shadcn_iced::{ApplicationExt, primitive::tab_order};
-use t3coder_core::{config::ConfigFile, runtime::RuntimePaths};
 
 use crate::activation;
 
@@ -409,10 +409,9 @@ impl Desktop {
                                         .as_deref()
                                         .unwrap_or(device)
                                         .contains(&model);
-                                    let patch =
-                                        t3coder_core::provider::ModelPreferencesPatch::favorite(
-                                            &model, favorite, device,
-                                        );
+                                    let patch = ice::provider::ModelPreferencesPatch::favorite(
+                                        &model, favorite, device,
+                                    );
                                     let remote = remote.clone();
                                     return Task::perform(
                                         async move {
@@ -467,7 +466,7 @@ impl Desktop {
                             .favorites
                             .as_deref()
                             .unwrap_or(device);
-                        let patch = t3coder_core::provider::ModelPreferencesPatch::favorite(
+                        let patch = ice::provider::ModelPreferencesPatch::favorite(
                             &model,
                             !favorites.contains(&model),
                             device,

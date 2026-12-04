@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fmt};
 
+use ice::orchestration::{PendingQuestion, SecretRequest, SecretStatus, Thread};
 use ice_code_server::local::SecretAnswer;
 use iced::{
     Element, Fill, Task,
@@ -7,7 +8,6 @@ use iced::{
 };
 use serde_json::json;
 use shadcn_iced::button::Size;
-use t3coder_core::orchestration::{PendingQuestion, SecretRequest, SecretStatus, Thread};
 use uuid::Uuid;
 
 use super::Context;

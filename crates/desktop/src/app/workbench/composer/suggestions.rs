@@ -4,6 +4,7 @@ use crate::app::{
     backend,
     style::{self, ButtonStyle, Colors},
 };
+use ice::provider::inventory::{Inventory, Skill};
 use iced::widget::{container, row};
 use iced::{
     Element, Fill, Task,
@@ -11,7 +12,6 @@ use iced::{
 };
 use shadcn_iced::icon::lucide;
 use std::sync::Arc;
-use t3coder_core::provider::inventory::{Inventory, Skill};
 use uuid::Uuid;
 
 pub(super) mod popup;
@@ -310,7 +310,7 @@ impl Composer {
                             return Action::None;
                         };
                         Task::future(backend::blocking(move || {
-                            t3coder_core::workspace::reference_files(&root, &query)
+                            ice::workspace::reference_files(&root, &query)
                         }))
                     }
                     Service::Remote(remote) => {

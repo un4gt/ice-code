@@ -4,7 +4,7 @@ use crate::app::{
     settings::Settings,
     workbench::{Workbench, interaction_tests::Interface},
 };
-use t3coder_core::{config::ConfigFile, orchestration::RunStatus};
+use ice::{config::ConfigFile, orchestration::RunStatus};
 
 fn paste(composer: &mut Composer, value: &str) {
     let _ = composer.update(

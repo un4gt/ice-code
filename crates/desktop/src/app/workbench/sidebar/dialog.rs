@@ -1,3 +1,4 @@
+use ice::orchestration::ThreadMutation;
 use iced::{
     Element,
     widget::{column, text},
@@ -7,7 +8,6 @@ use shadcn_iced::{
     dialog::dialog,
     input::input,
 };
-use t3coder_core::orchestration::ThreadMutation;
 use time::OffsetDateTime;
 
 use super::{Message as SidebarMessage, snooze};

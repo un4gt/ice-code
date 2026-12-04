@@ -1,3 +1,4 @@
+use ice::orchestration::{Project, RunStatus, Thread, ThreadMutation, ThreadSection};
 use ice_ui::menu::{Kind, Menu, item, menu};
 use iced::{
     Element,
@@ -7,7 +8,6 @@ use shadcn_iced::{
     icon::lucide,
     primitive::{Align, Anchored, Side},
 };
-use t3coder_core::orchestration::{Project, RunStatus, Thread, ThreadMutation, ThreadSection};
 use time::OffsetDateTime;
 
 use super::{DraftRow, Message as SidebarMessage, View, dialog, short, snooze};

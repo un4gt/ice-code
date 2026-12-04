@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 
+use ice::orchestration::{Subagent, SubagentStatus, Thread, record_subagents};
 use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Task,
     widget::{column, container, row, text},
 };
 use shadcn_iced::icon::lucide;
-use t3coder_core::orchestration::{Subagent, SubagentStatus, Thread, record_subagents};
 
 use super::{control, error_text, label};
 use crate::app::{

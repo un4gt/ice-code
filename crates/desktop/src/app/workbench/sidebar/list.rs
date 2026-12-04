@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+use ice::orchestration::{Project, Thread, ThreadSection, Workspace};
 use ice_ui::{
     dropdown_menu,
     menu::{item, menu},
@@ -18,7 +19,6 @@ use shadcn_iced::{
     primitive::Align,
     tooltip::tooltip,
 };
-use t3coder_core::orchestration::{Project, Thread, ThreadSection, Workspace};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{Message, Sidebar, View, menu, short, thread_row};

@@ -1,3 +1,4 @@
+use ice::http::{self, Client, Options};
 use std::{
     collections::HashMap,
     io::{self, Cursor},
@@ -5,7 +6,6 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
-use t3coder_core::http::{self, Client, Options};
 
 use iced::{
     ContentFit, Element, Length, Task,

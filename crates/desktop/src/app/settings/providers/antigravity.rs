@@ -1,11 +1,11 @@
 use super::*;
-use iced::widget::column;
-use std::collections::BTreeMap;
-use t3coder_core::provider::{
+use ice::provider::{
     AuthStatus,
     antigravity::{Action as Operation, SignIn},
     instance::{AntigravityAuth, Variable},
 };
+use iced::widget::column;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Clone, Default)]

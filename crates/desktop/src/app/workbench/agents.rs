@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use ice::orchestration::{Subagent, Thread};
 use ice_code_server::local::Session;
 use ice_ui::menu::{item, menu};
 use iced::{
@@ -12,7 +13,6 @@ use shadcn_iced::{
     icon::lucide,
     primitive::{Align, Anchored, Side},
 };
-use t3coder_core::orchestration::{Subagent, Thread};
 
 use super::{sidebar, transcript};
 use crate::app::style::{self, ButtonStyle, Colors};

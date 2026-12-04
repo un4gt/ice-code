@@ -1,5 +1,6 @@
 use super::{Message, sidebar};
 use crate::app::style::{self, ButtonStyle, Colors};
+use ice::orchestration::{Project, Thread, Workspace};
 use iced::{
     Element, Fill, Task,
     widget::{Space, column, container, row, text, text_input},
@@ -13,10 +14,9 @@ use shadcn_iced::{
     separator::separator,
 };
 use std::sync::Arc;
-use t3coder_core::orchestration::{Project, Thread, Workspace};
 use uuid::Uuid;
 
-pub(super) use t3coder_core::orchestration::{MessageMatch as Hit, message_matches as matches};
+pub(super) use ice::orchestration::{MessageMatch as Hit, message_matches as matches};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Event {
@@ -148,7 +148,7 @@ impl Search {
                         let task = Task::perform(
                             crate::app::backend::blocking(move || {
                                 let mut paths: Vec<_> =
-                                    t3coder_core::workspace::project_file_paths(&root)?.collect();
+                                    ice::workspace::project_file_paths(&root)?.collect();
                                 paths.sort_unstable();
                                 Ok(Arc::new(paths))
                             }),

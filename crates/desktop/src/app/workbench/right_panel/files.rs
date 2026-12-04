@@ -822,7 +822,7 @@ mod tests {
         let path = PathBuf::from("prek.toml");
         fs::write(root.join(&path), source)?;
 
-        let config = t3coder_core::config::ConfigFile::new(sandbox.path().join("config.toml"));
+        let config = ice::config::ConfigFile::new(sandbox.path().join("config.toml"));
         let disabled = ["codex", "claude", "opencode", "pi"]
             .map(|provider| {
                 format!("[providers.{provider}]\ndriver = \"{provider}\"\nenabled = false\n")
@@ -951,7 +951,7 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let session = Session::open_with_config(
             &sandbox.path().join("state"),
-            t3coder_core::config::ConfigFile::new(sandbox.path().join("config.toml")),
+            ice::config::ConfigFile::new(sandbox.path().join("config.toml")),
         )
         .expect("open the isolated local service");
         let project = |name| {

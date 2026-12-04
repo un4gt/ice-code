@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
-t3coder-core = { package = "ice", path = "../core" }
+ice = { path = "../core" }
 
 [build-dependencies]
 embed-resource = "3"

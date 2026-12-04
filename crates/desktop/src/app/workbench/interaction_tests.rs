@@ -113,7 +113,7 @@ pub(super) struct Interface {
 #[tokio::test]
 async fn late_command_updates_keep_the_live_indicator_after_the_reply()
 -> Result<(), Box<dyn std::error::Error>> {
-    use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};
+    use ice::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};
 
     let mut workspace = Workspace::default();
     workspace.add_project(
@@ -209,7 +209,7 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
 #[tokio::test]
 async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn std::error::Error>>
 {
-    use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};
+    use ice::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};
     let mut workspace = Workspace::default();
     workspace.add_project("p".into(), std::env::current_dir()?, "Project".into(), None)?;
     workspace.open_thread(
@@ -284,7 +284,7 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
 #[tokio::test]
 async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
 -> Result<(), Box<dyn std::error::Error>> {
-    use t3coder_core::{
+    use ice::{
         config::ConfigFile,
         orchestration::{Attachment, AttachmentKind},
     };
@@ -607,8 +607,8 @@ async fn stop_button_paints_a_white_square_on_a_red_circle()
 #[tokio::test]
 async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_active_turn()
 -> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{Activity, ActivityKind, ActivityStatus, ProviderModel};
     use ice_code_server::local::{ProviderCatalog, ProviderDriver};
-    use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, ProviderModel};
     let dir = tempfile::tempdir()?;
     let mut state = Backend::default();
     let mut settings = Settings::load_for_test(dir.path());
@@ -777,7 +777,7 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
         .last_mut()
         .ok_or("run")?;
     for (id, text) in [("s1", "先看桌面端"), ("s2", "再看网页端")] {
-        run.record_steering(t3coder_core::orchestration::SteeredMessage {
+        run.record_steering(ice::orchestration::SteeredMessage {
             id: id.into(),
             text: text.into(),
             created_at: run.requested_at.clone(),
@@ -811,7 +811,7 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
         .runs
         .last_mut()
         .ok_or("run")?
-        .finish(t3coder_core::orchestration::RunStatus::Completed, None);
+        .finish(ice::orchestration::RunStatus::Completed, None);
     let _ = wb.sync(&state);
     let layout = ui
         .prepare(wb.view(&state, &settings, ui.viewport, false), None)
@@ -1076,7 +1076,7 @@ async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
     std::fs::write(root.join("src/service.rs"), "pub mod service;")?;
     let session = Session::open_with_config(
         &directory.path().join("state"),
-        t3coder_core::config::ConfigFile::new(directory.path().join("config.toml")),
+        ice::config::ConfigFile::new(directory.path().join("config.toml")),
     )?;
     let project = session.open_project(&root, directory.path())?;
     let mut settings = Settings::load_for_test(directory.path());
@@ -1106,7 +1106,7 @@ async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
             let search::Search::Files(picker) = &wb.search else {
                 return Err("expected file picker".into());
             };
-            let paths = t3coder_core::workspace::project_file_paths(&project.root)?.collect();
+            let paths = ice::workspace::project_file_paths(&project.root)?.collect();
             let loaded = search::Event::Indexed(picker.request, Ok(std::sync::Arc::new(paths)));
             let _ = wb.update(Message::Search(loaded), &state, settings);
             Ok(())
@@ -1268,8 +1268,8 @@ async fn settings_editors_keep_their_confirm_buttons_visible()
 async fn provider_settings_adapt_to_window_width_without_focusing_search()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::app::settings::{Message as SettingsMessage, Page, providers};
+    use ice::orchestration::ProviderModel;
     use ice_code_server::local::{ProviderCatalog, ProviderDriver};
-    use t3coder_core::orchestration::ProviderModel;
 
     let directory = tempfile::tempdir()?;
     let mut settings = Settings::load_for_test(directory.path());
@@ -1544,7 +1544,7 @@ async fn sharing_dialog_creates_copyable_links_and_dismisses_inside_settings()
 #[tokio::test]
 async fn each_completed_turn_has_one_footer_below_its_replies()
 -> Result<(), Box<dyn std::error::Error>> {
-    use t3coder_core::orchestration::RunStatus;
+    use ice::orchestration::RunStatus;
 
     let mut workspace = Workspace::default();
     workspace.add_project("project".into(), PathBuf::new(), "Project".into(), None)?;
@@ -1635,7 +1635,7 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
 #[tokio::test]
 async fn previous_agents_excludes_the_main_agent_and_leaves_its_breadcrumb_alone()
 -> Result<(), Box<dyn std::error::Error>> {
-    use t3coder_core::orchestration::{Subagent, SubagentStatus};
+    use ice::orchestration::{Subagent, SubagentStatus};
 
     let directory = tempfile::tempdir()?;
     let settings = Settings::load_for_test(directory.path());
@@ -1796,7 +1796,7 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
 #[tokio::test]
 async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
 -> Result<(), Box<dyn std::error::Error>> {
-    use t3coder_core::orchestration::RunStatus;
+    use ice::orchestration::RunStatus;
 
     let directory = tempfile::tempdir()?;
     let mut settings = Settings::load_for_test(directory.path());
@@ -1884,8 +1884,8 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
 #[tokio::test]
 async fn overflowing_thread_and_model_lists_keep_controls_clear_of_scrollbars()
 -> Result<(), Box<dyn std::error::Error>> {
+    use ice::{config::ConfigFile, orchestration::ProviderModel};
     use ice_code_server::local::{ProviderCatalog, ProviderDriver};
-    use t3coder_core::{config::ConfigFile, orchestration::ProviderModel};
 
     let folder = tempfile::tempdir()?;
     let mut settings = Settings::load_for_test(folder.path());
@@ -2388,7 +2388,7 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
     thread.begin("prompt".into(), message.into(), None)?;
     let run = thread.runs.last_mut().ok_or("missing run")?;
     for id in ["steer", "continued-steer"] {
-        run.record_steering(t3coder_core::orchestration::SteeredMessage {
+        run.record_steering(ice::orchestration::SteeredMessage {
             id: id.into(),
             text: message.into(),
             attachments: Vec::new(),
@@ -2396,7 +2396,7 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
         });
     }
     run.update_reply("reply".into(), "短回复。", true);
-    run.finish(t3coder_core::orchestration::RunStatus::Completed, None);
+    run.finish(ice::orchestration::RunStatus::Completed, None);
     let id = run.replies.first().ok_or("missing reply")?.id;
     let reply_id = transcript::navigation::message_id("thread", &id.to_string());
     let mut workbench = Workbench::default();

@@ -1,8 +1,8 @@
 use std::{path::PathBuf, sync::Arc};
 
+use ice::terminal::{Event, EventKind, Key, Size, Snapshot};
 use ice_code_server::local::{Session, TerminalAttachment};
 use iced::{Task, futures::SinkExt, stream};
-use t3coder_core::terminal::{Event, EventKind, Key, Size, Snapshot};
 use tokio::sync::mpsc;
 
 use crate::app::backend;

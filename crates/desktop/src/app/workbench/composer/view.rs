@@ -1,3 +1,4 @@
+use ice::orchestration::{ModelSelection, Thread};
 use ice_code_server::local::{MAX_ATTACHMENTS, ProviderCatalogs};
 use iced::{
     Border, Center, Color, Element, Fill, Pixels, Shadow, Size, Theme, Vector, border,
@@ -9,7 +10,6 @@ use shadcn_iced::{
     primitive::{composition, composition::is_composing, focus},
     textarea, tokens,
 };
-use t3coder_core::orchestration::{ModelSelection, Thread};
 
 use super::{Composer, Defaults, Draft, Message, active_run, model_picker};
 use crate::app::{

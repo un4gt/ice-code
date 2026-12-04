@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use ice::config::ConfigFile;
 use ice_code_server::{
     local::Session,
     usage::{PriceTable, Snapshot},
@@ -20,7 +21,6 @@ use shadcn_iced::{
     primitive::{Layer, layer::Animation, listbox},
     scroll_area::scroll_area,
 };
-use t3coder_core::config::ConfigFile;
 use time::OffsetDateTime;
 
 use super::{

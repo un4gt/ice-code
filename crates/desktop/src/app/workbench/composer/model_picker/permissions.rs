@@ -1,3 +1,4 @@
+use ice::orchestration::PermissionMode;
 use iced::{
     Center, Element, Fill,
     widget::{column, container, row, text},
@@ -9,7 +10,6 @@ use shadcn_iced::{
     primitive::{Align, Anchored, Side},
     tooltip::tooltip,
 };
-use t3coder_core::orchestration::PermissionMode;
 
 use super::view::popover_style;
 use crate::app::style::{self, ButtonStyle, Colors};

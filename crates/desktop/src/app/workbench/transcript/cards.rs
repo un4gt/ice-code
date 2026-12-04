@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
+use ice::orchestration::{
+    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, Run, RunStatus,
+};
 use ice_code_server::local::{
     Session,
     diff::{PatchKind, TurnFile},
@@ -9,9 +12,6 @@ use iced::{
     widget::{Space, column, container, image, row, text},
 };
 use shadcn_iced::{attachment::attachment, bubble, button::Size, icon::lucide, tooltip::tooltip};
-use t3coder_core::orchestration::{
-    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, Run, RunStatus,
-};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 

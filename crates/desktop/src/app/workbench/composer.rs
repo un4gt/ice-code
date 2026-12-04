@@ -3,12 +3,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice::orchestration::{ModelSelection, Run, Thread, Workspace, timestamp};
+use ice::provider::DispatchMode;
 use ice_code_server::local::{
     MAX_ATTACHMENTS, MessageTarget, OutgoingMessage, ProviderCatalogs, Session,
 };
 use iced::{Task, widget::text_editor};
-use t3coder_core::orchestration::{ModelSelection, Run, Thread, Workspace, timestamp};
-use t3coder_core::provider::DispatchMode;
 use uuid::Uuid;
 
 use crate::app::{backend, settings::FollowUpBehavior, windows::Shortcut};
@@ -188,7 +188,7 @@ fn compact_command(prompt: &str) -> bool {
 impl Draft {
     fn can_steer(
         &self,
-        run: &t3coder_core::orchestration::Run,
+        run: &ice::orchestration::Run,
         model: Option<&ModelSelection>,
         catalogs: Option<&ProviderCatalogs>,
         prompt: &str,
@@ -200,7 +200,7 @@ impl Draft {
             && catalogs
                 .and_then(|catalog| catalog.get(&run.model.instance_id))
                 .is_some_and(|provider| provider.driver.supports_steer())
-            && (run.status == t3coder_core::orchestration::RunStatus::Starting
+            && (run.status == ice::orchestration::RunStatus::Starting
                 || run.provider_turn_id.is_some())
     }
 
@@ -713,7 +713,7 @@ impl Composer {
                         .and_then(|picker| draft.selection.request(picker))
                         .and_then(|(model, _)| context.catalog?.get(&model.instance_id))
                         .is_some_and(|provider| {
-                            provider.driver == t3coder_core::provider::ProviderDriver::Codex
+                            provider.driver == ice::provider::ProviderDriver::Codex
                         }) =>
                 {
                     let Some(thread) = context.thread.filter(|t| t.native_id.is_some()) else {
@@ -858,11 +858,8 @@ impl Composer {
             }
             Service::Remote(remote) => {
                 let remote = remote.clone();
-                let selection = t3coder_core::provider::catalog_model_config(
-                    picker.catalogs,
-                    &model,
-                    &message.options,
-                );
+                let selection =
+                    ice::provider::catalog_model_config(picker.catalogs, &model, &message.options);
                 Task::future(async move {
                     remote
                         .send(

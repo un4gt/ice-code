@@ -12,7 +12,7 @@ use alacritty_terminal::{
     term::{Config, TermDamage, TermMode},
     vte::ansi::Processor,
 };
-use t3coder_core::terminal::Size;
+use ice::terminal::Size;
 
 use super::paint::{Metrics, Palette};
 

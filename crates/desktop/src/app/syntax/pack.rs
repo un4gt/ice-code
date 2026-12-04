@@ -1,3 +1,4 @@
+use ice::http::{self, Client, Options};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -5,7 +6,6 @@ use std::{
     sync::OnceLock,
     time::Duration,
 };
-use t3coder_core::http::{self, Client, Options};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};

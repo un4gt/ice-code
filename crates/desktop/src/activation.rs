@@ -1,13 +1,13 @@
 use std::{io, path::PathBuf, time::Duration};
 
+use ice::{
+    desktop_activation::{FailureCode, Listener, Request, Response, read_request, write_response},
+    runtime::RuntimePaths,
+};
 use iced::{
     Task,
     futures::{SinkExt, Stream, channel::mpsc::Sender},
     stream,
-};
-use t3coder_core::{
-    desktop_activation::{FailureCode, Listener, Request, Response, read_request, write_response},
-    runtime::RuntimePaths,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
@@ -23,7 +23,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) struct OpenWorkspace {
     pub(super) path: PathBuf,
     #[cfg(windows)]
-    pub(super) environment: t3coder_core::provider::mcp_environment::McpEnvironment,
+    pub(super) environment: ice::provider::mcp_environment::McpEnvironment,
     pub(super) completed: oneshot::Sender<io::Result<()>>,
 }
 

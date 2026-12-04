@@ -1,5 +1,9 @@
 use std::fmt;
 
+use ice::orchestration::{
+    ModelSelection, PermissionMode, Schedule, ScheduledRunStatus, ScheduledTask,
+    ScheduledTaskSettings, TurnOptions,
+};
 use ice_ui::select::select;
 use iced::{
     Center, Element, Fill,
@@ -8,10 +12,6 @@ use iced::{
 use shadcn_iced::{
     button::Size as ButtonSize, dialog::dialog, icon::lucide, input::input, primitive::composition,
     separator::separator, switch::switch,
-};
-use t3coder_core::orchestration::{
-    ModelSelection, PermissionMode, Schedule, ScheduledRunStatus, ScheduledTask,
-    ScheduledTaskSettings, TurnOptions,
 };
 use uuid::Uuid;
 

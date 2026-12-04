@@ -1,7 +1,7 @@
 use super::*;
+use ice::provider::claude::IdleCompaction;
+use ice::provider::instance::{Settings as Options, Variable};
 use iced::widget::column;
-use t3coder_core::provider::claude::IdleCompaction;
-use t3coder_core::provider::instance::{Settings as Options, Variable};
 
 pub(super) fn edit(draft: &Draft, change: impl FnOnce(&mut Options)) -> SettingsMessage {
     let mut draft = draft.clone();
@@ -182,11 +182,10 @@ pub(super) fn environment(
                         |s| {
                             let var = &mut s.environment[i];
                             if var.secret.take().is_none() {
-                                var.secret =
-                                    Some(t3coder_core::provider::instance::SecretReference {
-                                        provider: "env".into(),
-                                        reference: var.name.clone(),
-                                    });
+                                var.secret = Some(ice::provider::instance::SecretReference {
+                                    provider: "env".into(),
+                                    reference: var.name.clone(),
+                                });
                                 var.value.clear();
                                 var.sensitive = true;
                             }

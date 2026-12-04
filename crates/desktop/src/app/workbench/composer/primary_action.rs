@@ -1,9 +1,9 @@
+use ice::orchestration::Run;
 use iced::{
     Color, Element, border,
     widget::{Space, button, container, row},
 };
 use shadcn_iced::{icon::lucide, primitive::Pressable, spinner::spinner, tokens, tooltip::tooltip};
-use t3coder_core::orchestration::Run;
 
 use super::{Composer, Message, model_picker};
 use crate::app::settings::{FollowUpBehavior, Preferences};

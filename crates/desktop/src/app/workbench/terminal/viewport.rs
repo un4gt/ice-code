@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 
 use alacritty_terminal::{index::Side, term::TermMode};
+use ice::terminal::Size as GridSize;
 use iced::{
     Element, Event, Length, Point, Rectangle, Renderer, Size, Task, Theme,
     advanced::{
@@ -10,7 +11,6 @@ use iced::{
     keyboard::{self, Key, Modifiers, key::Named},
     mouse, window,
 };
-use t3coder_core::terminal::Size as GridSize;
 
 use crate::app::windows::Shortcut;
 

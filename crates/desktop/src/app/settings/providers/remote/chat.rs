@@ -1,11 +1,11 @@
 use super::{Remote, receive, request};
+use ice::orchestration::{
+    Activity, ActivityKind, Attachment, QueuedRun, RunItem, SteeredMessage, Thread, Workspace,
+};
 use ice_code_server::local::{MessageTarget, OutgoingMessage};
 use iced::futures::{SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::io;
-use t3coder_core::orchestration::{
-    Activity, ActivityKind, Attachment, QueuedRun, RunItem, SteeredMessage, Thread, Workspace,
-};
 use uuid::Uuid;
 
 pub(super) fn shell(value: &Value) -> io::Result<Workspace> {
@@ -24,14 +24,14 @@ pub(super) fn shell(value: &Value) -> io::Result<Workspace> {
     Ok(workspace)
 }
 
-fn project(p: &Value) -> io::Result<t3coder_core::orchestration::Project> {
-    let mut project = serde_json::from_value::<t3coder_core::orchestration::Project>(json!({
+fn project(p: &Value) -> io::Result<ice::orchestration::Project> {
+    let mut project = serde_json::from_value::<ice::orchestration::Project>(json!({
         "id":p["id"], "title":p["title"], "root":p["workspaceRoot"],
         "default_model":p["defaultModelSelection"], "archived_at":p["archivedAt"],
         "created_at":p["createdAt"], "updated_at":p["updatedAt"]
     }))?;
     if !p["defaultModelSelection"].is_null() {
-        let model: t3coder_core::provider::ModelConfig =
+        let model: ice::provider::ModelConfig =
             serde_json::from_value(p["defaultModelSelection"].clone())?;
         project.default_model_options = Some(model.reported_options(None)?);
     }
@@ -48,7 +48,7 @@ fn list<'a>(value: &'a Value, key: &str) -> io::Result<&'a Vec<Value>> {
 }
 
 fn thread_header(header: &Value) -> io::Result<Thread> {
-    let selection: t3coder_core::provider::ModelConfig =
+    let selection: ice::provider::ModelConfig =
         serde_json::from_value(header["modelSelection"].clone())?;
     let options = selection.reported_options(None)?;
     Ok(serde_json::from_value(json!({
@@ -68,12 +68,12 @@ fn projection(value: &Value) -> io::Result<Thread> {
     let messages = list(value, "messages")?;
     for entry in list(value, "runs")? {
         let queued = entry["status"] == "queued";
-        let mut run: t3coder_core::orchestration::Run = serde_json::from_value(json!({
+        let mut run: ice::orchestration::Run = serde_json::from_value(json!({
             "id":entry["id"], "model":entry["modelSelection"], "message_id":entry["userMessageId"],
             "requested_at":entry["requestedAt"], "started_at":entry["startedAt"],
             "completed_at":entry["completedAt"], "status":if queued {json!("starting")} else {entry["status"].clone()}, "provider_turn_id":entry["providerTurnId"], "provider_thread_id":entry["providerThreadId"], "prompt":"", "replies":[]
         }))?;
-        let model: t3coder_core::provider::ModelConfig =
+        let model: ice::provider::ModelConfig =
             serde_json::from_value(entry["modelSelection"].clone())?;
         run.options =
             model.reported_options(serde_json::from_value(entry["runtimeMode"].clone())?)?;
@@ -113,11 +113,10 @@ fn projection(value: &Value) -> io::Result<Thread> {
                     });
                 }
             } else if message["role"] == "assistant" {
-                let reply: t3coder_core::orchestration::AssistantMessage =
-                    serde_json::from_value(json!({
-                        "id":message["id"], "native_item_id":message["id"], "text":message["text"],
-                        "created_at":message["createdAt"], "updated_at":message["updatedAt"]
-                    }))?;
+                let reply: ice::orchestration::AssistantMessage = serde_json::from_value(json!({
+                    "id":message["id"], "native_item_id":message["id"], "text":message["text"],
+                    "created_at":message["createdAt"], "updated_at":message["updatedAt"]
+                }))?;
                 run.items.push(RunItem::Reply(reply.id));
                 run.replies.push(reply);
             }
@@ -196,11 +195,11 @@ impl Remote {
     pub(in crate::app) async fn browse(
         &self,
         path: &str,
-    ) -> io::Result<t3coder_core::workspace::DirectoryListing> {
+    ) -> io::Result<ice::workspace::DirectoryListing> {
         let data = self
             .request("filesystem.browse", json!({"partialPath":path}))
             .await?;
-        Ok(t3coder_core::workspace::DirectoryListing {
+        Ok(ice::workspace::DirectoryListing {
             parent: serde_json::from_value(data["parentPath"].clone())?,
             directories: list(&data, "entries")?
                 .iter()
@@ -212,7 +211,7 @@ impl Remote {
     pub(in crate::app) async fn open_project(
         &self,
         path: &str,
-    ) -> io::Result<t3coder_core::orchestration::Project> {
+    ) -> io::Result<ice::orchestration::Project> {
         let folder = self
             .browse(&format!("{}/", path.trim_end_matches(['/', '\\'])))
             .await?
@@ -260,7 +259,7 @@ impl Remote {
     }
 
     async fn upload_attachment(&self, path: &std::path::Path) -> io::Result<Value> {
-        use t3coder_core::http::{Client, Method, Options, header};
+        use ice::http::{Client, Method, Options, header};
         use tokio::io::AsyncReadExt;
         let name = path
             .file_name()
@@ -321,7 +320,7 @@ impl Remote {
         target: MessageTarget,
         selection: Value,
         outgoing: OutgoingMessage,
-        dispatch: t3coder_core::provider::DispatchMode,
+        dispatch: ice::provider::DispatchMode,
         fresh_context: bool,
         files: &[std::path::PathBuf],
     ) -> io::Result<String> {
@@ -361,7 +360,7 @@ impl Remote {
     }
 
     pub(in crate::app) async fn regenerate_title(&self, thread: String) -> io::Result<()> {
-        use t3coder_core::orchestration::TitleOutcome;
+        use ice::orchestration::TitleOutcome;
         let request = Uuid::new_v4().to_string();
         self.call("orchestration.dispatchCommand", json!({
             "type":"thread.metadata.update", "threadId":thread, "commandId":request, "regenerateTitle":true

@@ -1,5 +1,9 @@
 use std::{fmt, io};
 
+use ice::{
+    environment::{Appearance, BUILT_IN_THEMES, ThemeFile, ThemePreferences},
+    orchestration::timestamp,
+};
 use ice_ui::select::select;
 use iced::{
     Center, Element, Fill, Task, border,
@@ -8,10 +12,6 @@ use iced::{
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     button::Size as ButtonSize, dialog::dialog, icon::lucide, input::input, switch::switch,
-};
-use t3coder_core::{
-    environment::{Appearance, BUILT_IN_THEMES, ThemeFile, ThemePreferences},
-    orchestration::timestamp,
 };
 use uuid::Uuid;
 

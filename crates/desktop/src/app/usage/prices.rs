@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use ice::config::ConfigFile;
 use ice_code_server::usage::PriceOverride;
 use iced::{
     Center, Element, Fill, Length, border,
@@ -15,7 +16,6 @@ use shadcn_iced::{
     scroll_area::scroll_area,
     theme::tokens,
 };
-use t3coder_core::config::ConfigFile;
 
 use super::{
     ButtonStyle, Colors, Message as UsageMessage,

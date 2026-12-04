@@ -1,8 +1,8 @@
 use std::{fmt, time::Duration};
 
+use ice::orchestration::Workspace;
 use iced::{Element, Fill, Subscription, Task, futures::stream, widget::Space};
 use shadcn_iced::{button::Size, dialog::dialog};
-use t3coder_core::orchestration::Workspace;
 use tokio::sync::watch;
 
 use super::{

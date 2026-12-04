@@ -2,15 +2,15 @@ mod chat;
 
 use std::{collections::BTreeMap, fmt, io, time::Duration};
 
-use iced::futures::{SinkExt, Stream, StreamExt};
-use serde::Deserialize;
-use serde_json::{Value, json};
-use t3coder_core::http::{Client, Method, Options, header};
-use t3coder_core::{
+use ice::http::{Client, Method, Options, header};
+use ice::{
     environment::Preferences,
     orchestration::ProviderModel,
     provider::{ProviderCatalog, ProviderCatalogs, ProviderDriver, ProviderRuntime},
 };
+use iced::futures::{SinkExt, Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
@@ -42,7 +42,7 @@ pub(in crate::app) struct Snapshot {
     pub(super) project_provider_mutation: bool,
     pub preferences: Preferences,
     pub providers: ProviderCatalogs,
-    pub workspace: t3coder_core::orchestration::Workspace,
+    pub workspace: ice::orchestration::Workspace,
     instances: Value,
 }
 
@@ -131,7 +131,7 @@ impl Remote {
         // lock as the write so a second pending switch preserves the first one.
         let _edit = self.project_edits.lock().await;
         let settings = self.request("server.getSettings", json!({})).await?;
-        let mut record: t3coder_core::provider::ProjectProviderSettings = serde_json::from_value(
+        let mut record: ice::provider::ProjectProviderSettings = serde_json::from_value(
             settings["projectSettingsOverrides"]
                 .get(&project)
                 .cloned()
@@ -315,7 +315,7 @@ impl Snapshot {
                         let default = tier["currentValue"].as_str().or_else(|| {
                             choices.iter().find(|c| c["isDefault"] == true)?["id"].as_str()
                         });
-                        t3coder_core::orchestration::FastServiceTier::from_catalog(
+                        ice::orchestration::FastServiceTier::from_catalog(
                             choices.iter().filter_map(|c| c["id"].as_str()),
                             default,
                         )
@@ -348,7 +348,7 @@ impl Snapshot {
                     instance_settings: driver
                         .has_launch_settings()
                         .then(|| {
-                            t3coder_core::provider::instance::Settings::default()
+                            ice::provider::instance::Settings::default()
                                 .read_instance(&self.instances[&id])
                         })
                         .transpose()?,
@@ -456,9 +456,7 @@ impl Snapshot {
                             .custom_models
                             .clone();
                         if *add && !models.iter().any(|entry| entry.slug() == slug) {
-                            models.push(t3coder_core::provider::CustomModel::Slug(
-                                slug.trim().into(),
-                            ));
+                            models.push(ice::provider::CustomModel::Slug(slug.trim().into()));
                         }
                         if !add {
                             models.retain(|entry| entry.slug() != slug);
@@ -578,7 +576,7 @@ mod tests {
                     }
                 }
             };
-            let model = t3coder_core::orchestration::ModelSelection {
+            let model = ice::orchestration::ModelSelection {
                 instance_id: "claude".into(),
                 model: "remote-model".into(),
             };
@@ -587,12 +585,11 @@ mod tests {
                 thread_id: None,
                 draft_id: Some(uuid::Uuid::new_v4().to_string()),
             };
-            let options = t3coder_core::orchestration::TurnOptions {
-                permissions: Some(t3coder_core::orchestration::PermissionMode::Supervised),
+            let options = ice::orchestration::TurnOptions {
+                permissions: Some(ice::orchestration::PermissionMode::Supervised),
                 ..Default::default()
             };
-            let selection =
-                t3coder_core::provider::catalog_model_config(&first.providers, &model, &options);
+            let selection = ice::provider::catalog_model_config(&first.providers, &model, &options);
             use ice_code_server::local::OutgoingMessage;
             let first_message = OutgoingMessage::new("remote first turn".into(), options.clone());
             let mut expected_id = first_message.id.to_string();
@@ -601,7 +598,7 @@ mod tests {
                     target,
                     selection.clone(),
                     first_message,
-                    t3coder_core::provider::DispatchMode::StartImmediately,
+                    ice::provider::DispatchMode::StartImmediately,
                     false,
                     &[],
                 )
@@ -645,7 +642,7 @@ mod tests {
                             target,
                             selection.clone(),
                             message,
-                            t3coder_core::provider::DispatchMode::StartImmediately,
+                            ice::provider::DispatchMode::StartImmediately,
                             false,
                             &[],
                         )

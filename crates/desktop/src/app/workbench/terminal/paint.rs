@@ -51,8 +51,8 @@ impl Metrics {
         *METRICS
     }
 
-    pub(super) fn grid(self, bounds: Rectangle) -> t3coder_core::terminal::Size {
-        t3coder_core::terminal::Size {
+    pub(super) fn grid(self, bounds: Rectangle) -> ice::terminal::Size {
+        ice::terminal::Size {
             cols: (((bounds.width - 2.0 * INSET) / self.width).floor() as u16).clamp(1, 1000),
             rows: (((bounds.height - 2.0 * INSET) / self.height).floor() as u16).clamp(1, 500),
         }

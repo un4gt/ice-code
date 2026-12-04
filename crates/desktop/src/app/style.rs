@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use ice::environment::{Appearance as EnvironmentAppearance, ThemePreferences};
 use iced::{
     Color, Element, Theme, border, color,
     widget::{Container, container, text},
@@ -12,7 +13,6 @@ use shadcn_iced::{
     theme::{self, tokens},
     tooltip::tooltip,
 };
-use t3coder_core::environment::{Appearance as EnvironmentAppearance, ThemePreferences};
 
 pub(super) mod ellipsized;
 

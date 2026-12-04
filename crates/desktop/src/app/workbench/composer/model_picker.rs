@@ -1,14 +1,14 @@
-use ice_code_server::local::{ProviderCatalog, ProviderCatalogs, ProviderDriver};
-use iced::{
-    Element, Task,
-    widget::{operation, scrollable::AbsoluteOffset},
-};
-use t3coder_core::{
+use ice::{
     environment::Preferences,
     orchestration::{
         ModelSelection, ModelSpeed, PermissionMode, Project, ProviderModel, Thread, TurnOptions,
         Workspace,
     },
+};
+use ice_code_server::local::{ProviderCatalog, ProviderCatalogs, ProviderDriver};
+use iced::{
+    Element, Task,
+    widget::{operation, scrollable::AbsoluteOffset},
 };
 
 use crate::app::style::Colors;
@@ -168,7 +168,7 @@ impl<'a> Context<'a> {
             && self.thread.is_none_or(|thread| {
                 (thread.native_id.is_none() && super::active_run(Some(thread)).is_none())
                     || (super::active_run(Some(thread)).is_none()
-                        && catalog.driver == t3coder_core::provider::ProviderDriver::Antigravity
+                        && catalog.driver == ice::provider::ProviderDriver::Antigravity
                         && self
                             .catalogs
                             .get(&thread.model.instance_id)
@@ -613,14 +613,14 @@ mod tests {
                 }
             }
             let (model, options) = selection.request(context).ok_or("selection")?;
-            let config = t3coder_core::provider::catalog_model_config(&catalogs, &model, &options);
+            let config = ice::provider::catalog_model_config(&catalogs, &model, &options);
             assert_eq!(
                 config["options"],
                 json!([
                     {"id":"reasoningEffort","value":"high"}, {"id":"serviceTier","value":id}
                 ])
             );
-            let parsed = serde_json::from_value::<t3coder_core::provider::ModelConfig>(config)?
+            let parsed = serde_json::from_value::<ice::provider::ModelConfig>(config)?
                 .turn_options(options.permissions)?;
             assert_eq!(parsed.reasoning_effort, options.reasoning_effort);
             assert_eq!(parsed.speed, options.speed);

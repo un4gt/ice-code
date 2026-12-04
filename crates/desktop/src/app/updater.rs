@@ -1,9 +1,9 @@
 use std::{fmt::Display, sync::Arc, time::Duration};
 
+use ice::http::{Client, Options, Response, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use t3coder_core::http::{Client, Options, Response, StatusCode};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::{io::AsyncWriteExt, sync::watch};
 

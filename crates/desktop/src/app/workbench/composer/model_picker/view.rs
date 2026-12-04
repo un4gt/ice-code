@@ -1,3 +1,5 @@
+use ice::orchestration::{ModelSpeed, ProviderModel, TurnOptions};
+use ice::provider::ProviderDriver;
 use iced::{
     Center, Color, Element, Fill, Shadow, Size as Viewport, Theme, Vector, border,
     widget::{Column, Space, column, container, row, text},
@@ -12,8 +14,6 @@ use shadcn_iced::{
     tokens,
     tooltip::tooltip,
 };
-use t3coder_core::orchestration::{ModelSpeed, ProviderModel, TurnOptions};
-use t3coder_core::provider::ProviderDriver;
 
 use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Selection};
 use crate::app::{

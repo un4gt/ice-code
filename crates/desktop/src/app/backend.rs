@@ -1,5 +1,6 @@
 use std::{io, path::PathBuf};
 
+use ice::orchestration::{RunStatus, Workspace};
 use ice_code_server::local::{ProviderCatalogs, Session};
 use ice_code_server::sharing::Sharing;
 use iced::{
@@ -7,7 +8,6 @@ use iced::{
     futures::{SinkExt, Stream},
     stream,
 };
-use t3coder_core::orchestration::{RunStatus, Workspace};
 
 #[derive(Debug)]
 pub(super) struct Connection {

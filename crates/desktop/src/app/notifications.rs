@@ -4,10 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ice::orchestration::{ReviewGuideRecord, RunStatus, Thread, Workspace};
 use iced::Task;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use t3coder_core::orchestration::{ReviewGuideRecord, RunStatus, Thread, Workspace};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -516,7 +516,7 @@ mod tests {
 
     #[test]
     fn guide_notifications_require_an_observed_generation() {
-        use t3coder_core::orchestration::ReviewGuideRecord;
+        use ice::orchestration::ReviewGuideRecord;
         let mut workspace = Workspace::default();
         let id = "github.com/example/repo#2";
         let key = Target::Guide(None, id.into());

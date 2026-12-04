@@ -1,5 +1,5 @@
 use super::*;
-use t3coder_core::provider::{claude::IdleCompaction, instance::Settings as Options};
+use ice::provider::{claude::IdleCompaction, instance::Settings as Options};
 
 use super::launch::edit;
 

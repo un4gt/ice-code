@@ -1,12 +1,12 @@
 use super::super::{Layout, Message as PanelMessage, Panel as RightPanel, Surface, SurfaceMessage};
 use super::*;
-use ice_code_server::local::files::WorkspaceFiles;
-use iced::futures::StreamExt;
-use std::{collections::VecDeque, fs, process::Command, time::Duration};
-use t3coder_core::{
+use ice::{
     config::ConfigFile,
     orchestration::{ModelSelection, Workspace},
 };
+use ice_code_server::local::files::WorkspaceFiles;
+use iced::futures::StreamExt;
+use std::{collections::VecDeque, fs, process::Command, time::Duration};
 
 async fn drive(
     panel: &mut RightPanel,
