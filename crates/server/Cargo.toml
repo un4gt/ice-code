@@ -13,6 +13,7 @@ ice-provider = { path = "../providers/common" }
 ice-provider-acp = { path = "../providers/acp" }
 ice-provider-antigravity = { path = "../providers/antigravity" }
 ice-provider-claude = { path = "../providers/claude" }
+ice-provider-codex = { path = "../providers/codex" }
 ice-provider-opencode = { path = "../providers/opencode" }
 ice-provider-pi = { path = "../providers/pi" }
 actix-files = "0.7.5"
@@ -41,7 +42,6 @@ rmcp-actix-web = "0.13.6"
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-semver = "1"
 ice = { path = "../core" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }

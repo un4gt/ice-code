@@ -39,6 +39,8 @@ const INSTRUCTIONS: &str = concat!(
     "Keep the answer in this side chat.",
 );
 
+pub type SideChatReader = fn(&Path, &Path) -> io::Result<String>;
+
 pub(super) struct SideChatSession {
     workspace: PathBuf,
     context: SideChat,
@@ -49,6 +51,8 @@ pub(super) struct SideChatSession {
 struct Runtime {
     cwd: String,
     #[cfg(target_os = "windows")]
+    read_file: SideChatReader,
+    #[cfg(target_os = "windows")]
     _auth: Option<std::fs::File>,
 }
 
@@ -58,8 +62,10 @@ impl SideChatSession {
         data: &Path,
         workspace: &Path,
         context: SideChat,
+        read_file: Option<SideChatReader>,
     ) -> io::Result<(Connection, Self)> {
-        let (connection, runtime) = connect(program, data, workspace, &context.parent_id).await?;
+        let (connection, runtime) =
+            connect(program, data, workspace, &context.parent_id, read_file).await?;
         Ok((
             connection,
             Self {
@@ -112,7 +118,7 @@ impl SideChatSession {
         });
         let result = if matches_turn && params["namespace"].is_null() && params["tool"] == READ_TOOL
         {
-            read(&self.workspace, &params["arguments"]).await
+            read(&self.workspace, &self.runtime, &params["arguments"]).await
         } else {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -193,16 +199,22 @@ fn unavailable<T>() -> io::Result<T> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub(super) async fn check(_: &OsStr, _: &Path) -> io::Result<()> {
+pub(super) async fn check(_: &OsStr, _: &Path, _: Option<SideChatReader>) -> io::Result<()> {
     unavailable()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-async fn connect(_: &OsStr, _: &Path, _: &Path, _: &str) -> io::Result<(Connection, Runtime)> {
+async fn connect(
+    _: &OsStr,
+    _: &Path,
+    _: &Path,
+    _: &str,
+    _: Option<SideChatReader>,
+) -> io::Result<(Connection, Runtime)> {
     unavailable()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-async fn read(_: &Path, _: &Value) -> io::Result<String> {
+async fn read(_: &Path, _: &Runtime, _: &Value) -> io::Result<String> {
     unavailable()
 }

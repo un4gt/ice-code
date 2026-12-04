@@ -146,11 +146,7 @@ pub(super) fn usage_limits(reply: &Value) -> Option<ice::provider::UsageLimits> 
 }
 
 impl Codex {
-    pub(crate) async fn feedback(
-        &mut self,
-        thread: &str,
-        reason: Option<&str>,
-    ) -> io::Result<String> {
+    pub async fn feedback(&mut self, thread: &str, reason: Option<&str>) -> io::Result<String> {
         let mut params = json!({"threadId":thread,"classification":"bug","includeLogs":true});
         if let Some(reason) = reason {
             params["reason"] = json!(reason);

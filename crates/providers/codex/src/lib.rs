@@ -13,20 +13,26 @@ use ice::orchestration::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{
+use ice_provider::{
     FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
 };
 
-pub(crate) mod activity;
+pub mod activity;
 mod approval;
+pub mod command;
 mod connection;
 mod side_chat;
 mod slash;
-pub(crate) mod subagents;
+pub mod subagents;
+
+pub use side_chat::SideChatReader;
 
 use connection::{Connection, Event, Notification};
 
-pub(crate) mod command;
+struct IceTools {
+    config: Value,
+    instructions: String,
+}
 
 /// A connected Codex app-server child process.
 pub struct Codex {
@@ -34,10 +40,10 @@ pub struct Codex {
     approvals: approval::Approvals,
     pending: std::collections::VecDeque<ProviderEvent>,
     side_chat: Option<side_chat::SideChatSession>,
-    ice_tools: Option<Value>,
+    ice_tools: Option<IceTools>,
     active_turn: Option<(Turn, bool)>,
     native_thread: Option<String>,
-    pub(crate) fast_service_tier: Option<ice::orchestration::FastServiceTier>,
+    pub fast_service_tier: Option<ice::orchestration::FastServiceTier>,
 }
 
 impl Codex {
@@ -47,7 +53,7 @@ impl Codex {
         Self::connect_command(command::resolve(executable.as_ref()).await?).await
     }
 
-    pub(crate) async fn connect_command(command: tokio::process::Command) -> io::Result<Self> {
+    pub async fn connect_command(command: tokio::process::Command) -> io::Result<Self> {
         let connection = Connection::connect(command).await?;
         Ok(Self {
             connection,
@@ -61,18 +67,24 @@ impl Codex {
         })
     }
 
-    pub(crate) async fn check_side_chat(program: &OsStr, data: &Path) -> io::Result<()> {
-        side_chat::check(program, data).await
+    pub async fn check_side_chat(
+        program: &OsStr,
+        data: &Path,
+        read_file: Option<SideChatReader>,
+    ) -> io::Result<()> {
+        side_chat::check(program, data, read_file).await
     }
 
-    pub(crate) async fn connect_side_chat(
+    pub async fn connect_side_chat(
         program: &OsStr,
         data: &Path,
         workspace: &Path,
         context: SideChat,
+        read_file: Option<SideChatReader>,
     ) -> io::Result<Self> {
         let (connection, side_chat) =
-            side_chat::SideChatSession::connect(program, data, workspace, context).await?;
+            side_chat::SideChatSession::connect(program, data, workspace, context, read_file)
+                .await?;
         Ok(Self {
             connection,
             approvals: approval::Approvals::default(),
@@ -90,7 +102,7 @@ impl Codex {
         self.connection.shutdown().await
     }
 
-    pub(crate) async fn detach_thread(&mut self) -> io::Result<()> {
+    pub async fn detach_thread(&mut self) -> io::Result<()> {
         self.connection.check_running()?;
         self.active_turn = None;
         self.pending.clear();
@@ -111,7 +123,12 @@ impl Codex {
         }
     }
 
-    pub(crate) fn enable_ice_tools(&mut self, endpoint: String, authorization: String) {
+    pub fn enable_ice_tools(
+        &mut self,
+        endpoint: String,
+        authorization: String,
+        instructions: impl Into<String>,
+    ) {
         let mut server = json!({
             "url": endpoint,
             "tool_timeout_sec": 65 * 60,
@@ -121,23 +138,30 @@ impl Codex {
         server["disabled_tools"] = json!(["ice_thread_wait", "delegate_task"]);
         direct["enabled_tools"] = server["disabled_tools"].clone();
         direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
-        self.ice_tools = Some(json!({
-            "mcp_optional_startup_grace_ms": 10_000,
-            "mcp_servers.ice-code": server,
-            "mcp_servers.ice-code-direct": direct,
-        }));
+        self.ice_tools = Some(IceTools {
+            config: json!({
+                "mcp_optional_startup_grace_ms": 10_000,
+                "mcp_servers.ice-code": server,
+                "mcp_servers.ice-code-direct": direct,
+            }),
+            instructions: instructions.into(),
+        });
     }
 
-    pub(crate) fn set_project_servers(
+    pub fn set_project_servers(
         &mut self,
         servers: std::collections::BTreeMap<String, serde_json::Value>,
     ) {
-        if let Some(config) = self.ice_tools.as_mut().and_then(|v| v.as_object_mut()) {
+        if let Some(config) = self
+            .ice_tools
+            .as_mut()
+            .and_then(|tools| tools.config.as_object_mut())
+        {
             config.extend(servers);
         }
     }
 
-    pub(crate) async fn inventory(
+    pub async fn inventory(
         &mut self,
         cwd: &Path,
     ) -> io::Result<ice::provider::inventory::Inventory> {
@@ -176,7 +200,7 @@ impl Codex {
         Ok(inventory)
     }
 
-    pub(crate) async fn catalog(&mut self) -> io::Result<Catalog> {
+    pub async fn catalog(&mut self) -> io::Result<Catalog> {
         let account: AccountResponse = self.connection.request("account/read", json!({})).await?;
         let available = !account.requires_openai_auth || account.account.is_some();
         use ice::provider::AuthStatus;
@@ -233,12 +257,12 @@ impl Codex {
         })
     }
 
-    pub(crate) async fn read_subagents(&mut self, native_id: &str) -> io::Result<Vec<Subagent>> {
+    pub async fn read_subagents(&mut self, native_id: &str) -> io::Result<Vec<Subagent>> {
         let thread = self.read_thread(native_id).await?;
         Ok(subagents::history(native_id, &thread))
     }
 
-    pub(crate) async fn fork_thread(
+    pub async fn fork_thread(
         &mut self,
         native: &str,
         last_turn: &str,
@@ -251,14 +275,14 @@ impl Codex {
                 "thread/fork",
                 json!({
                     "threadId":native,"lastTurnId":last_turn,"cwd":cwd,"model":model,
-                    "excludeTurns":true,"config":self.ice_tools,
+                    "excludeTurns":true,"config":self.ice_tools.as_ref().map(|tools| &tools.config),
                 }),
             )
             .await?;
         Ok(reply.thread.id)
     }
 
-    pub(crate) async fn read_thread(&mut self, native_id: &str) -> io::Result<Value> {
+    pub async fn read_thread(&mut self, native_id: &str) -> io::Result<Value> {
         let mut reply: Value = self
             .connection
             .request(
@@ -276,7 +300,7 @@ impl Codex {
     }
 }
 
-pub(crate) struct Catalog {
+pub struct Catalog {
     pub usage_limits: Option<ice::provider::UsageLimits>,
     pub auth: ice::provider::AuthStatus,
     pub available: bool,
@@ -382,8 +406,8 @@ impl Provider for Codex {
                     .open_thread(&mut self.connection, method, params)
                     .await?
             } else {
-                if let Some(config) = &self.ice_tools {
-                    params["config"] = config.clone();
+                if let Some(tools) = &self.ice_tools {
+                    params["config"] = tools.config.clone();
                 }
                 let reply: ThreadResponse = self.connection.request(method, params).await?;
                 reply.thread.id
@@ -404,11 +428,11 @@ impl Provider for Codex {
             let mut params = turn_params(&request, self.fast_service_tier.as_ref());
             if let Some(side_chat) = &self.side_chat {
                 side_chat.turn_params(&mut params);
-            } else if self.ice_tools.is_some() {
+            } else if let Some(tools) = &self.ice_tools {
                 params["additionalContext"] = json!({
                     "ice_code_tools": {
                         "kind": "application",
-                        "value": crate::mcp::instructions(),
+                        "value": tools.instructions,
                     },
                 });
                 if let Some(instructions) = request.output_instructions {

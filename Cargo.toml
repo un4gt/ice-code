@@ -9,6 +9,7 @@ members = [
     "crates/providers/acp",
     "crates/providers/antigravity",
     "crates/providers/claude",
+    "crates/providers/codex",
     "crates/providers/common",
     "crates/providers/opencode",
     "crates/providers/pi",

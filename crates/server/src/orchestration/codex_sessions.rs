@@ -148,7 +148,11 @@ impl Orchestration {
                 && let Some(grant) = grant
                 && let Ok(Ok(native_id)) = timeout(REATTACH_TIMEOUT, async {
                     codex.detach_thread().await?;
-                    codex.enable_ice_tools(grant.url(), grant.authorization());
+                    codex.enable_ice_tools(
+                        grant.url(),
+                        grant.authorization(),
+                        crate::mcp::instructions(),
+                    );
                     codex.set_project_servers(crate::mcp::configuration::codex_servers(&servers));
                     let id = codex.open_thread(request()).await?;
                     if !grant.wait_for_initialize().await {
@@ -171,6 +175,7 @@ impl Orchestration {
                 self.userdata(),
                 &job.directory,
                 context.clone(),
+                super::side_chat::reader(),
             )
             .await?
         } else {
@@ -178,7 +183,11 @@ impl Orchestration {
                 .await?
         };
         if let Some(grant) = grant {
-            codex.enable_ice_tools(grant.url(), grant.authorization());
+            codex.enable_ice_tools(
+                grant.url(),
+                grant.authorization(),
+                crate::mcp::instructions(),
+            );
             codex.set_project_servers(crate::mcp::configuration::codex_servers(&servers));
         }
         match codex.open_thread(request()).await {

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::connection::{Notification, ServerRequest};
-use crate::provider::{ProviderEvent, RequestId, Turn};
+use ice_provider::{ProviderEvent, RequestId, Turn};
 
 pub(super) fn kind(method: &str) -> Option<ApprovalKind> {
     match method {

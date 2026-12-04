@@ -96,7 +96,11 @@ impl Orchestration {
             ) {
             let grant = self.mcp_credential(&target, Uuid::new_v4(), &options)?;
             let mut provider = self.codex_for_project(&source.project_id).await?;
-            provider.enable_ice_tools(grant.url(), grant.authorization());
+            provider.enable_ice_tools(
+                grant.url(),
+                grant.authorization(),
+                crate::mcp::instructions(),
+            );
             let result = provider
                 .fork_thread(native, turn, &cwd, &source.model.model)
                 .await;

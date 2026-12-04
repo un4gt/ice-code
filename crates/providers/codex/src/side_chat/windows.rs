@@ -17,13 +17,22 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use super::{Connection, DISABLED_FEATURES, Runtime, thread_params, verify_thread};
-use crate::{local::files::read_for_side_chat, provider::codex::command};
+use super::{Connection, DISABLED_FEATURES, Runtime, SideChatReader, thread_params, verify_thread};
+use crate::command;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 const AUTH_ENV: &[&str] = &["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"];
 
-pub(in super::super) async fn check(program: &OsStr, data: &Path) -> io::Result<()> {
+fn require_reader(read_file: Option<SideChatReader>) -> io::Result<SideChatReader> {
+    read_file.ok_or_else(|| io::Error::other("Missing Windows side chat file reader"))
+}
+
+pub(in super::super) async fn check(
+    program: &OsStr,
+    data: &Path,
+    read_file: Option<SideChatReader>,
+) -> io::Result<()> {
+    let read_file = require_reader(read_file)?;
     let command = native_command(program).await?;
     let _ = auth_source(&command)?;
     let fixture = tempfile::Builder::new()
@@ -34,7 +43,7 @@ pub(in super::super) async fn check(program: &OsStr, data: &Path) -> io::Result<
     let cwd = directory(&root, "cwd")?;
     let project = directory(&root, "project")?;
     fs::write(project.join("read.txt"), "ice-side-chat\n")?;
-    if read_for_side_chat(&project, Path::new("read.txt"))? != "ice-side-chat\n" {
+    if read_file(&project, Path::new("read.txt"))? != "ice-side-chat\n" {
         return Err(io::Error::other(
             "Windows could not verify the side chat file reader",
         ));
@@ -64,7 +73,9 @@ pub(super) async fn connect(
     data: &Path,
     workspace: &Path,
     parent: &str,
+    read_file: Option<SideChatReader>,
 ) -> io::Result<(Connection, Runtime)> {
+    let read_file = require_reader(read_file)?;
     let command = native_command(program).await?;
     let data = open_directory(data, data, false)?;
     let workspace = open_directory(workspace, workspace, false)?;
@@ -87,6 +98,7 @@ pub(super) async fn connect(
         connection,
         Runtime {
             cwd: protocol_path(&cwd)?.to_owned(),
+            read_file,
             _auth: auth,
         },
     ))
@@ -117,7 +129,11 @@ pub(super) async fn clear_environments(
     }
 }
 
-pub(super) async fn read(workspace: &Path, arguments: &Value) -> io::Result<String> {
+pub(super) async fn read(
+    workspace: &Path,
+    runtime: &Runtime,
+    arguments: &Value,
+) -> io::Result<String> {
     let path = arguments["path"].as_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -126,7 +142,8 @@ pub(super) async fn read(workspace: &Path, arguments: &Value) -> io::Result<Stri
     })?;
     let path = PathBuf::from(path);
     let workspace = workspace.to_owned();
-    tokio::task::spawn_blocking(move || read_for_side_chat(&workspace, &path))
+    let read_file = runtime.read_file;
+    tokio::task::spawn_blocking(move || read_file(&workspace, &path))
         .await
         .map_err(io::Error::other)?
 }

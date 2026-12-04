@@ -9,23 +9,23 @@ use tokio::process::Command;
 #[cfg(windows)]
 mod windows;
 
-pub(crate) async fn resolve(executable: &OsStr) -> io::Result<Command> {
+pub async fn resolve(executable: &OsStr) -> io::Result<Command> {
     resolve_runtime(executable, &mut Default::default()).await
 }
 
-pub(crate) async fn resolve_runtime(
+pub async fn resolve_runtime(
     executable: &OsStr,
-    runtime: &mut crate::provider::registry::ProviderRuntime,
+    runtime: &mut ice::provider::ProviderRuntime,
 ) -> io::Result<Command> {
     resolve_with_environment(executable, runtime, &Default::default()).await
 }
 
-pub(crate) async fn resolve_with_environment(
+pub async fn resolve_with_environment(
     executable: &OsStr,
-    runtime: &mut crate::provider::registry::ProviderRuntime,
+    runtime: &mut ice::provider::ProviderRuntime,
     environment: &ice::provider::mcp_environment::McpEnvironment,
 ) -> io::Result<Command> {
-    let located = crate::provider::discovery::resolve(
+    let located = ice_provider::discovery::resolve(
         Path::new(executable),
         None,
         &["exe", "com", "cmd", "bat"],
@@ -39,7 +39,7 @@ pub(crate) async fn resolve_with_environment(
     runtime.resolved_path = Some(command.as_std().get_program().into());
     located.apply(&mut command);
     #[cfg(windows)]
-    crate::provider::discovery::apply_codex_profile(&mut command, environment).await;
+    ice_provider::discovery::apply_codex_profile(&mut command, environment).await;
     #[cfg(not(windows))]
     let _ = environment;
     Ok(command)

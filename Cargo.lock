@@ -3066,6 +3066,7 @@ dependencies = [
  "ice-provider-acp",
  "ice-provider-antigravity",
  "ice-provider-claude",
+ "ice-provider-codex",
  "ice-provider-opencode",
  "ice-provider-pi",
  "if-addrs",
@@ -3082,7 +3083,6 @@ dependencies = [
  "rmcp-actix-web",
  "rusqlite",
  "rustix 1.1.6",
- "semver",
  "serde",
  "serde_json",
  "tar",
@@ -3237,6 +3237,23 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "ice-provider-codex"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "ice",
+ "ice-provider",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -13,14 +13,18 @@ use rustix::fs::{self as linux_fs, Dir, FileType, Mode, OFlags, ResolveFlags, op
 use serde_json::{Value, json};
 use tokio::{process::Command, time::timeout};
 
-use super::{Connection, DISABLED_FEATURES, Runtime, thread_params, verify_thread};
+use super::{Connection, DISABLED_FEATURES, Runtime, SideChatReader, thread_params, verify_thread};
 
 const CWD: &str = "/workspace";
 const BWRAP: &str = "/usr/bin/bwrap";
 const PROGRAM: &str = "/ice-codex";
 const STATE: &str = "/ice-state";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
-pub(in super::super) async fn check(program: &OsStr, data: &Path) -> io::Result<()> {
+pub(in super::super) async fn check(
+    program: &OsStr,
+    data: &Path,
+    _read_file: Option<SideChatReader>,
+) -> io::Result<()> {
     if !Path::new(BWRAP).is_file() {
         return Err(unavailable(
             "Side chat requires /usr/bin/bwrap for its read-only workspace mount",
@@ -72,6 +76,7 @@ pub(super) async fn connect(
     data: &Path,
     workspace: &Path,
     _parent: &str,
+    _read_file: Option<SideChatReader>,
 ) -> io::Result<(Connection, Runtime)> {
     let program = native_program(program)?;
     let workspace = fs::canonicalize(workspace)?;
@@ -266,7 +271,11 @@ fn auth_file() -> io::Result<PathBuf> {
         })
 }
 
-pub(in super::super) async fn read(workspace: &Path, arguments: &Value) -> io::Result<String> {
+pub(in super::super) async fn read(
+    workspace: &Path,
+    _runtime: &Runtime,
+    arguments: &Value,
+) -> io::Result<String> {
     let path = arguments["path"].as_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

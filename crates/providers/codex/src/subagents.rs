@@ -1,7 +1,7 @@
 use ice::orchestration::{Subagent, SubagentStatus, record_subagents};
 use serde_json::Value;
 
-use crate::provider::ProviderEvent;
+use ice_provider::ProviderEvent;
 
 pub(super) fn event(params: &Value) -> Option<ProviderEvent> {
     let parent = params["threadId"].as_str()?;
@@ -13,7 +13,7 @@ pub(super) fn event(params: &Value) -> Option<ProviderEvent> {
     })
 }
 
-pub(crate) fn history(parent: &str, thread: &Value) -> Vec<Subagent> {
+pub fn history(parent: &str, thread: &Value) -> Vec<Subagent> {
     let mut agents = Vec::new();
     if let Some(turns) = thread["turns"].as_array() {
         for turn in turns {

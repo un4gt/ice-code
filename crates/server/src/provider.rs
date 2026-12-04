@@ -10,10 +10,10 @@ pub use ice_provider::{
 pub(crate) use ice_provider_acp as acp;
 pub(crate) use ice_provider_antigravity as antigravity;
 pub(crate) use ice_provider_claude as claude;
+pub(crate) use ice_provider_codex as codex;
 pub(crate) use ice_provider_opencode as opencode;
 pub(crate) use ice_provider_pi as pi;
 
-pub(crate) mod codex;
 pub(crate) mod native;
 pub(crate) mod registry;
 

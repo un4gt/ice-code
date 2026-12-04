@@ -8,11 +8,11 @@ use tokio::{
     time::timeout,
 };
 
-use crate::provider::RequestId;
+use ice_provider::RequestId;
 
 use super::approval;
 #[cfg(windows)]
-use crate::provider::process_tree::ProcessTree;
+use ice_provider::process_tree::ProcessTree;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);

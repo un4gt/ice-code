@@ -24,9 +24,20 @@ impl SideChatDraft {
     }
 }
 
+pub(super) fn reader() -> Option<crate::provider::codex::SideChatReader> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(crate::local::files::read_for_side_chat)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 impl Orchestration {
     pub(crate) async fn side_chat_availability(&self) -> io::Result<()> {
-        super::Codex::check_side_chat(&self.codex_executable(), self.userdata()).await
+        super::Codex::check_side_chat(&self.codex_executable(), self.userdata(), reader()).await
     }
 
     pub(crate) fn fork_side_chat(&self, parent_id: &str, target: &str) -> io::Result<u64> {
