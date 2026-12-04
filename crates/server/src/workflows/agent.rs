@@ -1,6 +1,6 @@
 use super::*;
 use crate::orchestration::{NewThread, Orchestration, Prompt};
-use t3coder_core::orchestration::{ModelSelection, RunStatus};
+use ice::orchestration::{ModelSelection, RunStatus};
 
 pub(super) fn advance(service: &Arc<Orchestration>, run: &mut Run) -> Result<()> {
     let wait = run.wait.as_ref().ok_or_else(|| invalid("No agent step"))?;

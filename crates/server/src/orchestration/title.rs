@@ -1,11 +1,11 @@
 use std::{borrow::Cow, io, sync::Arc};
 
-use serde::Serialize;
-use serde_json::{Value, json};
-use t3coder_core::orchestration::{
+use ice::orchestration::{
     LastTitleRegeneration, ModelSelection, Thread, ThreadMutation, TitleOutcome, TitleRegeneration,
     Workspace, timestamp,
 };
+use serde::Serialize;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -447,7 +447,7 @@ fn title_history(thread: &Thread) -> Vec<HistoryMessage<'_>> {
                 .into_iter()
                 .chain(run.timeline().into_iter().enumerate().rev().filter_map(
                     move |(position, item)| {
-                        use t3coder_core::orchestration::TimelineEntry;
+                        use ice::orchestration::TimelineEntry;
                         let (role, text) = match item {
                             TimelineEntry::Reply(reply) => ("assistant", reply.text.as_str()),
                             TimelineEntry::Steer(steer) => ("user", steer.text.as_str()),

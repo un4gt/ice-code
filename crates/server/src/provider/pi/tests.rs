@@ -1,7 +1,7 @@
 use std::{fs, path::Path, time::Duration};
 
+use ice::orchestration::{ActivityStatus, TokenUsage, TurnOptions};
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{ActivityStatus, TokenUsage, TurnOptions};
 
 use super::*;
 
@@ -440,7 +440,7 @@ async fn installed_pi_catalog() -> io::Result<()> {
     let cwd = tempfile::tempdir()?;
     let mut runtime = Default::default();
     let config = crate::provider::registry::ProviderInstanceConfig::builtin(
-        t3coder_core::provider::ProviderDriver::Pi,
+        ice::provider::ProviderDriver::Pi,
     );
     let providers = crate::provider::native::NativeProviders::default();
     let models = providers
@@ -776,7 +776,7 @@ async fn wait_for_process_exit(pid: u32) -> io::Result<()> {
 #[tokio::test]
 async fn saved_pi_launch_settings_reach_the_rpc_process() -> io::Result<()> {
     use crate::provider::{native::NativeProviders, registry};
-    use t3coder_core::{
+    use ice::{
         config::ConfigFile,
         provider::{
             ProviderDriver,
@@ -846,7 +846,7 @@ async fn saved_pi_launch_settings_reach_the_rpc_process() -> io::Result<()> {
 async fn switching_instances_during_a_slow_probe_discards_only_the_stale_result() -> io::Result<()>
 {
     use crate::orchestration::Orchestration;
-    use t3coder_core::config::ConfigFile;
+    use ice::config::ConfigFile;
     let slow = Fixture::new()?;
     let other = Fixture::new()?;
     let gate = slow.root().join("release");
@@ -897,7 +897,7 @@ async fn switching_instances_during_a_slow_probe_discards_only_the_stale_result(
 #[tokio::test]
 async fn project_override_probes_pi_and_only_enables_the_selected_project() -> io::Result<()> {
     use crate::orchestration::Orchestration;
-    use t3coder_core::{config::ConfigFile, orchestration::ModelSelection};
+    use ice::{config::ConfigFile, orchestration::ModelSelection};
     let fixture = Fixture::new()?;
     let config = ConfigFile::new(fixture.root().join("config.toml"));
     config.update_section("providers", json!({

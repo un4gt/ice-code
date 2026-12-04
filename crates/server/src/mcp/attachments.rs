@@ -7,9 +7,9 @@ use std::{
 
 use actix_web::{HttpRequest, HttpResponse, http::header, web};
 use futures_util::StreamExt;
+use ice::orchestration::{Attachment, AttachmentKind, Thread};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{Attachment, AttachmentKind, Thread};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 

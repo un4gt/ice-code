@@ -1,6 +1,6 @@
 use super::*;
 use crate::provider::{Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus};
-use t3coder_core::orchestration::TurnOptions;
+use ice::orchestration::TurnOptions;
 
 pub(crate) async fn generate(
     config: &ProviderInstanceConfig,

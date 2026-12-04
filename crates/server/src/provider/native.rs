@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
 
+use ice::orchestration::ProviderModel;
 use serde::de::DeserializeOwned;
-use t3coder_core::orchestration::ProviderModel;
 use tokio::{sync::Mutex, time::timeout};
 
 use super::{
@@ -128,7 +128,7 @@ impl NativeProviders {
         cwd: &Path,
         userdata: &Path,
         id: &str,
-    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+    ) -> io::Result<ice::provider::inventory::Inventory> {
         match config.driver {
             ProviderDriver::Claude => {
                 Claude::inventory(&claude_config(config, userdata)?, cwd).await
@@ -263,8 +263,7 @@ fn pi_config(config: &ProviderInstanceConfig) -> io::Result<pi::Config> {
     if let Some(path) = config.command() {
         runtime.binary_path = path.into();
     }
-    runtime.launch_args =
-        t3coder_core::provider::instance::launch_arguments(&runtime.settings.launch_args);
+    runtime.launch_args = ice::provider::instance::launch_arguments(&runtime.settings.launch_args);
     for var in &runtime.settings.environment {
         if var.secret.is_none() {
             runtime.env.insert(var.name.clone(), var.value.clone());

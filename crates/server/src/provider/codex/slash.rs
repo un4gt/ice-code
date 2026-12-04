@@ -89,8 +89,8 @@ for line in sys.stdin:
     }
 }
 
-pub(super) fn usage_limits(reply: &Value) -> Option<t3coder_core::provider::UsageLimits> {
-    use t3coder_core::provider::{UsageLimits, UsageWindow};
+pub(super) fn usage_limits(reply: &Value) -> Option<ice::provider::UsageLimits> {
+    use ice::provider::{UsageLimits, UsageWindow};
     let mut windows = Vec::new();
     let mut snapshots = reply["rateLimitsByLimitId"]
         .as_object()
@@ -140,7 +140,7 @@ pub(super) fn usage_limits(reply: &Value) -> Option<t3coder_core::provider::Usag
         }
     }
     (!windows.is_empty()).then(|| UsageLimits {
-        checked_at: t3coder_core::orchestration::timestamp(),
+        checked_at: ice::orchestration::timestamp(),
         windows,
     })
 }

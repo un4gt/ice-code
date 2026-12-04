@@ -3,10 +3,10 @@ use std::{
     io,
 };
 
+use ice::http::Method;
+use ice::orchestration::{ApprovalKind, ApprovalPrompt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use t3coder_core::http::Method;
-use t3coder_core::orchestration::{ApprovalKind, ApprovalPrompt};
 
 use crate::provider::{ProviderEvent, RequestId, Turn, codex::activity::DETAIL_BYTES};
 

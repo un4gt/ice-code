@@ -1,10 +1,10 @@
 //! Translate local workspace state to the pinned React client's V2 contract.
 
-use serde_json::{Value, json};
-use t3coder_core::orchestration::{
+use ice::orchestration::{
     Activity, ActivityKind, ActivityStatus, Attachment, Project, SecretDelivery, SecretStatus,
     Thread, TimelineEntry, Workspace,
 };
+use serde_json::{Value, json};
 
 use crate::{
     local::{ProviderCatalog, ProviderCatalogs},
@@ -39,7 +39,7 @@ fn provider(catalog: &ProviderCatalog) -> Value {
             }
             let custom = catalog.custom_models.iter().find(|custom| custom.slug() == model.slug);
             let capabilities = match custom {
-                Some(t3coder_core::provider::CustomModel::Named {capabilities: Some(value), ..}) => value.clone(),
+                Some(ice::provider::CustomModel::Named {capabilities: Some(value), ..}) => value.clone(),
                 _ if descriptors.is_empty() => Value::Null,
                 _ => json!({"optionDescriptors": descriptors}),
             };
@@ -128,7 +128,7 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
         "createdBy": if thread.metadata.created_by_agent { "agent" } else { "user" },
         "creationSource": if thread.metadata.created_by_agent { "mcp" } else { "web" },
         "id": thread.id, "projectId": thread.project_id, "title": thread.title,
-        "providerInstanceId": thread.model.instance_id, "modelSelection": t3coder_core::provider::catalog_model_config(catalogs, &thread.model, &model_options.cloned().unwrap_or_default()),
+        "providerInstanceId": thread.model.instance_id, "modelSelection": ice::provider::catalog_model_config(catalogs, &thread.model, &model_options.cloned().unwrap_or_default()),
         "runtimeMode": runtime, "interactionMode": interaction,
         "branch": thread.branch, "worktreePath": thread.metadata.worktree_path,
         "lineage": { "parentThreadId": parent, "relationshipToParent": parent.map(|_| if thread.metadata.delegated_task.is_some() {"subagent"} else {"fork"}),
@@ -229,7 +229,7 @@ pub(super) fn thread_projection(thread: &Thread, catalogs: &ProviderCatalogs) ->
         runs.push(json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
             "providerInstanceId": run.model.instance_id,
-            "modelSelection": t3coder_core::provider::catalog_model_config(catalogs,&run.model,&run.options),
+            "modelSelection": ice::provider::catalog_model_config(catalogs,&run.model,&run.options),
             "runtimeMode":run.options.permissions, "interactionMode":run.options.interaction_mode, "error":run.error,
             "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id, "userMessageId": run.message_id,
             "rootNodeId": null, "activeAttemptId": null, "status": if queue_position.is_some() {json!("queued")} else {json!(run.status)},
@@ -246,7 +246,7 @@ pub(super) fn thread_projection(thread: &Thread, catalogs: &ProviderCatalogs) ->
                 TimelineEntry::Steer(m) => (MessageView {id:m.id.clone(), text:&m.text, created_at:&m.created_at,
                     updated_at:&m.created_at, role:"user", streaming:false}, "steer", m.attachments.as_slice()),
                 TimelineEntry::Reply(m) => (MessageView {id:m.id.to_string(), text:&m.text, created_at:&m.created_at,
-                    updated_at:&m.updated_at, role:"assistant", streaming:run.status.is_active() && run.items.last().is_some_and(|i| matches!(i,t3coder_core::orchestration::RunItem::Reply(id) if *id == m.id))}, "", &[][..]),
+                    updated_at:&m.updated_at, role:"assistant", streaming:run.status.is_active() && run.items.last().is_some_and(|i| matches!(i,ice::orchestration::RunItem::Reply(id) if *id == m.id))}, "", &[][..]),
                 TimelineEntry::Activity(activity) => {
                     let item_id = format!("{}:{}",run.id,activity.id);
                     let mut item = activity_item(activity);
@@ -353,7 +353,7 @@ struct MessageView<'a> {
 fn attachment(file: &Attachment) -> Value {
     json!({"id":file.id,"name":file.name,"type":file.kind,"sizeBytes":file.bytes,
     "mimeType":file.mime_type.as_deref().unwrap_or_else(|| {
-        if file.kind == t3coder_core::orchestration::AttachmentKind::Image {
+        if file.kind == ice::orchestration::AttachmentKind::Image {
             match std::path::Path::new(&file.name).extension().and_then(|e|e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
                 "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", "gif" => "image/gif", _ => "image/png",
             }
@@ -401,11 +401,11 @@ fn activity_item(activity: &Activity) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use t3coder_core::orchestration::{ModelSelection, QueuedRun, Run, SteeredMessage};
+    use ice::orchestration::{ModelSelection, QueuedRun, Run, SteeredMessage};
 
     #[test]
     fn shell_reports_the_actionable_request_and_classifies_a_failed_run() -> std::io::Result<()> {
-        use t3coder_core::orchestration::{
+        use ice::orchestration::{
             ApprovalKind, ApprovalPrompt, PendingApproval, PendingQuestion, RunStatus,
         };
         use uuid::Uuid;

@@ -7,13 +7,13 @@ use std::{
     time::Duration,
 };
 
+use ice::http::{Client, Options, Response};
 use ring::digest::{SHA256, digest};
-use t3coder_core::http::{Client, Options, Response};
 use tokio::time::{sleep, timeout};
 
 use super::{Config, discovery, locate_node, locate_sidecar};
 
-pub(crate) use t3coder_core::provider::claude::SETUP_REQUIRED as REQUIRED;
+pub(crate) use ice::provider::claude::SETUP_REQUIRED as REQUIRED;
 pub(crate) const INSTALLING: &str = "Installing Claude runtime…";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {

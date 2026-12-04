@@ -16,7 +16,7 @@ pub(crate) struct Config {
     #[serde(skip)]
     pub(crate) mcp_servers: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
-    pub(crate) settings: t3coder_core::provider::instance::Settings,
+    pub(crate) settings: ice::provider::instance::Settings,
     pub(crate) binary_path: PathBuf,
     pub(crate) launch_args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,

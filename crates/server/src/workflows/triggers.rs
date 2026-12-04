@@ -1,7 +1,7 @@
 use super::*;
 use chrono::{DateTime, Utc};
+use ice::orchestration::Schedule;
 use std::collections::BTreeSet;
-use t3coder_core::orchestration::Schedule;
 
 pub(super) fn sync(db: &Connection, items: &[Value]) -> Result<Vec<Value>> {
     let mut hooks = Vec::new();

@@ -1,6 +1,6 @@
 use std::{env, fs, io, time::Duration};
 
-use t3coder_core::{
+use ice::{
     config::ConfigFile,
     orchestration::{ModelSelection, RunStatus},
 };

@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use t3coder_core::{
+use ice::{
     orchestration::timestamp,
     terminal::{Event, EventKind, Key, MAX_HISTORY_BYTES, MAX_WRITE_BYTES, Size, Snapshot, Status},
 };

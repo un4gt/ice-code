@@ -1,4 +1,4 @@
-use t3coder_core::orchestration::{MessageDelivery, QueuedRun};
+use ice::orchestration::{MessageDelivery, QueuedRun};
 
 use super::*;
 
@@ -11,9 +11,9 @@ pub(crate) enum DeliveryMode {
     Steer,
     Restart,
     #[serde(skip)]
-    Dispatch(t3coder_core::provider::DispatchMode),
+    Dispatch(ice::provider::DispatchMode),
     #[serde(skip)]
-    ClientIntent(Option<t3coder_core::provider::FollowUp>),
+    ClientIntent(Option<ice::provider::FollowUp>),
 }
 
 pub(crate) struct Delivery {
@@ -84,7 +84,7 @@ impl Orchestration {
                 mode
             };
             let active = thread.runs.last().filter(|run| run.status.is_active());
-            use t3coder_core::provider::DispatchMode;
+            use ice::provider::DispatchMode;
             // The worker installs its control channel before opening the native turn.
             let allow_starting_steer = matches!(
                 mode,
@@ -95,7 +95,7 @@ impl Orchestration {
                 DeliveryMode::ClientIntent(intent) => match active {
                     None => DeliveryMode::Auto,
                     Some(run) => {
-                        use t3coder_core::provider::FollowUp;
+                        use ice::provider::FollowUp;
                         let id = &run.model.instance_id;
                         let preferred = intent
                             .or_else(|| {
@@ -546,7 +546,7 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use t3coder_core::provider::DispatchMode;
+    use ice::provider::DispatchMode;
 
     #[tokio::test]
     async fn follow_ups_target_the_active_turn_and_preserve_queue_order() -> io::Result<()> {

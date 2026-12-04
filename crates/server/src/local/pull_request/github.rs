@@ -1,8 +1,8 @@
 use std::{env, time::Duration};
 
+use ice::http::{Client, Method, Options, header};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use t3coder_core::http::{Client, Method, Options, header};
 use url::form_urlencoded;
 
 use super::{

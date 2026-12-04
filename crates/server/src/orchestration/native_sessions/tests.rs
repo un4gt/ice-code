@@ -1,10 +1,10 @@
 use std::{fs, io, path::Path, time::Duration};
 
-use serde_json::json;
-use t3coder_core::{
+use ice::{
     config::ConfigFile,
     orchestration::{ModelSelection, PermissionMode, RunStatus, TurnOptions},
 };
+use serde_json::json;
 use uuid::Uuid;
 
 use super::super::{NewThread, Orchestration, Prompt};

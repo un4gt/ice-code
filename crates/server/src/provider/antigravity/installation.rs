@@ -1,5 +1,6 @@
 use super::discovery::{self, Executable};
 use flate2::read::GzDecoder;
+use ice::http::{Client, Options};
 use ring::digest::{Context, SHA512};
 use semver::Version;
 use serde::Deserialize;
@@ -9,7 +10,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use t3coder_core::http::{Client, Options};
 
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MANIFESTS: &str =

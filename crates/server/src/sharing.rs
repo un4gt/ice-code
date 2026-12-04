@@ -196,8 +196,8 @@ fn listen(socket: TcpListener, state: &ServerState) -> io::Result<Listener> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ice::http::{Client, Method, Options};
     use std::time::Duration;
-    use t3coder_core::http::{Client, Method, Options};
 
     #[actix_web::test]
     #[ignore = "binds a real LAN interface"]

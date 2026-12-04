@@ -1,5 +1,5 @@
 use super::*;
-use t3coder_core::{
+use ice::{
     orchestration::{ActivityStatus, SecretStatus, SubagentStatus},
     provider::claude::IdleCompaction,
 };

@@ -9,10 +9,10 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
+use ice::http::Method;
+use ice::orchestration::{InteractionMode, PermissionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use t3coder_core::http::Method;
-use t3coder_core::orchestration::{InteractionMode, PermissionMode};
 use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
@@ -111,7 +111,7 @@ struct Attachment {
 
 impl OpenCode {
     async fn mentioned_skills(&self, instance: &Instance, text: &str) -> io::Result<Vec<Value>> {
-        let mentions = t3coder_core::provider::inventory::skill_mentions(text);
+        let mentions = ice::provider::inventory::skill_mentions(text);
         if mentions.is_empty() {
             return Ok(Vec::new());
         }

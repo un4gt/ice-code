@@ -1,13 +1,11 @@
 use std::{collections::BTreeMap, io};
 
 mod instance_settings;
+use ice::provider::instance::Settings as InstanceSettings;
+use ice::{config::ConfigFile, orchestration::timestamp};
 use serde::{Deserialize, Serialize};
-use t3coder_core::provider::instance::Settings as InstanceSettings;
-use t3coder_core::{config::ConfigFile, orchestration::timestamp};
 
-pub use t3coder_core::provider::{
-    ProviderCatalog, ProviderCatalogs, ProviderDriver, ProviderRuntime,
-};
+pub use ice::provider::{ProviderCatalog, ProviderCatalogs, ProviderDriver, ProviderRuntime};
 
 impl ProviderInstanceConfig {
     pub(crate) fn same_launch(&self, other: &Self) -> bool {
@@ -36,7 +34,7 @@ pub struct ProviderInstanceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) enabled: Option<bool>,
     #[serde(default, alias = "customModels", skip_serializing_if = "Vec::is_empty")]
-    pub custom_models: Vec<t3coder_core::provider::CustomModel>,
+    pub custom_models: Vec<ice::provider::CustomModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) instance_settings: Option<InstanceSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,7 +176,7 @@ pub(crate) fn retain_models(catalog: &mut ProviderCatalog, previous: &ProviderCa
         ProviderDriver::Codex => {
             catalog.installed
                 && !catalog.available
-                && catalog.runtime.auth != t3coder_core::provider::AuthStatus::Unauthenticated
+                && catalog.runtime.auth != ice::provider::AuthStatus::Unauthenticated
         }
         ProviderDriver::Pi => {
             !catalog.available
@@ -213,17 +211,15 @@ pub(crate) fn include_custom_models(catalog: &mut ProviderCatalog) {
             .iter()
             .any(|model| model.slug == custom.slug())
         {
-            catalog
-                .models
-                .push(t3coder_core::orchestration::ProviderModel {
-                    slug: custom.slug().into(),
-                    name: custom.name().into(),
-                    is_default: false,
-                    reasoning_efforts: Vec::new(),
-                    default_reasoning_effort: None,
-                    fast_service_tier: None,
-                    supports_fast: false,
-                });
+            catalog.models.push(ice::orchestration::ProviderModel {
+                slug: custom.slug().into(),
+                name: custom.name().into(),
+                is_default: false,
+                reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+                fast_service_tier: None,
+                supports_fast: false,
+            });
         }
     }
 }
@@ -264,7 +260,7 @@ fn instance_mut<'a>(
 pub(crate) fn edit_custom_models(
     file: &ConfigFile,
     id: &str,
-    edit: impl FnOnce(&mut Vec<t3coder_core::provider::CustomModel>) -> io::Result<()>,
+    edit: impl FnOnce(&mut Vec<ice::provider::CustomModel>) -> io::Result<()>,
 ) -> io::Result<()> {
     file.update_section("providers", BTreeMap::new(), |instances| {
         edit(&mut instance_mut(instances, id)?.custom_models)
@@ -278,7 +274,7 @@ pub struct InstanceEdit {
     pub command: String,
     pub enabled: bool,
     pub create: bool,
-    pub custom_models: Option<Vec<t3coder_core::provider::CustomModel>>,
+    pub custom_models: Option<Vec<ice::provider::CustomModel>>,
     pub instance_settings: Option<InstanceSettings>,
 }
 

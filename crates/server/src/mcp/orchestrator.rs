@@ -1,9 +1,9 @@
 use std::{io, time::Duration};
 
+use ice::orchestration::{ApprovalKind, DelegatedTask, InteractionMode, PermissionMode};
 use ice_code_mcp::delegation::{self, ProviderTarget};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{ApprovalKind, DelegatedTask, InteractionMode, PermissionMode};
 use uuid::Uuid;
 
 use super::{
@@ -165,7 +165,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
 fn target(
     context: &Context<'_>,
     selection: Option<TargetInput>,
-    inherited: &t3coder_core::orchestration::Thread,
+    inherited: &ice::orchestration::Thread,
     requested: Option<PermissionMode>,
 ) -> Result<(Option<String>, threads::ModelConfig, PermissionMode)> {
     let target: Target = match selection {

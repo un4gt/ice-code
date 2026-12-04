@@ -1,7 +1,7 @@
 use std::time::Duration;
 
+use ice::orchestration::{ActivityStatus, TokenUsage, TurnOptions};
 use serde_json::json;
-use t3coder_core::orchestration::{ActivityStatus, TokenUsage, TurnOptions};
 use tokio::time::{sleep, timeout};
 
 use super::*;
@@ -63,7 +63,7 @@ fn cache_expiry_tracks_the_latest_request_start_and_its_own_usage() {
 #[test]
 fn launch_args_keep_windows_paths_and_empty_arguments() {
     assert_eq!(
-        t3coder_core::provider::instance::launch_arguments(
+        ice::provider::instance::launch_arguments(
             r#"--add-dir E:\Projects\ice --add-dir "C:\more files" --option ''"#
         ),
         [

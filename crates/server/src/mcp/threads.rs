@@ -1,10 +1,10 @@
 use std::{cmp::Reverse, io, time::Duration};
 
-use serde::Deserialize;
-use serde_json::{Value, json};
-use t3coder_core::orchestration::{
+use ice::orchestration::{
     DelegatedTask, InteractionMode, PermissionMode, Run, RunStatus, Thread, ThreadMutation,
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -91,7 +91,7 @@ enum OrganizeAction {
     MarkUnread,
 }
 
-pub(super) use t3coder_core::provider::{ModelConfig, model_config};
+pub(super) use ice::provider::{ModelConfig, model_config};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -632,7 +632,7 @@ pub(super) async fn launch_for_task(
     if input.scratch {
         let scratch = data.join("scratch");
         let root = tokio::task::spawn_blocking(move || {
-            t3coder_core::workspace::open_directory(&scratch, &scratch, true)
+            ice::workspace::open_directory(&scratch, &scratch, true)
         })
         .await
         .map_err(io::Error::other)??;
@@ -651,11 +651,10 @@ pub(super) async fn launch_for_task(
     })??;
     let checkout = if input.scratch {
         let root = project.root.join(&id);
-        let path = tokio::task::spawn_blocking(move || {
-            t3coder_core::workspace::open_directory(&root, &root, true)
-        })
-        .await
-        .map_err(io::Error::other)??;
+        let path =
+            tokio::task::spawn_blocking(move || ice::workspace::open_directory(&root, &root, true))
+                .await
+                .map_err(io::Error::other)??;
         (Some(path), None, None)
     } else {
         let root = project.root.clone();
@@ -666,7 +665,7 @@ pub(super) async fn launch_for_task(
             let strategy = input
                 .workspace_strategy
                 .or_else(|| {
-                    (env_mode == Some(t3coder_core::environment::ThreadEnvironmentMode::Worktree))
+                    (env_mode == Some(ice::environment::ThreadEnvironmentMode::Worktree))
                         .then(|| crate::local::repository::current_branch(&root))
                         .flatten()
                         .map(|base_ref| worktrees::Strategy::Worktree {

@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
 use futures_util::{StreamExt, stream};
-use serde_json::{Value, json};
-use t3coder_core::{
+use ice::{
     environment::BackgroundProfile,
     orchestration::{MessageDelivery, QueuedRun},
 };
+use serde_json::{Value, json};
 
 use super::*;
 use crate::{local::pull_request::Repository, mcp::pull_requests};

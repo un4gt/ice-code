@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 
+use ice::terminal::Size;
 use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
-use t3coder_core::terminal::Size;
 
 use super::{Shared, history};
 
@@ -210,7 +210,7 @@ impl Process {
 mod tests {
     use super::*;
     use crate::terminal::Manager;
-    use t3coder_core::terminal::{EventKind, Key};
+    use ice::terminal::{EventKind, Key};
 
     #[tokio::test]
     async fn close_reaps_the_shell_and_terminates_its_background_job() {

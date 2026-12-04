@@ -9,8 +9,8 @@ use std::{
     time::SystemTime,
 };
 
+use ice::{config::ConfigFile, environment::EnvironmentIdentity};
 use serde::{Deserialize, Serialize};
-use t3coder_core::{config::ConfigFile, environment::EnvironmentIdentity};
 
 mod cache;
 mod opencode;

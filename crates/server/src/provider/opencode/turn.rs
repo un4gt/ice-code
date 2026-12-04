@@ -5,9 +5,9 @@ use std::{
 };
 
 use futures_util::future::try_join_all;
+use ice::http::Method;
 use serde::Deserialize;
 use serde_json::Value;
-use t3coder_core::http::Method;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::provider::{ProviderEvent, Turn, TurnStatus};

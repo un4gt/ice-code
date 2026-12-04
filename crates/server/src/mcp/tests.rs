@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use actix_web::{http::StatusCode, test};
-use t3coder_core::orchestration::{ModelSelection, PermissionMode};
+use ice::orchestration::{ModelSelection, PermissionMode};
 
 use super::*;
 
@@ -84,7 +84,7 @@ mod local_services;
 #[actix_web::test]
 async fn secret_answers_stay_private_and_references_are_spent_by_schedule_save() -> io::Result<()> {
     use crate::orchestration::SecretAnswer;
-    use t3coder_core::orchestration::SecretStatus;
+    use ice::orchestration::SecretStatus;
 
     let home = tempfile::tempdir()?;
     let (service, grant) = fixture(home.path())?;
@@ -657,7 +657,7 @@ async fn local_tool_results_follow_the_reference_through_both_name_prefixes() ->
 #[actix_web::test]
 async fn cross_provider_targets_use_the_pi_catalog_and_respect_parent_permissions() -> io::Result<()>
 {
-    use t3coder_core::{orchestration::ProviderModel, provider::ProviderDriver};
+    use ice::{orchestration::ProviderModel, provider::ProviderDriver};
     let home = tempfile::tempdir()?;
     let (service, grant) = fixture(home.path())?;
     service.catalog.send_modify(|catalogs| {
@@ -803,10 +803,10 @@ async fn real_delegate_pi_flash_max_returns_child_output() -> io::Result<()> {
     let home = tempfile::tempdir()?;
     let (service, grant) = fixture(home.path())?;
     service.set_provider_enabled("pi", true).await?;
-    let client = t3coder_core::http::Client::new(t3coder_core::http::Options::default())?;
+    let client = ice::http::Client::new(ice::http::Options::default())?;
     let invoke = |name: &'static str, arguments: Value| {
         let req = client
-            .request(t3coder_core::http::Method::POST, grant.url())
+            .request(ice::http::Method::POST, grant.url())
             .header("Authorization", grant.authorization())
             .json(&json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":name,"arguments":arguments}}));
         async move {

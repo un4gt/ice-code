@@ -100,8 +100,8 @@ fn discover_uses_configured_or_used_providers_by_default() -> io::Result<()> {
             enabled: false,
             create: false,
             custom_models: None,
-            instance_settings: Some(t3coder_core::provider::instance::Settings {
-                claude: t3coder_core::provider::claude::Settings {
+            instance_settings: Some(ice::provider::instance::Settings {
+                claude: ice::provider::claude::Settings {
                     home_path: claude_home.display().to_string(),
                     usage_access: true,
                     ..Default::default()

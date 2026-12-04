@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Deserialize;
-use serde_json::{Value, json};
-use t3coder_core::{
+use ice::{
     orchestration::{Project, ThreadMutation, Workspace, timestamp},
     workspace,
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 

@@ -1,5 +1,5 @@
+use ice::orchestration::{Activity, ActivityKind, ActivityStatus};
 use serde_json::Value;
-use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus};
 
 use crate::provider::{ProviderEvent, Turn};
 

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use ice::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
 use serde_json::Value;
-use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
 
 use crate::provider::{ProviderEvent, Turn, TurnStatus};
 
@@ -43,7 +43,7 @@ impl Projection {
 
         match message["type"].as_str() {
             Some("system") => {
-                use t3coder_core::orchestration::{Subagent, SubagentStatus};
+                use ice::orchestration::{Subagent, SubagentStatus};
                 let Some(id) = message["task_id"].as_str() else {
                     return;
                 };

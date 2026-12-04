@@ -42,7 +42,7 @@ struct Options {
 fn main() -> io::Result<()> {
     let options = Options::parse();
     if options.update {
-        return t3coder_core::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return ice::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     }
     run(LaunchOptions {
         parent_stdin: options.parent_stdin,

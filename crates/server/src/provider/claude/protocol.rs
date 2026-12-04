@@ -1,8 +1,8 @@
 use std::{collections::HashSet, path::Path};
 
+use ice::orchestration::ProviderModel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use t3coder_core::orchestration::ProviderModel;
 
 pub(super) const VERSION: u32 = 1;
 pub(super) const SDK_VERSION: &str = "0.3.321";
@@ -27,7 +27,7 @@ pub(super) enum Command<'a> {
         pinned_aliases: &'a [String],
         sensitive_names: Vec<&'a str>,
         auto_compact_window: Option<u32>,
-        idle_compaction: t3coder_core::provider::claude::IdleCompaction,
+        idle_compaction: ice::provider::claude::IdleCompaction,
     },
     Start {
         mcp_servers: &'a Value,

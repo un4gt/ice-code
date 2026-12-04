@@ -4,8 +4,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use ice::orchestration::{Attachment, AttachmentKind};
 use image::{ImageReader, Limits};
-use t3coder_core::orchestration::{Attachment, AttachmentKind};
 use tempfile::{Builder, TempDir};
 use uuid::Uuid;
 

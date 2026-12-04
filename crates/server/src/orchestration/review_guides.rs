@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use ice::orchestration::ReviewGuideRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use t3coder_core::orchestration::ReviewGuideRecord;
 
 use super::{
     title::codex::{TextRequest, generate_json},

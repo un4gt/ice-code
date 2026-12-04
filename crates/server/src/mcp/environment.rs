@@ -1,6 +1,6 @@
+use ice::environment::{BackgroundActivity, Preferences, WritingStyleMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::environment::{BackgroundActivity, Preferences, WritingStyleMode};
 
 use super::tools::{self, Context, Result};
 

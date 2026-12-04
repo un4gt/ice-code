@@ -19,7 +19,7 @@ pub(super) async fn refresh(state: &ServerState, payload: &Value) -> io::Result<
         {
             let mut snapshot = serde_json::to_value(inventory)?;
             snapshot["cwd"] = json!(cwd);
-            snapshot["checkedAt"] = json!(t3coder_core::orchestration::timestamp());
+            snapshot["checkedAt"] = json!(ice::orchestration::timestamp());
             provider["workspaceSnapshots"] = json!([snapshot]);
         }
         Ok(json!({"providers":providers}))
@@ -128,9 +128,7 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
             .unwrap_or_default();
         let custom = config
             .get("customModels")
-            .map(|value| {
-                serde_json::from_value::<Vec<t3coder_core::provider::CustomModel>>(value.clone())
-            })
+            .map(|value| serde_json::from_value::<Vec<ice::provider::CustomModel>>(value.clone()))
             .transpose()?;
         state
             .orchestration
@@ -190,7 +188,7 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
             .remove("reviewGuidesEnabled")
             .map(serde_json::from_value)
             .transpose()?;
-        let prefs: t3coder_core::provider::ModelPreferencesPatch =
+        let prefs: ice::provider::ModelPreferencesPatch =
             serde_json::from_value(Value::Object(patch))?;
         state.orchestration.update_environment(|_, settings| {
             if let Some(mode) = idle {

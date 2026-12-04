@@ -341,7 +341,7 @@ async fn capture_output(shell: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 pub(super) fn apply_environment(
-    settings: &t3coder_core::provider::instance::Settings,
+    settings: &ice::provider::instance::Settings,
     command: &mut Command,
 ) -> io::Result<()> {
     settings.validate()?;

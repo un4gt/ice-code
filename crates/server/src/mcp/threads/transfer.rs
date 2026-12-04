@@ -1,6 +1,6 @@
+use ice::orchestration::{ContextTransfer, Thread};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{ContextTransfer, Thread};
 use uuid::Uuid;
 
 use super::{Context, Error, Result, io, tools};
@@ -112,16 +112,8 @@ pub(super) async fn call(context: &Context<'_>, input: Input) -> Result<Value> {
     Ok(json!({"sequence":sequence,"targetThreadId":target}))
 }
 
-fn related(
-    workspace: &t3coder_core::orchestration::Workspace,
-    left: &Thread,
-    right: &Thread,
-) -> bool {
-    fn ancestor(
-        workspace: &t3coder_core::orchestration::Workspace,
-        thread: &Thread,
-        id: &str,
-    ) -> bool {
+fn related(workspace: &ice::orchestration::Workspace, left: &Thread, right: &Thread) -> bool {
+    fn ancestor(workspace: &ice::orchestration::Workspace, thread: &Thread, id: &str) -> bool {
         let mut parent = thread.metadata.parent_thread.as_deref();
         while let Some(current) = parent {
             if current == id {

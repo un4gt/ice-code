@@ -1,6 +1,6 @@
 use super::Launch;
+use ice::provider::antigravity::SignIn;
 use std::{collections::BTreeMap, io, process::Stdio, time::Duration};
-use t3coder_core::provider::antigravity::SignIn;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{Mutex, oneshot, watch},

@@ -95,7 +95,7 @@ async fn real_codex_sol_high_creates_worktree_and_saves_schedule() -> io::Result
 #[actix_web::test]
 #[ignore = "Uses Codex gpt-6.2-sol high with a simulated user answering one secret card"]
 async fn real_codex_sol_high_requests_private_input() -> io::Result<()> {
-    use t3coder_core::orchestration::SecretStatus;
+    use ice::orchestration::SecretStatus;
 
     let (_, workspace) = smoke(
         |_, _| r#"Use only these named Ice Code tools in this temporary workspace.
@@ -173,7 +173,7 @@ async fn smoke(
     };
     let options = TurnOptions {
         reasoning_effort: Some("high".into()),
-        permissions: Some(t3coder_core::orchestration::PermissionMode::AutoAcceptEdits),
+        permissions: Some(ice::orchestration::PermissionMode::AutoAcceptEdits),
         ..Default::default()
     };
     service.validate_model(&model, None)?;
@@ -297,7 +297,7 @@ async fn wait_for_run(
             })?;
             for (target, run_id, approvals) in approvals {
                 for approval in approvals {
-                    use t3coder_core::orchestration::ApprovalKind;
+                    use ice::orchestration::ApprovalKind;
                     // Only the Ice MCP server in this isolated workspace may be approved.
                     let approved = approval.prompt.kind == ApprovalKind::McpElicitation
                         && matches!(

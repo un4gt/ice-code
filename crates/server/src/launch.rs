@@ -14,18 +14,18 @@ use actix_web::{
     middleware::{self, Next},
     web,
 };
-use serde_json::json;
-use t3coder_core::{
+use ice::{
     config::ConfigFile,
     runtime::{RuntimeBinding, RuntimeMode, RuntimePaths, resolve_path},
 };
+use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::{Host, Position, Url};
 use uuid::Uuid;
 
 use crate::{ServerState, auth, orchestration::Orchestration, rpc, web_app};
 
-pub use t3coder_core::runtime::DEFAULT_PORT;
+pub use ice::runtime::DEFAULT_PORT;
 
 /// The standalone server historically serves this path relative to its working directory.
 pub fn standalone_web_dir() -> Option<PathBuf> {

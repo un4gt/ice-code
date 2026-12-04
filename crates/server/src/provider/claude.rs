@@ -8,11 +8,11 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use t3coder_core::orchestration::{
+use ice::orchestration::{
     ApprovalKind, ApprovalPrompt, InteractionMode, ModelSpeed, PermissionMode, ProviderModel,
 };
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
@@ -42,7 +42,7 @@ pub(crate) struct Config {
     #[serde(skip)]
     pub(crate) pinned_aliases: Vec<String>,
     #[serde(skip)]
-    pub(crate) settings: t3coder_core::provider::instance::Settings,
+    pub(crate) settings: ice::provider::instance::Settings,
     pub(crate) node_path: Option<PathBuf>,
     pub(crate) sidecar_path: Option<PathBuf>,
     pub(crate) claude_path: Option<PathBuf>,
@@ -109,7 +109,7 @@ impl Claude {
     pub(crate) async fn inventory(
         config: &Config,
         cwd: &Path,
-    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+    ) -> io::Result<ice::provider::inventory::Inventory> {
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let mut transport = boot(
             config,
@@ -128,25 +128,23 @@ impl Claude {
             return Err(invalid_frame("Expected Claude capabilities"));
         };
         closed?;
-        let mut inventory = t3coder_core::provider::inventory::Inventory::default();
+        let mut inventory = ice::provider::inventory::Inventory::default();
         inventory.compact();
         for item in skills {
             if let Some(name) = item["name"].as_str() {
-                inventory
-                    .skills
-                    .push(t3coder_core::provider::inventory::Skill {
-                        scope: item["scope"].as_str().map(str::to_owned),
-                        name: name.into(),
-                        path: item["path"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("claude:skill:{name}")),
-                        enabled: true,
-                        description: item["description"].as_str().map(str::to_owned),
-                        short_description: None,
-                        display_name: None,
-                        user_invocable: None,
-                    });
+                inventory.skills.push(ice::provider::inventory::Skill {
+                    scope: item["scope"].as_str().map(str::to_owned),
+                    name: name.into(),
+                    path: item["path"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("claude:skill:{name}")),
+                    enabled: true,
+                    description: item["description"].as_str().map(str::to_owned),
+                    short_description: None,
+                    display_name: None,
+                    user_invocable: None,
+                });
             }
         }
         for cmd in commands {
@@ -172,7 +170,7 @@ impl Claude {
             Ok(Frame::Models {
                 models, auth_label, ..
             }) => {
-                runtime.auth = t3coder_core::provider::AuthStatus::Authenticated;
+                runtime.auth = ice::provider::AuthStatus::Authenticated;
                 runtime.auth_label = auth_label;
                 protocol::catalog(models, runtime)
             }
@@ -186,7 +184,7 @@ impl Claude {
             }
             Err(error) => {
                 if error.kind() == io::ErrorKind::PermissionDenied {
-                    runtime.auth = t3coder_core::provider::AuthStatus::Unauthenticated;
+                    runtime.auth = ice::provider::AuthStatus::Unauthenticated;
                 }
                 Err(close_after_failure(&mut transport, error).await)
             }
@@ -629,10 +627,10 @@ async fn boot(
     if !config.settings.claude.home_path.trim().is_empty() {
         command.env(
             "CLAUDE_CONFIG_DIR",
-            t3coder_core::runtime::resolve_path(Path::new(&config.settings.claude.home_path))?,
+            ice::runtime::resolve_path(Path::new(&config.settings.claude.home_path))?,
         );
     }
-    let args = t3coder_core::provider::instance::launch_arguments(&config.settings.launch_args);
+    let args = ice::provider::instance::launch_arguments(&config.settings.launch_args);
     // A managed install can outlive the binary that installed its SDK. Keep
     // the wire peer at the host's version while reusing the installed SDK.
     let bridge = if config.sidecar_path.is_none() {

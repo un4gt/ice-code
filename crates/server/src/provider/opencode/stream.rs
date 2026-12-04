@@ -1,8 +1,8 @@
 use std::{collections::VecDeque, io, time::Duration};
 
+use ice::http::{Response, header};
 use serde::Deserialize;
 use serde_json::Value;
-use t3coder_core::http::{Response, header};
 use tokio::time::timeout;
 
 use super::api::{Api, REQUEST_TIMEOUT, content_type, protocol};

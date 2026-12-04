@@ -1,7 +1,7 @@
 use std::{collections::HashMap, io};
 
+use ice::orchestration::{FastServiceTier, ModelSpeed, ProviderModel};
 use serde::{Deserialize, Serialize};
-use t3coder_core::orchestration::{FastServiceTier, ModelSpeed, ProviderModel};
 
 #[derive(Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct ModelRef {

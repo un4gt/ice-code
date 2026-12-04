@@ -1,10 +1,8 @@
 use std::{io, sync::Arc};
 
+use ice::orchestration::{InteractionMode, PermissionMode, Thread, TurnOptions, Workspace};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{
-    InteractionMode, PermissionMode, Thread, TurnOptions, Workspace,
-};
 use uuid::Uuid;
 
 use super::{

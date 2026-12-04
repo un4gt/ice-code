@@ -1,9 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use ice::orchestration::{Activity, ActivityKind, ActivityStatus, ApprovalKind, ApprovalPrompt};
 use serde_json::Value;
-use t3coder_core::orchestration::{
-    Activity, ActivityKind, ActivityStatus, ApprovalKind, ApprovalPrompt,
-};
 
 use crate::provider::{ProviderEvent, Turn, codex::activity::DETAIL_BYTES};
 

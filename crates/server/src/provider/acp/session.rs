@@ -1,8 +1,8 @@
 use std::{io, path::PathBuf};
 
+use ice::orchestration::ProviderModel;
 use serde::Deserialize;
 use serde_json::Value;
-use t3coder_core::orchestration::ProviderModel;
 
 use super::connection::invalid;
 

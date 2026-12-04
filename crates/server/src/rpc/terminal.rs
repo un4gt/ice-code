@@ -6,9 +6,9 @@ use std::{
 };
 
 use actix_ws::Session;
+use ice::terminal::{Event, EventKind, Key, MAX_HISTORY_BYTES, Size, Snapshot, Status};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::terminal::{Event, EventKind, Key, MAX_HISTORY_BYTES, Size, Snapshot, Status};
 
 use super::{RequestId, Subscription, chunk, commands, defect, send, success};
 use crate::{

@@ -7,9 +7,9 @@ use std::{
     time::SystemTime,
 };
 
+use ice::environment::EnvironmentIdentity;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use t3coder_core::environment::EnvironmentIdentity;
 
 use super::{
     Provider, RETENTION_MS, Record, Snapshot,

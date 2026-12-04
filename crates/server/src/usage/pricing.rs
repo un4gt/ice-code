@@ -5,9 +5,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use ice::http::{Client, Options, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use t3coder_core::http::{Client, Options, Response};
 
 use super::{Record, Speed, write_atomic};
 

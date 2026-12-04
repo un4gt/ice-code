@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf};
 
-use t3coder_core::terminal::{Key, MAX_HISTORY_BYTES, Size};
+use ice::terminal::{Key, MAX_HISTORY_BYTES, Size};
 
 use super::{Session, TerminalAttachment};
 use crate::terminal::{Launch, OpenMode};

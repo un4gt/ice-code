@@ -1,6 +1,6 @@
 use super::*;
 use crate::orchestration::SecretStore;
-use t3coder_core::provider::instance::Variable;
+use ice::provider::instance::Variable;
 use uuid::Uuid;
 
 impl ProviderInstanceConfig {
@@ -33,7 +33,7 @@ impl ProviderInstanceConfig {
                     })
                     .collect();
                 InstanceSettings {
-                    claude: t3coder_core::provider::claude::Settings {
+                    claude: ice::provider::claude::Settings {
                         home_path: text("home_path"),
                         ..Default::default()
                     },
@@ -222,7 +222,7 @@ mod tests {
         assert!(entries["claude"].instance_settings().claude.usage_access);
         assert!(std::fs::read_to_string(file.path())?.contains("keep-this"));
         assert_eq!(
-            t3coder_core::provider::instance::launch_arguments(
+            ice::provider::instance::launch_arguments(
                 &entries["pi"].instance_settings().launch_args
             ),
             ["--no-mcp"]

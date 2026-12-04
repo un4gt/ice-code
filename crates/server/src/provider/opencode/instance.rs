@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
+use ice::orchestration::{ModelSpeed, ProviderModel};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
-use t3coder_core::orchestration::{ModelSpeed, ProviderModel};
 use tokio::time::{sleep, timeout};
 
 use super::{
@@ -127,8 +127,8 @@ impl Instance {
     pub(crate) async fn inventory(
         &self,
         cwd: &Path,
-    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
-        use t3coder_core::provider::inventory::{Inventory, Skill};
+    ) -> io::Result<ice::provider::inventory::Inventory> {
+        use ice::provider::inventory::{Inventory, Skill};
         let directory = self.resolve_location(cwd).await?;
         let directory_arg = wire_path(&directory)?;
         let mut inventory = Inventory::default();

@@ -1,6 +1,6 @@
 use futures_util::{StreamExt, stream};
+use ice::orchestration::Project;
 use serde::Deserialize;
-use t3coder_core::orchestration::Project;
 
 use super::{Context, Error, Result, Target, Value, forge, identity, json, parse_target, tools};
 use crate::{
@@ -137,8 +137,8 @@ pub(crate) async fn guide_for_client(
     generate: bool,
 ) -> std::io::Result<Value> {
     use crate::orchestration::CODEX_INSTANCE;
+    use ice::orchestration::ModelSelection;
     use std::io;
-    use t3coder_core::orchestration::ModelSelection;
 
     let service = &state.orchestration;
     let target: Target = serde_json::from_value(payload.clone())?;
@@ -242,7 +242,7 @@ fn request(
     repo: crate::local::pull_request::Repository,
     number: u64,
     pull: &Value,
-    model: t3coder_core::orchestration::ModelSelection,
+    model: ice::orchestration::ModelSelection,
     effort: Option<String>,
 ) -> Result<Request> {
     let head = pull["head"]["sha"]

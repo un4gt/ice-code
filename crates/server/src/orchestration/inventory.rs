@@ -1,10 +1,10 @@
 use super::*;
-use t3coder_core::provider::inventory::Inventory;
+use ice::provider::inventory::Inventory;
 
 type Entry = tokio::sync::Mutex<
     Option<(
         Instant,
-        Option<Arc<t3coder_core::provider::mcp_environment::McpEnvironment>>,
+        Option<Arc<ice::provider::mcp_environment::McpEnvironment>>,
         Inventory,
     )>,
 >;
@@ -59,7 +59,7 @@ impl Orchestration {
                 "Expected an absolute workspace directory",
             ));
         }
-        let directory = t3coder_core::workspace::open_directory(cwd, cwd, false)?;
+        let directory = ice::workspace::open_directory(cwd, cwd, false)?;
         let cwd = directory.as_path();
         let project = self
             .read(|ws| {

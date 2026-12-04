@@ -23,7 +23,7 @@ pub(crate) async fn resolve_runtime(
 pub(crate) async fn resolve_with_environment(
     executable: &OsStr,
     runtime: &mut crate::provider::registry::ProviderRuntime,
-    environment: &t3coder_core::provider::mcp_environment::McpEnvironment,
+    environment: &ice::provider::mcp_environment::McpEnvironment,
 ) -> io::Result<Command> {
     let located = crate::provider::discovery::resolve(
         Path::new(executable),

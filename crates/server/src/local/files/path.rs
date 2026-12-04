@@ -102,7 +102,7 @@ mod native {
         path::PathBuf,
     };
 
-    use t3coder_core::workspace;
+    use ice::workspace;
 
     use super::*;
 

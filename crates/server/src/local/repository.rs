@@ -6,7 +6,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use t3coder_core::{orchestration::Project, workspace};
+use ice::{orchestration::Project, workspace};
 
 use super::Session;
 

@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use t3coder_core::{
+use ice::{
     config::ConfigFile,
     environment::{
         EnvironmentIdentity, Preferences, ThemePreferences, ThreadEnvironmentMode, ThreadModel,
@@ -88,7 +88,7 @@ impl Session {
         &self,
         instance: &str,
         cwd: &Path,
-    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+    ) -> io::Result<ice::provider::inventory::Inventory> {
         self.0.composer_inventory(instance, cwd, false).await
     }
 
@@ -99,7 +99,7 @@ impl Session {
         text: String,
         options: TurnOptions,
         files: Vec<PathBuf>,
-        mode: t3coder_core::provider::DispatchMode,
+        mode: ice::provider::DispatchMode,
     ) -> io::Result<String> {
         self.send_follow_up_with_context(thread_id, model, text, options, files, mode, false)
             .await
@@ -112,7 +112,7 @@ impl Session {
         text: String,
         options: TurnOptions,
         files: Vec<PathBuf>,
-        mode: t3coder_core::provider::DispatchMode,
+        mode: ice::provider::DispatchMode,
         fresh_context: bool,
     ) -> io::Result<String> {
         self.dispatch_message(
@@ -132,7 +132,7 @@ impl Session {
         model: ModelSelection,
         message: OutgoingMessage,
         files: Vec<PathBuf>,
-        mode: t3coder_core::provider::DispatchMode,
+        mode: ice::provider::DispatchMode,
         fresh_context: bool,
     ) -> io::Result<String> {
         let root = self.0.attachment_root();
@@ -339,8 +339,8 @@ impl Session {
     pub async fn antigravity_action(
         &self,
         id: &str,
-        action: t3coder_core::provider::antigravity::Action,
-    ) -> io::Result<Option<t3coder_core::provider::antigravity::SignIn>> {
+        action: ice::provider::antigravity::Action,
+    ) -> io::Result<Option<ice::provider::antigravity::SignIn>> {
         self.0.antigravity_action(id, action, None).await
     }
 
@@ -363,7 +363,7 @@ impl Session {
         crate::provider::registry::edit_custom_models(&self.0.config, provider, |models| {
             if add {
                 if !models.iter().any(|model| model.slug() == slug) {
-                    models.push(t3coder_core::provider::CustomModel::Slug(slug.into()));
+                    models.push(ice::provider::CustomModel::Slug(slug.into()));
                 }
             } else {
                 models.retain(|model| model.slug() != slug);
@@ -392,7 +392,7 @@ impl Session {
 
     pub fn set_model_preferences(
         &self,
-        patch: t3coder_core::provider::ModelPreferencesPatch,
+        patch: ice::provider::ModelPreferencesPatch,
     ) -> io::Result<()> {
         self.0.update_environment(|_, settings| {
             patch.apply(&mut settings.preferences);
@@ -441,7 +441,7 @@ impl Session {
     pub fn set_project_mcp_environment(
         &self,
         project: &str,
-        environment: t3coder_core::provider::mcp_environment::McpEnvironment,
+        environment: ice::provider::mcp_environment::McpEnvironment,
     ) -> io::Result<()> {
         self.0.set_project_mcp_environment(project, environment)
     }

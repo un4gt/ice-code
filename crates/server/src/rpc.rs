@@ -5,9 +5,9 @@ use actix_web::{
 };
 use actix_ws::{AggregatedMessage, Session};
 use futures_util::StreamExt;
+use ice::orchestration::timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use t3coder_core::orchestration::timestamp;
 use time::OffsetDateTime;
 use tokio::time::sleep;
 
@@ -361,7 +361,7 @@ fn environment_config(state: &ServerState) -> io::Result<(Value, Value)> {
             |items| {
                 items
                     .iter()
-                    .map(t3coder_core::provider::ModelFavorite::from)
+                    .map(ice::provider::ModelFavorite::from)
                     .collect::<Vec<_>>()
             }
         ));

@@ -1,9 +1,9 @@
 use super::{Context, Error, Github, Repository, Result, forge};
 use crate::local::pull_request::Error as GithubError;
+use ice::http::{Client, Options, header};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
-use t3coder_core::http::{Client, Options, header};
 
 fn action_job(repo: &Repository, check: &Value) -> Option<u64> {
     let url = url::Url::parse(check["url"].as_str()?).ok()?;

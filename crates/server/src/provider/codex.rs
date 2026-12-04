@@ -7,11 +7,11 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use serde::Deserialize;
-use serde_json::{Value, json};
-use t3coder_core::orchestration::{
+use ice::orchestration::{
     InteractionMode, ModelSpeed, PermissionMode, ProviderModel, SideChat, Subagent, TokenUsage,
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{
     FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
@@ -39,7 +39,7 @@ pub struct Codex {
     ice_tools: Option<Value>,
     active_turn: Option<(Turn, bool)>,
     native_thread: Option<String>,
-    pub(crate) fast_service_tier: Option<t3coder_core::orchestration::FastServiceTier>,
+    pub(crate) fast_service_tier: Option<ice::orchestration::FastServiceTier>,
 }
 
 impl Codex {
@@ -142,8 +142,8 @@ impl Codex {
     pub(crate) async fn inventory(
         &mut self,
         cwd: &Path,
-    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
-        use t3coder_core::provider::inventory::{Inventory, Skill};
+    ) -> io::Result<ice::provider::inventory::Inventory> {
+        use ice::provider::inventory::{Inventory, Skill};
         let mut inventory = Inventory::default();
         inventory.compact();
         inventory.add_command(
@@ -181,7 +181,7 @@ impl Codex {
     pub(crate) async fn catalog(&mut self) -> io::Result<Catalog> {
         let account: AccountResponse = self.connection.request("account/read", json!({})).await?;
         let available = !account.requires_openai_auth || account.account.is_some();
-        use t3coder_core::provider::AuthStatus;
+        use ice::provider::AuthStatus;
         let auth = if account.account.is_some() {
             AuthStatus::Authenticated
         } else if account.requires_openai_auth {
@@ -279,8 +279,8 @@ impl Codex {
 }
 
 pub(crate) struct Catalog {
-    pub usage_limits: Option<t3coder_core::provider::UsageLimits>,
-    pub auth: t3coder_core::provider::AuthStatus,
+    pub usage_limits: Option<ice::provider::UsageLimits>,
+    pub auth: ice::provider::AuthStatus,
     pub available: bool,
     pub models: Vec<ProviderModel>,
     pub version: Option<String>,
@@ -330,7 +330,7 @@ struct CodexServiceTier {
 
 impl From<CodexModel> for ProviderModel {
     fn from(model: CodexModel) -> Self {
-        use t3coder_core::orchestration::FastServiceTier;
+        use ice::orchestration::FastServiceTier;
         let default = model.default_service_tier.as_deref();
         let fast_service_tier = if model.service_tiers.is_empty() {
             FastServiceTier::from_catalog(
@@ -679,7 +679,7 @@ fn reasoning_summary(config: Option<&Value>) -> &str {
 
 fn turn_params(
     request: &TurnRequest<'_>,
-    fast_tier: Option<&t3coder_core::orchestration::FastServiceTier>,
+    fast_tier: Option<&ice::orchestration::FastServiceTier>,
 ) -> Value {
     let mut params = json!({
         "threadId": request.thread_id,
@@ -902,7 +902,7 @@ struct TurnError {
 mod tests {
     use std::path::Path;
 
-    use t3coder_core::orchestration::TurnOptions;
+    use ice::orchestration::TurnOptions;
 
     use super::*;
 
@@ -1011,11 +1011,9 @@ mod tests {
                         Some(tier),
                     );
                     assert_eq!(params["serviceTier"], id);
-                    let config: t3coder_core::provider::ModelConfig = serde_json::from_value(
-                        json!({
-                            "instanceId":"codex","model":"fixture","options":[{"id":"serviceTier","value":id}]
-                        }),
-                    )?;
+                    let config: ice::provider::ModelConfig = serde_json::from_value(json!({
+                        "instanceId":"codex","model":"fixture","options":[{"id":"serviceTier","value":id}]
+                    }))?;
                     assert_eq!(config.turn_options(None)?.speed, Some(speed));
                 }
             }

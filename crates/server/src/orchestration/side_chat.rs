@@ -1,6 +1,6 @@
 use std::{io, sync::Arc};
 
-use t3coder_core::orchestration::{SideChat, Thread, Workspace};
+use ice::orchestration::{SideChat, Thread, Workspace};
 use uuid::Uuid;
 
 use super::{CODEX_INSTANCE, Orchestration, Prompt};

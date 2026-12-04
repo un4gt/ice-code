@@ -5,8 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice::workspace;
 use serde_json::Value;
-use t3coder_core::workspace;
 
 const MAX_FOLDERS: usize = 128;
 

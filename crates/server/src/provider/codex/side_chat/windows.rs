@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 
+use ice::{config::ConfigFile, workspace::open_directory};
 use serde_json::{Value, json};
-use t3coder_core::{config::ConfigFile, workspace::open_directory};
 use tokio::{process::Command, time::timeout};
 use uuid::Uuid;
 use windows_sys::Win32::Storage::FileSystem::{

@@ -8,8 +8,8 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
+use ice::orchestration::{InteractionMode, ModelSpeed, PermissionMode, ProviderModel};
 use serde_json::Value;
-use t3coder_core::orchestration::{InteractionMode, ModelSpeed, PermissionMode, ProviderModel};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -44,7 +44,7 @@ use turn::{Progress, Run};
 
 pub(crate) struct Pi {
     config: Config,
-    skills: Option<Vec<t3coder_core::provider::inventory::Skill>>,
+    skills: Option<Vec<ice::provider::inventory::Skill>>,
     rpc: Rpc,
     _extension_dir: tempfile::TempDir,
     tier_may_be_set: bool,
@@ -119,7 +119,7 @@ impl Pi {
     }
 
     async fn skill_prompt(&mut self, text: &str) -> io::Result<String> {
-        let mentions = t3coder_core::provider::inventory::skill_mentions(text);
+        let mentions = ice::provider::inventory::skill_mentions(text);
         if mentions.is_empty() {
             return Ok(text.into());
         }
@@ -168,8 +168,8 @@ impl Pi {
     pub(crate) async fn inventory(
         config: &Config,
         cwd: &Path,
-    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
-        use t3coder_core::provider::inventory::{Inventory, Skill};
+    ) -> io::Result<ice::provider::inventory::Inventory> {
+        use ice::provider::inventory::{Inventory, Skill};
         let mut rpc = config.start(cwd, None, None).await?;
         let response = timeout(
             Duration::from_secs(30),
@@ -238,7 +238,7 @@ impl Pi {
         let models = result.map_err(|_| timed_out("model discovery"))??;
         closed?;
         if !models.is_empty() {
-            runtime.auth = t3coder_core::provider::AuthStatus::Authenticated;
+            runtime.auth = ice::provider::AuthStatus::Authenticated;
             runtime.auth_label = Some("pi".into());
         }
         Ok(models)

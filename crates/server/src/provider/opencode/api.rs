@@ -1,8 +1,8 @@
 use std::{io, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ice::http::{Client, Method, Options, Request, Response, StatusCode, header};
 use serde::{Deserialize, de::DeserializeOwned};
-use t3coder_core::http::{Client, Method, Options, Request, Response, StatusCode, header};
 use url::Url;
 
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);

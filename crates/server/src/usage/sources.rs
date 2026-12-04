@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice::{config::ConfigFile, runtime::resolve_path};
 use serde::{Deserialize, Serialize};
-use t3coder_core::{config::ConfigFile, runtime::resolve_path};
 
 use crate::provider::{
     opencode, pi,

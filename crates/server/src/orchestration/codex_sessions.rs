@@ -1,6 +1,6 @@
 use std::{io, sync::Arc, time::Duration};
 
-use t3coder_core::provider::mcp_environment::McpEnvironment;
+use ice::provider::mcp_environment::McpEnvironment;
 use tokio::{
     sync::{mpsc, watch},
     task::AbortHandle,
@@ -262,7 +262,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let service = Orchestration::open_with_config(
             dir.path(),
-            t3coder_core::config::ConfigFile::new(dir.path().join("ice.toml")),
+            ice::config::ConfigFile::new(dir.path().join("ice.toml")),
         )?;
         let first = McpEnvironment([("EXAMPLE_TOKEN".into(), "first".into())].into());
         let second = McpEnvironment([("EXAMPLE_TOKEN".into(), "second".into())].into());

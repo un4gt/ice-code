@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use t3coder_core::environment::{EnvironmentIdentity, EnvironmentSource};
+use ice::environment::{EnvironmentIdentity, EnvironmentSource};
 use uuid::Uuid;
 
 pub(crate) struct LocalEnvironment(EnvironmentIdentity);

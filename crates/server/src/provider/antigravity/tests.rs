@@ -2,7 +2,7 @@ use super::super::{
     Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus, registry::ProviderDriver,
 };
 use super::*;
-use t3coder_core::{orchestration::TurnOptions, provider::instance::Variable};
+use ice::{orchestration::TurnOptions, provider::instance::Variable};
 
 fn fixture(root: &Path) -> io::Result<ProviderInstanceConfig> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/antigravity/mock.py");
@@ -399,7 +399,7 @@ async fn form_steer_and_late_updates_keep_their_original_turn() -> io::Result<()
     );
     let next = agent.start_turn(prompt("next")).await?;
     assert!(
-        matches!(agent.next_event().await?,ProviderEvent::Activity{turn,item} if turn==run && item.status == t3coder_core::orchestration::ActivityStatus::Completed)
+        matches!(agent.next_event().await?,ProviderEvent::Activity{turn,item} if turn==run && item.status == ice::orchestration::ActivityStatus::Completed)
     );
     assert!(
         matches!(agent.next_event().await?,ProviderEvent::TurnFinished{turn,..} if turn == next)
@@ -476,12 +476,12 @@ async fn attachments_follow_capabilities_and_preserve_path_fallback() -> io::Res
 #[tokio::test]
 async fn daemon_wake_opens_a_continuation_for_approval() -> io::Result<()> {
     use crate::orchestration::{NewThread, Orchestration, Prompt};
-    use t3coder_core::orchestration::{ActivityStatus, ModelSelection, PermissionMode, RunStatus};
+    use ice::orchestration::{ActivityStatus, ModelSelection, PermissionMode, RunStatus};
     let workspace = tempfile::tempdir()?;
     let root = workspace.path();
     let mut instance = fixture(root)?;
     instance.enabled = Some(true);
-    let config = t3coder_core::config::ConfigFile::new(root.join("config.toml"));
+    let config = ice::config::ConfigFile::new(root.join("config.toml"));
     config.update_section("providers", json!({
         "fixture":instance,
         "codex":{"driver":"codex","enabled":false}, "claude":{"driver":"claude","enabled":false},
@@ -561,7 +561,7 @@ async fn daemon_wake_opens_a_continuation_for_approval() -> io::Result<()> {
 
 #[test]
 fn detached_children_and_tool_results_are_read_from_the_parent_profile() -> io::Result<()> {
-    use t3coder_core::orchestration::{ActivityStatus, ModelSelection, SubagentStatus};
+    use ice::orchestration::{ActivityStatus, ModelSelection, SubagentStatus};
     let dir = tempfile::tempdir()?;
     let brain = dir.path().join("brain");
     let parent = brain.join("native/.system_generated");

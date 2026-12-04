@@ -6,8 +6,8 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
+use ice::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
 use serde::{Deserialize, Serialize};
-use t3coder_core::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
 
 pub(crate) mod acp;
 pub(crate) mod antigravity;
@@ -183,7 +183,7 @@ impl ProviderEvent {
         }
     }
 
-    pub(crate) fn apply_timeline(self, run: &mut t3coder_core::orchestration::Run) -> bool {
+    pub(crate) fn apply_timeline(self, run: &mut ice::orchestration::Run) -> bool {
         match self {
             Self::TextDelta { item_id, delta, .. } => run.update_reply(item_id, &delta, false),
             Self::TextCompleted { item_id, text, .. } => run.update_reply(item_id, &text, true),

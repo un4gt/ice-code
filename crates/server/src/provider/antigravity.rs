@@ -5,13 +5,13 @@ use std::{
     time::Duration,
 };
 
-use ring::digest::{SHA256, digest};
-use semver::Version;
-use serde_json::{Value, json};
-use t3coder_core::provider::{
+use ice::provider::{
     AuthStatus, ProviderRuntime,
     instance::{AntigravityAuth, Settings},
 };
+use ring::digest::{SHA256, digest};
+use semver::Version;
+use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::{acp, codex::command, discovery, registry::ProviderInstanceConfig};
@@ -460,7 +460,7 @@ pub(super) async fn probe(
     userdata: &Path,
     id: &str,
     runtime: &mut ProviderRuntime,
-) -> io::Result<Vec<t3coder_core::orchestration::ProviderModel>> {
+) -> io::Result<Vec<ice::orchestration::ProviderModel>> {
     let launch = Launch::prepare(config, userdata, id, runtime).await?;
     probe_prepared(&launch, userdata, id, runtime).await
 }
@@ -469,7 +469,7 @@ async fn probe_prepared(
     userdata: &Path,
     id: &str,
     runtime: &mut ProviderRuntime,
-) -> io::Result<Vec<t3coder_core::orchestration::ProviderModel>> {
+) -> io::Result<Vec<ice::orchestration::ProviderModel>> {
     if launch.settings.antigravity_auth == AntigravityAuth::GeminiApiKey {
         runtime.usage_status =
             Some("Project usage and quota are unavailable with a Gemini API key".into());

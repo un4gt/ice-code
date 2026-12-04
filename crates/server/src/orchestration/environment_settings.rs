@@ -1,11 +1,11 @@
 use std::io;
 
-use serde::{Deserialize, Serialize};
-use t3coder_core::{
+use ice::{
     config::ConfigFile,
     environment::{Preferences, ThemePreferences},
     orchestration::Workspace,
 };
+use serde::{Deserialize, Serialize};
 
 use super::Orchestration;
 

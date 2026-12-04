@@ -37,7 +37,7 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
-t3coder-core = { package = "ice", path = "../core" }
+ice = { path = "../core" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }

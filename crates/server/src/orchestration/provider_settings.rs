@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, io, sync::Arc};
 
-use t3coder_core::provider::ProjectProviderPatch;
+use ice::provider::ProjectProviderPatch;
 
 use crate::provider::{claude::setup, native::claude_config, registry};
 use registry::ProviderDriver;
@@ -82,15 +82,15 @@ impl Orchestration {
     pub(crate) async fn antigravity_action(
         self: &Arc<Self>,
         id: &str,
-        action: t3coder_core::provider::antigravity::Action,
+        action: ice::provider::antigravity::Action,
         owner: Option<&str>,
-    ) -> io::Result<Option<t3coder_core::provider::antigravity::SignIn>> {
+    ) -> io::Result<Option<ice::provider::antigravity::SignIn>> {
         use crate::provider::{
             acp::Acp,
             antigravity::{Launch, installation},
             registry::ProviderDriver,
         };
-        use t3coder_core::provider::{antigravity::Action, instance::AntigravityAuth};
+        use ice::provider::{antigravity::Action, instance::AntigravityAuth};
         let configs = registry::instances(&self.config)?;
         let config = configs
             .get(id)
@@ -243,7 +243,7 @@ impl Orchestration {
                     catalog.available = false;
                     catalog.runtime.usage_limits = None;
                     catalog.runtime.usage_status = None;
-                    catalog.runtime.auth = t3coder_core::provider::AuthStatus::Unknown;
+                    catalog.runtime.auth = ice::provider::AuthStatus::Unknown;
                 }
             });
         }

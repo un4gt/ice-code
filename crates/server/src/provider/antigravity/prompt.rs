@@ -1,8 +1,8 @@
 use super::super::FileInput;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use ice::provider::inventory::Inventory;
 use serde_json::{Value, json};
 use std::{io, path::Path};
-use t3coder_core::provider::inventory::Inventory;
 use tokio::io::AsyncReadExt;
 
 pub(crate) async fn wait_for_mcp(profile: &Path, app_data: &Path, started: std::time::SystemTime) {

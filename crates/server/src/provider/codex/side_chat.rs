@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice::orchestration::SideChat;
 use serde_json::{Value, json};
-use t3coder_core::orchestration::SideChat;
 
 use super::{Connection, Turn};
 

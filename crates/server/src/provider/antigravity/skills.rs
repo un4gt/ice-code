@@ -1,3 +1,4 @@
+use ice::provider::inventory::Skill;
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -5,7 +6,6 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
 };
-use t3coder_core::provider::inventory::Skill;
 
 #[derive(Default, Deserialize)]
 struct Source {

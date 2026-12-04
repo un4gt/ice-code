@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use ice::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
 use serde_json::Value;
-use t3coder_core::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
 
 use super::super::{ProviderEvent, Turn, TurnStatus, codex::activity::DETAIL_BYTES};
 

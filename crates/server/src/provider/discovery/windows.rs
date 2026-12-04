@@ -1,5 +1,5 @@
 use super::*;
-use t3coder_core::provider::mcp_environment::{McpEnvironment, codex_home, referenced_names};
+use ice::provider::mcp_environment::{McpEnvironment, codex_home, referenced_names};
 
 type McpCache = BTreeMap<(PathBuf, Vec<String>), McpEnvironment>;
 static MCP: Mutex<McpCache> = Mutex::const_new(BTreeMap::new());

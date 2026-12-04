@@ -271,7 +271,7 @@ impl Orchestration {
         if let Some(run) = run
             && event.apply_timeline(run)
         {
-            draft.thread_mut(thread)?.updated_at = t3coder_core::orchestration::timestamp();
+            draft.thread_mut(thread)?.updated_at = ice::orchestration::timestamp();
             self.commit(&mut store, draft)?;
         }
         Ok(())

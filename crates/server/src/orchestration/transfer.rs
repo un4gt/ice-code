@@ -1,9 +1,9 @@
 use std::{io, sync::Arc};
 
-use serde_json::json;
-use t3coder_core::orchestration::{
+use ice::orchestration::{
     ContextTransfer, PermissionMode, Run, Thread, TurnOptions, Workspace, timestamp,
 };
+use serde_json::json;
 use uuid::Uuid;
 
 use super::Orchestration;
@@ -13,7 +13,7 @@ impl Orchestration {
         &self,
         workspace: &mut Workspace,
         id: &str,
-        model: &t3coder_core::orchestration::ModelSelection,
+        model: &ice::orchestration::ModelSelection,
     ) -> io::Result<()> {
         let thread = workspace.thread_mut(id)?;
         if thread.model.instance_id == model.instance_id || thread.native_id.is_none() {
@@ -221,7 +221,7 @@ pub(crate) fn portable_context(thread: &Thread, runs: &[Run]) -> String {
 mod tests {
     use super::*;
     use crate::orchestration::CODEX_INSTANCE;
-    use t3coder_core::orchestration::{ModelSelection, RunStatus};
+    use ice::orchestration::{ModelSelection, RunStatus};
 
     #[tokio::test]
     async fn fork_includes_only_the_history_through_the_selected_run() -> io::Result<()> {

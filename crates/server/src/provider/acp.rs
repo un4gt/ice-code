@@ -8,9 +8,9 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
+use ice::orchestration::{InteractionMode, ModelSpeed, PermissionMode, ProviderModel};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3coder_core::orchestration::{InteractionMode, ModelSpeed, PermissionMode, ProviderModel};
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
@@ -74,7 +74,7 @@ pub(crate) struct Acp {
     events: VecDeque<ProviderEvent>,
     antigravity: Option<std::sync::Arc<super::antigravity::Launch>>,
     control_in_flight: bool,
-    inventory: Option<t3coder_core::provider::inventory::Inventory>,
+    inventory: Option<ice::provider::inventory::Inventory>,
 }
 
 struct ActiveTurn {
@@ -202,7 +202,7 @@ impl Acp {
         cwd: &Path,
         userdata: &Path,
         id: &str,
-    ) -> io::Result<t3coder_core::provider::inventory::Inventory> {
+    ) -> io::Result<ice::provider::inventory::Inventory> {
         let mut acp = Self::connect(config, cwd, userdata, id).await?;
         let result = async {
             acp.open_thread(ThreadRequest::New { cwd, model: None })
@@ -729,7 +729,7 @@ impl Acp {
         let continuation = request_id.is_none();
         if let Some((owner, updates)) = self.idle_updates.take() {
             for (id, tool) in updates.tools {
-                if tool.item.status == t3coder_core::orchestration::ActivityStatus::Running {
+                if tool.item.status == ice::orchestration::ActivityStatus::Running {
                     self.background.insert(id, (owner.clone(), tool));
                 } else {
                     self.remember_completed_tool(id);
@@ -924,7 +924,7 @@ impl Acp {
                                         .filter(|tool| tool.pending_command())
                                     {
                                         tool.item.status =
-                                            t3coder_core::orchestration::ActivityStatus::Completed;
+                                            ice::orchestration::ActivityStatus::Completed;
                                         self.events.push_back(ProviderEvent::Activity {
                                             turn: active.turn.clone(),
                                             item: tool.item.clone(),
@@ -966,7 +966,7 @@ impl Acp {
                             usage["outputTokens"].as_u64(),
                         )
                     {
-                        let last = t3coder_core::orchestration::TokenUsage {
+                        let last = ice::orchestration::TokenUsage {
                             input_tokens: input,
                             output_tokens: output,
                             cached_input_tokens: usage["cachedReadTokens"]
@@ -1059,7 +1059,7 @@ impl Acp {
             }
             "session/update" => {
                 if params["update"]["sessionUpdate"] == "available_commands_update" {
-                    let mut inventory = t3coder_core::provider::inventory::Inventory::default();
+                    let mut inventory = ice::provider::inventory::Inventory::default();
                     for command in params["update"]["availableCommands"]
                         .as_array()
                         .into_iter()
@@ -1067,20 +1067,16 @@ impl Acp {
                     {
                         if let Some(name) = command["name"].as_str() {
                             if let Some(skill) = name.strip_prefix('$').filter(|s| !s.is_empty()) {
-                                inventory
-                                    .skills
-                                    .push(t3coder_core::provider::inventory::Skill {
-                                        scope: command["scope"].as_str().map(str::to_owned),
-                                        name: skill.into(),
-                                        path: format!("acp://skill/{skill}"),
-                                        enabled: true,
-                                        description: command["description"]
-                                            .as_str()
-                                            .map(str::to_owned),
-                                        short_description: None,
-                                        display_name: None,
-                                        user_invocable: None,
-                                    });
+                                inventory.skills.push(ice::provider::inventory::Skill {
+                                    scope: command["scope"].as_str().map(str::to_owned),
+                                    name: skill.into(),
+                                    path: format!("acp://skill/{skill}"),
+                                    enabled: true,
+                                    description: command["description"].as_str().map(str::to_owned),
+                                    short_description: None,
+                                    display_name: None,
+                                    user_invocable: None,
+                                });
                                 continue;
                             }
                             inventory.add_command(

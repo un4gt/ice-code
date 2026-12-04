@@ -1,12 +1,12 @@
 use std::{io, path::PathBuf, sync::Arc};
 
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
-use t3coder_core::{
+use ice::{
     orchestration::{InteractionMode, ModelSelection, PermissionMode, TurnOptions, timestamp},
     provider::ModelConfig,
     workspace,
 };
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
@@ -29,7 +29,7 @@ pub(super) fn search_messages(state: &ServerState, payload: Value) -> io::Result
                 .values()
                 .filter(|t| !query.is_empty() && !t.is_side_chat())
                 .filter_map(|t| {
-                    t3coder_core::orchestration::message_matches(t, &query)
+                    ice::orchestration::message_matches(t, &query)
                         .next_back()
                         .map(|hit| (t.id.clone(), hit))
                 })
@@ -395,14 +395,13 @@ pub(super) async fn dispatch(
             )?;
             use crate::orchestration::DeliveryMode;
             let mode = match (dispatch_mode, delivery_intent) {
-                (
-                    None | Some(t3coder_core::provider::DispatchMode::StartImmediately),
-                    Some(intent),
-                ) => DeliveryMode::ClientIntent(match intent {
-                    ClientIntent::Auto => None,
-                    ClientIntent::Steer => Some(t3coder_core::provider::FollowUp::Steer),
-                    ClientIntent::Restart => Some(t3coder_core::provider::FollowUp::Restart),
-                }),
+                (None | Some(ice::provider::DispatchMode::StartImmediately), Some(intent)) => {
+                    DeliveryMode::ClientIntent(match intent {
+                        ClientIntent::Auto => None,
+                        ClientIntent::Steer => Some(ice::provider::FollowUp::Steer),
+                        ClientIntent::Restart => Some(ice::provider::FollowUp::Restart),
+                    })
+                }
                 (Some(mode), _) => DeliveryMode::Dispatch(mode),
                 (None, None) => DeliveryMode::ClientIntent(None),
             };
@@ -532,7 +531,7 @@ enum ThreadCommand {
         #[serde(default)]
         fresh_context: bool,
         delivery_intent: Option<ClientIntent>,
-        dispatch_mode: Option<t3coder_core::provider::DispatchMode>,
+        dispatch_mode: Option<ice::provider::DispatchMode>,
         thread_id: String,
         model_selection: Option<ModelConfig>,
         runtime_mode: Option<PermissionMode>,

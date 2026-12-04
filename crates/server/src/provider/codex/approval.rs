@@ -1,8 +1,8 @@
 use std::{collections::HashMap, io};
 
+use ice::orchestration::{ApprovalKind, ApprovalPrompt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use t3coder_core::orchestration::{ApprovalKind, ApprovalPrompt};
 
 use super::connection::{Notification, ServerRequest};
 use crate::provider::{ProviderEvent, RequestId, Turn};

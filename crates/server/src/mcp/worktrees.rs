@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Deserialize;
-use serde_json::{Value, json};
-use t3coder_core::{
+use ice::{
     terminal::{Key, MAX_HISTORY_BYTES},
     workspace,
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
@@ -97,7 +97,7 @@ pub(crate) fn prepare(
     root: &Path,
     data: &Path,
     strategy: Strategy,
-    preferences: &t3coder_core::environment::Preferences,
+    preferences: &ice::environment::Preferences,
 ) -> io::Result<Checkout> {
     match strategy {
         Strategy::Root { branch } => Ok(Checkout {
@@ -165,7 +165,7 @@ pub(crate) fn prepare(
             let worktrees = preferences
                 .worktree_directory
                 .as_deref()
-                .map(t3coder_core::runtime::resolve_path)
+                .map(ice::runtime::resolve_path)
                 .transpose()?
                 .unwrap_or_else(|| data.join("worktrees"));
             fs::create_dir_all(&worktrees)?;
@@ -438,7 +438,7 @@ async fn handoff(context: &Context<'_>, input: Handoff) -> Result<Value> {
         thread.metadata.worktree_path = Some(path.clone());
         thread.branch = Some(branch.clone());
         if let Some(prompt) = continuation {
-            use t3coder_core::orchestration::{MessageDelivery, QueuedRun, Run};
+            use ice::orchestration::{MessageDelivery, QueuedRun, Run};
             let mut run = Run::new(
                 thread.model.clone(),
                 options,

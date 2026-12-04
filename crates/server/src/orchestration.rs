@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use t3coder_core::{
+use ice::{
     environment::{EnvironmentIdentity, EnvironmentSource},
     orchestration::{
         Attachment, AttachmentKind, ModelSelection, ModelSpeed, PendingApproval, PendingQuestion,
@@ -79,7 +79,7 @@ pub(super) const RUNTIME_MODE: &str = "auto-accept-edits";
 
 pub(super) struct Orchestration {
     path: PathBuf,
-    pub(super) config: t3coder_core::config::ConfigFile,
+    pub(super) config: ice::config::ConfigFile,
     pub(super) configuration_error: Option<String>,
     _lock: File,
     environment: Box<dyn EnvironmentSource>,
@@ -107,7 +107,7 @@ pub(super) struct Orchestration {
 
 struct Store {
     workspace: Workspace,
-    project_mcp_env: HashMap<String, Arc<t3coder_core::provider::mcp_environment::McpEnvironment>>,
+    project_mcp_env: HashMap<String, Arc<ice::provider::mcp_environment::McpEnvironment>>,
     active: HashMap<Uuid, ActiveRun>,
     idle_codex: HashMap<String, codex_sessions::Idle>,
     idle_acp: HashMap<String, native_sessions::LiveAcp>,
@@ -196,13 +196,13 @@ impl Orchestration {
     pub(super) fn open(directory: &Path) -> io::Result<Arc<Self>> {
         Self::open_with_config(
             directory,
-            t3coder_core::config::ConfigFile::new(directory.join("config.toml")),
+            ice::config::ConfigFile::new(directory.join("config.toml")),
         )
     }
 
     pub(super) fn open_with_config(
         directory: &Path,
-        config: t3coder_core::config::ConfigFile,
+        config: ice::config::ConfigFile,
     ) -> io::Result<Arc<Self>> {
         let lock = OpenOptions::new()
             .read(true)
@@ -239,7 +239,7 @@ impl Orchestration {
         workspace.recover_runs();
         review_guides::recover(&mut workspace);
         for task in workspace.scheduled_tasks.values_mut() {
-            if task.last_run_status == t3coder_core::orchestration::ScheduledRunStatus::Running
+            if task.last_run_status == ice::orchestration::ScheduledRunStatus::Running
                 && workspace.threads.values().any(|thread| {
                     thread
                         .runs
@@ -247,7 +247,7 @@ impl Orchestration {
                         .any(|run| Some(run.id) == task.last_run_id)
                 })
             {
-                task.last_run_status = t3coder_core::orchestration::ScheduledRunStatus::Failed;
+                task.last_run_status = ice::orchestration::ScheduledRunStatus::Failed;
                 task.last_run_error = Some("Server restarted during the scheduled run".into());
             }
         }
@@ -1105,7 +1105,7 @@ impl Orchestration {
                     let context = transfer::portable_context(thread, &thread.runs);
                     draft
                         .context_transfers
-                        .push(t3coder_core::orchestration::ContextTransfer {
+                        .push(ice::orchestration::ContextTransfer {
                             id: Uuid::new_v4(),
                             source_thread: job.thread_id.clone(),
                             target_thread: job.thread_id.clone(),
@@ -1119,7 +1119,7 @@ impl Orchestration {
                         .get_mut(&id)
                         .filter(|task| task.last_run_id == Some(job.id))
                 {
-                    use t3coder_core::orchestration::ScheduledRunStatus;
+                    use ice::orchestration::ScheduledRunStatus;
                     task.last_run_status = if status == RunStatus::Completed {
                         ScheduledRunStatus::Succeeded
                     } else {
