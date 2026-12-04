@@ -1,10 +1,10 @@
+use ice_ui::menu::{Kind, Menu, item, menu};
 use iced::{
     Element,
     widget::{Space, mouse_area},
 };
 use shadcn_iced::{
     icon::lucide,
-    menu::{Kind, Menu, item, menu},
     primitive::{Align, Anchored, Side},
 };
 use t3coder_core::orchestration::{Project, RunStatus, Thread, ThreadMutation, ThreadSection};
@@ -131,7 +131,7 @@ pub(super) fn draft_actions<'a>(
         .item(discard)
 }
 
-fn project_settings(project: &Project) -> shadcn_iced::menu::Item<SidebarMessage> {
+fn project_settings(project: &Project) -> ice_ui::menu::Item<SidebarMessage> {
     item("Project settings")
         .icon(lucide::SETTINGS)
         .on_select(SidebarMessage::Menu(Message::ProjectSettings(

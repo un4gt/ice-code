@@ -107,12 +107,7 @@ async fn download_verifies_the_bytes_before_returning_a_staged_file()
         let (send, progress) = watch::channel(0);
         let result = receive(
             release,
-            Client::builder()
-                .no_proxy()
-                .build()?
-                .get(&url)
-                .send()
-                .await?,
+            Client::new(Options::default())?.get(&url).send().await?,
             send,
         )
         .await;

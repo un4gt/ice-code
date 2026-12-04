@@ -1,5 +1,9 @@
 use std::path::Path;
 
+use ice_ui::{
+    context_menu,
+    menu::{item, menu},
+};
 use iced::{
     Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
     advanced::{
@@ -8,11 +12,7 @@ use iced::{
     },
     widget::Space,
 };
-use shadcn_iced::{
-    context_menu::context_menu,
-    icon::lucide,
-    menu::{item, menu},
-};
+use shadcn_iced::icon::lucide;
 use uuid::Uuid;
 
 use super::{

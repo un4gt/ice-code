@@ -1,11 +1,11 @@
 use super::{Remote, receive, request};
+use ice_code_server::local::{MessageTarget, OutgoingMessage};
 use iced::futures::{SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::io;
 use t3coder_core::orchestration::{
     Activity, ActivityKind, Attachment, QueuedRun, RunItem, SteeredMessage, Thread, Workspace,
 };
-use t3coder_server::local::{MessageTarget, OutgoingMessage};
 use uuid::Uuid;
 
 pub(super) fn shell(value: &Value) -> io::Result<Workspace> {
@@ -53,7 +53,7 @@ fn thread_header(header: &Value) -> io::Result<Thread> {
     let options = selection.reported_options(None)?;
     Ok(serde_json::from_value(json!({
         "id":header["id"], "project_id":header["projectId"], "title":header["title"],
-        "model":header["modelSelection"], "runs":[], "created_at":header["createdAt"],
+        "model":header["modelSelection"], "native_id":header["activeProviderThreadId"], "runs":[], "created_at":header["createdAt"],
         "updated_at":header["updatedAt"], "branch":header["branch"],
         "metadata":{"model_options":options, "archived_at":header["archivedAt"], "settled_at":header["settledAt"],
             "title_regeneration":header["titleRegeneration"], "last_title_regeneration":header["lastTitleRegeneration"]}
@@ -62,6 +62,9 @@ fn thread_header(header: &Value) -> io::Result<Thread> {
 
 fn projection(value: &Value) -> io::Result<Thread> {
     let mut thread = thread_header(&value["thread"])?;
+    if let Some(agents) = value.get("iceSubagents") {
+        thread.subagents = serde_json::from_value(agents.clone())?;
+    }
     let messages = list(value, "messages")?;
     for entry in list(value, "runs")? {
         let queued = entry["status"] == "queued";
@@ -79,6 +82,12 @@ fn projection(value: &Value) -> io::Result<Thread> {
                 serde_json::from_value(entry["interactionMode"].clone())?;
         }
         run.error = entry["error"].as_str().map(str::to_owned);
+        if let Some(questions) = entry.get("icePendingQuestions") {
+            run.questions = serde_json::from_value(questions.clone())?;
+        }
+        if let Some(approvals) = entry.get("icePendingApprovals") {
+            run.approvals = serde_json::from_value(approvals.clone())?;
+        }
         for message in messages.iter().filter(|m| m["runId"] == entry["id"]) {
             if message["role"] == "user" {
                 let text = message["text"].as_str().unwrap_or_default().to_owned();
@@ -250,6 +259,63 @@ impl Remote {
         })
     }
 
+    async fn upload_attachment(&self, path: &std::path::Path) -> io::Result<Value> {
+        use t3coder_core::http::{Client, Method, Options, header};
+        use tokio::io::AsyncReadExt;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| io::Error::other("Invalid attachment name"))?;
+        let meta = tokio::fs::metadata(path).await?;
+        let limit = ice_code_server::local::MAX_ATTACHMENT_BYTES;
+        if !meta.is_file() || meta.len() > limit {
+            return Err(io::Error::other("Select a regular file of at most 16 MiB"));
+        }
+        let mut data = Vec::new();
+        tokio::fs::File::open(path)
+            .await?
+            .take(limit + 1)
+            .read_to_end(&mut data)
+            .await?;
+        if data.len() as u64 > limit {
+            return Err(io::Error::other("Attachment exceeds 16 MiB"));
+        }
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        let kind = match mime.essence_str() {
+            "image/jpeg" | "image/png" | "image/webp" | "image/gif" => "image",
+            _ => "file",
+        };
+        let mut url = self
+            .origin
+            .join("api/orchestration/attachments")
+            .map_err(io::Error::other)?;
+        url.query_pairs_mut()
+            .append_pair("name", name)
+            .append_pair("type", kind)
+            .append_pair("mimeType", mime.essence_str())
+            .append_pair("sizeBytes", &data.len().to_string());
+        let client = Client::new(Options {
+            use_env_proxy: true,
+            timeout: Some(std::time::Duration::from_secs(120)),
+            ..Default::default()
+        })?;
+        let mut response = client
+            .request(Method::POST, url)
+            .header(header::COOKIE, self.cookie.as_str())
+            .body(data)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len() + chunk.len() > 8192 {
+                return Err(io::Error::other("Invalid attachment response"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     pub(in crate::app) async fn send(
         &self,
         target: MessageTarget,
@@ -257,9 +323,14 @@ impl Remote {
         outgoing: OutgoingMessage,
         dispatch: t3coder_core::provider::DispatchMode,
         fresh_context: bool,
+        files: &[std::path::PathBuf],
     ) -> io::Result<String> {
         let OutgoingMessage { id, text, options } = outgoing;
-        let mut message = json!({"messageId":id,"text":text,"attachments":[]});
+        let mut attachments = Vec::new();
+        for file in files {
+            attachments.push(self.upload_attachment(file).await?);
+        }
+        let mut message = json!({"messageId":id,"text":text,"attachments":attachments});
         let command = Uuid::new_v4();
         if let Some(id) = target.thread_id {
             message["type"] = json!("message.dispatch");

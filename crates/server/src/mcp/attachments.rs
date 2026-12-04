@@ -30,8 +30,14 @@ pub(crate) struct Uploads {
     entries: Mutex<HashMap<Uuid, Pending>>,
 }
 
+#[derive(PartialEq, Eq)]
+enum Owner {
+    Thread(String),
+    Client(String),
+}
+
 struct Pending {
-    owner: String,
+    owner: Owner,
     token: Uuid,
     created: Instant,
     attachment: Attachment,
@@ -121,7 +127,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
             let mut entries = context.service.uploads.lock()?;
             if entries
                 .get(&input.attachment_id)
-                .is_none_or(|entry| entry.owner != context.caller.thread_id)
+                .is_none_or(|entry| entry.owner != Owner::Thread(context.caller.thread_id.clone()))
             {
                 return Err(Error::invalid(
                     "Only the caller that prepared a pending upload can discard it.",
@@ -144,7 +150,21 @@ impl Uploads {
 }
 
 fn prepare(context: &Context<'_>, input: Prepare) -> Result<Value> {
-    let input = input.upload;
+    let (id, token) = prepare_upload(
+        &context.service.uploads,
+        Owner::Thread(context.caller.thread_id.clone()),
+        input.upload,
+    )?;
+    let relative = format!("/api/attachments/upload/{id}.{token}");
+    let expiry = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000
+        + URL_TTL.as_millis() as i128;
+    Ok(
+        json!({"attachmentId":id,"relativeUrl":relative,"expiresAt":expiry as i64,
+        "uploadUrl":format!("{}{relative}",context.origin)}),
+    )
+}
+
+fn prepare_upload(uploads: &Uploads, owner: Owner, input: Upload) -> Result<(Uuid, Uuid)> {
     let name = tools::text(&input.name, "name", 255)?;
     let mime = tools::text(&input.mime_type, "mimeType", 100)?;
     let kind = input.kind.unwrap_or(AttachmentKind::Image);
@@ -165,12 +185,12 @@ fn prepare(context: &Context<'_>, input: Prepare) -> Result<Value> {
     }
     let id = Uuid::new_v4();
     let token = Uuid::new_v4();
-    let mut entries = context.service.uploads.lock()?;
+    let mut entries = uploads.lock()?;
     entries.retain(|_, entry| entry.created.elapsed() < UPLOAD_TTL);
     entries.insert(
         id,
         Pending {
-            owner: context.caller.thread_id.clone(),
+            owner,
             token,
             created: Instant::now(),
             attachment: Attachment {
@@ -183,18 +203,62 @@ fn prepare(context: &Context<'_>, input: Prepare) -> Result<Value> {
             data: None,
         },
     );
-    let relative = format!("/api/attachments/upload/{id}.{token}");
-    let expiry = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000
-        + URL_TTL.as_millis() as i128;
-    Ok(
-        json!({"attachmentId":id,"relativeUrl":relative,"expiresAt":expiry as i64,
-        "uploadUrl":format!("{}{relative}",context.origin)}),
+    Ok((id, token))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DesktopUpload {
+    name: String,
+    mime_type: String,
+    size_bytes: u64,
+    #[serde(rename = "type")]
+    kind: AttachmentKind,
+}
+
+pub(crate) async fn upload_from_client(
+    request: HttpRequest,
+    body: web::Payload,
+    state: web::Data<crate::ServerState>,
+    query: web::Query<DesktopUpload>,
+) -> actix_web::Result<HttpResponse> {
+    let Some(client) = state.auth.session(&request)? else {
+        return Ok(HttpResponse::Unauthorized().finish());
+    };
+    if !client.allows("orchestration:operate") {
+        return Ok(HttpResponse::Forbidden().finish());
+    }
+    let input = query.into_inner();
+    if input.size_bytes > crate::local::MAX_ATTACHMENT_BYTES {
+        return Ok(HttpResponse::PayloadTooLarge().finish());
+    }
+    let reference = json!({"name":input.name,"mimeType":input.mime_type,"type":input.kind,"sizeBytes":input.size_bytes});
+    let (id, token) = prepare_upload(
+        &state.orchestration.uploads,
+        Owner::Client(client.id),
+        Upload {
+            kind: Some(input.kind),
+            name: input.name,
+            mime_type: input.mime_type,
+            size_bytes: input.size_bytes,
+        },
     )
+    .map_err(|e| actix_web::error::ErrorBadRequest(e.into_message()))?;
+    let result = receive_upload(&state.orchestration, id, token, body).await;
+    if !result.status().is_success() {
+        if let Ok(mut entries) = state.orchestration.uploads.lock() {
+            entries.remove(&id);
+        }
+        return Ok(result);
+    }
+    let mut reference = reference;
+    reference["id"] = json!(id);
+    Ok(HttpResponse::Ok().json(reference))
 }
 
 pub(super) async fn upload(
     request: HttpRequest,
-    mut body: web::Payload,
+    body: web::Payload,
     state: web::Data<Endpoint>,
     path: web::Path<String>,
 ) -> HttpResponse {
@@ -216,6 +280,15 @@ pub(super) async fn upload(
     let Some(service) = state.service.upgrade() else {
         return HttpResponse::ServiceUnavailable().finish();
     };
+    receive_upload(&service, id, token, body).await
+}
+
+async fn receive_upload(
+    service: &crate::orchestration::Orchestration,
+    id: Uuid,
+    token: Uuid,
+    mut body: web::Payload,
+) -> HttpResponse {
     let Some((attachment, published)) = service.uploads.lock().ok().and_then(|entries| {
         entries
             .get(&id)
@@ -317,14 +390,14 @@ async fn replay_upload(
     }
 }
 
-pub(super) struct Claims<'a> {
+pub(crate) struct Claims<'a> {
     registry: &'a Uploads,
     entries: Vec<Pending>,
-    pub(super) attachments: Vec<Attachment>,
+    pub(crate) attachments: Vec<Attachment>,
 }
 
 impl Claims<'_> {
-    pub(super) fn keep(mut self) {
+    pub(crate) fn keep(mut self) {
         for mut entry in self.entries.drain(..) {
             if let Some(staged) = entry.data.take() {
                 staged.keep();
@@ -352,10 +425,37 @@ pub(super) fn claim<'a>(
     target: Option<&Thread>,
     inputs: Vec<Reference>,
 ) -> Result<Claims<'a>> {
+    claim_for(
+        &context.service.uploads,
+        &Owner::Thread(context.caller.thread_id.clone()),
+        target,
+        inputs,
+    )
+}
+
+pub(crate) fn claim_for_client<'a>(
+    uploads: &'a Uploads,
+    client: &str,
+    inputs: Vec<Value>,
+) -> io::Result<Claims<'a>> {
+    let references = inputs
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<serde_json::Result<_>>()?;
+    claim_for(uploads, &Owner::Client(client.into()), None, references)
+        .map_err(|e| io::Error::other(e.into_message()))
+}
+
+fn claim_for<'a>(
+    uploads: &'a Uploads,
+    owner: &Owner,
+    target: Option<&Thread>,
+    inputs: Vec<Reference>,
+) -> Result<Claims<'a>> {
     if inputs.len() > MAX_ATTACHMENTS {
         return Err(Error::invalid("At most eight attachments are allowed."));
     }
-    let mut entries = context.service.uploads.lock()?;
+    let mut entries = uploads.lock()?;
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
     let mut attachments = Vec::new();
@@ -364,9 +464,7 @@ pub(super) fn claim<'a>(
             return Err(Error::invalid("Duplicate attachment ID."));
         }
         let pending = entries.get(&input.id).filter(|entry| {
-            entry.owner == context.caller.thread_id
-                && entry.created.elapsed() < UPLOAD_TTL
-                && entry.data.is_some()
+            &entry.owner == owner && entry.created.elapsed() < UPLOAD_TTL && entry.data.is_some()
         });
         let attachment = if let Some(entry) = pending {
             let actual = &entry.attachment;
@@ -394,7 +492,7 @@ pub(super) fn claim<'a>(
         .map(|id| entries.remove(&id).expect("validated upload"))
         .collect();
     Ok(Claims {
-        registry: &context.service.uploads,
+        registry: uploads,
         entries: owned,
         attachments,
     })

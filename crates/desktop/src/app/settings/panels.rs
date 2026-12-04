@@ -1,14 +1,10 @@
+use ice_ui::select::{Size as SelectSize, select};
 use iced::{
     Center, Element, Fill,
     widget::{column, container, row, text, text_editor},
 };
 use shadcn_iced::{
-    button::Size as ButtonSize,
-    icon::lucide,
-    input::input,
-    select::{Size as SelectSize, select},
-    separator::separator,
-    switch::switch,
+    button::Size as ButtonSize, icon::lucide, input::input, separator::separator, switch::switch,
 };
 use t3coder_core::environment::WritingStyleMode;
 

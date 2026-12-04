@@ -3,9 +3,9 @@ mod chat;
 use std::{collections::BTreeMap, fmt, io, time::Duration};
 
 use iced::futures::{SinkExt, Stream, StreamExt};
-use reqwest::{Url, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use t3coder_core::http::{Client, Method, Options, header};
 use t3coder_core::{
     environment::Preferences,
     orchestration::ProviderModel,
@@ -16,6 +16,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use url::Url;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -67,23 +68,22 @@ impl Remote {
         origin.set_fragment(None);
         origin.set_query(None);
         origin.set_path("/");
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(12))
-            .build()
-            .map_err(io::Error::other)?;
+        let client = Client::new(Options {
+            use_env_proxy: true,
+            timeout: Some(Duration::from_secs(12)),
+            ..Options::default()
+        })?;
         let res = client
-            .post(
+            .request(
+                Method::POST,
                 origin
                     .join("api/auth/browser-session")
                     .map_err(io::Error::other)?,
             )
             .json(&json!({"credential":token}))
             .send()
-            .await
-            .map_err(io::Error::other)?
-            .error_for_status()
-            .map_err(io::Error::other)?;
+            .await?
+            .error_for_status()?;
         let cookie = res
             .headers()
             .get(header::SET_COOKIE)
@@ -152,7 +152,12 @@ impl Remote {
 
     pub(in crate::app) async fn request(&self, method: &str, payload: Value) -> io::Result<Value> {
         let mut socket = self.socket().await?;
-        timeout(Duration::from_secs(150), async {
+        let limit = if method == "server.antigravityAction" {
+            900
+        } else {
+            150
+        };
+        timeout(Duration::from_secs(limit), async {
             request(&mut socket, 1, method, payload).await?;
             let result = receive(&mut socket).await?;
             if result["exit"]["_tag"] != "Success" {
@@ -356,11 +361,18 @@ impl Snapshot {
                     runtime: ProviderRuntime {
                         inventory: serde_json::from_value(raw.clone()).unwrap_or_default(),
                         usage_limits: serde_json::from_value(raw["usageLimits"].clone()).ok(),
+                        install_bytes: raw["installBytes"].as_u64(),
+                        managed_runtime: raw["managedRuntime"].as_bool().unwrap_or_default(),
+                        runtime_missing: raw["runtimeMissing"].as_bool().unwrap_or_default(),
+                        usage_status: raw["usageStatus"].as_str().map(str::to_owned),
                         version: status.version,
                         resolved_path: status.resolved_path,
                         discovery_source: status.discovery_source,
                         claude_model_routes: Default::default(),
                         auth_label: raw["auth"]["label"].as_str().map(str::to_owned),
+                        environment_auth: raw["auth"]["fromEnvironment"]
+                            .as_bool()
+                            .unwrap_or_default(),
                         auth: serde_json::from_value(raw["auth"]["status"].clone())
                             .unwrap_or_default(),
                     },
@@ -395,7 +407,14 @@ impl Snapshot {
                     Change::Configure(d) => &d.id,
                     _ => unreachable!(),
                 };
-                let mut instance = self.instances[id].clone();
+                let create = matches!(&other,Change::Configure(d) if d.create);
+                let mut instance = if let Change::Configure(draft) = &other
+                    && draft.create
+                {
+                    json!({"driver":draft.driver.driver_kind(),"config":{}})
+                } else {
+                    self.instances[id].clone()
+                };
                 if !instance.is_object() {
                     return Err(io::Error::other("Unknown remote provider"));
                 }
@@ -445,9 +464,12 @@ impl Snapshot {
                     }
                     _ => unreachable!(),
                 }
-                Ok(
-                    json!({"patch":{},"providerInstanceMutation":{"operation":"upsert","instanceId":id,"instance":instance}}),
-                )
+                let mut mutation =
+                    json!({"operation":"upsert","instanceId":id,"instance":instance});
+                if create {
+                    mutation["create"] = json!(true);
+                }
+                Ok(json!({"patch":{},"providerInstanceMutation":mutation}))
             }
         }
     }
@@ -557,7 +579,7 @@ mod tests {
                 instance_id: "claude".into(),
                 model: "remote-model".into(),
             };
-            let target = t3coder_server::local::MessageTarget {
+            let target = ice_code_server::local::MessageTarget {
                 project_id: project_id.clone(),
                 thread_id: None,
                 draft_id: Some(uuid::Uuid::new_v4().to_string()),
@@ -568,7 +590,7 @@ mod tests {
             };
             let selection =
                 t3coder_core::provider::catalog_model_config(&first.providers, &model, &options);
-            use t3coder_server::local::OutgoingMessage;
+            use ice_code_server::local::OutgoingMessage;
             let first_message = OutgoingMessage::new("remote first turn".into(), options.clone());
             let mut expected_id = first_message.id.to_string();
             let thread_id = remote
@@ -578,6 +600,7 @@ mod tests {
                     first_message,
                     t3coder_core::provider::DispatchMode::StartImmediately,
                     false,
+                    &[],
                 )
                 .await?;
             let mut thread_events = Box::pin(remote.clone().thread(thread_id.clone()));
@@ -609,7 +632,7 @@ mod tests {
                 if count == 1 {
                     let message = OutgoingMessage::new("remote follow-up".into(), options.clone());
                     expected_id = message.id.to_string();
-                    let target = t3coder_server::local::MessageTarget {
+                    let target = ice_code_server::local::MessageTarget {
                         project_id: project_id.clone(),
                         thread_id: Some(thread_id.clone()),
                         draft_id: None,
@@ -621,6 +644,7 @@ mod tests {
                             message,
                             t3coder_core::provider::DispatchMode::StartImmediately,
                             false,
+                            &[],
                         )
                         .await?;
                 }

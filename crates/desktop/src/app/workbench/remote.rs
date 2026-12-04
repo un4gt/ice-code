@@ -40,6 +40,8 @@ impl Workspace {
             && let Some(previous) = self.backend.workspace.threads.get_mut(id)
         {
             header.runs = std::mem::take(&mut previous.runs);
+            header.subagents = std::mem::take(&mut previous.subagents);
+            header.queued = std::mem::take(&mut previous.queued);
         }
         workspace.environment_preferences = snapshot.preferences.clone();
         self.backend.workspace = workspace;
@@ -166,8 +168,16 @@ impl Workspace {
             {
                 Action::Task(Task::none())
             }
-            Message::Composer(composer::Message::Attach)
-            | Message::Transcript(
+            Message::Agents(
+                super::agents::Message::Open(_)
+                | super::agents::Message::Close
+                | super::agents::Message::Toggle
+                | super::agents::Message::Loaded { .. },
+            )
+            | Message::Details(super::details::Message::Agents(
+                super::details::agents::Message::Select(_),
+            )) => self.workbench.update(message, &self.backend, settings),
+            Message::Transcript(
                 transcript::Message::OpenLink(_)
                 | transcript::Message::RevealFile(_)
                 | transcript::Message::OpenFileInEditor(_)

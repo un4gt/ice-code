@@ -1,17 +1,13 @@
 use std::{fmt, io};
 
+use ice_ui::select::{Size as SelectSize, select};
 use iced::{
     Center, Element, Fill, Task, border,
     widget::{Space, column, container, row, text},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
-    button::Size as ButtonSize,
-    dialog::dialog,
-    icon::lucide,
-    input::input,
-    select::{Size as SelectSize, select},
-    switch::switch,
+    button::Size as ButtonSize, dialog::dialog, icon::lucide, input::input, switch::switch,
 };
 use t3coder_core::{
     environment::{Appearance, BUILT_IN_THEMES, ThemeFile, ThemePreferences},

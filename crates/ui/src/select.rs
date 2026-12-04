@@ -1,0 +1,342 @@
+//! Compact select control built on `shadcn-iced` primitives.
+
+use iced::widget::{Row, container, scrollable, text};
+use iced::{Alignment, Length, Padding, Theme, border};
+use shadcn_iced::icon::lucide;
+use shadcn_iced::menu::{self, menu_tokens};
+use shadcn_iced::primitive::{Align, Anchored, Pressable, Side, listbox};
+use shadcn_iced::scroll_area;
+pub use shadcn_iced::select::Size;
+use shadcn_iced::theme::alpha;
+use shadcn_iced::{Element, style, tokens};
+
+enum Entry<T> {
+    Option(T, String, bool),
+    Label(String),
+    Separator,
+}
+
+/// A compact dropdown select control with configurable font size.
+pub struct Select<'a, T, Message> {
+    selected: Option<T>,
+    entries: Vec<Entry<T>>,
+    on_select: Box<dyn Fn(T) -> Message + 'a>,
+    placeholder: String,
+    width: Length,
+    size: Size,
+    text_size: f32,
+    disabled: bool,
+    invalid: bool,
+    align_item_with_trigger: bool,
+}
+
+/// Creates a compact [`Select`] with the given selected value.
+pub fn select<'a, T: Clone + PartialEq + 'a, Message: Clone + 'a>(
+    selected: Option<T>,
+    on_select: impl Fn(T) -> Message + 'a,
+) -> Select<'a, T, Message> {
+    Select {
+        selected,
+        entries: Vec::new(),
+        on_select: Box::new(on_select),
+        placeholder: String::new(),
+        width: Length::Shrink,
+        size: Size::Default,
+        text_size: crate::DEFAULT_TEXT_SIZE,
+        disabled: false,
+        invalid: false,
+        align_item_with_trigger: true,
+    }
+}
+
+impl<'a, T: Clone + PartialEq + 'a, Message: Clone + 'a> Select<'a, T, Message> {
+    /// Appends an option with an explicit label.
+    pub fn option(mut self, value: T, label: impl Into<String>) -> Self {
+        self.entries.push(Entry::Option(value, label.into(), false));
+        self
+    }
+
+    /// Appends options from an iterator, using [`ToString`] for labels.
+    pub fn options(mut self, values: impl IntoIterator<Item = T>) -> Self
+    where
+        T: ToString,
+    {
+        for value in values {
+            let label = value.to_string();
+            self.entries.push(Entry::Option(value, label, false));
+        }
+        self
+    }
+
+    /// Appends a disabled option.
+    pub fn disabled_option(mut self, value: T, label: impl Into<String>) -> Self {
+        self.entries.push(Entry::Option(value, label.into(), true));
+        self
+    }
+
+    /// Appends a non-interactive group label.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.entries.push(Entry::Label(label.into()));
+        self
+    }
+
+    /// Appends a horizontal separator.
+    pub fn separator(mut self) -> Self {
+        self.entries.push(Entry::Separator);
+        self
+    }
+
+    /// Sets the placeholder shown when no option is selected.
+    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    /// Sets the width of the trigger.
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+
+    /// Sets the height density of the trigger.
+    pub fn size(mut self, size: Size) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Sets the logical font size used in both the trigger and option rows.
+    pub fn text_size(mut self, text_size: f32) -> Self {
+        self.text_size = text_size;
+        self
+    }
+
+    /// Disables interaction with the select.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Marks the select as invalid.
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.invalid = invalid;
+        self
+    }
+
+    /// Sets whether the popup aligns the selected option over the trigger.
+    pub fn align_item_with_trigger(mut self, align: bool) -> Self {
+        self.align_item_with_trigger = align;
+        self
+    }
+}
+
+fn trigger_height(size: Size) -> f32 {
+    match size {
+        Size::Sm => 28.0,
+        Size::Default => 32.0,
+    }
+}
+
+fn trigger_radius(size: Size, tokens: &shadcn_iced::Tokens) -> f32 {
+    match size {
+        Size::Default => tokens.radius_lg(),
+        Size::Sm => tokens.radius_md().min(10.0),
+    }
+}
+
+impl<'a, T: Clone + PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
+    for Element<'a, Message>
+{
+    fn from(select: Select<'a, T, Message>) -> Self {
+        let selected_label = select.entries.iter().find_map(|entry| match entry {
+            Entry::Option(value, label, _) if Some(value) == select.selected.as_ref() => {
+                Some(label.clone())
+            }
+            _ => None,
+        });
+
+        let has_value = selected_label.is_some();
+        let invalid = select.invalid;
+        let size = select.size;
+        let text_size = select.text_size;
+        let line_height = crate::line_height_px(text_size);
+        let icon_size = crate::icon_size(text_size);
+        let opacity = if select.disabled {
+            style::DISABLED_OPACITY
+        } else {
+            1.0
+        };
+
+        let trigger = Pressable::new(
+            Row::new()
+                .push(
+                    text(selected_label.unwrap_or(select.placeholder))
+                        .size(text_size)
+                        .wrapping(text::Wrapping::None)
+                        .width(if select.width == Length::Shrink {
+                            Length::Shrink
+                        } else {
+                            Length::Fill
+                        })
+                        .style(move |theme: &Theme| text::Style {
+                            color: (!has_value)
+                                .then(|| alpha(tokens(theme).palette.muted_foreground, opacity)),
+                        }),
+                )
+                .push(
+                    lucide::CHEVRON_DOWN
+                        .sized(icon_size)
+                        .style(move |theme: &Theme| text::Style {
+                            color: Some(alpha(tokens(theme).palette.muted_foreground, opacity)),
+                        }),
+                )
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .height(Length::Fill),
+        )
+        .width(select.width)
+        .height(trigger_height(size))
+        .padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 10.0,
+        })
+        .disabled(select.disabled)
+        .focusable(true)
+        .focus_style(move |theme, status, focused| {
+            let t = tokens(theme);
+            let mut appearance = shadcn_iced::select::trigger(theme, status, invalid);
+            appearance.border.radius = border::radius(trigger_radius(size, &t));
+            if focused && !invalid {
+                appearance.border.color = t.palette.ring;
+            }
+            appearance
+        })
+        .ring(move |theme, _status, focused| {
+            focused.then(|| {
+                let t = tokens(theme);
+                let radius = trigger_radius(size, &t);
+                if invalid {
+                    style::invalid_outset_ring(&t, radius)
+                } else {
+                    style::ring(&t, radius)
+                }
+            })
+        });
+
+        if select.disabled {
+            return trigger.into();
+        }
+
+        let selected_index = select.entries.iter().position(|entry| {
+            matches!(entry, Entry::Option(value, ..) if select.selected.as_ref() == Some(value))
+        });
+
+        let mut list = listbox::Listbox::new(menu::highlight)
+            .highlighted(selected_index)
+            .typeahead(true);
+        let label_size = (text_size - 1.0).max(9.0);
+        let label_leading = crate::line_height_px(label_size);
+        let option_height = line_height + menu::ITEM_PADDING.top + menu::ITEM_PADDING.bottom;
+        let label_height = label_leading + menu::ITEM_PADDING.top + menu::ITEM_PADDING.bottom;
+
+        let mut item_top = 4.0;
+        let mut aligned = None;
+        let mut first = None;
+        for entry in &select.entries {
+            let entry_height = match entry {
+                Entry::Option(value, ..) => {
+                    let item = (item_top, option_height);
+                    first.get_or_insert(item);
+                    if select.selected.as_ref() == Some(value) {
+                        aligned = Some(item);
+                    }
+                    option_height
+                }
+                Entry::Label(_) => label_height,
+                Entry::Separator => 17.0,
+            };
+            item_top += entry_height;
+        }
+        let (aligned_top, aligned_height) = aligned.or(first).unwrap_or_default();
+
+        for entry in select.entries {
+            list =
+                match entry {
+                    Entry::Option(value, label, disabled) => {
+                        let is_selected = select.selected.as_ref() == Some(&value);
+                        let text_value = label.clone();
+                        let label = text(label)
+                            .size(text_size)
+                            .wrapping(text::Wrapping::None)
+                            .style(move |theme: &Theme| text::Style {
+                                color: disabled.then(|| {
+                                    alpha(
+                                        menu_tokens(theme).palette.popover_foreground,
+                                        style::DISABLED_OPACITY,
+                                    )
+                                }),
+                            });
+                        let check = container(is_selected.then(|| lucide::CHECK.sized(icon_size)))
+                            .width(icon_size)
+                            .into();
+
+                        list.item(
+                            listbox::row(label, Some(check))
+                                .spacing(8.0)
+                                .padding(menu::ITEM_PADDING.right(8)),
+                            (!disabled).then(|| (select.on_select)(value)),
+                        )
+                        .text_value(text_value)
+                    }
+                    Entry::Label(label) => list.push(
+                        container(text(label).size(label_size).style(|theme: &Theme| {
+                            text::Style {
+                                color: Some(menu_tokens(theme).palette.muted_foreground),
+                            }
+                        }))
+                        .padding(menu::ITEM_PADDING),
+                    ),
+                    Entry::Separator => list.push(container(menu::separator()).padding([4, 0])),
+                };
+        }
+
+        let panel = container(listbox::region(
+            scrollable(list.padding(4).width(Length::Fill))
+                .width(Length::Fill)
+                .direction(scrollable::Direction::Vertical(scroll_area::scrollbar()))
+                .style(scroll_area::style),
+        ))
+        .padding(1)
+        .style(menu::panel);
+
+        let panel = if select.align_item_with_trigger {
+            panel
+        } else {
+            panel.max_height(360)
+        };
+
+        let content = menu::shadow(panel, false);
+
+        let anchored = Anchored::new(trigger, content)
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .anchor_width(144.0)
+            .offset(4.0)
+            .outset(1.0)
+            .close_on_select(true)
+            .menu_keys(true)
+            .modal(true)
+            .animate(false)
+            .focus_ring(move |theme| {
+                let t = tokens(theme);
+                style::focus_visible(&t, trigger_radius(size, &t))
+            });
+
+        if select.align_item_with_trigger {
+            anchored.align_item(aligned_top, aligned_height).into()
+        } else {
+            anchored.into()
+        }
+    }
+}

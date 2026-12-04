@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Task,
     widget::{Space, column, container, row, text},
@@ -14,7 +15,6 @@ use t3coder_core::{
     orchestration::Project,
     workspace::{self, DirectoryListing},
 };
-use t3coder_server::local::Session;
 use uuid::Uuid;
 
 use crate::app::{

@@ -9,6 +9,46 @@ use uuid::Uuid;
 use super::Orchestration;
 
 impl Orchestration {
+    pub(crate) fn prepare_antigravity_switch(
+        &self,
+        workspace: &mut Workspace,
+        id: &str,
+        model: &t3coder_core::orchestration::ModelSelection,
+    ) -> io::Result<()> {
+        let thread = workspace.thread_mut(id)?;
+        if thread.model.instance_id == model.instance_id || thread.native_id.is_none() {
+            return Ok(());
+        }
+        let catalogs = self.catalog.borrow();
+        if ![&thread.model.instance_id, &model.instance_id]
+            .into_iter()
+            .all(|instance| {
+                catalogs
+                    .get(instance)
+                    .is_some_and(|c| c.driver == crate::local::ProviderDriver::Antigravity)
+            })
+        {
+            return Ok(());
+        }
+        if thread.runs.last().is_some_and(|r| r.status.is_active()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Stop the active turn before switching instances",
+            ));
+        }
+        let context = portable_context(thread, &thread.runs);
+        thread.native_id = None;
+        thread.subagents.clear();
+        workspace.context_transfers.push(ContextTransfer {
+            id: Uuid::new_v4(),
+            source_thread: id.into(),
+            target_thread: id.into(),
+            status: "resolved_portable".into(),
+            context: Some(context),
+        });
+        Ok(())
+    }
+
     pub(crate) async fn fork_thread(
         self: &Arc<Self>,
         source_id: &str,
@@ -41,7 +81,13 @@ impl Orchestration {
             ));
         }
         let options = thread_options(&source);
-        let native = if let Some(run) = snapshot.last()
+        let antigravity = self
+            .catalog
+            .borrow()
+            .get(&source.model.instance_id)
+            .is_some_and(|c| c.driver == crate::local::ProviderDriver::Antigravity);
+        let native = if !antigravity
+            && let Some(run) = snapshot.last()
             && let (Some(native), Some(turn)) = (
                 run.provider_thread_id
                     .as_deref()
@@ -159,7 +205,8 @@ pub(crate) fn thread_options(thread: &Thread) -> TurnOptions {
 }
 
 pub(crate) fn portable_context(thread: &Thread, runs: &[Run]) -> String {
-    let items = runs.iter().rev().take(10).rev().map(|run| {
+    let first = runs.first().filter(|_| runs.len() > 10);
+    let items = first.into_iter().chain(runs.iter().rev().take(10).rev()).map(|run| {
         json!({"prompt":run.prompt.chars().take(3_000).collect::<String>(),
             "reply":run.replies.last().map(|reply| reply.text.chars().take(4_000).collect::<String>())})
     }).collect::<Vec<_>>();

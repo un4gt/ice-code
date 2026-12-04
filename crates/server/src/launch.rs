@@ -209,6 +209,10 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
         .route("/health", web::get().to(health))
         .route("/.well-known/t3/environment", web::get().to(descriptor))
         .route("/api/auth/session", web::get().to(auth::session_state))
+        .route(
+            "/api/orchestration/attachments",
+            web::post().to(crate::mcp::attachments::upload_from_client),
+        )
         .route("/api/auth/browser-session", web::post().to(auth::exchange))
         .route(
             "/api/orchestration/threads/{thread}/visualizations/{reply}",

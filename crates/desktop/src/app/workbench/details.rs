@@ -1,5 +1,6 @@
 use std::{collections::HashMap, path::PathBuf};
 
+use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Task, clipboard,
     widget::{Space, column, container, mouse_area, row, text},
@@ -9,7 +10,6 @@ use t3coder_core::{
     environment::EnvironmentIdentity,
     orchestration::{Project, Subagent, Thread},
 };
-use t3coder_server::local::Session;
 
 use crate::app::{
     backend, scrolling,
@@ -50,7 +50,7 @@ pub(super) struct Details {
 }
 
 impl Details {
-    pub(super) fn preferred_editor(&self) -> Option<&t3coder_server::local::Editor> {
+    pub(super) fn preferred_editor(&self) -> Option<&ice_code_server::local::Editor> {
         self.editors.preferred()
     }
 
@@ -145,7 +145,10 @@ impl Details {
                     .map(Message::Editors);
             }
             Message::Repository(message) => {
-                return self.repository.update(message).map(Message::Repository);
+                return self
+                    .repository
+                    .update(message, session)
+                    .map(Message::Repository);
             }
             Message::Agents(message) => {
                 return self.agents.update(message, session).map(Message::Agents);

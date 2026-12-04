@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use ice_code_server::local::Session;
+use ice_ui::menu::{item, menu};
 use iced::{
     Center, Element, Fill, Task,
     widget::{column, container, row, text},
@@ -8,11 +10,9 @@ use shadcn_iced::{
     breadcrumb::Breadcrumb,
     button::Size,
     icon::lucide,
-    menu::{item, menu},
     primitive::{Align, Anchored, Side},
 };
 use t3coder_core::orchestration::{Subagent, Thread};
-use t3coder_server::local::Session;
 
 use super::{sidebar, transcript};
 use crate::app::style::{self, ButtonStyle, Colors};
@@ -67,6 +67,7 @@ impl Agents {
         parent: Option<&Thread>,
         session: Option<&Session>,
         directory: Option<&Path>,
+        remote: Option<&crate::app::settings::providers::remote::Remote>,
     ) -> Task<Message> {
         match message {
             Message::Toggle => self.open = !self.open,
@@ -76,9 +77,11 @@ impl Agents {
                 if path.is_empty() {
                     return Task::none();
                 }
-                let (Some(parent), Some(session)) = (parent, session.cloned()) else {
+                let Some(parent) = parent else {
                     return Task::none();
                 };
+                let remote = remote.cloned();
+                let session = session.cloned();
                 let parent = parent.id.clone();
                 let ids = path
                     .iter()
@@ -88,11 +91,22 @@ impl Agents {
                 let request = self.request;
                 return Task::perform(
                     async move {
-                        session
-                            .subagent_thread(&parent, &ids)
-                            .await
-                            .map(Box::new)
-                            .map_err(|error| error.to_string())
+                        let result = if let Some(remote) = remote {
+                            remote
+                                .request(
+                                    "orchestration.getSubagentThread",
+                                    serde_json::json!({"threadId":parent,"path":ids}),
+                                )
+                                .await
+                                .and_then(|value| {
+                                    serde_json::from_value(value).map_err(std::io::Error::other)
+                                })
+                        } else if let Some(session) = session {
+                            session.subagent_thread(&parent, &ids).await
+                        } else {
+                            Err(std::io::Error::other("Environment unavailable"))
+                        };
+                        result.map(Box::new).map_err(|e| e.to_string())
                     },
                     move |result| Message::Loaded { request, result },
                 );
@@ -100,6 +114,12 @@ impl Agents {
             Message::Loaded { request, result } if request == self.request => match result {
                 Ok(thread) => {
                     self.thread = Some(thread);
+                    if remote.is_some() {
+                        return self
+                            .transcript
+                            .sync_remote(self.thread.as_deref())
+                            .map(Message::Transcript);
+                    }
                     return self
                         .transcript
                         .sync(self.thread.as_deref(), directory)

@@ -1,18 +1,13 @@
 use std::fmt;
 
+use ice_ui::select::{Size as SelectSize, select};
 use iced::{
     Center, Element, Fill,
     widget::{column, container, row, text, text_editor},
 };
 use shadcn_iced::{
-    button::Size as ButtonSize,
-    dialog::dialog,
-    icon::lucide,
-    input::input,
-    primitive::composition,
-    select::{Size as SelectSize, select},
-    separator::separator,
-    switch::switch,
+    button::Size as ButtonSize, dialog::dialog, icon::lucide, input::input, primitive::composition,
+    separator::separator, switch::switch,
 };
 use t3coder_core::orchestration::{
     ModelSelection, PermissionMode, Schedule, ScheduledRunStatus, ScheduledTask,

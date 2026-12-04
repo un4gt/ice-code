@@ -197,6 +197,7 @@ fn listen(socket: TcpListener, state: &ServerState) -> io::Result<Listener> {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use t3coder_core::http::{Client, Method, Options};
 
     #[actix_web::test]
     #[ignore = "binds a real LAN interface"]
@@ -211,10 +212,10 @@ mod tests {
         sharing.set_network(true)?;
         let lan = sharing.address();
         assert!(!lan.ip().is_loopback());
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()?;
+        let http = Client::new(Options {
+            timeout: Some(Duration::from_secs(5)),
+            ..Options::default()
+        })?;
         let link = sharing.create("Reader", &["orchestration:read".into()])?;
         let url = url::Url::parse(&link.url(lan))?;
         assert_eq!(url.origin().ascii_serialization(), format!("http://{lan}"));
@@ -222,11 +223,14 @@ mod tests {
             .fragment()
             .and_then(|part| part.strip_prefix("token="))
             .ok_or_else(|| io::Error::other("Missing pairing credential"))?;
-        http.post(format!("http://{lan}/api/auth/browser-session"))
-            .json(&serde_json::json!({"credential":credential}))
-            .send()
-            .await?
-            .error_for_status()?;
+        http.request(
+            Method::POST,
+            format!("http://{lan}/api/auth/browser-session"),
+        )
+        .json(&serde_json::json!({"credential":credential}))
+        .send()
+        .await?
+        .error_for_status()?;
         assert!(
             sharing
                 .clients()?

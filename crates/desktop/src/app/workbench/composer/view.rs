@@ -1,3 +1,4 @@
+use ice_code_server::local::{MAX_ATTACHMENTS, ProviderCatalogs};
 use iced::{
     Border, Center, Color, Element, Fill, Pixels, Shadow, Size, Theme, Vector, border,
     keyboard::{Key, key::Named},
@@ -9,7 +10,6 @@ use shadcn_iced::{
     textarea, tokens,
 };
 use t3coder_core::orchestration::{ModelSelection, Thread};
-use t3coder_server::local::{MAX_ATTACHMENTS, ProviderCatalogs};
 
 use super::{Composer, Defaults, Draft, Message, active_run, model_picker};
 use crate::app::{
@@ -65,8 +65,7 @@ impl Composer {
                 lucide::PAPERCLIP,
                 "Attach files",
                 ButtonStyle::Quiet,
-                (backend.remote.is_none()
-                    && self.active.is_some()
+                (self.active.is_some()
                     && !draft.sending
                     && !draft.choosing
                     && draft.files.len() < MAX_ATTACHMENTS)

@@ -4,6 +4,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use ice_code_server::{
+    local::Session,
+    usage::{PriceTable, Snapshot},
+};
+use ice_ui::menu::{self, menu};
 use iced::{
     Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector, border,
     widget::{Space, column, container, row, text},
@@ -12,15 +17,10 @@ use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     dialog,
     icon::lucide,
-    menu::{self, menu},
     primitive::{Layer, layer::Animation, listbox},
     scroll_area::scroll_area,
 };
 use t3coder_core::config::ConfigFile;
-use t3coder_server::{
-    local::Session,
-    usage::{PriceTable, Snapshot},
-};
 use time::OffsetDateTime;
 
 use super::{

@@ -1,7 +1,7 @@
 use std::{io, net::IpAddr, path::PathBuf};
 
 use clap::Parser;
-use t3coder_server::launch::{DEFAULT_PORT, LaunchOptions, run, standalone_web_dir};
+use ice_code_server::launch::{DEFAULT_PORT, LaunchOptions, run, standalone_web_dir};
 use url::Url;
 
 #[derive(Parser)]

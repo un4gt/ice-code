@@ -1,7 +1,7 @@
 use std::fmt;
 
+use ice_code_server::local::ProviderCatalogs;
 use t3coder_core::orchestration::{ModelSelection, PermissionMode};
-use t3coder_server::local::ProviderCatalogs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ModelOption {

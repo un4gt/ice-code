@@ -19,6 +19,9 @@ pub(super) struct Initialize {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Capabilities {
+    #[serde(default)]
+    pub(super) prompt_capabilities: Value,
+    auth: Option<serde_json::Value>,
     load_session: Option<bool>,
     session_capabilities: Option<SessionCapabilities>,
 }
@@ -30,6 +33,12 @@ struct SessionCapabilities {
 }
 
 impl Capabilities {
+    pub(super) fn can_logout(&self) -> bool {
+        self.auth
+            .as_ref()
+            .and_then(|a| a.get("logout"))
+            .is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
+    }
     pub(super) fn resume_method(&self) -> io::Result<&'static str> {
         if self.load_session == Some(true) {
             return Ok("session/load");
@@ -136,12 +145,14 @@ impl Options {
             if option["type"].as_str() != Some("select") {
                 continue;
             }
+            let model_id = option["id"] == "model";
             let select = match option["category"].as_str() {
+                _ if model_id => &mut options.model,
                 Some("model") => &mut options.model,
                 Some("thought_level") => &mut options.thought_level,
                 _ => continue,
             };
-            if select.is_none() {
+            if select.is_none() || model_id {
                 *select = Some(
                     serde_json::from_value(option)
                         .map_err(|_| invalid("malformed session config selector"))?,

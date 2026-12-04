@@ -628,6 +628,13 @@ impl Desktop {
                 .workbench
                 .language_changed(id, self.backend.session.as_ref())
                 .map(Message::Workbench),
+            settings::Action::Antigravity(request) => {
+                Task::perform(request.execute(self.backend.session.clone()), |result| {
+                    Message::Workbench(workbench::Message::Settings(settings::Message::Provider(
+                        settings::providers::Message::Antigravity(result),
+                    )))
+                })
+            }
             settings::Action::ConfigureProvider(change, ticket) => {
                 let session = self.backend.session.clone();
                 Task::perform(
@@ -677,7 +684,7 @@ impl Desktop {
 
     fn settings_operation(
         &self,
-        operate: impl FnOnce(t3coder_server::local::Session) -> io::Result<()> + Send + 'static,
+        operate: impl FnOnce(ice_code_server::local::Session) -> io::Result<()> + Send + 'static,
     ) -> Task<Message> {
         let session = self.backend.session.clone();
         Task::perform(

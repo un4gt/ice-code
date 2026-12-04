@@ -5,7 +5,7 @@ use std::{
 };
 
 use clap::{CommandFactory, FromArgMatches, error::ErrorKind, parser::ValueSource};
-use t3coder_server::launch;
+use ice_code_server::launch;
 
 mod cli;
 

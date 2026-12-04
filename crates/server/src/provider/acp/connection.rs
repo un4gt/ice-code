@@ -60,11 +60,37 @@ pub(super) enum Message {
     Notification(String, Value),
 }
 
-pub(super) struct RpcError(pub(super) i64);
+pub(super) enum RpcError {
+    Code(i64),
+    NoBrowser,
+}
 
 impl RpcError {
+    pub(super) fn for_antigravity_auth(self, google_account: bool) -> io::Error {
+        match self {
+            Self::NoBrowser | Self::Code(super::AUTH_REQUIRED) if google_account => {
+                io::Error::new(io::ErrorKind::PermissionDenied, "Sign-in required")
+            }
+            Self::Code(-32603) | Self::NoBrowser => {
+                let credential = if google_account {
+                    "Google Account"
+                } else {
+                    "Gemini API key"
+                };
+                io::Error::other(format!(
+                    "Antigravity could not authenticate this instance using {credential} (JSON-RPC -32603). Check the instance settings and retry."
+                ))
+            }
+            other => other.for_method("authenticate"),
+        }
+    }
+
     pub(super) fn for_method(self, method: &str) -> io::Error {
-        let (kind, explanation) = match self.0 {
+        let code = match self {
+            Self::Code(code) => code,
+            Self::NoBrowser => -32603,
+        };
+        let (kind, explanation) = match code {
             -32000 => (io::ErrorKind::PermissionDenied, "requires authentication"),
             -32002 => (io::ErrorKind::NotFound, "could not find the session"),
             -32601 => (io::ErrorKind::Unsupported, "is unsupported by the agent"),
@@ -78,7 +104,7 @@ impl RpcError {
         // Agent diagnostics can include credentials or user data.
         io::Error::new(
             kind,
-            format!("ACP {method} {explanation} (JSON-RPC {})", self.0),
+            format!("ACP {method} {explanation} (JSON-RPC {code})"),
         )
     }
 }
@@ -90,18 +116,23 @@ pub(super) struct Connection {
     process: Option<JoinHandle<io::Result<()>>>,
     stdout: Option<JoinHandle<()>>,
     stderr: Option<JoinHandle<()>>,
+    outgoing_limit: usize,
     next_id: i64,
 }
 
 impl Connection {
     pub(super) async fn spawn(config: &Config, cwd: &Path) -> io::Result<Self> {
-        let program = executable(config)?;
-        let mut command = command::configured(program.as_os_str())?;
+        let mut command = if let Some(launch) = &config.antigravity {
+            launch.acp_command()?
+        } else {
+            let program = executable(config)?;
+            let mut command = command::configured(program.as_os_str())?;
+            command.args(&config.args).envs(&config.env);
+            command
+        };
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command
-            .args(&config.args)
-            .envs(&config.env)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -126,7 +157,12 @@ impl Connection {
         let (incoming, output) = mpsc::channel(QUEUE_SIZE);
         let (read_done, read_closed) = oneshot::channel();
         let (stop, stop_requested) = oneshot::channel();
-        let stdout = tokio::spawn(read_output(stdout, incoming, read_done));
+        let stdout = tokio::spawn(read_output(
+            stdout,
+            incoming,
+            read_done,
+            config.antigravity.is_some(),
+        ));
         let stderr = tokio::spawn(async move {
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         });
@@ -139,6 +175,11 @@ impl Connection {
             process: Some(process),
             stdout: Some(stdout),
             stderr: Some(stderr),
+            outgoing_limit: if config.antigravity.is_some() {
+                72 * 1024 * 1024
+            } else {
+                FRAME_BYTES
+            },
             next_id: 0,
         })
     }
@@ -168,10 +209,13 @@ impl Connection {
 
     fn send(&mut self, message: Value) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(&message).map_err(io::Error::other)?;
-        if bytes.len() >= FRAME_BYTES {
+        if bytes.len() >= self.outgoing_limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "ACP outgoing frame exceeds 4 MiB",
+                format!(
+                    "ACP outgoing frame exceeds {} MiB",
+                    self.outgoing_limit / (1024 * 1024)
+                ),
             ));
         }
         bytes.push(b'\n');
@@ -294,6 +338,7 @@ async fn read_output(
     stdout: ChildStdout,
     output: mpsc::Sender<io::Result<Message>>,
     read_done: oneshot::Sender<()>,
+    antigravity: bool,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut bytes = Vec::new();
@@ -307,6 +352,14 @@ async fn read_output(
             Ok(0) => break,
             Ok(n) if n > FRAME_BYTES => Err(invalid("incoming frame exceeds 4 MiB")),
             Ok(_) if bytes.last() != Some(&b'\n') => Err(invalid("stdout ended mid-frame")),
+            Ok(_)
+                if antigravity
+                    && bytes.starts_with(
+                        b"Open the following link to authenticate the ACP server: ",
+                    ) =>
+            {
+                continue;
+            }
             Ok(_) => decode(&bytes),
             Err(error) => Err(error),
         };
@@ -347,11 +400,17 @@ fn decode(bytes: &[u8]) -> io::Result<Message> {
         }
         (None, Some(id), Some(result), None) => Ok(Message::Response(id, Ok(result))),
         (None, Some(id), None, Some(error)) => {
-            let code = error["code"]
-                .as_i64()
-                .filter(|_| error["message"].is_string())
-                .ok_or_else(|| invalid("malformed JSON-RPC error"))?;
-            Ok(Message::Response(id, Err(RpcError(code))))
+            let (Some(code), Some(message)) = (error["code"].as_i64(), error["message"].as_str())
+            else {
+                return Err(invalid("malformed JSON-RPC error"));
+            };
+            // Retain only the known CLI diagnostic. Raw messages may contain credentials.
+            let error = if code == -32603 && message.starts_with("No browser is available here") {
+                RpcError::NoBrowser
+            } else {
+                RpcError::Code(code)
+            };
+            Ok(Message::Response(id, Err(error)))
         }
         _ => Err(invalid("malformed JSON-RPC message")),
     }
@@ -424,4 +483,40 @@ async fn drain(task: &mut Option<JoinHandle<()>>) -> io::Result<()> {
     result
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP output pipes did not close"))?
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_auth_errors_only_prompt_for_login_for_a_signed_out_google_instance()
+    -> io::Result<()> {
+        for (message, google, expected) in [
+            (
+                "No browser is available here: private-detail",
+                true,
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                "No browser is available here: private-detail",
+                false,
+                io::ErrorKind::Other,
+            ),
+            (
+                "Internal server failure: private-detail",
+                true,
+                io::ErrorKind::Other,
+            ),
+        ] {
+            let frame = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":message}});
+            let Message::Response(_, Err(error)) = decode(&serde_json::to_vec(&frame)?)? else {
+                return Err(io::Error::other("Expected an ACP error response"));
+            };
+            let error = error.for_antigravity_auth(google);
+            assert_eq!(error.kind(), expected);
+            assert!(!error.to_string().contains("private-detail"));
+        }
+        Ok(())
+    }
 }

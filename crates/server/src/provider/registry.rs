@@ -10,11 +10,20 @@ pub use t3coder_core::provider::{
 };
 
 impl ProviderInstanceConfig {
+    pub(crate) fn same_launch(&self, other: &Self) -> bool {
+        self.driver == other.driver
+            && self.options == other.options
+            && self.secret_snapshot == other.secret_snapshot
+            && self.instance_settings == other.instance_settings
+    }
+
     fn command_key(&self) -> &'static str {
         match self.driver {
             ProviderDriver::Claude => "claude_path",
             ProviderDriver::OpenCode | ProviderDriver::Acp => "command",
-            ProviderDriver::Codex | ProviderDriver::Pi => "binary_path",
+            ProviderDriver::Codex | ProviderDriver::Pi | ProviderDriver::Antigravity => {
+                "binary_path"
+            }
         }
     }
 }
@@ -84,11 +93,12 @@ pub(crate) fn instances(
     Ok(with_builtins(configured_instances(config)?))
 }
 
-const BUILTINS: [(&str, ProviderDriver); 4] = [
+const BUILTINS: [(&str, ProviderDriver); 5] = [
     ("codex", ProviderDriver::Codex),
     ("claude", ProviderDriver::Claude),
     ("opencode", ProviderDriver::OpenCode),
     ("pi", ProviderDriver::Pi),
+    ("antigravity", ProviderDriver::Antigravity),
 ];
 
 pub(crate) fn configured_instances(
@@ -174,7 +184,7 @@ pub(crate) fn retain_models(catalog: &mut ProviderCatalog, previous: &ProviderCa
             !catalog.available
                 && catalog.error.as_deref() != Some("The provider reported no available models")
         }
-        ProviderDriver::Acp => false,
+        ProviderDriver::Acp | ProviderDriver::Antigravity => false,
     };
     if retain {
         for model in &previous.models {
@@ -194,6 +204,9 @@ pub(crate) fn retain_models(catalog: &mut ProviderCatalog, previous: &ProviderCa
 }
 
 pub(crate) fn include_custom_models(catalog: &mut ProviderCatalog) {
+    if catalog.driver == ProviderDriver::Antigravity {
+        return;
+    }
     for custom in &catalog.custom_models {
         if !catalog
             .models
@@ -315,7 +328,29 @@ pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -
             let instance = configured
                 .entry(id.to_owned())
                 .or_insert_with(|| ProviderInstanceConfig::builtin(driver));
-            if let Some(settings) = instance_settings {
+            if let Some(mut settings) = instance_settings {
+                if driver == ProviderDriver::Antigravity {
+                    let mut protected = std::collections::BTreeSet::new();
+                    for var in &mut settings.environment {
+                        if var.name.eq_ignore_ascii_case("GEMINI_API_KEY")
+                            || var.name.eq_ignore_ascii_case("GOOGLE_GEMINI_BASE_URL")
+                        {
+                            if !protected.insert(var.name.to_ascii_uppercase()) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "Duplicate Antigravity environment option",
+                                ));
+                            }
+                            if var.name.eq_ignore_ascii_case("GEMINI_API_KEY") {
+                                var.sensitive = true;
+                            } else if var.secret.is_some() {
+                                return Err(io::Error::other(
+                                    "Enter the gateway address explicitly in Provider → Env",
+                                ));
+                            }
+                        }
+                    }
+                }
                 snapshots.apply(file, instance, settings)?;
             }
             instance.enabled = Some(enabled);
@@ -330,6 +365,34 @@ pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -
     );
     snapshots.finish(result.is_ok());
     result.map(|_| ())
+}
+
+pub(crate) fn remove_antigravity(file: &ConfigFile, id: &str) -> io::Result<()> {
+    let (_, old) = file.update_section::<BTreeMap<String, ProviderInstanceConfig>, _>(
+        "providers",
+        BTreeMap::new(),
+        |configured| {
+            if id == "antigravity" && !configured.contains_key(id) {
+                return Ok(None);
+            }
+            if configured
+                .get(id)
+                .is_none_or(|c| c.driver != ProviderDriver::Antigravity)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Antigravity instance is not configured",
+                ));
+            }
+            Ok(configured.remove(id).and_then(|c| c.secret_snapshot))
+        },
+    )?;
+    if let Some(old) = old
+        && let Some(dir) = file.path().parent()
+    {
+        crate::orchestration::SecretStore::open(dir)?.remove_provider_values(old);
+    }
+    Ok(())
 }
 
 fn builtin_driver(id: &str) -> Option<ProviderDriver> {

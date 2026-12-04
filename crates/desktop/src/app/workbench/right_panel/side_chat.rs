@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use ice_code_server::local::{Session, SideChatDraft, SideChatTarget};
 use iced::{
     Center, Element, Fill, Task,
     keyboard::{Key, key::Named},
@@ -7,7 +8,6 @@ use iced::{
 };
 use shadcn_iced::{icon::lucide, primitive::composition, scroll_area::scroll_area, textarea};
 use t3coder_core::orchestration::{RunStatus, Thread, Workspace};
-use t3coder_server::local::{Session, SideChatDraft, SideChatTarget};
 use uuid::Uuid;
 
 use super::super::composer::primary_action::PrimaryAction;

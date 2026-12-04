@@ -1,10 +1,10 @@
 use std::{collections::HashMap, fmt, io, path::Path, sync::Arc};
 
+use ice_code_server::local::visualization::{self, PREFIX};
 use iced::{
     Element, Fill, Task,
     widget::{column, markdown, pick_list, text},
 };
-use t3coder_server::local::visualization::{self, PREFIX};
 use uuid::Uuid;
 
 use super::{Colors, Message, style};

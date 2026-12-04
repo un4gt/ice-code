@@ -374,6 +374,8 @@ impl Orchestration {
         if queued.fresh_context {
             thread.native_id = None;
         }
+        self.prepare_antigravity_switch(&mut draft, thread_id, &queued.run.model)?;
+        let thread = draft.thread_mut(thread_id)?;
         thread.select_model(queued.run.model.clone())?;
         thread.runs.push(queued.run);
         let job = Job::new(

@@ -1,3 +1,4 @@
+pub(in crate::app) mod antigravity;
 pub(super) mod claude;
 mod launch;
 mod models;
@@ -5,6 +6,8 @@ pub(in crate::app) mod remote;
 
 use std::io;
 
+use ice_code_server::local::{ProviderCatalog, ProviderDriver, Session};
+use ice_ui::select::{Size as SelectSize, select};
 use iced::{
     Center, Element, Fill, Padding,
     widget::{
@@ -18,7 +21,6 @@ use shadcn_iced::{
     icon::lucide,
     input::input,
     primitive::Pressable,
-    select::{Size as SelectSize, select},
     separator::{separator, vertical_separator},
     switch::switch,
     tokens,
@@ -27,7 +29,6 @@ use t3coder_core::{
     orchestration::ModelSelection,
     provider::{ModelOrder, ModelPreferencesPatch},
 };
-use t3coder_server::local::{ProviderCatalog, ProviderDriver, Session};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
@@ -84,6 +85,7 @@ impl Draft {
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
+    Antigravity(antigravity::Message),
     Select(String),
     Pairing(String),
     Connect,
@@ -144,7 +146,7 @@ impl Change {
                 session
                     .configure_instance(
                         draft.id.trim().to_owned(),
-                        t3coder_server::local::InstanceEdit {
+                        ice_code_server::local::InstanceEdit {
                             driver: draft.driver,
                             display_name: draft.display_name,
                             command: draft.command,
@@ -166,6 +168,7 @@ impl Change {
 
 #[derive(Default)]
 pub(super) struct Editor {
+    antigravity: antigravity::Editor,
     project: Option<String>,
     model_filter: String,
     model_input: Option<String>,
@@ -249,6 +252,7 @@ impl Editor {
     }
 
     fn select_environment(&mut self, remote: bool) {
+        self.antigravity = Default::default();
         self.use_remote = remote;
         self.project = None;
         self.selected = None;
@@ -341,9 +345,11 @@ impl Editor {
                     "The driver used by this instance.",
                     select(Some(draft.driver.label()), move |kind| {
                         let mut draft = provider.clone();
-                        if matches!(kind, "Claude" | "Pi") {
+                        if matches!(kind, "Claude" | "Pi" | "Antigravity") {
                             draft.driver = if kind == "Claude" {
                                 ProviderDriver::Claude
+                            } else if kind == "Antigravity" {
+                                ProviderDriver::Antigravity
                             } else {
                                 ProviderDriver::Pi
                             };
@@ -354,9 +360,11 @@ impl Editor {
                         }
                         message(Message::Edit(draft))
                     })
-                    .options(["ACP", "Claude", "Pi"])
+                    .options(["ACP", "Antigravity", "Claude", "Pi"])
                     .disabled(saving),
                 ),
+                (draft.driver == ProviderDriver::Antigravity)
+                    .then(|| antigravity::auth_selector(draft, !saving)),
                 setting(
                     "Provider ID",
                     "Identifier used in configuration and model selections.",
@@ -443,6 +451,19 @@ impl Settings {
     pub(super) fn update_provider(&mut self, message: Message) -> Action {
         let editor = &mut self.provider_editor;
         match message {
+            Message::Antigravity(event) => {
+                return match editor.antigravity.update(
+                    event,
+                    editor.use_remote,
+                    editor.remote.as_ref(),
+                ) {
+                    Ok(action) => action,
+                    Err(error) => {
+                        self.set_error(error.to_string());
+                        Action::None
+                    }
+                };
+            }
             Message::RemoteSnapshot(generation, result) => {
                 if editor.generation == generation {
                     match result {
@@ -761,6 +782,7 @@ pub(super) fn view<'a>(
         ProviderDriver::OpenCode => 2,
         ProviderDriver::Pi => 3,
         ProviderDriver::Acp => 4,
+        ProviderDriver::Antigravity => 5,
     });
     let selected = editor
         .selected
@@ -778,7 +800,7 @@ pub(super) fn view<'a>(
     } else {
         backend.session.is_some()
     };
-    let add = (can_edit && !editor.use_remote).then_some(message(Message::AddProvider));
+    let add = can_edit.then_some(message(Message::AddProvider));
     let checked = last_checked(catalogs.iter().copied());
     let toolbar = row![
         text("Providers").size(rem(1.0)).font(font::semibold()),
@@ -901,6 +923,14 @@ fn provider_row<'a>(
         "Disabled"
     } else if catalog.available {
         &available_status
+    } else if catalog.driver == ProviderDriver::Antigravity
+        && catalog.runtime.auth == t3coder_core::provider::AuthStatus::Unauthenticated
+        && catalog.instance_settings.as_ref().is_some_and(|settings| {
+            settings.antigravity_auth
+                == t3coder_core::provider::instance::AntigravityAuth::GoogleAccount
+        })
+    {
+        "Sign-in required"
     } else if catalog.error.is_some() {
         if catalog.installed {
             "Unavailable"
@@ -1048,6 +1078,7 @@ fn detail<'a>(
         ProviderDriver::OpenCode => "opencode",
         ProviderDriver::Pi => "pi",
         ProviderDriver::Acp => "",
+        ProviderDriver::Antigravity => "agy",
     };
     let description = if catalog.driver == ProviderDriver::Acp {
         "Executable and arguments used to start the agent.".to_owned()
@@ -1152,6 +1183,14 @@ fn detail<'a>(
             .map(|settings| claude::usage(values, settings, can_edit, cs)),
         (editor.accent_open && values.instance_settings.is_some())
             .then(|| launch::colors(values, can_edit, cs)),
+        (catalog.driver == ProviderDriver::Antigravity).then(|| antigravity::view(
+            catalog,
+            values,
+            &editor.antigravity,
+            can_edit,
+            draft.is_none(),
+            cs
+        )),
         detail_heading("Runtime"),
         detail_row(
             command_label,
@@ -1175,6 +1214,7 @@ fn detail<'a>(
         values
             .instance_settings
             .as_ref()
+            .filter(|_| values.driver != ProviderDriver::Antigravity)
             .map(|settings| launch::runtime(values, settings, can_edit, cs)),
         catalog
             .runtime

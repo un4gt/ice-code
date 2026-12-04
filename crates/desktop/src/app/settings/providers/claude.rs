@@ -1,9 +1,4 @@
 use super::*;
-use shadcn_iced::{
-    button::{Button, Variant},
-    menu,
-    primitive::{Anchored, listbox},
-};
 use t3coder_core::provider::{claude::IdleCompaction, instance::Settings as Options};
 
 use super::launch::edit;
@@ -32,45 +27,13 @@ pub(in crate::app::settings) fn idle_compaction_select(
     selected: IdleCompaction,
     choices: &[IdleCompaction],
     writable: bool,
-    on_select: impl Fn(IdleCompaction) -> SettingsMessage,
+    on_select: impl Fn(IdleCompaction) -> SettingsMessage + 'static,
 ) -> Element<'static, SettingsMessage> {
-    let trigger = Button::new(
-        row![
-            text(selected.to_string()).size(TEXT_SM).width(Fill),
-            lucide::CHEVRON_DOWN.sized(rem(1.0)),
-        ]
-        .align_y(Center),
-    )
-    .variant(Variant::Outline)
-    .size(Size::Sm)
-    .padding_x(8.0)
-    .width(rem(14.0))
-    .disabled(!writable);
-    if !writable {
-        return trigger.into();
-    }
-    let index = choices.iter().position(|&choice| choice == selected);
-    let mut list = listbox::Listbox::new(menu::highlight)
-        .highlighted(index)
-        .typeahead(true);
-    for &choice in choices {
-        let label = choice.to_string();
-        let mark = (choice == selected).then(|| lucide::CHECK.sized(rem(1.0)));
-        list = list
-            .item(
-                container(
-                    row![text(label.clone()).size(TEXT_SM).width(Fill), mark].align_y(Center),
-                )
-                .padding([4, 8]),
-                Some(on_select(choice)),
-            )
-            .text_value(label);
-    }
-    Anchored::new(trigger, menu::panel_with(list))
-        .match_anchor_width(true)
-        .offset(4.0)
-        .menu_keys(true)
-        .close_on_select(true)
-        .modal(true)
+    select(Some(selected), on_select)
+        .options(choices.iter().copied())
+        .width(rem(14.0))
+        .size(SelectSize::Sm)
+        .align_item_with_trigger(false)
+        .disabled(!writable)
         .into()
 }

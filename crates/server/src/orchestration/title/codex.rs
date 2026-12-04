@@ -98,7 +98,7 @@ pub(super) async fn generate(
     clean_title(&title)
 }
 
-fn clean_title(raw: &str) -> io::Result<String> {
+pub(super) fn clean_title(raw: &str) -> io::Result<String> {
     let decoded = serde_json::from_str::<serde_json::Value>(raw).ok();
     let raw = decoded
         .as_ref()
