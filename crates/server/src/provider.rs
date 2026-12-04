@@ -9,8 +9,8 @@ pub use ice_provider::{
 pub(crate) use ice_provider::{command, discovery};
 pub(crate) use ice_provider_acp as acp;
 pub(crate) use ice_provider_antigravity as antigravity;
+pub(crate) use ice_provider_claude as claude;
 
-pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod native;
 pub(crate) mod opencode;

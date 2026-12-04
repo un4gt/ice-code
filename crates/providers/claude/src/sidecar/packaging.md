@@ -22,7 +22,7 @@ cargo build --locked --release --workspace --bins
 使用源码目录的依赖运行真实 SDK 加模拟 CLI 的测试
 
 ```powershell
-npm ci --prefix crates/server/src/provider/claude/sidecar --omit=dev --omit=optional --ignore-scripts
-node --test crates/server/src/provider/claude/fixtures/sidecar.test.mjs
-cargo test -j 1 -p ice-code-server --lib provider::claude::tests -- --include-ignored
+npm ci --prefix crates/providers/claude/src/sidecar --omit=dev --omit=optional --ignore-scripts
+node --test crates/providers/claude/src/fixtures/sidecar.test.mjs
+cargo test -j 1 -p ice-provider-claude --lib tests -- --include-ignored
 ```

@@ -35,4 +35,4 @@ jobs:
           GIT_CONFIG_GLOBAL: ${{ runner.os == 'Windows' && 'NUL' || '/dev/null' }}
           GIT_CONFIG_NOSYSTEM: '1'
       - name: Verify on-demand Claude setup with a fixture CLI
-        run: cargo test --locked -p ice-code-server --lib concurrent_install_then_probe_with_fixture_cli -- --ignored
+        run: cargo test --locked -p ice-provider-claude --lib concurrent_install_then_probe_with_fixture_cli -- --ignored

@@ -49,7 +49,7 @@ pub(super) enum Command<'a> {
     Background {
         turn_id: &'a str,
         request_id: uuid::Uuid,
-        command: &'a crate::provider::BackgroundCommand,
+        command: &'a ice_provider::BackgroundCommand,
     },
     Respond {
         turn_id: &'a str,

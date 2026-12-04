@@ -490,7 +490,7 @@ mod tests {
         let settings = root.path().join(".config/ice");
         fs::create_dir_all(&settings)?;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../server/src/provider/claude/fixtures/sidecar.mjs");
+            .join("../providers/claude/src/fixtures/sidecar.mjs");
         let fixture = serde_json::to_string(&fixture)?;
         fs::write(
             settings.join("config.toml"),

@@ -13,10 +13,10 @@ use tokio::time::{sleep, timeout};
 
 use super::{Config, discovery, locate_node, locate_sidecar};
 
-pub(crate) use ice::provider::claude::SETUP_REQUIRED as REQUIRED;
-pub(crate) const INSTALLING: &str = "Installing Claude runtime…";
+pub use ice::provider::claude::SETUP_REQUIRED as REQUIRED;
+pub const INSTALLING: &str = "Installing Claude runtime…";
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
     Installing,
     Failed(&'static str),
 }
@@ -60,7 +60,7 @@ fn runtime_complete(dir: &Path) -> bool {
             .is_some_and(|manifest| manifest["version"] == super::protocol::SDK_VERSION)
 }
 
-pub(crate) fn needed(config: &Config) -> bool {
+pub fn needed(config: &Config) -> bool {
     config.sidecar_path.is_none()
         && std::env::current_exe().is_ok_and(|exe| {
             locate_sidecar(config, &exe.with_file_name("resources").join("claude")).is_err()
@@ -91,7 +91,7 @@ fn record(log: &mut File, message: &str) {
     let _ = writeln!(log, "{} {message}", chrono::Utc::now().to_rfc3339());
 }
 
-pub(crate) async fn install(config: &Config, root: &Path) -> Result<(), &'static str> {
+pub async fn install(config: &Config, root: &Path) -> Result<(), &'static str> {
     fs::create_dir_all(root).map_err(|_| STORAGE)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -216,7 +216,7 @@ async fn prepare(config: &Config, root: &Path, log: &mut File) -> Result<(), Set
 }
 
 fn npm_command(npm: &discovery::Executable, node: &Path) -> io::Result<tokio::process::Command> {
-    use crate::provider::command::configured;
+    use ice_provider::command::configured;
     // Prefer the JS entry so timeout kills npm itself and an explicit node_path is honored.
     let sibling = npm
         .program
@@ -316,9 +316,7 @@ mod tests {
         let root = dir.path().join("Claude runtime");
         let config = Config {
             managed_runtime: Some(root.clone()),
-            claude_path: Some(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/claude/fixtures/cli.mjs"),
-            ),
+            claude_path: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/cli.mjs")),
             ..Config::default()
         };
         fs::create_dir_all(root.join(REVISION))?;
@@ -338,8 +336,8 @@ mod tests {
             locate_sidecar(&config, dir.path())?,
             root.join(REVISION).join("sidecar.mjs")
         );
-        let mut runtime = super::super::ProviderRuntime::default();
-        let models = super::super::Claude::probe(&config, dir.path(), &mut runtime).await?;
+        let mut runtime = ice::provider::ProviderRuntime::default();
+        let models = crate::Claude::probe(&config, dir.path(), &mut runtime).await?;
         assert_eq!(runtime.version.as_deref(), Some("2.1.321"));
         assert!(!models.is_empty());
         Ok(())

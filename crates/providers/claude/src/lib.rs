@@ -8,24 +8,26 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use ice::orchestration::{
-    ApprovalKind, ApprovalPrompt, InteractionMode, ModelSpeed, PermissionMode, ProviderModel,
+use ice::{
+    orchestration::{
+        ApprovalKind, ApprovalPrompt, InteractionMode, ModelSpeed, PermissionMode, ProviderModel,
+    },
+    provider::ProviderRuntime,
+};
+use ice_provider::{
+    BackgroundCommand, BackgroundReply, FileInput, Provider, ProviderEvent, RequestId,
+    ThreadRequest, Turn, TurnRequest, TurnStatus, command, discovery,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
-use super::{
-    FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
-};
-
 mod events;
 mod protocol;
-pub(crate) mod setup;
+pub mod setup;
 mod transport;
 
-use super::{discovery, registry::ProviderRuntime};
 use protocol::{Command, Event, Frame, Outcome};
 use transport::Transport;
 
@@ -36,21 +38,21 @@ const MAX_ATTACHMENTS: usize = 8;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub(crate) struct Config {
+pub struct Config {
     #[serde(skip)]
-    pub(crate) managed_runtime: Option<PathBuf>,
+    pub managed_runtime: Option<PathBuf>,
     #[serde(skip)]
-    pub(crate) pinned_aliases: Vec<String>,
+    pub pinned_aliases: Vec<String>,
     #[serde(skip)]
-    pub(crate) settings: ice::provider::instance::Settings,
-    pub(crate) node_path: Option<PathBuf>,
-    pub(crate) sidecar_path: Option<PathBuf>,
-    pub(crate) claude_path: Option<PathBuf>,
+    pub settings: ice::provider::instance::Settings,
+    pub node_path: Option<PathBuf>,
+    pub sidecar_path: Option<PathBuf>,
+    pub claude_path: Option<PathBuf>,
 }
 
-pub(crate) struct Claude {
-    pub(crate) mcp_servers: Value,
-    background_replies: HashMap<Uuid, super::BackgroundReply>,
+pub struct Claude {
+    pub mcp_servers: Value,
+    background_replies: HashMap<Uuid, BackgroundReply>,
     transport: Transport,
     cwd: PathBuf,
     thread: Option<Thread>,
@@ -79,7 +81,7 @@ enum Interaction {
 }
 
 impl Claude {
-    pub(crate) async fn connect(
+    pub async fn connect(
         config: &Config,
         cwd: &Path,
         _userdata: &Path,
@@ -106,7 +108,7 @@ impl Claude {
         })
     }
 
-    pub(crate) async fn inventory(
+    pub async fn inventory(
         config: &Config,
         cwd: &Path,
     ) -> io::Result<ice::provider::inventory::Inventory> {
@@ -159,7 +161,7 @@ impl Claude {
         Ok(inventory)
     }
 
-    pub(crate) async fn probe(
+    pub async fn probe(
         config: &Config,
         cwd: &Path,
         runtime: &mut ProviderRuntime,
@@ -191,7 +193,7 @@ impl Claude {
         }
     }
 
-    pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
+    pub async fn shutdown(&mut self) -> io::Result<()> {
         self.transport.shutdown().await?;
         self.active = None;
         self.events.clear();
@@ -353,12 +355,7 @@ impl ActiveTurn {
 }
 
 impl Provider for Claude {
-    fn background(
-        &mut self,
-        turn: &Turn,
-        command: super::BackgroundCommand,
-        reply: super::BackgroundReply,
-    ) {
+    fn background(&mut self, turn: &Turn, command: BackgroundCommand, reply: BackgroundReply) {
         let request_id = Uuid::new_v4();
         match self.transport.send(Command::Background {
             turn_id: &turn.turn_id,
@@ -621,7 +618,7 @@ async fn boot(
     runtime.resolved_path = Some(cli.clone());
     let sidecar = locate_sidecar(config, &resources)?;
     let node = locate_node(config, &sidecar, &resources, &mut located).await?;
-    let mut command = super::command::configured(node.as_os_str())?;
+    let mut command = command::configured(node.as_os_str())?;
     located.apply(&mut command);
     discovery::apply_environment(&config.settings, &mut command)?;
     if !config.settings.claude.home_path.trim().is_empty() {
@@ -636,9 +633,9 @@ async fn boot(
     let bridge = if config.sidecar_path.is_none() {
         let dir = tempfile::tempdir()?;
         for (name, source) in [
-            ("sidecar.mjs", include_str!("claude/sidecar/sidecar.mjs")),
-            ("sdk.mjs", include_str!("claude/sidecar/sdk.mjs")),
-            ("input.mjs", include_str!("claude/sidecar/input.mjs")),
+            ("sidecar.mjs", include_str!("sidecar/sidecar.mjs")),
+            ("sdk.mjs", include_str!("sidecar/sdk.mjs")),
+            ("input.mjs", include_str!("sidecar/input.mjs")),
         ] {
             std::fs::write(dir.path().join(name), source)?;
         }
@@ -774,8 +771,7 @@ fn locate_sidecar(config: &Config, resources: &Path) -> io::Result<PathBuf> {
         return Ok(entry);
     }
     if cfg!(debug_assertions) {
-        let source =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/claude/sidecar/sidecar.mjs");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/sidecar.mjs");
         if source.is_file() && source.with_file_name("node_modules").is_dir() {
             return Ok(source);
         }

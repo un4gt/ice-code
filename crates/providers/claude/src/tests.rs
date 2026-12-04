@@ -108,12 +108,8 @@ fn model_catalog_filters_by_cli_version_and_preserves_gateway_routes() -> io::Re
 
 fn fixture() -> Config {
     Config {
-        claude_path: Some(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/claude/fixtures/sidecar.mjs"),
-        ),
-        sidecar_path: Some(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/claude/fixtures/sidecar.mjs"),
-        ),
+        claude_path: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/sidecar.mjs")),
+        sidecar_path: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/sidecar.mjs")),
         ..Config::default()
     }
 }

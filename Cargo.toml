@@ -8,6 +8,7 @@ members = [
     "crates/mcp",
     "crates/providers/acp",
     "crates/providers/antigravity",
+    "crates/providers/claude",
     "crates/providers/common",
     "crates/ui",
 ]
