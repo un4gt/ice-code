@@ -79,6 +79,12 @@ impl Baseline {
     }
 }
 
+impl crate::provider::acp::TurnOutcome for Baseline {
+    fn failure(&self) -> Option<TurnStatus> {
+        self.failure()
+    }
+}
+
 pub(super) fn database_path(profile: &Path, id: &str) -> Option<PathBuf> {
     super::safe_path(profile).ok()?;
     let mut path = profile.to_owned();

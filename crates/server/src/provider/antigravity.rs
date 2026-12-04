@@ -2,19 +2,24 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use ice::provider::{
-    AuthStatus, ProviderRuntime,
-    instance::{AntigravityAuth, Settings},
+use futures_util::future::BoxFuture;
+use ice::{
+    orchestration::Subagent,
+    provider::{
+        AuthStatus, ProviderRuntime,
+        instance::{AntigravityAuth, Settings},
+        inventory::Inventory,
+    },
 };
 use ring::digest::{SHA256, digest};
 use semver::Version;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use super::{acp, command, discovery, registry::ProviderInstanceConfig};
+use super::{FileInput, acp, command, discovery, registry::ProviderInstanceConfig};
 
 pub(crate) mod children;
 pub(crate) mod installation;
@@ -356,9 +361,95 @@ impl Launch {
                 }
                 .into()
             }),
-            antigravity: Some(self.clone()),
+            extension: Some(self.clone()),
             ..Default::default()
         }
+    }
+}
+
+impl acp::Extension for Launch {
+    fn profile(&self) -> acp::Profile {
+        acp::Profile {
+            init_timeout: Duration::from_secs(90),
+            outgoing_limit: 72 * 1024 * 1024,
+            elicitation: true,
+            pre_authenticate: true,
+            resume_method: Some("session/resume"),
+            probe_model_efforts: true,
+            allow_permission_modes: true,
+            allow_plan_mode: true,
+            allow_context: true,
+            allow_steering: true,
+            settle_background_work: true,
+            rich_tool_fields: true,
+            ignored_stdout_prefix: Some(
+                b"Open the following link to authenticate the ACP server: ",
+            ),
+            logout_unsupported_message: "Update Antigravity to a version supporting sign-out",
+        }
+    }
+
+    fn spawn_command(&self) -> io::Result<Command> {
+        self.acp_command()
+    }
+
+    fn auth_error(&self, error: acp::RpcError, auth_method_id: Option<&str>) -> io::Error {
+        auth_error(
+            error,
+            auth_method_id.is_none_or(|id| id == "oauth-personal"),
+        )
+    }
+
+    fn validate_command(&self, text: &str, inventory: Option<&Inventory>) -> io::Result<()> {
+        prompt::validate_command(text, inventory)
+    }
+
+    fn attachment<'a>(
+        &'a self,
+        file: &'a FileInput,
+        cwd: &'a Path,
+        prompt_capabilities: &'a Value,
+        attached_bytes: &'a mut u64,
+    ) -> BoxFuture<'a, io::Result<Option<Value>>> {
+        Box::pin(async move {
+            prompt::attachment(file, cwd, prompt_capabilities, attached_bytes)
+                .await
+                .map(Some)
+        })
+    }
+
+    fn wait_for_ready(&self, started: SystemTime) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            prompt::wait_for_mcp(&self.profile, &self.app_data(), started).await;
+        })
+    }
+
+    fn start_outcome(&self, thread_id: &str) -> Option<Box<dyn acp::TurnOutcome>> {
+        outcome::Baseline::start(&self.app_data(), thread_id)
+            .map(|baseline| Box::new(baseline) as Box<dyn acp::TurnOutcome>)
+    }
+
+    fn subagents(&self, thread_id: &str) -> io::Result<Vec<Subagent>> {
+        children::list(&self.app_data(), thread_id)
+    }
+}
+
+fn auth_error(error: acp::RpcError, google_account: bool) -> io::Error {
+    match error {
+        acp::RpcError::NoBrowser | acp::RpcError::Code(acp::AUTH_REQUIRED) if google_account => {
+            io::Error::new(io::ErrorKind::PermissionDenied, "Sign-in required")
+        }
+        acp::RpcError::Code(-32603) | acp::RpcError::NoBrowser => {
+            let credential = if google_account {
+                "Google Account"
+            } else {
+                "Gemini API key"
+            };
+            io::Error::other(format!(
+                "Antigravity could not authenticate this instance using {credential} (JSON-RPC -32603). Check the instance settings and retry."
+            ))
+        }
+        other => other.for_method("authenticate"),
     }
 }
 

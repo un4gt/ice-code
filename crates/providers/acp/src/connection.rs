@@ -14,17 +14,17 @@ use tokio::{
     time::timeout,
 };
 
-use crate::provider::{RequestId, command};
+use ice_provider::{RequestId, command};
 
-use super::Config;
+use super::{Config, Profile};
 
-const FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const QUEUE_SIZE: usize = 32;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
-use crate::provider::process_tree::ProcessTree;
+use ice_provider::process_tree::ProcessTree;
 
 #[cfg(not(windows))]
 struct ProcessTree {
@@ -60,32 +60,14 @@ pub(super) enum Message {
     Notification(String, Value),
 }
 
-pub(super) enum RpcError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcError {
     Code(i64),
     NoBrowser,
 }
 
 impl RpcError {
-    pub(super) fn for_antigravity_auth(self, google_account: bool) -> io::Error {
-        match self {
-            Self::NoBrowser | Self::Code(super::AUTH_REQUIRED) if google_account => {
-                io::Error::new(io::ErrorKind::PermissionDenied, "Sign-in required")
-            }
-            Self::Code(-32603) | Self::NoBrowser => {
-                let credential = if google_account {
-                    "Google Account"
-                } else {
-                    "Gemini API key"
-                };
-                io::Error::other(format!(
-                    "Antigravity could not authenticate this instance using {credential} (JSON-RPC -32603). Check the instance settings and retry."
-                ))
-            }
-            other => other.for_method("authenticate"),
-        }
-    }
-
-    pub(super) fn for_method(self, method: &str) -> io::Error {
+    pub fn for_method(self, method: &str) -> io::Error {
         let code = match self {
             Self::Code(code) => code,
             Self::NoBrowser => -32603,
@@ -121,9 +103,9 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) async fn spawn(config: &Config, cwd: &Path) -> io::Result<Self> {
-        let mut command = if let Some(launch) = &config.antigravity {
-            launch.acp_command()?
+    pub(super) async fn spawn(config: &Config, profile: &Profile, cwd: &Path) -> io::Result<Self> {
+        let mut command = if let Some(extension) = &config.extension {
+            extension.spawn_command()?
         } else {
             let program = executable(config)?;
             let mut command = command::configured(program.as_os_str())?;
@@ -161,7 +143,7 @@ impl Connection {
             stdout,
             incoming,
             read_done,
-            config.antigravity.is_some(),
+            profile.ignored_stdout_prefix,
         ));
         let stderr = tokio::spawn(async move {
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -175,11 +157,7 @@ impl Connection {
             process: Some(process),
             stdout: Some(stdout),
             stderr: Some(stderr),
-            outgoing_limit: if config.antigravity.is_some() {
-                72 * 1024 * 1024
-            } else {
-                FRAME_BYTES
-            },
+            outgoing_limit: profile.outgoing_limit,
             next_id: 0,
         })
     }
@@ -338,7 +316,7 @@ async fn read_output(
     stdout: ChildStdout,
     output: mpsc::Sender<io::Result<Message>>,
     read_done: oneshot::Sender<()>,
-    antigravity: bool,
+    ignored_stdout_prefix: Option<&'static [u8]>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut bytes = Vec::new();
@@ -352,12 +330,7 @@ async fn read_output(
             Ok(0) => break,
             Ok(n) if n > FRAME_BYTES => Err(invalid("incoming frame exceeds 4 MiB")),
             Ok(_) if bytes.last() != Some(&b'\n') => Err(invalid("stdout ended mid-frame")),
-            Ok(_)
-                if antigravity
-                    && bytes.starts_with(
-                        b"Open the following link to authenticate the ACP server: ",
-                    ) =>
-            {
+            Ok(_) if ignored_stdout_prefix.is_some_and(|prefix| bytes.starts_with(prefix)) => {
                 continue;
             }
             Ok(_) => decode(&bytes),
@@ -490,32 +463,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn internal_auth_errors_only_prompt_for_login_for_a_signed_out_google_instance()
-    -> io::Result<()> {
-        for (message, google, expected) in [
+    fn decode_classifies_no_browser_without_retaining_raw_error_details() -> io::Result<()> {
+        for (message, expected) in [
             (
                 "No browser is available here: private-detail",
-                true,
-                io::ErrorKind::PermissionDenied,
-            ),
-            (
-                "No browser is available here: private-detail",
-                false,
-                io::ErrorKind::Other,
+                RpcError::NoBrowser,
             ),
             (
                 "Internal server failure: private-detail",
-                true,
-                io::ErrorKind::Other,
+                RpcError::Code(-32603),
             ),
         ] {
             let frame = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":message}});
             let Message::Response(_, Err(error)) = decode(&serde_json::to_vec(&frame)?)? else {
                 return Err(io::Error::other("Expected an ACP error response"));
             };
-            let error = error.for_antigravity_auth(google);
-            assert_eq!(error.kind(), expected);
-            assert!(!error.to_string().contains("private-detail"));
+            assert_eq!(error, expected);
+            assert!(
+                !error
+                    .for_method("authenticate")
+                    .to_string()
+                    .contains("private-detail")
+            );
         }
         Ok(())
     }

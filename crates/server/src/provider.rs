@@ -7,8 +7,8 @@ pub use ice_provider::{
     RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
 };
 pub(crate) use ice_provider::{command, discovery};
+pub(crate) use ice_provider_acp as acp;
 
-pub(crate) mod acp;
 pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;

@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use ice::orchestration::{Activity, ActivityKind, ActivityStatus, ApprovalKind, ApprovalPrompt};
 use serde_json::Value;
 
-use crate::provider::{DETAIL_BYTES, ProviderEvent, Turn};
+use ice_provider::{DETAIL_BYTES, ProviderEvent, Turn};
 
 #[derive(Default)]
 pub(super) struct Updates {
-    antigravity: bool,
+    rich_tool_fields: bool,
     last_chunk: Option<(Chunk, String)>,
     sequence: u64,
     thoughts: HashSet<String>,
@@ -21,9 +21,9 @@ enum Chunk {
 }
 
 impl Updates {
-    pub(super) fn new(antigravity: bool) -> Self {
+    pub(super) fn new(rich_tool_fields: bool) -> Self {
         Self {
-            antigravity,
+            rich_tool_fields,
             ..Self::default()
         }
     }
@@ -107,7 +107,7 @@ impl Updates {
             content: None,
             locations: None,
             daemon: false,
-            antigravity: self.antigravity,
+            rich_tool_fields: self.rich_tool_fields,
             command: None,
             directory: None,
             output: None,
@@ -126,7 +126,7 @@ pub(super) struct Tool {
     content: Option<String>,
     locations: Option<String>,
     daemon: bool,
-    antigravity: bool,
+    rich_tool_fields: bool,
     command: Option<String>,
     directory: Option<String>,
     output: Option<String>,
@@ -182,7 +182,7 @@ impl Tool {
             }
             self.locations = tool_locations(locations);
         }
-        if self.antigravity {
+        if self.rich_tool_fields {
             if let Some(command) = native_command(update) {
                 self.command = Some(command);
                 if self.item.kind == ActivityKind::Tool {
@@ -282,7 +282,7 @@ fn native_directory(tool: &Value) -> Option<String> {
 pub(super) fn approval_prompt(
     tool: &Value,
     can_approve: bool,
-    antigravity: bool,
+    rich_tool_fields: bool,
 ) -> ApprovalPrompt {
     let kind = match tool["kind"].as_str() {
         Some("edit" | "delete" | "move") => ApprovalKind::FileChange,
@@ -291,7 +291,7 @@ pub(super) fn approval_prompt(
     let title = tool["title"].as_str().unwrap_or("Agent tool").to_owned();
     // Command strings and paths help the user identify what is being approved.
     // Arbitrary raw input fields may contain secrets.
-    let command = if antigravity {
+    let command = if rich_tool_fields {
         native_command(tool)
     } else {
         field(&tool["rawInput"], &["command"])
@@ -300,11 +300,11 @@ pub(super) fn approval_prompt(
         .as_array()
         .and_then(|locations| tool_locations(locations))
         .or_else(|| {
-            antigravity
+            rich_tool_fields
                 .then(|| field(&tool["rawInput"], &["TargetFile"]))
                 .flatten()
         });
-    let content = if antigravity && kind == ApprovalKind::FileChange {
+    let content = if rich_tool_fields && kind == ApprovalKind::FileChange {
         tool["content"]
             .as_array()
             .and_then(|blocks| tool_content(blocks))
@@ -314,7 +314,7 @@ pub(super) fn approval_prompt(
     ApprovalPrompt {
         kind,
         detail: combine([Some(title), command, locations, content]),
-        directory: antigravity.then(|| native_directory(tool)).flatten(),
+        directory: rich_tool_fields.then(|| native_directory(tool)).flatten(),
         reason: Some("ACP agent requested permission for this tool".into()),
         can_approve,
     }

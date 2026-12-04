@@ -31,7 +31,7 @@ impl Mock {
         let root = tempfile::tempdir()?;
         let cwd = root.path().join("ACP 项目 #1");
         fs::create_dir(&cwd)?;
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/acp/mock_agent.py");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mock_agent.py");
         let config = Config {
             command: Some(if cfg!(windows) { "python" } else { "python3" }.into()),
             args: vec![

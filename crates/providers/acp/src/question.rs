@@ -40,7 +40,7 @@ impl Question {
                 let properties = schema["properties"]
                     .as_object()
                     .filter(|p| !p.is_empty() && p.len() <= 64)
-                    .ok_or_else(|| invalid("Invalid Antigravity form"))?;
+                    .ok_or_else(|| invalid("Invalid elicitation form"))?;
                 let mut fields: Vec<_> = properties.iter().collect();
                 fields.sort_by_key(|(key, _)| {
                     let (id, other) = key
@@ -93,14 +93,14 @@ impl Question {
                     .and_then(|v| v.first())
                     .and_then(Value::as_str)
                     .filter(|s| choices.iter().any(|o| o["value"] == *s))
-                    .ok_or_else(|| invalid("Unknown Antigravity choice"))?;
+                    .ok_or_else(|| invalid("Unknown interaction choice"))?;
                 Ok(super::permission_outcome(Some(value)))
             }
             Self::Form { schema, legacy } => {
                 let mut content = json!({});
                 for (key, field) in schema["properties"]
                     .as_object()
-                    .ok_or_else(|| invalid("Invalid Antigravity form"))?
+                    .ok_or_else(|| invalid("Invalid elicitation form"))?
                 {
                     let Some(items) = values(key) else {
                         continue;
@@ -139,7 +139,7 @@ impl Question {
                     }
                 }
                 if !jsonschema::is_valid(schema, &content) {
-                    return Err(invalid("Invalid Antigravity form answer"));
+                    return Err(invalid("Invalid elicitation form answer"));
                 }
                 let reply = json!({"action":"accept","content":content});
                 Ok(if *legacy {

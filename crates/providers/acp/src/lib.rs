@@ -4,26 +4,30 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use futures_util::future::BoxFuture;
 use ice::orchestration::{InteractionMode, ModelSpeed, PermissionMode, ProviderModel};
+use ice_provider::{
+    FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
-use super::{
-    FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
-};
-
 mod connection;
+mod extension;
 mod question;
 mod session;
 mod updates;
 
-use connection::{Connection, Message, RpcError, invalid};
+pub use connection::RpcError;
+pub use extension::{Extension, Profile, TurnOutcome};
+
+use connection::{Connection, Message, invalid};
 use session::{AuthMethod, Capabilities, Initialize, Options, Session, SetupResponse};
 use updates::Updates;
 
@@ -31,7 +35,7 @@ use updates::Updates;
 mod tests;
 
 const PROTOCOL_VERSION: u16 = 1;
-const AUTH_REQUIRED: i64 = -32000;
+pub const AUTH_REQUIRED: i64 = -32000;
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,21 +45,21 @@ const MAX_PERMISSIONS: usize = connection::QUEUE_SIZE / 2;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Config {
+pub struct Config {
     #[serde(skip)]
-    pub(crate) antigravity: Option<std::sync::Arc<super::antigravity::Launch>>,
-    pub(crate) command: Option<String>,
-    pub(crate) args: Vec<String>,
-    pub(crate) env: BTreeMap<String, String>,
+    pub extension: Option<Arc<dyn Extension>>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
     #[serde(alias = "authMethodId")]
-    pub(crate) auth_method_id: Option<String>,
+    pub auth_method_id: Option<String>,
     #[serde(alias = "defaultModel")]
-    pub(crate) default_model: Option<String>,
+    pub default_model: Option<String>,
 }
 
 /// Owns the agent process and one session. Keep it with the local thread to
 /// continue conversations with agents that have no cross-connection recovery.
-pub(crate) struct Acp {
+pub struct Acp {
     servers: Vec<Value>,
     connection: Connection,
     cwd: PathBuf,
@@ -72,7 +76,8 @@ pub(crate) struct Acp {
     completed_tools: VecDeque<String>,
     background: std::collections::HashMap<String, (Turn, updates::Tool)>,
     events: VecDeque<ProviderEvent>,
-    antigravity: Option<std::sync::Arc<super::antigravity::Launch>>,
+    extension: Option<Arc<dyn Extension>>,
+    profile: Profile,
     control_in_flight: bool,
     inventory: Option<ice::provider::inventory::Inventory>,
 }
@@ -82,7 +87,7 @@ struct ActiveTurn {
     turn: Turn,
     plan_calls: std::collections::HashSet<String>,
     mode: PermissionMode,
-    baseline: Option<super::antigravity::outcome::Baseline>,
+    baseline: Option<Box<dyn TurnOutcome>>,
     updates: Updates,
     permissions: Vec<Permission>,
     cancel_deadline: Option<Instant>,
@@ -144,7 +149,7 @@ struct PermissionOption {
 }
 
 impl Acp {
-    pub(crate) fn set_servers(&mut self, servers: &BTreeMap<String, Value>) {
+    pub fn set_servers(&mut self, servers: &BTreeMap<String, Value>) {
         let variables = |v: &Value| {
             v.as_object()
                 .into_iter()
@@ -152,11 +157,19 @@ impl Acp {
                 .map(|(name, value)| json!({"name":name,"value":value}))
                 .collect::<Vec<_>>()
         };
-        self.servers=servers.iter().map(|(name,s)|if s["url"].is_string(){
-            json!({"name":name,"type":"http","url":s["url"],"headers":variables(&s["headers"])})
-        }else{json!({"name":name,"command":s["command"],"args":s["args"],"env":variables(&s["env"])})}).collect();
+        self.servers = servers
+            .iter()
+            .map(|(name, s)| {
+                if s["url"].is_string() {
+                    json!({"name":name,"type":"http","url":s["url"],"headers":variables(&s["headers"])})
+                } else {
+                    json!({"name":name,"command":s["command"],"args":s["args"],"env":variables(&s["env"])})
+                }
+            })
+            .collect();
     }
-    pub(crate) async fn connect(
+
+    pub async fn connect(
         config: &Config,
         cwd: &Path,
         _userdata: &Path,
@@ -164,11 +177,15 @@ impl Acp {
     ) -> io::Result<Self> {
         let cwd = std::path::absolute(cwd)?;
         cwd_text(&cwd)?;
+        let profile = config
+            .extension
+            .as_ref()
+            .map_or_else(Profile::default, |ext| ext.profile());
         let mcp_started = config
-            .antigravity
+            .extension
             .as_ref()
             .map(|_| std::time::SystemTime::now());
-        let connection = Connection::spawn(config, &cwd).await?;
+        let connection = Connection::spawn(config, &profile, &cwd).await?;
         let mut acp = Self {
             connection,
             cwd,
@@ -186,7 +203,8 @@ impl Acp {
             completed_tools: VecDeque::new(),
             background: Default::default(),
             events: VecDeque::new(),
-            antigravity: config.antigravity.clone(),
+            extension: config.extension.clone(),
+            profile,
             control_in_flight: false,
             inventory: None,
         };
@@ -197,7 +215,7 @@ impl Acp {
         Ok(acp)
     }
 
-    pub(crate) async fn inventory(
+    pub async fn inventory(
         config: &Config,
         cwd: &Path,
         userdata: &Path,
@@ -224,7 +242,7 @@ impl Acp {
         Ok(inventory)
     }
 
-    pub(crate) async fn probe(
+    pub async fn probe(
         config: &Config,
         cwd: &Path,
         userdata: &Path,
@@ -235,7 +253,7 @@ impl Acp {
             .open_thread(ThreadRequest::New { cwd, model: None })
             .await
         {
-            Ok(_) if acp.antigravity.is_some() => acp.antigravity_models().await,
+            Ok(_) if acp.profile.probe_model_efforts => acp.probe_model_efforts().await,
             Ok(_) => acp
                 .session
                 .as_ref()
@@ -249,7 +267,7 @@ impl Acp {
         Ok(models)
     }
 
-    async fn antigravity_models(&mut self) -> io::Result<Vec<ProviderModel>> {
+    async fn probe_model_efforts(&mut self) -> io::Result<Vec<ProviderModel>> {
         let mut models = self
             .session
             .as_ref()
@@ -290,7 +308,7 @@ impl Acp {
         Ok(models)
     }
 
-    pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
+    pub async fn shutdown(&mut self) -> io::Result<()> {
         if let Some(turn) = self.active.as_ref().map(|active| active.turn.clone()) {
             self.cancel(&turn)?;
             while self.active.is_some() {
@@ -302,11 +320,11 @@ impl Acp {
         closed.and(reaped)
     }
 
-    pub(crate) async fn logout(&mut self) -> io::Result<()> {
+    pub async fn logout(&mut self) -> io::Result<()> {
         if !self.capabilities.can_logout() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Update Antigravity to a version supporting sign-out",
+                self.profile.logout_unsupported_message,
             ));
         }
         self.request("logout", json!({}), AUTH_TIMEOUT, None)
@@ -315,16 +333,24 @@ impl Acp {
         Ok(())
     }
 
+    fn auth_error(&self, error: RpcError) -> io::Error {
+        if let Some(extension) = &self.extension {
+            extension.auth_error(error, self.auth_method_id.as_deref())
+        } else {
+            error.for_method("authenticate")
+        }
+    }
+
     async fn initialize(&mut self) -> io::Result<()> {
         let method = "initialize";
         let reply = self.request(
             method,
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": if self.antigravity.is_some(){json!({"elicitation":{"form":{}}})}else{json!({})},
+                "clientCapabilities": if self.profile.elicitation { json!({"elicitation":{"form":{}}}) } else { json!({}) },
                 "clientInfo": {"name": "ice_code", "title": "Ice Code", "version": env!("CARGO_PKG_VERSION")},
             }),
-            if self.antigravity.is_some(){Duration::from_secs(90)}else{INIT_TIMEOUT},
+            self.profile.init_timeout,
             None,
         ).await?.map_err(|error| error.for_method(method))?;
         let initialized: Initialize =
@@ -402,7 +428,7 @@ impl Acp {
     }
 
     async fn setup(&mut self, method: &str, session: &mut Session) -> io::Result<()> {
-        if self.antigravity.is_some() && self.auth_method_id.is_some() && !self.auth_attempted {
+        if self.profile.pre_authenticate && self.auth_method_id.is_some() && !self.auth_attempted {
             self.auth_attempted = true;
             self.request(
                 "authenticate",
@@ -411,9 +437,7 @@ impl Acp {
                 None,
             )
             .await?
-            .map_err(|e| {
-                e.for_antigravity_auth(self.auth_method_id.as_deref() == Some("oauth-personal"))
-            })?;
+            .map_err(|e| self.auth_error(e))?;
         }
         let mut params = json!({"cwd": cwd_text(&session.cwd)?, "mcpServers": self.servers});
         if method != "session/new" {
@@ -423,8 +447,8 @@ impl Acp {
             .request(method, params.clone(), REQUEST_TIMEOUT, Some(session))
             .await?;
         if let Err(RpcError::Code(AUTH_REQUIRED)) = &reply {
-            if self.antigravity.is_some() && self.auth_method_id.is_none() {
-                return Err(RpcError::Code(AUTH_REQUIRED).for_antigravity_auth(true));
+            if self.profile.pre_authenticate && self.auth_method_id.is_none() {
+                return Err(self.auth_error(RpcError::Code(AUTH_REQUIRED)));
             }
             self.authenticate(method, RpcError::Code(AUTH_REQUIRED))
                 .await?;
@@ -478,10 +502,9 @@ impl Acp {
                     ));
                 }
                 (
-                    if self.antigravity.is_some() {
-                        "session/resume"
-                    } else {
-                        self.capabilities.resume_method()?
+                    match self.profile.resume_method {
+                        Some(method) => method,
+                        None => self.capabilities.resume_method()?,
                     },
                     self.cwd.clone(),
                     thread_id.to_owned(),
@@ -613,12 +636,12 @@ impl Acp {
             .as_ref()
             .filter(|session| session.id == request.thread_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ACP session is not open"))?;
-        if (self.antigravity.is_none()
+        if (!self.profile.allow_permission_modes
             && !matches!(
                 request.options.permissions,
                 None | Some(PermissionMode::Supervised)
             ))
-            || (self.antigravity.is_none()
+            || (!self.profile.allow_plan_mode
                 && request.options.interaction_mode != InteractionMode::Default)
             || request.options.speed == Some(ModelSpeed::Fast)
         {
@@ -628,21 +651,23 @@ impl Acp {
             ));
         }
         if request.output_instructions.is_some()
-            || (self.antigravity.is_none() && !request.context.is_empty())
+            || (!self.profile.allow_context && !request.context.is_empty())
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ACP does not support Ice Code structured outputs or portable thread context",
             ));
         }
+        if let Some(extension) = &self.extension {
+            extension.validate_command(request.text, self.inventory.as_ref())?;
+        }
         let mut prompt = Vec::new();
-        if self.antigravity.is_some() {
-            super::antigravity::prompt::validate_command(request.text, self.inventory.as_ref())?;
+        if self.profile.allow_context {
             for (_, context) in request.context {
                 prompt.push(json!({"type":"text","text":context}));
             }
         }
-        let text = if self.antigravity.is_some()
+        let text = if self.profile.allow_plan_mode
             && request.options.interaction_mode == InteractionMode::Plan
         {
             if request.text.split_whitespace().next() == Some("/plan") {
@@ -656,38 +681,20 @@ impl Acp {
         prompt.push(json!({"type":"text","text":text}));
         let mut attached_bytes = 0;
         for file in request.files {
-            if self.antigravity.is_some() {
-                prompt.push(
-                    super::antigravity::prompt::attachment(
+            if let Some(extension) = &self.extension
+                && let Some(block) = extension
+                    .attachment(
                         file,
                         &session.cwd,
                         &self.capabilities.prompt_capabilities,
                         &mut attached_bytes,
                     )
-                    .await?,
-                );
+                    .await?
+            {
+                prompt.push(block);
                 continue;
             }
-            let path = if file.path.is_absolute() {
-                file.path.clone()
-            } else {
-                session.cwd.join(&file.path)
-            };
-            let url = url::Url::from_file_path(&path).map_err(|()| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ACP attachment path cannot be encoded as a file URL",
-                )
-            })?;
-            let name = path.file_name().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ACP attachment requires a filename",
-                )
-            })?;
-            prompt.push(
-                json!({"type":"resource_link", "uri":url.as_str(), "name":name.to_string_lossy()}),
-            );
+            prompt.push(resource_link_attachment(file, &session.cwd)?);
         }
         if let Some(model) = request.model {
             self.configure(model, Options::model_change).await?;
@@ -699,13 +706,13 @@ impl Acp {
             thread_id: request.thread_id.to_owned(),
             turn_id: Uuid::new_v4().to_string(),
         };
-        if let (Some(launch), Some(started)) = (&self.antigravity, self.mcp_started.take()) {
-            super::antigravity::prompt::wait_for_mcp(&launch.profile, &launch.app_data(), started)
-                .await;
+        if let (Some(extension), Some(started)) = (&self.extension, self.mcp_started.take()) {
+            extension.wait_for_ready(started).await;
         }
-        let baseline = self.antigravity.as_ref().and_then(|launch| {
-            super::antigravity::outcome::Baseline::start(&launch.app_data(), request.thread_id)
-        });
+        let baseline = self
+            .extension
+            .as_ref()
+            .and_then(|extension| extension.start_outcome(request.thread_id));
         let request_id = self.connection.request(
             "session/prompt",
             json!({"sessionId": turn.thread_id, "prompt": prompt}),
@@ -724,7 +731,7 @@ impl Acp {
         turn: Turn,
         request_id: Option<RequestId>,
         mode: Option<PermissionMode>,
-        baseline: Option<super::antigravity::outcome::Baseline>,
+        baseline: Option<Box<dyn TurnOutcome>>,
     ) {
         let continuation = request_id.is_none();
         if let Some((owner, updates)) = self.idle_updates.take() {
@@ -742,7 +749,7 @@ impl Acp {
             plan_calls: Default::default(),
             mode: mode.unwrap_or(PermissionMode::Supervised),
             baseline,
-            updates: Updates::new(self.antigravity.is_some()),
+            updates: Updates::new(self.profile.rich_tool_fields),
             permissions: Vec::new(),
             cancel_deadline: None,
             settled_activity: continuation.then(Instant::now),
@@ -752,7 +759,7 @@ impl Acp {
 
     /// A wake starts a new Ice run without sending another prompt to the CLI.
     /// Already-announced tools keep updating the run that owns them.
-    pub(crate) async fn idle_event(&mut self) -> io::Result<Option<ProviderEvent>> {
+    pub async fn idle_event(&mut self) -> io::Result<Option<ProviderEvent>> {
         loop {
             if let Some(event) = self.events.pop_front() {
                 return Ok(Some(event));
@@ -796,14 +803,14 @@ impl Acp {
         }
     }
 
-    pub(crate) fn dismiss_wake(&mut self) -> io::Result<()> {
+    pub fn dismiss_wake(&mut self) -> io::Result<()> {
         if let Some(frame) = self.wake_frame.take() {
             self.handle_frame(frame)?;
         }
         Ok(())
     }
 
-    pub(crate) fn continue_wake(&mut self, mode: Option<PermissionMode>) -> io::Result<Turn> {
+    pub fn continue_wake(&mut self, mode: Option<PermissionMode>) -> io::Result<Turn> {
         let (owner, _) = self
             .idle_updates
             .as_ref()
@@ -989,7 +996,7 @@ impl Acp {
                     {
                         status = failure;
                     }
-                    if self.antigravity.is_some()
+                    if self.profile.settle_background_work
                         && status == TurnStatus::Completed
                         && let Some(active) = &mut self.active
                         && active.cancel_deadline.is_none()
@@ -1010,7 +1017,7 @@ impl Acp {
                 self.permission(id, &params)
             }
             Message::Call(id, method, params)
-                if self.antigravity.is_some()
+                if self.profile.elicitation
                     && matches!(
                         method.as_str(),
                         "elicitation/create" | "session/elicitation" | "_session/elicitation"
@@ -1102,7 +1109,7 @@ impl Acp {
                     active.settled_activity = Some(Instant::now());
                     active.reply_ended = update["sessionUpdate"] == "usage_update";
                 }
-                if self.antigravity.is_some()
+                if self.profile.settle_background_work
                     && let Some(id) = update["toolCallId"].as_str()
                 {
                     if update["sessionUpdate"] == "tool_call" {
@@ -1133,7 +1140,7 @@ impl Acp {
                         self.remember_completed_tool(id.to_owned());
                     }
                 } else if let Some(active) = &mut self.active {
-                    if self.antigravity.is_some()
+                    if self.profile.settle_background_work
                         && let Some(id) = update["toolCallId"].as_str()
                     {
                         if update["title"] == "Run update_steps" {
@@ -1241,33 +1248,33 @@ impl Acp {
         }
         let allow = once(&options, "allow_once");
         let reject = once(&options, "reject_once");
-        if self.antigravity.is_some() {
-            if tool["toolCallId"]
+        if self.profile.elicitation
+            && tool["toolCallId"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("interaction_"))
-            {
-                let question = question::Question::choice(tool, &options)?;
-                return self.ask(
-                    remote_id,
-                    params,
-                    question,
-                    tool["title"].as_str().unwrap_or("Choose an option"),
-                );
-            }
-            if allow.is_some()
-                && (active.mode == PermissionMode::FullAccess
-                    || (active.mode == PermissionMode::AutoAcceptEdits && tool["kind"] == "edit"))
-            {
-                return self
-                    .connection
-                    .reply(&remote_id, permission_outcome(allow.as_deref()));
-            }
+        {
+            let question = question::Question::choice(tool, &options)?;
+            return self.ask(
+                remote_id,
+                params,
+                question,
+                tool["title"].as_str().unwrap_or("Choose an option"),
+            );
+        }
+        if self.profile.allow_permission_modes
+            && allow.is_some()
+            && (active.mode == PermissionMode::FullAccess
+                || (active.mode == PermissionMode::AutoAcceptEdits && tool["kind"] == "edit"))
+        {
+            return self
+                .connection
+                .reply(&remote_id, permission_outcome(allow.as_deref()));
         }
         let id = RequestId::String(Uuid::new_v4().to_string());
         self.events.push_back(ProviderEvent::ApprovalRequested {
             turn: active.turn.clone(),
             id: id.clone(),
-            prompt: updates::approval_prompt(tool, allow.is_some(), self.antigravity.is_some()),
+            prompt: updates::approval_prompt(tool, allow.is_some(), self.profile.rich_tool_fields),
         });
         active.permissions.push(Permission {
             id,
@@ -1288,9 +1295,8 @@ impl Acp {
 
     fn finish(&mut self, status: TurnStatus) {
         if let Some(active) = self.active.take() {
-            if let Some(launch) = &self.antigravity
-                && let Ok(agents) =
-                    super::antigravity::children::list(&launch.app_data(), &active.turn.thread_id)
+            if let Some(extension) = &self.extension
+                && let Ok(agents) = extension.subagents(&active.turn.thread_id)
                 && !agents.is_empty()
             {
                 self.events.push_back(ProviderEvent::Subagents {
@@ -1299,7 +1305,7 @@ impl Acp {
                     discover: true,
                 });
             }
-            if self.antigravity.is_some() && status == TurnStatus::Completed {
+            if self.profile.settle_background_work && status == TurnStatus::Completed {
                 self.idle_updates = Some((active.turn.clone(), active.updates));
             }
             self.events.push_back(ProviderEvent::TurnFinished {
@@ -1338,7 +1344,7 @@ impl Provider for Acp {
         files: &'a [FileInput],
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            if self.antigravity.is_none() {
+            if !self.profile.allow_steering {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "ACP v1 cannot steer an active turn",
@@ -1348,20 +1354,27 @@ impl Provider for Acp {
                 .active
                 .as_mut()
                 .filter(|a| &a.turn == turn && a.cancel_deadline.is_none())
-                .ok_or_else(|| invalid("Antigravity turn is no longer steerable"))?;
-            super::antigravity::prompt::validate_command(text, self.inventory.as_ref())?;
+                .ok_or_else(|| invalid("turn is no longer steerable"))?;
+            if let Some(extension) = &self.extension {
+                extension.validate_command(text, self.inventory.as_ref())?;
+            }
             let mut prompt = vec![json!({"type":"text","text":text})];
             let mut size = 0;
             for file in files {
-                prompt.push(
-                    super::antigravity::prompt::attachment(
-                        file,
-                        &self.cwd,
-                        &self.capabilities.prompt_capabilities,
-                        &mut size,
-                    )
-                    .await?,
-                );
+                if let Some(extension) = &self.extension
+                    && let Some(block) = extension
+                        .attachment(
+                            file,
+                            &self.cwd,
+                            &self.capabilities.prompt_capabilities,
+                            &mut size,
+                        )
+                        .await?
+                {
+                    prompt.push(block);
+                    continue;
+                }
+                prompt.push(resource_link_attachment(file, &self.cwd)?);
             }
             // A steering prompt supersedes the pending prompt response, keeping the native session and tools.
             active.request_id = Some(self.connection.request(
@@ -1439,6 +1452,27 @@ fn prompt_status(reply: Result<Value, RpcError>) -> io::Result<TurnStatus> {
     Ok(TurnStatus::Failed {
         message: Some(failure.into()),
     })
+}
+
+fn resource_link_attachment(file: &FileInput, cwd: &Path) -> io::Result<Value> {
+    let path = if file.path.is_absolute() {
+        file.path.clone()
+    } else {
+        cwd.join(&file.path)
+    };
+    let url = url::Url::from_file_path(&path).map_err(|()| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ACP attachment path cannot be encoded as a file URL",
+        )
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ACP attachment requires a filename",
+        )
+    })?;
+    Ok(json!({"type":"resource_link", "uri":url.as_str(), "name":name.to_string_lossy()}))
 }
 
 fn cwd_text(cwd: &Path) -> io::Result<&str> {

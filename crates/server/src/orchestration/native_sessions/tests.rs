@@ -15,7 +15,7 @@ async fn acp_thread_keeps_its_instance_and_live_session_across_turns() -> io::Re
     let directory = workspace.path().join("ACP test 工作区");
     fs::create_dir(&directory)?;
     let config = ConfigFile::new(workspace.path().join("config.toml"));
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/acp/mock_agent.py");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/acp/src/mock_agent.py");
     let providers = json!({
         "codex": {"driver": "codex", "enabled": false},
         "claude": {"driver": "claude", "enabled": false},

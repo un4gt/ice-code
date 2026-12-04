@@ -3063,6 +3063,7 @@ dependencies = [
  "ice",
  "ice-code-mcp",
  "ice-provider",
+ "ice-provider-acp",
  "if-addrs",
  "image",
  "jsonschema",
@@ -3166,6 +3167,24 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ice-provider-acp"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "ice",
+ "ice-provider",
+ "jsonschema",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
 ]

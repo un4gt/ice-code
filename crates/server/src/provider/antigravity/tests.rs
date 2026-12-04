@@ -629,3 +629,18 @@ fn detached_children_and_tool_results_are_read_from_the_parent_profile() -> io::
     );
     Ok(())
 }
+
+#[test]
+fn internal_auth_errors_only_prompt_for_login_for_a_signed_out_google_instance() {
+    for (error, google, expected) in [
+        (
+            acp::RpcError::NoBrowser,
+            true,
+            io::ErrorKind::PermissionDenied,
+        ),
+        (acp::RpcError::NoBrowser, false, io::ErrorKind::Other),
+        (acp::RpcError::Code(-32603), true, io::ErrorKind::Other),
+    ] {
+        assert_eq!(auth_error(error, google).kind(), expected);
+    }
+}
