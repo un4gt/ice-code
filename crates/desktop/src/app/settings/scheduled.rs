@@ -1,3 +1,4 @@
+use crate::app::style::select::select;
 use std::fmt;
 
 use iced::{
@@ -5,14 +6,8 @@ use iced::{
     widget::{column, container, row, text, text_editor},
 };
 use shadcn_iced::{
-    button::Size as ButtonSize,
-    dialog::dialog,
-    icon::lucide,
-    input::input,
-    primitive::composition,
-    select::{Size as SelectSize, select},
-    separator::separator,
-    switch::switch,
+    button::Size as ButtonSize, dialog::dialog, icon::lucide, input::input, primitive::composition,
+    separator::separator, switch::switch,
 };
 use t3coder_core::orchestration::{
     ModelSelection, PermissionMode, Schedule, ScheduledRunStatus, ScheduledTask,
@@ -326,8 +321,7 @@ impl State {
                     choice.id
                 )))
                 .options(projects)
-                .size(SelectSize::Sm)
-                .width(205),
+                .wide(),
                 iced::widget::Space::new().width(Fill),
                 style::control_with(
                     row![lucide::PLUS.sized(14), text("New task").size(13)]
@@ -657,9 +651,7 @@ impl Draft {
                         .map(PermissionOption),
                 )
                 .placeholder("Select permissions")
-                .disabled(!enabled)
-                .width(150)
-                .size(SelectSize::Sm),
+                .disabled(!enabled),
             ));
             if let Some(model) = self.model.as_ref().and_then(|selection| {
                 catalog
@@ -688,9 +680,7 @@ impl Draft {
                         message(Message::Reasoning(choice.id))
                     })
                     .options(levels)
-                    .disabled(!enabled)
-                    .width(150)
-                    .size(SelectSize::Sm),
+                    .disabled(!enabled),
                 ));
             }
         }

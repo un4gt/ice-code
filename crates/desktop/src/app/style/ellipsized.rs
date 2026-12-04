@@ -13,21 +13,32 @@ use crate::app::style;
 
 type Shaped = <Renderer as TextRenderer>::Paragraph;
 
-pub(super) fn label<Message: 'static>(
+pub(in crate::app) fn label<Message: 'static>(
     value: &str,
     color: Color,
     width: Length,
 ) -> Element<'static, Message> {
+    sized_label(value, Some(color), width, style::TEXT_SIZE as f32)
+}
+
+pub(super) fn sized_label<'a, Message: 'a>(
+    value: &str,
+    color: Option<Color>,
+    width: Length,
+    size: f32,
+) -> Element<'a, Message> {
     Element::new(Title {
         value: value.split_whitespace().collect::<Vec<_>>().join(" "),
         color,
         width,
+        size,
     })
 }
 
 struct Title {
     value: String,
-    color: Color,
+    color: Option<Color>,
+    size: f32,
     width: Length,
 }
 
@@ -63,7 +74,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Title {
             content: self.value.as_str(),
             bounds: Size::INFINITE,
             font: renderer.default_font(),
-            size: Pixels(style::TEXT_SIZE as f32),
+            size: Pixels(self.size),
             line_height: Default::default(),
             align_x: Default::default(),
             align_y: iced::alignment::Vertical::Top,
@@ -97,9 +108,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Title {
                 defaults,
                 layout.bounds(),
                 state.shortened.as_ref().unwrap_or(state.full.raw()),
-                text_widget::Style {
-                    color: Some(self.color),
-                },
+                text_widget::Style { color: self.color },
                 &clip,
             );
         }
@@ -152,7 +161,8 @@ mod tests {
                 .ok_or("missing renderer")?;
         let mut title = Title {
             value: "按渠道和模型统计 Token usage and API costs per provider 👩🏽‍💻".into(),
-            color: Color::BLACK,
+            color: Some(Color::BLACK),
+            size: style::TEXT_SIZE as f32,
             width: iced::Fill,
         };
         let mut tree = Tree::new(&title as &dyn Widget<(), Theme, Renderer>);

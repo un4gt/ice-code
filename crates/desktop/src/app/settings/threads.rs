@@ -1,11 +1,8 @@
+use crate::app::style::select::select;
 use std::fmt;
 
 use iced::{Element, widget::column};
-use shadcn_iced::{
-    select::{Size, select},
-    separator::separator,
-    switch::switch,
-};
+use shadcn_iced::{separator::separator, switch::switch};
 use t3coder_core::{
     environment::{ThreadEnvironmentMode, ThreadModel},
     orchestration::{ModelSelection, TurnOptions},
@@ -138,8 +135,7 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
             "Choose where these defaults apply.",
             select(scope, |scope: Scope| Message::ThreadScope(scope.id))
                 .options(scopes)
-                .width(215)
-                .size(Size::Sm)
+                .wide()
         ),
         separator(),
         setting(
@@ -164,8 +160,7 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
             )
             .options(choices(model_default))
             .disabled(disabled)
-            .width(215)
-            .size(Size::Sm),
+            .wide(),
         ),
         separator(),
         setting(
@@ -196,8 +191,7 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
                 Choice::Override(WorkspaceMode(ThreadEnvironmentMode::Worktree)),
             ])
             .disabled(disabled)
-            .width(215)
-            .size(Size::Sm)
+            .wide()
         ),
     ];
     if !editing_project {
@@ -217,8 +211,7 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
             )
             .options(choices("Provider default"))
             .disabled(disabled)
-            .width(215)
-            .size(Size::Sm),
+            .wide(),
         ));
     }
     if let Some(model) = inherited
@@ -255,8 +248,7 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
                 ),
             )
             .disabled(disabled)
-            .size(Size::Sm)
-            .width(215),
+            .wide(),
         ));
         if let Some(entry) = catalog
             .models
@@ -283,8 +275,7 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
                     ),
                 )
                 .disabled(disabled)
-                .width(215)
-                .size(Size::Sm),
+                .wide(),
             ));
         }
     }

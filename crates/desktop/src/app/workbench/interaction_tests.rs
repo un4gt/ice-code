@@ -828,6 +828,48 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
 }
 
 #[tokio::test]
+async fn settings_selects_share_density_and_fit_the_available_width() -> Result<(), &'static str> {
+    use crate::app::style::{TEXT_SM, rem, select::select};
+    use iced::widget::{column, text};
+
+    let view = |disabled| -> Element<'static, &'static str> {
+        column![
+            text("Setting").size(TEXT_SM),
+            select(Some("Off"), |value| value)
+                .options(["Off", "Notifications with sound"])
+                .disabled(disabled),
+        ]
+        .into()
+    };
+    for width in [rem(8.0), rem(22.0)] {
+        let mut ui = Interface::new(Size::new(width, rem(20.0))).await?;
+        let (labels, _) = ui.prepare(view(false), None);
+        let title = labels.text_bounds("Setting").ok_or("title")?;
+        let value = labels.text_bounds("Off").ok_or("selected value")?;
+        assert!((value.height - title.height).abs() < 1.0);
+        assert!(value.x + value.width <= width);
+        for disabled in [true, false] {
+            for event in [
+                mouse::Event::CursorMoved {
+                    position: value.center(),
+                },
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                ui.prepare(view(disabled), Some((Event::Mouse(event), value.center())));
+            }
+            let labels = ui.prepare(view(disabled), None).0;
+            let item = labels.text_bounds("Notifications with sound");
+            assert_eq!(item.is_some(), !disabled);
+            if let Some(item) = item {
+                assert!(item.x >= 0.0 && item.x + item.width <= width + 1.0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn chat_settings_offer_queue_then_steer_below_composer()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::app::settings::{FollowUpBehavior, Message as SettingsMessage, Page};

@@ -1,3 +1,4 @@
+use crate::app::style::select::select;
 pub(super) mod claude;
 mod launch;
 mod models;
@@ -18,7 +19,6 @@ use shadcn_iced::{
     icon::lucide,
     input::input,
     primitive::Pressable,
-    select::{Size as SelectSize, select},
     separator::{separator, vertical_separator},
     switch::switch,
     tokens,
@@ -695,18 +695,14 @@ pub(super) fn scope(
             select(selected, |scope: Scope| message(Message::Project(
                 scope.project
             )))
-            .options(scopes)
-            .size(SelectSize::Sm)
-            .width(160),
+            .options(scopes),
             text("on").size(TEXT_SM).color(cs.muted),
             if editor.remote.is_some() || editor.use_remote {
                 Element::from(
                     select(Some(target), |scope: Scope| {
                         message(Message::Remote(scope.project.is_some()))
                     })
-                    .options(environments)
-                    .size(SelectSize::Sm)
-                    .width(170),
+                    .options(environments),
                 )
             } else {
                 scope_label(text(environment).size(TEXT_SM))

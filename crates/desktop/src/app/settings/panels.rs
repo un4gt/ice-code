@@ -1,14 +1,10 @@
+use crate::app::style::select::select;
 use iced::{
     Center, Element, Fill,
     widget::{column, container, row, text, text_editor},
 };
 use shadcn_iced::{
-    button::Size as ButtonSize,
-    icon::lucide,
-    input::input,
-    select::{Size as SelectSize, select},
-    separator::separator,
-    switch::switch,
+    button::Size as ButtonSize, icon::lucide, input::input, separator::separator, switch::switch,
 };
 use t3coder_core::environment::WritingStyleMode;
 
@@ -153,9 +149,8 @@ pub(super) fn source_control<'a>(
                     ]
                     .map(WritingStyle)
                 )
-                .width(180)
-                .disabled(backend.session.is_none())
-                .size(SelectSize::Sm),
+                .wide()
+                .disabled(backend.session.is_none()),
             ),
             (writing.mode == WritingStyleMode::Custom).then(|| {
                 if let Some(draft) = &settings.writing_draft {
@@ -381,9 +376,7 @@ fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
                     "Choose which releases Ice Code Desktop checks for.",
                     select(Some(updates.channel()), Message::UpdateChannel)
                         .options([Channel::Nightly, Channel::Stable])
-                        .disabled(!updates.can_change_channel())
-                        .width(145)
-                        .size(SelectSize::Sm),
+                        .disabled(!updates.can_change_channel()),
                 ),
                 separator(),
                 setting(

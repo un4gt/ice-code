@@ -1,3 +1,4 @@
+use crate::app::style::select::select;
 use std::{fmt, io};
 
 use iced::{
@@ -6,12 +7,7 @@ use iced::{
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
-    button::Size as ButtonSize,
-    dialog::dialog,
-    icon::lucide,
-    input::input,
-    select::{Size as SelectSize, select},
-    switch::switch,
+    button::Size as ButtonSize, dialog::dialog, icon::lucide, input::input, switch::switch,
 };
 use t3coder_core::{
     environment::{Appearance, BUILT_IN_THEMES, ThemeFile, ThemePreferences},
@@ -287,9 +283,7 @@ impl Editor {
                 select(Some(Mode(mode)), |Mode(mode)| message(Message::Appearance(
                     mode
                 )))
-                .options([Mode(Appearance::Light), Mode(Appearance::Dark)])
-                .width(110)
-                .size(SelectSize::Sm),
+                .options([Mode(Appearance::Light), Mode(Appearance::Dark)]),
                 Space::new().width(Fill),
                 switch(self.advanced)
                     .label("Advanced colors")

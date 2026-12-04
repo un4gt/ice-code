@@ -2,7 +2,7 @@ use std::{collections::HashMap, fmt, io, path::Path, sync::Arc};
 
 use iced::{
     Element, Fill, Task,
-    widget::{column, markdown, pick_list, text},
+    widget::{column, markdown, text},
 };
 use t3coder_server::local::visualization::{self, PREFIX};
 use uuid::Uuid;
@@ -151,9 +151,11 @@ impl Charts {
                     .collect();
                 let choice = options[index].clone();
                 let selector = (charts.len() > 1).then(|| {
-                    pick_list(options, Some(choice), move |c| {
+                    style::select::select(Some(choice), move |c: Choice| {
                         Message::SelectChart(reply, block, c.0)
                     })
+                    .options(options)
+                    .wide()
                     .text_size(size)
                 });
                 column![selector, charts[index].view(size, cs), open]

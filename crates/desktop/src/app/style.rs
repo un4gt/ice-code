@@ -14,6 +14,15 @@ use shadcn_iced::{
 };
 use t3coder_core::environment::{Appearance as EnvironmentAppearance, ThemePreferences};
 
+pub(super) mod ellipsized;
+pub(super) mod select;
+
+// Logical pixels. Iced applies the window DPI scale after layout.
+pub(super) const fn rem(value: f32) -> f32 {
+    12.8 * value
+}
+pub(super) const TEXT_SM: f32 = rem(0.875);
+
 pub(super) const TEXT_SIZE: u32 = 10;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

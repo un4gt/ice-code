@@ -1,3 +1,4 @@
+use crate::app::style::select::select;
 use std::{
     fs::File,
     io,
@@ -20,7 +21,6 @@ use shadcn_iced::{
         Labelled, Layer,
         layer::{Animation, auto_focus},
     },
-    select::{Size as SelectSize, select},
     separator::{separator, vertical_separator},
     switch::switch,
 };
@@ -53,13 +53,7 @@ pub(super) mod sharing;
 pub(super) mod threads;
 pub(super) mod typography;
 
-// T3 expresses Settings layout in rem. Keep the desktop density in logical
-// pixels so Iced can apply the window's display scale exactly once.
-const fn rem(value: f32) -> f32 {
-    12.8 * value
-}
-
-const TEXT_SM: f32 = rem(0.875);
+use super::style::{TEXT_SM, rem};
 const TEXT_XS: f32 = rem(0.75);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1245,7 +1239,7 @@ impl Settings {
                             "Thread notifications",
                             "System alerts when a thread finishes, fails, or needs your attention while Ice Code is open.",
                             select(Some(self.preferences.notification_mode),Message::NotificationMode)
-                                .options(super::notifications::Mode::ALL).size(SelectSize::Sm).width(200),
+                                .options(super::notifications::Mode::ALL),
                         ),separator(),setting(
                             "In-app notifications",
                             "Show a notification when an agent finishes a turn.",
@@ -1267,10 +1261,7 @@ impl Settings {
                                 "Project order",
                                 "Choose the order of workspaces in the sidebar.",
                                 select(Some(self.preferences.project_order), Message::ProjectOrder)
-                                    .options([ProjectOrder::RecentActivity, ProjectOrder::Name])
-                                    .size(SelectSize::Sm)
-                                    .width(146)
-                                    .align_item_with_trigger(false),
+                                    .options([ProjectOrder::RecentActivity, ProjectOrder::Name]),
                             ),
                             separator(),
                             setting(
@@ -1291,9 +1282,7 @@ impl Settings {
                                 "Time format",
                                 "Choose how timestamps appear in conversations.",
                                 select(Some(self.preferences.time_format), Message::TimeFormat)
-                                    .options([TimeFormat::TwelveHour, TimeFormat::TwentyFourHour])
-                                    .size(SelectSize::Sm)
-                                    .width(146),
+                                    .options([TimeFormat::TwelveHour, TimeFormat::TwentyFourHour]),
                             ),
                         ],
                     ))
@@ -1358,9 +1347,7 @@ impl Settings {
                                         ChatWidth::Comfortable,
                                         ChatWidth::Wide,
                                         ChatWidth::Full
-                                    ])
-                                    .size(SelectSize::Sm)
-                                    .width(146),
+                                    ]),
                             ),
                             separator(),
                             setting(
@@ -1393,8 +1380,7 @@ impl Settings {
                                 SendShortcut::ModEnterMultiline,
                                 SendShortcut::ModEnter,
                             ])
-                            .size(SelectSize::Sm)
-                            .width(if self.preferences.send_shortcut == SendShortcut::ModEnterMultiline { 229 } else { 160 })
+                            .wide()
                             .into()),
                         cs,
                     ),
@@ -1419,9 +1405,6 @@ impl Settings {
                             )),
                             select(Some(behavior), Message::FollowUpBehavior)
                                 .options([FollowUpBehavior::Queue, FollowUpBehavior::Steer])
-                                .align_item_with_trigger(false)
-                                .size(SelectSize::Sm)
-                                .width(160)
                         ].spacing(4).align_y(Center).into()),
                         cs,
                     ),
@@ -1502,9 +1485,7 @@ impl Settings {
                                 Message::TitleModel(option.slug)
                             })
                             .options(title_models)
-                            .size(SelectSize::Sm)
-                            .width(220)
-                            .align_item_with_trigger(false),
+                            .wide(),
                         ),
                     ));
                 }
@@ -1662,8 +1643,6 @@ fn card<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Container
 fn diff_layout_select(layout: DiffLayout) -> Element<'static, Message> {
     select(Some(layout), Message::DiffLayout)
         .options([DiffLayout::Unified, DiffLayout::Split])
-        .width(146)
-        .size(SelectSize::Sm)
         .into()
 }
 
@@ -1697,8 +1676,6 @@ fn background_profile_select(backend: &Backend) -> Element<'static, Message> {
         ]
         .map(ProfileOption),
     )
-    .width(146)
-    .size(SelectSize::Sm)
     .into()
 }
 

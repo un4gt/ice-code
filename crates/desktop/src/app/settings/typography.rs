@@ -1,12 +1,9 @@
+use crate::app::style::select::select;
 use std::fmt;
 
 use iced::{Element, Font, font, widget::column};
 use serde::{Deserialize, Serialize};
-use shadcn_iced::{
-    select::{Size, select},
-    separator::separator,
-    switch::switch,
-};
+use shadcn_iced::{separator::separator, switch::switch};
 
 use super::{Message, group, setting};
 
@@ -92,10 +89,7 @@ pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
             setting(
                 "Chat font",
                 "Conversation messages.",
-                select(Some(preferences.chat_font), Message::ChatFont)
-                    .options(TextFont::ALL)
-                    .width(136)
-                    .size(Size::Sm)
+                select(Some(preferences.chat_font), Message::ChatFont).options(TextFont::ALL)
             ),
             separator(),
             setting(
@@ -103,17 +97,13 @@ pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
                 "Size of text in conversation messages.",
                 select(Some(preferences.chat_size), Message::ChatFontSize)
                     .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
-                    .width(136)
-                    .size(Size::Sm)
+                    .compact()
             ),
             separator(),
             setting(
                 "Input font",
                 "The composer’s font family.",
-                select(Some(preferences.input_font), Message::InputFont)
-                    .options(TextFont::ALL)
-                    .width(136)
-                    .size(Size::Sm)
+                select(Some(preferences.input_font), Message::InputFont).options(TextFont::ALL)
             ),
             separator(),
             setting(
@@ -121,8 +111,7 @@ pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
                 "Size of text in the composer.",
                 select(Some(preferences.input_size), Message::InputFontSize)
                     .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
-                    .width(136)
-                    .size(Size::Sm)
+                    .compact()
             ),
             separator(),
             setting(

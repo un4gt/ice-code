@@ -1,3 +1,4 @@
+use crate::app::style::select::select;
 #[cfg(windows)]
 pub(in crate::app) mod wsl;
 use super::{Message as SettingsMessage, group, setting};
@@ -9,7 +10,7 @@ use iced::{
     Element, Task,
     widget::{checkbox, column, row, text, text_input},
 };
-use shadcn_iced::{button::Size, dialog::dialog, select::select};
+use shadcn_iced::{button::Size, dialog::dialog};
 use t3coder_server::sharing::SCOPES;
 
 #[derive(Clone, Debug)]
@@ -217,7 +218,6 @@ impl State {
                 format!("Reachable at http://{}/", sharing.address()),
                 select(Some(mode), |v| msg(Message::Network(v == "Local network")))
                     .options(["This machine", "Local network"])
-                    .width(160)
             ),
         ];
         if let Some(error) = sharing.restore_error() {
@@ -230,7 +230,7 @@ impl State {
             network = network.push(setting(
                 "WSL backend",
                 "Run the selected distribution alongside Windows. Projects stay on their current filesystem.",
-                select(Some(self.target.clone()), |target| msg(Message::Wsl(target))).options(targets).width(180),
+                select(Some(self.target.clone()), |target| msg(Message::Wsl(target))).options(targets).wide(),
             ));
             if let Some(error) = &self.wsl_error {
                 network = network.push(text(error).size(12));

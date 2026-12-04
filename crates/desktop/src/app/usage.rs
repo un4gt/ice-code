@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     dialog,
     icon::lucide,
-    menu::{self, menu},
+    menu,
     primitive::{Layer, layer::Animation, listbox},
     scroll_area::scroll_area,
 };
@@ -711,17 +711,24 @@ impl Usage {
             .iter()
             .find(|(value, _)| *value == current)
             .map_or("", |(_, label)| *label);
-        let options = items
-            .into_iter()
-            .fold(menu().min_width(110.0), |menu, (item, label)| {
-                menu.radio(label, item == current, message(item))
-            });
+        let mut options = listbox::Listbox::new(menu::highlight)
+            .width(style::rem(9.0))
+            .highlighted(items.iter().position(|(item, _)| *item == current))
+            .typeahead(true);
+        for (item, label) in items {
+            options = options
+                .item(
+                    controls::checked_row(controls::filter_label(label), item == current, None),
+                    Some(message(item)),
+                )
+                .text_value(label);
+        }
         dropdown(
             label.to_owned(),
             self.filter == Some(filter),
             Message::OpenFilter(filter),
             Message::DismissFilter(filter),
-            options,
+            menu::panel_with(options),
             true,
             cs,
         )
@@ -743,7 +750,7 @@ impl Usage {
     fn provider_menu(&self, cs: Colors) -> Element<'static, Message> {
         let hidden = &self.preferences.hidden_providers;
         let mut options = listbox::Listbox::new(menu::highlight)
-            .width(176)
+            .width(style::rem(11.0))
             .typeahead(true)
             .item(
                 controls::checked_row(

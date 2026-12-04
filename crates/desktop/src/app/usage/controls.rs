@@ -80,10 +80,12 @@ pub(super) fn dropdown<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let anchor = style::control_with(
         row![
-            text(label).size(13),
-            lucide::CHEVRON_DOWN.sized(14).color(cs.muted)
+            text(label).size(style::TEXT_SM),
+            lucide::CHEVRON_DOWN
+                .sized(style::rem(0.875))
+                .color(cs.muted)
         ]
-        .spacing(5)
+        .spacing(style::rem(0.375))
         .align_y(Center),
         ButtonStyle::Plain,
     )
@@ -112,17 +114,20 @@ pub(super) fn checked_row<'a, M: 'a>(
     checked: bool,
     trailing: Option<Element<'a, M>>,
 ) -> listbox::ItemRow<'a, M> {
-    let check = container(checked.then(|| lucide::CHECK.sized(16))).center(16);
+    let check =
+        container(checked.then(|| lucide::CHECK.sized(style::rem(1.0)))).center(style::rem(1.0));
     listbox::row(
         row![check, content.into()].spacing(8).align_y(Center),
         trailing,
     )
     .spacing(12.0)
-    .padding([4, 8])
+    .padding([style::rem(0.25), style::rem(0.5)])
 }
 
 pub(super) fn filter_label(label: impl iced::widget::text::IntoFragment<'static>) -> Text<'static> {
-    text(label).size(14).line_height(Pixels(20.0))
+    text(label)
+        .size(style::TEXT_SM)
+        .line_height(Pixels(style::rem(1.25)))
 }
 
 pub(super) fn environment_menu<M: Clone + 'static>(
@@ -133,7 +138,7 @@ pub(super) fn environment_menu<M: Clone + 'static>(
     cs: Colors,
 ) -> listbox::Listbox<'static, M> {
     let options = listbox::Listbox::new(menu::highlight)
-        .width(if status.is_some() { 224.0 } else { 176.0 })
+        .width(style::rem(if status.is_some() { 14.0 } else { 11.0 }))
         .typeahead(true)
         .item(
             checked_row(
