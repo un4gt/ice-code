@@ -3067,6 +3067,7 @@ dependencies = [
  "ice-provider-antigravity",
  "ice-provider-claude",
  "ice-provider-opencode",
+ "ice-provider-pi",
  "if-addrs",
  "image",
  "jsonschema",
@@ -3254,6 +3255,26 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ice-provider-pi"
+version = "0.1.0"
+dependencies = [
+ "actix-web",
+ "base64 0.22.1",
+ "futures-util",
+ "ice",
+ "ice-provider",
+ "image",
+ "rustix 1.1.6",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "uuid",
  "windows-sys 0.61.2",
 ]

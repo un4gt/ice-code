@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
-use super::super::FileInput;
+use ice_provider::FileInput;
 
 const IMAGE_BYTES: usize = 6 * 1024 * 1024;
 

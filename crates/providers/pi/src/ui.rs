@@ -7,7 +7,7 @@ use std::{
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::super::{ProviderEvent, RequestId, Turn};
+use ice_provider::{ProviderEvent, RequestId, Turn};
 
 const QUESTION_ID: &str = "answer";
 const HOST_TIMEOUT: Duration = Duration::from_secs(300);

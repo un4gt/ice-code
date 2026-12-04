@@ -16,7 +16,7 @@ use tokio::{
 };
 
 #[cfg(windows)]
-use super::super::process_tree::ProcessTree;
+use ice_provider::process_tree::ProcessTree;
 
 pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: usize = 16 * 1024 * 1024;

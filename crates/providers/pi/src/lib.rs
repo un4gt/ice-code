@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use super::{
+use ice_provider::{
     FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
 };
 
@@ -28,9 +28,9 @@ mod tests;
 mod turn;
 mod ui;
 
-pub(crate) use launch::Config;
+pub use launch::Config;
 
-pub(crate) fn session_directory(userdata: &Path, instance_id: &str) -> PathBuf {
+pub fn session_directory(userdata: &Path, instance_id: &str) -> PathBuf {
     userdata
         .join("providers")
         .join("pi")
@@ -42,7 +42,7 @@ use rpc::{Rpc, invalid, timed_out};
 use session::{Session, State, absolute_dir, ensure_cwd};
 use turn::{Progress, Run};
 
-pub(crate) struct Pi {
+pub struct Pi {
     config: Config,
     skills: Option<Vec<ice::provider::inventory::Skill>>,
     rpc: Rpc,
@@ -58,7 +58,7 @@ pub(crate) struct Pi {
 }
 
 impl Pi {
-    pub(crate) async fn connect(
+    pub async fn connect(
         config: &Config,
         cwd: &Path,
         userdata: &Path,
@@ -71,11 +71,11 @@ impl Pi {
         let canonical_sessions = fs::canonicalize(&session_dir)?;
         let extension_dir = tempfile::tempdir()?;
         let extension = extension_dir.path().join("ice-service-tier.js");
-        fs::write(&extension, include_bytes!("pi/service-tier.js"))?;
+        fs::write(&extension, include_bytes!("service-tier.js"))?;
         let mut launch = config.clone();
         if !config.mcp_servers.is_empty() {
             let path = extension_dir.path().join("ice-mcp.mjs");
-            fs::write(&path, include_str!("pi/mcp.mjs"))?;
+            fs::write(&path, include_str!("mcp.mjs"))?;
             fs::write(
                 extension_dir.path().join("servers.json"),
                 serde_json::to_vec(&config.mcp_servers)?,
@@ -165,7 +165,7 @@ impl Pi {
         Ok(prompt)
     }
 
-    pub(crate) async fn inventory(
+    pub async fn inventory(
         config: &Config,
         cwd: &Path,
     ) -> io::Result<ice::provider::inventory::Inventory> {
@@ -226,10 +226,10 @@ impl Pi {
         Ok(inventory)
     }
 
-    pub(crate) async fn probe(
+    pub async fn probe(
         config: &Config,
         cwd: &Path,
-        runtime: &mut super::registry::ProviderRuntime,
+        runtime: &mut ice::provider::ProviderRuntime,
     ) -> io::Result<Vec<ProviderModel>> {
         let cwd = absolute_dir(cwd)?;
         let mut rpc = config.start(&cwd, None, Some(runtime)).await?;
@@ -244,7 +244,7 @@ impl Pi {
         Ok(models)
     }
 
-    pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
+    pub async fn shutdown(&mut self) -> io::Result<()> {
         self.rpc.shutdown().await
     }
 

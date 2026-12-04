@@ -221,3 +221,267 @@ async fn daemon_wake_opens_a_continuation_for_approval() -> io::Result<()> {
     service.shutdown().await;
     result.map_err(io::Error::other)?
 }
+
+const PI_IMAGE_MODEL: &str = "group%2Fregion/beta";
+
+struct PiFixture {
+    directory: tempfile::TempDir,
+    binary_path: std::path::PathBuf,
+    env: std::collections::BTreeMap<String, String>,
+}
+
+impl PiFixture {
+    fn new() -> io::Result<Self> {
+        let directory = tempfile::Builder::new().prefix("ice Pi 中文 ").tempdir()?;
+        let root = directory.path();
+        let source = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/pi/src/fixture.js"),
+        )?;
+        #[cfg(windows)]
+        let binary_path = {
+            let script =
+                root.join("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+            let parent = script
+                .parent()
+                .ok_or_else(|| io::Error::other("Expected a fixture parent directory"))?;
+            fs::create_dir_all(parent)?;
+            fs::write(script, source)?;
+            let shim = root.join("pi.cmd");
+            fs::write(
+                &shim,
+                br#"@ECHO off
+SET "dp0=%~dp0"
+"node" "%dp0%\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js" %*
+"#,
+            )?;
+            shim
+        };
+        #[cfg(unix)]
+        let binary_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = root.join("pi");
+            fs::write(&script, source)?;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+            script
+        };
+        let env = [(
+            "ICE_PI_FIXTURE_LOG".into(),
+            root.join("wire.jsonl").to_string_lossy().into_owned(),
+        )]
+        .into();
+        Ok(Self {
+            directory,
+            binary_path,
+            env,
+        })
+    }
+
+    fn root(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn wire(&self) -> io::Result<Vec<serde_json::Value>> {
+        fs::read_to_string(self.root().join("wire.jsonl"))?
+            .lines()
+            .map(|line| Ok(serde_json::from_str(line)?))
+            .collect()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a local Pi installation with configured models"]
+async fn installed_pi_catalog() -> io::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    let mut runtime = Default::default();
+    let config = crate::provider::registry::ProviderInstanceConfig::builtin(
+        ice::provider::ProviderDriver::Pi,
+    );
+    let providers = crate::provider::native::NativeProviders::default();
+    let models = providers
+        .probe(&config, cwd.path(), cwd.path(), "pi", &mut runtime)
+        .await?;
+    let version = runtime
+        .version
+        .ok_or_else(|| io::Error::other("Missing installed Pi version"))?;
+    assert!(models.len() > 1 && models[0].is_default);
+    if let Some(path) = std::env::var_os("ICE_TEST_PI_MODELS") {
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        let providers = config["providers"]
+            .as_object()
+            .ok_or_else(|| io::Error::other("Invalid Pi models.json"))?;
+        let mut count = 0;
+        for (provider, config) in providers {
+            for model in config["models"].as_array().into_iter().flatten() {
+                let id = model["id"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("Missing model ID"))?;
+                let slug = format!("{}/{id}", provider.replace('%', "%25").replace('/', "%2F"));
+                assert!(
+                    models.iter().any(|model| model.slug == slug),
+                    "Configured model missing from RPC catalog"
+                );
+                count += 1;
+            }
+        }
+        eprintln!("Matched {count} configured model entries");
+    }
+    eprintln!(
+        "Installed Pi {version}: {} discovered models + Pi default",
+        models.len() - 1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_pi_launch_settings_reach_the_rpc_process() -> io::Result<()> {
+    use crate::provider::{native::NativeProviders, registry};
+    use ice::provider::{
+        ProviderDriver,
+        instance::{Settings, Variable},
+    };
+    let fixture = PiFixture::new()?;
+    let file = ConfigFile::new(fixture.root().join("config.toml"));
+    let log = fixture
+        .root()
+        .join("wire.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    registry::update_instance(
+        &file,
+        "pi",
+        registry::InstanceEdit {
+            driver: ProviderDriver::Pi,
+            display_name: "Pi".into(),
+            command: fixture.binary_path.to_string_lossy().into_owned(),
+            enabled: true,
+            create: false,
+            custom_models: None,
+            instance_settings: Some(Settings {
+                launch_args: "--no-tools --model 'fixture model'".into(),
+                environment: vec![Variable {
+                    name: "ICE_PI_FIXTURE_LOG".into(),
+                    value: log,
+                    sensitive: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        },
+    )?;
+    let config = &registry::instances(&file)?["pi"];
+    assert!(config.instance_settings().environment[0].value_redacted);
+    let providers = NativeProviders::default();
+    assert!(
+        !providers
+            .probe(
+                config,
+                fixture.root(),
+                fixture.root(),
+                "pi",
+                &mut Default::default()
+            )
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        fixture.wire()?[0]["args"]
+            .as_array()
+            .and_then(|args| args.get(..3)),
+        Some(
+            &[
+                json!("--no-tools"),
+                json!("--model"),
+                json!("fixture model")
+            ][..]
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_instances_during_a_slow_probe_discards_only_the_stale_result() -> io::Result<()>
+{
+    let slow = PiFixture::new()?;
+    let other = PiFixture::new()?;
+    let gate = slow.root().join("release");
+    let mut env = slow.env.clone();
+    env.insert(
+        "ICE_PI_FIXTURE_GATE".into(),
+        gate.to_string_lossy().into_owned(),
+    );
+    let config = ConfigFile::new(slow.root().join("config.toml"));
+    config.update_section("providers", json!({
+        "pi":{"driver":"pi", "enabled":false, "binary_path":slow.binary_path, "env":env},
+        "other":{"driver":"pi", "enabled":false, "binary_path":other.binary_path, "env":other.env}
+    }), |_| Ok(()))?;
+    let service = Orchestration::open_with_config(slow.root(), config)?;
+    let enabling = {
+        let service = service.clone();
+        tokio::spawn(async move { service.set_provider_enabled("pi", true).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !slow
+            .wire()
+            .is_ok_and(|wire| wire.iter().any(|f| f["type"] == "get_state"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Pi timed out waiting for fixture probe",
+        )
+    })?;
+    service.set_provider_enabled("other", true).await?;
+    assert!(service.catalog.borrow()["other"].available);
+    service.set_provider_enabled("pi", false).await?;
+    fs::write(gate, [])?;
+    enabling.await.map_err(io::Error::other)??;
+    let catalog = service.catalog.borrow();
+    assert!(!catalog["pi"].enabled && !catalog["pi"].available);
+    assert!(catalog["other"].enabled && catalog["other"].available);
+    assert_eq!(
+        other
+            .wire()?
+            .iter()
+            .filter(|f| f["type"] == "launch")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_override_probes_pi_and_only_enables_the_selected_project() -> io::Result<()> {
+    let fixture = PiFixture::new()?;
+    let config = ConfigFile::new(fixture.root().join("config.toml"));
+    config.update_section("providers", json!({
+        "codex":{"driver":"codex","enabled":false}, "claude":{"driver":"claude","enabled":false},
+        "pi":{"driver":"pi", "enabled":false, "binary_path":fixture.binary_path, "env":fixture.env}
+    }), |_| Ok(()))?;
+    let service = Orchestration::open_with_config(fixture.root(), config)?;
+    service.edit(|workspace| {
+        for id in ["a", "b"] {
+            workspace.add_project(id.into(), fixture.root().join(id), id.into(), None)?;
+        }
+        Ok(())
+    })?;
+    service
+        .set_project_provider(&["a".into()], "pi", Some(true))
+        .await?;
+    let model = ModelSelection {
+        instance_id: "pi".into(),
+        model: PI_IMAGE_MODEL.into(),
+    };
+    service.validate_model(&model, Some("a"))?;
+    assert!(service.validate_model(&model, Some("b")).is_err());
+    assert!(service.catalog.borrow()["pi"].runtime.version.is_some());
+    service
+        .set_project_provider(&["a".into()], "pi", None)
+        .await?;
+    assert!(service.validate_model(&model, Some("a")).is_err());
+    assert!(service.catalog.borrow()["pi"].project_enabled.is_empty());
+    Ok(())
+}

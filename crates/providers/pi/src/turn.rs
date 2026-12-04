@@ -7,13 +7,13 @@ use std::{
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::super::{ProviderEvent, Turn, TurnStatus};
 use super::{
     events::{Transcript, failure},
     rpc::{COMMAND_TIMEOUT, Reply, Rpc, invalid, timed_out},
     session::State,
     ui::{self, Dialogs},
 };
+use ice_provider::{ProviderEvent, Turn, TurnStatus};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_RECHECK: Duration = Duration::from_millis(100);

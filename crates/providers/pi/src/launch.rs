@@ -4,23 +4,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice::provider::ProviderRuntime;
+use ice_provider::{command, discovery};
 use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 
 use super::rpc::Rpc;
-use crate::provider::{command, discovery, registry::ProviderRuntime};
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
-pub(crate) struct Config {
+pub struct Config {
     #[serde(skip)]
-    pub(crate) mcp_servers: BTreeMap<String, serde_json::Value>,
+    pub mcp_servers: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
-    pub(crate) settings: ice::provider::instance::Settings,
-    pub(crate) binary_path: PathBuf,
-    pub(crate) launch_args: Vec<String>,
-    pub(crate) env: BTreeMap<String, String>,
-    pub(crate) agent_dir: Option<PathBuf>,
+    pub settings: ice::provider::instance::Settings,
+    pub binary_path: PathBuf,
+    pub launch_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub agent_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
