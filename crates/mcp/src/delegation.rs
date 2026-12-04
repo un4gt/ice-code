@@ -1,13 +1,13 @@
-use serde::Deserialize;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use t3coder_core::{
+use ice::{
     orchestration::{ModelSelection, PermissionMode, ProviderModel, TurnOptions},
     provider::{
         AuthStatus, ModelConfig, ProviderCatalog, ProviderCatalogs, ProviderDriver,
         catalog_model_config,
     },
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Error, Result};
 

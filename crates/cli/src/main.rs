@@ -72,7 +72,7 @@ fn main() -> ExitCode {
         Some(Commands::Desktop(args)) => args.run(),
         Some(Commands::App(args)) => args.run(),
         Some(Commands::Update) => {
-            t3coder_core::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+            ice::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
         }
         Some(_) => {
             let name = subcommand.expect("parsed subcommand");

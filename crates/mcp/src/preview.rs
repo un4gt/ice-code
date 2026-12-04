@@ -26,7 +26,7 @@ fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::invalid(format!("{key} is required")))
 }
 fn now() -> String {
-    t3coder_core::orchestration::timestamp()
+    ice::orchestration::timestamp()
 }
 
 // Chrome's protocol interleaves asynchronous events with request replies. The
