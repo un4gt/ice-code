@@ -3,6 +3,10 @@ use std::{
     path::Path,
 };
 
+use ice_code_server::local::{
+    Session,
+    diff::{self, TurnFile},
+};
 use iced::{
     Element, Fill, Padding, Task, clipboard,
     widget::{Container, Space, Stack, column, container, image, markdown, row, scrollable, text},
@@ -16,10 +20,6 @@ use shadcn_iced::{
 };
 use t3coder_core::orchestration::{
     ActivityStatus, AssistantMessage, Attachment, Thread, TimelineEntry,
-};
-use t3coder_server::local::{
-    Session,
-    diff::{self, TurnFile},
 };
 use uuid::Uuid;
 
@@ -253,14 +253,14 @@ impl Transcript {
             Task::none()
         };
         let published = userdata.map(|root| {
-            t3coder_server::local::visualization::published_directory(root, &thread.id)
+            ice_code_server::local::visualization::published_directory(root, &thread.id)
         });
         let charts = Task::batch(
             self.replies
                 .values()
                 .flat_map(|reply| reply.paths())
                 .filter_map(|path| {
-                    let root = if t3coder_server::local::visualization::published_name(path) {
+                    let root = if ice_code_server::local::visualization::published_name(path) {
                         published.as_deref()
                     } else {
                         directory

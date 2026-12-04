@@ -1,9 +1,9 @@
 use std::{fmt::Display, sync::Arc, time::Duration};
 
-use reqwest::{Client, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use t3coder_core::http::{Client, Options, Response, StatusCode};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::{io::AsyncWriteExt, sync::watch};
 
@@ -11,6 +11,7 @@ mod install;
 pub(super) use install::{install, startup_error};
 
 pub(super) const VERSION: &str = env!("CARGO_PKG_VERSION");
+const USER_AGENT: &str = concat!("ice-desktop/", env!("CARGO_PKG_VERSION"));
 const REPOSITORY: Option<&str> = option_env!("ICE_RELEASE_REPOSITORY");
 const MAX_EXECUTABLE_SIZE: u64 = 1024 * 1024 * 1024;
 
@@ -155,18 +156,21 @@ fn error(e: impl Display) -> String {
 }
 
 fn client() -> Result<Client, String> {
-    Client::builder()
-        .https_only(true)
-        .user_agent(concat!("ice-desktop/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(45))
-        .build()
-        .map_err(error)
+    Client::new(Options {
+        https_only: true,
+        use_env_proxy: true,
+        follow_redirects: true,
+        connect_timeout: Some(Duration::from_secs(10)),
+        read_timeout: Some(Duration::from_secs(45)),
+        ..Options::default()
+    })
+    .map_err(error)
 }
 
 async fn metadata(client: &Client, url: &str) -> Result<Option<Vec<u8>>, String> {
     let response = client
         .get(url)
+        .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(30))
         .send()
@@ -242,6 +246,7 @@ pub(super) async fn download(
 ) -> Result<Download, String> {
     let response = client()?
         .get(&release.url)
+        .header("User-Agent", USER_AGENT)
         .timeout(Duration::from_secs(15 * 60))
         .send()
         .await
@@ -253,7 +258,7 @@ pub(super) async fn download(
 
 async fn receive(
     release: Release,
-    mut response: reqwest::Response,
+    mut response: Response,
     progress: watch::Sender<u8>,
 ) -> Result<Download, String> {
     if response

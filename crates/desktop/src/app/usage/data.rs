@@ -3,14 +3,14 @@ use std::{
     sync::Arc,
 };
 
+use ice_code_server::usage::{PriceOverride, PriceTable, Record, Snapshot};
 use iced::{Color, color};
-use t3coder_server::usage::{PriceOverride, PriceTable, Record, Snapshot};
 use time::{Duration, OffsetDateTime, Time};
 use uuid::Uuid;
 
 use super::{Metric, Period, style::Colors};
 
-pub(super) use t3coder_server::usage::{Provider, Totals};
+pub(super) use ice_code_server::usage::{Provider, Totals};
 
 pub(in crate::app) type Environment = Uuid;
 pub(super) type Environments = BTreeMap<Environment, String>;

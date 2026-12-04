@@ -3,12 +3,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice_code_server::local::{
+    MAX_ATTACHMENTS, MessageTarget, OutgoingMessage, ProviderCatalogs, Session,
+};
 use iced::{Task, widget::text_editor};
 use t3coder_core::orchestration::{ModelSelection, Run, Thread, Workspace, timestamp};
 use t3coder_core::provider::DispatchMode;
-use t3coder_server::local::{
-    MAX_ATTACHMENTS, MessageTarget, OutgoingMessage, ProviderCatalogs, Session,
-};
 use uuid::Uuid;
 
 use crate::app::{backend, settings::FollowUpBehavior, windows::Shortcut};
@@ -479,15 +479,21 @@ impl Composer {
                         .map(Message::Question),
                 );
             }
-            Message::Attach => return self.attach(context.and_then(|context| context.directory)),
+            Message::Attach => {
+                return self.attach(
+                    context
+                        .filter(|c| matches!(c.service, Service::Local(_)))
+                        .and_then(|context| context.directory),
+                );
+            }
             #[cfg(windows)]
             Message::PasteFiles(source) => {
                 let Some(target) = self.active.clone() else {
                     return Action::None;
                 };
                 let draft = self.drafts.entry(target.clone()).or_default();
-                if !context.is_some_and(|c| matches!(c.service, Service::Local(_))) {
-                    draft.error = Some("Pasting attachments requires a local connection.".into());
+                if context.is_none() {
+                    draft.error = Some("Connect to an environment to paste attachments.".into());
                 } else if draft.files.len() >= MAX_ATTACHMENTS {
                     draft.error = Some(format!(
                         "Select up to {MAX_ATTACHMENTS} attachments per message"
@@ -859,7 +865,17 @@ impl Composer {
                 );
                 Task::future(async move {
                     remote
-                        .send(request, selection, message, dispatch, fresh_context)
+                        .send(
+                            request,
+                            selection,
+                            message,
+                            dispatch,
+                            fresh_context,
+                            &files
+                                .iter()
+                                .map(|file| file.path().to_owned())
+                                .collect::<Vec<_>>(),
+                        )
                         .await
                         .map_err(|e| e.to_string())
                 })

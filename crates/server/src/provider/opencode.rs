@@ -9,9 +9,9 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use t3coder_core::http::Method;
 use t3coder_core::orchestration::{InteractionMode, PermissionMode};
 use tokio::time::timeout;
 use url::Url;

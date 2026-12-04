@@ -71,6 +71,13 @@ fn provider(catalog: &ProviderCatalog) -> Value {
         "showInteractionModeToggle": false,
         "supportsTextGeneration": false,
     });
+    if catalog.driver == crate::local::ProviderDriver::Antigravity {
+        provider["auth"]["fromEnvironment"] = json!(catalog.runtime.environment_auth);
+        provider["installBytes"] = json!(catalog.runtime.install_bytes);
+        provider["managedRuntime"] = json!(catalog.runtime.managed_runtime);
+        provider["runtimeMissing"] = json!(catalog.runtime.runtime_missing);
+        provider["usageStatus"] = json!(catalog.runtime.usage_status);
+    }
     if let Some(label) = &catalog.runtime.auth_label {
         provider["auth"]["label"] = json!(label);
     }
@@ -227,6 +234,7 @@ pub(super) fn thread_projection(thread: &Thread, catalogs: &ProviderCatalogs) ->
             "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id, "userMessageId": run.message_id,
             "rootNodeId": null, "activeAttemptId": null, "status": if queue_position.is_some() {json!("queued")} else {json!(run.status)},
             "queuePosition":queue_position, "queueHeld":thread.metadata.queue_held,
+            "icePendingQuestions":run.questions, "icePendingApprovals":run.approvals,
             "requestedAt": run.requested_at, "startedAt": run.started_at,
             "completedAt": run.completed_at, "checkpointId": null, "contextHandoffId": null,
         }));
@@ -325,7 +333,7 @@ pub(super) fn thread_projection(thread: &Thread, catalogs: &ProviderCatalogs) ->
     }
     json!({
         "thread": thread_header(thread, catalogs),
-        "runs": runs, "messages": messages, "turnItems": turns, "visibleTurnItems": visible,
+        "iceSubagents":thread.subagents, "runs": runs, "messages": messages, "turnItems": turns, "visibleTurnItems": visible,
         "attempts": [], "nodes": [], "subagents": [], "providerSessions": [],
         "providerThreads": [], "providerTurns": [], "runtimeRequests": [], "plans": [],
         "checkpointScopes": [], "checkpoints": [], "contextHandoffs": [], "contextTransfers": [],
@@ -444,6 +452,16 @@ mod tests {
         assert_eq!(request["kind"], "user_input");
         assert_eq!(request["id"], json!(question));
         assert!(request.get("questions").is_none());
+        assert!(
+            !thread_shell(thread, &Default::default())
+                .to_string()
+                .contains("Private text")
+        );
+        let projection = thread_projection(thread, &Default::default());
+        assert_eq!(
+            projection["runs"][0]["icePendingQuestions"][0]["questions"][0]["question"],
+            "Private text"
+        );
         thread.runs[0].status = RunStatus::Failed;
         thread.runs[0].usage_limit_reached = true;
         let header = thread_shell(thread, &Default::default());

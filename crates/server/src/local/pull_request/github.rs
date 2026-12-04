@@ -1,8 +1,8 @@
 use std::{env, time::Duration};
 
-use octocrab::{FromResponse, Octocrab};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
+use t3coder_core::http::{Client, Method, Options, header};
 use url::form_urlencoded;
 
 use super::{
@@ -21,7 +21,11 @@ const MAX_PAGES: u32 = 5;
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 128 * 1024;
 
-pub(crate) struct Github(Octocrab);
+pub(crate) struct Github {
+    client: Client,
+    base: String,
+    authorization: Option<String>,
+}
 
 impl Github {
     pub(crate) fn new() -> Result<Self, Error> {
@@ -40,22 +44,14 @@ impl Github {
         {
             return Err(Error::Credentials);
         }
-        let builder = Octocrab::builder()
-            .base_uri(base)
-            .map_err(|_| Error::Connection)?
-            .add_header(
-                "accept".parse().expect("valid header name"),
-                "application/vnd.github+json".to_owned(),
-            )
-            .add_header(
-                "x-github-api-version".parse().expect("valid header name"),
-                API_VERSION.to_owned(),
-            );
-        let client = match token.filter(|value| !value.is_empty()) {
-            Some(token) => builder.personal_token(token).build(),
-            None => builder.build(),
-        };
-        client.map(Self).map_err(|_| Error::Credentials)
+        let client = Client::new(Options::default()).map_err(|_| Error::Connection)?;
+        Ok(Self {
+            client,
+            base: base.to_owned(),
+            authorization: token
+                .filter(|token| !token.is_empty())
+                .map(|token| format!("Bearer {token}")),
+        })
     }
 
     pub(super) async fn candidates(
@@ -299,15 +295,30 @@ impl Github {
         body: Option<&Value>,
     ) -> Result<(T, bool), Error> {
         tokio::time::timeout(TIMEOUT, async {
-            let response = match method {
-                "GET" => self.0._get(route).await,
-                "POST" => self.0._post(route, body).await,
-                "PATCH" => self.0._patch(route, body).await,
-                "PUT" => self.0._put(route, body).await,
-                "DELETE" => self.0._delete(route, body).await,
+            let method = match method {
+                "GET" => Method::GET,
+                "POST" => Method::POST,
+                "PATCH" => Method::PATCH,
+                "PUT" => Method::PUT,
+                "DELETE" => Method::DELETE,
                 _ => return Err(Error::InvalidResponse),
+            };
+            let mut request = self
+                .client
+                .request(method, format!("{}{route}", self.base))
+                .header(
+                    header::USER_AGENT,
+                    concat!("ice-code-server/", env!("CARGO_PKG_VERSION")),
+                )
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .header("x-github-api-version", API_VERSION);
+            if let Some(token) = &self.authorization {
+                request = request.header(header::AUTHORIZATION, token);
             }
-            .map_err(|_| Error::Connection)?;
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            let mut response = request.send().await.map_err(|_| Error::Connection)?;
             let code = response.status().as_u16();
             let headers = response.headers();
             let number = |name: &str| {
@@ -350,9 +361,16 @@ impl Github {
             let value = if code == 204 || number("content-length") == Some(0) {
                 serde_json::from_value(Value::Null).map_err(|_| Error::InvalidResponse)?
             } else {
-                T::from_response(response)
-                    .await
-                    .map_err(|_| Error::InvalidResponse)?
+                let mut bytes = Vec::new();
+                while let Some(chunk) =
+                    response.chunk().await.map_err(|_| Error::InvalidResponse)?
+                {
+                    if chunk.len() > MAX_RESPONSE_BYTES as usize - bytes.len() {
+                        return Err(Error::Limit);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?
             };
             Ok((value, more))
         })

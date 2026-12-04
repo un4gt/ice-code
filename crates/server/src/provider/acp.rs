@@ -19,6 +19,7 @@ use super::{
 };
 
 mod connection;
+mod question;
 mod session;
 mod updates;
 
@@ -41,6 +42,8 @@ const MAX_PERMISSIONS: usize = connection::QUEUE_SIZE / 2;
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Config {
+    #[serde(skip)]
+    pub(crate) antigravity: Option<std::sync::Arc<super::antigravity::Launch>>,
     pub(crate) command: Option<String>,
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
@@ -60,20 +63,68 @@ pub(crate) struct Acp {
     auth_methods: Vec<AuthMethod>,
     auth_method_id: Option<String>,
     auth_attempted: bool,
+    mcp_started: Option<std::time::SystemTime>,
     default_model: Option<String>,
     session: Option<Session>,
     active: Option<ActiveTurn>,
+    idle_updates: Option<(Turn, Updates)>,
+    wake_frame: Option<Message>,
+    completed_tools: VecDeque<String>,
+    background: std::collections::HashMap<String, (Turn, updates::Tool)>,
     events: VecDeque<ProviderEvent>,
+    antigravity: Option<std::sync::Arc<super::antigravity::Launch>>,
     control_in_flight: bool,
     inventory: Option<t3coder_core::provider::inventory::Inventory>,
 }
 
 struct ActiveTurn {
-    request_id: RequestId,
+    request_id: Option<RequestId>,
     turn: Turn,
+    plan_calls: std::collections::HashSet<String>,
+    mode: PermissionMode,
+    baseline: Option<super::antigravity::outcome::Baseline>,
     updates: Updates,
     permissions: Vec<Permission>,
     cancel_deadline: Option<Instant>,
+    settled_activity: Option<Instant>,
+    reply_ended: bool,
+}
+
+impl ActiveTurn {
+    fn awaiting_work(&self) -> bool {
+        !self.permissions.is_empty()
+            || self
+                .updates
+                .tools
+                .values()
+                .any(|tool| tool.pending_command() || tool.pending_schedule())
+    }
+
+    fn settle_deadline(&self) -> Option<Instant> {
+        let last = self.settled_activity?;
+        if !self.permissions.is_empty()
+            || self
+                .updates
+                .tools
+                .values()
+                .any(updates::Tool::pending_schedule)
+        {
+            return None;
+        }
+        let silence = if self
+            .updates
+            .tools
+            .values()
+            .any(updates::Tool::pending_command)
+        {
+            Duration::from_secs(30 * 60)
+        } else if self.reply_ended {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(120)
+        };
+        Some(last + silence)
+    }
 }
 
 struct Permission {
@@ -81,12 +132,14 @@ struct Permission {
     remote_id: RequestId,
     allow: Option<String>,
     reject: Option<String>,
+    question: Option<question::Question>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PermissionOption {
     option_id: String,
+    name: Option<String>,
     kind: String,
 }
 
@@ -111,6 +164,10 @@ impl Acp {
     ) -> io::Result<Self> {
         let cwd = std::path::absolute(cwd)?;
         cwd_text(&cwd)?;
+        let mcp_started = config
+            .antigravity
+            .as_ref()
+            .map(|_| std::time::SystemTime::now());
         let connection = Connection::spawn(config, &cwd).await?;
         let mut acp = Self {
             connection,
@@ -120,10 +177,16 @@ impl Acp {
             auth_methods: Vec::new(),
             auth_method_id: config.auth_method_id.clone(),
             auth_attempted: false,
+            mcp_started,
             default_model: config.default_model.clone(),
             session: None,
             active: None,
+            idle_updates: None,
+            wake_frame: None,
+            completed_tools: VecDeque::new(),
+            background: Default::default(),
             events: VecDeque::new(),
+            antigravity: config.antigravity.clone(),
             control_in_flight: false,
             inventory: None,
         };
@@ -172,6 +235,7 @@ impl Acp {
             .open_thread(ThreadRequest::New { cwd, model: None })
             .await
         {
+            Ok(_) if acp.antigravity.is_some() => acp.antigravity_models().await,
             Ok(_) => acp
                 .session
                 .as_ref()
@@ -182,6 +246,47 @@ impl Acp {
         let shutdown = acp.shutdown().await;
         let models = models?;
         shutdown?;
+        Ok(models)
+    }
+
+    async fn antigravity_models(&mut self) -> io::Result<Vec<ProviderModel>> {
+        let mut models = self
+            .session
+            .as_ref()
+            .ok_or_else(|| invalid("session is unavailable"))?
+            .options
+            .catalog();
+        let Some(default) = models
+            .iter()
+            .find(|m| m.is_default && !m.reasoning_efforts.is_empty())
+            .map(|m| m.slug.clone())
+        else {
+            return Ok(models);
+        };
+        for model in models.iter_mut().filter(|m| !m.is_default) {
+            match self.configure(&model.slug, Options::model_change).await {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if let Some(selected) = self.session.as_ref().and_then(|s| {
+                s.options
+                    .catalog()
+                    .into_iter()
+                    .find(|m| m.slug == model.slug)
+            }) {
+                model.reasoning_efforts = selected.reasoning_efforts;
+                model.default_reasoning_effort = selected.default_reasoning_effort;
+            }
+        }
+        self.configure(&default, Options::model_change).await?;
         Ok(models)
     }
 
@@ -197,16 +302,29 @@ impl Acp {
         closed.and(reaped)
     }
 
+    pub(crate) async fn logout(&mut self) -> io::Result<()> {
+        if !self.capabilities.can_logout() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update Antigravity to a version supporting sign-out",
+            ));
+        }
+        self.request("logout", json!({}), AUTH_TIMEOUT, None)
+            .await?
+            .map_err(|e| e.for_method("logout"))?;
+        Ok(())
+    }
+
     async fn initialize(&mut self) -> io::Result<()> {
         let method = "initialize";
         let reply = self.request(
             method,
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {},
+                "clientCapabilities": if self.antigravity.is_some(){json!({"elicitation":{"form":{}}})}else{json!({})},
                 "clientInfo": {"name": "ice_code", "title": "Ice Code", "version": env!("CARGO_PKG_VERSION")},
             }),
-            INIT_TIMEOUT,
+            if self.antigravity.is_some(){Duration::from_secs(90)}else{INIT_TIMEOUT},
             None,
         ).await?.map_err(|error| error.for_method(method))?;
         let initialized: Initialize =
@@ -284,6 +402,19 @@ impl Acp {
     }
 
     async fn setup(&mut self, method: &str, session: &mut Session) -> io::Result<()> {
+        if self.antigravity.is_some() && self.auth_method_id.is_some() && !self.auth_attempted {
+            self.auth_attempted = true;
+            self.request(
+                "authenticate",
+                json!({"methodId": self.auth_method_id}),
+                AUTH_TIMEOUT,
+                None,
+            )
+            .await?
+            .map_err(|e| {
+                e.for_antigravity_auth(self.auth_method_id.as_deref() == Some("oauth-personal"))
+            })?;
+        }
         let mut params = json!({"cwd": cwd_text(&session.cwd)?, "mcpServers": self.servers});
         if method != "session/new" {
             params["sessionId"] = json!(session.id);
@@ -291,8 +422,12 @@ impl Acp {
         let mut reply = self
             .request(method, params.clone(), REQUEST_TIMEOUT, Some(session))
             .await?;
-        if let Err(RpcError(AUTH_REQUIRED)) = &reply {
-            self.authenticate(method, RpcError(AUTH_REQUIRED)).await?;
+        if let Err(RpcError::Code(AUTH_REQUIRED)) = &reply {
+            if self.antigravity.is_some() && self.auth_method_id.is_none() {
+                return Err(RpcError::Code(AUTH_REQUIRED).for_antigravity_auth(true));
+            }
+            self.authenticate(method, RpcError::Code(AUTH_REQUIRED))
+                .await?;
             session.options = Options::default();
             reply = self
                 .request(method, params, REQUEST_TIMEOUT, Some(session))
@@ -343,7 +478,11 @@ impl Acp {
                     ));
                 }
                 (
-                    self.capabilities.resume_method()?,
+                    if self.antigravity.is_some() {
+                        "session/resume"
+                    } else {
+                        self.capabilities.resume_method()?
+                    },
                     self.cwd.clone(),
                     thread_id.to_owned(),
                     None,
@@ -421,7 +560,7 @@ impl Acp {
                 )
                 .await?;
             match reply {
-                Ok(_) | Err(RpcError(-32002)) => {}
+                Ok(_) | Err(RpcError::Code(-32002)) => {}
                 Err(error) => return Err(error.for_method(method)),
             }
         }
@@ -429,7 +568,7 @@ impl Acp {
     }
 
     fn prepare_idle(&mut self) -> io::Result<()> {
-        if self.active.is_some() || !self.events.is_empty() {
+        if self.active.is_some() || (!self.events.is_empty() && self.idle_updates.is_none()) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "ACP turn is still being delivered",
@@ -474,10 +613,13 @@ impl Acp {
             .as_ref()
             .filter(|session| session.id == request.thread_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ACP session is not open"))?;
-        if !matches!(
-            request.options.permissions,
-            None | Some(PermissionMode::Supervised)
-        ) || request.options.interaction_mode != InteractionMode::Default
+        if (self.antigravity.is_none()
+            && !matches!(
+                request.options.permissions,
+                None | Some(PermissionMode::Supervised)
+            ))
+            || (self.antigravity.is_none()
+                && request.options.interaction_mode != InteractionMode::Default)
             || request.options.speed == Some(ModelSpeed::Fast)
         {
             return Err(io::Error::new(
@@ -485,14 +627,47 @@ impl Acp {
                 "ACP supports supervised approvals, default interaction and agent-selected speed",
             ));
         }
-        if request.output_instructions.is_some() || !request.context.is_empty() {
+        if request.output_instructions.is_some()
+            || (self.antigravity.is_none() && !request.context.is_empty())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ACP does not support Ice Code structured outputs or portable thread context",
             ));
         }
-        let mut prompt = vec![json!({"type":"text", "text": request.text})];
+        let mut prompt = Vec::new();
+        if self.antigravity.is_some() {
+            super::antigravity::prompt::validate_command(request.text, self.inventory.as_ref())?;
+            for (_, context) in request.context {
+                prompt.push(json!({"type":"text","text":context}));
+            }
+        }
+        let text = if self.antigravity.is_some()
+            && request.options.interaction_mode == InteractionMode::Plan
+        {
+            if request.text.split_whitespace().next() == Some("/plan") {
+                request.text.to_owned()
+            } else {
+                format!("/plan {}", request.text)
+            }
+        } else {
+            request.text.to_owned()
+        };
+        prompt.push(json!({"type":"text","text":text}));
+        let mut attached_bytes = 0;
         for file in request.files {
+            if self.antigravity.is_some() {
+                prompt.push(
+                    super::antigravity::prompt::attachment(
+                        file,
+                        &session.cwd,
+                        &self.capabilities.prompt_capabilities,
+                        &mut attached_bytes,
+                    )
+                    .await?,
+                );
+                continue;
+            }
             let path = if file.path.is_absolute() {
                 file.path.clone()
             } else {
@@ -524,17 +699,125 @@ impl Acp {
             thread_id: request.thread_id.to_owned(),
             turn_id: Uuid::new_v4().to_string(),
         };
+        if let (Some(launch), Some(started)) = (&self.antigravity, self.mcp_started.take()) {
+            super::antigravity::prompt::wait_for_mcp(&launch.profile, &launch.app_data(), started)
+                .await;
+        }
+        let baseline = self.antigravity.as_ref().and_then(|launch| {
+            super::antigravity::outcome::Baseline::start(&launch.app_data(), request.thread_id)
+        });
         let request_id = self.connection.request(
             "session/prompt",
             json!({"sessionId": turn.thread_id, "prompt": prompt}),
         )?;
+        self.activate(
+            turn.clone(),
+            Some(request_id),
+            request.options.permissions,
+            baseline,
+        );
+        Ok(turn)
+    }
+
+    fn activate(
+        &mut self,
+        turn: Turn,
+        request_id: Option<RequestId>,
+        mode: Option<PermissionMode>,
+        baseline: Option<super::antigravity::outcome::Baseline>,
+    ) {
+        let continuation = request_id.is_none();
+        if let Some((owner, updates)) = self.idle_updates.take() {
+            for (id, tool) in updates.tools {
+                if tool.item.status == t3coder_core::orchestration::ActivityStatus::Running {
+                    self.background.insert(id, (owner.clone(), tool));
+                } else {
+                    self.remember_completed_tool(id);
+                }
+            }
+        }
         self.active = Some(ActiveTurn {
             request_id,
-            turn: turn.clone(),
-            updates: Updates::default(),
+            turn,
+            plan_calls: Default::default(),
+            mode: mode.unwrap_or(PermissionMode::Supervised),
+            baseline,
+            updates: Updates::new(self.antigravity.is_some()),
             permissions: Vec::new(),
             cancel_deadline: None,
+            settled_activity: continuation.then(Instant::now),
+            reply_ended: false,
         });
+    }
+
+    /// A wake starts a new Ice run without sending another prompt to the CLI.
+    /// Already-announced tools keep updating the run that owns them.
+    pub(crate) async fn idle_event(&mut self) -> io::Result<Option<ProviderEvent>> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            let frame = self.connection.receive().await?;
+            let candidate = match &frame {
+                Message::Call(_, method, params)
+                    if matches!(
+                        method.as_str(),
+                        "session/request_permission"
+                            | "elicitation/create"
+                            | "session/elicitation"
+                            | "_session/elicitation"
+                    ) =>
+                {
+                    Some(params)
+                }
+                Message::Notification(method, params)
+                    if method == "session/update"
+                        && matches!(
+                            params["update"]["sessionUpdate"].as_str(),
+                            Some(
+                                "agent_message_chunk"
+                                    | "agent_thought_chunk"
+                                    | "tool_call"
+                                    | "plan"
+                            )
+                        ) =>
+                {
+                    Some(params)
+                }
+                _ => None,
+            };
+            if let Some((owner, _)) = &self.idle_updates
+                && candidate.is_some_and(|params| params["sessionId"] == owner.thread_id)
+            {
+                self.wake_frame = Some(frame);
+                return Ok(None);
+            }
+            self.handle_frame(frame)?;
+        }
+    }
+
+    pub(crate) fn dismiss_wake(&mut self) -> io::Result<()> {
+        if let Some(frame) = self.wake_frame.take() {
+            self.handle_frame(frame)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn continue_wake(&mut self, mode: Option<PermissionMode>) -> io::Result<Turn> {
+        let (owner, _) = self
+            .idle_updates
+            .as_ref()
+            .ok_or_else(|| invalid("Background session ended"))?;
+        let turn = Turn {
+            thread_id: owner.thread_id.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+        };
+        let frame = self
+            .wake_frame
+            .take()
+            .ok_or_else(|| invalid("Background wake expired"))?;
+        self.activate(turn.clone(), None, mode, None);
+        self.handle_frame(frame)?;
         Ok(turn)
     }
 
@@ -554,12 +837,15 @@ impl Acp {
             return Ok(());
         }
         active.cancel_deadline = Some(Instant::now() + CANCEL_TIMEOUT);
+        let prompt_settled = active.settled_activity.is_some();
         let result = self
             .connection
             .notify("session/cancel", json!({"sessionId": turn.thread_id}))
             .and_then(|()| self.resolve_permissions(true));
         if let Err(error) = result {
             self.fail(error);
+        } else if prompt_settled {
+            self.finish(TurnStatus::Interrupted);
         }
         Ok(())
     }
@@ -573,9 +859,13 @@ impl Acp {
             self.events
                 .push_back(ProviderEvent::ApprovalResolved(pending.id));
             if reply && result.is_ok() {
-                result = self
-                    .connection
-                    .reply(&pending.remote_id, permission_outcome(None));
+                result = self.connection.reply(
+                    &pending.remote_id,
+                    pending
+                        .question
+                        .as_ref()
+                        .map_or_else(|| permission_outcome(None), question::Question::cancel),
+                );
             }
         }
         result
@@ -621,7 +911,34 @@ impl Acp {
                 Some(deadline) => timeout_at(deadline, self.connection.receive())
                     .await
                     .unwrap_or_else(|_| Err(cancel_timed_out())),
-                None => self.connection.receive().await,
+                None => {
+                    if let Some(end) = self.active.as_ref().and_then(ActiveTurn::settle_deadline) {
+                        match timeout_at(end, self.connection.receive()).await {
+                            Ok(frame) => frame,
+                            Err(_) => {
+                                if let Some(active) = &mut self.active {
+                                    for tool in active
+                                        .updates
+                                        .tools
+                                        .values_mut()
+                                        .filter(|tool| tool.pending_command())
+                                    {
+                                        tool.item.status =
+                                            t3coder_core::orchestration::ActivityStatus::Completed;
+                                        self.events.push_back(ProviderEvent::Activity {
+                                            turn: active.turn.clone(),
+                                            item: tool.item.clone(),
+                                        });
+                                    }
+                                }
+                                self.finish(TurnStatus::Completed);
+                                continue;
+                            }
+                        }
+                    } else {
+                        self.connection.receive().await
+                    }
+                }
             };
             // There are no awaits between taking a frame and committing its effects.
             if let Err(error) = received.and_then(|frame| self.handle_frame(frame)) {
@@ -640,9 +957,47 @@ impl Acp {
                 if self
                     .active
                     .as_ref()
-                    .is_some_and(|active| active.request_id == id)
+                    .is_some_and(|active| active.request_id.as_ref() == Some(&id))
                 {
-                    let status = prompt_status(outcome)?;
+                    if let (Some(active), Ok(response)) = (&self.active, &outcome)
+                        && let Some(usage) = response.get("usage")
+                        && let (Some(input), Some(output)) = (
+                            usage["inputTokens"].as_u64(),
+                            usage["outputTokens"].as_u64(),
+                        )
+                    {
+                        let last = t3coder_core::orchestration::TokenUsage {
+                            input_tokens: input,
+                            output_tokens: output,
+                            cached_input_tokens: usage["cachedReadTokens"]
+                                .as_u64()
+                                .unwrap_or_default(),
+                        };
+                        self.events.push_back(ProviderEvent::Usage {
+                            turn: active.turn.clone(),
+                            total: last,
+                            last,
+                        });
+                    }
+                    let mut status = prompt_status(outcome)?;
+                    if matches!(status, TurnStatus::Completed)
+                        && let Some(failure) = self
+                            .active
+                            .as_ref()
+                            .and_then(|a| a.baseline.as_ref())
+                            .and_then(|b| b.failure())
+                    {
+                        status = failure;
+                    }
+                    if self.antigravity.is_some()
+                        && status == TurnStatus::Completed
+                        && let Some(active) = &mut self.active
+                        && active.cancel_deadline.is_none()
+                        && active.awaiting_work()
+                    {
+                        active.settled_activity = Some(Instant::now());
+                        return Ok(());
+                    }
                     if self.resolve_permissions(true).is_err() {
                         self.connection.begin_shutdown();
                     }
@@ -653,6 +1008,20 @@ impl Acp {
             Message::Notification(method, params) => self.notification(&method, &params, None),
             Message::Call(id, method, params) if method == "session/request_permission" => {
                 self.permission(id, &params)
+            }
+            Message::Call(id, method, params)
+                if self.antigravity.is_some()
+                    && matches!(
+                        method.as_str(),
+                        "elicitation/create" | "session/elicitation" | "_session/elicitation"
+                    ) =>
+            {
+                let question = question::Question::Form {
+                    schema: params["requestedSchema"].clone(),
+                    legacy: method != "elicitation/create",
+                };
+                let title = params["message"].as_str().unwrap_or("Question");
+                self.ask(id, &params, question, title)
             }
             Message::Call(id, _, _) => self.connection.reject(&id, -32601, "Method not found"),
         }
@@ -679,7 +1048,13 @@ impl Acp {
                     let permission = active.permissions.remove(index);
                     self.events
                         .push_back(ProviderEvent::ApprovalResolved(permission.id));
-                    self.connection.reply(&id, permission_outcome(None))?;
+                    self.connection.reply(
+                        &id,
+                        permission
+                            .question
+                            .as_ref()
+                            .map_or_else(|| permission_outcome(None), question::Question::cancel),
+                    )?;
                 }
             }
             "session/update" => {
@@ -725,18 +1100,117 @@ impl Acp {
                     return Ok(());
                 }
                 let update = &params["update"];
+                if let Some(active) = &mut self.active
+                    && active.settled_activity.is_some()
+                {
+                    active.settled_activity = Some(Instant::now());
+                    active.reply_ended = update["sessionUpdate"] == "usage_update";
+                }
+                if self.antigravity.is_some()
+                    && let Some(id) = update["toolCallId"].as_str()
+                {
+                    if update["sessionUpdate"] == "tool_call" {
+                        self.completed_tools.retain(|known| known != id);
+                        self.background.remove(id);
+                    } else if update["sessionUpdate"] == "tool_call_update"
+                        && self.completed_tools.iter().any(|known| known == id)
+                    {
+                        return Ok(());
+                    }
+                }
                 if update["sessionUpdate"].as_str() == Some("config_option_update") {
                     let options = update["configOptions"]
                         .as_array()
                         .ok_or_else(|| invalid("config_option_update omitted configOptions"))?;
                     session.options = Options::parse(options.clone())?;
+                } else if update["sessionUpdate"] == "tool_call_update"
+                    && let Some(id) = update["toolCallId"].as_str()
+                    && let Some((turn, tool)) = self.background.get_mut(id)
+                {
+                    tool.update(update);
+                    self.events.push_back(ProviderEvent::Activity {
+                        turn: turn.clone(),
+                        item: tool.item.clone(),
+                    });
+                    if matches!(update["status"].as_str(), Some("completed" | "failed")) {
+                        self.background.remove(id);
+                        self.remember_completed_tool(id.to_owned());
+                    }
                 } else if let Some(active) = &mut self.active {
+                    if self.antigravity.is_some()
+                        && let Some(id) = update["toolCallId"].as_str()
+                    {
+                        if update["title"] == "Run update_steps" {
+                            active.plan_calls.insert(id.to_owned());
+                        }
+                        if active.plan_calls.contains(id) {
+                            if update["status"] == "completed" || update["status"] == "failed" {
+                                active.plan_calls.remove(id);
+                            }
+                            if let Some(steps) = update["rawInput"]["steps"].as_array() {
+                                let entries: Vec<_> = steps
+                                    .iter()
+                                    .filter_map(|step| {
+                                        let title = step["title"].as_str()?;
+                                        let status = match step["status"].as_str() {
+                                            Some("done") => "completed",
+                                            Some(other) => other,
+                                            None => "pending",
+                                        };
+                                        Some(json!({"content":title, "status":status}))
+                                    })
+                                    .collect();
+                                self.events.extend(active.updates.event(
+                                    &active.turn,
+                                    &json!({"sessionUpdate":"plan","entries":entries}),
+                                ));
+                            }
+                            return Ok(());
+                        }
+                    }
                     self.events
                         .extend(active.updates.event(&active.turn, update));
+                } else if let Some((owner, updates)) = &mut self.idle_updates {
+                    self.events.extend(updates.event(owner, update));
                 }
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn ask(
+        &mut self,
+        remote_id: RequestId,
+        params: &Value,
+        question: question::Question,
+        title: &str,
+    ) -> io::Result<()> {
+        let Some(active) = self.active.as_mut().filter(|a| {
+            params["sessionId"] == a.turn.thread_id
+                && a.cancel_deadline.is_none()
+                && a.permissions.len() < MAX_PERMISSIONS
+                && !a.permissions.iter().any(|p| p.remote_id == remote_id)
+        }) else {
+            return self.connection.reply(&remote_id, question.cancel());
+        };
+        let questions = match question.questions(title) {
+            Ok(items) => items,
+            Err(_) => return self.connection.reject(&remote_id, -32602, "Invalid form"),
+        };
+        let id = RequestId::String(Uuid::new_v4().to_string());
+        self.events.push_back(ProviderEvent::Questions {
+            turn: active.turn.clone(),
+            id: id.clone(),
+            questions,
+        });
+        active.permissions.push(Permission {
+            id,
+            remote_id,
+            allow: None,
+            reject: None,
+            question: Some(question),
+        });
         Ok(())
     }
 
@@ -771,23 +1245,67 @@ impl Acp {
         }
         let allow = once(&options, "allow_once");
         let reject = once(&options, "reject_once");
+        if self.antigravity.is_some() {
+            if tool["toolCallId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("interaction_"))
+            {
+                let question = question::Question::choice(tool, &options)?;
+                return self.ask(
+                    remote_id,
+                    params,
+                    question,
+                    tool["title"].as_str().unwrap_or("Choose an option"),
+                );
+            }
+            if allow.is_some()
+                && (active.mode == PermissionMode::FullAccess
+                    || (active.mode == PermissionMode::AutoAcceptEdits && tool["kind"] == "edit"))
+            {
+                return self
+                    .connection
+                    .reply(&remote_id, permission_outcome(allow.as_deref()));
+            }
+        }
         let id = RequestId::String(Uuid::new_v4().to_string());
         self.events.push_back(ProviderEvent::ApprovalRequested {
             turn: active.turn.clone(),
             id: id.clone(),
-            prompt: updates::approval_prompt(tool, allow.is_some()),
+            prompt: updates::approval_prompt(tool, allow.is_some(), self.antigravity.is_some()),
         });
         active.permissions.push(Permission {
             id,
             remote_id,
+            question: None,
             allow,
             reject,
         });
         Ok(())
     }
 
+    fn remember_completed_tool(&mut self, id: String) {
+        if self.completed_tools.len() >= 2048 {
+            self.completed_tools.pop_front();
+        }
+        self.completed_tools.push_back(id);
+    }
+
     fn finish(&mut self, status: TurnStatus) {
         if let Some(active) = self.active.take() {
+            if let Some(launch) = &self.antigravity
+                && let Ok(agents) =
+                    super::antigravity::children::list(&launch.app_data(), &active.turn.thread_id)
+                && !agents.is_empty()
+            {
+                self.events.push_back(ProviderEvent::Subagents {
+                    parent: active.turn.thread_id.clone(),
+                    agents,
+                    discover: true,
+                });
+            }
+            if self.antigravity.is_some() && status == TurnStatus::Completed {
+                self.idle_updates = Some((active.turn.clone(), active.updates));
+            }
             self.events.push_back(ProviderEvent::TurnFinished {
                 turn: active.turn,
                 status,
@@ -818,16 +1336,45 @@ impl Provider for Acp {
 
     fn steer_turn<'a>(
         &'a mut self,
-        _turn: &'a Turn,
+        turn: &'a Turn,
         _message_id: &'a str,
-        _text: &'a str,
-        _files: &'a [FileInput],
+        text: &'a str,
+        files: &'a [FileInput],
     ) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(async {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "ACP v1 cannot steer an active turn",
-            ))
+        Box::pin(async move {
+            if self.antigravity.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "ACP v1 cannot steer an active turn",
+                ));
+            }
+            let active = self
+                .active
+                .as_mut()
+                .filter(|a| &a.turn == turn && a.cancel_deadline.is_none())
+                .ok_or_else(|| invalid("Antigravity turn is no longer steerable"))?;
+            super::antigravity::prompt::validate_command(text, self.inventory.as_ref())?;
+            let mut prompt = vec![json!({"type":"text","text":text})];
+            let mut size = 0;
+            for file in files {
+                prompt.push(
+                    super::antigravity::prompt::attachment(
+                        file,
+                        &self.cwd,
+                        &self.capabilities.prompt_capabilities,
+                        &mut size,
+                    )
+                    .await?,
+                );
+            }
+            // A steering prompt supersedes the pending prompt response, keeping the native session and tools.
+            active.request_id = Some(self.connection.request(
+                "session/prompt",
+                json!({"sessionId":turn.thread_id,"prompt":prompt}),
+            )?);
+            active.settled_activity = None;
+            active.reply_ended = false;
+            Ok(())
         })
     }
 
@@ -848,14 +1395,25 @@ impl Provider for Acp {
 
     fn answer_questions<'a>(
         &'a mut self,
-        _id: &'a RequestId,
-        _answers: Value,
+        id: &'a RequestId,
+        answers: Value,
     ) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(async {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "ACP form elicitation is unavailable",
-            ))
+        Box::pin(async move {
+            let permissions = &mut self
+                .active
+                .as_mut()
+                .ok_or_else(|| invalid("No active question"))?
+                .permissions;
+            let index = permissions
+                .iter()
+                .position(|p| &p.id == id && p.question.is_some())
+                .ok_or_else(|| invalid("Question expired"))?;
+            let pending = permissions.remove(index);
+            let reply = pending
+                .question
+                .ok_or_else(|| invalid("Missing question"))?
+                .reply(&answers)?;
+            self.connection.reply(&pending.remote_id, reply)
         })
     }
 
@@ -867,7 +1425,7 @@ impl Provider for Acp {
 fn prompt_status(reply: Result<Value, RpcError>) -> io::Result<TurnStatus> {
     let response = match reply {
         Ok(response) => response,
-        Err(RpcError(-32800)) => return Ok(TurnStatus::Interrupted),
+        Err(RpcError::Code(-32800)) => return Ok(TurnStatus::Interrupted),
         Err(error) => {
             return Ok(TurnStatus::Failed {
                 message: Some(error.for_method("session/prompt").to_string()),

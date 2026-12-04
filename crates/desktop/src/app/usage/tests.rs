@@ -1,7 +1,7 @@
 use std::io;
 
+use ice_code_server::usage::{Record, Speed};
 use t3coder_core::environment::EnvironmentIdentity;
-use t3coder_server::usage::{Record, Speed};
 use time::Duration;
 
 use super::*;

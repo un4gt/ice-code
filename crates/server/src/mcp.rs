@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::orchestration::Orchestration;
 
-mod attachments;
+pub(crate) mod attachments;
 pub(crate) mod configuration;
 mod environment;
 mod forge;

@@ -94,6 +94,21 @@ impl NativeProviders {
                     .await
                     .map(Connected::Pi)
             }
+            ProviderDriver::Antigravity => {
+                let launch = super::antigravity::Launch::prepare(
+                    config,
+                    userdata,
+                    instance_id,
+                    &mut Default::default(),
+                )
+                .await?;
+                Acp::connect(&launch.config(), cwd, userdata, instance_id)
+                    .await
+                    .map(|mut provider| {
+                        provider.set_servers(servers);
+                        Connected::Acp(Box::new(provider))
+                    })
+            }
             ProviderDriver::Acp => Acp::connect(&decode(config)?, cwd, userdata, instance_id)
                 .await
                 .map(|mut provider| {
@@ -125,6 +140,30 @@ impl NativeProviders {
                     .await
             }
             ProviderDriver::Pi => Pi::inventory(&pi_config(config)?, cwd).await,
+            ProviderDriver::Antigravity => {
+                let launch = super::antigravity::Launch::prepare(
+                    config,
+                    userdata,
+                    id,
+                    &mut Default::default(),
+                )
+                .await?;
+                let mut inventory = Acp::inventory(&launch.config(), cwd, userdata, id).await?;
+                let workspace = cwd.to_owned();
+                let profile = launch.profile.clone();
+                let mut skills = tokio::task::spawn_blocking(move || {
+                    super::antigravity::skills::discover(
+                        &workspace,
+                        &profile,
+                        std::env::home_dir().as_deref(),
+                    )
+                })
+                .await
+                .map_err(io::Error::other)??;
+                skills.append(&mut inventory.skills);
+                inventory.skills = skills;
+                Ok(inventory)
+            }
             ProviderDriver::Acp => Acp::inventory(&decode(config)?, cwd, userdata, id).await,
             ProviderDriver::Codex => Err(io::Error::other("Expected a native provider")),
         }
@@ -149,6 +188,9 @@ impl NativeProviders {
                     .await
             }
             ProviderDriver::Pi => Pi::probe(&pi_config(config)?, cwd, runtime).await,
+            ProviderDriver::Antigravity => {
+                super::antigravity::probe(config, userdata, instance_id, runtime).await
+            }
             ProviderDriver::Acp => Acp::probe(&decode(config)?, cwd, userdata, instance_id).await,
             ProviderDriver::Codex => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

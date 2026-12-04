@@ -1,3 +1,4 @@
+use ice_code_server::local::{ProviderCatalog, ProviderCatalogs, ProviderDriver};
 use iced::{
     Element, Task,
     widget::{operation, scrollable::AbsoluteOffset},
@@ -9,7 +10,6 @@ use t3coder_core::{
         Workspace,
     },
 };
-use t3coder_server::local::{ProviderCatalog, ProviderCatalogs, ProviderDriver};
 
 use crate::app::style::Colors;
 
@@ -167,6 +167,12 @@ impl<'a> Context<'a> {
                 .any(|model| self.current_or_visible(catalog, &model.slug))
             && self.thread.is_none_or(|thread| {
                 (thread.native_id.is_none() && super::active_run(Some(thread)).is_none())
+                    || (super::active_run(Some(thread)).is_none()
+                        && catalog.driver == t3coder_core::provider::ProviderDriver::Antigravity
+                        && self
+                            .catalogs
+                            .get(&thread.model.instance_id)
+                            .is_some_and(|c| c.driver == catalog.driver))
                     || thread.model.instance_id == catalog.instance_id
             })
     }

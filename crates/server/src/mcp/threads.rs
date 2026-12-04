@@ -458,6 +458,9 @@ fn configure(context: &Context<'_>, input: Configure) -> Result<Value> {
         let mut options = model.turn_options(None)?;
         let (_, sequence) = context.service.edit(|workspace| {
             context.write_thread(workspace, id)?;
+            context
+                .service
+                .prepare_antigravity_switch(workspace, id, &model.selection)?;
             let thread = workspace.thread_mut(id)?;
             context
                 .service

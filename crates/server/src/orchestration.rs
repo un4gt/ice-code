@@ -88,9 +88,12 @@ pub(super) struct Orchestration {
     pub(super) catalog: watch::Sender<ProviderCatalogs>,
     pub(super) terminals: terminal::Manager,
     native_providers: NativeProviders,
+    antigravity_install: tokio::sync::Mutex<Option<provider_settings::Installation>>,
+    antigravity_logins: crate::provider::antigravity::login::Logins,
     codex_override: Option<OsString>,
     last_probe: tokio::sync::Mutex<Option<Instant>>,
     probe_revisions: tokio::sync::Mutex<HashMap<String, Uuid>>,
+    probe_cancellations: tokio::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     inventories: inventory::Cache,
     runtime: Handle,
     pub(super) mcp: Mutex<Option<mcp::Server>>,
@@ -156,6 +159,7 @@ pub(super) struct Prompt {
 }
 
 struct Job {
+    continuation: bool,
     project_id: String,
     id: Uuid,
     thread_id: String,
@@ -267,6 +271,8 @@ impl Orchestration {
             changes: watch::Sender::new(sequence),
             terminals: terminal::Manager::new(),
             native_providers: NativeProviders::default(),
+            antigravity_logins: Default::default(),
+            antigravity_install: Default::default(),
             catalog: watch::Sender::new(
                 instances
                     .iter()
@@ -275,6 +281,7 @@ impl Orchestration {
             ),
             codex_override,
             last_probe: tokio::sync::Mutex::new(None),
+            probe_cancellations: Default::default(),
             probe_revisions: Default::default(),
             inventories: Default::default(),
             runtime: Handle::current(),
@@ -443,6 +450,10 @@ impl Orchestration {
             let rev = Uuid::new_v4();
             revisions.insert(id.clone(), rev);
             let mut catalog = registry::catalog(&id, &config);
+            if catalog.driver == ProviderDriver::Antigravity {
+                catalog.runtime.managed_runtime =
+                    crate::provider::antigravity::installation::present(self.userdata());
+            }
             catalog.project_enabled = overrides
                 .iter()
                 .filter_map(|(project, settings)| {
@@ -474,6 +485,7 @@ impl Orchestration {
             if !enabled || only.is_some() {
                 self.catalog.send_modify(|entries| {
                     if enabled
+                        && catalog.driver != ProviderDriver::Antigravity
                         && let Some(previous) = entries.get_mut(&id)
                         && previous.driver == catalog.driver
                         && previous.command == catalog.command
@@ -489,42 +501,54 @@ impl Orchestration {
                     }
                 });
             }
+            let mut cancellations = self.probe_cancellations.lock().await;
+            cancellations.remove(&id);
             if enabled {
-                jobs.push((id, rev, config, catalog, setup));
+                let (stop, cancelled) = tokio::sync::oneshot::channel();
+                cancellations.insert(id.clone(), stop);
+                jobs.push((id, rev, config, catalog, setup, cancelled));
             }
         }
         drop(revisions);
         stream::iter(jobs)
-            .for_each_concurrent(4, |(id, rev, config, catalog, setup)| async move {
-                let mut probed = self.probe_provider(catalog, &config).await;
-                if let Some(crate::provider::claude::setup::Status::Failed(reason)) = setup
-                    && !probed.available
-                    && (probed.runtime.resolved_path.is_none()
-                        || probed.error.as_deref()
-                            == Some(crate::provider::claude::setup::REQUIRED))
-                {
-                    probed.error = Some(format!(
-                        "{} {reason}",
-                        crate::provider::claude::setup::REQUIRED
-                    ));
-                }
-                let revisions = self.probe_revisions.lock().await;
-                if revisions.get(&id) != Some(&rev) {
-                    return;
-                }
-                self.catalog.send_modify(|entries| {
-                    if let Some(previous) = entries.get(&id)
-                        && previous.driver == probed.driver
-                        && previous.command == probed.command
-                        && (previous.runtime.resolved_path == probed.runtime.resolved_path
-                            || probed.runtime.resolved_path.is_none())
+            .for_each_concurrent(
+                4,
+                |(id, rev, config, catalog, setup, cancelled)| async move {
+                    let mut probed = tokio::select! {
+                        biased;
+                        _ = cancelled => return,
+                        catalog = self.probe_provider(catalog, &config) => catalog,
+                    };
+                    if let Some(crate::provider::claude::setup::Status::Failed(reason)) = setup
+                        && !probed.available
+                        && (probed.runtime.resolved_path.is_none()
+                            || probed.error.as_deref()
+                                == Some(crate::provider::claude::setup::REQUIRED))
                     {
-                        registry::retain_models(&mut probed, previous);
+                        probed.error = Some(format!(
+                            "{} {reason}",
+                            crate::provider::claude::setup::REQUIRED
+                        ));
                     }
-                    registry::include_custom_models(&mut probed);
-                    entries.insert(id, probed);
-                });
-            })
+                    let revisions = self.probe_revisions.lock().await;
+                    if revisions.get(&id) != Some(&rev) {
+                        return;
+                    }
+                    self.probe_cancellations.lock().await.remove(&id);
+                    self.catalog.send_modify(|entries| {
+                        if let Some(previous) = entries.get(&id)
+                            && previous.driver == probed.driver
+                            && previous.command == probed.command
+                            && (previous.runtime.resolved_path == probed.runtime.resolved_path
+                                || probed.runtime.resolved_path.is_none())
+                        {
+                            registry::retain_models(&mut probed, previous);
+                        }
+                        registry::include_custom_models(&mut probed);
+                        entries.insert(id, probed);
+                    });
+                },
+            )
             .await;
     }
 
@@ -636,18 +660,36 @@ impl Orchestration {
     }
 
     pub(super) async fn previous_subagents(&self, thread_id: &str) -> io::Result<Vec<Subagent>> {
-        let native = self.read(|workspace| {
-            workspace
-                .threads
-                .get(thread_id)
-                .filter(|thread| {
-                    !thread.is_side_chat() && thread.model.instance_id == CODEX_INSTANCE
-                })
-                .and_then(|thread| Some((thread.native_id.clone()?, thread.project_id.clone())))
+        let native = self.read(|w| {
+            let thread = w.threads.get(thread_id).filter(|t| !t.is_side_chat())?;
+            Some((
+                thread.native_id.clone()?,
+                thread.project_id.clone(),
+                thread.model.instance_id.clone(),
+            ))
         })?;
-        let Some((native, project)) = native else {
+        let Some((native, project, instance)) = native else {
             return Ok(Vec::new());
         };
+        let antigravity_auth = self
+            .catalog
+            .borrow()
+            .get(&instance)
+            .filter(|c| c.driver == ProviderDriver::Antigravity)
+            .map(|c| c.runtime.environment_auth);
+        if let Some(environment_auth) = antigravity_auth {
+            use crate::provider::antigravity::profile;
+            let profile = profile::active_root(self.userdata(), &instance, environment_auth)
+                .join(profile::app_data_name(environment_auth));
+            return tokio::task::spawn_blocking(move || {
+                crate::provider::antigravity::children::list(&profile, &native)
+            })
+            .await
+            .map_err(io::Error::other)?;
+        }
+        if instance != CODEX_INSTANCE {
+            return Ok(Vec::new());
+        }
         let mut provider = self.codex_for_project(&project).await?;
         let result = provider.read_subagents(&native).await;
         let _ = provider.shutdown().await;
@@ -808,6 +850,16 @@ impl Orchestration {
                 io::ErrorKind::Interrupted,
                 "Server is shutting down",
             ));
+        }
+        if let Some(p) = prompt.as_ref()
+            && let Some(model) = p.model.as_ref()
+            && !draft
+                .thread_mut(thread_id)?
+                .runs
+                .iter()
+                .any(|r| r.message_id == p.id)
+        {
+            self.prepare_antigravity_switch(&mut draft, thread_id, model)?;
         }
         let thread = draft.thread_mut(thread_id)?;
         let run = if let Some(prompt) = prompt {
@@ -1008,11 +1060,14 @@ impl Orchestration {
         } else {
             self.run_native(&job, &mut stop, &mut commands).await
         };
+        let invalid_history = matches!(&outcome, Ok(TurnStatus::InvalidHistory { .. }));
         let usage_limit_reached = matches!(&outcome, Ok(TurnStatus::UsageLimit { .. }));
         let (status, error) = match outcome {
             Ok(TurnStatus::Completed) => (RunStatus::Completed, None),
             Ok(TurnStatus::Interrupted) => (RunStatus::Interrupted, None),
-            Ok(TurnStatus::UsageLimit { message }) => (RunStatus::Failed, Some(message)),
+            Ok(TurnStatus::UsageLimit { message } | TurnStatus::InvalidHistory { message }) => {
+                (RunStatus::Failed, Some(message))
+            }
             Ok(TurnStatus::Failed { message }) => (
                 RunStatus::Failed,
                 message.or_else(|| Some("The provider turn failed".into())),
@@ -1024,7 +1079,12 @@ impl Orchestration {
             if let Ok(thread) = draft.thread_mut(&job.thread_id)
                 && let Some(run) = thread.runs.last_mut().filter(|run| run.id == job.id)
             {
-                run.finish(status, error);
+                let background = self
+                    .catalog
+                    .borrow()
+                    .get(&job.instance_id)
+                    .is_some_and(|catalog| catalog.driver == ProviderDriver::Antigravity);
+                run.finish_with_background_tools(status, error, background);
                 run.usage_limit_reached = usage_limit_reached;
                 run.stop_requested = *stop.borrow();
                 let scheduled = run.scheduled_task.map(|id| (id, run.error.clone()));
@@ -1040,6 +1100,19 @@ impl Orchestration {
                     }
                 }
                 thread.updated_at = timestamp();
+                if invalid_history {
+                    thread.native_id = None;
+                    let context = transfer::portable_context(thread, &thread.runs);
+                    draft
+                        .context_transfers
+                        .push(t3coder_core::orchestration::ContextTransfer {
+                            id: Uuid::new_v4(),
+                            source_thread: job.thread_id.clone(),
+                            target_thread: job.thread_id.clone(),
+                            status: "resolved_portable".into(),
+                            context: Some(context),
+                        });
+                }
                 if let Some((id, error)) = scheduled
                     && let Some(task) = draft
                         .scheduled_tasks
@@ -1152,6 +1225,17 @@ impl Orchestration {
             }
             Ok(())
         })?;
+        self.observe_turn(provider, turn, job, stop, commands).await
+    }
+
+    async fn observe_turn(
+        &self,
+        provider: &mut dyn Provider,
+        turn: crate::provider::Turn,
+        job: &Job,
+        stop: &mut watch::Receiver<bool>,
+        commands: &mut mpsc::UnboundedReceiver<RunControl>,
+    ) -> io::Result<TurnStatus> {
         let mut stop_deadline = None;
         let mut usage_baseline = None;
         let mut pending_approvals = HashMap::<RequestId, Uuid>::new();
@@ -1214,43 +1298,22 @@ impl Orchestration {
                 provider.respond_to_approval(id, false).await?;
                 continue;
             }
+            if let Some(owner) = event.timeline_turn()
+                && owner != &turn
+            {
+                if owner.thread_id == turn.thread_id {
+                    self.background_event(&job.thread_id, &job.instance_id, event)?;
+                }
+                continue;
+            }
             let mut store = self.lock()?;
             let thread = store.workspace.thread_mut(&job.thread_id)?;
             let run = thread.runs.last_mut().expect("active run");
             match event {
-                ProviderEvent::TextDelta {
-                    turn: current,
-                    item_id,
-                    delta,
-                } if current == turn => run.update_reply(item_id, &delta, false),
-                ProviderEvent::TextCompleted {
-                    turn: current,
-                    item_id,
-                    text,
-                } if current == turn => run.update_reply(item_id, &text, true),
-                ProviderEvent::Activity {
-                    turn: current,
-                    item,
-                } if current == turn => {
-                    run.record_activity(item);
-                }
-                ProviderEvent::ActivityDelta {
-                    turn: current,
-                    item_id,
-                    delta,
-                } if current == turn => {
-                    let Some(activity) = run.activities.iter_mut().find(|item| item.id == item_id)
-                    else {
-                        continue;
-                    };
-                    let detail = activity.detail.get_or_insert_with(String::new);
-                    let remaining =
-                        crate::provider::codex::activity::DETAIL_BYTES.saturating_sub(detail.len());
-                    let end = delta.floor_char_boundary(remaining.min(delta.len()));
-                    if end == 0 {
+                event if event.timeline_turn().is_some() => {
+                    if !event.apply_timeline(run) {
                         continue;
                     }
-                    detail.push_str(&delta[..end]);
                 }
                 ProviderEvent::Diff {
                     turn: current,
@@ -1364,11 +1427,10 @@ impl Orchestration {
         }) {
             self.runtime.spawn(idle.close());
         }
-        for (_, idle) in store.idle_acp.extract_if(|id, _| {
-            draft
-                .threads
-                .get(id)
-                .is_none_or(|thread| thread.metadata.archived_at.is_some())
+        for (_, idle) in store.idle_acp.extract_if(|id, idle| {
+            draft.threads.get(id).is_none_or(|thread| {
+                thread.metadata.archived_at.is_some() || thread.model.instance_id != idle.instance
+            })
         }) {
             self.runtime.spawn(idle.close());
         }
@@ -1391,6 +1453,7 @@ impl Orchestration {
 impl Job {
     fn new(workspace: &Workspace, thread: &Thread, run: &Run) -> Self {
         Self {
+            continuation: false,
             id: run.id,
             project_id: thread.project_id.clone(),
             thread_id: thread.id.clone(),

@@ -1,4 +1,3 @@
-use crate::app::style::select::select;
 #[cfg(windows)]
 pub(in crate::app) mod wsl;
 use super::{Message as SettingsMessage, group, setting};
@@ -6,12 +5,13 @@ use crate::app::{
     backend::Backend,
     style::{self, ButtonStyle, Colors},
 };
+use ice_code_server::sharing::SCOPES;
+use ice_ui::select::select;
 use iced::{
     Element, Task,
     widget::{checkbox, column, row, text, text_input},
 };
 use shadcn_iced::{button::Size, dialog::dialog};
-use t3coder_server::sharing::SCOPES;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -54,7 +54,7 @@ pub(in crate::app) struct State {
     confirm: bool,
     label: String,
     scopes: Vec<String>,
-    links: Vec<t3coder_server::sharing::PairingLink>,
+    links: Vec<ice_code_server::sharing::PairingLink>,
     error: Option<String>,
 }
 
@@ -148,7 +148,7 @@ impl State {
                 self.form = open;
                 self.collapsed = false;
                 self.label.clear();
-                self.scopes = t3coder_server::sharing::standard_scopes();
+                self.scopes = ice_code_server::sharing::standard_scopes();
                 Ok(())
             }
             Message::Label(label) => {

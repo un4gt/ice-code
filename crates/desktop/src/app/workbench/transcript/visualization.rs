@@ -1,10 +1,10 @@
 use std::{collections::HashMap, fmt, io, path::Path, sync::Arc};
 
+use ice_code_server::local::visualization::{self, PREFIX};
 use iced::{
     Element, Fill, Task,
     widget::{column, markdown, text},
 };
-use t3coder_server::local::visualization::{self, PREFIX};
 use uuid::Uuid;
 
 use super::{Colors, Message, style};
@@ -151,7 +151,7 @@ impl Charts {
                     .collect();
                 let choice = options[index].clone();
                 let selector = (charts.len() > 1).then(|| {
-                    style::select::select(Some(choice), move |c: Choice| {
+                    ice_ui::select::select(Some(choice), move |c: Choice| {
                         Message::SelectChart(reply, block, c.0)
                     })
                     .options(options)

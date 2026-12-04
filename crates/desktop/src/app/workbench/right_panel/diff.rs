@@ -7,15 +7,15 @@ use std::{
     },
 };
 
+use ice_code_server::local::{
+    Session,
+    diff::{FileChange, FileList, FilePatch, FileStatus, PatchKind, Scope},
+};
 use iced::{
     Center, Element, Fill, Task,
     widget::{column, container, row, text},
 };
 use shadcn_iced::{button::Size, icon::lucide};
-use t3coder_server::local::{
-    Session,
-    diff::{FileChange, FileList, FilePatch, FileStatus, PatchKind, Scope},
-};
 use tokio::sync::Mutex;
 
 use super::patch;

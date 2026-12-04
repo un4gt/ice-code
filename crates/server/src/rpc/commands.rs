@@ -156,7 +156,7 @@ enum ProjectCommand {
     },
 }
 
-pub(super) fn launch(state: &ServerState, payload: Value) -> io::Result<Value> {
+pub(super) fn launch(state: &ServerState, payload: Value, client: &str) -> io::Result<Value> {
     let input: Launch = decode(payload)?;
     if input.workspace_strategy.kind != "root" {
         return Err(unsupported(
@@ -165,10 +165,11 @@ pub(super) fn launch(state: &ServerState, payload: Value) -> io::Result<Value> {
     }
     let mut options = input.model_selection.turn_options(input.runtime_mode)?;
     options.interaction_mode = input.interaction_mode;
-    let prompt = input
+    let (prompt, claims) = input
         .initial_message
-        .map(|message| message.into_prompt(None, options))
-        .transpose()?;
+        .map(|message| message.into_prompt(None, options, state, client))
+        .transpose()?
+        .unzip();
     let generate_title = input.generate_title && prompt.is_some();
     let (thread, sequence) = state.orchestration.open_thread(
         NewThread {
@@ -182,6 +183,9 @@ pub(super) fn launch(state: &ServerState, payload: Value) -> io::Result<Value> {
         },
         prompt,
     )?;
+    if let Some(claims) = claims {
+        claims.keep();
+    }
     if generate_title {
         state.orchestration.start_initial_title(&thread.id, None);
     }
@@ -223,28 +227,39 @@ struct TextInput {
 }
 
 impl TextInput {
-    fn into_prompt(
+    fn into_prompt<'a>(
         self,
         model: Option<ModelSelection>,
         options: TurnOptions,
-    ) -> io::Result<Prompt> {
-        if !self.attachments.is_empty() {
-            return Err(unsupported("This server currently accepts text messages"));
-        }
-        Ok(Prompt {
-            id: self
-                .message_id
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            text: self.text,
-            attachments: Vec::new(),
-            model,
-            options,
-            output_schema: None,
-        })
+        state: &'a ServerState,
+        client: &str,
+    ) -> io::Result<(Prompt, crate::mcp::attachments::Claims<'a>)> {
+        let claims = crate::mcp::attachments::claim_for_client(
+            &state.orchestration.uploads,
+            client,
+            self.attachments,
+        )?;
+        Ok((
+            Prompt {
+                id: self
+                    .message_id
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                text: self.text,
+                attachments: claims.attachments.clone(),
+                model,
+                options,
+                output_schema: None,
+            },
+            claims,
+        ))
     }
 }
 
-pub(super) async fn dispatch(state: &ServerState, payload: Value) -> io::Result<Value> {
+pub(super) async fn dispatch(
+    state: &ServerState,
+    payload: Value,
+    client: &str,
+) -> io::Result<Value> {
     let service = &state.orchestration;
     let sequence = match decode::<ThreadCommand>(payload)? {
         ThreadCommand::UpdateMetadata {
@@ -336,8 +351,10 @@ pub(super) async fn dispatch(state: &ServerState, payload: Value) -> io::Result<
                     .and_then(|t| t.side_chat.as_ref().map(|side| side.parent_id.clone()))
             })? {
                 service.side_chat_availability().await?;
-                let prompt = message.into_prompt(None, Default::default())?;
+                let (prompt, claims) =
+                    message.into_prompt(None, Default::default(), state, client)?;
                 service.send_side_chat(&parent, Some(&thread_id), None, prompt)?;
+                claims.keep();
                 return Ok(json!({"sequence":service.read(|ws|ws.sequence)?}));
             }
             // The web client includes runtime and interaction modes when launching a thread.
@@ -370,8 +387,12 @@ pub(super) async fn dispatch(state: &ServerState, payload: Value) -> io::Result<
                 },
             };
             options.interaction_mode = interaction;
-            let prompt =
-                message.into_prompt(model_selection.map(|model| model.selection), options)?;
+            let (prompt, claims) = message.into_prompt(
+                model_selection.map(|model| model.selection),
+                options,
+                state,
+                client,
+            )?;
             use crate::orchestration::DeliveryMode;
             let mode = match (dispatch_mode, delivery_intent) {
                 (
@@ -388,6 +409,7 @@ pub(super) async fn dispatch(state: &ServerState, payload: Value) -> io::Result<
             service
                 .deliver(&thread_id, prompt, mode, fresh_context, |_| Ok(()))
                 .await?;
+            claims.keep();
             service.read(|ws| ws.sequence)?
         }
         ThreadCommand::Promote {
@@ -400,12 +422,43 @@ pub(super) async fn dispatch(state: &ServerState, payload: Value) -> io::Result<
                 .await?
         }
         ThreadCommand::Interrupt { thread_id, run_id } => service.interrupt(&thread_id, run_id)?,
+        ThreadCommand::Respond {
+            thread_id,
+            request_id,
+            answers: Some(answers),
+            decision: None,
+        } => service.answer_questions(&thread_id, request_id, answers, |_| Ok(()))?,
+        ThreadCommand::Respond {
+            thread_id,
+            request_id,
+            answers: None,
+            decision: Some(decision),
+        } => {
+            let allowed = match decision.as_str() {
+                "accept" => true,
+                "decline" | "cancel" => false,
+                _ => return Err(unsupported("Choose a one-time approval decision")),
+            };
+            let run_id = service
+                .read(|ws| ws.threads.get(&thread_id)?.runs.last().map(|run| run.id))?
+                .ok_or_else(|| missing("Run"))?;
+            service.respond_to_approval(&thread_id, run_id, request_id, allowed)?;
+            service.read(|ws| ws.sequence)?
+        }
+        ThreadCommand::Respond { .. } => {
+            return Err(unsupported("Expected answers or an approval decision"));
+        }
         ThreadCommand::SelectModel {
             thread_id,
             model_selection,
         } => {
             service
                 .edit(|workspace| {
+                    service.prepare_antigravity_switch(
+                        workspace,
+                        &thread_id,
+                        &model_selection.selection,
+                    )?;
                     let thread = workspace.thread_mut(&thread_id)?;
                     if thread.is_side_chat() {
                         return Err(missing("Thread"));
@@ -495,6 +548,13 @@ enum ThreadCommand {
     },
     #[serde(rename = "run.interrupt")]
     Interrupt { thread_id: String, run_id: Uuid },
+    #[serde(rename = "runtime-request.respond")]
+    Respond {
+        thread_id: String,
+        request_id: Uuid,
+        answers: Option<serde_json::Map<String, Value>>,
+        decision: Option<String>,
+    },
     #[serde(rename = "thread.model-selection.set")]
     SelectModel {
         thread_id: String,

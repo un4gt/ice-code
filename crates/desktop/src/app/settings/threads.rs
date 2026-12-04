@@ -1,6 +1,6 @@
-use crate::app::style::select::select;
 use std::fmt;
 
+use ice_ui::select::select;
 use iced::{Element, widget::column};
 use shadcn_iced::{separator::separator, switch::switch};
 use t3coder_core::{

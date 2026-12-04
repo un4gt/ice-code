@@ -9,10 +9,11 @@ use crate::provider::{ProviderEvent, Turn, codex::activity::DETAIL_BYTES};
 
 #[derive(Default)]
 pub(super) struct Updates {
+    antigravity: bool,
     last_chunk: Option<(Chunk, String)>,
     sequence: u64,
     thoughts: HashSet<String>,
-    tools: HashMap<String, Tool>,
+    pub(super) tools: HashMap<String, Tool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,6 +23,13 @@ enum Chunk {
 }
 
 impl Updates {
+    pub(super) fn new(antigravity: bool) -> Self {
+        Self {
+            antigravity,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn event(&mut self, turn: &Turn, update: &Value) -> Option<ProviderEvent> {
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => self.chunk(turn, update, Chunk::Text),
@@ -100,6 +108,12 @@ impl Updates {
             },
             content: None,
             locations: None,
+            daemon: false,
+            antigravity: self.antigravity,
+            command: None,
+            directory: None,
+            output: None,
+            exit_code: None,
         });
         tool.update(update);
         Some(ProviderEvent::Activity {
@@ -109,14 +123,35 @@ impl Updates {
     }
 }
 
-struct Tool {
-    item: Activity,
+pub(super) struct Tool {
+    pub(super) item: Activity,
     content: Option<String>,
     locations: Option<String>,
+    daemon: bool,
+    antigravity: bool,
+    command: Option<String>,
+    directory: Option<String>,
+    output: Option<String>,
+    exit_code: Option<i64>,
 }
 
 impl Tool {
-    fn update(&mut self, update: &Value) {
+    pub(super) fn pending_command(&self) -> bool {
+        self.item.kind == ActivityKind::Command
+            && self.item.status == ActivityStatus::Running
+            && !self.daemon
+    }
+    pub(super) fn pending_schedule(&self) -> bool {
+        self.item.status == ActivityStatus::Running
+            && matches!(
+                self.item.title.as_str(),
+                "Run schedule" | "Running schedule"
+            )
+    }
+    pub(super) fn update(&mut self, update: &Value) {
+        if let Some(daemon) = update["rawInput"]["IsDaemon"].as_bool() {
+            self.daemon = daemon;
+        }
         if let Some(kind) = update["kind"].as_str() {
             self.item.kind = match kind {
                 "execute" => ActivityKind::Command,
@@ -149,7 +184,40 @@ impl Tool {
             }
             self.locations = tool_locations(locations);
         }
-        self.item.detail = combine([self.locations.clone(), self.content.clone()]);
+        if self.antigravity {
+            if let Some(command) = native_command(update) {
+                self.command = Some(command);
+                if self.item.kind == ActivityKind::Tool {
+                    self.item.kind = ActivityKind::Command;
+                }
+            }
+            if let Some(directory) = native_directory(update) {
+                self.directory = Some(directory);
+            }
+            if self.locations.is_none() {
+                self.locations = field(&update["rawInput"], &["TargetFile"]);
+            }
+            let output = &update["rawOutput"];
+            if let Some(text) = field(output, &["combinedOutput", "combined_output", "error"]) {
+                self.output = Some(text);
+            }
+            if let Some(code) = output["exitCode"]
+                .as_i64()
+                .or_else(|| output["exit_code"].as_i64())
+            {
+                self.exit_code = Some(code);
+            }
+        }
+        self.item.detail = combine([
+            self.command.clone(),
+            self.directory.clone(),
+            self.locations.clone(),
+            self.exit_code.map(|code| format!("Exit code: {code}")),
+            self.content.clone(),
+            self.output
+                .clone()
+                .filter(|value| Some(value) != self.content.as_ref()),
+        ]);
     }
 }
 
@@ -184,7 +252,40 @@ fn plan(turn: &Turn, update: &Value) -> Option<ProviderEvent> {
     })
 }
 
-pub(super) fn approval_prompt(tool: &Value, can_approve: bool) -> ApprovalPrompt {
+fn field(value: &Value, names: &[&str]) -> Option<String> {
+    let text = names
+        .iter()
+        .find_map(|name| value[name].as_str().filter(|s| !s.trim().is_empty()))?;
+    Some(text[..text.floor_char_boundary(DETAIL_BYTES.min(text.len()))].to_owned())
+}
+
+fn native_command(tool: &Value) -> Option<String> {
+    field(
+        &tool["rawInput"],
+        &["CommandLine", "command_line", "commandLine", "command"],
+    )
+    .or_else(|| field(&tool["rawOutput"], &["commandLine", "command_line"]))
+}
+
+fn native_directory(tool: &Value) -> Option<String> {
+    field(
+        &tool["rawInput"],
+        &[
+            "Cwd",
+            "WorkingDirectory",
+            "working_dir",
+            "workingDir",
+            "cwd",
+        ],
+    )
+    .or_else(|| field(&tool["rawOutput"], &["workingDir", "working_dir"]))
+}
+
+pub(super) fn approval_prompt(
+    tool: &Value,
+    can_approve: bool,
+    antigravity: bool,
+) -> ApprovalPrompt {
     let kind = match tool["kind"].as_str() {
         Some("edit" | "delete" | "move") => ApprovalKind::FileChange,
         _ => ApprovalKind::Command,
@@ -192,14 +293,30 @@ pub(super) fn approval_prompt(tool: &Value, can_approve: bool) -> ApprovalPrompt
     let title = tool["title"].as_str().unwrap_or("Agent tool").to_owned();
     // Command strings and paths help the user identify what is being approved.
     // Arbitrary raw input fields may contain secrets.
-    let command = tool["rawInput"]["command"].as_str().map(str::to_owned);
+    let command = if antigravity {
+        native_command(tool)
+    } else {
+        field(&tool["rawInput"], &["command"])
+    };
     let locations = tool["locations"]
         .as_array()
-        .and_then(|locations| tool_locations(locations));
+        .and_then(|locations| tool_locations(locations))
+        .or_else(|| {
+            antigravity
+                .then(|| field(&tool["rawInput"], &["TargetFile"]))
+                .flatten()
+        });
+    let content = if antigravity && kind == ApprovalKind::FileChange {
+        tool["content"]
+            .as_array()
+            .and_then(|blocks| tool_content(blocks))
+    } else {
+        None
+    };
     ApprovalPrompt {
         kind,
-        detail: combine([Some(title), command, locations]),
-        directory: None,
+        detail: combine([Some(title), command, locations, content]),
+        directory: antigravity.then(|| native_directory(tool)).flatten(),
         reason: Some("ACP agent requested permission for this tool".into()),
         can_approve,
     }

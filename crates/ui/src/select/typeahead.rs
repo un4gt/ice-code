@@ -44,6 +44,7 @@ pub(super) fn trigger<'a, M: Clone + 'a>(
         current,
     })
 }
+
 struct TypeaheadTrigger<'a, Message> {
     content: Element<'a, Message>,
     /// The label of the enabled options, and the message selecting them.

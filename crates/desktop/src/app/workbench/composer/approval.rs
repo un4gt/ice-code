@@ -61,20 +61,34 @@ impl Panel {
                     .expect("a pending run has a thread")
                     .id
                     .clone();
-                let super::Service::Local(session) = context.service else {
-                    return Task::none();
-                };
-                let session = session.clone();
                 let run = run.id;
                 let id = current.id;
                 self.answering = Some(approval.clone());
                 self.error = None;
-                Task::perform(
-                    backend::blocking(move || {
-                        session.respond_to_approval(&thread, run, id, allowed)
-                    }),
-                    move |result| Message::Answered { approval, result },
-                )
+                let done = move |result| Message::Answered { approval, result };
+                match context.service {
+                    super::Service::Local(session) => {
+                        let session = session.clone();
+                        Task::perform(
+                            backend::blocking(move || {
+                                session.respond_to_approval(&thread, run, id, allowed)
+                            }),
+                            done,
+                        )
+                    }
+                    super::Service::Remote(remote) => {
+                        let remote = remote.clone();
+                        Task::perform(
+                            async move {
+                                remote.call("orchestration.dispatchCommand", serde_json::json!({
+                                "type":"runtime-request.respond","commandId":uuid::Uuid::new_v4(),
+                                "threadId":thread,"requestId":id,"decision":if allowed {"accept"} else {"decline"}
+                            })).await.map_err(|e| e.to_string())
+                            },
+                            done,
+                        )
+                    }
+                }
             }
             Message::Answered { approval, result } => {
                 if self

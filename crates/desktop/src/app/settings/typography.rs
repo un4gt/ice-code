@@ -1,6 +1,6 @@
-use crate::app::style::select::select;
 use std::fmt;
 
+use ice_ui::select::select;
 use iced::{Element, Font, font, widget::column};
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{separator::separator, switch::switch};

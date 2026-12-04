@@ -3,25 +3,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ice_code_server::local::{
+    Branch, Comparison, Repository, RepositoryAction, files::WorkspaceFiles,
+};
+use ice_ui::{
+    dropdown_menu,
+    menu::{item, menu},
+};
 use iced::{
     Center, Element, Fill, Task,
     widget::{column, container, row, text},
 };
 use shadcn_iced::{
-    button::Size,
-    checkbox::checkbox,
-    dialog::dialog,
-    dropdown_menu::dropdown_menu,
-    icon::lucide,
-    input::input,
-    menu::{item, menu},
-    popover::popover_with_width,
-    primitive::Align,
+    button::Size, checkbox::checkbox, dialog::dialog, icon::lucide, input::input,
+    popover::popover_with_width, primitive::Align,
 };
 use t3coder_core::orchestration::Thread;
-use t3coder_server::local::{
-    Branch, Comparison, Repository, RepositoryAction, files::WorkspaceFiles,
-};
 
 use super::{control, error_text, label, placeholder};
 use crate::app::{
@@ -49,6 +46,8 @@ pub(in crate::app) enum Message {
 pub(in crate::app) enum CommitMessage {
     Open,
     Edit(String),
+    Generate,
+    Generated(uuid::Uuid, Result<String, String>),
     StageAll(bool),
     Save,
     Dismiss,
@@ -70,6 +69,7 @@ pub(super) struct Pane {
 }
 
 struct CommitForm {
+    generating: Option<uuid::Uuid>,
     text: String,
     stage_all: bool,
 }
@@ -133,7 +133,11 @@ impl Pane {
         )
     }
 
-    pub(super) fn update(&mut self, message: Message) -> Task<Message> {
+    pub(super) fn update(
+        &mut self,
+        message: Message,
+        session: Option<&ice_code_server::local::Session>,
+    ) -> Task<Message> {
         match message {
             Message::Read { request, snapshot } if request == self.request => {
                 self.reading = false;
@@ -153,7 +157,7 @@ impl Pane {
                 return self.apply(RepositoryAction::Switch(branch));
             }
             Message::Push => return self.apply(RepositoryAction::Push),
-            Message::Commit(message) => return self.update_commit(message),
+            Message::Commit(message) => return self.update_commit(message, session),
             Message::Applied { path, result } => {
                 self.pending.remove(&path);
                 if self.path.as_ref() == Some(&path) {
@@ -169,7 +173,11 @@ impl Pane {
         Task::none()
     }
 
-    fn update_commit(&mut self, message: CommitMessage) -> Task<Message> {
+    fn update_commit(
+        &mut self,
+        message: CommitMessage,
+        session: Option<&ice_code_server::local::Session>,
+    ) -> Task<Message> {
         if self.busy() {
             return Task::none();
         }
@@ -180,19 +188,53 @@ impl Pane {
                 {
                     self.action_error = None;
                     self.commit = Some(CommitForm {
+                        generating: None,
                         text: String::new(),
                         stage_all: !repo.staged,
                     });
                     return iced::widget::operation::focus("details-commit-message");
                 }
             }
+            CommitMessage::Generate => {
+                let (Some(session), Some(thread), Some(form)) =
+                    (session.cloned(), self.thread.clone(), self.commit.as_mut())
+                else {
+                    return Task::none();
+                };
+                if form.generating.is_some() {
+                    return Task::none();
+                }
+                let id = uuid::Uuid::new_v4();
+                form.generating = Some(id);
+                let stage_all = form.stage_all;
+                return Task::perform(
+                    async move {
+                        session
+                            .generate_commit_subject(&thread, stage_all)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |r| Message::Commit(CommitMessage::Generated(id, r)),
+                );
+            }
+            CommitMessage::Generated(id, result) => {
+                if let Some(form) = self.commit.as_mut().filter(|f| f.generating == Some(id)) {
+                    form.generating = None;
+                    match result {
+                        Ok(text) => form.text = text,
+                        Err(error) => self.action_error = Some(error),
+                    }
+                }
+            }
             CommitMessage::Edit(value) => {
                 if let Some(form) = &mut self.commit {
+                    form.generating = None;
                     form.text = value;
                 }
             }
             CommitMessage::StageAll(value) => {
                 if let Some(form) = &mut self.commit {
+                    form.generating = None;
                     form.stage_all = value;
                 }
             }
@@ -306,6 +348,18 @@ impl Pane {
         }
         let content = column![
             field,
+            self.thread.as_ref().map(|_| style::control(
+                if form.generating.is_some() {
+                    "Generating…"
+                } else {
+                    "Generate message"
+                },
+                ButtonStyle::Quiet
+            )
+            .on_press_maybe(
+                (!busy && form.generating.is_none())
+                    .then_some(Message::Commit(CommitMessage::Generate))
+            )),
             checkbox(form.stage_all)
                 .label("Stage all repository changes")
                 .on_toggle(|value| Message::Commit(CommitMessage::StageAll(value)))
@@ -363,7 +417,7 @@ fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Messa
             row![
                 icon.sized(14).color(cs.muted),
                 text(title)
-                    .size(14)
+                    .size(ice_ui::DEFAULT_TEXT_SIZE)
                     .width(Fill)
                     .wrapping(iced::widget::text::Wrapping::None),
                 current.then(|| lucide::CHECK.sized(13).color(cs.accent))

@@ -803,21 +803,19 @@ async fn real_delegate_pi_flash_max_returns_child_output() -> io::Result<()> {
     let home = tempfile::tempdir()?;
     let (service, grant) = fixture(home.path())?;
     service.set_provider_enabled("pi", true).await?;
-    let client = reqwest::Client::new();
+    let client = t3coder_core::http::Client::new(t3coder_core::http::Options::default())?;
     let invoke = |name: &'static str, arguments: Value| {
-        let req = client.post(grant.url())
+        let req = client
+            .request(t3coder_core::http::Method::POST, grant.url())
             .header("Authorization", grant.authorization())
             .json(&json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":name,"arguments":arguments}}));
         async move {
-            let reply: Value = req
-                .send()
-                .await
-                .map_err(io::Error::other)?
-                .error_for_status()
-                .map_err(io::Error::other)?
-                .json()
-                .await
-                .map_err(io::Error::other)?;
+            let mut response = req.send().await?.error_for_status()?;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                body.extend_from_slice(&chunk);
+            }
+            let reply: Value = serde_json::from_slice(&body).map_err(io::Error::other)?;
             assert_eq!(reply["result"]["isError"], false, "{reply}");
             let result = reply["result"]["structuredContent"].clone();
             check_reference_result(name, &result);

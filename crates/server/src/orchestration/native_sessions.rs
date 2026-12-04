@@ -14,15 +14,36 @@ mod tests;
 
 pub(super) struct LiveAcp {
     servers: std::collections::BTreeMap<String, serde_json::Value>,
-    connection: Connected,
+    connection: IdleConnection,
+    pub(super) instance: String,
     native_id: String,
     directory: PathBuf,
     configuration: ProviderInstanceConfig,
 }
 
+enum IdleConnection {
+    Parked(Box<Connected>),
+    Listening {
+        take: tokio::sync::oneshot::Sender<()>,
+        worker: tokio::task::JoinHandle<io::Result<Connected>>,
+    },
+}
+impl IdleConnection {
+    async fn take(self) -> io::Result<Connected> {
+        match self {
+            Self::Parked(connection) => Ok(*connection),
+            Self::Listening { take, worker } => {
+                let _ = take.send(());
+                worker.await.map_err(io::Error::other)?
+            }
+        }
+    }
+}
 impl LiveAcp {
-    pub(super) async fn close(mut self) {
-        let _ = self.connection.close().await;
+    pub(super) async fn close(self) {
+        if let Ok(mut connection) = self.connection.take().await {
+            let _ = connection.close().await;
+        }
     }
 }
 
@@ -74,11 +95,32 @@ impl Orchestration {
             _ = stop.changed() => return Ok(TurnStatus::Interrupted),
             result = self.open_native(job, &configuration, live, &servers) => result?,
         };
-        let outcome = self
-            .run(connection.provider(), &native_id, job, stop, commands)
-            .await;
-        if configuration.driver == ProviderDriver::Acp
-            && matches!(outcome, Ok(TurnStatus::Completed | TurnStatus::Interrupted))
+        let outcome = if job.continuation {
+            let Connected::Acp(acp) = &mut connection else {
+                return Err(io::Error::other("Background session is unavailable"));
+            };
+            let turn = acp.continue_wake(job.options.permissions)?;
+            self.edit(|workspace| {
+                let thread = workspace.thread_mut(&job.thread_id)?;
+                thread.start_run()?;
+                let run = thread
+                    .runs
+                    .last_mut()
+                    .ok_or_else(|| io::Error::other("Background run is unavailable"))?;
+                run.provider_turn_id = Some(turn.turn_id.clone());
+                run.provider_thread_id = Some(turn.thread_id.clone());
+                Ok(())
+            })?;
+            self.observe_turn(acp.as_mut(), turn, job, stop, commands)
+                .await
+        } else {
+            self.run(connection.provider(), &native_id, job, stop, commands)
+                .await
+        };
+        if matches!(
+            configuration.driver,
+            ProviderDriver::Acp | ProviderDriver::Antigravity
+        ) && matches!(outcome, Ok(TurnStatus::Completed | TurnStatus::Interrupted))
         {
             let mut store = self.lock()?;
             if !store.shutting_down
@@ -88,11 +130,17 @@ impl Orchestration {
                     .get(&job.thread_id)
                     .is_some_and(|thread| thread.metadata.archived_at.is_none())
             {
+                let connection = if configuration.driver == ProviderDriver::Antigravity {
+                    self.listen_antigravity(connection, job)
+                } else {
+                    IdleConnection::Parked(Box::new(connection))
+                };
                 store.idle_acp.insert(
                     job.thread_id.clone(),
                     LiveAcp {
                         servers,
                         connection,
+                        instance: job.instance_id.clone(),
                         native_id,
                         directory: job.directory.clone(),
                         configuration,
@@ -110,6 +158,125 @@ impl Orchestration {
         outcome
     }
 
+    fn listen_antigravity(
+        self: &Arc<Self>,
+        mut connection: Connected,
+        job: &Job,
+    ) -> IdleConnection {
+        let service = Arc::downgrade(self);
+        let thread = job.thread_id.clone();
+        let instance = job.instance_id.clone();
+        let previous = job.id;
+        let mut changes = self.changes.subscribe();
+        let (take, mut requested) = tokio::sync::oneshot::channel();
+        let worker = self.runtime.spawn(async move {
+            let Connected::Acp(acp) = &mut connection else {
+                return Err(io::Error::other("Expected an Antigravity session"));
+            };
+            'listen: loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = &mut requested => break,
+                    event = acp.idle_event() => event?,
+                };
+                let Some(service) = service.upgrade() else {
+                    break;
+                };
+                if let Some(event) = event {
+                    if event.timeline_turn().is_some() {
+                        service.background_event(&thread, &instance, event)?;
+                    }
+                    continue;
+                }
+                // A wake can arrive before execute() publishes the previous run's result.
+                while service.lock()?.active.contains_key(&previous) {
+                    tokio::select! {
+                        _ = &mut requested => {
+                            acp.dismiss_wake()?;
+                            break 'listen;
+                        }
+                        result = changes.changed() => { result.map_err(io::Error::other)?; }
+                    }
+                }
+                if service.start_antigravity_wake(&thread, previous)? {
+                    break;
+                }
+                acp.dismiss_wake()?;
+            }
+            Ok(connection)
+        });
+        IdleConnection::Listening { take, worker }
+    }
+
+    fn start_antigravity_wake(
+        self: &Arc<Self>,
+        thread_id: &str,
+        previous: uuid::Uuid,
+    ) -> io::Result<bool> {
+        let mut store = self.lock()?;
+        let Some(live) = store.idle_acp.get(thread_id) else {
+            return Ok(false);
+        };
+        let mut draft = store.workspace.clone();
+        let thread = draft.thread_mut(thread_id)?;
+        let Some(last) = thread.runs.last() else {
+            return Ok(false);
+        };
+        if store.shutting_down
+            || last.id != previous
+            || last.status != super::RunStatus::Completed
+            || thread.side_chat.is_some()
+            || thread.metadata.archived_at.is_some()
+            || thread.native_id.as_deref() != Some(&live.native_id)
+            || thread.model != last.model
+            || !self
+                .catalog
+                .borrow()
+                .get(&live.instance)
+                .is_some_and(|c| c.enabled_for(Some(&thread.project_id)))
+        {
+            return Ok(false);
+        }
+        let run = super::Run::new(
+            last.model.clone(),
+            last.options.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            String::new(),
+            Vec::new(),
+        );
+        let mut job = Job::new(&draft, &draft.threads[thread_id], &run);
+        job.continuation = true;
+        draft.thread_mut(thread_id)?.runs.push(run);
+        self.commit(&mut store, draft)?;
+        self.spawn_job(&mut store, job);
+        Ok(true)
+    }
+
+    pub(super) fn background_event(
+        &self,
+        thread: &str,
+        instance: &str,
+        event: crate::provider::ProviderEvent,
+    ) -> io::Result<()> {
+        let mut store = self.lock()?;
+        let Some(turn) = event.timeline_turn() else {
+            return Ok(());
+        };
+        let mut draft = store.workspace.clone();
+        let run = draft.thread_mut(thread)?.runs.iter_mut().rev().find(|r| {
+            r.model.instance_id == instance
+                && r.provider_thread_id.as_deref() == Some(&turn.thread_id)
+                && r.provider_turn_id.as_deref() == Some(&turn.turn_id)
+        });
+        if let Some(run) = run
+            && event.apply_timeline(run)
+        {
+            draft.thread_mut(thread)?.updated_at = t3coder_core::orchestration::timestamp();
+            self.commit(&mut store, draft)?;
+        }
+        Ok(())
+    }
+
     async fn open_native(
         &self,
         job: &Job,
@@ -120,13 +287,21 @@ impl Orchestration {
         if let Some(live) = live {
             if job.native_id.as_deref() == Some(&live.native_id)
                 && job.directory == live.directory
-                && configuration.driver == live.configuration.driver
-                && configuration.options == live.configuration.options
+                && job.instance_id == live.instance
+                && configuration.same_launch(&live.configuration)
                 && servers == &live.servers
             {
-                return Ok((live.connection, live.native_id));
+                if let Ok(connection) = live.connection.take().await {
+                    return Ok((connection, live.native_id));
+                }
+            } else {
+                live.close().await;
             }
-            live.close().await;
+        }
+        if job.continuation {
+            return Err(io::Error::other(
+                "The Antigravity process that requested this continuation is no longer available",
+            ));
         }
         let mut connection = self
             .native_providers

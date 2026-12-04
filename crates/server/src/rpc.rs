@@ -15,6 +15,8 @@ use crate::{ServerState, auth};
 
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
+#[cfg(test)]
+mod antigravity_tests;
 mod commands;
 mod projection;
 mod providers;
@@ -503,6 +505,7 @@ async fn reply(
                 | "server.reportClientActivity"
                 | "subscribeServerLifecycle"
                 | "server.refreshProviders" => "orchestration:read",
+                "server.antigravityAction" => "providers:manage",
                 "server.updateSettings" if payload.get("providerInstanceMutation").is_some() => {
                     "providers:manage"
                 }
@@ -526,6 +529,7 @@ async fn reply(
                 | "subscribeProjectClones"
                 | "orchestration.searchMessages"
                 | "orchestration.getThreadProjection"
+                | "orchestration.getSubagentThread"
                 | "orchestration.getArchivedShellSnapshot"
                 | "subscribeDeviceState" => "orchestration:read",
                 _ => return Some(defect(id, format!("Unsupported operation: {tag}"))),
@@ -564,6 +568,7 @@ async fn reply(
                 "server.getConfig" => Ok(config(state)),
                 "server.getSettings" => environment_config(state).map(|(settings,_)|settings),
                 "server.updateSettings" => providers::update(state, payload).await,
+                "server.antigravityAction" => providers::antigravity_action(state,payload,&client.id).await,
                 "server.refreshProviders" => {
                     providers::refresh(state, &payload).await
                 }
@@ -581,12 +586,16 @@ async fn reply(
                 "workspace.referenceFiles" => commands::reference_files(state, payload).await,
                 "filesystem.browse" => commands::browse(state, payload).await,
                 "projects.mutate" => commands::project(state, payload).await,
-                "orchestration.launchThread" => commands::launch(state, payload),
-                "orchestration.dispatchCommand" => commands::dispatch(state, payload).await,
+                "orchestration.launchThread" => commands::launch(state, payload, &client.id),
+                "orchestration.dispatchCommand" => commands::dispatch(state, payload, &client.id).await,
                 "secrets.answerRequest" => serde_json::from_value::<crate::mcp::secrets::Answer>(payload)
                     .map_err(|_| commands::missing("Secret request answer"))
                     .and_then(|answer| answer.apply(&state.orchestration))
                     .map(|()| Value::Null),
+                "orchestration.getSubagentThread" => match (payload["threadId"].as_str(), serde_json::from_value::<Vec<String>>(payload["path"].clone())) {
+                    (Some(id), Ok(path)) => state.orchestration.subagent_thread(id, &path).await.and_then(|thread| serde_json::to_value(thread).map_err(io::Error::other)),
+                    _ => Err(commands::missing("Thread and subagent path")),
+                },
                 "orchestration.getThreadProjection" => payload["threadId"]
                     .as_str()
                     .ok_or_else(|| commands::missing("Thread ID"))

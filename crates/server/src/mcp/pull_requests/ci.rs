@@ -3,6 +3,7 @@ use crate::local::pull_request::Error as GithubError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+use t3coder_core::http::{Client, Options, header};
 
 fn action_job(repo: &Repository, check: &Value) -> Option<u64> {
     let url = url::Url::parse(check["url"].as_str()?).ok()?;
@@ -28,7 +29,7 @@ async fn logs(
     repo: &Repository,
     check: &Value,
     tail: usize,
-    http: &reqwest::Client,
+    http: &Client,
 ) -> Result<Value> {
     let mut entry =
         json!({"name":check["name"],"url":check["url"],"log":null,"truncated":false,"detail":null});
@@ -40,9 +41,10 @@ async fn logs(
         .get(format!(
             "https://api.github.com/repos/{repo}/actions/jobs/{job}/logs"
         ))
+        .header(header::USER_AGENT, "ice-code")
         .header("X-GitHub-Api-Version", "2022-11-28");
     if let Ok(token) = std::env::var("ICE_GITHUB_TOKEN") {
-        request = request.bearer_auth(token);
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
     let mut response = request
         .send()
@@ -236,12 +238,14 @@ pub(super) async fn call(
     if !(1..=2000).contains(&tail) {
         return Err(Error::invalid("tailLines must be between 1 and 2000."));
     }
-    let http = reqwest::Client::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(60))
-        .user_agent("ice-code")
-        .build()
-        .map_err(|e| Error::code("orchestration_error", e.to_string()))?;
+    let http = Client::new(Options {
+        https_only: true,
+        follow_redirects: true,
+        use_env_proxy: true,
+        timeout: Some(Duration::from_secs(60)),
+        ..Default::default()
+    })
+    .map_err(|e| Error::code("orchestration_error", e.to_string()))?;
     let mut rows = Vec::new();
     for check in &selected {
         rows.push(logs(client, repo, check, tail as usize, &http).await?);

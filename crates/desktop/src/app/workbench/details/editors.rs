@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
+use ice_code_server::local::{Editor, installed_editors};
 use iced::{
     Center, Element, Fill, Task,
     widget::{Space, column, row, svg, text},
 };
 use shadcn_iced::{icon::lucide, popover::popover_with_width, primitive::Align};
-use t3coder_server::local::{Editor, installed_editors};
 
 use super::{control, error_text, label};
 use crate::app::{
@@ -126,7 +126,9 @@ impl Pane {
                 control(
                     row![
                         editor_icon(editor.id, cs),
-                        text(editor.label).size(13).width(Fill),
+                        text(editor.label)
+                            .size(ice_ui::DEFAULT_TEXT_SIZE)
+                            .width(Fill),
                         selected.then(|| lucide::CHECK.sized(14).color(cs.accent)),
                     ]
                     .spacing(8)

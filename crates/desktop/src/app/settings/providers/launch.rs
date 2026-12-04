@@ -116,6 +116,11 @@ pub(super) fn environment(
         )
     ];
     for (i, var) in options.environment.iter().enumerate() {
+        if draft.driver == ProviderDriver::Antigravity
+            && var.name.eq_ignore_ascii_case("GEMINI_API_KEY")
+        {
+            continue;
+        }
         let name = draft.clone();
         let value = draft.clone();
         let sensitive = draft.clone();

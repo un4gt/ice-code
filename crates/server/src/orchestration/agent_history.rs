@@ -21,6 +21,28 @@ impl Orchestration {
                 "Invalid subagent path",
             ));
         }
+        let antigravity = self.read(|w| {
+            let thread = w.threads.get(thread_id).filter(|t| !t.is_side_chat())?;
+            let catalog = self.catalog.borrow();
+            let provider = catalog.get(&thread.model.instance_id)?;
+            (provider.driver == crate::local::ProviderDriver::Antigravity).then_some((
+                thread.native_id.clone()?,
+                thread.model.clone(),
+                provider.runtime.environment_auth,
+            ))
+        })?;
+        if let Some((native, model, environment_auth)) = antigravity {
+            use crate::provider::antigravity::profile;
+            let profile =
+                profile::active_root(self.userdata(), &model.instance_id, environment_auth)
+                    .join(profile::app_data_name(environment_auth));
+            let path = path.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                crate::provider::antigravity::children::history(&profile, &native, &path, &model)
+            })
+            .await
+            .map_err(io::Error::other)?;
+        }
         let (mut parent, model, mut agents, project_id) = self
             .read(|workspace| {
                 let thread = workspace.threads.get(thread_id).filter(|thread| {

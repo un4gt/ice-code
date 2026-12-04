@@ -1,6 +1,6 @@
-use crate::app::style::select::select;
 use std::{fmt, io};
 
+use ice_ui::select::select;
 use iced::{
     Center, Element, Fill, Task, border,
     widget::{Space, column, container, row, text},

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use t3coder_core::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
 
 pub(crate) mod acp;
+pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod discovery;
@@ -171,6 +172,46 @@ pub enum ProviderEvent {
     },
 }
 
+impl ProviderEvent {
+    pub(crate) fn timeline_turn(&self) -> Option<&Turn> {
+        match self {
+            Self::TextDelta { turn, .. }
+            | Self::TextCompleted { turn, .. }
+            | Self::Activity { turn, .. }
+            | Self::ActivityDelta { turn, .. } => Some(turn),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn apply_timeline(self, run: &mut t3coder_core::orchestration::Run) -> bool {
+        match self {
+            Self::TextDelta { item_id, delta, .. } => run.update_reply(item_id, &delta, false),
+            Self::TextCompleted { item_id, text, .. } => run.update_reply(item_id, &text, true),
+            Self::Activity { item, .. } => {
+                if run.activities.iter().any(|old| old == &item) {
+                    return false;
+                }
+                run.record_activity(item);
+            }
+            Self::ActivityDelta { item_id, delta, .. } => {
+                let Some(activity) = run.activities.iter_mut().find(|item| item.id == item_id)
+                else {
+                    return false;
+                };
+                let detail = activity.detail.get_or_insert_with(String::new);
+                let remaining = codex::activity::DETAIL_BYTES.saturating_sub(detail.len());
+                let end = delta.floor_char_boundary(remaining.min(delta.len()));
+                if end == 0 {
+                    return false;
+                }
+                detail.push_str(&delta[..end]);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TurnStatus {
@@ -178,4 +219,5 @@ pub enum TurnStatus {
     Interrupted,
     Failed { message: Option<String> },
     UsageLimit { message: String },
+    InvalidHistory { message: String },
 }

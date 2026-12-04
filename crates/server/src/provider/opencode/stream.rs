@@ -1,11 +1,11 @@
 use std::{collections::VecDeque, io, time::Duration};
 
-use reqwest::{Response, header};
 use serde::Deserialize;
 use serde_json::Value;
+use t3coder_core::http::{Response, header};
 use tokio::time::timeout;
 
-use super::api::{Api, REQUEST_TIMEOUT, content_type, protocol, transport};
+use super::api::{Api, REQUEST_TIMEOUT, content_type, protocol};
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -61,8 +61,7 @@ impl Stream {
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "OpenCode SSE heartbeat timed out")
-                })?
-                .map_err(transport)?
+                })??
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::UnexpectedEof, "OpenCode SSE disconnected")
                 })?;

@@ -1,7 +1,8 @@
 use std::{io, time::Duration};
 
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header, redirect};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, de::DeserializeOwned};
+use t3coder_core::http::{Client, Method, Options, Request, Response, StatusCode, header};
 use url::Url;
 
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
@@ -10,7 +11,7 @@ const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct Api {
     client: Client,
     origin: Url,
-    password: String,
+    authorization: String,
 }
 
 impl Api {
@@ -29,34 +30,32 @@ impl Api {
                 "OpenCode readiness URL must be a loopback HTTP origin",
             ));
         }
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .map_err(transport)?;
+        let client = Client::new(Options {
+            connect_timeout: Some(Duration::from_secs(3)),
+            ..Options::default()
+        })?;
         Ok(Self {
             client,
             origin,
-            password,
+            authorization: format!("Basic {}", STANDARD.encode(format!("opencode:{password}"))),
         })
     }
 
-    pub(super) fn request(&self, method: Method, segments: &[&str]) -> RequestBuilder {
+    pub(super) fn request(&self, method: Method, segments: &[&str]) -> Request<'_> {
         let mut url = self.origin.clone();
         if let Ok(mut path) = url.path_segments_mut() {
             path.pop_if_empty().push("api").extend(segments);
         }
         self.client
             .request(method, url)
-            .basic_auth("opencode", Some(&self.password))
+            .header(header::AUTHORIZATION, &self.authorization)
     }
 
-    pub(super) fn get(&self, segments: &[&str]) -> RequestBuilder {
+    pub(super) fn get(&self, segments: &[&str]) -> Request<'_> {
         self.request(Method::GET, segments)
     }
 
-    pub(super) async fn data<T: DeserializeOwned>(&self, request: RequestBuilder) -> io::Result<T> {
+    pub(super) async fn data<T: DeserializeOwned>(&self, request: Request<'_>) -> io::Result<T> {
         #[derive(Deserialize)]
         struct Data<T> {
             data: T,
@@ -64,7 +63,7 @@ impl Api {
         Ok(Self::json::<Data<T>>(request).await?.data)
     }
 
-    pub(super) async fn json<T: DeserializeOwned>(request: RequestBuilder) -> io::Result<T> {
+    pub(super) async fn json<T: DeserializeOwned>(request: Request<'_>) -> io::Result<T> {
         let mut response = Self::send(
             request
                 .header(header::ACCEPT, "application/json")
@@ -77,7 +76,7 @@ impl Api {
             ));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        while let Some(chunk) = response.chunk().await? {
             if body.len() + chunk.len() > MAX_JSON_BYTES {
                 return Err(protocol("OpenCode JSON response exceeded the size limit"));
             }
@@ -87,7 +86,7 @@ impl Api {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
-    pub(super) async fn empty(request: RequestBuilder) -> io::Result<()> {
+    pub(super) async fn empty(request: Request<'_>) -> io::Result<()> {
         let response = Self::send(request.timeout(REQUEST_TIMEOUT)).await?;
         if response.status() != StatusCode::NO_CONTENT {
             return Err(protocol("OpenCode did not return the expected HTTP 204"));
@@ -95,8 +94,8 @@ impl Api {
         Ok(())
     }
 
-    pub(super) async fn send(request: RequestBuilder) -> io::Result<Response> {
-        let response = request.send().await.map_err(transport)?;
+    pub(super) async fn send(request: Request<'_>) -> io::Result<Response> {
+        let response = request.send().await?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -123,15 +122,6 @@ pub(super) fn content_type(response: &Response, expected: &str) -> bool {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
-pub(super) fn transport(error: reqwest::Error) -> io::Error {
-    let kind = if error.is_timeout() {
-        io::ErrorKind::TimedOut
-    } else {
-        io::ErrorKind::ConnectionAborted
-    };
-    io::Error::new(kind, error.without_url())
 }
 
 pub(super) fn protocol(message: &'static str) -> io::Error {

@@ -8,6 +8,7 @@ use std::{
 };
 
 use ring::digest::{SHA256, digest};
+use t3coder_core::http::{Client, Options, Response};
 use tokio::time::{sleep, timeout};
 
 use super::{Config, discovery, locate_node, locate_sidecar};
@@ -244,11 +245,13 @@ fn npm_command(npm: &discovery::Executable, node: &Path) -> io::Result<tokio::pr
 }
 
 async fn download(dir: &Path) -> io::Result<()> {
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(io::Error::other)?;
+    let client = Client::new(Options {
+        https_only: true,
+        follow_redirects: true,
+        use_env_proxy: true,
+        timeout: Some(Duration::from_secs(30)),
+        ..Default::default()
+    })?;
     for &(name, checksum) in FILES {
         let url = format!(
             "https://raw.githubusercontent.com/un4gt/ice-code/{REVISION}/crates/server/src/provider/claude/sidecar/{name}"
@@ -257,10 +260,9 @@ async fn download(dir: &Path) -> io::Result<()> {
             .get(url)
             .send()
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(io::Error::other)?;
+            .and_then(Response::error_for_status)?;
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+        while let Some(chunk) = response.chunk().await? {
             if bytes.len() + chunk.len() > 256 * 1024 {
                 return Err(io::Error::other(format!("{name} exceeds download limit")));
             }

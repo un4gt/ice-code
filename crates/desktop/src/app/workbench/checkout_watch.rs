@@ -23,7 +23,7 @@ fn git_path_changed(dir: &Path, path: &Path, kind: EventKind) -> bool {
 }
 
 fn watch(root: &Path, signal: mpsc::Sender<()>) -> notify::Result<RecommendedWatcher> {
-    let directories = t3coder_server::local::files::WorkspaceFiles(root.to_owned())
+    let directories = ice_code_server::local::files::WorkspaceFiles(root.to_owned())
         .git_directories()
         .ok();
     let metadata = directories

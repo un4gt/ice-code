@@ -20,6 +20,12 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
+      - name: Check banned dependencies
+        if: runner.os == 'Linux'
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --locked --all-features
+          command: check bans
       - uses: ./.github/actions/rust
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked

@@ -7,6 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use t3coder_core::http::{Client, Options, Response};
 
 use super::{Record, Speed, write_atomic};
 
@@ -420,18 +421,19 @@ pub(super) async fn refresh(userdata: &Path) -> io::Result<PriceTable> {
 }
 
 async fn download() -> io::Result<(Vec<u8>, PriceTable)> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(io::Error::other)?;
+    let client = Client::new(Options {
+        use_env_proxy: true,
+        follow_redirects: true,
+        timeout: Some(Duration::from_secs(8)),
+        ..Options::default()
+    })?;
     let mut response = client
         .get(RATES_URL)
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(io::Error::other)?;
+        .and_then(Response::error_for_status)?;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+    while let Some(chunk) = response.chunk().await? {
         if bytes.len() + chunk.len() > MAX_RATES_FILE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

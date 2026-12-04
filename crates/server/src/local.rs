@@ -336,6 +336,14 @@ impl Session {
         .await
     }
 
+    pub async fn antigravity_action(
+        &self,
+        id: &str,
+        action: t3coder_core::provider::antigravity::Action,
+    ) -> io::Result<Option<t3coder_core::provider::antigravity::SignIn>> {
+        self.0.antigravity_action(id, action, None).await
+    }
+
     pub async fn configure_instance(&self, id: String, edit: InstanceEdit) -> io::Result<()> {
         self.0.configure_provider(&id, edit).await
     }

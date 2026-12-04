@@ -1,0 +1,11 @@
+[bans]
+multiple-versions = "allow"
+deny = [
+    { name = "aws-lc-sys" },
+    { name = "octocrab" },
+    { name = "reqwest" },
+]
+
+[[bans.features]]
+crate = "tokio-tungstenite"
+deny = ["rustls", "tokio-rustls", "__rustls-tls", "rustls-tls-native-roots", "rustls-tls-webpki-roots"]

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ice_code_server::local::{ProviderCatalog, ProviderDriver};
 use iced::{
     Center, Element, Fill, Padding,
     widget::{column, container, row, text},
@@ -10,7 +11,6 @@ use t3coder_core::{
     orchestration::{ModelSelection, ProviderModel},
     provider::{ModelPreferencesPatch, VisibilityChange},
 };
-use t3coder_server::local::{ProviderCatalog, ProviderDriver};
 
 use super::super::{TEXT_XS, rem};
 use super::{Change, Editor, Message, SettingsMessage, message};
@@ -130,7 +130,11 @@ pub(super) fn view<'a>(
             }))
         }),
         text(summary).size(rem(0.6875)).color(cs.muted),
-        (catalog.driver != ProviderDriver::Acp && editor.model_input.is_none()).then(|| {
+        (!matches!(
+            catalog.driver,
+            ProviderDriver::Acp | ProviderDriver::Antigravity
+        ) && editor.model_input.is_none())
+        .then(|| {
             style::control("Add custom model", ButtonStyle::Quiet)
                 .icon(lucide::PLUS)
                 .size(Size::Xs)

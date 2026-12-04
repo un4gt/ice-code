@@ -1,0 +1,13 @@
+[package]
+name = "ice-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iced = { workspace = true, features = ["advanced"] }
+shadcn-iced = { workspace = true, features = ["geist", "lucide"] }
+unicode-segmentation = "1"
+
+[dev-dependencies]
+iced = { workspace = true, features = ["tiny-skia", "advanced-shaping"] }
+tokio = { workspace = true, features = ["macros", "rt"] }

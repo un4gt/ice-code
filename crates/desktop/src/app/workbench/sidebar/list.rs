@@ -3,6 +3,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+use ice_ui::{
+    dropdown_menu,
+    menu::{item, menu},
+};
 use iced::{
     Center, Element, Fill,
     widget::{Column, Space, column, container, row, text},
@@ -10,9 +14,7 @@ use iced::{
 use shadcn_iced::{
     avatar::{Size as AvatarSize, avatar, avatar_group},
     button::Size,
-    dropdown_menu::dropdown_menu,
     icon::lucide,
-    menu::{item, menu},
     primitive::Align,
     tooltip::tooltip,
 };

@@ -133,14 +133,14 @@ pub struct TurnOptions {
     pub interaction_mode: InteractionMode,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalKind {
     Command,
     FileChange,
     McpElicitation,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPrompt {
     pub kind: ApprovalKind,
     pub detail: Option<String>,
@@ -149,14 +149,14 @@ pub struct ApprovalPrompt {
     pub can_approve: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingApproval {
     pub id: Uuid,
     pub created_at: String,
     pub prompt: ApprovalPrompt,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingQuestion {
     pub id: Uuid,
     pub created_at: String,
@@ -738,7 +738,20 @@ impl Run {
     }
 
     pub fn finish(&mut self, status: RunStatus, error: Option<String>) {
+        self.finish_with_background_tools(status, error, false)
+    }
+
+    pub fn finish_with_background_tools(
+        &mut self,
+        status: RunStatus,
+        error: Option<String>,
+        background: bool,
+    ) {
         for activity in &mut self.activities {
+            if background && status == RunStatus::Completed && activity.id.starts_with("acp:tool:")
+            {
+                continue;
+            }
             if activity.status == ActivityStatus::Running {
                 activity.status = match status {
                     RunStatus::Completed => ActivityStatus::Completed,

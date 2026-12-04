@@ -1,10 +1,10 @@
-use crate::app::style::select::select;
 use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
 };
 
+use ice_ui::select::select;
 use iced::{
     Center, Element, Fill, Padding, Size, Task,
     widget::{Space, column, container, row, text, text_editor},
@@ -448,6 +448,7 @@ pub(super) enum Action {
     Environment(EnvironmentChange),
     RefreshProviders,
     LanguageChanged(&'static str),
+    Antigravity(providers::antigravity::Request),
     ConfigureProvider(providers::Change, Option<uuid::Uuid>),
     ReviewGuides(bool),
     RenameProject {
