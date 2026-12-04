@@ -3,7 +3,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-use t3coder_core::runtime::{DEFAULT_PORT, RuntimeBinding, RuntimeMode};
+use ice::runtime::{DEFAULT_PORT, RuntimeBinding, RuntimeMode};
 
 #[test]
 fn only_an_implicit_web_port_has_a_fallback() {

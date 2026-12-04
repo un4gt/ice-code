@@ -2,7 +2,7 @@
 
 use std::{io, time::Duration};
 
-use t3coder_core::desktop_ipc::{Listener, connect};
+use ice::desktop_ipc::{Listener, connect};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,

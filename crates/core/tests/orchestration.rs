@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf};
 
-use t3coder_core::{
+use ice::{
     environment::EnvironmentIdentity,
     orchestration::{
         ApprovalKind, ApprovalPrompt, ModelSelection, PendingApproval, RunStatus, ThreadMetadata,

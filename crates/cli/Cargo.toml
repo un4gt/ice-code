@@ -10,7 +10,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true, features = ["derive", "env"] }
 clap_complete.workspace = true
-t3coder-core = { path = "../core" }
+t3coder-core = { package = "ice", path = "../core" }
 ice-code-server = { path = "../server" }
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 url.workspace = true

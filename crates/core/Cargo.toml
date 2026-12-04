@@ -1,5 +1,5 @@
 [package]
-name = "t3coder-core"
+name = "ice"
 version.workspace = true
 edition.workspace = true
 

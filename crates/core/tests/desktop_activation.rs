@@ -2,7 +2,7 @@
 
 use std::{io, time::Duration};
 
-use t3coder_core::{
+use ice::{
     desktop_activation::{Listener, open_workspace, read_request, write_response},
     runtime::RuntimePaths,
 };
