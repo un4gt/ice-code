@@ -700,6 +700,120 @@ async fn rejects_invalid_native_sessions_and_reports_transport_failure_once() ->
     Ok(())
 }
 
+#[test]
+fn preserves_upstream_error_from_auto_retry_and_message_end() {
+    let turn = Turn {
+        thread_id: "t".into(),
+        turn_id: "r".into(),
+    };
+    let mut pending = VecDeque::new();
+    let mut transcript = events::Transcript::default();
+    let upstream = r#"503 {"code":"model_not_found","message":"No available channel for model deepseek-ai/DeepSeek-V4.1-Flash"}"#;
+    transcript.observe(
+        &turn,
+        &json!({
+            "type": "auto_retry_end",
+            "success": false,
+            "attempt": 3,
+            "finalError": upstream,
+        }),
+        &mut pending,
+    );
+    transcript.observe(
+        &turn,
+        &json!({
+            "type": "agent_end",
+            "messages": [{
+                "role": "assistant",
+                "stopReason": "error",
+            }],
+        }),
+        &mut pending,
+    );
+    assert_eq!(
+        transcript.outcome(),
+        TurnStatus::Failed {
+            message: Some(upstream.into()),
+        }
+    );
+
+    let mut second = events::Transcript::default();
+    second.observe(
+        &turn,
+        &json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "429 rate_limit_exceeded",
+                "content": [],
+            },
+        }),
+        &mut pending,
+    );
+    assert_eq!(
+        second.outcome(),
+        TurnStatus::Failed {
+            message: Some("429 rate_limit_exceeded".into()),
+        }
+    );
+
+    // Structured JSON strips echoed credential fields and redacts secrets inside messages.
+    let mut third = events::Transcript::default();
+    third.observe(
+        &turn,
+        &json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": r#"401 {"error":{"code":"invalid_api_key","message":"Rejected sk-live-secret123456 at https://alice:hunter2@api.example.com/v1"},"headers":{"x-api-key":"topsecret999"}}"#,
+                "content": [],
+            },
+        }),
+        &mut pending,
+    );
+    let TurnStatus::Failed {
+        message: Some(sanitized),
+    } = third.outcome()
+    else {
+        panic!("expected sanitized failure");
+    };
+    assert!(sanitized.contains("invalid_api_key"), "{sanitized}");
+    assert!(!sanitized.contains("sk-live-secret123456"), "{sanitized}");
+    assert!(!sanitized.contains("hunter2"), "{sanitized}");
+    assert!(!sanitized.contains("topsecret999"), "{sanitized}");
+
+    // Very long plain HTTP error redacts credentials in linear time and caps at 600 bytes.
+    let mut fourth = events::Transcript::default();
+    let long = format!(
+        "502 x-api-key: secret_header_val api_key=secret_query_val {}",
+        "a".repeat(200_000)
+    );
+    fourth.observe(
+        &turn,
+        &json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": long,
+                "content": [],
+            },
+        }),
+        &mut pending,
+    );
+    let TurnStatus::Failed {
+        message: Some(capped),
+    } = fourth.outcome()
+    else {
+        panic!("expected capped failure");
+    };
+    assert!(capped.len() <= 600);
+    assert!(!capped.contains("secret_header_val"), "{capped}");
+    assert!(!capped.contains("secret_query_val"), "{capped}");
+}
+
 #[cfg(windows)]
 async fn wait_for_process_exit(pid: u32) -> io::Result<()> {
     use windows_sys::Win32::{

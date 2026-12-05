@@ -17,6 +17,8 @@ pub struct Config {
     #[serde(skip)]
     pub mcp_servers: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
+    pub orchestration_instructions: Option<String>,
+    #[serde(skip)]
     pub settings: ice::provider::instance::Settings,
     pub binary_path: PathBuf,
     pub launch_args: Vec<String>,
@@ -28,6 +30,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mcp_servers: Default::default(),
+            orchestration_instructions: None,
             settings: Default::default(),
             binary_path: PathBuf::from("pi"),
             launch_args: Vec::new(),
