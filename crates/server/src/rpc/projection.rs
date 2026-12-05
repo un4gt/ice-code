@@ -1,8 +1,8 @@
 //! Translate local workspace state to the pinned React client's V2 contract.
 
 use ice::orchestration::{
-    Activity, ActivityKind, ActivityStatus, Attachment, Project, SecretDelivery, SecretStatus,
-    Thread, TimelineEntry, Workspace,
+    Activity, ActivityKind, ActivityStatus, Attachment, LinkRequestStatus, Project, SecretDelivery,
+    SecretStatus, Thread, TimelineEntry, Workspace,
 };
 use serde_json::{Value, json};
 
@@ -173,6 +173,7 @@ fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
                 + run.activities.len()
                 + run.steering.len()
                 + run.secret_requests.len()
+                + run.link_requests.len()
                 + 1
         })
         .sum::<usize>();
@@ -214,7 +215,11 @@ pub(super) fn shell(workspace: &Workspace, catalogs: &ProviderCatalogs) -> Value
     })
 }
 
-pub(super) fn thread_projection(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
+pub(super) fn thread_projection(
+    thread: &Thread,
+    workspace: Option<&Workspace>,
+    catalogs: &ProviderCatalogs,
+) -> Value {
     let mut runs = Vec::new();
     let mut turns = Vec::new();
     let mut visible = Vec::new();
@@ -256,6 +261,42 @@ pub(super) fn thread_projection(thread: &Thread, catalogs: &ProviderCatalogs) ->
                         "status":activity.status,"title":activity.title,"startedAt":run.started_at,"completedAt":run.completed_at,
                         "updatedAt":run.completed_at.as_ref().unwrap_or(&thread.updated_at), "iceKind":activity.kind});
                     item.as_object_mut().expect("activity object").extend(base.as_object().expect("turn fields").clone());
+                    visible.push(json!({"position":visible.len(),"visibility":"local","sourceThreadId":thread.id,"sourceItemId":item_id,"item":item}));
+                    turns.push(item);
+                    continue;
+                }
+                TimelineEntry::Subagent(task_id) => {
+                    let item_id = format!("{}:subagent:{task_id}", run.id);
+                    let ordinal = turns.len();
+                    let task = workspace.and_then(|ws| ws.delegated_tasks.get(&task_id));
+                    let child = task.and_then(|task| workspace?.threads.get(&task.child_thread));
+                    let child_run = child.and_then(|child| child.runs.last());
+                    let status = if task.is_some_and(|t| t.cancelled) {
+                        json!("interrupted")
+                    } else if let Some(child_run) = child_run {
+                        json!(child_run.status)
+                    } else {
+                        json!("starting")
+                    };
+                    let started_at = child_run
+                        .and_then(|r| r.started_at.as_ref())
+                        .or_else(|| child_run.map(|r| &r.requested_at));
+                    let completed_at = child_run.and_then(|r| r.completed_at.as_ref());
+                    let updated_at = completed_at
+                        .or_else(|| child.map(|c| &c.updated_at))
+                        .unwrap_or(&thread.updated_at);
+                    let item = json!({
+                        "id": item_id, "threadId": thread.id, "runId": run.id, "nodeId": null,
+                        "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id,
+                        "nativeItemRef": null, "parentItemId": null, "ordinal": ordinal,
+                        "type": "subagent", "taskId": task_id,
+                        "childThreadId": child.map(|c| c.id.as_str()),
+                        "status": status,
+                        "title": child.map(|c| c.title.as_str()),
+                        "error": child_run.and_then(|r| r.error.as_ref()),
+                        "startedAt": started_at, "completedAt": completed_at,
+                        "updatedAt": updated_at,
+                    });
                     visible.push(json!({"position":visible.len(),"visibility":"local","sourceThreadId":thread.id,"sourceItemId":item_id,"item":item}));
                     turns.push(item);
                     continue;
@@ -327,6 +368,49 @@ pub(super) fn thread_projection(thread: &Thread, catalogs: &ProviderCatalogs) ->
             visible.push(json!({
                 "position":ordinal,"visibility":"local","sourceThreadId":thread.id,
                 "sourceItemId":request.id,"item":item,
+            }));
+            turns.push(item);
+        }
+        for request in &run.link_requests {
+            let ordinal = turns.len();
+            let mut item = json!({
+                "id": request.id, "threadId": thread.id, "runId": run.id, "nodeId": null,
+                "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null,
+                "parentItemId": null, "ordinal": ordinal, "title": null,
+                "type": "environment_link_request",
+                "reason": request.reason,
+                "linkStatus": request.status,
+                "status": if request.status == LinkRequestStatus::Pending { "running" } else { "completed" },
+                "startedAt": request.created_at, "completedAt": run.completed_at,
+                "updatedAt": thread.updated_at,
+            });
+            if let Some(url) = &request.url {
+                item["url"] = json!(url);
+            }
+            if let Some(env_id) = &request.environment_id {
+                item["environmentId"] = json!(env_id);
+            }
+            if let Some(hint) = &request.hint {
+                item["hint"] = json!(hint);
+            }
+            if let Some(access) = &request.requested_access {
+                item["requestedAccess"] = json!(access);
+            }
+            if let Some(linked_id) = &request.linked_environment_id {
+                item["linkedEnvironmentId"] = json!(linked_id);
+            }
+            if let Some(linked_label) = &request.linked_label {
+                item["linkedLabel"] = json!(linked_label);
+            }
+            if let Some(linked_access) = &request.linked_access {
+                item["linkedAccess"] = json!(linked_access);
+            }
+            if let Some(failure) = &request.failure {
+                item["failure"] = json!(failure);
+            }
+            visible.push(json!({
+                "position": visible.len(), "visibility": "local", "sourceThreadId": thread.id,
+                "sourceItemId": request.id, "item": item,
             }));
             turns.push(item);
         }
@@ -442,6 +526,7 @@ mod tests {
             created_at: run.requested_at.clone(),
             id: question,
             questions: vec![json!({"question":"Private text"})],
+            message_response: false,
         });
         thread.runs.push(run);
         let request = &thread_shell(thread, &Default::default())["pendingRuntimeRequest"];
@@ -457,7 +542,7 @@ mod tests {
                 .to_string()
                 .contains("Private text")
         );
-        let projection = thread_projection(thread, &Default::default());
+        let projection = thread_projection(thread, None, &Default::default());
         assert_eq!(
             projection["runs"][0]["icePendingQuestions"][0]["questions"][0]["question"],
             "Private text"
@@ -522,7 +607,7 @@ mod tests {
             ),
             fresh_context: false,
         });
-        let projection = thread_projection(thread, &Default::default());
+        let projection = thread_projection(thread, None, &Default::default());
         let items = projection["visibleTurnItems"].as_array().expect("timeline");
         let types: Vec<_> = items.iter().map(|v| v["item"]["type"].as_str()).collect();
         assert_eq!(
@@ -543,6 +628,76 @@ mod tests {
         assert_eq!(projection["runs"][1]["queuePosition"], 1);
         assert_eq!(projection["turnItems"][5]["inputIntent"], "queued_turn");
         assert_eq!(projection["messages"][3]["text"], "Later");
+        Ok(())
+    }
+
+    #[test]
+    fn subagent_projection_uses_child_status_and_timestamps() -> std::io::Result<()> {
+        use ice::orchestration::{DelegatedTask, RunStatus};
+        use uuid::Uuid;
+
+        let mut ws = Workspace::default();
+        let model = ModelSelection {
+            instance_id: "codex".into(),
+            model: "fixture".into(),
+        };
+        ws.add_project("p".into(), std::env::temp_dir(), "Project".into(), None)?;
+        ws.open_thread("parent".into(), "p".into(), "Parent".into(), model.clone())?;
+        ws.open_thread(
+            "child".into(),
+            "p".into(),
+            "Child task".into(),
+            model.clone(),
+        )?;
+        let task_id = Uuid::new_v4();
+        let mut parent_run = Run::new(
+            model.clone(),
+            Default::default(),
+            "m1".into(),
+            "Go".into(),
+            vec![],
+        );
+        parent_run.start();
+        parent_run.record_subagent(task_id);
+        parent_run.finish(RunStatus::Completed, None);
+        let parent_run_id = parent_run.id;
+        ws.thread_mut("parent")?.runs.push(parent_run);
+
+        let mut child_run = Run::new(
+            model,
+            Default::default(),
+            "c1".into(),
+            "Do work".into(),
+            vec![],
+        );
+        child_run.start();
+        child_run.finish(RunStatus::Failed, Some("503 upstream failed".into()));
+        ws.thread_mut("child")?.runs.push(child_run);
+
+        ws.delegated_tasks.insert(
+            task_id,
+            DelegatedTask {
+                id: task_id,
+                parent_thread: "parent".into(),
+                parent_run: parent_run_id,
+                child_thread: "child".into(),
+                wake_parent: true,
+                cancelled: false,
+                acknowledged: false,
+                delivered: false,
+            },
+        );
+        let parent = &ws.threads["parent"];
+        let projection = thread_projection(parent, Some(&ws), &Default::default());
+        let subagent = projection["visibleTurnItems"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|v| v["item"]["type"] == "subagent")
+            .expect("subagent item");
+        assert_eq!(subagent["item"]["status"], "failed");
+        assert_eq!(subagent["item"]["title"], "Child task");
+        assert_eq!(subagent["item"]["error"], "503 upstream failed");
         Ok(())
     }
 }

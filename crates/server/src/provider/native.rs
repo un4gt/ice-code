@@ -73,6 +73,9 @@ impl NativeProviders {
             .await
             .map(|mut provider| {
                 provider.mcp_servers = crate::mcp::configuration::sdk_servers(servers);
+                if servers.contains_key("ice-code") {
+                    provider.orchestration_instructions = Some(crate::mcp::instructions().into());
+                }
                 Connected::Claude(provider)
             }),
             ProviderDriver::OpenCode => self
@@ -90,6 +93,9 @@ impl NativeProviders {
             ProviderDriver::Pi => {
                 let mut config = pi_config(config)?;
                 config.mcp_servers = servers.clone();
+                if servers.contains_key("ice-code") {
+                    config.orchestration_instructions = Some(crate::mcp::instructions().into());
+                }
                 Pi::connect(&config, cwd, userdata, instance_id)
                     .await
                     .map(Connected::Pi)

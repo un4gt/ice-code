@@ -190,7 +190,7 @@ pub(super) fn launch(state: &ServerState, payload: Value, client: &str) -> io::R
         state.orchestration.start_initial_title(&thread.id, None);
     }
     Ok(json!({
-        "threadId": thread.id, "projection": projection::thread_projection(&thread, &state.orchestration.catalog.borrow()),
+        "threadId": thread.id, "projection": projection::thread_projection(&thread, None, &state.orchestration.catalog.borrow()),
         "resumed": false, "sequence": sequence,
     }))
 }
@@ -426,7 +426,11 @@ pub(super) async fn dispatch(
             request_id,
             answers: Some(answers),
             decision: None,
-        } => service.answer_questions(&thread_id, request_id, answers, |_| Ok(()))?,
+        } => {
+            service
+                .answer_questions(&thread_id, request_id, answers, |_| Ok(()))
+                .await?
+        }
         ThreadCommand::Respond {
             thread_id,
             request_id,
@@ -438,11 +442,22 @@ pub(super) async fn dispatch(
                 "decline" | "cancel" => false,
                 _ => return Err(unsupported("Choose a one-time approval decision")),
             };
-            let run_id = service
-                .read(|ws| ws.threads.get(&thread_id)?.runs.last().map(|run| run.id))?
+            let (run_id, dismissible_question) = service
+                .read(|ws| {
+                    let run = ws.threads.get(&thread_id)?.runs.last()?;
+                    let is_message_question = run
+                        .questions
+                        .iter()
+                        .any(|q| q.id == request_id && q.message_response);
+                    Some((run.id, is_message_question))
+                })?
                 .ok_or_else(|| missing("Run"))?;
-            service.respond_to_approval(&thread_id, run_id, request_id, allowed)?;
-            service.read(|ws| ws.sequence)?
+            if !allowed && dismissible_question {
+                service.dismiss_question(&thread_id, request_id, |_| Ok(()))?
+            } else {
+                service.respond_to_approval(&thread_id, run_id, request_id, allowed)?;
+                service.read(|ws| ws.sequence)?
+            }
         }
         ThreadCommand::Respond { .. } => {
             return Err(unsupported("Expected answers or an approval decision"));

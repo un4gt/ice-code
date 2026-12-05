@@ -337,6 +337,49 @@ impl Orchestration {
         self.publish_provider_settings(id).await
     }
 
+    pub(crate) async fn remove_provider(self: &Arc<Self>, id: &str) -> io::Result<()> {
+        if ice::provider::is_builtin_instance_id(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Built-in providers cannot be removed",
+            ));
+        }
+        let is_antigravity = registry::instances(&self.config)?
+            .get(id)
+            .is_some_and(|instance| instance.driver == ProviderDriver::Antigravity);
+        if is_antigravity {
+            self.antigravity_action(id, ice::provider::antigravity::Action::RemoveInstance, None)
+                .await?;
+            return Ok(());
+        }
+        registry::remove_instance(&self.config, id)?;
+        self.update_environment(|_, environment| {
+            for record in environment
+                .preferences
+                .project_settings_overrides
+                .values_mut()
+            {
+                record.provider_instances.remove(id);
+            }
+            environment
+                .preferences
+                .project_settings_overrides
+                .retain(|_, record| !record.is_empty());
+            Ok(())
+        })?;
+        self.inventories
+            .lock()
+            .await
+            .retain(|(instance, _), _| instance != id);
+        let mut revisions = self.probe_revisions.lock().await;
+        revisions.remove(id);
+        self.probe_cancellations.lock().await.remove(id);
+        self.catalog.send_modify(|entries| {
+            entries.remove(id);
+        });
+        Ok(())
+    }
+
     pub(crate) async fn install_claude_runtime(self: &Arc<Self>, id: &str) -> io::Result<()> {
         if !self
             .catalog

@@ -1036,6 +1036,9 @@ impl Orchestration {
                 thread_id: thread.to_owned(),
                 run_id: run,
                 options: options.clone(),
+                client_id: None,
+                peer_scopes: None,
+                read_only: false,
             })
     }
 
@@ -1240,6 +1243,7 @@ impl Orchestration {
         let mut usage_baseline = None;
         let mut pending_approvals = HashMap::<RequestId, Uuid>::new();
         let mut pending_questions = HashMap::<RequestId, Uuid>::new();
+        let mut seen_async_questions = std::collections::HashSet::<String>::new();
         loop {
             let event = if let Some(deadline) = stop_deadline {
                 tokio::time::timeout_at(deadline, provider.next_event())
@@ -1391,6 +1395,24 @@ impl Orchestration {
                         id: key,
                         created_at: timestamp(),
                         questions,
+                        message_response: false,
+                    });
+                    thread.wake_for_attention(OffsetDateTime::now_utc());
+                }
+                ProviderEvent::AsyncQuestions {
+                    turn: current,
+                    item_id,
+                    questions,
+                } if current == turn && stop_deadline.is_none() => {
+                    if !seen_async_questions.insert(item_id.clone()) {
+                        continue;
+                    }
+                    run.remove_reply(&item_id);
+                    run.questions.push(PendingQuestion {
+                        id: Uuid::new_v4(),
+                        created_at: timestamp(),
+                        questions,
+                        message_response: true,
                     });
                     thread.wake_for_attention(OffsetDateTime::now_utc());
                 }
@@ -1443,7 +1465,11 @@ impl Orchestration {
     fn persist(&self, workspace: &Workspace) -> io::Result<()> {
         let mut file =
             tempfile::NamedTempFile::new_in(self.path.parent().expect("workspace data directory"))?;
-        serde_json::to_writer(file.as_file_mut(), workspace)?;
+        {
+            let mut writer = std::io::BufWriter::new(file.as_file_mut());
+            serde_json::to_writer(&mut writer, workspace)?;
+            std::io::Write::flush(&mut writer)?;
+        }
         file.as_file().sync_all()?;
         file.persist(&self.path).map_err(|error| error.error)?;
         Ok(())

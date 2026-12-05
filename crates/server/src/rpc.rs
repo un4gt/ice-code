@@ -204,7 +204,7 @@ fn thread_view(state: &ServerState, thread_id: &str) -> io::Result<Value> {
                 .map(|thread| {
                     json!({
                         "snapshotSequence": workspace.sequence,
-                        "projection": projection::thread_projection(thread, &state.orchestration.catalog.borrow()),
+                        "projection": projection::thread_projection(thread, Some(workspace), &state.orchestration.catalog.borrow()),
                     })
                 })
         })?

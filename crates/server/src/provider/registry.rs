@@ -211,15 +211,7 @@ pub(crate) fn include_custom_models(catalog: &mut ProviderCatalog) {
             .iter()
             .any(|model| model.slug == custom.slug())
         {
-            catalog.models.push(ice::orchestration::ProviderModel {
-                slug: custom.slug().into(),
-                name: custom.name().into(),
-                is_default: false,
-                reasoning_efforts: Vec::new(),
-                default_reasoning_effort: None,
-                fast_service_tier: None,
-                supports_fast: false,
-            });
+            catalog.models.push(custom.to_provider_model());
         }
     }
 }
@@ -361,6 +353,31 @@ pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -
     );
     snapshots.finish(result.is_ok());
     result.map(|_| ())
+}
+
+pub(crate) fn remove_instance(file: &ConfigFile, id: &str) -> io::Result<()> {
+    if builtin_driver(id).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Built-in providers cannot be removed",
+        ));
+    }
+    let (_, old) = file.update_section::<BTreeMap<String, ProviderInstanceConfig>, _>(
+        "providers",
+        BTreeMap::new(),
+        |configured| {
+            let removed = configured.remove(id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "Provider instance not found")
+            })?;
+            Ok(removed.secret_snapshot)
+        },
+    )?;
+    if let Some(old) = old
+        && let Some(dir) = file.path().parent()
+    {
+        crate::orchestration::SecretStore::open(dir)?.remove_provider_values(old);
+    }
+    Ok(())
 }
 
 pub(crate) fn remove_antigravity(file: &ConfigFile, id: &str) -> io::Result<()> {

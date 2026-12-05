@@ -80,7 +80,15 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
             state.orchestration.install_claude_runtime(id).await?;
             return super::environment_config(state).map(|(settings, _)| settings);
         }
-        if !patch.is_empty() || mutation["operation"] != "upsert" {
+        if patch.is_empty() && mutation["operation"] == "remove" {
+            let id = mutation["instanceId"]
+                .as_str()
+                .ok_or_else(|| super::commands::missing("Provider ID"))?;
+            state.orchestration.remove_provider(id).await?;
+            return super::environment_config(state).map(|(settings, _)| settings);
+        }
+        let operation = mutation["operation"].as_str();
+        if !patch.is_empty() || !matches!(operation, Some("upsert" | "create")) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Expected an update to an existing provider",
@@ -89,7 +97,7 @@ pub(super) async fn update(state: &ServerState, payload: Value) -> io::Result<Va
         let id = mutation["instanceId"]
             .as_str()
             .ok_or_else(|| super::commands::missing("Provider ID"))?;
-        let create = mutation["create"].as_bool() == Some(true);
+        let create = operation == Some("create") || mutation["create"].as_bool() == Some(true);
         let catalog = state
             .orchestration
             .catalog

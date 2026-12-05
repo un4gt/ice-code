@@ -26,7 +26,10 @@ impl Delivery {
     pub(super) fn started(run: &Run) -> Self {
         let status = match run.status {
             RunStatus::Starting => "starting",
-            RunStatus::Running if !run.approvals.is_empty() || !run.questions.is_empty() => {
+            RunStatus::Running
+                if !run.approvals.is_empty()
+                    || run.questions.iter().any(|q| !q.message_response) =>
+            {
                 "waiting"
             }
             RunStatus::Running => "running",
@@ -431,71 +434,174 @@ impl Orchestration {
         Ok(response)
     }
 
-    pub(crate) fn answer_questions(
-        &self,
+    pub(crate) async fn answer_questions(
+        self: &Arc<Self>,
         thread_id: &str,
         request: Uuid,
         answers: serde_json::Map<String, serde_json::Value>,
         authorize: impl FnOnce(&Workspace) -> io::Result<()>,
     ) -> io::Result<u64> {
         use serde_json::{Value, json};
+        let message_reply = {
+            let mut store = self.lock()?;
+            authorize(&store.workspace)?;
+            let thread = store.workspace.thread_mut(thread_id)?;
+            let (run_id, run_status, run_options, pending) = thread
+                .runs
+                .iter()
+                .rev()
+                .find_map(|run| {
+                    run.questions
+                        .iter()
+                        .find(|question| question.id == request)
+                        .map(|question| (run.id, run.status, run.options.clone(), question.clone()))
+                })
+                .ok_or_else(|| invalid("The request is not a pending user question."))?;
+            if pending.message_response {
+                if !run_status.is_active() && run_status != RunStatus::Completed {
+                    return Err(invalid("The request is no longer pending."));
+                }
+                let text = format_message_answers(&pending.questions, &answers)?;
+                Some((text, run_options))
+            } else {
+                if !run_status.is_active() {
+                    return Err(invalid("The request is no longer pending."));
+                }
+                let answers = pending
+                    .questions
+                    .iter()
+                    .filter_map(|question| {
+                        let id = question["id"].as_str()?;
+                        let value = answers.get(id)?;
+                        let values = extract_answer_strings(value);
+                        Some((id.to_owned(), json!({"answers":values})))
+                    })
+                    .collect::<serde_json::Map<_, _>>();
+                let active = store
+                    .active
+                    .get(&run_id)
+                    .filter(|active| !*active.stop.borrow())
+                    .ok_or_else(|| invalid("The request is no longer pending."))?;
+                active
+                    .control
+                    .send(RunControl::Answer {
+                        id: request,
+                        answers: Value::Object(answers),
+                    })
+                    .map_err(|_| invalid("The request is no longer pending."))?;
+                let thread = store.workspace.thread_mut(thread_id)?;
+                if let Some(run) = thread.runs.iter_mut().rev().find(|run| run.id == run_id) {
+                    run.questions.retain(|item| item.id != request);
+                }
+                store.workspace.sequence += 1;
+                self.changes.send_replace(store.workspace.sequence);
+                return Ok(store.workspace.sequence);
+            }
+        };
+        let (text, options) = message_reply.ok_or_else(|| invalid("Missing message answer."))?;
+        let prompt = Prompt {
+            id: format!("async-answer:{request}"),
+            text,
+            attachments: Vec::new(),
+            model: None,
+            options,
+            output_schema: None,
+        };
+        self.deliver(
+            thread_id,
+            prompt,
+            DeliveryMode::ClientIntent(Some(ice::provider::FollowUp::Steer)),
+            false,
+            |_| Ok(()),
+        )
+        .await?;
+        let mut store = self.lock()?;
+        let mut draft = store.workspace.clone();
+        if let Ok(thread) = draft.thread_mut(thread_id) {
+            for run in &mut thread.runs {
+                run.questions.retain(|item| item.id != request);
+            }
+        }
+        self.commit(&mut store, draft)
+    }
+
+    pub(crate) fn dismiss_question(
+        &self,
+        thread_id: &str,
+        request: Uuid,
+        authorize: impl FnOnce(&Workspace) -> io::Result<()>,
+    ) -> io::Result<u64> {
         let mut store = self.lock()?;
         authorize(&store.workspace)?;
-        let thread = store.workspace.thread_mut(thread_id)?;
-        let run = thread
-            .runs
-            .last()
-            .filter(|run| run.status.is_active())
-            .ok_or_else(|| invalid("The request is no longer pending."))?;
-        let pending = run
-            .questions
-            .iter()
-            .find(|question| question.id == request)
-            .ok_or_else(|| invalid("The request is not a pending user question."))?;
-        let run_id = run.id;
-        let answers = pending
-            .questions
-            .iter()
-            .filter_map(|question| {
-                let id = question["id"].as_str()?;
-                let value = answers.get(id)?;
-                let to_string = |value: &Value| {
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string())
-                };
-                let values = match value {
-                    Value::Array(values) => values.iter().map(to_string).collect(),
-                    Value::Null => Vec::new(),
-                    value => vec![to_string(value)],
-                };
-                Some((id.to_owned(), json!({"answers":values})))
-            })
-            .collect::<serde_json::Map<_, _>>();
-        let active = store
-            .active
-            .get(&run_id)
-            .filter(|active| !*active.stop.borrow())
-            .ok_or_else(|| invalid("The request is no longer pending."))?;
-        active
-            .control
-            .send(RunControl::Answer {
-                id: request,
-                answers: Value::Object(answers),
-            })
-            .map_err(|_| invalid("The request is no longer pending."))?;
-        let thread = store.workspace.thread_mut(thread_id)?;
-        thread
-            .runs
-            .last_mut()
-            .expect("pending question has a run")
-            .questions
-            .retain(|item| item.id != request);
-        store.workspace.sequence += 1;
-        self.changes.send_replace(store.workspace.sequence);
-        Ok(store.workspace.sequence)
+        let mut draft = store.workspace.clone();
+        let thread = draft.thread_mut(thread_id)?;
+        let removed = thread.runs.iter_mut().rev().any(|run| {
+            if let Some(index) = run
+                .questions
+                .iter()
+                .position(|question| question.id == request && question.message_response)
+            {
+                run.questions.remove(index);
+                true
+            } else {
+                false
+            }
+        });
+        if !removed {
+            return Err(invalid("The request cannot be dismissed."));
+        }
+        self.commit(&mut store, draft)
     }
+}
+
+fn extract_answer_strings(value: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let to_string = |item: &Value| {
+        item.as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| item.to_string())
+    };
+    match value {
+        Value::Object(map) if map.get("answers").is_some() => map
+            .get("answers")
+            .map(extract_answer_strings)
+            .unwrap_or_default(),
+        Value::Array(values) => values.iter().map(to_string).collect(),
+        Value::Null => Vec::new(),
+        other => vec![to_string(other)],
+    }
+}
+
+fn format_message_answers(
+    questions: &[serde_json::Value],
+    answers: &serde_json::Map<String, serde_json::Value>,
+) -> io::Result<String> {
+    let mut replies = Vec::new();
+    for question in questions {
+        let Some(id) = question["id"].as_str() else {
+            continue;
+        };
+        let values: Vec<String> = answers
+            .get(id)
+            .map(extract_answer_strings)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| item.trim().to_owned())
+            .filter(|item| !item.is_empty())
+            .collect();
+        if values.is_empty() {
+            if question["optional"] == true {
+                continue;
+            }
+            return Err(invalid("Answer each question before sending."));
+        }
+        let prompt = question["question"].as_str().unwrap_or(id);
+        replies.push(format!("{prompt}\n{}", values.join(", ")));
+    }
+    if replies.is_empty() {
+        return Err(invalid("Enter an answer before sending."));
+    }
+    Ok(replies.join("\n\n"))
 }
 
 fn replay(thread: &Thread, prompt: &Prompt) -> io::Result<Option<Delivery>> {

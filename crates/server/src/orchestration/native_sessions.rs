@@ -14,6 +14,7 @@ mod tests;
 
 pub(super) struct LiveAcp {
     servers: std::collections::BTreeMap<String, serde_json::Value>,
+    mcp_grant: Option<crate::mcp::Grant>,
     connection: IdleConnection,
     pub(super) instance: String,
     native_id: String,
@@ -72,23 +73,65 @@ impl Orchestration {
             );
             configuration.instance_settings = Some(settings);
         }
-        let live = self.lock()?.idle_acp.remove(&job.thread_id);
+        let mut live = self.lock()?.idle_acp.remove(&job.thread_id);
         let mut servers = if job.side_chat.is_some() {
             Default::default()
         } else {
             crate::mcp::configuration::effective(self, &job.project_id)?
         };
-        let grant = if job.side_chat.is_none()
+        let wants_mcp = job.side_chat.is_none()
             && matches!(
                 configuration.driver,
-                ProviderDriver::Claude | ProviderDriver::Pi | ProviderDriver::OpenCode
-            ) {
-            Some(self.grant_mcp(job)?)
+                ProviderDriver::Claude
+                    | ProviderDriver::Pi
+                    | ProviderDriver::OpenCode
+                    | ProviderDriver::Acp
+                    | ProviderDriver::Antigravity
+            );
+        let is_acp = matches!(
+            configuration.driver,
+            ProviderDriver::Acp | ProviderDriver::Antigravity
+        );
+        let grant = if wants_mcp {
+            let reused = if is_acp
+                && let Some(parked) = live.as_mut()
+                && job.native_id.as_deref() == Some(&parked.native_id)
+                && job.directory == parked.directory
+                && job.instance_id == parked.instance
+                && configuration.same_launch(&parked.configuration)
+            {
+                if let Some(grant) = parked.mcp_grant.take() {
+                    grant.update_caller(crate::mcp::Caller {
+                        thread_id: job.thread_id.clone(),
+                        run_id: job.id,
+                        options: job.options.clone(),
+                        client_id: None,
+                        peer_scopes: None,
+                        read_only: false,
+                    })?;
+                    Some(grant)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match reused {
+                Some(grant) => Some(grant),
+                None => Some(self.grant_mcp(job)?),
+            }
         } else {
             None
         };
         if let Some(grant) = &grant {
-            servers.insert("ice-code".into(),serde_json::json!({"url":grant.url(),"headers":{"Authorization":grant.authorization()}}));
+            let mut headers = serde_json::json!({"Authorization": grant.authorization()});
+            if is_acp {
+                headers["ice-tool-exposure"] = serde_json::json!("deferred-proxy");
+            }
+            servers.insert(
+                "ice-code".into(),
+                serde_json::json!({"url": grant.url(), "headers": headers}),
+            );
         }
         let (mut connection, native_id) = tokio::select! {
             biased;
@@ -139,6 +182,7 @@ impl Orchestration {
                     job.thread_id.clone(),
                     LiveAcp {
                         servers,
+                        mcp_grant: grant,
                         connection,
                         instance: job.instance_id.clone(),
                         native_id,
