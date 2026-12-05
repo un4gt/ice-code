@@ -233,6 +233,7 @@ impl Workbench {
                 .values()
                 .filter(|thread| {
                     !thread.is_side_chat()
+                        && !thread.is_subagent()
                         && !matches!(
                             thread.section(now, false),
                             ThreadSection::Archived | ThreadSection::Snoozed
@@ -377,6 +378,21 @@ impl Workbench {
         message: Message,
         state: &Backend,
         settings: &mut Settings,
+    ) -> Action {
+        let (appearance, cs) = settings
+            .preferences
+            .appearance
+            .environment(&state.workspace.themes, settings.system_theme);
+        self.update_with_colors(message, state, settings, appearance, cs)
+    }
+
+    pub(super) fn update_with_colors(
+        &mut self,
+        message: Message,
+        state: &Backend,
+        settings: &mut Settings,
+        appearance: Appearance,
+        cs: Colors,
     ) -> Action {
         let old_layout = self.right_panel.layout();
         let resized = matches!(
@@ -588,6 +604,7 @@ impl Workbench {
                         .values()
                         .filter(|thread| {
                             !thread.is_side_chat()
+                                && !thread.is_subagent()
                                 && thread.project_id == project.id
                                 && thread.id != leaving
                         })
@@ -675,6 +692,10 @@ impl Workbench {
             Message::Transcript(transcript::Message::OpenLink(link))
             | Message::Agents(agents::Message::Transcript(transcript::Message::OpenLink(link))) => {
                 self.open_transcript_link(&link, state, settings.preferences.pull_requests_in_app)
+            }
+            Message::Transcript(transcript::Message::OpenThread(id))
+            | Message::Agents(agents::Message::Transcript(transcript::Message::OpenThread(id))) => {
+                self.open_thread_by_id(id, state)
             }
             Message::Transcript(transcript::Message::Fork { thread_id, run_id }) => {
                 if self.thread.as_deref() == Some(&thread_id)
@@ -764,7 +785,8 @@ impl Workbench {
             Message::Details(details::Message::OpenDiff) => self.update_right_panel(
                 right_panel::Message::Open(Surface::Diff),
                 state,
-                settings.preferences.appearance,
+                appearance,
+                cs,
             ),
             Message::Details(message) => self
                 .details
@@ -778,7 +800,7 @@ impl Workbench {
                 if let Some(path) = self.right_panel.chat_mention(&message) {
                     self.composer.append_file(path).map(Message::Composer)
                 } else {
-                    self.update_right_panel(message, state, settings.preferences.appearance)
+                    self.update_right_panel(message, state, appearance, cs)
                 }
             }
             Message::Terminal(message) => {
@@ -791,11 +813,7 @@ impl Workbench {
                 let previous_dock = self.terminal.dock();
                 let task = self
                     .terminal
-                    .update(
-                        message,
-                        state.session.as_ref(),
-                        settings.preferences.appearance,
-                    )
+                    .update(message, state.session.as_ref(), appearance, cs)
                     .map(Message::Terminal);
                 if previous_dock == Some(terminal::Dock::Right)
                     && self.terminal.dock() != Some(terminal::Dock::Right)
@@ -821,6 +839,7 @@ impl Workbench {
                             .values()
                             .filter(|thread| {
                                 !thread.is_side_chat()
+                                    && !thread.is_subagent()
                                     && thread.project_id == project.id
                                     && !matches!(
                                         thread.section(now, false),
@@ -981,6 +1000,7 @@ impl Workbench {
         message: right_panel::Message,
         state: &Backend,
         appearance: Appearance,
+        cs: Colors,
     ) -> Task<Message> {
         if matches!(
             message,
@@ -1004,7 +1024,7 @@ impl Workbench {
         };
         let terminal = action.map_or_else(Task::none, |message| {
             self.terminal
-                .update(message, state.session.as_ref(), appearance)
+                .update(message, state.session.as_ref(), appearance, cs)
                 .map(Message::Terminal)
         });
         Task::batch([panel.map(Message::RightPanel), terminal])
@@ -1024,12 +1044,52 @@ impl Workbench {
         )
     }
 
+    fn open_thread_by_id(&mut self, id: String, state: &Backend) -> Task<Message> {
+        let Some(project) = state
+            .workspace
+            .threads
+            .get(&id)
+            .and_then(|thread| state.workspace.projects.get(&thread.project_id))
+        else {
+            return Task::none();
+        };
+        self.select(project.clone(), Some(id), state)
+    }
+
+    fn open_thread_reference(
+        &mut self,
+        env_id: Option<&str>,
+        target_id: String,
+        state: &Backend,
+    ) -> Task<Message> {
+        let local_env = state
+            .session
+            .as_ref()
+            .map(|session| session.environment().id.to_string());
+        if let Some(other) = env_id
+            && local_env.as_deref().is_some_and(|local| local != other)
+        {
+            self.notifications.show_error_message(
+                "Thread is in another environment",
+                format!("Thread {target_id} belongs to environment {other}, not this workspace."),
+            );
+            return Task::none();
+        }
+        if state.workspace.threads.contains_key(&target_id) {
+            return self.open_thread_by_id(target_id, state);
+        }
+        Task::none()
+    }
+
     fn open_transcript_link(
         &mut self,
         link: &str,
         state: &Backend,
         in_app_pull_requests: bool,
     ) -> Task<Message> {
+        if let Some((env_id, target_id)) = ice::environment::parse_thread_reference(link) {
+            return self.open_thread_reference(env_id.as_deref(), target_id, state);
+        }
         let parsed = url::Url::parse(link);
         if let Ok(url) = &parsed
             && matches!(url.scheme(), "https" | "http")
@@ -1164,10 +1224,15 @@ impl Workbench {
                 Action::Task(self.open_gallery(selection, false))
             }
             composer::Action::SideChat(prompt) => {
+                let (appearance, cs) = settings
+                    .preferences
+                    .appearance
+                    .environment(&state.workspace.themes, settings.system_theme);
                 let open = self.update_right_panel(
                     right_panel::Message::Open(Surface::SideChat),
                     state,
-                    settings.preferences.appearance,
+                    appearance,
+                    cs,
                 );
                 if let Some(session) = &state.session {
                     self.right_panel.side_prompt(session, prompt);
@@ -1200,7 +1265,10 @@ impl Workbench {
             keybindings: &settings.keybindings,
             workspace: &state.workspace,
             project: self.project.as_ref().map(|project| project.id.as_str()),
-            thread: self.thread.as_deref(),
+            thread: self
+                .thread
+                .as_deref()
+                .map(|id| listed_ancestor(&state.workspace, id)),
             drafts: self.composer.draft_rows(&self.terminal),
             group_threads: settings.preferences.group_threads,
             project_order: settings.preferences.project_order,
@@ -1227,6 +1295,7 @@ impl Workbench {
             && self.gallery.is_none()
     }
 
+    #[cfg(test)]
     pub(super) fn view<'a>(
         &'a self,
         state: &'a Backend,
@@ -1234,10 +1303,23 @@ impl Workbench {
         viewport: Viewport,
         maximized: bool,
     ) -> Element<'a, Message> {
-        let mut preferences = settings.preferences;
-        let (appearance, cs) = preferences
+        let (appearance, cs) = settings
+            .preferences
             .appearance
             .environment(&state.workspace.themes, settings.system_theme);
+        self.view_with_colors(state, settings, appearance, cs, viewport, maximized)
+    }
+
+    pub(super) fn view_with_colors<'a>(
+        &'a self,
+        state: &'a Backend,
+        settings: &'a Settings,
+        appearance: Appearance,
+        cs: Colors,
+        viewport: Viewport,
+        maximized: bool,
+    ) -> Element<'a, Message> {
+        let mut preferences = settings.preferences;
         preferences.appearance = appearance;
         let width = viewport.width;
         let project = self.project.as_ref();
@@ -1277,8 +1359,9 @@ impl Workbench {
             (
                 self.right_header(maximized, surfaces),
                 self.with_bottom_terminal(
-                    self.right_surface(state, surfaces, preferences),
-                    preferences.appearance,
+                    self.right_surface(state, surfaces, preferences, cs),
+                    appearance,
+                    cs,
                 ),
             )
         } else {
@@ -1291,7 +1374,8 @@ impl Workbench {
                 (&sidebar_view, sidebar_width),
                 thread,
                 show_details,
-                preferences.appearance,
+                appearance,
+                cs,
                 maximized,
                 conversation_width,
             );
@@ -1301,6 +1385,8 @@ impl Workbench {
                 self.conversation(
                     state,
                     settings,
+                    appearance,
+                    cs,
                     thread,
                     show_details.unwrap_or(false),
                     Viewport::new(conversation_width, viewport.height),
@@ -1315,7 +1401,7 @@ impl Workbench {
                     self.right_header(maximized, surfaces),
                 ]
                 .width(Fill);
-                let body = resizable(left, self.right_surface(state, surfaces, preferences))
+                let body = resizable(left, self.right_surface(state, surfaces, preferences, cs))
                     .axis(Axis::Horizontal)
                     .ratio(ratio)
                     .limits(lower, upper)
@@ -1371,16 +1457,17 @@ impl Workbench {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn header<'a>(
         &'a self,
         (sidebar_view, sidebar_width): (&sidebar::View<'_>, f32),
         thread: Option<&'a Thread>,
         show_details: Option<bool>,
         appearance: Appearance,
+        cs: Colors,
         maximized: bool,
         width: f32,
     ) -> Element<'a, Message> {
-        let cs = appearance.colors();
         let brand = self
             .sidebar
             .header(self.history.can_go_back(), self.history.can_go_forward())
@@ -1422,20 +1509,53 @@ impl Workbench {
             );
         }
         if let (Some(thread), Some(project)) = (thread, project) {
-            let limit = if compact && self.agents.active() {
+            let subagent_ancestors = if thread.is_subagent() {
+                subagent_ancestor_chain(sidebar_view.workspace, thread)
+            } else {
+                Vec::new()
+            };
+            let has_chain = self.agents.active() || !subagent_ancestors.is_empty();
+            let limit = if compact && has_chain {
                 10
             } else if compact {
                 24
-            } else if self.agents.active() {
-                38
+            } else if has_chain {
+                32
             } else {
                 60
             };
-            trail = trail.item(
-                self.sidebar
-                    .title_menu(thread, project, sidebar_view, limit, cs)
-                    .map(Message::Sidebar),
-            );
+            for ancestor in subagent_ancestors {
+                let label = text(sidebar::short(&ancestor.title, limit))
+                    .size(style::TEXT_SIZE)
+                    .color(cs.muted)
+                    .wrapping(text::Wrapping::None);
+                trail = trail.item(
+                    style::control_with(label, ButtonStyle::Quiet)
+                        .size(Size::Xs)
+                        .padding_x(4.0)
+                        .on_press(Message::Sidebar(sidebar::Message::Thread(
+                            ancestor.id.clone(),
+                        ))),
+                );
+            }
+            if thread.is_subagent() {
+                let label = row![
+                    lucide::BOT.sized(13).color(cs.muted),
+                    text(sidebar::short(&thread.title, limit))
+                        .size(style::TEXT_SIZE)
+                        .font(shadcn_iced::font::medium())
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(5)
+                .align_y(Center);
+                trail = trail.item(container(label).padding([0, 4]));
+            } else {
+                trail = trail.item(
+                    self.sidebar
+                        .title_menu(thread, project, sidebar_view, limit, cs)
+                        .map(Message::Sidebar),
+                );
+            }
             trail = self.agents.breadcrumbs(trail, compact, cs);
         }
         let trail = titlebar::drag_region(
@@ -1580,13 +1700,15 @@ impl Workbench {
         state: &'a Backend,
         available: right_panel::Availability,
         preferences: settings::Preferences,
+        colors: Colors,
     ) -> Element<'a, Message> {
         let appearance = preferences.appearance;
-        let colors = appearance.colors();
         let active = if self.right_panel.active() == Some(Surface::Terminal)
             && self.terminal.dock() == Some(terminal::Dock::Right)
         {
-            self.terminal.view(appearance).map(Message::Terminal)
+            self.terminal
+                .view(appearance, colors)
+                .map(Message::Terminal)
         } else {
             self.right_panel
                 .view(&state.workspace, available, colors, preferences.diff_layout)
@@ -1603,18 +1725,18 @@ impl Workbench {
         .into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn conversation<'a>(
         &'a self,
         state: &'a Backend,
         settings: &'a Settings,
+        appearance: Appearance,
+        cs: Colors,
         thread: Option<&'a Thread>,
         show_details: bool,
         viewport: Viewport,
     ) -> Element<'a, Message> {
         let mut preferences = settings.preferences;
-        let (appearance, cs) = preferences
-            .appearance
-            .environment(&state.workspace.themes, settings.system_theme);
         preferences.appearance = appearance;
         let width = viewport.width;
         let trailing = if show_details {
@@ -1703,6 +1825,7 @@ impl Workbench {
                 transcript_state
                     .view(
                         transcript::Conversation {
+                            workspace: &state.workspace,
                             thread: displayed,
                             pending,
                         },
@@ -1802,18 +1925,19 @@ impl Workbench {
                     .align_right(Fill),
             );
         }
-        self.with_bottom_terminal(conversation.into(), preferences.appearance)
+        self.with_bottom_terminal(conversation.into(), appearance, cs)
     }
 
     fn with_bottom_terminal<'a>(
         &'a self,
         content: Element<'a, Message>,
         appearance: Appearance,
+        cs: Colors,
     ) -> Element<'a, Message> {
         if self.terminal.dock() == Some(terminal::Dock::Bottom) {
             resizable(
                 content,
-                self.terminal.view(appearance).map(Message::Terminal),
+                self.terminal.view(appearance, cs).map(Message::Terminal),
             )
             .axis(Axis::Vertical)
             .ratio(self.terminal.split())
@@ -1901,4 +2025,50 @@ fn conversation_directory<'a>(
     thread
         .and_then(|thread| thread.metadata.worktree_path.as_deref())
         .or_else(|| project.map(|project| project.root.as_path()))
+}
+
+fn listed_ancestor<'a>(
+    workspace: &'a ice::orchestration::Workspace,
+    thread_id: &'a str,
+) -> &'a str {
+    let mut current = thread_id;
+    for _ in 0..16 {
+        let Some(thread) = workspace.threads.get(current) else {
+            break;
+        };
+        if !thread.is_subagent() {
+            return current;
+        }
+        let Some(parent) = thread.metadata.parent_thread.as_deref() else {
+            break;
+        };
+        current = parent;
+    }
+    thread_id
+}
+
+fn subagent_ancestor_chain<'a>(
+    workspace: &'a ice::orchestration::Workspace,
+    thread: &'a Thread,
+) -> Vec<&'a Thread> {
+    let mut chain = Vec::new();
+    let mut cursor = thread.metadata.parent_thread.as_deref();
+    for _ in 0..16 {
+        let Some(parent_id) = cursor else {
+            break;
+        };
+        let Some(parent) = workspace.threads.get(parent_id) else {
+            break;
+        };
+        if chain.iter().any(|seen: &&Thread| seen.id == parent.id) {
+            break;
+        }
+        chain.push(parent);
+        if !parent.is_subagent() {
+            break;
+        }
+        cursor = parent.metadata.parent_thread.as_deref();
+    }
+    chain.reverse();
+    chain
 }

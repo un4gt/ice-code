@@ -702,11 +702,8 @@ impl Panel {
                 style::icon_control(lucide::X, ButtonStyle::Quiet, Some(Message::Close(surface)));
             row![
                 title,
-                container(shadcn_iced::tooltip::tooltip(
-                    close,
-                    format!("Close {name}")
-                ))
-                .id(format!("close-{name}"))
+                container(ice_ui::tooltip::tooltip(close, format!("Close {name}")))
+                    .id(format!("close-{name}"))
             ]
             .align_y(Center)
             .into()

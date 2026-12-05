@@ -1,13 +1,18 @@
 use std::{collections::BTreeMap, fmt};
 
-use ice::orchestration::{PendingQuestion, SecretRequest, SecretStatus, Thread};
-use ice_code_server::local::SecretAnswer;
+use ice::orchestration::{
+    LinkRequest, LinkRequestStatus, PendingQuestion, RunStatus, SecretRequest, SecretStatus,
+    Thread, ThreadHandoffState,
+};
+use ice_code_server::local::{HandoffDecision, LinkDecision, SecretAnswer};
+use ice_ui::input::input;
 use iced::{
     Element, Fill, Task,
-    widget::{Space, column, container, row, text, text_input},
+    alignment::Horizontal,
+    widget::{Space, column, container, row, text},
 };
 use serde_json::json;
-use shadcn_iced::button::Size;
+use shadcn_iced::{button::Size, font, tokens};
 use uuid::Uuid;
 
 use super::Context;
@@ -49,6 +54,8 @@ impl fmt::Debug for AnswerText {
 enum Request<'a> {
     Secret(&'a SecretRequest),
     Question(&'a PendingQuestion),
+    Link(&'a LinkRequest),
+    Handoff(&'a ThreadHandoffState),
 }
 
 impl Request<'_> {
@@ -56,6 +63,11 @@ impl Request<'_> {
         match self {
             Self::Secret(request) => request.id,
             Self::Question(request) => request.id,
+            Self::Link(request) => Uuid::new_v5(&Uuid::NAMESPACE_OID, request.id.as_bytes()),
+            Self::Handoff(handoff) => Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("handoff:{}", handoff.proposed_at).as_bytes(),
+            ),
         }
     }
 }
@@ -71,10 +83,29 @@ pub(super) struct Panel {
 
 impl Panel {
     pub(super) fn sync(&mut self, thread: Option<&Thread>) {
-        let request = pending(thread).map(|request| request.id());
+        let current = pending(thread);
+        let request = current.as_ref().map(Request::id);
         if self.request != request {
+            let mut answers = BTreeMap::new();
+            match current {
+                Some(Request::Link(link)) => {
+                    if let Some(url) = &link.url {
+                        answers.insert("address".into(), url.clone());
+                    }
+                }
+                Some(Request::Handoff(handoff)) => {
+                    if let Some(env_id) = &handoff.environment_id {
+                        answers.insert("environmentId".into(), env_id.clone());
+                    }
+                    if let Some(project_id) = &handoff.project_id {
+                        answers.insert("projectId".into(), project_id.clone());
+                    }
+                }
+                _ => {}
+            }
             *self = Self {
                 request,
+                answers,
                 ..Self::default()
             };
         }
@@ -135,7 +166,6 @@ impl Panel {
                     .filter(|(_, answer)| !answer.trim().is_empty())
                     .map(|(id, answer)| (id.clone(), answer.clone()))
                     .collect();
-                let secret = matches!(request, Request::Secret(_));
                 let decline = matches!(action, Message::Decline(_));
                 self.sending = true;
                 self.error = None;
@@ -143,34 +173,127 @@ impl Panel {
                     request: id,
                     error: result.err(),
                 };
-                if secret {
-                    if let super::Service::Local(service) = context.service {
-                        let service = service.clone();
-                        return Task::perform(
-                            backend::blocking(move || {
-                                let answer = if decline {
-                                    SecretAnswer::Decline
-                                } else {
-                                    SecretAnswer::Save(answers)
-                                };
-                                service.answer_secret(&thread, id, answer)
-                            }),
-                            done,
-                        );
+                match request {
+                    Request::Secret(_) => {
+                        if let super::Service::Local(service) = context.service {
+                            let service = service.clone();
+                            return Task::perform(
+                                backend::blocking(move || {
+                                    let answer = if decline {
+                                        SecretAnswer::Decline
+                                    } else {
+                                        SecretAnswer::Save(answers)
+                                    };
+                                    service.answer_secret(&thread, id, answer)
+                                }),
+                                done,
+                            );
+                        }
+                        self.sending = false;
+                        return Task::none();
                     }
-                    self.sending = false;
-                    return Task::none();
+                    Request::Link(link) => {
+                        if let super::Service::Local(service) = context.service {
+                            let service = service.clone();
+                            let request_id = link.id.clone();
+                            let decision = if decline {
+                                LinkDecision::Decline
+                            } else {
+                                LinkDecision::Link {
+                                    address: answers.get("address").cloned().unwrap_or_default(),
+                                    credential: answers
+                                        .get("credential")
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    access: link.requested_access.clone(),
+                                }
+                            };
+                            return Task::perform(
+                                async move {
+                                    service
+                                        .resolve_link_request(&thread, &request_id, decision)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                },
+                                done,
+                            );
+                        }
+                        self.sending = false;
+                        return Task::none();
+                    }
+                    Request::Handoff(_) => {
+                        if let super::Service::Local(service) = context.service {
+                            let service = service.clone();
+                            let decision = if decline {
+                                HandoffDecision::Decline
+                            } else {
+                                HandoffDecision::Accept {
+                                    environment_id: answers.get("environmentId").cloned(),
+                                    project_id: answers.get("projectId").cloned(),
+                                }
+                            };
+                            return Task::perform(
+                                async move {
+                                    service
+                                        .resolve_thread_handoff(&thread, decision)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                },
+                                done,
+                            );
+                        }
+                        self.sending = false;
+                        return Task::none();
+                    }
+                    Request::Question(_) => {}
                 }
                 let Request::Question(pending) = request else {
                     return Task::none();
                 };
+                if decline {
+                    if !pending.message_response {
+                        self.sending = false;
+                        return Task::none();
+                    }
+                    return match context.service {
+                        super::Service::Local(service) => {
+                            let service = service.clone();
+                            Task::perform(
+                                backend::blocking(move || service.dismiss_question(&thread, id)),
+                                done,
+                            )
+                        }
+                        super::Service::Remote(remote) => {
+                            let remote = remote.clone();
+                            Task::perform(
+                                async move {
+                                    remote
+                                        .call(
+                                            "orchestration.dispatchCommand",
+                                            json!({
+                                                "type": "runtime-request.respond",
+                                                "commandId": Uuid::new_v4(),
+                                                "threadId": thread,
+                                                "requestId": id,
+                                                "decision": "cancel",
+                                            }),
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                },
+                                done,
+                            )
+                        }
+                    };
+                }
                 let answers = pending
                     .questions
                     .iter()
                     .filter_map(|field| {
                         let id = field["id"].as_str()?;
                         let text = answers.get(id);
-                        let value = if field["multiSelect"] == true {
+                        let multiple = field["multiSelect"] == true || field["multiple"] == true;
+                        let value = if multiple {
                             let mut values = self.choices.get(id).cloned().unwrap_or_default();
                             if let Some(text) = text
                                 && !values.contains(text)
@@ -191,9 +314,12 @@ impl Panel {
                     super::Service::Local(service) => {
                         let service = service.clone();
                         Task::perform(
-                            backend::blocking(move || {
-                                service.answer_questions(&thread, id, answers)
-                            }),
+                            async move {
+                                service
+                                    .answer_questions(&thread, id, answers)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
                             done,
                         )
                     }
@@ -231,6 +357,8 @@ impl Panel {
     ) -> Option<Element<'a, Message>> {
         let pending = match pending(thread)? {
             Request::Secret(request) => return Some(self.secret_card(request, cs)),
+            Request::Link(request) => return Some(self.link_card(request, cs)),
+            Request::Handoff(handoff) => return Some(self.handoff_card(handoff, cs)),
             Request::Question(request) => request,
         };
         let mut body = column![].spacing(8);
@@ -240,14 +368,16 @@ impl Panel {
                 continue;
             };
             let value = self.answers.get(id).map_or("", String::as_str);
-            let multiple = question["multiSelect"] == true;
+            let multiple = question["multiSelect"] == true || question["multiple"] == true;
             let selected = self.choices.get(id).map_or(&[][..], Vec::as_slice);
             valid &= question["optional"] == true
                 || !value.trim().is_empty()
                 || multiple && !selected.is_empty();
+            let header = question["header"].as_str().unwrap_or("Question");
+            let prompt_text = question["question"].as_str().unwrap_or_default();
             let mut content = column![
-                text(question["header"].as_str().unwrap_or("Question")).size(13),
-                text(question["question"].as_str().unwrap_or_default()).size(13)
+                text(header).size(11).color(cs.muted).font(font::medium()),
+                text(prompt_text).size(13).color(cs.text),
             ]
             .spacing(4);
             for option in question["options"].as_array().into_iter().flatten() {
@@ -255,16 +385,35 @@ impl Panel {
                     continue;
                 };
                 let answer = option["value"].as_str().unwrap_or(label);
+                let is_selected =
+                    (!multiple && answer == value) || selected.iter().any(|s| s == answer);
+                let description = option["description"]
+                    .as_str()
+                    .filter(|text| !text.is_empty());
+                let option_body: Element<'_, Message> = if let Some(description) = description {
+                    column![
+                        text(label).size(12.5).color(cs.text),
+                        text(description).size(11).color(cs.muted),
+                    ]
+                    .spacing(2)
+                    .width(Fill)
+                    .into()
+                } else {
+                    text(label).size(12.5).into()
+                };
                 content = content.push(
-                    style::control(
-                        label,
-                        if (!multiple && answer == value) || selected.iter().any(|s| s == answer) {
+                    style::control_with(
+                        option_body,
+                        if is_selected {
                             ButtonStyle::Selected
                         } else {
-                            ButtonStyle::Plain
+                            ButtonStyle::Outline
                         },
                     )
-                    .size(Size::Sm)
+                    .height(iced::Length::Shrink)
+                    .padding([6, 10])
+                    .width(Fill)
+                    .align_x(Horizontal::Left)
                     .on_press_maybe((!self.sending).then(|| {
                         if multiple {
                             Message::Toggle {
@@ -281,12 +430,6 @@ impl Panel {
                         }
                     })),
                 );
-                if let Some(description) = option["description"]
-                    .as_str()
-                    .filter(|text| !text.is_empty())
-                {
-                    content = content.push(text(description).size(11).color(cs.muted));
-                }
             }
             if question["allowCustomAnswer"] == true
                 || question["options"].as_array().is_none_or(Vec::is_empty)
@@ -294,37 +437,47 @@ impl Panel {
             {
                 let request = pending.id;
                 let question_id = id.to_owned();
+                let placeholder = if question["options"]
+                    .as_array()
+                    .is_some_and(|opts| !opts.is_empty())
+                {
+                    "Or type your own answer…"
+                } else {
+                    "Answer"
+                };
                 content = content.push(
-                    text_input("Answer", value)
+                    input(placeholder, value)
                         .secure(question["isSecret"] == true)
-                        .on_input(move |answer| Message::Edit {
+                        .width(Fill)
+                        .on_input_maybe((!self.sending).then_some(move |answer| Message::Edit {
                             request,
                             question: question_id.clone(),
                             answer: AnswerText(answer),
-                        }),
+                        })),
                 );
             }
             body = body.push(content);
         }
         let content = column![
-            container(scrolling::vertical(body, |scroll| scroll.width(Fill))).max_height(250),
+            container(scrolling::vertical(body, |scroll| scroll.width(Fill))).max_height(260),
             self.error
                 .as_deref()
                 .map(|error| text(error).size(12).color(cs.danger)),
             row![
                 Space::new().width(Fill),
+                pending.message_response.then(|| {
+                    style::control("Dismiss", ButtonStyle::Quiet)
+                        .size(Size::Sm)
+                        .on_press_maybe((!self.sending).then_some(Message::Decline(pending.id)))
+                }),
                 style::control("Submit answers", ButtonStyle::Primary)
                     .size(Size::Sm)
                     .on_press_maybe((valid && !self.sending).then_some(Message::Send(pending.id)))
-            ],
+            ]
+            .spacing(6),
         ]
-        .spacing(6);
-        Some(
-            style::surface(content, cs.sidebar, 9.0)
-                .padding(9)
-                .width(Fill)
-                .into(),
-        )
+        .spacing(8);
+        Some(question_card(content))
     }
 
     fn secret_card<'a>(&'a self, request: &'a SecretRequest, cs: Colors) -> Element<'a, Message> {
@@ -365,20 +518,18 @@ impl Panel {
             let value = self.answers.get(name).map_or("", String::as_str);
             valid &= !value.trim().is_empty();
             let name = name.to_owned();
-            let input = text_input(
+            let field = input(
                 placeholder.unwrap_or(if secret { "Secret" } else { "Value" }),
                 value,
             )
-            .secure(secret);
-            fields = fields.push(if self.sending {
-                input
-            } else {
-                input.on_input(move |answer| Message::Edit {
-                    request: id,
-                    question: name.clone(),
-                    answer: AnswerText(answer),
-                })
-            });
+            .secure(secret)
+            .width(Fill)
+            .on_input_maybe((!self.sending).then_some(move |answer| Message::Edit {
+                request: id,
+                question: name.clone(),
+                answer: AnswerText(answer),
+            }));
+            fields = fields.push(field);
         }
         let content = column![
             container(scrolling::vertical(fields, |scroll| scroll.width(Fill))).max_height(250),
@@ -397,18 +548,200 @@ impl Panel {
             .spacing(5)
         ]
         .spacing(6);
-        style::surface(content, cs.sidebar, 9.0)
-            .padding(9)
+        question_card(content)
+    }
+
+    fn link_card<'a>(&'a self, request: &'a LinkRequest, cs: Colors) -> Element<'a, Message> {
+        let id = Request::Link(request).id();
+        let address = self.answers.get("address").map_or("", String::as_str);
+        let credential = self.answers.get("credential").map_or("", String::as_str);
+        let has_embedded_token = address.contains("token=");
+        let valid =
+            !address.trim().is_empty() && (!credential.trim().is_empty() || has_embedded_token);
+        let heading = match request.hint.as_deref() {
+            Some(hint) => format!("Link environment — {hint}"),
+            None => "Link another environment".into(),
+        };
+        let mut fields = column![text(heading).size(13).font(font::medium())].spacing(6);
+        if !request.reason.trim().is_empty() {
+            fields = fields.push(text(&request.reason).size(12.5).color(cs.muted));
+        }
+        if let Some(access) = request.requested_access.as_deref() {
+            fields = fields.push(
+                text(format!("Requested access: {access}"))
+                    .size(11.5)
+                    .color(cs.muted),
+            );
+        }
+        fields = fields.push(
+            input(
+                "Peer URL or pairing link (e.g. http://host:3773/pair#token=...)",
+                address,
+            )
             .width(Fill)
-            .into()
+            .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
+                request: id,
+                question: "address".into(),
+                answer: AnswerText(value),
+            })),
+        );
+        fields = fields.push(
+            input("Pairing code (leave empty if included in link)", credential)
+                .secure(true)
+                .width(Fill)
+                .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
+                    request: id,
+                    question: "credential".into(),
+                    answer: AnswerText(value),
+                })),
+        );
+        let content = column![
+            fields,
+            self.error
+                .as_deref()
+                .map(|error| text(error).size(12).color(cs.danger)),
+            row![
+                Space::new().width(Fill),
+                style::control("Decline", ButtonStyle::Plain)
+                    .size(Size::Sm)
+                    .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
+                style::control("Link environment", ButtonStyle::Primary)
+                    .size(Size::Sm)
+                    .on_press_maybe((valid && !self.sending).then_some(Message::Send(id))),
+            ]
+            .spacing(5),
+        ]
+        .spacing(8);
+        question_card(content)
+    }
+
+    fn handoff_card<'a>(
+        &'a self,
+        handoff: &'a ThreadHandoffState,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let id = Request::Handoff(handoff).id();
+        let env_id = self.answers.get("environmentId").map_or("", String::as_str);
+        let project_id = self.answers.get("projectId").map_or("", String::as_str);
+        let heading = match handoff.label.as_deref() {
+            Some(label) => format!("Move thread to {label}"),
+            None => "Move thread to another environment".into(),
+        };
+        let mut fields = column![
+            text(heading).size(13).font(font::medium()),
+            text("This moves the conversation and current Git worktree snapshot to the target environment.")
+                .size(12)
+                .color(cs.muted),
+        ]
+        .spacing(6);
+        if handoff.environment_id.is_none() {
+            fields = fields.push(
+                input(
+                    "Target linked environment ID (optional if only one is linked)",
+                    env_id,
+                )
+                .width(Fill)
+                .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
+                    request: id,
+                    question: "environmentId".into(),
+                    answer: AnswerText(value),
+                })),
+            );
+        }
+        if handoff.project_id.is_none() {
+            fields = fields.push(
+                input(
+                    "Target project ID (optional — auto-matched by name)",
+                    project_id,
+                )
+                .width(Fill)
+                .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
+                    request: id,
+                    question: "projectId".into(),
+                    answer: AnswerText(value),
+                })),
+            );
+        }
+        let error_text = self.error.as_deref().or(handoff.failure.as_deref());
+        let content = column![
+            fields,
+            error_text.map(|error| text(error).size(12).color(cs.danger)),
+            row![
+                Space::new().width(Fill),
+                style::control("Decline", ButtonStyle::Plain)
+                    .size(Size::Sm)
+                    .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
+                style::control("Move thread", ButtonStyle::Primary)
+                    .size(Size::Sm)
+                    .on_press_maybe((!self.sending).then_some(Message::Send(id))),
+            ]
+            .spacing(5),
+        ]
+        .spacing(8);
+        question_card(content)
     }
 }
 
+fn question_card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding([10, 12])
+        .width(Fill)
+        .style(|theme| {
+            let dark = theme.extended_palette().is_dark;
+            let palette = tokens(theme).palette;
+            container::Style {
+                background: Some(palette.card.into()),
+                border: iced::border::rounded(12.0)
+                    .width(1)
+                    .color(palette.border.scale_alpha(if dark { 0.55 } else { 0.85 })),
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
 fn pending(thread: Option<&Thread>) -> Option<Request<'_>> {
-    let run = thread?.runs.last().filter(|run| run.status.is_active())?;
-    run.secret_requests
-        .iter()
-        .find(|request| request.status == SecretStatus::Pending)
-        .map(Request::Secret)
-        .or_else(|| run.questions.first().map(Request::Question))
+    let thread = thread?;
+    if let Some(run) = thread.runs.last().filter(|run| run.status.is_active()) {
+        if let Some(secret) = run
+            .secret_requests
+            .iter()
+            .find(|request| request.status == SecretStatus::Pending)
+        {
+            return Some(Request::Secret(secret));
+        }
+        if let Some(question) = run.questions.first() {
+            return Some(Request::Question(question));
+        }
+        if let Some(link) = run
+            .link_requests
+            .iter()
+            .find(|request| request.status == LinkRequestStatus::Pending)
+        {
+            return Some(Request::Link(link));
+        }
+    }
+    for run in thread.runs.iter().rev() {
+        if let Some(link) = run
+            .link_requests
+            .iter()
+            .find(|request| request.status == LinkRequestStatus::Pending)
+        {
+            return Some(Request::Link(link));
+        }
+        if run.status == RunStatus::Completed
+            && let Some(question) = run
+                .questions
+                .iter()
+                .find(|question| question.message_response)
+        {
+            return Some(Request::Question(question));
+        }
+    }
+    thread
+        .metadata
+        .handoff
+        .as_ref()
+        .filter(|handoff| handoff.state == "proposed")
+        .map(Request::Handoff)
 }

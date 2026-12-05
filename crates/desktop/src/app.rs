@@ -55,6 +55,8 @@ struct Desktop {
     workbench: Workbench,
     remote: workbench::remote::Workspace,
     settings: Settings,
+    theme: style::AppTheme,
+    remote_theme: style::AppTheme,
     windows: Windows,
     closing: bool,
     #[cfg(windows)]
@@ -86,16 +88,30 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
             workbench.show_settings_error(error.to_owned());
         }
         let check_updates = settings.desktop_updates.startup().map(Message::Update);
+        let backend = Backend::default();
+        let remote = workbench::remote::Workspace::default();
+        let theme = style::AppTheme::new(
+            settings.preferences.appearance,
+            &backend.workspace.themes,
+            settings.system_theme,
+        );
+        let remote_theme = style::AppTheme::new(
+            settings.preferences.appearance,
+            &remote.backend.workspace.themes,
+            settings.system_theme,
+        );
         let mut desktop = Desktop {
             #[cfg(windows)]
             pending_activation: None,
             notifications: Default::default(),
             settings,
+            theme,
+            remote_theme,
             userdata,
             activation_errors: activation_errors.clone(),
-            backend: Backend::default(),
+            backend,
             workbench,
-            remote: Default::default(),
+            remote,
             windows,
             closing: false,
             #[cfg(windows)]
@@ -195,10 +211,30 @@ impl Desktop {
     }
 
     fn theme(&self, _: window::Id) -> Theme {
-        self.settings
-            .preferences
-            .appearance
-            .environment_theme(&self.backend.workspace.themes, self.settings.system_theme)
+        if self.showing_remote_workspace() {
+            self.remote_theme.theme()
+        } else {
+            self.theme.theme()
+        }
+    }
+
+    fn showing_remote_workspace(&self) -> bool {
+        self.settings.remote_selected()
+            && !self.settings.is_open()
+            && self.settings.paired_workspace().is_some()
+    }
+
+    fn sync_themes(&mut self) {
+        self.theme.sync(
+            self.settings.preferences.appearance,
+            &self.backend.workspace.themes,
+            self.settings.system_theme,
+        );
+        self.remote_theme.sync(
+            self.settings.preferences.appearance,
+            &self.remote.backend.workspace.themes,
+            self.settings.system_theme,
+        );
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -208,6 +244,7 @@ impl Desktop {
             && !self.closing;
         let mode = self.settings.preferences.notification_mode;
         let task = self.dispatch(message);
+        self.sync_themes();
         if mode != self.settings.preferences.notification_mode {
             self.notifications.clear();
         }
@@ -448,10 +485,13 @@ impl Desktop {
                             | settings::providers::Message::Paired(_)
                     ))
                 );
-                let task = match self
-                    .workbench
-                    .update(message, &self.backend, &mut self.settings)
-                {
+                let task = match self.workbench.update_with_colors(
+                    message,
+                    &self.backend,
+                    &mut self.settings,
+                    self.theme.appearance(),
+                    self.theme.colors(),
+                ) {
                     workbench::Action::Task(task) => task.map(Message::Workbench),
                     workbench::Action::Settings(action) => self.update_settings(action),
                     workbench::Action::Titlebar(message) => {
@@ -969,9 +1009,11 @@ impl Desktop {
             return tab_order(
                 self.remote
                     .workbench
-                    .view(
+                    .view_with_colors(
                         &self.remote.backend,
                         &self.settings,
+                        self.remote_theme.appearance(),
+                        self.remote_theme.colors(),
                         self.windows.main_size,
                         self.windows.main_maximized,
                     )
@@ -997,9 +1039,11 @@ impl Desktop {
         }
         tab_order(
             self.workbench
-                .view(
+                .view_with_colors(
                     &self.backend,
                     &self.settings,
+                    self.theme.appearance(),
+                    self.theme.colors(),
                     self.windows.main_size,
                     self.windows.main_maximized,
                 )

@@ -7,6 +7,7 @@ use ice::{
     environment::EnvironmentIdentity,
     orchestration::{Project, Thread, ThreadMutation, Workspace},
 };
+use ice_ui::{input::input, tooltip::tooltip};
 use iced::{
     Center, Element, Fill, Subscription, Task,
     widget::{Space, column, container, row, text},
@@ -14,9 +15,7 @@ use iced::{
 use shadcn_iced::{
     button::Size,
     icon::lucide,
-    input::input,
     separator::{separator, vertical_separator},
-    tooltip::tooltip,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 

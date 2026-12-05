@@ -1,4 +1,5 @@
 use ice::orchestration::PermissionMode;
+use ice_ui::tooltip::tooltip;
 use iced::{
     Center, Element, Fill,
     widget::{column, container, row, text},
@@ -8,7 +9,6 @@ use shadcn_iced::{
     button::Size,
     icon::lucide,
     primitive::{Align, Anchored, Side},
-    tooltip::tooltip,
 };
 
 use super::view::popover_style;

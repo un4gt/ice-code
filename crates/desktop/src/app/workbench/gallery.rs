@@ -193,14 +193,12 @@ impl Gallery {
             ),
             row![
                 text(label).size(12).color(Color::WHITE.scale_alpha(0.84)),
-                matches!(item.source, Source::Attachment(_)).then(
-                    || shadcn_iced::tooltip::tooltip(
-                        control(lucide::FOLDER_OPEN.sized(13), Event::Reveal)
-                            .id("gallery-folder")
-                            .padding(3),
-                        "Show in folder"
-                    )
-                )
+                matches!(item.source, Source::Attachment(_)).then(|| ice_ui::tooltip::tooltip(
+                    control(lucide::FOLDER_OPEN.sized(13), Event::Reveal)
+                        .id("gallery-folder")
+                        .padding(3),
+                    "Show in folder"
+                ))
             ]
             .spacing(5)
             .align_y(Center),

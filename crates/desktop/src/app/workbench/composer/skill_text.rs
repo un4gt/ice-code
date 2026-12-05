@@ -1,7 +1,8 @@
 use super::{Message, file_mention::FileMention};
+use crate::app::style::mix_color;
 use ice::provider::inventory::Skill;
 use iced::{
-    Border, Element, Fill, Font, Pixels, Size, Theme,
+    Border, Center, Color, Element, Fill, Font, Pixels, Size, Theme,
     advanced::{
         graphics::text::Editor as LayoutEditor,
         text::{
@@ -10,12 +11,14 @@ use iced::{
             highlighter::PlainText,
         },
     },
+    color,
     widget::{
-        Space, container, pin, responsive, stack, text,
+        Space, container, pin, responsive, row, stack, text,
         text_editor::{Action, Content, Edit, Motion},
         tooltip,
     },
 };
+use shadcn_iced::font as ui_font;
 use std::{cell::RefCell, ops::Deref};
 
 #[derive(Default)]
@@ -34,7 +37,7 @@ struct Mark {
 }
 
 enum MarkKind {
-    Skill(String),
+    Skill { label: String, description: String },
     File(FileMention),
 }
 
@@ -67,6 +70,7 @@ fn key(p: Position) -> (usize, usize) {
 impl DraftText {
     pub(super) fn mark(&mut self, start: Position, skill: Skill) {
         let length = 1 + skill.name.len();
+        let label = format_skill_display_name(&skill);
         let description = skill
             .description
             .or(skill.short_description)
@@ -74,7 +78,7 @@ impl DraftText {
         self.add_mark(Mark {
             start,
             length,
-            kind: MarkKind::Skill(description),
+            kind: MarkKind::Skill { label, description },
         });
     }
 
@@ -507,38 +511,84 @@ impl DraftText {
                     if bottom <= y {
                         continue;
                     }
-                    let chip = container(Space::new())
-                        .width(width + 2.0)
-                        .height(bottom - y)
-                        .style(|theme: &Theme| {
-                            let accent = shadcn_iced::tokens(theme).palette.foreground;
-                            container::Style {
-                                background: Some(accent.scale_alpha(0.09).into()),
-                                border: Border {
-                                    radius: 5.0.into(),
-                                    color: accent.scale_alpha(0.22),
-                                    width: 1.0,
-                                },
-                                ..Default::default()
-                            }
-                        });
-                    let description = match &mark.kind {
-                        MarkKind::Skill(description) => description.as_str(),
-                        MarkKind::File(file) => file.path(),
-                    };
-                    let chip: Element<'_, Message> = if matches!(mark.kind, MarkKind::File(_))
-                        && let Some(glyph) =
-                            run.glyphs.iter().find(|g| g.start == mark.start.column)
-                    {
-                        stack![
-                            chip,
-                            pin(shadcn_iced::icon::lucide::FILE.sized(size * 0.85))
-                                .x(glyph.x - x)
-                                .y(((bottom - y - size) * 0.5).max(0.0))
-                        ]
-                        .into()
-                    } else {
-                        chip.into()
+                    let (chip, description): (Element<'_, Message>, &str) = match &mark.kind {
+                        MarkKind::Skill { label, description } => {
+                            let label = label.clone();
+                            let pill = container(
+                                row![
+                                    shadcn_iced::icon::lucide::BOX.sized(size * 0.84),
+                                    text(label)
+                                        .size(size)
+                                        .font(ui_font::medium())
+                                        .wrapping(text::Wrapping::None),
+                                ]
+                                .spacing(3)
+                                .align_y(Center),
+                            )
+                            .width(width + 2.0)
+                            .height(bottom - y)
+                            .align_y(Center)
+                            .padding([0, 3])
+                            .clip(true)
+                            .style(|theme: &Theme| {
+                                let dark = theme.extended_palette().is_dark;
+                                let shell = if dark {
+                                    shadcn_iced::tokens(theme).palette.card
+                                } else {
+                                    Color::WHITE
+                                };
+                                let ink = if dark {
+                                    color!(0xc4b5fd)
+                                } else {
+                                    color!(0x7c3aed)
+                                };
+                                container::Style {
+                                    background: Some(
+                                        mix_color(shell, ink, if dark { 0.14 } else { 0.08 })
+                                            .into(),
+                                    ),
+                                    text_color: Some(ink),
+                                    border: Border {
+                                        radius: 6.0.into(),
+                                        color: Color::TRANSPARENT,
+                                        width: 0.0,
+                                    },
+                                    ..Default::default()
+                                }
+                            });
+                            (pill.into(), description.as_str())
+                        }
+                        MarkKind::File(file) => {
+                            let chip = container(Space::new())
+                                .width(width + 2.0)
+                                .height(bottom - y)
+                                .style(|theme: &Theme| {
+                                    let accent = shadcn_iced::tokens(theme).palette.primary;
+                                    container::Style {
+                                        background: Some(accent.scale_alpha(0.10).into()),
+                                        border: Border {
+                                            radius: 5.0.into(),
+                                            color: accent.scale_alpha(0.22),
+                                            width: 0.5,
+                                        },
+                                        ..Default::default()
+                                    }
+                                });
+                            let element: Element<'_, Message> = if let Some(glyph) =
+                                run.glyphs.iter().find(|g| g.start == mark.start.column)
+                            {
+                                stack![
+                                    chip,
+                                    pin(shadcn_iced::icon::lucide::FILE.sized(size * 0.85))
+                                        .x(glyph.x - x)
+                                        .y(((bottom - y - size) * 0.5).max(0.0))
+                                ]
+                                .into()
+                            } else {
+                                chip.into()
+                            };
+                            (element, file.path())
+                        }
                     };
                     layers = layers.push(pin(hint(chip, description)).x(left + x - 1.0).y(top + y));
                 }
@@ -549,13 +599,49 @@ impl DraftText {
     }
 }
 
+fn format_skill_display_name(skill: &Skill) -> String {
+    if let Some(display) = skill
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return display.to_owned();
+    }
+    let formatted: Vec<String> = skill
+        .name
+        .split(['-', '_', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = String::new();
+                    word.extend(first.to_uppercase());
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect();
+    if formatted.is_empty() {
+        skill.name.clone()
+    } else {
+        formatted.join(" ")
+    }
+}
+
 pub(super) fn hint<'a>(
     trigger: impl Into<Element<'a, Message>>,
     description: &'a str,
 ) -> Element<'a, Message> {
     tooltip(
         trigger,
-        container(text(description).size(12)).max_width(400),
+        container(text(description).size(12))
+            .padding([5, 8])
+            .max_width(400)
+            .style(ice_ui::tooltip::style),
         tooltip::Position::Top,
     )
     .gap(4)

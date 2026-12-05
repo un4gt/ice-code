@@ -19,7 +19,7 @@ use crate::app::{
 };
 
 fn title(value: &str, color: iced::Color) -> Element<'static, Message> {
-    shadcn_iced::tooltip::tooltip(
+    ice_ui::tooltip::tooltip(
         super::super::ellipsized::label(value, color, Fill),
         value.to_owned(),
     )
@@ -52,14 +52,19 @@ pub(super) fn view<'a>(
         }
         None => elapsed((now - thread.activity_at(now)).whole_seconds(), false),
     };
+    let selected = context.thread == Some(thread.id.as_str());
     let directory = project
         .root
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(&project.title);
-    let header = row![
-        style::project_icon(&project.title),
-        label(directory, 12, 20, cs.muted),
+    let primary = row![
+        style::project_icon_subtle(&project.title, selected || active.is_some()),
+        title(&thread.title, cs.text),
+        thread
+            .metadata
+            .unread
+            .then(|| lucide::CIRCLE.sized(7).color(cs.accent)),
         match shortcut {
             Some(label) => shortcut_badge(label),
             None => text(hint)
@@ -74,39 +79,25 @@ pub(super) fn view<'a>(
         },
     ]
     .align_y(Center)
-    .spacing(5);
-    let environment = context
-        .environment
-        .map_or("Local", |identity| identity.name.as_str());
+    .spacing(6);
     let provider = active.map_or(&thread.model, |run| &run.model);
-    let footer = row![
-        lucide::MONITOR.sized(12).color(cs.muted),
-        label(environment, 11, 28, cs.muted),
+    let meta = row![
+        label(directory, 11, 24, cs.muted),
         provider_icon(&provider.instance_id, cs),
     ]
     .align_y(Center)
-    .spacing(5);
-    let title = row![
-        title(&thread.title, cs.text),
-        thread
-            .metadata
-            .unread
-            .then(|| lucide::CIRCLE.sized(8).color(cs.accent)),
-    ]
-    .align_y(Center)
-    .spacing(5);
-    let selected = context.thread == Some(thread.id.as_str());
+    .spacing(6)
+    .padding(iced::Padding::ZERO.left(24.0));
     container(pressable(
         column![
-            header,
-            title,
-            entry
-                .hit
-                .as_ref()
-                .map(|h| text(h.snippet.clone()).size(11).color(cs.muted)),
-            footer
+            primary,
+            entry.hit.as_ref().map(
+                |h| container(text(h.snippet.clone()).size(11).color(cs.muted))
+                    .padding(iced::Padding::ZERO.left(24.0))
+            ),
+            meta,
         ]
-        .spacing(4)
+        .spacing(3)
         .width(Fill),
         selected,
         menu_open,
@@ -125,22 +116,25 @@ pub(super) fn draft<'a>(
     shortcut: Option<String>,
     cs: Colors,
 ) -> Element<'a, Message> {
-    let header = row![
-        lucide::SQUARE_PEN.sized(12).color(cs.muted),
-        style::project_icon(&project.title),
-        label(&project.title, 12, 24, cs.muted),
+    let primary = row![
+        lucide::SQUARE_PEN.sized(13).color(cs.muted),
+        title(&draft.preview, cs.text),
         shortcut.map(shortcut_badge),
     ]
     .align_y(Center)
-    .spacing(5);
+    .spacing(6);
+    let meta = row![
+        label(&project.title, 11, 20, cs.muted),
+        text("Unsent draft")
+            .size(11)
+            .color(cs.muted)
+            .wrapping(text::Wrapping::None),
+    ]
+    .align_y(Center)
+    .spacing(6)
+    .padding(iced::Padding::ZERO.left(19.0));
     pressable(
-        column![
-            header,
-            title(&draft.preview, cs.text),
-            text("Unsent draft").size(11).color(cs.muted),
-        ]
-        .spacing(4)
-        .width(Fill),
+        column![primary, meta].spacing(3).width(Fill),
         draft.active,
         menu_open,
         cs,
@@ -165,7 +159,7 @@ fn pressable<'a>(
 ) -> Element<'a, Message> {
     Pressable::new(content)
         .width(Fill)
-        .padding([5, 7])
+        .padding([6, 8])
         .focusable(true)
         .style(move |theme, status| {
             let mut style = button_style(theme, status, selected);

@@ -119,7 +119,7 @@ impl Pane {
             } else {
                 "No supported local editors detected"
             };
-            shadcn_iced::tooltip::tooltip(chevron, label).into()
+            ice_ui::tooltip::tooltip(chevron, label).into()
         } else {
             let options = column(available.iter().map(|editor| {
                 let selected = preferred.is_some_and(|current| current.id == editor.id);

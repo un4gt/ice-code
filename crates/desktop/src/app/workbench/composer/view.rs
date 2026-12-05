@@ -19,7 +19,7 @@ use crate::app::{
 };
 
 pub(super) const EDITOR: &str = "composer-editor";
-const SHELL_RADIUS: f32 = 12.0;
+const SHELL_RADIUS: f32 = 16.0;
 
 impl Composer {
     pub(in crate::app::workbench) fn workspace_access(
@@ -223,32 +223,46 @@ impl Composer {
 }
 
 fn shell_surface(theme: &Theme) -> container::Style {
-    let fill = if theme.extended_palette().is_dark {
+    let dark = theme.extended_palette().is_dark;
+    let fill = if dark {
         tokens(theme).palette.card
     } else {
         Color::WHITE
     };
+    let shadow = if dark {
+        Shadow {
+            color: Color::BLACK.scale_alpha(0.38),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 22.0,
+        }
+    } else {
+        Shadow {
+            color: Color::BLACK.scale_alpha(0.08),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 16.0,
+        }
+    };
     container::Style {
         background: Some(fill.into()),
         border: border::rounded(SHELL_RADIUS),
-        shadow: Shadow {
-            color: Color::BLACK.scale_alpha(0.055),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 6.0,
-        },
+        shadow,
         ..Default::default()
     }
 }
 
 fn shell_style(theme: &Theme, status: focus::Status) -> focus::Style {
+    let dark = theme.extended_palette().is_dark;
     let palette = tokens(theme).palette;
+    let border_color = if status.focused {
+        palette.ring.scale_alpha(if dark { 0.55 } else { 0.45 })
+    } else if dark {
+        palette.border.scale_alpha(0.45)
+    } else {
+        Color::BLACK.scale_alpha(0.09)
+    };
     focus::Style {
         border: Border {
-            color: if status.focused {
-                palette.ring.scale_alpha(0.55)
-            } else {
-                palette.border.scale_alpha(0.6)
-            },
+            color: border_color,
             width: 1.0,
             radius: border::radius(SHELL_RADIUS),
         },

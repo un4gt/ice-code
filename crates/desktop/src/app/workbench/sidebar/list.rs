@@ -7,6 +7,7 @@ use ice::orchestration::{Project, Thread, ThreadSection, Workspace};
 use ice_ui::{
     dropdown_menu,
     menu::{item, menu},
+    tooltip::tooltip,
 };
 use iced::{
     Center, Element, Fill,
@@ -17,7 +18,6 @@ use shadcn_iced::{
     button::Size,
     icon::lucide,
     primitive::Align,
-    tooltip::tooltip,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -90,7 +90,8 @@ impl Sidebar {
     fn rows<'a, 'v>(&self, view: &'v View<'a>, now: OffsetDateTime) -> Vec<Row<'a, 'v>> {
         let query = self.search.trim();
         let text_query = query.to_lowercase();
-        let reference = query.starts_with("ice-thread://");
+        let parsed_reference = ice::environment::parse_thread_reference(query);
+        let reference = parsed_reference.is_some();
         let matches =
             |value: &str| text_query.is_empty() || value.to_lowercase().contains(&text_query);
         let project_matches = |project: &Project| {
@@ -108,7 +109,7 @@ impl Sidebar {
             .and_then(|id| view.workspace.projects.get(id));
         let mut entries = BTreeMap::<Section, Vec<Entry<'a>>>::new();
         for thread in view.workspace.threads.values() {
-            if thread.is_side_chat() {
+            if thread.is_side_chat() || (!reference && thread.is_subagent()) {
                 continue;
             }
             let Some(project) = view.workspace.projects.get(&thread.project_id) else {
@@ -118,9 +119,12 @@ impl Sidebar {
                 (!reference && !text_query.is_empty() && filter.is_none_or(|p| p.id == project.id))
                     .then(|| self.message_hit(thread, &text_query))
                     .flatten();
-            let found = if reference {
-                view.environment
-                    .is_some_and(|env| env.thread_reference(&thread.id) == query)
+            let found = if let Some((ref target_env, ref target_id)) = parsed_reference {
+                let env_matches = target_env.as_deref().is_none_or(|env_id| {
+                    view.environment
+                        .is_some_and(|env| env.id.to_string() == env_id)
+                });
+                env_matches && thread.id == *target_id
             } else {
                 filter.is_none_or(|filtered| filtered.id == project.id)
                     && (hit.is_some() || matches(&thread.title) || project_matches(project))
@@ -313,7 +317,7 @@ impl Sidebar {
                 .then(|| view.keybindings.jump_label(slot))
                 .flatten()
         };
-        let mut list = Column::new().width(Fill).spacing(3);
+        let mut list = Column::new().width(Fill).spacing(2);
         for row in self.rows(view, now) {
             let element: Element<_> = match row {
                 Row::Filter(project) => style::control_with(
@@ -486,6 +490,7 @@ fn ordered_projects<'a>(
             let mut activity = BTreeMap::<&str, OffsetDateTime>::new();
             for thread in workspace.threads.values().filter(|thread| {
                 !thread.is_side_chat()
+                    && !thread.is_subagent()
                     && leaving != Some(thread.id.as_str())
                     && thread.metadata.archived_at.is_none()
             }) {
@@ -552,13 +557,24 @@ fn heading<'a>(
     .align_y(Center)
     .spacing(6);
     if let Some(toggle) = toggle {
-        style::control_with(content, ButtonStyle::Quiet)
-            .width(Fill)
-            .size(Size::Sm)
-            .padding_x(8.0)
-            .on_press(toggle)
-            .into()
+        container(
+            style::control_with(content, ButtonStyle::Quiet)
+                .width(Fill)
+                .size(Size::Sm)
+                .padding_x(8.0)
+                .on_press(toggle),
+        )
+        .padding(iced::Padding::ZERO.top(6.0))
+        .into()
     } else {
-        container(content).width(Fill).padding([5, 8]).into()
+        container(content)
+            .width(Fill)
+            .padding(iced::Padding {
+                top: 8.0,
+                right: 8.0,
+                bottom: 4.0,
+                left: 8.0,
+            })
+            .into()
     }
 }

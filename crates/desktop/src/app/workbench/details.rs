@@ -5,11 +5,12 @@ use ice::{
     orchestration::{Project, Subagent, Thread},
 };
 use ice_code_server::local::Session;
+use ice_ui::tooltip;
 use iced::{
     Center, Element, Fill, Task, clipboard,
     widget::{Space, column, container, mouse_area, row, text},
 };
-use shadcn_iced::{card, icon::lucide, primitive::Side, separator::separator, tooltip};
+use shadcn_iced::{card, icon::lucide, primitive::Side, separator::separator};
 
 use crate::app::{
     backend, scrolling,
@@ -243,12 +244,10 @@ fn label<'a, M: 'a>(value: &str, chars: usize) -> Element<'a, M> {
     .into()
 }
 
-fn control<'a, M: Clone + 'a>(
-    content: impl Into<Element<'a, M>>,
-) -> shadcn_iced::button::Button<'a, M> {
+fn control<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> ice_ui::button::Button<'a, M> {
     style::control_with(content, ButtonStyle::Plain)
         .width(Fill)
-        .size(shadcn_iced::button::Size::Sm)
+        .size(ice_ui::button::Size::Sm)
         .padding_x(8.0)
 }
 

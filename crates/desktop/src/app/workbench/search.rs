@@ -387,7 +387,7 @@ impl super::Workbench {
                             "Threads",
                             ws.threads
                                 .values()
-                                .filter(|t| !t.is_side_chat())
+                                .filter(|t| !t.is_side_chat() && !t.is_subagent())
                                 .map(|t| {
                                     (
                                         t.title.clone(),

@@ -1,9 +1,10 @@
 use ice::orchestration::Run;
+use ice_ui::tooltip::tooltip;
 use iced::{
     Color, Element, border,
     widget::{Space, button, container, row},
 };
-use shadcn_iced::{icon::lucide, primitive::Pressable, spinner::spinner, tokens, tooltip::tooltip};
+use shadcn_iced::{icon::lucide, primitive::Pressable, spinner::spinner, tokens};
 
 use super::{Composer, Message, model_picker};
 use crate::app::settings::{FollowUpBehavior, Preferences};

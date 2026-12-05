@@ -1,5 +1,6 @@
 use ice::orchestration::{ModelSpeed, ProviderModel, TurnOptions};
 use ice::provider::ProviderDriver;
+use ice_ui::{input::input, tooltip::tooltip};
 use iced::{
     Center, Color, Element, Fill, Shadow, Size as Viewport, Theme, Vector, border,
     widget::{Column, Space, column, container, row, text},
@@ -7,12 +8,10 @@ use iced::{
 use shadcn_iced::{
     button::Size,
     icon::lucide,
-    input::input,
     kbd::kbd,
     primitive::{Align, Anchored, Side, composition},
     separator::{separator, vertical_separator},
     tokens,
-    tooltip::tooltip,
 };
 
 use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Selection};

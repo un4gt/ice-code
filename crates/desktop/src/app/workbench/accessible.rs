@@ -35,7 +35,7 @@ impl Workbench {
             .workspace
             .threads
             .values()
-            .filter(|t| !t.is_side_chat())
+            .filter(|t| !t.is_side_chat() && !t.is_subagent())
         {
             let mut control = Control::new(Role::ListBoxOption, &thread.title);
             control.selected = Some(self.thread.as_ref() == Some(&thread.id));
