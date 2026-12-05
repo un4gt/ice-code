@@ -84,6 +84,36 @@ fn projection(value: &Value) -> io::Result<Thread> {
         run.error = entry["error"].as_str().map(str::to_owned);
         if let Some(questions) = entry.get("icePendingQuestions") {
             run.questions = serde_json::from_value(questions.clone())?;
+        } else if let Some(runtime_requests) = value["runtimeRequests"].as_array()
+            && let Some(items) = value["turnItems"].as_array()
+        {
+            for req in runtime_requests
+                .iter()
+                .filter(|r| r["kind"] == "user_input" && r["status"] == "pending")
+            {
+                let Some(req_id) = req["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+                    continue;
+                };
+                let Some(item) = items.iter().find(|item| {
+                    item["type"] == "user_input_request"
+                        && item["runId"] == entry["id"]
+                        && item["requestId"].as_str() == req["id"].as_str()
+                }) else {
+                    continue;
+                };
+                let questions = item["questions"].as_array().cloned().unwrap_or_default();
+                if questions.is_empty() {
+                    continue;
+                }
+                let message_response = req["responseCapability"]["type"] == "message"
+                    || item["responseMode"] == "message";
+                run.questions.push(ice::orchestration::PendingQuestion {
+                    id: req_id,
+                    created_at: req["createdAt"].as_str().unwrap_or_default().to_owned(),
+                    questions,
+                    message_response,
+                });
+            }
         }
         if let Some(approvals) = entry.get("icePendingApprovals") {
             run.approvals = serde_json::from_value(approvals.clone())?;

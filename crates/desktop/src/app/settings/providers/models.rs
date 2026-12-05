@@ -6,18 +6,19 @@ use ice::{
     provider::{ModelPreferencesPatch, VisibilityChange},
 };
 use ice_code_server::local::{ProviderCatalog, ProviderDriver};
+use ice_ui::{input::input, tooltip::tooltip};
 use iced::{
     Center, Element, Fill, Padding,
-    widget::{column, container, row, text},
+    widget::{Space, column, container, row, text},
 };
-use shadcn_iced::{button::Size, font, icon::lucide, input::input, switch, tooltip::tooltip};
+use shadcn_iced::{button::Size, font, icon::lucide, switch};
 
 use super::super::{TEXT_XS, rem};
-use super::{Change, Editor, Message, SettingsMessage, message};
+use super::{Change, Editor, Message, SettingsMessage, custom_model, message};
 use crate::app::style::{self, ButtonStyle, Colors};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Group {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::app) enum Group {
     Favorites,
     Visible,
     Hidden,
@@ -26,6 +27,7 @@ enum Group {
 struct ModelRow<'a> {
     model: &'a ProviderModel,
     group: Group,
+    favorite: bool,
     custom: bool,
     visible: bool,
 }
@@ -53,19 +55,25 @@ pub(super) fn view<'a>(
                 .iter()
                 .any(|entry| entry.slug() == model.slug);
             let visible = prefs.is_none_or(|p| p.visible(catalog, &model.slug));
-            let group = if favorites
+            let favorite = favorites
                 .iter()
-                .any(|entry| entry.instance_id == *id && entry.model == model.slug)
-            {
+                .any(|entry| entry.instance_id == *id && entry.model == model.slug);
+            let natural_group = if favorite {
                 Group::Favorites
             } else if visible {
                 Group::Visible
             } else {
                 Group::Hidden
             };
+            let group = editor
+                .held_groups
+                .get(&model.slug)
+                .copied()
+                .unwrap_or(natural_group);
             ModelRow {
                 model,
                 group,
+                favorite,
                 custom,
                 visible,
             }
@@ -76,12 +84,14 @@ pub(super) fn view<'a>(
         .iter()
         .map(|entry| entry.model.slug.clone())
         .collect();
-    let favorite_count = models
-        .iter()
-        .filter(|entry| entry.group == Group::Favorites)
-        .count();
+    let favorite_count = models.iter().filter(|entry| entry.favorite).count();
     let hidden_count = models.iter().filter(|entry| !entry.visible).count();
-    let builtins = models.iter().filter(|entry| !entry.custom).count();
+    let built_in_models: Vec<&ProviderModel> = models
+        .iter()
+        .filter(|entry| !entry.custom)
+        .map(|entry| entry.model)
+        .collect();
+    let builtins = built_in_models.len();
     let mut summary = match models.len() {
         1 => "1 model".into(),
         count => format!("{count} models"),
@@ -101,12 +111,23 @@ pub(super) fn view<'a>(
     } else {
         String::new()
     };
+    let add_button = (!matches!(
+        catalog.driver,
+        ProviderDriver::Acp | ProviderDriver::Antigravity
+    ) && editor.model_input.is_none())
+    .then(|| {
+        style::control("Add custom model", ButtonStyle::Quiet)
+            .icon(lucide::PLUS)
+            .size(Size::Xs)
+            .on_press_maybe(can_edit.then(|| message(Message::ModelInput(Some(String::new())))))
+    });
     let toolbar = row![
         show_filter.then(|| input("Filter models", &editor.model_filter)
             .text_size(TEXT_XS)
-            .width(rem(10.125))
+            .width(rem(10.5))
             .padding([4, 8])
             .on_input(|value| message(Message::ModelFilter(value)))),
+        Space::new().width(Fill),
         (builtins > 0).then(|| {
             let hide = hidden_count < builtins;
             style::control(
@@ -115,7 +136,7 @@ pub(super) fn view<'a>(
             )
             .size(Size::Xs)
             .on_press_maybe(can_edit.then(|| {
-                message(Message::Apply(Change::Preferences(ModelPreferencesPatch {
+                message(Message::BulkVisibility(ModelPreferencesPatch {
                     set_models_hidden: models
                         .iter()
                         .filter(|entry| !entry.custom && entry.visible == hide)
@@ -126,46 +147,51 @@ pub(super) fn view<'a>(
                         })
                         .collect(),
                     ..Default::default()
-                })))
+                }))
             }))
         }),
         text(summary).size(rem(0.6875)).color(cs.muted),
-        (!matches!(
-            catalog.driver,
-            ProviderDriver::Acp | ProviderDriver::Antigravity
-        ) && editor.model_input.is_none())
-        .then(|| {
-            style::control("Add custom model", ButtonStyle::Quiet)
-                .icon(lucide::PLUS)
-                .size(Size::Xs)
-                .on_press_maybe(can_edit.then(|| message(Message::ModelInput(Some(String::new())))))
-        }),
     ]
     .align_y(Center)
-    .spacing(6)
-    .wrap();
-    let mut content = column![text("Model preferences and custom models are saved on the selected environment and shared across connected devices.").size(TEXT_XS).color(cs.muted), toolbar];
+    .spacing(6);
+    let header = column![
+        text("Model preferences and custom models are saved on the selected environment and shared across connected devices.")
+            .size(TEXT_XS)
+            .color(cs.muted),
+        toolbar,
+        add_button.map(|button| row![Space::new().width(Fill), button].align_y(Center)),
+    ]
+    .spacing(4)
+    .padding(Padding::ZERO.bottom(4));
+    let mut content = column![header];
     if let Some(draft) = &editor.model_input {
         let slug = draft.trim();
-        let add =
-            (can_edit && !slug.is_empty() && !order.iter().any(|entry| entry == slug)).then(|| {
-                message(Message::Apply(Change::Custom(
-                    id.clone(),
-                    slug.into(),
-                    true,
-                )))
-            });
-        let mut field = input("Custom model ID", draft)
+        let duplicate = !slug.is_empty() && order.iter().any(|entry| entry == slug);
+        let add = (can_edit && !slug.is_empty() && !duplicate).then(|| {
+            message(Message::Apply(Change::Custom(
+                id.clone(),
+                slug.into(),
+                true,
+            )))
+        });
+        let placeholder = match catalog.driver {
+            ProviderDriver::Codex => "gpt-5-codex",
+            ProviderDriver::Claude => "claude-sonnet-5",
+            ProviderDriver::OpenCode => "openai/gpt-5",
+            ProviderDriver::Pi => "anthropic/claude-sonnet-5",
+            ProviderDriver::Acp | ProviderDriver::Antigravity => "Custom model ID",
+        };
+        let mut field = input(placeholder, draft)
             .text_size(TEXT_XS)
             .width(Fill)
             .on_input_maybe(can_edit.then_some(|value| message(Message::ModelInput(Some(value)))));
         if let Some(submit) = &add {
             field = field.on_submit(submit.clone());
         }
-        content = content.push(
+        let mut add_block = column![
             row![
                 field,
-                style::control("Add", ButtonStyle::Quiet)
+                style::control("Add", ButtonStyle::Outline)
                     .size(Size::Xs)
                     .on_press_maybe(add),
                 style::control("Cancel", ButtonStyle::Quiet)
@@ -173,9 +199,18 @@ pub(super) fn view<'a>(
                     .on_press_maybe(can_edit.then(|| message(Message::ModelInput(None)))),
             ]
             .align_y(Center)
-            .spacing(4)
-            .padding([4, 0]),
-        );
+            .spacing(4),
+        ]
+        .spacing(4)
+        .padding([4, 0]);
+        if duplicate {
+            add_block = add_block.push(
+                text("That model is already in this provider.")
+                    .size(TEXT_XS)
+                    .color(cs.danger),
+            );
+        }
+        content = content.push(add_block);
     }
     let mut previous = None;
     for (index, entry) in models.iter().enumerate() {
@@ -200,26 +235,30 @@ pub(super) fn view<'a>(
             }
             previous = Some(entry.group);
         }
-        let favorite = entry.group == Group::Favorites;
+        let favorite = entry.favorite;
+        let current_group = entry.group;
         let star = style::control_with(
-            text(if favorite { "★" } else { "☆" })
-                .size(14)
+            lucide::STAR
+                .sized(13)
                 .color(if favorite { cs.accent } else { cs.muted }),
             ButtonStyle::Quiet,
         )
         .size(Size::IconXs)
         .on_press_maybe(can_edit.then(|| {
-            message(Message::Apply(Change::Preferences(
-                ModelPreferencesPatch::favorite(
+            message(Message::HoldModel(
+                model.slug.clone(),
+                current_group,
+                Change::Preferences(ModelPreferencesPatch::favorite(
                     &ModelSelection {
                         instance_id: id.clone(),
                         model: model.slug.clone(),
                     },
                     !favorite,
                     device_favorites,
-                ),
-            )))
+                )),
+            ))
         }));
+        let show_reorder = entry.group != Group::Hidden;
         let move_button = |icon, label, other: Option<usize>| {
             let action = other
                 .filter(|&i| {
@@ -257,41 +296,40 @@ pub(super) fn view<'a>(
         )
         .width(Fill)
         .clip(true);
-        if let Some((slug, name)) = editor
-            .model_label
+        let editing_draft = editor
+            .custom_model
             .as_ref()
-            .filter(|(s, _)| s == &model.slug && entry.custom)
-        {
-            let key = slug.clone();
-            let save = message(Message::Apply(Change::NameCustom(
-                id.clone(),
-                slug.clone(),
-                name.clone(),
-            )));
-            content = content.push(
-                row![
-                    input("Display name", name)
-                        .width(Fill)
-                        .text_size(TEXT_XS)
-                        .on_input_maybe(can_edit.then_some(move |v| message(Message::ModelLabel(
-                            Some((key.clone(), v))
-                        ))))
-                        .on_submit(save.clone()),
-                    style::control("Save", ButtonStyle::Quiet)
-                        .size(Size::Xs)
-                        .on_press_maybe(can_edit.then_some(save)),
-                    style::control("Cancel", ButtonStyle::Quiet)
-                        .size(Size::Xs)
-                        .on_press(message(Message::ModelLabel(None)))
-                ]
-                .spacing(4),
-            );
-            continue;
-        }
-        let visibility: Element<'_, SettingsMessage> = if entry.custom {
+            .filter(|draft| entry.custom && draft.slug == model.slug);
+        let visibility_toggle = tooltip(
+            switch::switch(entry.visible)
+                .size(switch::Size::Sm)
+                .disabled(!can_edit || entry.custom)
+                .on_toggle(move |visible| {
+                    message(Message::HoldModel(
+                        model.slug.clone(),
+                        current_group,
+                        Change::Preferences(ModelPreferencesPatch {
+                            set_models_hidden: vec![VisibilityChange {
+                                provider: id.clone(),
+                                model: model.slug.clone(),
+                                hidden: !visible,
+                            }],
+                            ..Default::default()
+                        }),
+                    ))
+                }),
+            if entry.custom {
+                "Custom models are always shown in the picker"
+            } else if entry.visible {
+                "Shown in picker"
+            } else {
+                "Hidden from picker"
+            },
+        );
+        let custom_remove = entry.custom.then(|| {
             tooltip(
                 style::icon_control(
-                    lucide::TRASH_2,
+                    lucide::X,
                     ButtonStyle::Quiet,
                     can_edit.then(|| {
                         message(Message::Apply(Change::Custom(
@@ -304,30 +342,34 @@ pub(super) fn view<'a>(
                 .size(Size::IconXs),
                 "Remove custom model",
             )
-            .into()
-        } else {
-            tooltip(
-                switch::switch(entry.visible)
-                    .size(switch::Size::Sm)
-                    .disabled(!can_edit)
-                    .on_toggle(move |visible| {
-                        message(Message::Apply(Change::Preferences(ModelPreferencesPatch {
-                            set_models_hidden: vec![VisibilityChange {
-                                provider: id.clone(),
-                                model: model.slug.clone(),
-                                hidden: !visible,
-                            }],
-                            ..Default::default()
-                        })))
-                    }),
-                if entry.visible {
-                    "Shown in picker"
+        });
+        let custom_edit = entry.custom.then(|| {
+            let toggle_action = can_edit.then(|| {
+                if editing_draft.is_some() {
+                    message(Message::EditCustomModel(None))
                 } else {
-                    "Hidden from picker"
-                },
+                    let custom_entry = catalog
+                        .custom_models
+                        .iter()
+                        .find(|custom| custom.slug() == model.slug);
+                    let draft = match custom_entry {
+                        Some(custom) => {
+                            custom_model::Draft::from_custom_model(custom, catalog.driver)
+                        }
+                        None => custom_model::Draft::from_custom_model(
+                            &ice::provider::CustomModel::Slug(model.slug.clone()),
+                            catalog.driver,
+                        ),
+                    };
+                    message(Message::EditCustomModel(Some(draft)))
+                }
+            });
+            tooltip(
+                style::icon_control(lucide::PENCIL, ButtonStyle::Quiet, toggle_action)
+                    .size(Size::IconXs),
+                "Edit name and options",
             )
-            .into()
-        };
+        });
         content = content.push(
             row![
                 tooltip(
@@ -345,24 +387,31 @@ pub(super) fn view<'a>(
                 entry
                     .custom
                     .then(|| text("custom").size(rem(0.6875)).color(cs.muted)),
-                entry.custom.then(|| style::icon_control(
-                    lucide::PENCIL,
-                    ButtonStyle::Quiet,
-                    can_edit.then(|| message(Message::ModelLabel(Some((
-                        model.slug.clone(),
-                        model.name.clone()
-                    )))))
-                )
-                .size(Size::IconXs)),
-                move_button(lucide::ARROW_UP, "Move up", index.checked_sub(1)),
-                move_button(lucide::ARROW_DOWN, "Move down", Some(index + 1)),
-                visibility,
+                show_reorder.then(|| move_button(
+                    lucide::ARROW_UP,
+                    "Move up",
+                    index.checked_sub(1)
+                )),
+                show_reorder.then(|| move_button(lucide::ARROW_DOWN, "Move down", Some(index + 1))),
+                custom_edit,
+                custom_remove,
+                visibility_toggle,
             ]
             .height(rem(1.75).max(Size::IconXs.height()))
             .width(Fill)
             .spacing(4)
             .align_y(Center),
         );
+        if let Some(draft) = editing_draft {
+            content = content.push(custom_model::view(
+                id,
+                catalog.driver,
+                draft,
+                &built_in_models,
+                can_edit,
+                cs,
+            ));
+        }
     }
     if previous.is_none() {
         content = content.push(

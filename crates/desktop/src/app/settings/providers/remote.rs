@@ -304,42 +304,17 @@ impl Snapshot {
                 .models
                 .iter()
                 .filter_map(|model| {
-                    let descriptors = model["capabilities"]["optionDescriptors"].as_array();
-                    let effort = descriptors.and_then(|options| {
-                        options.iter().find(|item| item["id"] == "reasoningEffort")
-                    });
-                    let tier = descriptors
-                        .and_then(|items| items.iter().find(|d| d["id"] == "serviceTier"));
-                    let fast_service_tier = tier.and_then(|tier| {
-                        let choices = tier["options"].as_array()?;
-                        let default = tier["currentValue"].as_str().or_else(|| {
-                            choices.iter().find(|c| c["isDefault"] == true)?["id"].as_str()
-                        });
-                        ice::orchestration::FastServiceTier::from_catalog(
-                            choices.iter().filter_map(|c| c["id"].as_str()),
-                            default,
-                        )
-                    });
-                    Some(ProviderModel {
+                    let mut entry = ProviderModel {
                         slug: model["slug"].as_str()?.into(),
                         name: model["name"].as_str()?.into(),
                         is_default: model["isDefault"].as_bool().unwrap_or(false),
-                        reasoning_efforts: effort
-                            .and_then(|e| e["options"].as_array())
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|e| Some(e["id"].as_str()?.into()))
-                            .collect(),
-                        default_reasoning_effort: effort
-                            .and_then(|e| e["currentValue"].as_str())
-                            .map(str::to_owned),
-                        supports_fast: fast_service_tier.is_some()
-                            || descriptors
-                                .into_iter()
-                                .flatten()
-                                .any(|item| item["id"] == "fastMode" && item["type"] == "boolean"),
-                        fast_service_tier,
-                    })
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        supports_fast: false,
+                        fast_service_tier: None,
+                    };
+                    ice::provider::apply_option_descriptors(&model["capabilities"], &mut entry);
+                    Some(entry)
                 })
                 .collect();
             catalogs.insert(
@@ -398,15 +373,18 @@ impl Snapshot {
             Change::InstallClaudeRuntime(id) => Ok(
                 json!({"patch": {}, "providerInstanceMutation": {"operation": "installClaudeRuntime", "instanceId": id}}),
             ),
+            Change::RemoveInstance(id) => Ok(
+                json!({"patch": {}, "providerInstanceMutation": {"operation": "remove", "instanceId": id}}),
+            ),
             Change::Preferences(patch) => Ok(json!({"patch":patch})),
             Change::Project(..) => Err(io::Error::other(
                 "Project edits require the latest settings",
             )),
             other => {
                 let id = match &other {
-                    Change::NameCustom(id, ..) | Change::Toggle(id, _) | Change::Custom(id, ..) => {
-                        id
-                    }
+                    Change::UpdateCustom(id, ..)
+                    | Change::Toggle(id, _)
+                    | Change::Custom(id, ..) => id,
                     Change::Configure(d) => &d.id,
                     _ => unreachable!(),
                 };
@@ -434,7 +412,7 @@ impl Snapshot {
                         instance["config"]["binaryPath"] = json!(d.command);
                         instance["enabled"] = json!(d.enabled);
                     }
-                    Change::NameCustom(_, slug, name) => {
+                    Change::UpdateCustom(_, slug, name, capabilities) => {
                         let mut models = self
                             .providers
                             .get(id)
@@ -445,7 +423,7 @@ impl Snapshot {
                             .iter_mut()
                             .find(|m| m.slug() == slug)
                             .ok_or_else(|| io::Error::other("Custom model was removed"))?;
-                        model.set_display_name(name);
+                        model.update(name, capabilities.clone());
                         instance["config"]["customModels"] = json!(models);
                     }
                     Change::Custom(_, slug, add) => {

@@ -1,5 +1,6 @@
 pub(in crate::app) mod antigravity;
 pub(super) mod claude;
+mod custom_model;
 mod launch;
 mod models;
 pub(in crate::app) mod remote;
@@ -11,7 +12,7 @@ use ice::{
     provider::{ModelOrder, ModelPreferencesPatch},
 };
 use ice_code_server::local::{ProviderCatalog, ProviderDriver, Session};
-use ice_ui::select::select;
+use ice_ui::{input::input, select::select};
 use iced::{
     Center, Element, Fill, Padding,
     widget::{
@@ -19,20 +20,13 @@ use iced::{
     },
 };
 use shadcn_iced::{
-    button::Size,
-    dialog::dialog,
-    font,
-    icon::lucide,
-    input::input,
-    primitive::Pressable,
-    separator::{separator, vertical_separator},
-    switch::switch,
-    tokens,
+    button::Size, dialog::dialog, font, icon::lucide, primitive::Pressable, switch::switch, tokens,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    Action, Message as SettingsMessage, Settings, TEXT_SM, TEXT_XS, card, navigation, rem, setting,
+    Action, Message as SettingsMessage, Settings, TEXT_SM, TEXT_XS, card, navigation, rem,
+    separator, setting, vertical_separator,
 };
 use crate::app::{
     backend::Backend,
@@ -98,7 +92,11 @@ pub(in crate::app) enum Message {
     Inherit(String),
     ModelFilter(String),
     ModelInput(Option<String>),
-    ModelLabel(Option<(String, String)>),
+    EditCustomModel(Option<custom_model::Draft>),
+    CustomModel(custom_model::Message),
+    BulkVisibility(ModelPreferencesPatch),
+    ConfirmRemove(Option<String>),
+    RemoveInstance(String),
     AccentPicker,
     MoveModel {
         provider: String,
@@ -107,6 +105,7 @@ pub(in crate::app) enum Message {
         other: usize,
     },
     Apply(Change),
+    HoldModel(String, models::Group, Change),
     Edit(Draft),
     AddProvider,
     Toggle(String, bool),
@@ -121,7 +120,8 @@ pub(in crate::app) enum Change {
     Custom(String, String, bool),
     Configure(Draft),
     InstallClaudeRuntime(String),
-    NameCustom(String, String, String),
+    UpdateCustom(String, String, String, Option<serde_json::Value>),
+    RemoveInstance(String),
     Toggle(String, bool),
     Project(String, String, Option<bool>),
 }
@@ -133,7 +133,8 @@ impl Change {
             Self::InstallClaudeRuntime(id)
             | Self::Toggle(id, _)
             | Self::Custom(id, ..)
-            | Self::NameCustom(id, ..)
+            | Self::UpdateCustom(id, ..)
+            | Self::RemoveInstance(id)
             | Self::Project(_, id, _) => Some(id),
             Self::Preferences(_) => None,
         }
@@ -143,7 +144,12 @@ impl Change {
         match self {
             Self::Preferences(patch) => session.set_model_preferences(patch),
             Self::Custom(id, slug, add) => session.set_custom_model(&id, &slug, add).await,
-            Self::NameCustom(id, slug, name) => session.name_custom_model(&id, &slug, &name).await,
+            Self::UpdateCustom(id, slug, name, capabilities) => {
+                session
+                    .update_custom_model(&id, &slug, &name, capabilities)
+                    .await
+            }
+            Self::RemoveInstance(id) => session.remove_instance(&id).await,
             Self::Configure(draft) => {
                 session
                     .configure_instance(
@@ -175,7 +181,9 @@ pub(super) struct Editor {
     project: Option<String>,
     model_filter: String,
     model_input: Option<String>,
-    model_label: Option<(String, String)>,
+    custom_model: Option<custom_model::Draft>,
+    confirm_remove: Option<String>,
+    held_groups: std::collections::BTreeMap<String, models::Group>,
     accent_open: bool,
     pairing: String,
     connecting: bool,
@@ -190,6 +198,29 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub(super) fn clear_held_models(&mut self) {
+        self.held_groups.clear();
+        self.custom_model = None;
+        self.confirm_remove = None;
+    }
+
+    pub(super) fn dismiss(&mut self) -> bool {
+        if self.is_adding() {
+            self.draft = None;
+            return true;
+        }
+        if self.confirm_remove.take().is_some() {
+            return true;
+        }
+        if self.custom_model.take().is_some() {
+            return true;
+        }
+        if self.model_input.take().is_some() {
+            return true;
+        }
+        false
+    }
+
     fn busy(&self, id: Option<&str>) -> bool {
         self.pending.values().any(|change| change.instance() == id)
     }
@@ -261,7 +292,9 @@ impl Editor {
         self.selected = None;
         self.draft = None;
         self.model_input = None;
-        self.model_label = None;
+        self.custom_model = None;
+        self.confirm_remove = None;
+        self.held_groups.clear();
         self.accent_open = false;
         self.model_filter.clear();
     }
@@ -317,7 +350,7 @@ impl Editor {
         ))
     }
 
-    pub(super) fn is_adding(&self) -> bool {
+    fn is_adding(&self) -> bool {
         self.draft.as_ref().is_some_and(|draft| draft.create)
     }
 
@@ -348,22 +381,18 @@ impl Editor {
                     "The driver used by this instance.",
                     select(Some(draft.driver.label()), move |kind| {
                         let mut draft = provider.clone();
-                        if matches!(kind, "Claude" | "Pi" | "Antigravity") {
-                            draft.driver = if kind == "Claude" {
-                                ProviderDriver::Claude
-                            } else if kind == "Antigravity" {
-                                ProviderDriver::Antigravity
-                            } else {
-                                ProviderDriver::Pi
-                            };
-                            draft.instance_settings = Some(Default::default());
-                        } else {
-                            draft.driver = ProviderDriver::Acp;
-                            draft.instance_settings = None;
-                        }
+                        draft.driver = match kind {
+                            "Claude" => ProviderDriver::Claude,
+                            "Antigravity" => ProviderDriver::Antigravity,
+                            "OpenCode" => ProviderDriver::OpenCode,
+                            "Pi" => ProviderDriver::Pi,
+                            _ => ProviderDriver::Acp,
+                        };
+                        draft.instance_settings =
+                            draft.driver.has_launch_settings().then(Default::default);
                         message(Message::Edit(draft))
                     })
-                    .options(["ACP", "Antigravity", "Claude", "Pi"])
+                    .options(["ACP", "Antigravity", "Claude", "OpenCode", "Pi"])
                     .disabled(saving),
                 ),
                 (draft.driver == ProviderDriver::Antigravity)
@@ -421,7 +450,7 @@ impl Editor {
             ])
             .footer(
                 row![
-                    style::control("Cancel", ButtonStyle::Quiet)
+                    style::control("Cancel", ButtonStyle::Outline)
                         .on_press_maybe((!saving).then_some(message(Message::Cancel))),
                     style::control(
                         if saving { "Saving…" } else { ADD_PROVIDER },
@@ -516,10 +545,32 @@ impl Settings {
                         }
                     }
                     (_, Err(error)) => self.set_error(error),
-                    (Some(Change::NameCustom(id, ..)), Ok(()))
+                    (Some(Change::UpdateCustom(id, ..)), Ok(()))
                         if editor.selected.as_ref() == Some(&id) || editor.selected.is_none() =>
                     {
-                        editor.model_label = None
+                        editor.custom_model = None
+                    }
+                    (Some(Change::RemoveInstance(id)), Ok(())) => {
+                        if editor.selected.as_deref() == Some(id.as_str()) {
+                            editor.selected = None;
+                        }
+                        if editor.draft.as_ref().is_some_and(|draft| draft.id == id) {
+                            editor.draft = None;
+                        }
+                        editor.confirm_remove = None;
+                        editor.custom_model = None;
+                        editor.held_groups.clear();
+                    }
+                    (Some(Change::Custom(id, slug, false)), Ok(()))
+                        if editor.selected.as_ref() == Some(&id) || editor.selected.is_none() =>
+                    {
+                        if editor
+                            .custom_model
+                            .as_ref()
+                            .is_some_and(|draft| draft.slug == slug)
+                        {
+                            editor.custom_model = None;
+                        }
                     }
                     (Some(Change::Custom(id, _, true)), Ok(()))
                         if editor.selected.as_ref() == Some(&id) || editor.selected.is_none() =>
@@ -581,15 +632,58 @@ impl Settings {
                     ..Default::default()
                 }));
             }
-            Message::ModelLabel(label) => editor.model_label = label,
+            Message::EditCustomModel(draft) => editor.custom_model = draft,
+            Message::CustomModel(event) => match event {
+                custom_model::Message::Cancel => editor.custom_model = None,
+                custom_model::Message::Save(provider_id) => {
+                    if let Some(draft) = editor.custom_model.as_mut() {
+                        match draft.validate() {
+                            Ok(()) => {
+                                let slug = draft.slug.clone();
+                                let name = draft.name.clone();
+                                let capabilities = draft.to_capabilities();
+                                return editor.save(Change::UpdateCustom(
+                                    provider_id,
+                                    slug,
+                                    name,
+                                    capabilities,
+                                ));
+                            }
+                            Err(problem) => {
+                                draft.error = Some(problem);
+                            }
+                        }
+                    }
+                }
+                other => {
+                    if let Some(draft) = editor.custom_model.as_mut() {
+                        draft.update(other);
+                    }
+                }
+            },
+            Message::BulkVisibility(patch) => {
+                editor.held_groups.clear();
+                return editor.save(Change::Preferences(patch));
+            }
+            Message::ConfirmRemove(id) => editor.confirm_remove = id,
+            Message::RemoveInstance(id) => {
+                editor.confirm_remove = None;
+                return editor.save(Change::RemoveInstance(id));
+            }
             Message::AccentPicker => editor.accent_open = !editor.accent_open,
             Message::ModelInput(input) => editor.model_input = input,
             Message::Apply(change) => {
                 return editor.save(change);
             }
+            Message::HoldModel(slug, group, change) => {
+                editor.held_groups.entry(slug).or_insert(group);
+                return editor.save(change);
+            }
             Message::Select(id) => {
                 if editor.selected.as_deref() != Some(&id) {
-                    editor.model_label = None;
+                    editor.custom_model = None;
+                    editor.confirm_remove = None;
+                    editor.held_groups.clear();
                     editor.accent_open = false;
                     editor.model_filter.clear();
                     editor.model_input = None;
@@ -803,7 +897,7 @@ pub(super) fn view<'a>(
     let checked = last_checked(catalogs.iter().copied());
     let toolbar = row![
         text("Providers").size(rem(1.0)).font(font::semibold()),
-        shadcn_iced::tooltip::tooltip(
+        ice_ui::tooltip::tooltip(
             style::icon_control(lucide::PLUS, ButtonStyle::Quiet, add.clone()).size(Size::IconXs),
             ADD_PROVIDER
         ),
@@ -830,6 +924,10 @@ pub(super) fn view<'a>(
                 selected_id == Some(&catalog.instance_id),
                 can_edit && !editor.busy(Some(&catalog.instance_id)),
                 editor.enabled(catalog),
+                editor
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| catalog.project_enabled.contains_key(project)),
                 cs,
             ))
             .push(separator());
@@ -914,41 +1012,67 @@ fn provider_row<'a>(
     selected: bool,
     can_edit: bool,
     enabled: bool,
+    project_override: bool,
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
     let foreground = if enabled { cs.text } else { cs.muted };
     let available_status = available_status(catalog);
-    let status = if !enabled {
-        "Disabled"
+    let (status, dot_color) = if !enabled {
+        ("Disabled", cs.muted.scale_alpha(0.45))
     } else if catalog.available {
-        &available_status
+        (available_status.as_str(), cs.success)
     } else if catalog.driver == ProviderDriver::Antigravity
         && catalog.runtime.auth == ice::provider::AuthStatus::Unauthenticated
         && catalog.instance_settings.as_ref().is_some_and(|settings| {
             settings.antigravity_auth == ice::provider::instance::AntigravityAuth::GoogleAccount
         })
     {
-        "Sign-in required"
+        ("Sign-in required", cs.accent)
     } else if catalog.error.is_some() {
         if catalog.installed {
-            "Unavailable"
+            ("Unavailable", cs.danger)
         } else {
-            "Not found"
+            ("Not found", cs.danger)
         }
     } else {
-        "Checking…"
+        ("Checking…", cs.accent)
     };
+    let status_dot = container(Space::new().width(6).height(6)).style(move |_| container::Style {
+        background: Some(dot_color.into()),
+        border: iced::border::rounded(3.0),
+        ..Default::default()
+    });
+    let status_line = row![
+        status_dot,
+        container(
+            text(status.to_owned())
+                .size(TEXT_XS)
+                .color(cs.muted)
+                .wrapping(text::Wrapping::None)
+        )
+        .clip(true),
+        project_override.then(|| text("· Override")
+            .size(TEXT_XS)
+            .color(cs.accent)
+            .wrapping(text::Wrapping::None)),
+    ]
+    .spacing(5)
+    .align_y(Center);
     let label = column![
         row![
-            text(&catalog.display_name)
-                .size(TEXT_SM)
-                .font(font::medium())
-                .color(foreground),
+            container(
+                text(&catalog.display_name)
+                    .size(TEXT_SM)
+                    .font(font::medium())
+                    .color(foreground)
+                    .wrapping(text::Wrapping::None)
+            )
+            .clip(true),
             version(catalog.runtime.version.as_deref(), cs),
         ]
         .spacing(6)
         .align_y(Center),
-        text(status.to_owned()).size(TEXT_XS).color(cs.muted),
+        status_line,
     ]
     .spacing(3)
     .width(Fill);
@@ -961,15 +1085,16 @@ fn provider_row<'a>(
             ),
             label
         ]
-        .spacing(rem(0.6875)),
+        .spacing(rem(0.6875))
+        .align_y(Center),
     )
     .width(Fill)
     .padding(
         Padding::ZERO
             .left(rem(1.0))
             .right(rem(0.5))
-            .top(rem(1.0))
-            .bottom(rem(1.0)),
+            .top(rem(0.875))
+            .bottom(rem(0.875)),
     )
     .focusable(true)
     .focus_style(list_button_style)
@@ -985,7 +1110,14 @@ fn provider_row<'a>(
     container(row![name, toggle].align_y(Center))
         .width(Fill)
         .style(move |theme| container::Style {
-            background: selected.then(|| tokens(theme).palette.muted.into()),
+            background: selected.then(|| {
+                let palette = tokens(theme).palette;
+                if theme.extended_palette().is_dark {
+                    palette.accent.scale_alpha(0.55).into()
+                } else {
+                    palette.muted.into()
+                }
+            }),
             ..Default::default()
         })
         .into()
@@ -996,7 +1128,7 @@ fn list_button_style(theme: &iced::Theme, status: button::Status, focused: bool)
     button::Style {
         background: (focused
             || matches!(status, button::Status::Hovered | button::Status::Pressed))
-        .then(|| palette.muted.scale_alpha(0.45).into()),
+        .then(|| palette.muted.scale_alpha(0.35).into()),
         text_color: palette.foreground,
         ..Default::default()
     }
@@ -1037,6 +1169,7 @@ fn version(version: Option<&str>, cs: Colors) -> Option<Element<'static, Setting
             .font(font::mono())
             .size(TEXT_XS)
             .color(cs.muted)
+            .wrapping(text::Wrapping::None)
             .into()
     })
 }
@@ -1110,23 +1243,129 @@ fn detail<'a>(
         )
     };
     let changes = draft.filter(|draft| **draft != saved).map(|_| {
-        row![
-            Space::new().width(Fill),
-            style::control("Cancel", ButtonStyle::Quiet)
-                .on_press_maybe(can_edit.then_some(message(Message::Cancel))),
-            style::control(
-                if editor.busy(Some(&catalog.instance_id)) {
-                    "Saving…"
-                } else {
-                    "Save changes"
-                },
-                ButtonStyle::Primary
+        container(
+            container(
+                row![
+                    text("Unsaved changes").size(TEXT_XS).color(cs.muted),
+                    Space::new().width(Fill),
+                    style::control("Cancel", ButtonStyle::Outline)
+                        .size(Size::Sm)
+                        .on_press_maybe(can_edit.then_some(message(Message::Cancel))),
+                    style::control(
+                        if editor.busy(Some(&catalog.instance_id)) {
+                            "Saving…"
+                        } else {
+                            "Save changes"
+                        },
+                        ButtonStyle::Primary
+                    )
+                    .size(Size::Sm)
+                    .on_press_maybe(can_edit.then_some(message(Message::Save))),
+                ]
+                .spacing(8)
+                .align_y(Center),
             )
-            .on_press_maybe(can_edit.then_some(message(Message::Save))),
-        ]
-        .spacing(8)
-        .padding([8, 16])
+            .padding([8, 12])
+            .width(Fill)
+            .style(|theme| {
+                let dark = theme.extended_palette().is_dark;
+                let palette = tokens(theme).palette;
+                container::Style {
+                    background: Some(
+                        palette
+                            .card
+                            .scale_alpha(if dark { 0.8 } else { 1.0 })
+                            .into(),
+                    ),
+                    border: iced::border::rounded(rem(0.5))
+                        .width(1)
+                        .color(palette.border.scale_alpha(if dark { 0.55 } else { 0.85 })),
+                    ..Default::default()
+                }
+            }),
+        )
+        .padding([6, 16])
     });
+    let can_remove = !ice::provider::is_builtin_instance_id(&catalog.instance_id)
+        && catalog.driver != ProviderDriver::Antigravity;
+    let confirming_remove =
+        can_remove && editor.confirm_remove.as_deref() == Some(&catalog.instance_id);
+    let remove_confirm_banner = confirming_remove.then(|| {
+        let remove_id = catalog.instance_id.clone();
+        container(
+            container(
+                row![
+                    text(format!("Remove \"{}\"?", catalog.display_name))
+                        .size(TEXT_XS)
+                        .color(cs.text),
+                    Space::new().width(Fill),
+                    style::control("Cancel", ButtonStyle::Outline)
+                        .size(Size::Xs)
+                        .on_press(message(Message::ConfirmRemove(None))),
+                    style::control("Remove", ButtonStyle::Destructive)
+                        .size(Size::Xs)
+                        .on_press_maybe(
+                            can_edit.then(|| message(Message::RemoveInstance(remove_id)))
+                        ),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .padding([8, 12])
+            .width(Fill)
+            .style(move |theme| {
+                let dark = theme.extended_palette().is_dark;
+                let palette = tokens(theme).palette;
+                container::Style {
+                    background: Some(
+                        palette
+                            .destructive
+                            .scale_alpha(if dark { 0.14 } else { 0.08 })
+                            .into(),
+                    ),
+                    border: iced::border::rounded(rem(0.5)).width(1).color(
+                        palette
+                            .destructive
+                            .scale_alpha(if dark { 0.45 } else { 0.35 }),
+                    ),
+                    ..Default::default()
+                }
+            }),
+        )
+        .padding([6, 16])
+    });
+    let reset_name = (values.display_name.trim() != catalog.driver.label()
+        && !values.display_name.trim().is_empty())
+    .then(|| {
+        let reset_draft = values.clone();
+        let default_name = catalog.driver.label().to_owned();
+        style::icon_button(
+            lucide::ROTATE_CCW,
+            "Reset display name to default",
+            ButtonStyle::Quiet,
+            can_edit.then(move || {
+                message(Message::Edit(Draft {
+                    display_name: default_name,
+                    ..reset_draft
+                }))
+            }),
+        )
+    });
+    let reset_command =
+        (!values.command.is_empty() && catalog.driver != ProviderDriver::Acp).then(|| {
+            let reset_draft = values.clone();
+            style::icon_button(
+                lucide::ROTATE_CCW,
+                "Clear custom binary path",
+                ButtonStyle::Quiet,
+                can_edit.then(move || {
+                    message(Message::Edit(Draft {
+                        command: String::new(),
+                        ..reset_draft
+                    }))
+                }),
+            )
+        });
     let content = column![
         row![
             brand::provider_icon(Some(catalog.driver), launch::accent(catalog, cs.text), 16),
@@ -1135,10 +1374,24 @@ fn detail<'a>(
                 .font(font::semibold()),
             Space::new().width(Fill),
             version(catalog.runtime.version.as_deref(), cs),
+            can_remove.then(|| style::icon_button(
+                lucide::TRASH_2,
+                "Remove provider instance",
+                ButtonStyle::Quiet,
+                can_edit.then(|| {
+                    let next = if confirming_remove {
+                        None
+                    } else {
+                        Some(catalog.instance_id.clone())
+                    };
+                    message(Message::ConfirmRemove(next))
+                }),
+            )),
         ]
         .spacing(8)
         .align_y(Center)
         .padding([rem(0.25), rem(1.0)]),
+        remove_confirm_banner,
         Space::new().height(10),
         detail_row("Status", Some(status.to_owned()), setup_button, cs),
         editor.project.as_ref().map(|project| {
@@ -1170,6 +1423,7 @@ fn detail<'a>(
             None,
             Some(
                 row![
+                    reset_name,
                     values
                         .instance_settings
                         .as_ref()
@@ -1217,18 +1471,23 @@ fn detail<'a>(
             command_label,
             Some(description),
             Some(
-                input(command_placeholder, &values.command)
-                    .text_size(TEXT_SM)
-                    .on_input_maybe(can_edit.then_some(move |value| {
-                        message(Message::Edit(Draft {
-                            command: value,
-                            ..command.clone()
+                row![
+                    reset_command,
+                    input(command_placeholder, &values.command)
+                        .text_size(TEXT_SM)
+                        .on_input_maybe(can_edit.then_some(move |value| {
+                            message(Message::Edit(Draft {
+                                command: value,
+                                ..command.clone()
+                            }))
                         }))
-                    }))
-                    .on_submit(message(Message::Save))
-                    .width(rem(14.0))
-                    .padding([4, 8])
-                    .into()
+                        .on_submit(message(Message::Save))
+                        .width(rem(14.0))
+                        .padding([4, 8])
+                ]
+                .spacing(rem(0.5))
+                .align_y(Center)
+                .into()
             ),
             cs,
         ),
