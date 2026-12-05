@@ -1,17 +1,17 @@
 #[cfg(windows)]
 pub(in crate::app) mod wsl;
-use super::{Message as SettingsMessage, group, setting};
+use super::{Message as SettingsMessage, TEXT_SM, TEXT_XS, group, separator, setting};
 use crate::app::{
     backend::Backend,
     style::{self, ButtonStyle, Colors},
 };
 use ice_code_server::sharing::SCOPES;
-use ice_ui::select::select;
+use ice_ui::{input::input, select::select};
 use iced::{
     Element, Task,
-    widget::{checkbox, column, row, text, text_input},
+    widget::{column, row, text},
 };
-use shadcn_iced::{button::Size, dialog::dialog};
+use shadcn_iced::{button::Size, checkbox::checkbox, dialog::dialog};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -211,8 +211,9 @@ impl State {
                     env!("CARGO_PKG_VERSION"),
                     sharing.local_address()
                 ),
-                text("Desktop").size(12)
+                text("Desktop").size(TEXT_SM).color(cs.muted)
             ),
+            separator(),
             setting(
                 "Network access",
                 format!("Reachable at http://{}/", sharing.address()),
@@ -221,23 +222,23 @@ impl State {
             ),
         ];
         if let Some(error) = sharing.restore_error() {
-            network = network.push(text(error).size(12));
+            network = network.push(text(error).size(TEXT_XS).color(cs.danger));
         }
         #[cfg(windows)]
         {
             let mut targets = vec![wsl::Target::Off, wsl::Target::Default];
             targets.extend_from_slice(&self.distributions);
-            network = network.push(setting(
+            network = network.push(separator()).push(setting(
                 "WSL backend",
                 "Run the selected distribution alongside Windows. Projects stay on their current filesystem.",
                 select(Some(self.target.clone()), |target| msg(Message::Wsl(target))).options(targets).wide(),
             ));
             if let Some(error) = &self.wsl_error {
-                network = network.push(text(error).size(12));
+                network = network.push(text(error).size(TEXT_XS).color(cs.danger));
             }
             if let Some(remote) = &self.remote {
                 network = network.push(
-                    style::control("Open WSL environment", ButtonStyle::Quiet).on_press(
+                    style::control("Open WSL environment", ButtonStyle::Outline).on_press(
                         SettingsMessage::Provider(super::providers::Message::Paired(Ok(
                             remote.clone()
                         ))),
@@ -246,16 +247,19 @@ impl State {
             }
         }
         network = network
+            .push(separator())
             .push(setting(
                 "MCP URL",
                 url.clone(),
                 button("Copy URL", Message::Copy(url)),
             ))
+            .push(separator())
             .push(setting(
                 "Preview tunnel",
                 "Share a preview outside your network.",
-                text("Coming soon").color(cs.muted),
+                text("Coming soon").size(TEXT_SM).color(cs.muted),
             ))
+            .push(separator())
             .push(setting(
                 "Permissions",
                 "Permissions available to this desktop session.",
@@ -270,7 +274,11 @@ impl State {
             ));
         if self.permissions {
             for (id, label) in SCOPES {
-                network = network.push(setting(label, *id, text("Granted").size(12)));
+                network = network.push(separator()).push(setting(
+                    label,
+                    *id,
+                    text("Granted").size(TEXT_XS).color(cs.muted),
+                ));
             }
         }
         let count = 1 + backend.clients.iter().filter(|c| !c.pending).count();
@@ -293,10 +301,10 @@ impl State {
             .spacing(6)
         )];
         if !self.collapsed {
-            clients = clients.push(setting(
+            clients = clients.push(separator()).push(setting(
                 "Ice Code Desktop",
                 format!("Desktop · 127.0.0.1 · {} permissions", SCOPES.len()),
-                text("This device").size(12),
+                text("This device").size(TEXT_XS).color(cs.muted),
             ));
             for client in &backend.clients {
                 let detail = if client.pending {
@@ -304,7 +312,7 @@ impl State {
                 } else {
                     format!("{} · {} permissions", client.peer, client.scopes.len())
                 };
-                clients = clients.push(setting(
+                clients = clients.push(separator()).push(setting(
                     if client.label.is_empty() {
                         "Unnamed client"
                     } else {
@@ -325,16 +333,10 @@ impl State {
                 ));
             }
         }
-        let mut body = column![
-            group(sharing.label(), network),
-            shadcn_iced::card::card()
-                .size(shadcn_iced::card::Size::Sm)
-                .content(clients.spacing(6))
-                .width(iced::Fill)
-        ]
-        .spacing(20);
+        let mut body =
+            column![group(sharing.label(), network), group("Clients", clients),].spacing(20);
         if let Some(error) = self.error.as_ref().or(backend.sharing_error.as_ref()) {
-            body = body.push(text(error));
+            body = body.push(text(error).size(TEXT_XS).color(cs.danger));
         }
         body.into()
     }
@@ -362,9 +364,9 @@ impl State {
             return base;
         }
         let mut fields = column![
-            text("Client label (optional)").size(13),
-            text_input("Device name", &self.label).on_input(|v| msg(Message::Label(v))),
-            text("Permissions").size(14),
+            text("Client label (optional)").size(TEXT_SM),
+            input("Device name", &self.label).on_input(|v| msg(Message::Label(v))),
+            text("Permissions").size(TEXT_SM),
         ]
         .spacing(8);
         for &(id, label) in SCOPES {
@@ -375,10 +377,10 @@ impl State {
             );
         }
         if self.scopes.is_empty() {
-            fields = fields.push(text("Select at least one permission.").size(12));
+            fields = fields.push(text("Select at least one permission.").size(TEXT_XS));
         }
         if let Some(error) = &self.error {
-            fields = fields.push(text(error).size(12));
+            fields = fields.push(text(error).size(TEXT_XS));
         }
         dialog(base, true)
             .title("Create pairing link")

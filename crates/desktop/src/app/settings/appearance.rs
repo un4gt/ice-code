@@ -1,18 +1,19 @@
 use std::{fmt, io};
 
 use ice::{
-    environment::{Appearance, BUILT_IN_THEMES, ThemeFile, ThemePreferences},
+    environment::{
+        Appearance, BUILT_IN_THEMES, DEFAULT_THEME_ID, ThemeFile, ThemePreferences,
+        is_built_in_theme, normalize_theme_id,
+    },
     orchestration::timestamp,
 };
-use ice_ui::select::select;
+use ice_ui::{input::input, select::select};
 use iced::{
-    Center, Element, Fill, Task, border,
+    Center, Element, Fill, Length, Task, border,
     widget::{Space, column, container, row, text},
 };
 use serde::{Deserialize, Serialize};
-use shadcn_iced::{
-    button::Size as ButtonSize, dialog::dialog, icon::lucide, input::input, switch::switch,
-};
+use shadcn_iced::{button::Size as ButtonSize, dialog::dialog, icon::lucide, switch::switch};
 use uuid::Uuid;
 
 use super::{Action, Message as SettingsMessage, Settings, group, setting};
@@ -48,15 +49,16 @@ impl Change {
                 preferences.default_appearance_set_at = now;
             }
             Self::Select(id) => {
-                if !BUILT_IN_THEMES.iter().any(|(built_in, _)| *built_in == id)
-                    && !preferences.published.contains_key(&id)
+                let normalized = normalize_theme_id(&id).to_owned();
+                if !is_built_in_theme(&normalized)
+                    && !preferences.published.contains_key(&normalized)
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         "This theme no longer exists.",
                     ));
                 }
-                preferences.default_theme = id;
+                preferences.default_theme = normalized;
                 preferences.default_theme_set_at = now.clone();
                 preferences.default_appearance =
                     Some(preferences.default_appearance.unwrap_or(Appearance::System));
@@ -65,7 +67,7 @@ impl Change {
             Self::Remove(id) => {
                 preferences.published.remove(&id);
                 if preferences.default_theme == id {
-                    preferences.default_theme = "t3-code".to_owned();
+                    preferences.default_theme = DEFAULT_THEME_ID.to_owned();
                     preferences.default_theme_set_at = now;
                 }
             }
@@ -401,8 +403,7 @@ pub(super) fn view<'a>(
     for chunk in BUILT_IN_THEMES.chunks(3) {
         let mut cards = row![].spacing(8);
         for &(id, name) in chunk {
-            let selected =
-                themes.default_theme == id || (themes.default_theme.is_empty() && id == "t3-code");
+            let selected = normalize_theme_id(&themes.default_theme) == id;
             cards = cards.push(
                 style::control_with(
                     column![
@@ -410,18 +411,20 @@ pub(super) fn view<'a>(
                             preview(id, None, Appearance::Light),
                             preview(id, None, Appearance::Dark)
                         ]
-                        .spacing(3),
-                        text(name).size(13),
+                        .spacing(4),
+                        text(name).size(12),
                     ]
-                    .spacing(5)
+                    .spacing(6)
                     .width(Fill),
                     if selected {
                         ButtonStyle::Selected
                     } else {
-                        ButtonStyle::Quiet
+                        ButtonStyle::Outline
                     },
                 )
                 .width(Fill)
+                .height(Length::Shrink)
+                .padding([8, 8])
                 .on_press_maybe(
                     enabled.then(|| message(Message::Change(Change::Select(id.to_owned())))),
                 ),
@@ -542,7 +545,7 @@ fn validate(id: &str, theme: &ThemeFile) -> io::Result<()> {
         || id.len() > 48
         || id.starts_with('-')
         || matches!(id, "light" | "dark" | "system")
-        || BUILT_IN_THEMES.iter().any(|(built_in, _)| id == *built_in)
+        || is_built_in_theme(id)
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')

@@ -4,21 +4,21 @@ use ice::orchestration::{
     ModelSelection, PermissionMode, Schedule, ScheduledRunStatus, ScheduledTask,
     ScheduledTaskSettings, TurnOptions,
 };
-use ice_ui::select::select;
+use ice_ui::{input::input, select::select};
 use iced::{
     Center, Element, Fill,
     widget::{column, container, row, text, text_editor},
 };
 use shadcn_iced::{
-    button::Size as ButtonSize, dialog::dialog, icon::lucide, input::input, primitive::composition,
-    separator::separator, switch::switch,
+    button::Size as ButtonSize, dialog::dialog, icon::lucide, primitive::composition,
+    switch::switch,
 };
 use uuid::Uuid;
 
 use super::{
     Action, Message as SettingsMessage, group,
     models::{ModelOption, PermissionOption},
-    navigation, setting,
+    navigation, separator, setting,
 };
 use crate::app::{
     backend::Backend,
@@ -443,8 +443,7 @@ impl State {
                 .footer(
                     row![
                         style::control("Cancel", ButtonStyle::Quiet).on_press(close),
-                        shadcn_iced::button::button("Delete")
-                            .variant(shadcn_iced::button::Variant::Destructive)
+                        style::control("Delete", ButtonStyle::Destructive)
                             .on_press(message(Message::Delete(id))),
                     ]
                     .spacing(8),

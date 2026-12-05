@@ -3,9 +3,9 @@ use std::fmt;
 use ice_ui::select::select;
 use iced::{Element, Font, font, widget::column};
 use serde::{Deserialize, Serialize};
-use shadcn_iced::{separator::separator, switch::switch};
+use shadcn_iced::switch::switch;
 
-use super::{Message, group, setting};
+use super::{Message, group, separator, setting};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]

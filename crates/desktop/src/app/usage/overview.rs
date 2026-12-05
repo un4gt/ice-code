@@ -1,3 +1,4 @@
+use ice_ui::tooltip::tooltip;
 use iced::{
     Center, Color, Element, Fill, Length, Padding,
     alignment::Horizontal,
@@ -10,7 +11,6 @@ use shadcn_iced::{
     dialog, font,
     icon::lucide,
     scroll_area::scroll_area,
-    tooltip::tooltip,
 };
 use time::OffsetDateTime;
 

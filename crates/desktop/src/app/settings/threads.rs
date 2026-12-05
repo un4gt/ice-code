@@ -6,12 +6,12 @@ use ice::{
 };
 use ice_ui::select::select;
 use iced::{Element, widget::column};
-use shadcn_iced::{separator::separator, switch::switch};
+use shadcn_iced::switch::switch;
 
 use super::{
     Message, Settings, group,
     models::{ModelOption, PermissionOption},
-    setting,
+    separator, setting,
 };
 use crate::app::backend::Backend;
 

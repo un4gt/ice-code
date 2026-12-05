@@ -9,9 +9,9 @@ use ice::{
     environment::{BackgroundProfile, Preferences as EnvironmentPreferences, WritingStyleMode},
     orchestration::{ModelSelection, Project, ThreadMutation},
 };
-use ice_ui::select::select;
+use ice_ui::{input::input, select::select};
 use iced::{
-    Center, Element, Fill, Padding, Size, Task,
+    Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector,
     widget::{Space, column, container, row, text, text_editor},
 };
 use serde::{Deserialize, Serialize};
@@ -20,13 +20,11 @@ use shadcn_iced::{
     button::Size as ButtonSize,
     dialog, font,
     icon::lucide,
-    input::input,
     kbd::kbd,
     primitive::{
-        Labelled, Layer,
+        Labelled, Layer, Pressable,
         layer::{Animation, auto_focus},
     },
-    separator::{separator, vertical_separator},
     switch::switch,
 };
 use uuid::Uuid;
@@ -661,8 +659,8 @@ impl Settings {
         if self.page == Page::Appearance && self.theme_editor.is_open() {
             return self.update(Message::Theme(appearance::Message::Close));
         }
-        if self.page == Page::Providers && self.provider_editor.is_adding() {
-            return self.update(Message::Provider(providers::Message::Cancel));
+        if self.page == Page::Providers && self.provider_editor.dismiss() {
+            return Action::None;
         }
         if !self.query.is_empty() {
             return self.update(Message::Search(String::new()));
@@ -831,6 +829,7 @@ impl Settings {
                 self.open = false;
                 self.delete_thread = None;
                 self.recording_binding = None;
+                self.provider_editor.clear_held_models();
                 Action::None
             }
             Message::RefreshProviders => Action::RefreshProviders,
@@ -1160,12 +1159,30 @@ impl Settings {
                 .width(size.width)
                 .height(size.height)
                 .padding(1)
-                .style(move |theme| iced::widget::container::Style {
-                    background: Some(cs.background.into()),
-                    border: iced::border::rounded(rem(1.0))
-                        .color(shadcn_iced::tokens(theme).palette.border)
-                        .width(1),
-                    ..Default::default()
+                .clip(true)
+                .style(move |theme| {
+                    let dark = theme.extended_palette().is_dark;
+                    let palette = shadcn_iced::tokens(theme).palette;
+                    iced::widget::container::Style {
+                        background: Some(cs.background.into()),
+                        border: iced::border::rounded(rem(1.0))
+                            .color(palette.border.scale_alpha(if dark { 0.55 } else { 0.85 }))
+                            .width(1),
+                        shadow: if dark {
+                            Shadow {
+                                color: Color::BLACK.scale_alpha(0.45),
+                                offset: Vector::new(0.0, 14.0),
+                                blur_radius: 32.0,
+                            }
+                        } else {
+                            Shadow {
+                                color: Color::BLACK.scale_alpha(0.12),
+                                offset: Vector::new(0.0, 10.0),
+                                blur_radius: 28.0,
+                            }
+                        },
+                        ..Default::default()
+                    }
                 })
                 .into()
         } else {
@@ -1201,7 +1218,7 @@ impl Settings {
                 .item(text("Settings").size(TEXT_SM).color(cs.muted))
                 .item(text(self.page.name()).size(TEXT_SM).color(cs.text)),
             Space::new().width(Fill),
-            (self.page == Page::General).then(|| {
+            if self.page == Page::General {
                 style::control_with(
                     row![
                         lucide::ROTATE_CCW.sized(13),
@@ -1218,13 +1235,26 @@ impl Settings {
                         || !self.keybindings.0.is_empty())
                     .then_some(Message::RestoreDefaults),
                 )
-            }),
-            auto_focus(style::icon_button(
+                .into()
+            } else {
+                Element::from(Space::new().width(0).height(0))
+            },
+            // Capture initial modal focus silently so opening Settings neither
+            // steals keyboard shortcuts into the search box nor draws a focus
+            // ring around the close button.
+            auto_focus(
+                Pressable::new(Space::new())
+                    .width(1)
+                    .height(1)
+                    .focusable(true)
+                    .style(|_, _| iced::widget::button::Style::default()),
+            ),
+            style::icon_button(
                 lucide::X,
                 "Close Settings",
                 ButtonStyle::Quiet,
-                Some(Message::Close)
-            )),
+                Some(Message::Close),
+            ),
         ]
         .spacing(9)
         .align_y(Center)
@@ -1624,18 +1654,50 @@ fn group<'a>(title: &'a str, content: impl Into<Element<'a, Message>>) -> Elemen
         .into()
 }
 
+pub(super) fn separator<'a, M: 'a>() -> Element<'a, M> {
+    container(Space::new().width(Fill).height(1))
+        .style(|theme: &iced::Theme| {
+            let dark = theme.extended_palette().is_dark;
+            let border = shadcn_iced::tokens(theme).palette.border;
+            container::Style {
+                background: Some(border.scale_alpha(if dark { 0.36 } else { 0.78 }).into()),
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+pub(super) fn vertical_separator<'a, M: 'a>() -> Element<'a, M> {
+    container(Space::new().width(1).height(Fill))
+        .style(|theme: &iced::Theme| {
+            let dark = theme.extended_palette().is_dark;
+            let border = shadcn_iced::tokens(theme).palette.border;
+            container::Style {
+                background: Some(border.scale_alpha(if dark { 0.36 } else { 0.78 }).into()),
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
 fn card<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Container<'a, Message> {
     container(content)
         .width(Fill)
         .padding(1)
         .clip(true)
         .style(|theme| {
+            let dark = theme.extended_palette().is_dark;
             let palette = shadcn_iced::tokens(theme).palette;
+            let fill = if dark {
+                style::mix_color(palette.background, palette.card, 0.35)
+            } else {
+                palette.card
+            };
             container::Style {
-                background: Some(palette.background.into()),
+                background: Some(fill.into()),
                 border: iced::border::rounded(rem(0.75))
                     .width(1)
-                    .color(palette.border),
+                    .color(palette.border.scale_alpha(if dark { 0.48 } else { 0.85 })),
                 ..Default::default()
             }
         })

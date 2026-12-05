@@ -1,17 +1,22 @@
-use std::sync::LazyLock;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    sync::LazyLock,
+};
 
 use ice::environment::{Appearance as EnvironmentAppearance, ThemePreferences};
+use ice_ui::{
+    button::{self, Button, Size, Variant},
+    tooltip::tooltip,
+};
 use iced::{
     Color, Element, Theme, border, color,
     widget::{Container, container, text},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
-    Icon, Mode,
-    button::{self, Button, Size, Variant},
-    font,
+    Icon, Mode, font,
     theme::{self, tokens},
-    tooltip::tooltip,
 };
 
 pub(super) mod ellipsized;
@@ -39,18 +44,113 @@ impl std::fmt::Display for Appearance {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Colors {
     pub(super) background: Color,
     pub sidebar: Color,
     pub(super) surface: Color,
+    pub(super) surface_raised: Color,
+    pub(super) surface_overlay: Color,
     pub(super) selected: Color,
-    line: Color,
+    pub(super) line: Color,
     pub text: Color,
     pub muted: Color,
     pub accent: Color,
+    pub(super) accent_foreground: Color,
     pub success: Color,
     pub danger: Color,
+    pub(super) terminal_background: Color,
+    pub(super) terminal_foreground: Color,
+    pub(super) terminal_cursor: Color,
+    pub(super) terminal_selection: Color,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ThemeKey {
+    local: Appearance,
+    system: iced::theme::Mode,
+    preferences: ThemePreferences,
+}
+
+pub(super) struct AppTheme {
+    key: ThemeKey,
+    appearance: Appearance,
+    colors: Colors,
+    theme: Theme,
+}
+
+impl AppTheme {
+    pub(super) fn new(
+        local: Appearance,
+        preferences: &ThemePreferences,
+        system: iced::theme::Mode,
+    ) -> Self {
+        let key = ThemeKey {
+            local,
+            system,
+            preferences: preferences.clone(),
+        };
+        let (appearance, colors, theme) = resolve_theme(local, preferences, system);
+        Self {
+            key,
+            appearance,
+            colors,
+            theme,
+        }
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        local: Appearance,
+        preferences: &ThemePreferences,
+        system: iced::theme::Mode,
+    ) {
+        if self.key.local == local
+            && self.key.system == system
+            && self.key.preferences == *preferences
+        {
+            return;
+        }
+        self.key.local = local;
+        self.key.system = system;
+        self.key.preferences.clone_from(preferences);
+        let (appearance, colors, theme) = resolve_theme(local, preferences, system);
+        self.appearance = appearance;
+        self.colors = colors;
+        self.theme = theme;
+    }
+
+    pub(super) fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
+    pub(super) fn colors(&self) -> Colors {
+        self.colors
+    }
+
+    pub(super) fn theme(&self) -> Theme {
+        self.theme.clone()
+    }
+}
+
+fn resolve_theme(
+    local: Appearance,
+    prefs: &ThemePreferences,
+    system: iced::theme::Mode,
+) -> (Appearance, Colors, Theme) {
+    if prefs.default_theme.is_empty() && prefs.default_appearance.is_none() {
+        return (local, local.colors(), local.theme());
+    }
+    let (appearance, colors) = local.environment(prefs, system);
+    let base_name = prefs
+        .published
+        .get(&prefs.default_theme)
+        .map(|theme| theme.name.as_str())
+        .filter(|name| !name.is_empty())
+        .or_else(|| (!prefs.default_theme.is_empty()).then_some(prefs.default_theme.as_str()))
+        .unwrap_or("ice code");
+    let theme = appearance.build_palette(colors, base_name);
+    (appearance, colors, theme)
 }
 
 impl Appearance {
@@ -60,37 +160,58 @@ impl Appearance {
                 background: color!(0x192720),
                 sidebar: color!(0x20342a),
                 surface: color!(0x273a30),
+                surface_raised: color!(0x263a30),
+                surface_overlay: color!(0x2d4338),
                 selected: color!(0x335a46),
                 line: color!(0x3d594b),
                 text: color!(0xeff5ef),
                 muted: color!(0xa5b8ac),
                 accent: color!(0x87d5b0),
+                accent_foreground: color!(0x192720),
                 success: color!(0x83d1a4),
                 danger: color!(0xf2ac9f),
+                terminal_background: color!(0x192720),
+                terminal_foreground: color!(0xeff5ef),
+                terminal_cursor: color!(0x87d5b0),
+                terminal_selection: color!(0x335a46),
             },
             Self::Graphite => Colors {
                 background: color!(0x202327),
                 sidebar: color!(0x25292e),
                 surface: color!(0x30353b),
+                surface_raised: color!(0x2b3036),
+                surface_overlay: color!(0x333941),
                 selected: color!(0x404b50),
                 line: color!(0x444d54),
                 text: color!(0xf1f3f5),
                 muted: color!(0xa9b3bc),
                 accent: color!(0x98d3c6),
+                accent_foreground: color!(0x1b2024),
                 success: color!(0x8ed0aa),
                 danger: color!(0xf2ac9f),
+                terminal_background: color!(0x202327),
+                terminal_foreground: color!(0xf1f3f5),
+                terminal_cursor: color!(0x98d3c6),
+                terminal_selection: color!(0x404b50),
             },
             Self::Light => Colors {
                 background: color!(0xf9f7f5),
                 sidebar: color!(0xf1e9e5),
                 surface: color!(0xeeeceb),
+                surface_raised: color!(0xffffff),
+                surface_overlay: color!(0xffffff),
                 selected: color!(0xebdad1),
                 line: color!(0xe2d9d4),
                 text: color!(0x332831),
                 muted: color!(0x716670),
                 accent: color!(0x804330),
+                accent_foreground: color!(0xffffff),
                 success: color!(0x087762),
                 danger: color!(0xa13527),
+                terminal_background: color!(0xf9f7f5),
+                terminal_foreground: color!(0x332831),
+                terminal_cursor: color!(0x804330),
+                terminal_selection: color!(0xebdad1),
             },
         }
     }
@@ -156,7 +277,8 @@ impl Appearance {
         colors.sidebar = get("sidebar")
             .or_else(|| get("chrome"))
             .unwrap_or(colors.sidebar);
-        colors.surface = get("surface").unwrap_or(colors.surface);
+        let surface_token = get("surface");
+        colors.surface = surface_token.unwrap_or(colors.surface);
         colors.selected = get("sidebarRowSelected")
             .or_else(|| get("secondary"))
             .unwrap_or(colors.selected);
@@ -165,25 +287,34 @@ impl Appearance {
         colors.muted = get("textMuted").unwrap_or(colors.muted);
         colors.accent = get("accent").unwrap_or(colors.accent);
         colors.danger = get("error").unwrap_or(colors.danger);
-        (base, colors)
-    }
 
-    pub(super) fn environment_theme(
-        self,
-        prefs: &ThemePreferences,
-        system: iced::theme::Mode,
-    ) -> Theme {
-        if prefs.default_theme.is_empty() && prefs.default_appearance.is_none() {
-            return self.theme();
-        }
-        let (mode, colors) = self.environment(prefs, system);
-        let name = prefs
-            .published
-            .get(&prefs.default_theme)
-            .map(|theme| theme.name.as_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("ice code");
-        mode.build_palette(colors, name)
+        colors.surface_raised = get("surfaceRaised").unwrap_or_else(|| {
+            if let Some(surface) = surface_token
+                && surface != colors.background
+            {
+                surface
+            } else if dark {
+                mix_color(colors.background, colors.text, 0.08)
+            } else {
+                Color::WHITE
+            }
+        });
+        colors.surface_overlay = get("surfaceOverlay").unwrap_or_else(|| {
+            if dark {
+                mix_color(colors.surface_raised, colors.text, 0.04)
+            } else {
+                Color::WHITE
+            }
+        });
+        colors.accent_foreground = legible_foreground(
+            colors.accent,
+            get("accentForeground").or_else(|| get("messageActionForeground")),
+        );
+        colors.terminal_background = get("terminalBackground").unwrap_or(colors.background);
+        colors.terminal_foreground = get("terminalForeground").unwrap_or(colors.text);
+        colors.terminal_cursor = get("terminalCursor").unwrap_or(colors.accent);
+        colors.terminal_selection = get("terminalSelection").unwrap_or(colors.selected);
+        (base, colors)
     }
 
     fn build_palette(self, cs: Colors, name: &str) -> Theme {
@@ -191,21 +322,28 @@ impl Appearance {
             Self::Light => Mode::Light,
             Self::Forest | Self::Graphite => Mode::Dark,
         };
+        let dark = self != Self::Light;
+        let muted_surface = if cs.surface == cs.background {
+            mix_color(cs.background, cs.text, if dark { 0.06 } else { 0.04 })
+        } else {
+            cs.surface
+        };
+        let unique_name = unique_theme_name(name, self, cs);
         theme::zinc(mode)
-            .name(name.to_owned())
+            .name(unique_name)
             .radius(9.0)
             .palette(|palette| {
                 palette.background = cs.background;
                 palette.foreground = cs.text;
-                palette.card = cs.surface;
+                palette.card = cs.surface_raised;
                 palette.card_foreground = cs.text;
-                palette.popover = cs.background;
+                palette.popover = cs.surface_overlay;
                 palette.popover_foreground = cs.text;
                 palette.primary = cs.accent;
-                palette.primary_foreground = cs.background;
+                palette.primary_foreground = cs.accent_foreground;
                 palette.secondary = cs.selected;
                 palette.secondary_foreground = cs.text;
-                palette.muted = cs.surface;
+                palette.muted = muted_surface;
                 palette.muted_foreground = cs.muted;
                 palette.accent = cs.selected;
                 palette.accent_foreground = cs.text;
@@ -216,7 +354,7 @@ impl Appearance {
                 palette.sidebar = cs.sidebar;
                 palette.sidebar_foreground = cs.text;
                 palette.sidebar_primary = cs.accent;
-                palette.sidebar_primary_foreground = cs.background;
+                palette.sidebar_primary_foreground = cs.accent_foreground;
                 palette.sidebar_accent = cs.selected;
                 palette.sidebar_accent_foreground = cs.text;
                 palette.sidebar_border = cs.line;
@@ -227,16 +365,103 @@ impl Appearance {
     }
 }
 
+fn unique_theme_name(base_name: &str, appearance: Appearance, cs: Colors) -> String {
+    let mut hasher = DefaultHasher::new();
+    base_name.hash(&mut hasher);
+    (appearance as u8).hash(&mut hasher);
+    for color in [
+        cs.background,
+        cs.sidebar,
+        cs.surface,
+        cs.surface_raised,
+        cs.surface_overlay,
+        cs.selected,
+        cs.line,
+        cs.text,
+        cs.muted,
+        cs.accent,
+        cs.accent_foreground,
+        cs.success,
+        cs.danger,
+    ] {
+        color.into_rgba8().hash(&mut hasher);
+    }
+    format!("{base_name} #{:016x}", hasher.finish())
+}
+
+pub(super) fn mix_color(a: Color, b: Color, weight: f32) -> Color {
+    let t = weight.clamp(0.0, 1.0);
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+fn relative_luminance(color: Color) -> f32 {
+    let linearize = |channel: f32| {
+        let c = channel.clamp(0.0, 1.0);
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linearize(color.r) + 0.7152 * linearize(color.g) + 0.0722 * linearize(color.b)
+}
+
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let l1 = relative_luminance(a);
+    let l2 = relative_luminance(b);
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+fn legible_foreground(background: Color, preferred: Option<Color>) -> Color {
+    if let Some(candidate) = preferred
+        && contrast_ratio(background, candidate) >= 4.5
+    {
+        return candidate;
+    }
+    let dark_ink = color!(0x18181b);
+    if contrast_ratio(background, Color::WHITE) >= contrast_ratio(background, dark_ink) {
+        Color::WHITE
+    } else {
+        dark_ink
+    }
+}
+
 pub(super) fn parse_color(value: &str) -> Option<Color> {
+    let value = value.trim();
     if let Ok(color) = value.parse() {
         return Some(color);
     }
-    let value = value.strip_prefix("oklch(")?.strip_suffix(')')?;
-    let mut parts = value.split_whitespace();
-    let lightness: f32 = parts.next()?.parse().ok()?;
+    let inner = value.strip_prefix("oklch(")?.strip_suffix(')')?.trim();
+    let (channels, alpha_part) = match inner.split_once('/') {
+        Some((left, right)) => (left.trim(), Some(right.trim())),
+        None => (inner, None),
+    };
+    let mut parts = channels.split_whitespace();
+    let lightness = parse_unit_or_percent(parts.next()?)?;
     let chroma: f32 = parts.next()?.parse().ok()?;
-    let hue: f32 = parts.next()?.parse().ok()?;
-    if ![lightness, chroma, hue].into_iter().all(f32::is_finite) {
+    let hue_token = parts.next()?;
+    let hue: f32 = hue_token
+        .strip_suffix("deg")
+        .unwrap_or(hue_token)
+        .parse()
+        .ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let alpha = match alpha_part {
+        Some(raw) => parse_unit_or_percent(raw)?.clamp(0.0, 1.0),
+        None => 1.0,
+    };
+    if ![lightness, chroma, hue, alpha]
+        .into_iter()
+        .all(f32::is_finite)
+    {
         return None;
     }
     let a = chroma * hue.to_radians().cos();
@@ -252,11 +477,20 @@ pub(super) fn parse_color(value: &str) -> Option<Color> {
             1.055 * value.powf(1.0 / 2.4) - 0.055
         }
     };
-    Some(Color::from_rgb(
+    Some(Color::from_rgba(
         gamma(4.076_742 * long - 3.307_712 * medium + 0.230_970 * short),
         gamma(-1.268_438 * long + 2.609_758 * medium - 0.341_319 * short),
         gamma(-0.004_196 * long - 0.703_419 * medium + 1.707_615 * short),
+        alpha,
     ))
+}
+
+fn parse_unit_or_percent(token: &str) -> Option<f32> {
+    if let Some(percent) = token.strip_suffix('%') {
+        percent.parse::<f32>().ok().map(|value| value / 100.0)
+    } else {
+        token.parse::<f32>().ok()
+    }
 }
 
 fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
@@ -274,6 +508,11 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
             "oklch(0.971835 0.012884 321.894)",
             "oklch(0.267101 0.02016 311.799)",
         ),
+        ("t3-chat", "surfaceRaised") => (
+            "oklch(0.988235 0.005049 325.615)",
+            "oklch(0.279864 0.021572 309.532)",
+        ),
+        ("t3-chat", "surfaceOverlay") => ("oklch(1 0 0)", "oklch(0.154761 0.01316 338.901)"),
         ("t3-chat", "sidebarRowSelected") => (
             "oklch(0.978851 0.001321 106.424)",
             "oklch(0.23366 0.026081 338.196)",
@@ -294,9 +533,26 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
             "oklch(0.591646 0.217985 0.584)",
             "oklch(0.460685 0.185347 4.099)",
         ),
+        ("t3-chat", "accentForeground") => ("oklch(1 0 0)", "oklch(0.901233 0.057189 343.694)"),
         ("t3-chat", "error") => (
             "oklch(0.627117 0.248974 7.734)",
             "oklch(0.458704 0.169677 3.815)",
+        ),
+        ("t3-chat", "terminalBackground") => (
+            "oklch(0.982446 0.010114 325.653)",
+            "oklch(0.22813 0.020366 307.469)",
+        ),
+        ("t3-chat", "terminalForeground") => (
+            "oklch(0.325698 0.116116 325.037)",
+            "oklch(0.980735 0.004092 301.426)",
+        ),
+        ("t3-chat", "terminalCursor") => (
+            "oklch(0.591646 0.217985 0.584)",
+            "oklch(0.591646 0.217985 0.584)",
+        ),
+        ("t3-chat", "terminalSelection") => (
+            "oklch(0.869588 0.06751 334.899)",
+            "oklch(0.313674 0.030572 310.061)",
         ),
         ("grove", "canvas") => (
             "oklch(0.972369 0.005497 157.15)",
@@ -309,6 +565,14 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
         ("grove", "surface") => (
             "oklch(0.972369 0.005497 157.15)",
             "oklch(0.260865 0.02152 162.75)",
+        ),
+        ("grove", "surfaceRaised") => (
+            "oklch(0.949276 0.004496 159.002)",
+            "oklch(0.363192 0.016572 165.32)",
+        ),
+        ("grove", "surfaceOverlay") => (
+            "oklch(0.932695 0.003778 160.944)",
+            "oklch(0.411828 0.014378 166.627)",
         ),
         ("grove", "sidebarRowSelected") => (
             "oklch(0.836654 0.040284 165.149)",
@@ -330,9 +594,29 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
             "oklch(0.523295 0.112292 158.089)",
             "oklch(0.796228 0.133058 157.319)",
         ),
+        ("grove", "accentForeground") => (
+            "oklch(0.990339 0.008411 325.64)",
+            "oklch(0.222003 0.03479 328.979)",
+        ),
         ("grove", "error") => (
             "oklch(0.637823 0.237287 25.436)",
             "oklch(0.655108 0.221148 23.473)",
+        ),
+        ("grove", "terminalBackground") => (
+            "oklch(0.972369 0.005497 157.15)",
+            "oklch(0.260865 0.02152 162.75)",
+        ),
+        ("grove", "terminalForeground") => (
+            "oklch(0.222003 0.03479 328.979)",
+            "oklch(0.990339 0.008411 325.64)",
+        ),
+        ("grove", "terminalCursor") => (
+            "oklch(0.523295 0.112292 158.089)",
+            "oklch(0.796228 0.133058 157.319)",
+        ),
+        ("grove", "terminalSelection") => (
+            "oklch(0.891377 0.026164 164.929)",
+            "oklch(0.464636 0.066083 158.72)",
         ),
         ("ocean", "canvas") => (
             "oklch(0.974199 0.002856 241.597)",
@@ -345,6 +629,14 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
         ("ocean", "surface") => (
             "oklch(0.974199 0.002856 241.597)",
             "oklch(0.242641 0.024125 250.573)",
+        ),
+        ("ocean", "surfaceRaised") => (
+            "oklch(0.951058 0.002962 258.339)",
+            "oklch(0.348439 0.019942 253.696)",
+        ),
+        ("ocean", "surfaceOverlay") => (
+            "oklch(0.934442 0.003181 269.1)",
+            "oklch(0.398517 0.018232 255.72)",
         ),
         ("ocean", "sidebarRowSelected") => (
             "oklch(0.842113 0.037689 242.174)",
@@ -366,9 +658,29 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
             "oklch(0.536684 0.120219 247.01)",
             "oklch(0.758933 0.105833 241.548)",
         ),
+        ("ocean", "accentForeground") => (
+            "oklch(0.990339 0.008411 325.64)",
+            "oklch(0.222003 0.03479 328.979)",
+        ),
         ("ocean", "error") => (
             "oklch(0.637823 0.237287 25.436)",
             "oklch(0.655108 0.221148 23.473)",
+        ),
+        ("ocean", "terminalBackground") => (
+            "oklch(0.974199 0.002856 241.597)",
+            "oklch(0.242641 0.024125 250.573)",
+        ),
+        ("ocean", "terminalForeground") => (
+            "oklch(0.222003 0.03479 328.979)",
+            "oklch(0.990339 0.008411 325.64)",
+        ),
+        ("ocean", "terminalCursor") => (
+            "oklch(0.536684 0.120219 247.01)",
+            "oklch(0.758933 0.105833 241.548)",
+        ),
+        ("ocean", "terminalSelection") => (
+            "oklch(0.895373 0.023469 241.913)",
+            "oklch(0.439946 0.0561 243.479)",
         ),
         ("ember", "canvas") => (
             "oklch(0.976527 0.002685 60.725)",
@@ -381,6 +693,14 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
         ("ember", "surface") => (
             "oklch(0.976527 0.002685 60.725)",
             "oklch(0.245899 0.019144 42.044)",
+        ),
+        ("ember", "surfaceRaised") => (
+            "oklch(0.953321 0.002701 42.266)",
+            "oklch(0.351262 0.01565 37.592)",
+        ),
+        ("ember", "surfaceOverlay") => (
+            "oklch(0.936659 0.002879 29.96)",
+            "oklch(0.401111 0.014308 34.896)",
         ),
         ("ember", "sidebarRowSelected") => (
             "oklch(0.84723 0.037292 48.403)",
@@ -402,9 +722,29 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
             "oklch(0.552831 0.129438 44.656)",
             "oklch(0.762174 0.124117 52.082)",
         ),
+        ("ember", "accentForeground") => (
+            "oklch(0.990339 0.008411 325.64)",
+            "oklch(0.222003 0.03479 328.979)",
+        ),
         ("ember", "error") => (
             "oklch(0.637823 0.237287 25.436)",
             "oklch(0.655108 0.221148 23.473)",
+        ),
+        ("ember", "terminalBackground") => (
+            "oklch(0.976527 0.002685 60.725)",
+            "oklch(0.245899 0.019144 42.044)",
+        ),
+        ("ember", "terminalForeground") => (
+            "oklch(0.222003 0.03479 328.979)",
+            "oklch(0.990339 0.008411 325.64)",
+        ),
+        ("ember", "terminalCursor") => (
+            "oklch(0.552831 0.129438 44.656)",
+            "oklch(0.762174 0.124117 52.082)",
+        ),
+        ("ember", "terminalSelection") => (
+            "oklch(0.899296 0.022939 49.163)",
+            "oklch(0.442681 0.0608 50.795)",
         ),
         ("iris", "canvas") => (
             "oklch(0.976531 0.003855 303.226)",
@@ -417,6 +757,14 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
         ("iris", "surface") => (
             "oklch(0.976531 0.003855 303.226)",
             "oklch(0.225975 0.031062 293.741)",
+        ),
+        ("iris", "surfaceRaised") => (
+            "oklch(0.953326 0.004536 307.676)",
+            "oklch(0.335291 0.026008 296.394)",
+        ),
+        ("iris", "surfaceOverlay") => (
+            "oklch(0.936665 0.005041 310.132)",
+            "oklch(0.386739 0.024023 297.509)",
         ),
         ("iris", "sidebarRowSelected") => (
             "oklch(0.843236 0.045818 299.198)",
@@ -438,9 +786,29 @@ fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
             "oklch(0.525348 0.15373 294.176)",
             "oklch(0.671712 0.169136 293.929)",
         ),
+        ("iris", "accentForeground") => (
+            "oklch(0.990339 0.008411 325.64)",
+            "oklch(0.222003 0.03479 328.979)",
+        ),
         ("iris", "error") => (
             "oklch(0.637823 0.237287 25.436)",
             "oklch(0.655108 0.221148 23.473)",
+        ),
+        ("iris", "terminalBackground") => (
+            "oklch(0.976531 0.003855 303.226)",
+            "oklch(0.225975 0.031062 293.741)",
+        ),
+        ("iris", "terminalForeground") => (
+            "oklch(0.222003 0.03479 328.979)",
+            "oklch(0.990339 0.008411 325.64)",
+        ),
+        ("iris", "terminalCursor") => (
+            "oklch(0.525348 0.15373 294.176)",
+            "oklch(0.671712 0.169136 293.929)",
+        ),
+        ("iris", "terminalSelection") => (
+            "oklch(0.897143 0.028558 299.758)",
+            "oklch(0.395417 0.085554 294.182)",
         ),
         _ => return None,
     };
@@ -463,8 +831,10 @@ pub(super) fn surface<'a, M: 'a>(
 pub(super) enum ButtonStyle {
     Quiet,
     Plain,
+    Outline,
     Selected,
     Primary,
+    Destructive,
 }
 
 impl ButtonStyle {
@@ -474,8 +844,10 @@ impl ButtonStyle {
                 .variant(Variant::Ghost)
                 .text_color(|theme| tokens(theme).palette.muted_foreground),
             Self::Plain => button.variant(Variant::Ghost),
+            Self::Outline => button.variant(Variant::Outline),
             Self::Selected => button.variant(Variant::Secondary),
             Self::Primary => button.variant(Variant::Default),
+            Self::Destructive => button.variant(Variant::Destructive),
         }
     }
 }
@@ -518,6 +890,14 @@ pub(super) fn icon_control<'a, M: Clone + 'a>(
 }
 
 pub(super) fn project_icon<'a, M: 'a>(name: &str) -> Container<'a, M> {
+    project_icon_with_emphasis(name, true)
+}
+
+pub(super) fn project_icon_subtle<'a, M: 'a>(name: &str, active: bool) -> Container<'a, M> {
+    project_icon_with_emphasis(name, active)
+}
+
+fn project_icon_with_emphasis<'a, M: 'a>(name: &str, emphasized: bool) -> Container<'a, M> {
     let initials: String = name
         .chars()
         .filter(|ch| ch.is_alphanumeric())
@@ -529,21 +909,100 @@ pub(super) fn project_icon<'a, M: 'a>(name: &str) -> Container<'a, M> {
     } else {
         initials
     };
-    let label_size = if initials.is_ascii() { 10 } else { 8 };
+    let label_size = if initials.is_ascii() { 9 } else { 8 };
     container(
         text(initials)
             .size(label_size)
             .font(font::weight(font::mono(), iced::font::Weight::Semibold))
             .wrapping(text::Wrapping::None),
     )
-    .center(16)
+    .center(18)
     .clip(true)
-    .style(|theme| {
-        let accent = tokens(theme).palette.sidebar_primary;
+    .style(move |theme| {
+        let palette = tokens(theme).palette;
+        let (bg, fg) = if emphasized {
+            (
+                palette.sidebar_primary.scale_alpha(0.14),
+                palette.sidebar_primary,
+            )
+        } else {
+            (
+                palette.muted_foreground.scale_alpha(0.12),
+                palette.muted_foreground,
+            )
+        };
         container::Style {
-            background: Some(accent.scale_alpha(0.12).into()),
-            text_color: Some(accent),
+            background: Some(bg.into()),
+            text_color: Some(fg),
+            border: border::rounded(4.0),
             ..Default::default()
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ice::environment::{Appearance as EnvironmentAppearance, ThemePreferences};
+
+    use super::{AppTheme, Appearance, contrast_ratio, parse_color};
+
+    #[test]
+    fn parse_color_supports_oklch_percent_and_alpha() {
+        let solid = parse_color("oklch(0.5 0.12 240)");
+        let percent = parse_color("oklch(50% 0.12 240deg)");
+        let translucent = parse_color("oklch(50% 0.12 240 / 50%)");
+        assert!(solid.is_some());
+        assert_eq!(
+            solid.map(|c| c.into_rgba8()),
+            percent.map(|c| c.into_rgba8())
+        );
+        assert_eq!(translucent.map(|c| (c.a * 100.0).round() as u32), Some(50));
+    }
+
+    #[test]
+    fn app_theme_caches_arc_and_separates_light_and_dark_names() {
+        let mut prefs = ThemePreferences {
+            default_theme: "ocean".to_owned(),
+            default_theme_set_at: "2026-01-01T00:00:00Z".to_owned(),
+            default_appearance: Some(EnvironmentAppearance::Light),
+            default_appearance_set_at: "2026-01-02T00:00:00Z".to_owned(),
+            ..Default::default()
+        };
+        let mut cached = AppTheme::new(Appearance::Light, &prefs, iced::theme::Mode::Light);
+        let first = cached.theme();
+        cached.sync(Appearance::Light, &prefs, iced::theme::Mode::Light);
+        let second = cached.theme();
+        match (&first, &second) {
+            (iced::Theme::Custom(a), iced::Theme::Custom(b)) => assert!(Arc::ptr_eq(a, b)),
+            _ => panic!("expected custom theme"),
+        }
+
+        prefs.default_appearance = Some(EnvironmentAppearance::Dark);
+        cached.sync(Appearance::Light, &prefs, iced::theme::Mode::Dark);
+        let dark = cached.theme();
+        assert_ne!(
+            iced::theme::Base::name(&first),
+            iced::theme::Base::name(&dark)
+        );
+        assert_ne!(cached.colors().surface_raised, cached.colors().background);
+        assert_eq!(
+            cached.colors().terminal_background,
+            cached.colors().background
+        );
+    }
+
+    #[test]
+    fn t3_chat_dark_primary_foreground_has_readable_contrast() {
+        let prefs = ThemePreferences {
+            default_theme: "t3-chat".to_owned(),
+            default_theme_set_at: "2026-01-01T00:00:00Z".to_owned(),
+            default_appearance: Some(EnvironmentAppearance::Dark),
+            default_appearance_set_at: "2026-01-02T00:00:00Z".to_owned(),
+            ..Default::default()
+        };
+        let (_, colors) = Appearance::Light.environment(&prefs, iced::theme::Mode::Dark);
+        assert!(contrast_ratio(colors.accent, colors.accent_foreground) >= 4.5);
+    }
 }

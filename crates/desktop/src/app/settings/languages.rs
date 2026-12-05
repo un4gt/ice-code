@@ -3,17 +3,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use iced::{
-    Center, Element, Task,
-    widget::{column, container, row, text},
-};
-use shadcn_iced::separator::separator;
-
-use super::{Action, Message as SettingsMessage, Settings, group, setting};
+use super::{Action, Message as SettingsMessage, Settings, group, separator, setting};
 use crate::app::{
     backend,
     style::{self, ButtonStyle, Colors},
     syntax,
+};
+use iced::{
+    Center, Element, Task,
+    widget::{column, container, row, text},
 };
 
 #[derive(Clone, Debug)]

@@ -5,14 +5,15 @@ use std::{
 
 use ice::terminal::{DEFAULT_ID, Event, EventKind, Key, MAX_WRITE_BYTES, Size, Snapshot, Status};
 use ice_code_server::local::Session;
+use ice_ui::tooltip::tooltip;
 use iced::{
     Center, Element, Fill, Task,
     widget::{Space, column, container, row, scrollable, text},
 };
-use shadcn_iced::{icon::lucide, tooltip::tooltip};
+use shadcn_iced::icon::lucide;
 use tokio::sync::mpsc;
 
-use crate::app::style::{self, Appearance, ButtonStyle};
+use crate::app::style::{self, Appearance, ButtonStyle, Colors};
 
 mod connection;
 mod grid;
@@ -116,6 +117,7 @@ impl Panel {
         message: Message,
         session: Option<&Session>,
         appearance: Appearance,
+        colors: Colors,
     ) -> Task<Message> {
         match message {
             Message::Toggle => {
@@ -164,7 +166,7 @@ impl Panel {
             Message::Split(ratio) => self.split = Some(ratio),
             Message::Viewport(message) => self.update_viewport(message),
             Message::Connection(message) => {
-                return self.update_connection(message, session, appearance);
+                return self.update_connection(message, session, appearance, colors);
             }
         }
         Task::none()
@@ -308,6 +310,7 @@ impl Panel {
         message: connection::Message,
         session: Option<&Session>,
         appearance: Appearance,
+        colors: Colors,
     ) -> Task<Message> {
         match message {
             connection::Message::Attached { view, snapshot } if view == self.view => {
@@ -317,7 +320,7 @@ impl Panel {
                 if matches!(event.kind, EventKind::Closed) {
                     return self.closed(&event.key, Ok(()), session);
                 }
-                self.apply_event(&event, appearance);
+                self.apply_event(&event, appearance, colors);
             }
             connection::Message::Failed { view, error } if view == self.view => {
                 if let Some(active) = &mut self.active {
@@ -358,7 +361,7 @@ impl Panel {
         }
     }
 
-    fn apply_event(&mut self, event: &Event, appearance: Appearance) {
+    fn apply_event(&mut self, event: &Event, appearance: Appearance, colors: Colors) {
         let Some(active) = self
             .active
             .as_mut()
@@ -369,7 +372,8 @@ impl Panel {
         match &event.kind {
             EventKind::Output(text) => {
                 if let Some(grid) = &mut active.grid {
-                    let replies = grid.feed(text, Palette::new(appearance), Metrics::measure());
+                    let replies =
+                        grid.feed(text, Palette::new(appearance, colors), Metrics::measure());
                     for bytes in replies {
                         self.command(Command::Write {
                             view: self.view,
@@ -445,8 +449,7 @@ impl Panel {
         }
     }
 
-    pub(super) fn view(&self, appearance: Appearance) -> Element<'_, Message> {
-        let cs = appearance.colors();
+    pub(super) fn view(&self, appearance: Appearance, cs: Colors) -> Element<'_, Message> {
         let (Some(tabs), Some(active)) = (self.current_tabs(), &self.active) else {
             return container(text("Connecting to terminal…").size(12).color(cs.muted))
                 .center(Fill)
@@ -542,7 +545,7 @@ impl Panel {
         }
         panel
             .push(
-                viewport::view(active.grid.as_ref(), Palette::new(appearance), running)
+                viewport::view(active.grid.as_ref(), Palette::new(appearance, cs), running)
                     .map(Message::Viewport),
             )
             .height(Fill)

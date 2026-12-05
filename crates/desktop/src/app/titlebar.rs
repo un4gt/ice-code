@@ -1,3 +1,4 @@
+use ice_ui::tooltip::tooltip;
 use iced::{
     Color, Element, Fill, Gradient, Length, Theme, color, gradient, mouse,
     widget::{Space, button, column, container, mouse_area, row},
@@ -9,7 +10,6 @@ use shadcn_iced::{
     icon::lucide,
     primitive::{Pressable, Side},
     theme::tokens,
-    tooltip::tooltip,
 };
 
 use super::style::{self, Appearance, ButtonStyle};

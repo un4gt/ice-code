@@ -6,9 +6,9 @@ use iced::{
     widget::{column, row},
 };
 use serde::{Deserialize, Serialize};
-use shadcn_iced::{button::Size, kbd::kbd, separator::separator};
+use shadcn_iced::{button::Size, kbd::kbd};
 
-use super::{Message, Settings, group, setting};
+use super::{Message, Settings, group, separator, setting};
 use crate::app::{
     style::{self, ButtonStyle},
     windows::Shortcut,

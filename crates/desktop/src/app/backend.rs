@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, time::Duration};
 
 use ice::orchestration::{RunStatus, Workspace};
 use ice_code_server::local::{ProviderCatalogs, Session};
@@ -75,8 +75,9 @@ impl Backend {
                 } = *connection;
                 self.connecting = false;
                 self.session = Some(session.clone());
+                let initial_sequence = workspace.sequence;
                 self.workspace = workspace;
-                let mut updates = Task::run(events(session), |message| message);
+                let mut updates = Task::run(events(session, initial_sequence), |message| message);
                 match sharing {
                     Ok(sharing) => {
                         let mut changes = sharing.changes();
@@ -123,6 +124,7 @@ impl Backend {
                             .values()
                             .filter(|thread| {
                                 !thread.is_side_chat()
+                                    && !thread.is_subagent()
                                     && self
                                         .workspace
                                         .threads
@@ -171,29 +173,66 @@ impl Backend {
     }
 }
 
-fn events(session: Session) -> impl Stream<Item = Message> {
-    stream::channel(8, async move |mut output| {
+// Coalesce bursty streaming workspace updates to ~30 Hz and keep at most one
+// snapshot in flight so large workspaces do not stack multiple deep clones.
+const WORKSPACE_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
+
+fn events(session: Session, initial_sequence: u64) -> impl Stream<Item = Message> {
+    stream::channel(1, async move |mut output| {
         let mut workspace = session.workspace_changes();
         let mut providers = session.providers();
         let initial = providers.borrow_and_update().clone();
-        if output.send(Message::Providers(initial)).await.is_err()
-            || output
-                .send(Message::Workspace(
-                    session
-                        .snapshot()
-                        .map(Box::new)
-                        .map_err(|error| error.to_string()),
-                ))
-                .await
-                .is_err()
-        {
+        if output.send(Message::Providers(initial)).await.is_err() {
             return;
         }
+        let mut last_sent_sequence = initial_sequence;
+        let current_sequence = *workspace.borrow_and_update();
+        if current_sequence > last_sent_sequence {
+            let snapshot = session
+                .snapshot()
+                .map(Box::new)
+                .map_err(|error| error.to_string());
+            if let Ok(ref ws) = snapshot {
+                last_sent_sequence = ws.sequence;
+            }
+            if output.send(Message::Workspace(snapshot)).await.is_err() {
+                return;
+            }
+        }
+        let mut last_workspace_push = tokio::time::Instant::now()
+            .checked_sub(WORKSPACE_COALESCE_INTERVAL)
+            .unwrap_or_else(tokio::time::Instant::now);
         loop {
-            let message = tokio::select! {
-                Ok(()) = workspace.changed() => Message::Workspace(session.snapshot().map(Box::new).map_err(|error| error.to_string())),
-                Ok(()) = providers.changed() => Message::Providers(providers.borrow_and_update().clone()),
+            enum Pending {
+                Workspace,
+                Providers,
+            }
+            let next = tokio::select! {
+                Ok(()) = workspace.changed() => Pending::Workspace,
+                Ok(()) = providers.changed() => Pending::Providers,
                 else => break,
+            };
+            let message = match next {
+                Pending::Providers => Message::Providers(providers.borrow_and_update().clone()),
+                Pending::Workspace => {
+                    let elapsed = last_workspace_push.elapsed();
+                    if elapsed < WORKSPACE_COALESCE_INTERVAL {
+                        tokio::time::sleep(WORKSPACE_COALESCE_INTERVAL - elapsed).await;
+                    }
+                    let seq = *workspace.borrow_and_update();
+                    if seq <= last_sent_sequence {
+                        continue;
+                    }
+                    let snapshot = session
+                        .snapshot()
+                        .map(Box::new)
+                        .map_err(|error| error.to_string());
+                    if let Ok(ref ws) = snapshot {
+                        last_sent_sequence = ws.sequence;
+                    }
+                    last_workspace_push = tokio::time::Instant::now();
+                    Message::Workspace(snapshot)
+                }
             };
             if output.send(message).await.is_err() {
                 break;

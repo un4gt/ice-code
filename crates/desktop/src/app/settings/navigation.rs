@@ -1,8 +1,9 @@
+use ice_ui::input::input;
 use iced::{
-    Color, Element, Fill, Task,
+    Border, Color, Element, Fill, Length, Task, border,
     widget::{Id, column, container, operation, row, scrollable::AbsoluteOffset, svg, text},
 };
-use shadcn_iced::{button::Size as ButtonSize, icon::lucide, input::input, kbd::kbd};
+use shadcn_iced::{button::Size as ButtonSize, icon::lucide, kbd::kbd};
 
 use super::{Message, Page, TEXT_SM, TEXT_XS, rem};
 use crate::app::{
@@ -12,7 +13,7 @@ use crate::app::{
 
 pub(super) const CONTENT: Id = Id::new("settings-content");
 pub(in crate::app) const SEARCH: Id = Id::new("settings-search");
-pub(super) const SIDEBAR_WIDTH: f32 = rem(15.0);
+pub(super) const SIDEBAR_WIDTH: f32 = rem(16.5);
 
 #[cfg(test)]
 mod tests;
@@ -203,7 +204,10 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
     ]
     .align_y(iced::Center)
     .spacing(8);
-    let search_box = container(search_box).padding([2, 8]);
+    let search_box = container(search_box)
+        .height(rem(2.25))
+        .align_y(iced::Center)
+        .padding([0, 8]);
     let body = if query.trim().is_empty() {
         column(SECTIONS.iter().map(|(heading, pages)| {
             let mut group = column![].spacing(rem(0.25));
@@ -261,14 +265,16 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
                     ButtonStyle::Plain,
                 )
                 .width(Fill)
-                .padding_x(rem(0.625))
+                .height(Length::Shrink)
+                .padding([5.0, rem(0.625)])
                 .on_press(Message::Reveal(result.page, result.title))
                 .into()
             }))
             .spacing(3)
         }
     };
-    style::surface(
+    let left_radius = (rem(1.0) - 1.0).max(0.0);
+    container(
         column![
             search_box,
             scrolling::vertical(body, |scroll| scroll
@@ -277,11 +283,23 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         ]
         .padding(rem(0.5))
         .spacing(7),
-        cs.sidebar,
-        0.0,
     )
     .width(SIDEBAR_WIDTH - 1.0)
     .height(Fill)
+    .clip(true)
+    .style(move |_| container::Style {
+        background: Some(cs.sidebar.into()),
+        border: Border {
+            radius: border::Radius {
+                top_left: left_radius,
+                top_right: 0.0,
+                bottom_right: 0.0,
+                bottom_left: left_radius,
+            },
+            ..Border::default()
+        },
+        ..Default::default()
+    })
     .into()
 }
 

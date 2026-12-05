@@ -1,14 +1,12 @@
 use ice::environment::WritingStyleMode;
-use ice_ui::select::select;
+use ice_ui::{input::input, select::select};
 use iced::{
     Center, Element, Fill,
     widget::{column, container, row, text, text_editor},
 };
-use shadcn_iced::{
-    button::Size as ButtonSize, icon::lucide, input::input, separator::separator, switch::switch,
-};
+use shadcn_iced::{button::Size as ButtonSize, icon::lucide, switch::switch};
 
-use super::{EnvironmentChange, Message, Page, Settings, group, setting};
+use super::{EnvironmentChange, Message, Page, Settings, group, separator, setting};
 use crate::app::{
     backend::Backend,
     style::{self, ButtonStyle, Colors},
@@ -427,7 +425,9 @@ fn archive<'a>(settings: &'a Settings, backend: &'a Backend, cs: Colors) -> Elem
         .workspace
         .threads
         .values()
-        .filter(|thread| thread.metadata.archived_at.is_some() && !thread.is_side_chat())
+        .filter(|thread| {
+            thread.metadata.archived_at.is_some() && !thread.is_side_chat() && !thread.is_subagent()
+        })
         .filter(|thread| thread.title.to_lowercase().contains(&query))
         .collect();
     threads.sort_by(|a, b| b.metadata.archived_at.cmp(&a.metadata.archived_at));

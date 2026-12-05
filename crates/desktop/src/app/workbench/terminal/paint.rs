@@ -16,7 +16,7 @@ use iced::{
 };
 
 use super::grid::Grid;
-use crate::app::style::Appearance;
+use crate::app::style::{Appearance, Colors as ThemeColors};
 
 pub(super) const FONT_SIZE: f32 = 14.0;
 pub(super) const INSET: f32 = 8.0;
@@ -78,7 +78,7 @@ pub(super) struct Palette {
 }
 
 impl Palette {
-    pub(super) fn new(appearance: Appearance) -> Self {
+    pub(super) fn new(appearance: Appearance, colors: ThemeColors) -> Self {
         const LIGHT_ANSI: [u32; 16] = [
             0x251d24, 0xa13527, 0x087762, 0x765600, 0x245da4, 0x843d79, 0x096b7c, 0x59515a,
             0x716670, 0xb33140, 0x137440, 0x895d00, 0x145dba, 0x8034a0, 0x007281, 0x473c46,
@@ -88,12 +88,11 @@ impl Palette {
             0x65717d, 0xf08b95, 0x9cd4ad, 0xebcf8e, 0xa2c3f1, 0xd4abea, 0x92d4da, 0xf5f7fa,
         ];
 
-        let colors = appearance.colors();
         Self {
-            foreground: colors.text,
-            background: colors.background,
-            selection: colors.selected,
-            cursor: colors.accent,
+            foreground: colors.terminal_foreground,
+            background: colors.terminal_background,
+            selection: colors.terminal_selection,
+            cursor: colors.terminal_cursor,
             ansi: match appearance {
                 Appearance::Light => &LIGHT_ANSI,
                 Appearance::Graphite | Appearance::Forest => &DARK_ANSI,
