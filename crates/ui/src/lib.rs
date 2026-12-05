@@ -1,10 +1,14 @@
 //! Compact desktop UI components layered over `shadcn-iced` primitives.
 
+pub mod button;
 pub mod ellipsized;
+pub mod input;
 pub mod menu;
 pub mod select;
+pub mod tooltip;
 
 pub use menu::{context_menu, dropdown_menu};
+pub use tooltip::tooltip;
 
 /// Logical pixels per rem. Iced applies the window DPI scale after layout.
 pub const fn rem(value: f32) -> f32 {

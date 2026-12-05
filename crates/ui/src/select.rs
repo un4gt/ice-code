@@ -1,7 +1,7 @@
 //! Compact select control built on `shadcn-iced` primitives.
 
 use iced::widget::{Row, container, scrollable, text};
-use iced::{Alignment, Length, Padding, Pixels, Theme, border};
+use iced::{Alignment, Background, Length, Padding, Pixels, Theme, border};
 use shadcn_iced::icon::lucide;
 use shadcn_iced::menu::{self, menu_tokens};
 use shadcn_iced::primitive::{Align, Anchored, Pressable, Side, listbox};
@@ -214,6 +214,20 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
         .focus_style(move |theme, status, focused| {
             let t = tokens(theme);
             let mut appearance = shadcn_iced::select::trigger(theme, status, invalid);
+            let hovered = matches!(
+                status,
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+            );
+            if !t.is_dark() && hovered {
+                appearance.background = Some(Background::Color(alpha(t.palette.muted, 0.85)));
+            } else if t.is_dark() && !invalid {
+                appearance.background = Some(Background::Color(if hovered {
+                    alpha(t.palette.accent, 0.65)
+                } else {
+                    alpha(t.palette.card, 0.7)
+                }));
+                appearance.border.color = alpha(t.palette.border, 0.78);
+            }
             appearance.border.radius = border::radius(trigger_radius(size, &t));
             if focused && !invalid {
                 appearance.border.color = t.palette.ring;
@@ -290,6 +304,7 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
                         let label = text(label)
                             .size(text_size)
                             .line_height(Pixels(line_height))
+                            .wrapping(text::Wrapping::None)
                             .style(move |theme: &Theme| text::Style {
                                 color: disabled.then(|| {
                                     alpha(
