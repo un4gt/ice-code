@@ -3,7 +3,10 @@ use std::{
     path::Path,
 };
 
-use ice::orchestration::{ActivityStatus, AssistantMessage, Attachment, Thread, TimelineEntry};
+use ice::orchestration::{
+    Activity, ActivityStatus, AssistantMessage, Attachment, DelegatedTask, MessagePhase, Run,
+    SteeredMessage, Thread, TimelineEntry, Workspace,
+};
 use ice_code_server::local::{
     Session,
     diff::{self, TurnFile},
@@ -35,6 +38,7 @@ mod visualization;
 pub(super) const RAIL_WIDTH: f32 = navigation::WIDTH;
 
 pub(super) struct Conversation<'a> {
+    pub(super) workspace: &'a Workspace,
     pub(super) thread: Option<&'a Thread>,
     pub(super) pending: Option<&'a PendingMessage>,
 }
@@ -55,6 +59,7 @@ impl MessageColumn {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) enum Disclosure {
+    TurnWork(Uuid),
     Work(Uuid, usize),
     Activity(Uuid, String),
     Folder(Uuid, String),
@@ -86,6 +91,7 @@ pub(in crate::app) enum Message {
         run_id: Uuid,
     },
     OpenLink(String),
+    OpenThread(String),
     OpenFileInEditor(super::file_actions::Link),
     RevealFile(std::path::PathBuf),
     Toggle(Disclosure),
@@ -357,10 +363,20 @@ impl Transcript {
                 }
             }
             Message::Jump(message) => {
-                if let Some(thread) = &self.thread {
+                if let Some(thread_id) = &self.thread {
+                    if let Some(thread) = thread
+                        && let Some(run) = thread.runs.iter().find(|run| {
+                            run.replies
+                                .iter()
+                                .any(|reply| reply.id.to_string() == message)
+                                || run.steering.iter().any(|steer| steer.id == message)
+                        })
+                    {
+                        self.expanded.insert(Disclosure::TurnWork(run.id));
+                    }
                     self.follow = false;
                     self.pending_jump = Some(message.clone());
-                    return navigation::jump(thread, &message);
+                    return navigation::jump(thread_id, &message);
                 }
             }
             Message::Located {
@@ -409,6 +425,7 @@ impl Transcript {
             | Message::OpenVisualization(_)
             | Message::RevealFile(_)
             | Message::OpenLink(_)
+            | Message::OpenThread(_)
             | Message::Fork { .. } => {}
             Message::Toggle(key) => {
                 if !self.expanded.remove(&key) {
@@ -481,7 +498,11 @@ impl Transcript {
         message_column: MessageColumn,
         fork: ForkButton,
     ) -> Element<'a, Message> {
-        let Conversation { thread, pending } = conversation;
+        let Conversation {
+            workspace,
+            thread,
+            pending,
+        } = conversation;
         let runs = thread.map_or(&[][..], |thread| thread.runs.as_slice());
         let pending =
             pending.filter(|pending| !runs.iter().rev().any(|run| run.message_id == pending.id));
@@ -506,6 +527,7 @@ impl Transcript {
             width,
             colors: cs,
         };
+        let environment_id = session.map(|session| session.environment().id);
         let formatted = |id: &str| {
             let (key, document) = self.prompts.get(id)?;
             let items = document.items();
@@ -513,11 +535,15 @@ impl Transcript {
                 prose::view(
                     items,
                     *key,
-                    cs,
-                    preferences.typography,
-                    &self.wrap_overrides,
-                    &self.images,
-                    &selection,
+                    prose::Context {
+                        colors: cs,
+                        typography: preferences.typography,
+                        wrap_overrides: &self.wrap_overrides,
+                        images: &self.images,
+                        selection: &selection,
+                        workspace,
+                        environment_id,
+                    },
                 )
             })
         };
@@ -537,58 +563,61 @@ impl Transcript {
             let mut content = column![prompt]
                 .spacing(preferences.typography.chat_size() * 0.8)
                 .width(Fill);
+
+            let entries = build_run_items(run, workspace);
+            let has_active_subagent = entries.iter().any(|entry| {
+                matches!(entry, RunItemView::Subagent(_, child) if child.local_runs().last().is_some_and(|r| r.status.is_active()))
+            });
+            let final_reply_index = find_final_reply(&entries);
+            let can_collapse_turn = !run.status.is_active()
+                && !has_active_subagent
+                && final_reply_index.is_some_and(|idx| {
+                    idx > 0
+                        && entries[..idx].iter().any(|entry| {
+                            matches!(
+                                entry,
+                                RunItemView::ActivityGroup(_)
+                                    | RunItemView::Subagent(_, _)
+                                    | RunItemView::Reply(AssistantMessage {
+                                        phase: Some(MessagePhase::Commentary),
+                                        ..
+                                    })
+                            )
+                        })
+                        && !entries[..idx]
+                            .iter()
+                            .any(|entry| matches!(entry, RunItemView::Steer(_, _)))
+                });
+
             let mut group = 0;
             let mut has_live_group = false;
-            let mut items = run
-                .timeline()
-                .into_iter()
-                .filter(|entry| {
-                    !matches!(entry, TimelineEntry::Activity(item) if
-                    item.kind == ice::orchestration::ActivityKind::Reasoning &&
-                    item.status == ActivityStatus::Completed &&
-                    item.detail.as_deref().is_none_or(|s| s.trim().is_empty()))
-                })
-                .peekable();
-            let mut previous_was_steer = false;
-            while let Some(item) = items.next() {
-                let show_steer_marker =
-                    matches!(item, TimelineEntry::Steer(_)) && !previous_was_steer;
-                previous_was_steer = matches!(item, TimelineEntry::Steer(_));
-                match item {
-                    TimelineEntry::Prompt => {}
-                    TimelineEntry::Reply(reply) => {
-                        content = content.push(self.reply(
-                            thread_id,
-                            reply,
-                            cs,
-                            preferences.typography,
-                            &selection,
-                        ));
-                    }
-                    TimelineEntry::Steer(message) => {
-                        content = content.push(cards.prompt(
-                            thread_id,
-                            cards::UserMessage {
-                                id: &message.id,
-                                text: &message.text,
-                                time: &message.created_at,
-                                attachments: &message.attachments,
-                                show_steer_marker,
-                            },
-                            formatted(&message.id),
-                            session,
-                        ));
-                    }
-                    TimelineEntry::Activity(first) => {
-                        let mut actions = vec![first];
-                        while let Some(TimelineEntry::Activity(action)) =
-                            items.next_if(|i| matches!(i, TimelineEntry::Activity(_)))
-                        {
-                            actions.push(action);
-                        }
-                        // A reply or a steer closes the preceding group, even when a
-                        // parallel command in it reports its result later.
-                        let live = if run.status.is_active() && items.peek().is_none() {
+            let total_entries = entries.len();
+            let mut render_entry = |idx: usize, entry: RunItemView<'a>| -> Element<'a, Message> {
+                let is_last = idx + 1 == total_entries;
+                match entry {
+                    RunItemView::Reply(reply) => self.reply(
+                        thread_id,
+                        reply,
+                        cs,
+                        preferences.typography,
+                        &selection,
+                        workspace,
+                        environment_id,
+                    ),
+                    RunItemView::Steer(message, show_steer_marker) => cards.prompt(
+                        thread_id,
+                        cards::UserMessage {
+                            id: &message.id,
+                            text: &message.text,
+                            time: &message.created_at,
+                            attachments: &message.attachments,
+                            show_steer_marker,
+                        },
+                        formatted(&message.id),
+                        session,
+                    ),
+                    RunItemView::ActivityGroup(actions) => {
+                        let live = if run.status.is_active() && is_last {
                             actions
                                 .iter()
                                 .rev()
@@ -598,21 +627,50 @@ impl Transcript {
                                     actions.last().copied().filter(|item| {
                                         item.status == ActivityStatus::Completed
                                             && run.approvals.is_empty()
-                                            && run.questions.is_empty()
+                                            && run.questions.iter().all(|q| q.message_response)
                                     })
                                 })
                         } else {
                             None
                         };
                         has_live_group |= live.is_some();
-                        content =
-                            content.push(cards.work(run, group, actions, live, &self.expanded));
+                        let current_group = group;
                         group += 1;
+                        cards.work(run, current_group, actions, live, &self.expanded)
+                    }
+                    RunItemView::Subagent(task, child) => cards.subagent_card(task, child),
+                }
+            };
+
+            if can_collapse_turn && let Some(split) = final_reply_index {
+                let opened = self.expanded.contains(&Disclosure::TurnWork(run.id));
+                content = content.push(cards.turn_work_header(run, opened));
+                let mut iter = entries.into_iter().enumerate();
+                let mut before = Vec::with_capacity(split);
+                for _ in 0..split {
+                    if let Some(pair) = iter.next() {
+                        before.push(pair);
                     }
                 }
-            }
-            if group == 0 || (run.status.is_active() && !has_live_group) {
-                content = content.push(cards.work(run, group, Vec::new(), None, &self.expanded));
+                if opened {
+                    for (idx, entry) in before {
+                        content = content.push(render_entry(idx, entry));
+                    }
+                }
+                for (idx, entry) in iter {
+                    content = content.push(render_entry(idx, entry));
+                }
+            } else {
+                let had_subagents = entries
+                    .iter()
+                    .any(|entry| matches!(entry, RunItemView::Subagent(_, _)));
+                for (idx, entry) in entries.into_iter().enumerate() {
+                    content = content.push(render_entry(idx, entry));
+                }
+                if (group == 0 && !had_subagents) || (run.status.is_active() && !has_live_group) {
+                    content =
+                        content.push(cards.work(run, group, Vec::new(), None, &self.expanded));
+                }
             }
             if let Some(changes) = self.changes.get(&run.id).filter(|c| !c.files.is_empty()) {
                 content = content.push(cards::changed_files(
@@ -682,6 +740,7 @@ impl Transcript {
         self.with_preview(base.into(), cs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reply<'a>(
         &'a self,
         thread: &str,
@@ -689,6 +748,8 @@ impl Transcript {
         cs: Colors,
         typography: crate::app::settings::typography::Typography,
         selection: &selection::Document,
+        workspace: &'a Workspace,
+        environment_id: Option<Uuid>,
     ) -> Element<'a, Message> {
         let body = match self.replies.get(&reply.id) {
             Some(cached) if !cached.blocks.is_empty() => column(
@@ -700,11 +761,15 @@ impl Transcript {
                         Block::Markdown(document) => prose::view(
                             document.items(),
                             reply.id,
-                            cs,
-                            typography,
-                            &self.wrap_overrides,
-                            &self.images,
-                            selection,
+                            prose::Context {
+                                colors: cs,
+                                typography,
+                                wrap_overrides: &self.wrap_overrides,
+                                images: &self.images,
+                                selection,
+                                workspace,
+                                environment_id,
+                            },
                         ),
                         Block::Chart { path, selected } => self.charts.view(
                             path,
@@ -789,4 +854,156 @@ fn latest(thread: &str) -> Task<Message> {
         navigation::transcript_id(thread),
         scrollable::RelativeOffset::END,
     )
+}
+
+enum RunItemView<'a> {
+    Reply(&'a AssistantMessage),
+    Steer(&'a SteeredMessage, bool),
+    ActivityGroup(Vec<&'a Activity>),
+    Subagent(&'a DelegatedTask, &'a Thread),
+}
+
+fn build_run_items<'a>(run: &'a Run, workspace: &'a Workspace) -> Vec<RunItemView<'a>> {
+    let mut run_tasks: Vec<(&'a DelegatedTask, &'a Thread)> = workspace
+        .delegated_tasks
+        .values()
+        .filter(|task| task.parent_run == run.id)
+        .filter_map(|task| {
+            workspace
+                .threads
+                .get(&task.child_thread)
+                .map(|child| (task, child))
+        })
+        .collect();
+    run_tasks.sort_by(|(_, a), (_, b)| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+
+    let mut entries = Vec::new();
+    let mut placed = HashSet::new();
+    let mut pending_activities: Vec<&'a Activity> = Vec::new();
+    let mut previous_was_steer = false;
+
+    let flush_activities = |pending: &mut Vec<&'a Activity>, entries: &mut Vec<RunItemView<'a>>| {
+        if !pending.is_empty() {
+            entries.push(RunItemView::ActivityGroup(std::mem::take(pending)));
+        }
+    };
+
+    for item in run.timeline().into_iter().filter(|entry| {
+        !matches!(entry, TimelineEntry::Activity(item) if
+            item.kind == ice::orchestration::ActivityKind::Reasoning &&
+            item.status == ActivityStatus::Completed &&
+            item.detail.as_deref().is_none_or(|s| s.trim().is_empty()))
+    }) {
+        let is_steer = matches!(item, TimelineEntry::Steer(_));
+        let show_steer_marker = is_steer && !previous_was_steer;
+        previous_was_steer = is_steer;
+
+        match item {
+            TimelineEntry::Prompt => {}
+            TimelineEntry::Reply(reply) => {
+                flush_activities(&mut pending_activities, &mut entries);
+                entries.push(RunItemView::Reply(reply));
+            }
+            TimelineEntry::Steer(message) => {
+                flush_activities(&mut pending_activities, &mut entries);
+                entries.push(RunItemView::Steer(message, show_steer_marker));
+            }
+            TimelineEntry::Subagent(task_id) => {
+                if placed.insert(task_id)
+                    && let Some(task) = workspace.delegated_tasks.get(&task_id)
+                    && let Some(child) = workspace.threads.get(&task.child_thread)
+                {
+                    flush_activities(&mut pending_activities, &mut entries);
+                    entries.push(RunItemView::Subagent(task, child));
+                }
+            }
+            TimelineEntry::Activity(activity) => {
+                if cards::mcp_presentation::is_delegate_task(activity)
+                    && activity.status != ActivityStatus::Failed
+                    && !run_tasks.is_empty()
+                {
+                    let matched = activity
+                        .detail
+                        .as_deref()
+                        .and_then(|detail| {
+                            run_tasks.iter().find(|(task, child)| {
+                                detail.contains(&task.id.to_string()) || detail.contains(&child.id)
+                            })
+                        })
+                        .or_else(|| {
+                            run_tasks
+                                .iter()
+                                .find(|(task, _)| !placed.contains(&task.id))
+                        });
+                    if let Some(&(task, child)) = matched {
+                        if placed.insert(task.id) {
+                            flush_activities(&mut pending_activities, &mut entries);
+                            entries.push(RunItemView::Subagent(task, child));
+                        }
+                        continue;
+                    }
+                }
+                pending_activities.push(activity);
+            }
+        }
+    }
+    flush_activities(&mut pending_activities, &mut entries);
+
+    let remaining: Vec<_> = run_tasks
+        .into_iter()
+        .filter(|(task, _)| !placed.contains(&task.id))
+        .collect();
+    if !remaining.is_empty() {
+        let insert_at = find_final_reply(&entries).unwrap_or(entries.len());
+        for (offset, (task, child)) in remaining.into_iter().enumerate() {
+            entries.insert(insert_at + offset, RunItemView::Subagent(task, child));
+        }
+    }
+    entries
+}
+
+fn find_final_reply(entries: &[RunItemView<'_>]) -> Option<usize> {
+    let is_final_position = |idx: usize| {
+        !entries[idx + 1..].iter().any(|entry| {
+            matches!(
+                entry,
+                RunItemView::ActivityGroup(_) | RunItemView::Subagent(_, _)
+            )
+        })
+    };
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, entry)| {
+            matches!(
+                entry,
+                RunItemView::Reply(reply)
+                    if reply.phase == Some(MessagePhase::FinalAnswer)
+                        && !reply.text.trim().is_empty()
+            )
+            .then_some(idx)
+        })
+        .or_else(|| {
+            entries.iter().enumerate().rev().find_map(|(idx, entry)| {
+                (is_final_position(idx)
+                    && matches!(
+                        entry,
+                        RunItemView::Reply(reply)
+                            if reply.phase != Some(MessagePhase::Commentary)
+                                && !reply.text.trim().is_empty()
+                    ))
+                .then_some(idx)
+            })
+        })
+        .or_else(|| {
+            entries.iter().enumerate().rev().find_map(|(idx, entry)| {
+                (is_final_position(idx)
+                    && matches!(
+                        entry,
+                        RunItemView::Reply(reply) if !reply.text.trim().is_empty()
+                    ))
+                .then_some(idx)
+            })
+        })
 }

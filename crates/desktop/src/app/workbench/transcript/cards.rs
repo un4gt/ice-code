@@ -1,23 +1,27 @@
 use std::collections::{BTreeMap, HashSet};
 
 use ice::orchestration::{
-    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, Run, RunStatus,
+    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, DelegatedTask, Run,
+    RunStatus, Thread,
 };
 use ice_code_server::local::{
     Session,
     diff::{PatchKind, TurnFile},
 };
+use ice_ui::tooltip::tooltip;
 use iced::{
     Center, ContentFit, Element, Fill, Right,
     widget::{Space, column, container, image, row, text},
 };
-use shadcn_iced::{attachment::attachment, bubble, button::Size, icon::lucide, tooltip::tooltip};
+use shadcn_iced::{attachment::attachment, bubble, button::Size, icon::lucide};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use super::super::gallery;
 use super::{Disclosure, ForkButton, Message, navigation};
 mod activity;
+pub(super) mod mcp_presentation;
+pub(super) mod subagent;
 use crate::app::{
     settings::{Preferences, TimeFormat},
     style::{self, ButtonStyle, Colors},
@@ -198,8 +202,13 @@ impl Cards<'_> {
             } else {
                 activity::summary(&items)
             };
-            text(title).size(font_size).color(cs.muted).into()
+            text(title)
+                .size(font_size)
+                .color(cs.muted)
+                .wrapping(text::Wrapping::None)
+                .into()
         };
+        let label = container(label).clip(true);
         let main: Element<'_, Message> = if items.is_empty() {
             container(label).padding([3, 4]).into()
         } else {
@@ -233,6 +242,80 @@ impl Cards<'_> {
             );
         }
         card.into()
+    }
+
+    pub(super) fn subagent_card<'a>(
+        &self,
+        task: &'a DelegatedTask,
+        child: &'a Thread,
+    ) -> Element<'a, Message> {
+        subagent::card(
+            task,
+            child,
+            self.preferences.typography.chat_size(),
+            self.colors,
+        )
+    }
+
+    pub(super) fn turn_work_header<'a>(&self, run: &'a Run, opened: bool) -> Element<'a, Message> {
+        let cs = self.colors;
+        let size = self.preferences.typography.chat_size();
+        let arrow = if opened {
+            lucide::CHEVRON_DOWN
+        } else {
+            lucide::CHEVRON_RIGHT
+        };
+        let left = shadcn_iced::primitive::Pressable::new(
+            row![
+                text(duration(run))
+                    .size(size)
+                    .color(cs.muted)
+                    .wrapping(text::Wrapping::None),
+                arrow.sized(size).color(cs.muted),
+            ]
+            .align_y(Center)
+            .spacing(size * 0.35),
+        )
+        .padding([size * 0.2, 4.0])
+        .focusable(true)
+        .style(|theme, status| {
+            shadcn_iced::button::style(theme, status, shadcn_iced::button::Variant::Ghost)
+        })
+        .on_press(Message::Toggle(Disclosure::TurnWork(run.id)));
+
+        let at = run
+            .completed_at
+            .as_deref()
+            .into_iter()
+            .chain(run.replies.last().map(|reply| reply.created_at.as_str()))
+            .chain([run.requested_at.as_str()])
+            .find(|at| !at.is_empty());
+
+        let header = row![
+            left,
+            Space::new().width(Fill),
+            at.map(|at| time_label(at, self.preferences.time_format, cs)),
+        ]
+        .align_y(Center)
+        .width(Fill);
+
+        if opened {
+            column![
+                header,
+                container(Space::new().width(Fill).height(1.0)).style(move |theme| {
+                    let tokens = shadcn_iced::theme::tokens(theme);
+                    container::Style {
+                        background: Some(tokens.palette.border.scale_alpha(0.55).into()),
+                        ..Default::default()
+                    }
+                }),
+            ]
+            .spacing(6)
+            .width(Fill)
+            .into()
+        } else {
+            header.into()
+        }
     }
 }
 
@@ -503,27 +586,33 @@ fn copy<'a>(value: &str, label: &'a str) -> Element<'a, Message> {
 }
 
 fn duration(run: &Run) -> String {
+    let elapsed_str = || {
+        let start = run.started_at.as_deref().unwrap_or(&run.requested_at);
+        let elapsed = OffsetDateTime::parse(start, &Rfc3339).ok().zip(
+            run.completed_at
+                .as_deref()
+                .and_then(|end| OffsetDateTime::parse(end, &Rfc3339).ok()),
+        );
+        let (start, end) = elapsed?;
+        let seconds = (end - start).whole_seconds().max(1);
+        Some(if seconds < 60 {
+            format!("{seconds}s")
+        } else {
+            format!("{}m {}s", seconds / 60, seconds % 60)
+        })
+    };
     match run.status {
         RunStatus::Starting => "Starting…".into(),
         RunStatus::Running => "Working…".into(),
-        RunStatus::Interrupted => "Stopped".into(),
-        RunStatus::Failed => "Failed".into(),
-        RunStatus::Completed => {
-            let elapsed = OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok().zip(
-                run.completed_at
-                    .as_deref()
-                    .and_then(|end| OffsetDateTime::parse(end, &Rfc3339).ok()),
-            );
-            let Some((start, end)) = elapsed else {
-                return "Completed".into();
-            };
-            let seconds = (end - start).whole_seconds().max(1);
-            if seconds < 60 {
-                format!("Worked for {seconds}s")
-            } else {
-                format!("Worked for {}m {}s", seconds / 60, seconds % 60)
-            }
-        }
+        RunStatus::Interrupted => elapsed_str()
+            .map(|d| format!("Stopped after {d}"))
+            .unwrap_or_else(|| "Stopped".into()),
+        RunStatus::Failed => elapsed_str()
+            .map(|d| format!("Failed after {d}"))
+            .unwrap_or_else(|| "Failed".into()),
+        RunStatus::Completed => elapsed_str()
+            .map(|d| format!("Worked for {d}"))
+            .unwrap_or_else(|| "Completed".into()),
     }
 }
 

@@ -6,14 +6,16 @@ use std::{
     sync::Arc,
 };
 
+use ice::orchestration::Workspace;
 use iced::{
-    Element, Pixels, border,
-    widget::{container, markdown, rich_text, row, text::Wrapping},
+    Center, Element, Pixels, border,
+    widget::{column, container, markdown, rich_text, row, text, text::Wrapping},
 };
 use shadcn_iced::{
     code_block::{Size, code_block},
     font,
     icon::lucide,
+    primitive::Pressable,
     theme::tokens,
 };
 use uuid::Uuid;
@@ -36,15 +38,30 @@ pub(in crate::app) struct CodeKey {
     code: u64,
 }
 
+pub(super) struct Context<'a, 's> {
+    pub(super) colors: Colors,
+    pub(super) typography: Typography,
+    pub(super) wrap_overrides: &'a HashSet<CodeKey>,
+    pub(super) images: &'a media::Images,
+    pub(super) selection: &'s super::selection::Document,
+    pub(super) workspace: &'a Workspace,
+    pub(super) environment_id: Option<Uuid>,
+}
+
 pub(super) fn view<'a>(
     items: &'a [markdown::Item],
     message: Uuid,
-    colors: Colors,
-    typography: Typography,
-    wrap_overrides: &'a HashSet<CodeKey>,
-    images: &'a media::Images,
-    selection: &super::selection::Document,
+    ctx: Context<'a, '_>,
 ) -> Element<'a, Message> {
+    let Context {
+        colors,
+        typography,
+        wrap_overrides,
+        images,
+        selection,
+        workspace,
+        environment_id,
+    } = ctx;
     let prose = markdown::Style {
         font: typography.chat_font.font(),
         inline_code_highlight: markdown::Highlight {
@@ -74,6 +91,9 @@ pub(super) fn view<'a>(
         settings,
         &Viewer {
             message,
+            colors,
+            workspace,
+            environment_id,
             selection: selection.clone(),
             wrap_overrides,
             wrap_code: typography.wrap_code,
@@ -99,6 +119,9 @@ struct Viewer<'a> {
     selection: super::selection::Document,
     gallery_items: Rc<RefCell<Vec<gallery::Item>>>,
     message: Uuid,
+    colors: Colors,
+    workspace: &'a Workspace,
+    environment_id: Option<Uuid>,
     wrap_overrides: &'a HashSet<CodeKey>,
     wrap_code: bool,
     images: &'a media::Images,
@@ -114,6 +137,73 @@ impl<'a> Viewer<'a> {
             self.message,
             <Self as markdown::Viewer<Message>>::on_link_click,
         )
+    }
+
+    fn thread_chip(
+        &self,
+        uri: String,
+        env_id: Option<&str>,
+        thread_id: &str,
+        fallback: &str,
+        size: f32,
+    ) -> Element<'a, Message> {
+        let cs = self.colors;
+        let is_local = env_id.is_none_or(|other| {
+            self.environment_id
+                .is_none_or(|local| local.to_string() == other)
+        });
+        let label = if is_local {
+            self.workspace
+                .threads
+                .get(thread_id)
+                .map(|thread| thread.title.as_str())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(fallback)
+                .to_owned()
+        } else {
+            fallback.to_owned()
+        };
+        let badge_size = (size * 0.68).clamp(8.5, 11.0);
+        let badge = container(
+            text("ICE")
+                .size(badge_size)
+                .font(font::semibold())
+                .color(cs.accent),
+        )
+        .padding([1.0, 4.0])
+        .style(move |_| container::Style {
+            background: Some(cs.accent.scale_alpha(0.14).into()),
+            border: border::rounded(4.0),
+            ..Default::default()
+        });
+        let content = row![
+            badge,
+            text(super::super::sidebar::short(&label, 64))
+                .size(size)
+                .color(cs.accent)
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Center);
+        Pressable::new(content)
+            .focusable(true)
+            .padding([3.0, 6.0])
+            .style(move |_, status| {
+                let bg = match status {
+                    iced::widget::button::Status::Hovered
+                    | iced::widget::button::Status::Pressed => {
+                        Some(cs.accent.scale_alpha(0.12).into())
+                    }
+                    _ => Some(cs.accent.scale_alpha(0.05).into()),
+                };
+                iced::widget::button::Style {
+                    background: bg,
+                    border: border::rounded(6.0),
+                    ..Default::default()
+                }
+            })
+            .on_press(Message::OpenLink(uri))
+            .into()
     }
 }
 
@@ -138,6 +228,31 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         text: &markdown::Text,
     ) -> Element<'a, Message> {
         let spans = text.spans(settings.style);
+        let mut thread_refs: Vec<(String, Option<String>, String, String)> = Vec::new();
+        let mut has_non_thread_text = false;
+        for span in spans.iter() {
+            if let Some(uri) = span.link.as_deref()
+                && let Some((env_id, thread_id)) = ice::environment::parse_thread_reference(uri)
+            {
+                if !thread_refs.iter().any(|(existing, ..)| existing == uri) {
+                    let label = span.text.trim();
+                    let fallback = if label.is_empty() {
+                        thread_id.clone()
+                    } else {
+                        label.to_owned()
+                    };
+                    thread_refs.push((uri.to_owned(), env_id, thread_id, fallback));
+                }
+            } else if !span.text.trim().is_empty() {
+                has_non_thread_text = true;
+            }
+        }
+        if !self.in_table && !thread_refs.is_empty() && !has_non_thread_text {
+            let chips = thread_refs.into_iter().map(|(uri, env_id, id, label)| {
+                self.thread_chip(uri, env_id.as_deref(), &id, &label, settings.text_size.0)
+            });
+            return row(chips).spacing(6).wrap().into();
+        }
         let has_links = spans.iter().any(|span| span.link.is_some());
         let paragraph = rich_text(spans.clone())
             .size(settings.text_size)
@@ -153,6 +268,13 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         );
         if self.in_table {
             container(paragraph).max_width(TABLE_CELL_MAX_WIDTH).into()
+        } else if !thread_refs.is_empty() {
+            let chips = thread_refs.into_iter().map(|(uri, env_id, id, label)| {
+                self.thread_chip(uri, env_id.as_deref(), &id, &label, settings.text_size.0)
+            });
+            column![paragraph, row(chips).spacing(6).wrap()]
+                .spacing(6)
+                .into()
         } else {
             paragraph
         }

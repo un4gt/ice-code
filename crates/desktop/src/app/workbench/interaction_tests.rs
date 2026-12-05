@@ -153,10 +153,12 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
         viewport: Size::new(800.0, 700.0),
     };
     let transcript = transcript::Transcript::default();
+    let empty_ws = Workspace::default();
     let mut frame = |thread: &Thread| {
         ui.prepare(
             transcript.view(
                 transcript::Conversation {
+                    workspace: &empty_ws,
                     thread: Some(thread),
                     pending: None,
                 },
@@ -233,10 +235,12 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
         read_paths: vec![],
     });
     run.finish(RunStatus::Completed, None);
+    let run_id = run.id;
+    let thread = workspace.threads.get("t").ok_or("missing thread")?;
     let mut transcript = transcript::Transcript::default();
     for key in [
-        transcript::Disclosure::Work(run.id, 0),
-        transcript::Disclosure::Activity(run.id, "cmd".into()),
+        transcript::Disclosure::Work(run_id, 0),
+        transcript::Disclosure::Activity(run_id, "cmd".into()),
     ] {
         let _ = transcript.update(transcript::Message::Toggle(key), Some(thread), None);
     }
@@ -249,6 +253,7 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
             .prepare(
                 transcript.view(
                     transcript::Conversation {
+                        workspace: &workspace,
                         thread: Some(thread),
                         pending: None,
                     },
@@ -350,9 +355,11 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
         viewport: Size::new(800.0, 700.0),
     };
     let transcript = transcript::Transcript::default();
+    let empty_ws = Workspace::default();
     let view = || {
         transcript.view(
             transcript::Conversation {
+                workspace: &empty_ws,
                 thread: Some(thread),
                 pending: None,
             },
@@ -1576,9 +1583,11 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
         viewport: Size::new(480.0, 400.0),
     };
     let transcript = transcript::Transcript::default();
+    let empty_ws = Workspace::default();
     let view = || {
         transcript.view(
             transcript::Conversation {
+                workspace: &empty_ws,
                 thread: Some(thread),
                 pending: None,
             },
@@ -1747,9 +1756,11 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
 
     let mut transcript = transcript::Transcript::default();
     let _ = transcript.sync(Some(thread), None, None);
+    let empty_ws = Workspace::default();
     let view = |width| {
         transcript.view(
             transcript::Conversation {
+                workspace: &empty_ws,
                 thread: Some(thread),
                 pending: None,
             },
@@ -2476,5 +2487,320 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
     let saved = Settings::load_for_test(directory.path());
     assert_eq!(saved.preferences.typography.chat_size(), 8.0);
     assert_eq!(saved.preferences.typography.input_size(), 8.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multiline_command_stays_single_line_until_expanded()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};
+    let mut workspace = Workspace::default();
+    workspace.add_project("p".into(), std::env::current_dir()?, "Project".into(), None)?;
+    workspace.open_thread(
+        "t".into(),
+        "p".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = workspace.thread_mut("t")?;
+    thread.begin("m".into(), "Run build".into(), None)?;
+    let run = &mut thread.runs[0];
+    run.start();
+    run.record_activity(Activity {
+        id: "cmd-multi".into(),
+        kind: ActivityKind::Command,
+        title: "pwsh.exe -Command \"$root=(Get-Location).Path\r\n. ./scripts/_common.ps1\nImport-VisualStudioEnvironment\"".into(),
+        status: ActivityStatus::Running,
+        detail: None,
+        read_paths: Vec::new(),
+    });
+    let run_id = run.id;
+    let prefs = settings::Preferences::default();
+    let mut transcript = transcript::Transcript::default();
+    let mut ui = Interface::new(Size::new(600.0, 500.0)).await?;
+    let empty_ws = Workspace::default();
+    let render = |ui: &mut Interface, transcript: &transcript::Transcript, thread: &Thread| {
+        ui.prepare(
+            transcript.view(
+                transcript::Conversation {
+                    workspace: &empty_ws,
+                    thread: Some(thread),
+                    pending: None,
+                },
+                None,
+                Appearance::Light.colors(),
+                prefs,
+                transcript::MessageColumn {
+                    left: 0.0,
+                    width: 480.0,
+                },
+                transcript::ForkButton::Hidden,
+            ),
+            None,
+        )
+        .0
+    };
+
+    // Live indicator stays a single line even when the underlying command has newlines.
+    let live_labels = render(&mut ui, &transcript, thread);
+    let live_text = live_labels
+        .text
+        .iter()
+        .find(|(s, _)| s.starts_with("Running $root="))
+        .ok_or("live multiline command label")?;
+    assert!(!live_text.0.contains('\n') && !live_text.0.contains('\r'));
+    assert!(
+        live_text.1.height < 26.0,
+        "live command row wrapped to multiple lines: {:?}",
+        live_text.1
+    );
+
+    // Completed work group expanded: command row is single-line, and expanding it reveals full Command.
+    thread.runs[0].finish(RunStatus::Completed, None);
+    let _ = transcript.update(
+        transcript::Message::Toggle(transcript::Disclosure::Work(run_id, 0)),
+        Some(thread),
+        None,
+    );
+    let collapsed_labels = render(&mut ui, &transcript, thread);
+    let summary_bounds = collapsed_labels
+        .text_bounds("Ran 1 command")
+        .ok_or("summary")?;
+    let collapsed_row = collapsed_labels
+        .text
+        .iter()
+        .find(|(s, _)| s.starts_with("$root=(Get-Location).Path"))
+        .ok_or("collapsed command row")?;
+    assert!(!collapsed_row.0.contains('\n'));
+    assert_eq!(collapsed_row.1.height, summary_bounds.height);
+    assert!(collapsed_labels.at("Command").is_none());
+
+    let _ = transcript.update(
+        transcript::Message::Toggle(transcript::Disclosure::Activity(run_id, "cmd-multi".into())),
+        Some(thread),
+        None,
+    );
+    let expanded_labels = render(&mut ui, &transcript, thread);
+    assert!(expanded_labels.at("Command").is_some());
+    assert!(
+        expanded_labels
+            .text
+            .iter()
+            .any(|(s, _)| s.contains("Import-VisualStudioEnvironment"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_sidebar()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{Activity, ActivityKind, ActivityStatus, DelegatedTask, RunStatus};
+    use uuid::Uuid;
+
+    let mut workspace = Workspace::default();
+    workspace.add_project(
+        "project".into(),
+        std::env::current_dir()?,
+        "Project".into(),
+        None,
+    )?;
+    let codex = ModelSelection {
+        instance_id: "codex".into(),
+        model: "gpt-5.4".into(),
+    };
+    let pi = ModelSelection {
+        instance_id: "pi".into(),
+        model: "modal/deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+    };
+    workspace.open_thread("main".into(), "project".into(), "Main thread".into(), codex)?;
+    workspace.open_thread(
+        "child".into(),
+        "project".into(),
+        "测试 Pi DeepSeek V4.1 Flash 委派".into(),
+        pi,
+    )?;
+
+    let main_run_id = {
+        let main = workspace.thread_mut("main")?;
+        main.begin("prompt".into(), "测试委派".into(), None)?;
+        let run = main.runs.last_mut().ok_or("main run")?;
+        run.start();
+        let run_id = run.id;
+        run.update_reply("commentary-1".into(), "我会先查询 Pi 的可用模型。", true);
+        run.record_activity(Activity {
+            id: "caps".into(),
+            kind: ActivityKind::Tool,
+            title: "mcp__ice-code-direct__orchestrator_capabilities".into(),
+            status: ActivityStatus::Completed,
+            detail: None,
+            read_paths: Vec::new(),
+        });
+        run.record_activity(Activity {
+            id: "del".into(),
+            kind: ActivityKind::Tool,
+            title: "mcp__ice-code-direct__delegate_task".into(),
+            status: ActivityStatus::Completed,
+            detail: Some(r#"{"childThreadId":"child"}"#.into()),
+            read_paths: Vec::new(),
+        });
+        run.record_activity(Activity {
+            id: "read".into(),
+            kind: ActivityKind::Tool,
+            title: "mcp__ice-code__ice_thread_read".into(),
+            status: ActivityStatus::Completed,
+            detail: Some(r#"{"thread":{"title":"测试 Pi DeepSeek V4.1 Flash 委派"}}"#.into()),
+            read_paths: Vec::new(),
+        });
+        run.update_reply(
+            "final".into(),
+            "委派测试失败。[查看子代理线程](ice-thread://v1/env-1/child)",
+            true,
+        );
+        run.finish(RunStatus::Completed, None);
+        run_id
+    };
+
+    let task_id = Uuid::new_v4();
+    {
+        let child = workspace.thread_mut("child")?;
+        child.metadata.parent_thread = Some("main".into());
+        child.metadata.delegated_task = Some(task_id);
+        child.begin("child-prompt".into(), "hello".into(), None)?;
+        let child_run = child.runs.last_mut().ok_or("child run")?;
+        child_run.start();
+        child_run.finish(
+            RunStatus::Failed,
+            Some(r#"503 {"code":"model_not_found"}"#.into()),
+        );
+    }
+    workspace.delegated_tasks.insert(
+        task_id,
+        DelegatedTask {
+            id: task_id,
+            parent_thread: "main".into(),
+            parent_run: main_run_id,
+            child_thread: "child".into(),
+            wake_parent: true,
+            cancelled: false,
+            acknowledged: true,
+            delivered: true,
+        },
+    );
+
+    // Subagent thread must stay hidden in the left sidebar thread list.
+    let sidebar_state = sidebar::Sidebar::default();
+    let test_dir = tempfile::tempdir()?;
+    let settings = settings::Settings::load_for_test(test_dir.path());
+    let empty_branches = std::collections::BTreeMap::new();
+    let empty_regen = std::collections::BTreeSet::new();
+    let sidebar_view = sidebar::View {
+        updates: &settings.desktop_updates,
+        jump_enabled: false,
+        keybindings: &settings.keybindings,
+        workspace: &workspace,
+        project: Some("project"),
+        thread: Some("main"),
+        drafts: Vec::new(),
+        group_threads: false,
+        project_order: settings::ProjectOrder::RecentActivity,
+        working_section: false,
+        confirm_unpin: false,
+        confirm_archive: false,
+        confirm_delete: false,
+        environment: None,
+        auto_settle: false,
+        branches: &empty_branches,
+        regenerating: &empty_regen,
+    };
+    let mut ui = Interface::new(Size::new(760.0, 640.0)).await?;
+    let (sidebar_labels, _) = ui.prepare(
+        sidebar_state.view(&sidebar_view, 260.0, Appearance::Light.colors()),
+        None,
+    );
+    assert!(sidebar_labels.at("Main thread").is_some());
+    assert!(
+        sidebar_labels
+            .at("测试 Pi DeepSeek V4.1 Flash 委派")
+            .is_none()
+    );
+
+    // Transcript folds intermediate work by default and reveals semantic tools + subagent card on expand.
+    let main_thread = workspace.threads.get("main").ok_or("main thread")?;
+    let mut transcript = transcript::Transcript::default();
+    let _ = transcript.sync(Some(main_thread), None, None);
+    let render = |ui: &mut Interface, transcript: &transcript::Transcript| {
+        ui.prepare(
+            transcript.view(
+                transcript::Conversation {
+                    workspace: &workspace,
+                    thread: Some(main_thread),
+                    pending: None,
+                },
+                None,
+                Appearance::Light.colors(),
+                Default::default(),
+                transcript::MessageColumn {
+                    left: 0.0,
+                    width: 680.0,
+                },
+                transcript::ForkButton::Hidden,
+            ),
+            None,
+        )
+        .0
+    };
+
+    let commentary_id =
+        transcript::navigation::message_id("main", &main_thread.runs[0].replies[0].id.to_string());
+    let final_id =
+        transcript::navigation::message_id("main", &main_thread.runs[0].replies[1].id.to_string());
+
+    let collapsed = render(&mut ui, &transcript);
+    assert!(
+        collapsed
+            .text
+            .iter()
+            .any(|(s, _)| s.starts_with("Worked for "))
+    );
+    assert!(collapsed.containers.contains_key(&final_id));
+    assert!(!collapsed.containers.contains_key(&commentary_id));
+    assert!(collapsed.at("ICE").is_some());
+    assert!(collapsed.at("测试 Pi DeepSeek V4.1 Flash 委派").is_some());
+
+    let _ = transcript.update(
+        transcript::Message::Toggle(transcript::Disclosure::TurnWork(main_run_id)),
+        Some(main_thread),
+        None,
+    );
+    let expanded = render(&mut ui, &transcript);
+    assert!(expanded.containers.contains_key(&commentary_id));
+    assert!(expanded.containers.contains_key(&final_id));
+    assert!(
+        expanded
+            .at("Checked orchestration capabilities 1 time")
+            .is_some()
+    );
+    assert!(
+        expanded
+            .text
+            .iter()
+            .any(|(s, _)| s.contains("Read thread “测试 Pi DeepSeek V4.1 Flash 委派”"))
+    );
+    assert!(expanded.at("Failed").is_some());
+    assert!(
+        expanded
+            .text
+            .iter()
+            .any(|(s, _)| s.contains("model_not_found"))
+    );
+    assert!(
+        !expanded
+            .text
+            .iter()
+            .any(|(s, _)| s.contains("ice-code integration"))
+    );
     Ok(())
 }

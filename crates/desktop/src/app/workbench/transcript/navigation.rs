@@ -14,10 +14,7 @@ use iced::{
 use shadcn_iced::{primitive::Pressable, tokens};
 
 use super::Message;
-use crate::app::{
-    scrolling,
-    style::{self, Colors},
-};
+use crate::app::{scrolling, style::Colors};
 
 pub(super) const WIDTH: f32 = 30.0;
 const HIT_HEIGHT: f32 = 10.0;
@@ -60,9 +57,14 @@ pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
         };
         tooltip(
             control,
-            style::surface(widget::text(title).size(13).color(cs.text), cs.sidebar, 8.0)
-                .padding([6, 9])
-                .max_width(280),
+            container(
+                widget::text(title)
+                    .size(ice_ui::DEFAULT_TEXT_SIZE)
+                    .color(cs.text),
+            )
+            .padding([5, 8])
+            .max_width(280)
+            .style(ice_ui::tooltip::style),
             tooltip::Position::Right,
         )
         .gap(3.0)

@@ -27,17 +27,22 @@ async fn copy_drag_across_wrapped_markdown_and_code_in_both_directions()
     ));
     let images = Default::default();
     let wraps = Default::default();
+    let workspace = ice::orchestration::Workspace::default();
     let view = |thread| {
         let document = Document::default();
         let start = document.plain("begin", 16.0, Font::MONOSPACE, None);
         let md = super::super::prose::view(
             content.items(),
             uuid::Uuid::nil(),
-            Appearance::Light.colors(),
-            Default::default(),
-            &wraps,
-            &images,
-            &document,
+            super::super::prose::Context {
+                colors: Appearance::Light.colors(),
+                typography: Default::default(),
+                wrap_overrides: &wraps,
+                images: &images,
+                selection: &document,
+                workspace: &workspace,
+                environment_id: None,
+            },
         );
         let end = document.plain("end", 16.0, Font::MONOSPACE, None);
         document.area(thread, column![start, md, end].spacing(8).into())

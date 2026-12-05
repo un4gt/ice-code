@@ -326,14 +326,20 @@ mod tests {
         let appearance = Appearance::Light;
         let colors = appearance.colors();
         let code = Default::default();
+        let selection = Default::default();
+        let workspace = ice::orchestration::Workspace::default();
         let mut element = super::super::prose::view(
             document.items(),
             Uuid::nil(),
-            colors,
-            Default::default(),
-            &code,
-            &images,
-            &Default::default(),
+            super::super::prose::Context {
+                colors,
+                typography: Default::default(),
+                wrap_overrides: &code,
+                images: &images,
+                selection: &selection,
+                workspace: &workspace,
+                environment_id: None,
+            },
         );
         let mut renderer =
             <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
