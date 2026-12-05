@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 // Use the locked dependencies in the reference pnpm workspace.
 // --list prints each comparison. --write refreshes registered contracts.
 // --test checks successful server test responses against the reference result schemas.
+// Intentionally deferred for future implementation: device_* (4), preview_recording_* (2), t3_feedback (1).
 const root = fileURLToPath(new URL("../", import.meta.url));
 const server = path.join(root, "refrence/t3code/apps/server");
 const require = createRequire(path.join(server, "package.json"));

@@ -4392,5 +4392,257 @@
       "idempotentHint": false,
       "openWorldHint": true
     }
+  },
+  "t3_environment_links": {
+    "name": "t3_environment_links",
+    "description": "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `t3_environment_link`.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List linked environments",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  "t3_environment_link": {
+    "name": "t3_environment_link",
+    "description": "Ask the user to link another machine, in a card. For a machine the user names that is not linked. Pass `hint` from their words, `environmentId` when one names it (already linked: returns `linked`), `url` only when the user gave an address. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "environmentId": {
+          "type": "string",
+          "description": "The machine, when known, e.g. from a mentioned machine. Otherwise the user picks it in the card."
+        },
+        "url": {
+          "type": "string",
+          "description": "Only an address the user gave: https, Tailscale, LAN or loopback. Never guess one."
+        },
+        "hint": {
+          "type": "string",
+          "description": "The user's words for the machine, e.g. \"vps\". Preselects it in the card."
+        },
+        "reason": {
+          "type": "string",
+          "description": "One sentence for the card."
+        },
+        "requestedAccess": {
+          "type": "string",
+          "enum": [
+            "read-only",
+            "approval-required",
+            "auto-accept-edits",
+            "auto",
+            "full-access"
+          ],
+          "description": "Suggested access. The user picks; default approval-required."
+        },
+        "clientRequestId": {
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Link another environment",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "t3_environment_unlink": {
+    "name": "t3_environment_unlink",
+    "description": "Forget a linked environment. Its session on that machine ends too when the machine answers.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "environmentId"
+      ]
+    },
+    "annotations": {
+      "title": "Forget a linked environment",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  "t3_thread_handoff": {
+    "name": "t3_thread_handoff",
+    "description": "Move THIS thread with its code and edits. Call this even if the destination is unlinked or unknown: the move card handles linking. Stop at a safe point when the user is leaving. `environmentId` suggests a machine. Call this instead of asking in chat, then end your turn. Put remaining work in `continuationPrompt`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "continuationPrompt": {
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Ask to move this thread to a linked environment",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "t3_thread_import": {
+    "name": "t3_thread_import",
+    "description": "Create a thread here that continues a conversation handed off from another T3 Code environment. `messages` become its history; `continuationPrompt` starts its first run. A retry with the same `source` returns the same thread.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "object",
+          "properties": {
+            "environmentId": {
+              "type": "string"
+            },
+            "threadId": {
+              "type": "string"
+            },
+            "handoffId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "environmentId",
+            "threadId",
+            "handoffId"
+          ]
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "modelSelection": {
+          "type": "object",
+          "properties": {
+            "provider": {},
+            "instanceId": {},
+            "model": {},
+            "options": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "model"
+          ]
+        },
+        "runtimeMode": {
+          "type": "string",
+          "enum": [
+            "approval-required",
+            "auto-accept-edits",
+            "auto",
+            "full-access"
+          ]
+        },
+        "interactionMode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "plan"
+          ]
+        },
+        "worktreePath": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "bundle": {
+          "type": "object",
+          "properties": {
+            "attachmentId": {
+              "type": "string"
+            },
+            "branch": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "tip": {
+              "type": "string"
+            },
+            "snapshot": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "attachmentId",
+            "branch",
+            "tip",
+            "snapshot"
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "assistant"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 200000
+              },
+              "createdAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "role",
+              "text",
+              "createdAt"
+            ]
+          },
+          "maxItems": 2000
+        },
+        "continuationPrompt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "projectId",
+        "title",
+        "modelSelection",
+        "messages"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
   }
 }

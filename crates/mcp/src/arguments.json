@@ -7574,5 +7574,366 @@
       "server"
     ],
     "additionalProperties": true
+  },
+  "t3_environment_links": {
+    "type": "object",
+    "additionalProperties": false
+  },
+  "t3_environment_link": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The machine, when known, e.g. from a mentioned machine. Otherwise the user picks it in the card."
+      },
+      "url": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Only an address the user gave: https, Tailscale, LAN or loopback. Never guess one."
+      },
+      "hint": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The user's words for the machine, e.g. \"vps\". Preselects it in the card."
+      },
+      "reason": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "One sentence for the card."
+      },
+      "requestedAccess": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "read-only",
+              "approval-required",
+              "auto-accept-edits",
+              "auto",
+              "full-access"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Suggested access. The user picks; default approval-required."
+      },
+      "clientRequestId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "additionalProperties": true
+  },
+  "t3_environment_unlink": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "environmentId"
+    ],
+    "additionalProperties": true
+  },
+  "t3_thread_handoff": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "projectId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "continuationPrompt": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "additionalProperties": true
+  },
+  "t3_thread_import": {
+    "type": "object",
+    "properties": {
+      "source": {
+        "type": "object",
+        "properties": {
+          "environmentId": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          },
+          "handoffId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "environmentId",
+          "threadId",
+          "handoffId"
+        ],
+        "additionalProperties": true
+      },
+      "projectId": {
+        "type": "string"
+      },
+      "title": {
+        "type": "string"
+      },
+      "modelSelection": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "instanceId": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {},
+          "options": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "boolean"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "value"
+                  ],
+                  "additionalProperties": true
+                }
+              },
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "additionalProperties": true
+      },
+      "runtimeMode": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "approval-required",
+              "auto-accept-edits",
+              "auto",
+              "full-access"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "interactionMode": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "default",
+              "plan"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "worktreePath": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "branch": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "bundle": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "attachmentId": {
+                "type": "string"
+              },
+              "branch": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tip": {
+                "type": "string"
+              },
+              "snapshot": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "attachmentId",
+              "branch",
+              "tip",
+              "snapshot"
+            ],
+            "additionalProperties": true
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "messages": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "role": {
+              "type": "string",
+              "enum": [
+                "user",
+                "assistant"
+              ]
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 200000
+            },
+            "createdAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "text",
+            "createdAt"
+          ],
+          "additionalProperties": true
+        },
+        "maxItems": 2000
+      },
+      "continuationPrompt": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "source",
+      "projectId",
+      "title",
+      "modelSelection",
+      "messages"
+    ],
+    "additionalProperties": true
   }
 }

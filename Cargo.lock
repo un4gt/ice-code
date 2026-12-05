@@ -3037,7 +3037,7 @@ dependencies = [
  "base64 0.22.1",
  "headless_chrome",
  "ice",
- "jsonschema",
+ "regex",
  "rmcp",
  "serde",
  "serde_json",
