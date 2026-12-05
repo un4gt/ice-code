@@ -89,7 +89,18 @@ pub(super) fn call(context: &Context<'_>, name: &str, args: Value) -> Result<Val
                 "lastRunStatus":task.last_run_status,"lastRunError":task.last_run_error,
                 "runCount":task.run_count,"nextRunAt":task.next_run_at});
             if let Some(id) = task.last_thread {
-                result["link"] = json!(context.link(&id));
+                let title = context
+                    .service
+                    .read(|workspace| {
+                        workspace
+                            .threads
+                            .get(&id)
+                            .map(|thread| thread.title.clone())
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| task.title.clone());
+                result["link"] = json!(context.link(&id, &title));
             }
             Ok(result)
         }

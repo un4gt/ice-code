@@ -32,13 +32,38 @@ pub(super) fn capabilities(context: &Context<'_>, arguments: Value) -> Result<Va
         .transpose()?
         .map(str::to_lowercase);
     let (thread_id, project_id, model, options) = context.service.read(|workspace| {
-        let thread = context.active_caller(workspace)?;
-        Ok::<_, std::io::Error>((
-            thread.id.clone(),
-            thread.project_id.clone(),
-            thread.model.clone(),
-            context.caller.options.clone(),
-        ))
+        if let Some(thread) = context.optional_caller(workspace)? {
+            Ok::<_, std::io::Error>((
+                Some(thread.id.clone()),
+                thread.project_id.clone(),
+                thread.model.clone(),
+                context.caller.options.clone(),
+            ))
+        } else {
+            let project_id = workspace
+                .projects
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_default();
+            let catalogs = context.service.catalog.borrow();
+            let model = catalogs
+                .values()
+                .find(|c| c.available && !c.models.is_empty())
+                .and_then(|c| {
+                    c.models
+                        .first()
+                        .map(|m| ice::orchestration::ModelSelection {
+                            instance_id: c.instance_id.clone(),
+                            model: m.slug.clone(),
+                        })
+                })
+                .unwrap_or_else(|| ice::orchestration::ModelSelection {
+                    instance_id: crate::orchestration::CODEX_INSTANCE.into(),
+                    model: String::new(),
+                });
+            Ok((None, project_id, model, context.caller.options.clone()))
+        }
     })??;
     let catalogs = context.service.catalog.borrow();
     let mode = options
@@ -150,10 +175,11 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
                 return Err(Error::invalid("reason accepts at most 2000 characters"));
             }
             threads::command_id(context, "cancel", input.client_request_id.as_deref())?;
+            let owner = task_owner(context);
             let status = context
                 .service
-                .cancel_task(&context.caller.thread_id, input.task_id, |workspace| {
-                    context.active_caller(workspace).map(|_| ())
+                .cancel_task(&owner, input.task_id, |workspace| {
+                    context.authorize_caller(workspace)
                 })
                 .map_err(task_error)?;
             Ok(json!({"taskId":input.task_id,"status":status}))
@@ -162,10 +188,20 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
     }
 }
 
+fn task_owner(context: &Context<'_>) -> String {
+    context
+        .caller
+        .client_id
+        .as_ref()
+        .map(|id| format!("peer:{id}"))
+        .unwrap_or_else(|| context.caller.thread_id.clone())
+}
+
 fn target(
     context: &Context<'_>,
     selection: Option<TargetInput>,
-    inherited: &ice::orchestration::Thread,
+    inherited_model: &ice::orchestration::ModelSelection,
+    inherited_project: &str,
     requested: Option<PermissionMode>,
 ) -> Result<(Option<String>, threads::ModelConfig, PermissionMode)> {
     let target: Target = match selection {
@@ -184,13 +220,10 @@ fn target(
     let catalogs = context.service.catalog.borrow();
     let model = target.provider.resolve(
         &catalogs,
-        &inherited.model,
+        inherited_model,
         &context.caller.options,
-        &inherited.project_id,
-        target
-            .project_id
-            .as_deref()
-            .unwrap_or(&inherited.project_id),
+        inherited_project,
+        target.project_id.as_deref().unwrap_or(inherited_project),
     )?;
     let catalog = catalogs.get(&model.selection.instance_id).ok_or_else(|| {
         Error::code(
@@ -229,24 +262,76 @@ async fn delegate(context: &Context<'_>, input: Delegate) -> Result<Value> {
         input.client_request_id.as_deref(),
     )?)
     .map_err(io::Error::other)?;
-    let (parent, exists) = context.service.read(|workspace| -> io::Result<_> {
-        Ok((
-            context.active_caller(workspace)?.clone(),
-            workspace.delegated_tasks.contains_key(&task_id),
-        ))
-    })??;
+    let (parent, fallback_project, fallback_model, exists) =
+        context.service.read(|workspace| -> io::Result<_> {
+            let parent = context.optional_caller(workspace)?.cloned();
+            let fallback_project = if parent.is_none() && workspace.projects.len() == 1 {
+                workspace.projects.keys().next().cloned()
+            } else {
+                None
+            };
+            let fallback_model = if parent.is_none() {
+                let catalogs = context.service.catalog.borrow();
+                catalogs
+                    .values()
+                    .find(|c| c.available && !c.models.is_empty())
+                    .and_then(|c| {
+                        c.models
+                            .first()
+                            .map(|m| ice::orchestration::ModelSelection {
+                                instance_id: c.instance_id.clone(),
+                                model: m.slug.clone(),
+                            })
+                    })
+            } else {
+                None
+            };
+            Ok((
+                parent,
+                fallback_project,
+                fallback_model,
+                workspace.delegated_tasks.contains_key(&task_id),
+            ))
+        })??;
     let wait = matches!(input.mode, Some(Mode::Wait));
     if !exists {
+        let base_project = parent
+            .as_ref()
+            .map(|p| p.project_id.clone())
+            .or(fallback_project)
+            .unwrap_or_default();
+        let base_model = parent
+            .as_ref()
+            .map(|p| p.model.clone())
+            .or(fallback_model)
+            .unwrap_or_else(|| ice::orchestration::ModelSelection {
+                instance_id: crate::orchestration::CODEX_INSTANCE.into(),
+                model: String::new(),
+            });
         let (project, model, runtime) = target(
             context,
             input.target,
-            &parent,
+            &base_model,
+            &base_project,
             parse_mode(input.runtime_mode)?,
         )?;
-        let same_project = project
-            .as_ref()
-            .is_none_or(|project| *project == parent.project_id);
-        if !same_project && matches!(input.isolation, None | Some(Isolation::Shared)) {
+        let resolved_project = project
+            .clone()
+            .or_else(|| (!base_project.is_empty()).then_some(base_project.clone()));
+        if parent.is_none() && resolved_project.is_none() {
+            return Err(Error::invalid(
+                "Specify target.projectId when delegating to a linked environment.",
+            ));
+        }
+        let same_project = parent.as_ref().is_some_and(|p| {
+            project
+                .as_ref()
+                .is_none_or(|project| *project == p.project_id)
+        });
+        if parent.is_some()
+            && !same_project
+            && matches!(input.isolation, None | Some(Isolation::Shared))
+        {
             return Err(Error::invalid(
                 "A shared delegated task uses the parent checkout.",
             ));
@@ -255,9 +340,8 @@ async fn delegate(context: &Context<'_>, input: Delegate) -> Result<Value> {
             Isolation::Worktree => {
                 let base = if same_project {
                     parent
-                        .metadata
-                        .worktree_path
                         .as_ref()
+                        .and_then(|p| p.metadata.worktree_path.as_ref())
                         .map(|path| {
                             let bytes = crate::local::repository::checked(
                                 path,
@@ -279,15 +363,18 @@ async fn delegate(context: &Context<'_>, input: Delegate) -> Result<Value> {
                     repositories: None,
                 }
             }
-            Isolation::Shared => parent.metadata.worktree_path.clone().map_or(
-                worktrees::Strategy::Root {
-                    branch: parent.branch.clone(),
-                },
-                |path| worktrees::Strategy::ExistingWorktree {
-                    worktree_path: path,
-                    branch: None,
-                },
-            ),
+            Isolation::Shared => parent
+                .as_ref()
+                .and_then(|p| p.metadata.worktree_path.clone())
+                .map_or_else(
+                    || worktrees::Strategy::Root {
+                        branch: parent.as_ref().and_then(|p| p.branch.clone()),
+                    },
+                    |path| worktrees::Strategy::ExistingWorktree {
+                        worktree_path: path,
+                        branch: None,
+                    },
+                ),
         };
         let title = input
             .title
@@ -297,10 +384,11 @@ async fn delegate(context: &Context<'_>, input: Delegate) -> Result<Value> {
         } else {
             format!("Act as the {role} sub-agent for this task.\n\n{task}")
         };
+        let owner = task_owner(context);
         threads::launch_for_task(
             context,
             threads::Launch {
-                project_id: project,
+                project_id: resolved_project,
                 title,
                 message: Some(prompt),
                 generate_title: false,
@@ -315,10 +403,10 @@ async fn delegate(context: &Context<'_>, input: Delegate) -> Result<Value> {
             },
             Some(DelegatedTask {
                 id: task_id,
-                parent_thread: parent.id,
+                parent_thread: owner,
                 parent_run: context.caller.run_id,
                 child_thread: String::new(),
-                wake_parent: !wait,
+                wake_parent: !wait && !context.caller.is_peer(),
                 cancelled: false,
                 acknowledged: false,
                 delivered: false,
@@ -367,9 +455,10 @@ fn result(
     timed_out: bool,
     acknowledge: bool,
 ) -> Result<Value> {
+    let owner = task_owner(context);
     let value = context.service.read(|workspace| -> io::Result<_> {
-        context.active_caller(workspace)?;
-        let task = workspace.delegated_tasks.get(&task_id).filter(|task| task.parent_thread == context.caller.thread_id)
+        context.authorize_caller(workspace)?;
+        let task = workspace.delegated_tasks.get(&task_id).filter(|task| task.parent_thread == owner)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The task was not found."))?;
         let child = tools::thread(workspace, &task.child_thread)?;
         let current = child.runs.last().ok_or_else(|| io::Error::other("The child task has no run."))?;
@@ -386,11 +475,11 @@ fn result(
         });
         let status = delegated_status(task, current);
         let mut result = json!({
-            "taskId":task.id,"childNodeId":Uuid::new_v5(&task.id,b"child-root"),"childThreadId":child.id,"link":context.link(&child.id),
+            "taskId":task.id,"childNodeId":Uuid::new_v5(&task.id,b"child-root"),"childThreadId":child.id,"link":context.link(&child.id, &child.title),
             "childRunId":current.id,"status":status,"workState":state,"hasPendingChildRuns":has_children,
             "latestTerminalRunId":terminal.map(|run| run.id),"latestTerminalStatus":terminal.map(|run| delegated_status(task,run)),
             "latestTerminalSummary":terminal.and_then(task_result_summary),"latestTerminalResultContextTransferId":null,
-            "providerInstanceId":current.model.instance_id,"model":current.model.model,
+            "providerInstanceId":current.model.instance_id,"model":current.model.model,"executedModel":current.model.model,
             "options":delegation::model_config(&context.service.catalog.borrow(),&current.model,&current.options)["options"],
             "summary":finished.and_then(task_result_summary),"resultContextTransferId":null,
             "hasPendingQuestion":!current.questions.is_empty(),"pendingApproval":approval,
@@ -403,18 +492,20 @@ fn result(
     })?.map_err(task_error)?;
     if acknowledge && value["workState"] == "result_available" {
         context.service.edit(|workspace| {
-            context.active_caller(workspace)?;
+            context.authorize_caller(workspace)?;
             if let Some(task) = workspace
                 .delegated_tasks
                 .get_mut(&task_id)
-                .filter(|task| task.parent_thread == context.caller.thread_id)
+                .filter(|task| task.parent_thread == owner)
             {
                 task.acknowledged = true;
             }
-            let parent = workspace.thread_mut(&context.caller.thread_id)?;
-            parent
-                .queued
-                .retain(|queued| queued.run.message_id != format!("ice-task-completion:{task_id}"));
+            if !context.caller.is_peer() {
+                let parent = workspace.thread_mut(&context.caller.thread_id)?;
+                parent.queued.retain(|queued| {
+                    queued.run.message_id != format!("ice-task-completion:{task_id}")
+                });
+            }
             Ok(())
         })?;
     }
@@ -434,7 +525,8 @@ async fn create_threads(context: &Context<'_>, input: Batch) -> Result<Value> {
         let (project, model, runtime) = target(
             context,
             request.target,
-            &parent,
+            &parent.model,
+            &parent.project_id,
             parse_mode(request.runtime_mode)?,
         )?;
         let title = request.title.unwrap_or_else(|| {

@@ -1,7 +1,7 @@
 use std::io;
 
 use ice::{
-    environment::{Appearance, BUILT_IN_THEMES, ThemeFile},
+    environment::{Appearance, BUILT_IN_THEMES, ThemeFile, is_built_in_theme, normalize_theme_id},
     orchestration::timestamp,
 };
 use serde::Deserialize;
@@ -9,7 +9,11 @@ use serde_json::{Value, json};
 
 use super::tools::{self, Context, Error, Result};
 
-const GUIDE: &str = "Set a theme's appearance to light or dark. Use canvas and accent for base colors. +    Palette overrides belong in colors or variants.light and variants.dark. Common roles are canvas, chrome, surface, +    surfaceRaised, text, textMuted, border, input, accent, accentForeground, focus, sidebar, sidebarForeground, +    sidebarBorder, sidebarRowSelected, error, codeBackground, terminalBackground and terminalForeground. +    Web styles may use css. Existing styles can be restored by selecting t3-code.";
+const GUIDE: &str = "Set a theme's appearance to light or dark. Use canvas and accent for base colors. \
+    Palette overrides belong in colors or variants.light and variants.dark. Common roles are canvas, chrome, surface, \
+    surfaceRaised, text, textMuted, border, input, accent, accentForeground, focus, sidebar, sidebarForeground, \
+    sidebarBorder, sidebarRowSelected, error, codeBackground, terminalBackground and terminalForeground. \
+    Web styles may use css. Existing styles can be restored by selecting ice-code.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +33,8 @@ pub(super) fn call(context: &Context<'_>, name: &str, args: Value) -> Result<Val
             let published=themes.published.iter().map(|(id,file)|json!({"id":id,"name":file.name,
                 "hasCss":file.css.as_ref().is_some_and(|css|!css.is_empty()),"hasBackground":false})).collect::<Vec<_>>();
             let built_in: Vec<_> = BUILT_IN_THEMES.iter().map(|(id, _)| *id).collect();
-            let mut result=json!({"current":themes.default_theme,"builtIn":built_in,"published":published,"themesDir":directory,"guide":GUIDE});
+            let current = normalize_theme_id(&themes.default_theme);
+            let mut result=json!({"current":current,"builtIn":built_in,"published":published,"themesDir":directory,"guide":GUIDE});
             if let Some(id)=id {
                 let file=themes.published.get(id).ok_or_else(||io::Error::new(io::ErrorKind::NotFound,"The published theme was not found."))?;
                 result["theme"]=json!(file);
@@ -44,15 +49,16 @@ pub(super) fn call(context: &Context<'_>, name: &str, args: Value) -> Result<Val
         ));
     }
     if let Some(file) = &input.theme {
-        if id.is_some_and(|id| BUILT_IN_THEMES.iter().any(|(built_in, _)| *built_in == id)) {
+        if id.is_some_and(is_built_in_theme) {
             return Err(Error::invalid("Choose an ID other than a built-in theme."));
         }
         validate(file)?;
     }
+    let normalized_id = id.map(normalize_theme_id);
     let published = input.theme.is_some();
     context.service.update_themes(|workspace, themes| {
-        context.active_caller(workspace)?;
-        if let Some(id) = id {
+        context.authorize_caller(workspace)?;
+        if let Some(id) = normalized_id {
             if let Some(file) = input.theme {
                 std::fs::create_dir_all(&directory)?;
                 let mut data = tempfile::NamedTempFile::new_in(&directory)?;
@@ -61,9 +67,7 @@ pub(super) fn call(context: &Context<'_>, name: &str, args: Value) -> Result<Val
                 data.persist(directory.join(format!("{id}.json")))
                     .map_err(|error| error.error)?;
                 themes.published.insert(id.to_owned(), file);
-            } else if !BUILT_IN_THEMES.iter().any(|(built_in, _)| *built_in == id)
-                && !themes.published.contains_key(id)
-            {
+            } else if !is_built_in_theme(id) && !themes.published.contains_key(id) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "The theme was not found.",
@@ -79,7 +83,7 @@ pub(super) fn call(context: &Context<'_>, name: &str, args: Value) -> Result<Val
         Ok(())
     })?;
     let mut result = json!({"published":published});
-    if let Some(id) = id {
+    if let Some(id) = normalized_id {
         result["themeId"] = json!(id);
     }
     if let Some(appearance) = input.appearance {

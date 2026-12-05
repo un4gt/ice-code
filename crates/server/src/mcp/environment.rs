@@ -47,7 +47,7 @@ pub(super) fn call(context: &Context<'_>, name: &str, arguments: Value) -> Resul
         .transpose()?;
     let input: Patch = tools::decode(arguments)?;
     let result = context.service.update_environment(|workspace, settings| {
-        context.active_caller(workspace)?;
+        context.authorize_caller(workspace)?;
         let preferences = &mut settings.preferences;
         if let Some(mode) = mode {
             preferences.default_thread_env_mode = mode;

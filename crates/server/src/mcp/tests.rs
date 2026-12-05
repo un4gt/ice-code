@@ -544,7 +544,7 @@ async fn inspector_sharing_transport() -> io::Result<()> {
             .arg(&url)
             .arg("--header")
             .arg(format!("Authorization: {token}"))
-            .arg(format!("T3-Tool-Exposure: {mode}"))
+            .arg(format!("Ice-Tool-Exposure: {mode}"))
             .args(args)
             .env("MCP_CATALOG_PATH", home.path().join("catalog.json"))
             .kill_on_drop(true);
@@ -560,14 +560,16 @@ async fn inspector_sharing_transport() -> io::Result<()> {
         }
     };
     let list = ["--method", "tools/list"];
-    let catalog: Value = serde_json::from_str(ice_code_mcp::ADVERTISED)?;
     let direct = invoke("direct", &list).await?;
     let tools = direct["tools"]
         .as_array()
         .ok_or_else(|| io::Error::other("Inspector tools/list returned no tools"))?;
     assert!(tools.len() > 30);
     for tool in tools {
-        assert_eq!(*tool, catalog[tool["name"].as_str().expect("tool name")]);
+        let name = tool["name"].as_str().expect("tool name");
+        let reference = ice_code_mcp::reference_name(name);
+        let expected = ice_code_mcp::ice_definition(&DEFINITIONS[reference.as_ref()]);
+        assert_eq!(*tool, expected);
     }
     let deferred = invoke("deferred", &list).await?;
     assert_eq!(deferred["tools"].as_array().map(Vec::len), Some(4));
@@ -577,25 +579,26 @@ async fn inspector_sharing_transport() -> io::Result<()> {
         "--tool-name",
         "tool_search",
         "--tool-arg",
-        "query=t3_project_list",
+        "query=ice_project_list",
     ];
     let results = invoke("deferred", &search).await?;
     assert_eq!(
         results["structuredContent"]["tools"][0]["name"],
-        "t3_project_list"
+        "ice_project_list"
     );
     let promoted = invoke("deferred", &list).await?;
     assert!(
         promoted["tools"]
             .as_array()
-            .is_some_and(|rows| rows.iter().any(|t| t["name"] == "t3_project_list"))
+            .is_some_and(|rows| rows.iter().any(|t| t["name"] == "ice_project_list"))
     );
     let proxy = invoke("deferred-proxy", &list).await?;
     assert_eq!(proxy["tools"].as_array().map(Vec::len), Some(5));
     let search = invoke("deferred-proxy", &search).await?;
+    let expected_project_list = ice_code_mcp::ice_definition(&DEFINITIONS["t3_project_list"]);
     assert_eq!(
         search["structuredContent"]["tools"][0]["inputSchema"],
-        catalog["t3_project_list"]["inputSchema"]
+        expected_project_list["inputSchema"]
     );
     let call = invoke(
         "deferred-proxy",
@@ -605,7 +608,7 @@ async fn inspector_sharing_transport() -> io::Result<()> {
             "--tool-name",
             "tool_call",
             "--tool-arg",
-            "name=t3_project_list",
+            "name=ice_project_list",
         ],
     )
     .await?;
@@ -794,6 +797,546 @@ async fn cross_provider_targets_use_the_pi_catalog_and_respect_parent_permission
     );
     assert!(service.read(|workspace| workspace.delegated_tasks.is_empty())?);
     service.shutdown().await;
+    Ok(())
+}
+
+#[actix_web::test]
+async fn peer_environment_links_and_thread_handoff_follow_reference_contracts() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (service, grant) = fixture(home.path())?;
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::from(grant.endpoint.clone()))
+            .configure(routes),
+    )
+    .await;
+
+    let empty = call!(&app, &grant, "ice_environment_links", json!({}));
+    assert_eq!(empty["environmentId"], service.environment().id.to_string());
+    assert_eq!(empty["links"], json!([]));
+
+    let pending = call!(
+        &app,
+        &grant,
+        "ice_environment_link",
+        json!({
+            "hint": "workstation",
+            "reason": "Run Linux build tests",
+            "requestedAccess": "auto-accept-edits",
+            "clientRequestId": "link-workstation-1"
+        })
+    );
+    assert_eq!(pending["status"], "pending");
+    let turn_item_id = pending["turnItemId"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing turnItemId"))?
+        .to_owned();
+
+    let replay = call!(
+        &app,
+        &grant,
+        "ice_environment_link",
+        json!({
+            "hint": "workstation",
+            "reason": "Run Linux build tests",
+            "requestedAccess": "auto-accept-edits",
+            "clientRequestId": "link-workstation-1"
+        })
+    );
+    assert_eq!(replay["status"], "pending");
+    assert_eq!(replay["turnItemId"], turn_item_id);
+
+    let self_link: Value = test::call_and_read_body_json(
+        &app,
+        request(
+            &grant,
+            "tools/call",
+            json!({
+                "name": "ice_environment_link",
+                "arguments": {
+                    "environmentId": service.environment().id.to_string(),
+                    "reason": "Self link"
+                }
+            }),
+        )
+        .to_request(),
+    )
+    .await;
+    assert_eq!(self_link["result"]["isError"], true);
+
+    let peer_id = Uuid::new_v4().to_string();
+    super::peer::save_link(
+        service.userdata(),
+        &super::peer::PeerLinkRecord {
+            environment_id: peer_id.clone(),
+            label: "Linux box".into(),
+            urls: vec!["http://127.0.0.1:1".into()],
+            access: "auto-accept-edits".into(),
+            token: "test-token".into(),
+            linked_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            last_reached_at: None,
+            last_error: None,
+        },
+    )?;
+
+    let already = call!(
+        &app,
+        &grant,
+        "ice_environment_link",
+        json!({
+            "environmentId": peer_id,
+            "reason": "Already linked"
+        })
+    );
+    assert_eq!(already["status"], "linked");
+    assert_eq!(already["label"], "Linux box");
+
+    let listed = call!(&app, &grant, "ice_environment_links", json!({}));
+    assert_eq!(listed["links"][0]["environmentId"], peer_id);
+    assert_eq!(listed["links"][0]["status"], "unreachable");
+
+    let handoff = call!(
+        &app,
+        &grant,
+        "ice_thread_handoff",
+        json!({
+            "environmentId": peer_id,
+            "projectId": "remote-proj",
+            "continuationPrompt": "Continue running tests on Linux"
+        })
+    );
+    assert_eq!(handoff["state"], "proposed");
+    assert_eq!(handoff["label"], "Linux box");
+    service.read(|workspace| {
+        let saved = workspace.threads["caller"]
+            .metadata
+            .handoff
+            .as_ref()
+            .expect("saved handoff");
+        assert_eq!(saved.state, "proposed");
+        assert_eq!(saved.environment_id.as_deref(), Some(peer_id.as_str()));
+    })?;
+
+    let unlinked = call!(
+        &app,
+        &grant,
+        "ice_environment_unlink",
+        json!({"environmentId": peer_id})
+    );
+    assert_eq!(unlinked["removed"], true);
+    let unlinked_again = call!(
+        &app,
+        &grant,
+        "ice_environment_unlink",
+        json!({"environmentId": peer_id})
+    );
+    assert_eq!(unlinked_again["removed"], false);
+
+    service.shutdown().await;
+    Ok(())
+}
+
+#[actix_web::test]
+async fn thread_import_is_idempotent_and_preserves_history() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (service, grant) = fixture(home.path())?;
+    service.edit(|workspace| {
+        let other = home.path().join("other-project");
+        std::fs::create_dir_all(&other)?;
+        workspace.add_project("other".into(), other, "Other".into(), None)
+    })?;
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::from(grant.endpoint.clone()))
+            .configure(routes),
+    )
+    .await;
+
+    let payload = json!({
+        "source": {
+            "environmentId": "env-remote-1",
+            "threadId": "thread-remote-1",
+            "handoffId": "handoff-1"
+        },
+        "projectId": "project",
+        "title": "Imported debugging thread",
+        "modelSelection": {
+            "instanceId": "codex",
+            "model": "fixture"
+        },
+        "messages": [
+            {
+                "role": "user",
+                "text": "Investigate build failure",
+                "createdAt": "2026-06-01T10:00:00Z"
+            },
+            {
+                "role": "assistant",
+                "text": "Found missing dependency",
+                "createdAt": "2026-06-01T10:01:00Z"
+            }
+        ]
+    });
+    let created = call!(&app, &grant, "ice_thread_import", payload.clone());
+    assert_eq!(created["created"], true);
+    assert_eq!(created["projectId"], "project");
+    let imported_id = created["threadId"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing threadId"))?
+        .to_owned();
+    assert!(imported_id.starts_with("thread:import:"));
+
+    service.read(|workspace| {
+        let thread = &workspace.threads[&imported_id];
+        assert_eq!(thread.metadata.inherited_runs, 1);
+        assert_eq!(thread.runs.len(), 1);
+        assert_eq!(thread.runs[0].prompt, "Investigate build failure");
+        assert_eq!(thread.runs[0].replies[0].text, "Found missing dependency");
+        assert_eq!(
+            thread
+                .metadata
+                .imported_from
+                .as_ref()
+                .map(|src| src.handoff_id.as_str()),
+            Some("handoff-1")
+        );
+    })?;
+
+    let replay = call!(&app, &grant, "ice_thread_import", payload);
+    assert_eq!(replay["created"], false);
+    assert_eq!(replay["threadId"], imported_id);
+
+    let conflict: Value = test::call_and_read_body_json(
+        &app,
+        request(
+            &grant,
+            "tools/call",
+            json!({
+                "name": "ice_thread_import",
+                "arguments": {
+                    "source": {
+                        "environmentId": "env-remote-1",
+                        "threadId": "thread-remote-1",
+                        "handoffId": "handoff-1"
+                    },
+                    "projectId": "other",
+                    "title": "Wrong project",
+                    "modelSelection": {
+                        "instanceId": "codex",
+                        "model": "fixture"
+                    },
+                    "messages": []
+                }
+            }),
+        )
+        .to_request(),
+    )
+    .await;
+    assert_eq!(conflict["result"]["isError"], true);
+
+    service.shutdown().await;
+    Ok(())
+}
+
+#[actix_web::test]
+async fn peer_link_forwarding_handoff_and_logout_work_end_to_end() -> io::Result<()> {
+    use crate::local::repository;
+
+    // Spin up Peer B as a real Actix HTTP server with launch::routes and a Git project.
+    let home_b = tempfile::tempdir()?;
+    let (service_b, _grant_b) = fixture(home_b.path())?;
+    let repo_b = home_b.path().join("project");
+    repository::checked(&repo_b, &["init", "-b", "main"])?;
+    repository::checked(&repo_b, &["config", "user.email", "test@example.com"])?;
+    repository::checked(&repo_b, &["config", "user.name", "Test"])?;
+    std::fs::write(repo_b.join("README.md"), "base\n")?;
+    repository::checked(&repo_b, &["add", "."])?;
+    repository::checked(&repo_b, &["commit", "-m", "init"])?;
+
+    // Set up Peer A cloning Peer B's repo so both share the base commit, plus uncommitted changes.
+    let home_a = tempfile::tempdir()?;
+    let (service_a, grant_a) = fixture(home_a.path())?;
+    let repo_a = home_a.path().join("project");
+    std::fs::remove_dir_all(&repo_a)?;
+    repository::checked(
+        home_a.path(),
+        &[
+            "clone",
+            repo_b.to_str().expect("utf8 repo_b"),
+            repo_a.to_str().expect("utf8 repo_a"),
+        ],
+    )?;
+    std::fs::write(repo_a.join("wip.txt"), "uncommitted handoff work\n")?;
+
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let addr_b = listener.local_addr()?;
+    let auth_b = crate::auth::BrowserAuth::open(home_b.path(), addr_b.port(), None)?;
+    let pairing_code = Uuid::new_v4();
+    let scopes = crate::auth::standard_scopes();
+    let issued_client = auth_b.issue(pairing_code, "Peer A", &scopes)?;
+    let state_b = web::Data::new(crate::launch::state_for(
+        addr_b,
+        service_b.clone(),
+        auth_b.clone(),
+        home_b.path(),
+        repo_b.clone(),
+        false,
+    )?);
+    let server_b = actix_web::HttpServer::new(move || {
+        actix_web::App::new()
+            .app_data(state_b.clone())
+            .configure(crate::launch::routes)
+    })
+    .workers(1)
+    .disable_signals()
+    .listen(listener)?
+    .run();
+    let handle_b = server_b.handle();
+    let server_task = tokio::spawn(server_b);
+
+    let app_a = test::init_service(
+        App::new()
+            .app_data(web::Data::from(grant_a.endpoint.clone()))
+            .configure(routes),
+    )
+    .await;
+    let env_b_id = service_b.environment().id.to_string();
+
+    // 1. Pair Peer A -> Peer B via ice_environment_link + resolve_link_request.
+    let requested = call!(
+        &app_a,
+        &grant_a,
+        "ice_environment_link",
+        json!({
+            "hint": "Peer B",
+            "reason": "Run work on Peer B",
+            "requestedAccess": "full-access",
+            "clientRequestId": "pair-b"
+        })
+    );
+    assert_eq!(requested["status"], "pending");
+    let turn_item_id = requested["turnItemId"]
+        .as_str()
+        .expect("turnItemId")
+        .to_owned();
+    let pairing_url = format!("http://{addr_b}/pair#token={pairing_code}");
+    super::peer::resolve_link_request(
+        &service_a,
+        "caller",
+        &turn_item_id,
+        super::peer::LinkDecision::Link {
+            address: pairing_url,
+            credential: String::new(),
+            access: Some("full-access".into()),
+        },
+    )
+    .await?;
+
+    // 2. Forward read tools over real paired MCP session (initialize + notifications/initialized + tools/call).
+    let remote_projects = call!(
+        &app_a,
+        &grant_a,
+        "ice_project_list",
+        json!({"environmentId": env_b_id})
+    );
+    assert_eq!(remote_projects["projects"][0]["id"], "project");
+
+    let remote_threads = call!(
+        &app_a,
+        &grant_a,
+        "ice_thread_list",
+        json!({"environmentId": env_b_id, "allProjects": true})
+    );
+    assert_eq!(remote_threads["threads"][0]["threadId"], "caller");
+
+    // 3. Enforce caller permission ceiling on forwarded writes.
+    let supervised_options = TurnOptions {
+        permissions: Some(PermissionMode::Supervised),
+        ..Default::default()
+    };
+    let (sup_run, _) = service_a.edit(|workspace| {
+        workspace.open_thread(
+            "supervised".into(),
+            "project".into(),
+            "Supervised".into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "fixture".into(),
+            },
+        )?;
+        let thread = workspace.thread_mut("supervised")?;
+        let run = thread
+            .begin_with_options(
+                "sup-1".into(),
+                "Hi".into(),
+                None,
+                supervised_options.clone(),
+            )?
+            .expect("supervised run");
+        thread.start_run()?;
+        Ok(run)
+    })?;
+    let grant_sup = service_a.mcp_credential("supervised", sup_run, &supervised_options)?;
+    let escalated: Value = test::call_and_read_body_json(
+        &app_a,
+        request(
+            &grant_sup,
+            "tools/call",
+            json!({
+                "name": "ice_thread_launch",
+                "arguments": {
+                    "environmentId": env_b_id,
+                    "projectId": "project",
+                    "title": "Blocked",
+                    "runtimeMode": "full-access"
+                }
+            }),
+        )
+        .to_request(),
+    )
+    .await;
+    assert_eq!(escalated["result"]["isError"], true, "{escalated}");
+    assert_eq!(
+        escalated["result"]["structuredContent"]["code"],
+        "runtime_mode_escalation_denied"
+    );
+
+    // 4. Forward delegate_task via target.environmentId (not just top-level environmentId).
+    let remote_delegate: Value = test::call_and_read_body_json(
+        &app_a,
+        request(
+            &grant_sup,
+            "tools/call",
+            json!({
+                "name": "delegate_task",
+                "arguments": {
+                    "task": "ping",
+                    "runtimeMode": "full-access",
+                    "target": { "environmentId": env_b_id, "projectId": "project" }
+                }
+            }),
+        )
+        .to_request(),
+    )
+    .await;
+    assert_eq!(
+        remote_delegate["result"]["structuredContent"]["code"], "runtime_mode_escalation_denied",
+        "delegate_task target.environmentId must enter peer forwarding, got: {remote_delegate}"
+    );
+
+    // 5. Execute thread handoff end-to-end: propose -> finish active run -> accept -> bundle + import + portable context.
+    let proposed = call!(
+        &app_a,
+        &grant_a,
+        "ice_thread_handoff",
+        json!({
+            "environmentId": env_b_id,
+            "projectId": "project",
+            "continuationPrompt": "Continue on Peer B"
+        })
+    );
+    assert_eq!(proposed["state"], "proposed");
+    // Finish active run on Peer A so handoff can move the thread cleanly.
+    service_a.edit(|workspace| {
+        let thread = workspace.thread_mut("caller")?;
+        if let Some(run) = thread.runs.last_mut() {
+            run.update_reply("r1".into(), "Work done on Peer A", true);
+            run.finish(ice::orchestration::RunStatus::Completed, None);
+        }
+        Ok(())
+    })?;
+    super::peer::resolve_thread_handoff(
+        &service_a,
+        "caller",
+        super::peer::HandoffDecision::Accept {
+            environment_id: None,
+            project_id: None,
+        },
+    )
+    .await?;
+
+    let (departed_state, imported_id) = service_a.read(|ws| {
+        let h = ws.threads["caller"]
+            .metadata
+            .handoff
+            .as_ref()
+            .expect("handoff state");
+        (h.state.clone(), h.destination_thread_id.clone())
+    })?;
+    assert_eq!(departed_state, "departed");
+    let imported_id = imported_id.expect("destination thread id");
+
+    // Verify Peer B imported history, restored uncommitted wip.txt in worktree, and added resolved_portable context.
+    let (worktree_path, has_portable) = service_b.read(|ws| {
+        let t = ws
+            .threads
+            .get(&imported_id)
+            .expect("imported thread on Peer B");
+        let portable = ws.context_transfers.iter().any(|ct| {
+            ct.target_thread == imported_id
+                && ct.status == "resolved_portable"
+                && ct
+                    .context
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Work done on Peer A"))
+        });
+        (t.metadata.worktree_path.clone(), portable)
+    })?;
+    let worktree_path = worktree_path.expect("bundle worktree on Peer B");
+    assert_eq!(
+        std::fs::read_to_string(worktree_path.join("wip.txt"))?.trim(),
+        "uncommitted handoff work"
+    );
+    assert!(
+        has_portable,
+        "expected resolved_portable context transfer on Peer B"
+    );
+
+    // 6. Unlink must verify Peer B identity, call /api/auth/logout, and revoke Peer B's credential.
+    assert!(auth_b.active(&issued_client.id));
+    // Re-open an active run on Peer A for calling ice_environment_unlink.
+    let (unlink_run, _) = service_a.edit(|workspace| {
+        let thread = workspace.thread_mut("caller")?;
+        let run = thread
+            .begin_with_options(
+                "unlink-run".into(),
+                "Unlink".into(),
+                None,
+                TurnOptions {
+                    permissions: Some(PermissionMode::FullAccess),
+                    ..Default::default()
+                },
+            )?
+            .expect("unlink run");
+        thread.start_run()?;
+        Ok(run)
+    })?;
+    let grant_unlink = service_a.mcp_credential(
+        "caller",
+        unlink_run,
+        &TurnOptions {
+            permissions: Some(PermissionMode::FullAccess),
+            ..Default::default()
+        },
+    )?;
+    let unlinked = call!(
+        &app_a,
+        &grant_unlink,
+        "ice_environment_unlink",
+        json!({"environmentId": env_b_id})
+    );
+    assert_eq!(unlinked["removed"], true);
+    assert_eq!(unlinked["endedThere"], true);
+    assert!(
+        !auth_b.active(&issued_client.id),
+        "Peer B credential must be revoked by /api/auth/logout"
+    );
+
+    handle_b.stop(true).await;
+    let _ = server_task.await;
+    service_a.shutdown().await;
+    service_b.shutdown().await;
     Ok(())
 }
 

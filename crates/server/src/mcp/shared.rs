@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{Authorized, tools};
+use super::{Authorized, Caller, tools};
 use crate::{ServerState, orchestration::Orchestration};
-use ice_code_mcp::{DEFINITIONS, Exposure, validate_arguments};
+use ice::orchestration::{InteractionMode, PermissionMode, TurnOptions};
+use ice_code_mcp::{DEFINITIONS, Exposure, ice_definition, ice_name, ice_tool, validate_arguments};
 
 #[derive(Clone)]
 struct Access {
@@ -23,8 +24,69 @@ struct Access {
 
 #[derive(Clone)]
 struct WorkflowAccess {
+    orchestration: Arc<Orchestration>,
     service: Arc<crate::workflows::Workflows>,
     client: crate::auth::Client,
+    origin: String,
+    mode_limit: Option<(PermissionMode, InteractionMode)>,
+}
+
+fn parse_mode_limit(header: Option<&str>) -> Option<(PermissionMode, InteractionMode)> {
+    let raw = header?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let Some((runtime, interaction)) = raw.split_once('/') else {
+        return Some((PermissionMode::Supervised, InteractionMode::Plan));
+    };
+    let mode = serde_json::from_value::<PermissionMode>(Value::String(runtime.trim().to_owned()))
+        .unwrap_or(PermissionMode::Supervised);
+    let interaction =
+        serde_json::from_value::<InteractionMode>(Value::String(interaction.trim().to_owned()))
+            .unwrap_or(InteractionMode::Plan);
+    Some((mode, interaction))
+}
+
+impl WorkflowAccess {
+    fn peer_caller(&self) -> Caller {
+        let read_only = !self.client.allows("orchestration:operate");
+        let approved_mode = if read_only {
+            PermissionMode::Supervised
+        } else if self.client.allows("environment:maintain")
+            && self.client.allows("terminal:operate")
+            && self.client.allows("filesystem:write")
+        {
+            PermissionMode::FullAccess
+        } else if self.client.allows("filesystem:write") {
+            PermissionMode::AutoAcceptEdits
+        } else {
+            PermissionMode::Supervised
+        };
+        let (permissions, interaction_mode) = match self.mode_limit {
+            Some((limit_mode, limit_interaction)) => {
+                let effective_mode =
+                    if tools::runtime_rank(limit_mode) < tools::runtime_rank(approved_mode) {
+                        limit_mode
+                    } else {
+                        approved_mode
+                    };
+                (effective_mode, limit_interaction)
+            }
+            None => (approved_mode, InteractionMode::Default),
+        };
+        Caller {
+            thread_id: String::new(),
+            run_id: Uuid::nil(),
+            options: TurnOptions {
+                permissions: Some(permissions),
+                interaction_mode,
+                ..Default::default()
+            },
+            client_id: Some(self.client.id.clone()),
+            peer_scopes: Some(self.client.scopes.clone()),
+            read_only,
+        }
+    }
 }
 
 fn authenticate(req: &ServiceRequest, state: &ServerState) -> actix_web::Result<()> {
@@ -54,9 +116,18 @@ fn authenticate(req: &ServiceRequest, state: &ServerState) -> actix_web::Result<
             state.auth.session(req.request())?
         };
         if let Some(client) = client.filter(|c| c.allows("orchestration:read")) {
+            let mode_limit = parse_mode_limit(
+                req.headers()
+                    .get("ice-mode-limit")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            let origin = format!("http://{}", state.address);
             req.extensions_mut().insert(WorkflowAccess {
+                orchestration: state.orchestration.clone(),
                 service: state.orchestration.workflows.clone(),
                 client,
+                origin,
+                mode_limit,
             });
             return Ok(());
         }
@@ -66,7 +137,7 @@ fn authenticate(req: &ServiceRequest, state: &ServerState) -> actix_web::Result<
     };
     let mode = Exposure::from_header(
         req.headers()
-            .get("t3-tool-exposure")
+            .get("ice-tool-exposure")
             .and_then(|v| v.to_str().ok()),
     );
     req.extensions_mut().insert(Access {
@@ -137,7 +208,7 @@ impl Access {
                 None,
             ));
         }
-        let results = self.mode.search(&self.available().await, query, false);
+        let results = self.mode.search(&self.available().await, query, true);
         if self.mode == Exposure::Deferred && !results.is_empty() {
             {
                 let mut discovered =
@@ -165,19 +236,27 @@ impl ServerHandler for Handler {
                 .build(),
         )
         .with_server_info(Implementation::new("ice-code", env!("CARGO_PKG_VERSION")))
-        .with_instructions(tools::INSTRUCTIONS.replace("ice_thread_read", "t3_thread_read"))
+        .with_instructions(tools::INSTRUCTIONS)
     }
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        if on_request_extensions(&ctx.extensions)
-            .is_some_and(|e| e.get::<WorkflowAccess>().is_some())
+        if let Some(a) = on_request_extensions(&ctx.extensions)
+            .and_then(|e| e.get::<WorkflowAccess>())
+            .cloned()
         {
-            return Ok(ListToolsResult::with_all_items(vec![
-                DEFINITIONS["t3_workflow"].clone(),
-            ]));
+            if a.mode_limit.is_none() {
+                return Ok(ListToolsResult::with_all_items(vec![ice_tool(
+                    &DEFINITIONS["t3_workflow"],
+                )]));
+            }
+            let caller = a.peer_caller();
+            let tools = tools::available(&a.orchestration, &caller).await;
+            return Ok(ListToolsResult::with_all_items(
+                tools.into_iter().map(ice_tool).collect(),
+            ));
         }
         let a = access(&ctx)?;
         let mut tools = a.available().await;
@@ -187,14 +266,14 @@ impl ServerHandler for Handler {
                 .discovered
                 .lock()
                 .map_err(|_| ErrorData::internal_error("MCP discovery unavailable", None))?;
-            tools.retain(|tool| a.mode.lists(&tool.name, Some(&loaded)));
+            tools.retain(|tool| a.mode.lists(&ice_name(&tool.name), Some(&loaded)));
             tools.push(&DEFINITIONS["tool_search"]);
             if a.mode == Exposure::Proxy {
                 tools.push(&DEFINITIONS["tool_call"]);
             }
         }
         Ok(ListToolsResult::with_all_items(
-            tools.into_iter().cloned().collect(),
+            tools.into_iter().map(ice_tool).collect(),
         ))
     }
     async fn call_tool(
@@ -206,24 +285,46 @@ impl ServerHandler for Handler {
             .and_then(|e| e.get::<WorkflowAccess>())
             .cloned()
         {
-            if req.name != "t3_workflow" {
-                return Err(ErrorData::invalid_params("Unknown tool", None));
-            }
             let args = Value::Object(req.arguments.unwrap_or_default());
-            validate_arguments("t3_workflow", &args)?;
-            if !matches!(
-                args["action"].as_str(),
-                Some("list" | "read" | "questions" | "store")
-            ) && !(a.client.allows("environment:maintain")
-                && a.client.allows("terminal:operate"))
+            if req.name == "t3_workflow" || req.name == "ice_workflow" {
+                validate_arguments("t3_workflow", &args)?;
+                if !matches!(
+                    args["action"].as_str(),
+                    Some("list" | "read" | "questions" | "store")
+                ) && !(a.client.allows("environment:maintain")
+                    && a.client.allows("terminal:operate"))
+                {
+                    return Ok(CallToolResult::structured_error(ice_code_mcp::Error::denied("Changing workflows requires environment maintenance and terminal permissions").json()).into());
+                }
+                return Ok(match a.service.call(&args, &a.client.label).await {
+                    Ok(value) => CallToolResult::structured(value),
+                    Err(e) => CallToolResult::structured_error(ice_code_mcp::Error::from(e).json()),
+                }
+                .into());
+            }
+            let caller = a.peer_caller();
+            let name = ice_code_mcp::reference_name(&req.name).into_owned();
+            if !tools::available(&a.orchestration, &caller)
+                .await
+                .iter()
+                .any(|t| t.name == name)
             {
-                return Ok(CallToolResult::structured_error(ice_code_mcp::Error::denied("Changing workflows requires environment maintenance and terminal permissions").json()).into());
+                return Err(ErrorData::invalid_params(
+                    "Unknown or unavailable tool",
+                    None,
+                ));
             }
-            return Ok(match a.service.call(&args, &a.client.label).await {
-                Ok(value) => CallToolResult::structured(value),
-                Err(e) => CallToolResult::structured_error(ice_code_mcp::Error::from(e).json()),
+            if let Err(error) = validate_arguments(&name, &args) {
+                let schema = &ice_definition(&DEFINITIONS[&name])["inputSchema"];
+                let message = format!("{}\nExpected inputSchema: {}", error.message, schema);
+                return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
             }
-            .into());
+            return Ok(
+                match tools::call(&a.orchestration, &caller, &a.origin, &name, args).await {
+                    Ok(value) => ice_code_mcp::tool_result(value).into(),
+                    Err(e) => CallToolResult::structured_error(e.json()).into(),
+                },
+            );
         }
         let a = access(&ctx)?;
         let mut name = req.name.into_owned();
@@ -243,15 +344,16 @@ impl ServerHandler for Handler {
                 .into();
             args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
         }
+        let name = ice_code_mcp::reference_name(&name).into_owned();
         if !a.available().await.iter().any(|t| t.name == name) {
             return Err(ErrorData::invalid_params(
                 "Unknown or unavailable tool",
                 None,
             ));
         }
-        let schema = &DEFINITIONS[&name].input_schema;
         if let Err(error) = validate_arguments(&name, &args) {
-            let message = format!("{}\nExpected inputSchema: {}", error.message, json!(schema));
+            let schema = &ice_definition(&DEFINITIONS[&name])["inputSchema"];
+            let message = format!("{}\nExpected inputSchema: {}", error.message, schema);
             return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
         }
         match tools::call(&a.service, &a.auth.caller, &a.origin, &name, args).await {

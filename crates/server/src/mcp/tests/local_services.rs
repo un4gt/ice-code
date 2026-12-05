@@ -53,8 +53,8 @@ async fn standalone_workflow_clients_and_thread_grants_have_separate_access() ->
         .as_array()
         .ok_or_else(|| io::Error::other(result.to_string()))?;
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "t3_workflow");
-    let invoke = |args| json!({"name":"t3_workflow","arguments":args});
+    assert_eq!(tools[0]["name"], "ice_workflow");
+    let invoke = |args| json!({"name":"ice_workflow","arguments":args});
     let result: Value = test::call_and_read_body_json(
         &app,
         request(
@@ -65,7 +65,7 @@ async fn standalone_workflow_clients_and_thread_grants_have_separate_access() ->
     )
     .await;
     assert_eq!(result["result"]["structuredContent"]["runs"], json!([]));
-    check_reference_result("t3_workflow", &result["result"]["structuredContent"]);
+    check_reference_result("ice_workflow", &result["result"]["structuredContent"]);
     let denied: Value = test::call_and_read_body_json(
         &app,
         request(reader, "tools/call", invoke(json!({"action":"hooks"}))),

@@ -19,7 +19,7 @@ export default T3.workflow(
 );
 ```
 
-使用已有的 Ice 客户端凭证连接服务的 `/mcp`，调用 `t3_workflow`。读取运行需要 `orchestration:read`，启动、回答问题、修改存储和获取 webhook 地址还需要 `environment:maintain` 与 `terminal:operate`。
+使用已有的 Ice 客户端凭证连接服务的 `/mcp`，调用 `ice_workflow`。读取运行需要 `orchestration:read`，启动、回答问题、修改存储和获取 webhook 地址还需要 `environment:maintain` 与 `terminal:operate`。
 
 | 操作 | 工具参数 |
 | --- | --- |
