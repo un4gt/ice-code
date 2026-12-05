@@ -21,7 +21,7 @@ enum Action {
     Respond,
 }
 
-pub(super) fn call(context: &Context<'_>, input: Input) -> Result<Value> {
+pub(super) async fn call(context: &Context<'_>, input: Input) -> Result<Value> {
     let thread = context.thread_id(input.thread_id.as_deref());
     if matches!(input.action, Action::List) {
         return Ok(context.service.read(|workspace| -> io::Result<_> {
@@ -45,7 +45,8 @@ pub(super) fn call(context: &Context<'_>, input: Input) -> Result<Value> {
             .service
             .answer_questions(thread, id, answers, |workspace| {
                 context.write_thread(workspace, thread).map(|_| ())
-            })?;
+            })
+            .await?;
         return Ok(json!({"sequence":sequence}));
     }
     let questions = context.service.read(|workspace| -> io::Result<_> {

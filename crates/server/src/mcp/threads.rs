@@ -17,6 +17,7 @@ pub(super) use crate::orchestration::transfer::thread_options as defaults;
 use crate::orchestration::transfer::thread_permissions as permissions;
 use crate::orchestration::{DeliveryMode, NewThread, Prompt, validate_output_request};
 
+mod import;
 mod questions;
 mod queue;
 mod timeline;
@@ -173,8 +174,9 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
         "ice_thread_wait" => wait(context, tools::decode(arguments)?).await,
         "ice_thread_interrupt" => interrupt(context, tools::decode(arguments)?),
         "ice_queue" => queue::call(context, tools::decode(arguments)?).await,
-        "ice_pending_request" => questions::call(context, tools::decode(arguments)?),
+        "ice_pending_request" => questions::call(context, tools::decode(arguments)?).await,
         "ice_thread_transfer" => transfer::call(context, tools::decode(arguments)?).await,
+        "ice_thread_import" => import::run(context, tools::decode(arguments)?).await,
         "ice_submit_output" => {
             let input: Output = tools::decode(arguments)?;
             let id = context.service.submit_output(
@@ -256,11 +258,13 @@ fn list(context: &Context<'_>, input: List) -> Result<Value> {
     }
     let now = OffsetDateTime::now_utc();
     Ok(context.service.read(|workspace| -> io::Result<_> {
-        let caller = context.active_caller(workspace)?;
+        let caller = context.optional_caller(workspace)?;
         let project = input
             .project_id
             .as_deref()
-            .or((!input.all_projects).then_some(caller.project_id.as_str()));
+            .or((!input.all_projects)
+                .then(|| caller.map(|c| c.project_id.as_str()))
+                .flatten());
         if project.is_some_and(|id| !workspace.projects.contains_key(id)) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -300,7 +304,7 @@ fn list(context: &Context<'_>, input: List) -> Result<Value> {
             .collect();
         let next = cursor.saturating_add(threads.len());
         Ok(
-            json!({"projectId": project, "currentThreadId": caller.id, "threads": threads,
+            json!({"projectId": project, "currentThreadId": caller.map(|c| c.id.as_str()), "threads": threads,
                   "nextCursor": (next < total).then_some(next), "total": total}),
         )
     })??)
@@ -318,7 +322,7 @@ fn snoozed(thread: &Thread, now: OffsetDateTime) -> bool {
 fn summary(context: &Context<'_>, thread: &Thread, now: OffsetDateTime) -> Value {
     let agent = thread.metadata.created_by_agent;
     let mut result = json!({
-        "threadId":thread.id, "projectId":thread.project_id, "title":thread.title, "link":context.link(&thread.id),
+        "threadId":thread.id, "projectId":thread.project_id, "title":thread.title, "link":context.link(&thread.id, &thread.title),
         "createdBy":if agent {"agent"} else {"user"}, "creationSource":if agent {"mcp"} else {"server"},
         "status":status(thread), "latestRunId":thread.local_runs().last().map(|run| run.id),
         "providerInstanceId":thread.model.instance_id, "model":thread.model.model,
@@ -339,8 +343,17 @@ fn search(context: &Context<'_>, input: Search) -> Result<Value> {
     let query = tools::text(&input.query, "query", 256)?.to_lowercase();
     let limit = tools::page_limit(input.limit, 20, 100)?;
     let matches = context.service.read(|workspace| -> io::Result<_> {
-        let caller = context.active_caller(workspace)?;
-        let project = input.project_id.as_ref().unwrap_or(&caller.project_id);
+        let caller = context.optional_caller(workspace)?;
+        let project = input
+            .project_id
+            .as_deref()
+            .or_else(|| caller.map(|c| c.project_id.as_str()))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "projectId is required when searching a linked environment.",
+                )
+            })?;
         let project = workspace
             .projects
             .get(project)
@@ -391,7 +404,7 @@ fn search(context: &Context<'_>, input: Search) -> Result<Value> {
                     (kind, Some(text), Some(time))
                 };
                 let mut value = json!({"threadId":thread.id,"projectId":thread.project_id,
-                "title":thread.title,"source":kind,"link":context.link(&thread.id)});
+                "title":thread.title,"source":kind,"link":context.link(&thread.id, &thread.title)});
                 if let Some(matched) = matched {
                     value["snippet"] = json!(matched.chars().take(240).collect::<String>());
                     value["messageCreatedAt"] = json!(created);
@@ -409,11 +422,16 @@ pub(super) fn command_id(
     operation: &str,
     request: Option<&str>,
 ) -> Result<String> {
+    let scope = context
+        .caller
+        .client_id
+        .as_deref()
+        .unwrap_or(&context.caller.thread_id);
     Ok(match request {
         Some(request) => Uuid::new_v5(
             &context.service.environment().id,
             &serde_json::to_vec(&[
-                &context.caller.thread_id,
+                scope,
                 operation,
                 tools::text(request, "clientRequestId", 256)?,
             ])
@@ -559,14 +577,20 @@ pub(super) async fn launch_for_task(
     let _launch = context.service.mcp_launch.lock().await;
     let (project_id, inherited_model, inherited_options, replay) =
         context.service.read(|workspace| -> io::Result<_> {
-            let caller = context.active_caller(workspace)?;
+            let caller = context.optional_caller(workspace)?;
             let project = if input.scratch {
                 scratch_project_id(context)
             } else {
                 input
                     .project_id
                     .clone()
-                    .unwrap_or_else(|| caller.project_id.clone())
+                    .or_else(|| caller.map(|c| c.project_id.clone()))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "projectId is required when launching a thread in a linked environment.",
+                        )
+                    })?
             };
             let existing = workspace.threads.get(&id).cloned();
             if existing.as_ref().is_some_and(|thread| {
@@ -577,23 +601,44 @@ pub(super) async fn launch_for_task(
                     "A launch retry must use the original project.",
                 ));
             }
-            let model = if project == caller.project_id || input.scratch {
-                caller.model.clone()
-            } else {
-                workspace
+            let default_fallback = || {
+                let catalogs = context.service.catalog.borrow();
+                catalogs
+                    .values()
+                    .find(|c| c.available && !c.models.is_empty())
+                    .and_then(|c| {
+                        c.models.first().map(|m| ice::orchestration::ModelSelection {
+                            instance_id: c.instance_id.clone(),
+                            model: m.slug.clone(),
+                        })
+                    })
+                    .unwrap_or_else(|| ice::orchestration::ModelSelection {
+                        instance_id: crate::orchestration::CODEX_INSTANCE.into(),
+                        model: String::new(),
+                    })
+            };
+            let model = match caller {
+                Some(caller) if project == caller.project_id || input.scratch => {
+                    caller.model.clone()
+                }
+                Some(caller) => workspace
                     .projects
                     .get(&project)
                     .and_then(|project| project.default_model.clone())
-                    .unwrap_or_else(|| caller.model.clone())
+                    .unwrap_or_else(|| caller.model.clone()),
+                None => workspace
+                    .projects
+                    .get(&project)
+                    .and_then(|project| project.default_model.clone())
+                    .unwrap_or_else(default_fallback),
             };
-            let options = if model == caller.model {
-                defaults(caller)
-            } else {
-                workspace
+            let options = match caller {
+                Some(caller) if model == caller.model => defaults(caller),
+                _ => workspace
                     .projects
                     .get(&project)
                     .and_then(|project| project.default_model_options.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| context.caller.options.clone()),
             };
             Ok((project, model, options, existing))
         })??;
@@ -637,7 +682,7 @@ pub(super) async fn launch_for_task(
         .await
         .map_err(io::Error::other)??;
         context.service.edit(|workspace| {
-            context.active_caller(workspace)?;
+            context.authorize_caller(workspace)?;
             workspace.add_project(project_id.clone(), root, "No project".into(), None)
         })?;
     }
@@ -696,7 +741,7 @@ pub(super) async fn launch_for_task(
         },
         prompt,
         |workspace, created| {
-            context.active_caller(workspace)?;
+            context.authorize_caller(workspace)?;
             if created {
                 let thread = workspace.thread_mut(&id)?;
                 thread.metadata.created_by_agent = true;
@@ -706,7 +751,19 @@ pub(super) async fn launch_for_task(
                     task.child_thread.clone_from(&id);
                     thread.metadata.parent_thread = Some(task.parent_thread.clone());
                     thread.metadata.delegated_task = Some(task.id);
+                    let parent_id = task.parent_thread.clone();
+                    let parent_run_id = task.parent_run;
+                    let task_id = task.id;
                     workspace.delegated_tasks.insert(task.id, task);
+                    if let Ok(parent) = workspace.thread_mut(&parent_id)
+                        && let Some(run) = parent
+                            .runs
+                            .iter_mut()
+                            .rev()
+                            .find(|run| run.id == parent_run_id)
+                    {
+                        run.record_subagent(task_id);
+                    }
                 }
             }
             Ok(())
@@ -732,7 +789,7 @@ pub(super) fn scratch_project_id(context: &Context<'_>) -> String {
 
 fn launch_result(context: &Context<'_>, thread: &Thread, id: &str) -> Value {
     let run = thread.runs.iter().find(|run| run.message_id == id);
-    json!({"threadId":id,"projectId":thread.project_id,"link":context.link(id),
+    json!({"threadId":id,"projectId":thread.project_id,"link":context.link(id, &thread.title),
               "modelSelection":ice_code_mcp::delegation::model_config(&context.service.catalog.borrow(), &thread.model, &defaults(thread)),
               "runId":run.map(|run| run.id),"status":run.map(run_status)})
 }
@@ -744,9 +801,11 @@ async fn send(context: &Context<'_>, input: Send) -> Result<Value> {
     }
     let id = command_id(context, "send", input.client_request_id.as_deref())?;
     let target = input.thread_id;
-    let options = context
-        .service
-        .read(|workspace| context.write_thread(workspace, &target).map(defaults))??;
+    let (options, target_title) = context.service.read(|workspace| {
+        context
+            .write_thread(workspace, &target)
+            .map(|thread| (defaults(thread), thread.title.clone()))
+    })??;
     let result = context
         .service
         .deliver(
@@ -765,7 +824,7 @@ async fn send(context: &Context<'_>, input: Send) -> Result<Value> {
         )
         .await?;
     Ok(
-        json!({"threadId":target,"link":context.link(&target),"messageId":id,
+        json!({"threadId":target,"link":context.link(&target, &target_title),"messageId":id,
         "runId":result.run_id,"status":result.status,"delivery":result.delivery}),
     )
 }
@@ -778,7 +837,7 @@ async fn wait(context: &Context<'_>, input: Wait) -> Result<Value> {
     let mut timed_out = false;
     loop {
         let (mut data, pending) = context.service.read(|workspace| -> io::Result<_> {
-            context.active_caller(workspace)?;
+            context.authorize_caller(workspace)?;
             let thread = tools::thread(workspace, &input.thread_id)?;
             if selected.is_none() {
                 selected = thread

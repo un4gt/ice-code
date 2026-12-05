@@ -219,6 +219,7 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
             web::post().to(crate::mcp::attachments::upload_from_client),
         )
         .route("/api/auth/browser-session", web::post().to(auth::exchange))
+        .route("/api/auth/logout", web::post().to(auth::logout))
         .route(
             "/api/orchestration/threads/{thread}/visualizations/{reply}",
             web::get().to(rpc::visualization_document),

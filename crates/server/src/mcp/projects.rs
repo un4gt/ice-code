@@ -231,8 +231,15 @@ fn scripts(input: Vec<Script>) -> Result<Vec<Value>> {
 
 fn caller_directory(context: &Context<'_>) -> Result<PathBuf> {
     Ok(context.service.read(|workspace| -> io::Result<_> {
-        let caller = context.active_caller(workspace)?;
-        Ok(project(workspace, &caller.project_id)?.root.clone())
+        if let Some(caller) = context.optional_caller(workspace)? {
+            return Ok(project(workspace, &caller.project_id)?.root.clone());
+        }
+        Ok(workspace
+            .projects
+            .values()
+            .next()
+            .map(|p| p.root.clone())
+            .unwrap_or_else(|| context.service.userdata().to_path_buf()))
     })??)
 }
 
@@ -304,7 +311,7 @@ async fn create(context: &Context<'_>, input: Create) -> Result<Value> {
     .await
     .map_err(io::Error::other)??;
     let (result, _) = context.service.edit(|workspace| {
-        context.active_caller(workspace)?;
+        context.authorize_caller(workspace)?;
         let id = Uuid::new_v4().to_string();
         check_tracked_folders(&root, &folders)?;
         workspace.add_project(id.clone(), root, title, None)?;
@@ -399,7 +406,7 @@ async fn update(context: &Context<'_>, input: Update, arguments: Value) -> Resul
         None
     };
     let (updated, _) = context.service.edit(|workspace| {
-        context.active_caller(workspace)?;
+        context.authorize_caller(workspace)?;
         if let Some((root, _)) = &root
             && workspace
                 .projects
@@ -494,7 +501,7 @@ async fn delete(context: &Context<'_>, input: Delete) -> Result<Value> {
         }
     }
     let (deleted, _) = context.service.edit(|workspace| {
-        context.active_caller(workspace)?;
+        context.authorize_caller(workspace)?;
         let mut deleted = projection(project(workspace, &input.project_id)?);
         let threads: Vec<_> = workspace
             .threads

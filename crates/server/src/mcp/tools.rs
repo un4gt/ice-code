@@ -6,15 +6,30 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    Caller, attachments, environment, forge, issues, orchestrator, projects, pull_requests,
+    Caller, attachments, environment, forge, issues, orchestrator, peer, projects, pull_requests,
     scheduled, secrets, theme, threads, worktrees,
 };
 use crate::orchestration::Orchestration;
 
-pub(super) const INSTRUCTIONS: &str = "Use Ice Code tools for registered projects and threads. \
-    Read a thread with ice_thread_read before reporting its contents. Reuse clientRequestId when \
-    retrying a mutation. Use the link returned by a tool when referring to a thread. \
-    A delegated child receives only the task and the role you pass it. When a tool returns next, follow its guidance.";
+pub(super) const INSTRUCTIONS: &str = "\
+## Ice Code orchestration
+
+Ordinary coding tasks need no Ice Code tools.
+
+- Use `delegate_task` for subagents when delegating to another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), background work, or when asked for `delegate_task` by name. Call `orchestrator_capabilities` once per thread before the first `delegate_task`, and again only after an error or a user-named provider change. Settings go in `target.options`. If a provider or model is unavailable, say so; never switch unasked or fall back to CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task`, never an `ice_thread_send`. Follow a running delegate's `next`; do not poll `task_status` in a loop. Stop a delegate run you replace or no longer need with `task_cancel`, never `ice_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `ice_thread_launch` and `create_threads` make new top-level threads only when the user asks for a new thread; \"subagent\", \"delegate\", and \"parallel\" never mean one. Given a thread id, call `ice_thread_read` before answering about it. Asked to settle or organize a thread, call `ice_thread_organize`.
+- Another machine: `ice_environment_links` lists linked environments. Pass its `environmentId` and that machine's `threadId` to Ice Code tools. Continuing this thread there uses `ice_thread_handoff`, not a delegate. Unlinked machine: call `ice_environment_link` with a `hint` from the user's words.
+- In your reply, mention a thread by the `link` returned by a tool verbatim, never a plain title or bare id. Reuse `clientRequestId` when retrying a mutation.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret` instead of asking in chat. Asked only to schedule: call `schedule_task` without running its prompt. Adding or changing an MCP server for Ice Code's agents: call `ice_mcp_server_update`.
+- Ice Code tools may load late via `tool_search`. Try the name once before calling it absent.
+
+### Visuals and preview
+
+- For data trends, comparisons, or visuals the user asks to see inline, pass HTML to `html_preview` then `html_render`. Never start a server for it.
+- Never use `preview_*` unasked to verify your own edits; use them when the current request asks for browser work or names a page or tab.";
 
 pub(super) use ice_code_mcp::{Error, Result};
 
@@ -25,6 +40,23 @@ pub(super) struct Context<'a> {
 }
 
 impl Context<'_> {
+    pub(super) fn authorize_caller(&self, workspace: &Workspace) -> io::Result<()> {
+        if self.caller.is_peer() {
+            return Ok(());
+        }
+        self.active_caller(workspace).map(|_| ())
+    }
+
+    pub(super) fn optional_caller<'a>(
+        &self,
+        workspace: &'a Workspace,
+    ) -> io::Result<Option<&'a Thread>> {
+        if self.caller.is_peer() {
+            return Ok(None);
+        }
+        self.active_caller(workspace).map(Some)
+    }
+
     pub(super) fn active_caller<'a>(&self, workspace: &'a Workspace) -> io::Result<&'a Thread> {
         let thread = workspace
             .threads
@@ -49,8 +81,8 @@ impl Context<'_> {
         input.unwrap_or(&self.caller.thread_id)
     }
 
-    pub(super) fn link(&self, id: &str) -> String {
-        self.service.environment().thread_reference(id)
+    pub(super) fn link(&self, id: &str, title: &str) -> String {
+        self.service.environment().thread_markdown_link(id, title)
     }
 
     pub(super) fn write_thread<'a>(
@@ -58,9 +90,15 @@ impl Context<'_> {
         workspace: &'a Workspace,
         id: &str,
     ) -> io::Result<&'a Thread> {
-        self.active_caller(workspace)?;
+        self.authorize_caller(workspace)?;
+        if self.caller.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "This linked environment has read-only access.",
+            ));
+        }
         let target = thread(workspace, id)?;
-        if id != self.caller.thread_id {
+        if self.caller.is_peer() || id != self.caller.thread_id {
             let options = threads::defaults(target);
             let caller = &self.caller.options;
             let runtime = |options: &TurnOptions| {
@@ -92,8 +130,14 @@ impl Context<'_> {
     }
 
     pub(super) fn can_write_environment(&self) -> io::Result<()> {
-        if self.caller.options.permissions != Some(PermissionMode::FullAccess)
+        if self.caller.read_only
+            || self.caller.options.permissions != Some(PermissionMode::FullAccess)
             || self.caller.options.interaction_mode != InteractionMode::Default
+            || self
+                .caller
+                .peer_scopes
+                .as_ref()
+                .is_some_and(|scopes| !scopes.iter().any(|scope| scope == "environment:maintain"))
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -102,6 +146,37 @@ impl Context<'_> {
         }
         Ok(())
     }
+}
+
+pub(super) fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "orchestrator_capabilities"
+            | "task_status"
+            | "ice_environment_read"
+            | "ice_theme_read"
+            | "ice_mcp_servers_read"
+            | "ice_project_list"
+            | "ice_project_read"
+            | "ice_thread_list"
+            | "ice_thread_search"
+            | "ice_thread_read"
+            | "ice_thread_wait"
+            | "ice_worktree_status"
+            | "ice_worktree_list"
+            | "list_scheduled_tasks"
+            | "list_issues"
+            | "read_issue"
+            | "list_thread_issues"
+            | "list_thread_pull_requests"
+            | "pull_request_read"
+            | "pull_request_list"
+            | "read_pull_request_guide"
+            | "ci_logs"
+            | "preview_snapshot"
+            | "preview_status"
+            | "ice_preview_list"
+    )
 }
 
 pub(super) use ice_code_mcp::delegation::runtime_rank;
@@ -162,18 +237,33 @@ pub(super) async fn available(
         caller,
         origin: "",
     };
-    let Ok(Ok(child)) = service.read(|workspace| {
-        context
-            .active_caller(workspace)
-            .map(|t| t.metadata.delegated_task.is_some())
-    }) else {
-        return Vec::new();
+    let child = if caller.is_peer() {
+        false
+    } else {
+        let Ok(Ok(child)) = service.read(|workspace| {
+            context
+                .active_caller(workspace)
+                .map(|t| t.metadata.delegated_task.is_some())
+        }) else {
+            return Vec::new();
+        };
+        child
     };
     let forge = forge::project(&context, None, None)
         .await
         .is_ok_and(|scope| !scope.repos.is_empty());
     ice_code_mcp::tools()
         .filter(|tool| tool.name != "t3_workflow")
+        .filter(|tool| {
+            !caller.is_peer()
+                || !matches!(
+                    tool.name.as_ref(),
+                    "t3_environment_links"
+                        | "t3_environment_link"
+                        | "t3_environment_unlink"
+                        | "t3_thread_handoff"
+                )
+        })
         .filter(|tool| !child || !hidden_from_child(&tool.name))
         .filter(|tool| forge || !pull_requests::forge_only(&tool.name))
         .collect()
@@ -190,7 +280,7 @@ pub(super) async fn search(
         caller,
         origin: "",
     };
-    service.read(|workspace| context.active_caller(workspace).map(|_| ()))??;
+    service.read(|workspace| context.authorize_caller(workspace))??;
     ice_code_mcp::validate_arguments("tool_search", &arguments)
         .map_err(|error| Error::invalid(error.message.to_string()))?;
     let input: Search = decode(arguments)?;
@@ -224,6 +314,50 @@ fn send_to_user(context: &Context<'_>, input: UserMessage) -> Result<Value> {
     Ok(json!({"sentMessage":input.message,"message":"Shown to the user. Don't repeat it."}))
 }
 
+fn remote_environment_target(name: &str, arguments: &Value, local_id: Uuid) -> Option<String> {
+    let peer_env_param = matches!(
+        name,
+        "ice_environment_link"
+            | "ice_environment_unlink"
+            | "ice_thread_handoff"
+            | "ice_thread_import"
+    );
+    if peer_env_param {
+        return None;
+    }
+    let env_id = arguments
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if name != "delegate_task" {
+                return None;
+            }
+            match arguments.get("target")? {
+                Value::Object(map) => map
+                    .get("environmentId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+                Value::String(raw) => serde_json::from_str::<Value>(raw)
+                    .ok()?
+                    .get("environmentId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+                _ => None,
+            }
+        })?;
+    if Uuid::parse_str(&env_id).ok() == Some(local_id) {
+        return None;
+    }
+    Some(env_id)
+}
+
 pub(super) async fn call(
     service: &Arc<Orchestration>,
     caller: &Caller,
@@ -236,11 +370,15 @@ pub(super) async fn call(
         caller,
         origin,
     };
-    let child = service.read(|workspace| {
-        context
-            .active_caller(workspace)
-            .map(|t| t.metadata.delegated_task.is_some())
-    })??;
+    let child = if caller.is_peer() {
+        false
+    } else {
+        service.read(|workspace| {
+            context
+                .active_caller(workspace)
+                .map(|t| t.metadata.delegated_task.is_some())
+        })??
+    };
     if child && hidden_from_child(name) {
         return Err(Error::denied(
             "Watch pull requests from a top-level thread.",
@@ -253,19 +391,34 @@ pub(super) async fn call(
             "Workflows require an authenticated client outside a thread",
         ));
     }
+    if caller.is_peer() {
+        if matches!(
+            name,
+            "ice_environment_links"
+                | "ice_environment_link"
+                | "ice_environment_unlink"
+                | "ice_thread_handoff"
+        ) {
+            return Err(Error::denied(
+                "Work from a linked environment cannot use this environment's links.",
+            ));
+        }
+        if caller.read_only && !is_read_only_tool(name) {
+            return Err(Error::denied(
+                "This linked environment has read-only access.",
+            ));
+        }
+    }
     let reference = ice_code_mcp::reference_name(name);
     ice_code_mcp::validate_arguments(&reference, &arguments)
         .map_err(|error| Error::invalid(error.message.to_string()))?;
-    if let Some(environment) = arguments
-        .get("environmentId")
-        .filter(|value| !value.is_null())
-    {
-        let id = environment
-            .as_str()
-            .and_then(|value| Uuid::parse_str(value).ok());
-        if id != Some(service.environment().id) {
-            return Err(Error::denied("The requested environment is not linked."));
+    if let Some(env_id) = remote_environment_target(name, &arguments, service.environment().id) {
+        if caller.is_peer() {
+            return Err(Error::denied(
+                "Work from a linked environment cannot use this environment's links.",
+            ));
         }
+        return peer::forward_call(&context, &env_id, name, arguments).await;
     }
     match name {
         "ice_background_wait" | "ice_workflow_stop" => {
@@ -332,6 +485,10 @@ pub(super) async fn call(
         {
             super::preview::call(&context, name, arguments).await
         }
+        "ice_environment_links"
+        | "ice_environment_link"
+        | "ice_environment_unlink"
+        | "ice_thread_handoff" => peer::call(&context, name, arguments).await,
         "ice_environment_read" | "ice_environment_preferences_update" => {
             environment::call(&context, name, arguments)
         }

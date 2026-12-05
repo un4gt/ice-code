@@ -89,10 +89,11 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
         "ice_attachment_prepare_upload" => prepare(context, tools::decode(arguments)?),
         "ice_attachment_discard" => {
             let input: Discard = tools::decode(arguments)?;
+            let expected = caller_owner(context);
             let mut entries = context.service.uploads.lock()?;
             if entries
                 .get(&input.attachment_id)
-                .is_none_or(|entry| entry.owner != Owner::Thread(context.caller.thread_id.clone()))
+                .is_none_or(|entry| entry.owner != expected)
             {
                 return Err(Error::invalid(
                     "Only the caller that prepared a pending upload can discard it.",
@@ -114,10 +115,61 @@ impl Uploads {
     }
 }
 
+pub(super) struct PendingBundle {
+    pub(super) path: std::path::PathBuf,
+    _staged: StagedAttachments,
+}
+
+fn caller_owner(context: &Context<'_>) -> Owner {
+    match &context.caller.client_id {
+        Some(client_id) => Owner::Client(client_id.clone()),
+        None => Owner::Thread(context.caller.thread_id.clone()),
+    }
+}
+
+pub(super) fn take_pending_bundle(context: &Context<'_>, id: Uuid) -> Result<PendingBundle> {
+    let expected_owner = caller_owner(context);
+    let mut entries = context.service.uploads.lock()?;
+    entries.retain(|_, entry| entry.created.elapsed() < UPLOAD_TTL);
+    {
+        let entry = entries
+            .get(&id)
+            .ok_or_else(|| Error::invalid("The bundle upload was not found. Upload it again."))?;
+        if entry.owner != expected_owner {
+            return Err(Error::invalid(
+                "Only the caller that prepared a pending upload can import it.",
+            ));
+        }
+        if entry.data.is_none() {
+            return Err(Error::invalid(
+                "The bundle upload has not finished uploading.",
+            ));
+        }
+    }
+    let Some(entry) = entries.remove(&id) else {
+        return Err(Error::invalid(
+            "The bundle upload was not found. Upload it again.",
+        ));
+    };
+    let Some(staged) = entry.data else {
+        return Err(Error::invalid(
+            "The bundle upload has not finished uploading.",
+        ));
+    };
+    let root = context.service.attachment_root();
+    let Some(path) = crate::local::attachments::original(&root, &entry.attachment) else {
+        return Err(Error::invalid("The bundle upload file is unavailable."));
+    };
+    Ok(PendingBundle {
+        path,
+        _staged: staged,
+    })
+}
+
 fn prepare(context: &Context<'_>, input: Prepare) -> Result<Value> {
     let (id, token) = prepare_upload(
         &context.service.uploads,
-        Owner::Thread(context.caller.thread_id.clone()),
+        caller_owner(context),
         input.upload,
     )?;
     let relative = format!("/api/attachments/upload/{id}.{token}");
@@ -187,7 +239,7 @@ pub(crate) async fn upload_from_client(
     state: web::Data<crate::ServerState>,
     query: web::Query<DesktopUpload>,
 ) -> actix_web::Result<HttpResponse> {
-    let Some(client) = state.auth.session(&request)? else {
+    let Some(client) = state.auth.bearer_or_session(&request)? else {
         return Ok(HttpResponse::Unauthorized().finish());
     };
     if !client.allows("orchestration:operate") {
@@ -392,7 +444,7 @@ pub(super) fn claim<'a>(
 ) -> Result<Claims<'a>> {
     claim_for(
         &context.service.uploads,
-        &Owner::Thread(context.caller.thread_id.clone()),
+        &caller_owner(context),
         target,
         inputs,
     )

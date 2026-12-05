@@ -294,6 +294,18 @@ impl BrowserAuth {
         };
         self.lookup(token).map_err(ErrorInternalServerError)
     }
+    pub(crate) fn bearer_or_session(&self, request: &HttpRequest) -> Result<Option<Client>, Error> {
+        if let Some(token) = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        {
+            return self.lookup(token).map_err(ErrorInternalServerError);
+        }
+        self.session(request)
+    }
     pub(crate) fn lookup(&self, token: Uuid) -> io::Result<Option<Client>> {
         self.lock()?
             .query_row(
@@ -387,6 +399,30 @@ pub(super) async fn exchange(
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .cookie(cookie)
         .json(client.session_body()?))
+}
+
+pub(super) async fn logout(
+    request: HttpRequest,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    let Some(client) = state.auth.bearer_or_session(&request)? else {
+        return Ok(unauthorized("invalid_credential"));
+    };
+    let revoked = state
+        .auth
+        .revoke(Some(&client.id), None, None)
+        .map_err(ErrorInternalServerError)?
+        > 0;
+    let clear_cookie = Cookie::build(state.auth.cookie_name.clone(), "")
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Strict)
+        .max_age(Duration::ZERO)
+        .finish();
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .cookie(clear_cookie)
+        .json(json!({ "revoked": revoked })))
 }
 
 pub(super) fn unauthorized(reason: &str) -> HttpResponse {

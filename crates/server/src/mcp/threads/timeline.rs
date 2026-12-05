@@ -1,6 +1,6 @@
 use std::io;
 
-use ice::orchestration::{Run, Thread, TimelineEntry as Entry};
+use ice::orchestration::{Run, Thread, TimelineEntry as Entry, Workspace};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -44,6 +44,7 @@ impl Item<'_> {
             Entry::Reply(reply) => reply.id.to_string(),
             Entry::Activity(activity) => format!("{}:{}", self.run.id, activity.id),
             Entry::Steer(message) => message.id.clone(),
+            Entry::Subagent(task_id) => format!("{}:subagent:{task_id}", self.run.id),
         }
     }
 }
@@ -113,11 +114,20 @@ pub(super) fn read(context: &Context<'_>, input: Read) -> Result<Value> {
         if let Some(id) = &input.item_id {
             let item = items(thread).find(|item| &item.id() == id)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The item was not found."))?;
-            page.push(project_item(thread, &item, input.text_offset.unwrap_or(0), max_chars));
+            page.push(project_item(
+                workspace,
+                thread,
+                &item,
+                input.text_offset.unwrap_or(0),
+                max_chars,
+            ));
         } else {
-            let visible: Vec<_> = items(thread).filter(|item| {
-                !matches!(input.view, None | Some(View::Messages)) || !matches!(item.entry, Entry::Activity(_))
-            }).collect();
+            let visible: Vec<_> = items(thread)
+                .filter(|item| {
+                    !matches!(input.view, None | Some(View::Messages))
+                        || !matches!(item.entry, Entry::Activity(_) | Entry::Subagent(_))
+                })
+                .collect();
             let lower = input.after_position.map_or(0, |cursor| {
                 visible.partition_point(|item| item.position as i64 <= cursor)
             });
@@ -137,7 +147,7 @@ pub(super) fn read(context: &Context<'_>, input: Read) -> Result<Value> {
                 Box::new(selection.iter().rev())
             };
             for item in ordered {
-                let value = project_item(thread, item, 0, max_chars);
+                let value = project_item(workspace, thread, item, 0, max_chars);
                 let bytes = value.to_string().len();
                 if !page.is_empty() && bytes > budget {
                     break;
@@ -161,7 +171,13 @@ pub(super) fn read(context: &Context<'_>, input: Read) -> Result<Value> {
     })??)
 }
 
-fn project_item(thread: &Thread, item: &Item<'_>, offset: usize, limit: usize) -> Value {
+fn project_item(
+    workspace: &Workspace,
+    thread: &Thread,
+    item: &Item<'_>,
+    offset: usize,
+    limit: usize,
+) -> Value {
     let (kind, text, title, message, updated) = match item.entry {
         Entry::Prompt => (
             "user_message",
@@ -194,6 +210,23 @@ fn project_item(thread: &Thread, item: &Item<'_>, offset: usize, limit: usize) -
                 .as_ref()
                 .unwrap_or(&item.run.requested_at),
         ),
+        Entry::Subagent(task_id) => {
+            let child_title = workspace
+                .delegated_tasks
+                .get(&task_id)
+                .and_then(|task| workspace.threads.get(&task.child_thread))
+                .map(|child| child.title.as_str());
+            (
+                "subagent",
+                None,
+                child_title,
+                None,
+                item.run
+                    .completed_at
+                    .as_ref()
+                    .unwrap_or(&item.run.requested_at),
+            )
+        }
     };
     let sliced = text.map(|text| text_page(text, offset, limit));
     let (author, source) = match item.entry {
@@ -201,7 +234,7 @@ fn project_item(thread: &Thread, item: &Item<'_>, offset: usize, limit: usize) -
         Entry::Prompt => (Some("user"), Some("server")),
         Entry::Steer(_) => (Some("agent"), Some("mcp")),
         Entry::Reply(_) => (Some("agent"), Some("provider")),
-        Entry::Activity(_) => (None, None),
+        Entry::Activity(_) | Entry::Subagent(_) => (None, None),
     };
     json!({"position":item.position,"visibility":if item.inherited {"inherited"} else {"local"},
         "sourceThreadId":if item.inherited {thread.metadata.parent_thread.as_deref().unwrap_or(&thread.id)} else {&thread.id},

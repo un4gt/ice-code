@@ -51,6 +51,29 @@ pub(crate) struct Checkout {
 }
 
 impl Checkout {
+    pub(crate) fn from_created(
+        root: PathBuf,
+        path: PathBuf,
+        resolved_path: PathBuf,
+        branch: Option<String>,
+        created_branch: Option<String>,
+        commit: String,
+        directory: tempfile::TempDir,
+    ) -> Self {
+        Self {
+            path: Some(resolved_path),
+            branch,
+            from_origin: false,
+            created: Some(Created {
+                root,
+                path,
+                branch: created_branch,
+                commit,
+                directory: Some(directory),
+            }),
+        }
+    }
+
     pub(super) fn created_new(&self) -> bool {
         self.created.is_some()
     }
@@ -67,7 +90,7 @@ impl Checkout {
 struct Created {
     root: PathBuf,
     path: PathBuf,
-    branch: String,
+    branch: Option<String>,
     commit: String,
     directory: Option<tempfile::TempDir>,
 }
@@ -79,13 +102,14 @@ impl Drop for Created {
         }
         if let Some(path) = self.path.to_str()
             && git(&self.root, &["worktree", "remove", "--force", "--", path]).is_ok()
+            && let Some(branch) = &self.branch
         {
             let _ = git(
                 &self.root,
                 &[
                     "update-ref",
                     "-d",
-                    &format!("refs/heads/{}", self.branch),
+                    &format!("refs/heads/{branch}"),
                     &self.commit,
                 ],
             );
@@ -181,7 +205,7 @@ pub(crate) fn prepare(
             let created = Created {
                 root: root.to_owned(),
                 path: path.clone(),
-                branch: branch.clone(),
+                branch: Some(branch.clone()),
                 commit,
                 directory: Some(directory),
             };

@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::mcp::worktrees;
 use crate::orchestration::{CODEX_INSTANCE, NewThread, Orchestration, Prompt};
 
+pub use crate::mcp::peer::{HandoffDecision, LinkDecision};
 pub use crate::orchestration::SecretAnswer;
 pub use crate::provider::registry::InstanceEdit;
 pub use crate::provider::registry::{
@@ -171,6 +172,23 @@ impl Session {
         answer: SecretAnswer,
     ) -> io::Result<()> {
         self.0.answer_secret(thread, request, answer)
+    }
+
+    pub async fn resolve_link_request(
+        &self,
+        thread: &str,
+        request_id: &str,
+        decision: LinkDecision,
+    ) -> io::Result<()> {
+        crate::mcp::peer::resolve_link_request(&self.0, thread, request_id, decision).await
+    }
+
+    pub async fn resolve_thread_handoff(
+        &self,
+        thread: &str,
+        decision: HandoffDecision,
+    ) -> io::Result<()> {
+        crate::mcp::peer::resolve_thread_handoff(&self.0, thread, decision).await
     }
 
     /// Open the service in the calling Tokio runtime. A data directory has one owner.
@@ -348,6 +366,10 @@ impl Session {
         self.0.configure_provider(&id, edit).await
     }
 
+    pub async fn remove_instance(&self, id: &str) -> io::Result<()> {
+        self.0.remove_provider(id).await
+    }
+
     pub async fn set_provider_enabled(&self, id: String, enabled: bool) -> io::Result<()> {
         self.0.set_provider_enabled(&id, enabled).await
     }
@@ -385,6 +407,24 @@ impl Session {
                 .find(|m| m.slug() == slug)
                 .ok_or_else(|| io::Error::other("Custom model was removed"))?;
             model.set_display_name(name);
+            Ok(())
+        })?;
+        self.0.publish_provider_settings(provider).await
+    }
+
+    pub async fn update_custom_model(
+        &self,
+        provider: &str,
+        slug: &str,
+        name: &str,
+        capabilities: Option<serde_json::Value>,
+    ) -> io::Result<()> {
+        crate::provider::registry::edit_custom_models(&self.0.config, provider, |models| {
+            let model = models
+                .iter_mut()
+                .find(|m| m.slug() == slug)
+                .ok_or_else(|| io::Error::other("Custom model was removed"))?;
+            model.update(name, capabilities);
             Ok(())
         })?;
         self.0.publish_provider_settings(provider).await
@@ -810,7 +850,7 @@ impl Session {
             .respond_to_approval(thread_id, run, approval, approved)
     }
 
-    pub fn answer_questions(
+    pub async fn answer_questions(
         &self,
         thread: &str,
         request: Uuid,
@@ -818,6 +858,13 @@ impl Session {
     ) -> io::Result<()> {
         self.0
             .answer_questions(thread, request, answers, |_| Ok(()))
+            .await
+            .map(|_| ())
+    }
+
+    pub fn dismiss_question(&self, thread: &str, request: Uuid) -> io::Result<()> {
+        self.0
+            .dismiss_question(thread, request, |_| Ok(()))
             .map(|_| ())
     }
 

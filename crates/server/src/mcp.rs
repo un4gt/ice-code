@@ -23,6 +23,7 @@ mod environment;
 mod forge;
 mod issues;
 mod orchestrator;
+pub(crate) mod peer;
 mod preview;
 pub(crate) mod projects;
 pub(super) mod pull_requests;
@@ -50,6 +51,15 @@ pub(super) struct Caller {
     pub(super) thread_id: String,
     pub(super) run_id: Uuid,
     pub(super) options: TurnOptions,
+    pub(super) client_id: Option<String>,
+    pub(super) peer_scopes: Option<Vec<String>>,
+    pub(super) read_only: bool,
+}
+
+impl Caller {
+    pub(super) fn is_peer(&self) -> bool {
+        self.client_id.is_some()
+    }
 }
 
 struct Endpoint {
@@ -160,6 +170,18 @@ impl Grant {
         format!("{AUTH_SCHEME}{}", self.token)
     }
 
+    pub(super) fn update_caller(&self, caller: Caller) -> io::Result<()> {
+        let mut callers = self
+            .endpoint
+            .callers
+            .lock()
+            .map_err(|_| io::Error::other("MCP caller lock was poisoned"))?;
+        if let Some(entry) = callers.get_mut(&self.token) {
+            entry.caller = caller;
+        }
+        Ok(())
+    }
+
     pub(super) async fn wait_for_initialize(&self) -> bool {
         let mut ready = self.ready.clone();
         tokio::time::timeout(
@@ -227,7 +249,6 @@ async fn post(request: HttpRequest, body: web::Bytes, state: web::Data<Endpoint>
     let mode = Exposure::from_header(
         headers
             .get(DEFERRED_HEADER)
-            .or_else(|| headers.get("t3-tool-exposure"))
             .and_then(|value| value.to_str().ok()),
     );
     let deferred = mode != Exposure::Direct;
