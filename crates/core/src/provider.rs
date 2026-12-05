@@ -74,9 +74,10 @@ impl ModelConfig {
         };
         for option in &self.options {
             match (option.id.as_str(), &option.value) {
-                ("reasoningEffort" | "effort" | "thinking", Value::String(effort)) => {
-                    result.reasoning_effort = Some(effort.clone())
-                }
+                (
+                    "reasoningEffort" | "effort" | "thinking" | "variant" | "reasoning",
+                    Value::String(effort),
+                ) => result.reasoning_effort = Some(effort.clone()),
                 ("serviceTier", Value::String(tier))
                     if matches!(tier.as_str(), "fast" | "priority" | "default") =>
                 {
@@ -566,6 +567,56 @@ fn set_member<T: PartialEq>(items: &mut Vec<T>, value: T, present: bool) {
     }
 }
 
+pub fn is_builtin_instance_id(id: &str) -> bool {
+    matches!(id, "codex" | "claude" | "opencode" | "pi" | "antigravity")
+}
+
+pub fn apply_option_descriptors(capabilities: &Value, model: &mut ProviderModel) {
+    let Some(descriptors) = capabilities
+        .get("optionDescriptors")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let effort = descriptors.iter().find(|item| {
+        item["type"] == "select"
+            && matches!(
+                item["id"].as_str(),
+                Some("reasoningEffort" | "effort" | "thinking" | "variant" | "reasoning")
+            )
+    });
+    if let Some(effort) = effort {
+        let choices = effort["options"].as_array();
+        model.reasoning_efforts = choices
+            .into_iter()
+            .flatten()
+            .filter_map(|option| option["id"].as_str().map(str::to_owned))
+            .collect();
+        model.default_reasoning_effort = effort["currentValue"]
+            .as_str()
+            .or_else(|| choices?.iter().find(|option| option["isDefault"] == true)?["id"].as_str())
+            .map(str::to_owned);
+    }
+    let tier = descriptors
+        .iter()
+        .find(|item| item["id"] == "serviceTier" && item["type"] == "select");
+    let fast_service_tier = tier.and_then(|tier| {
+        let choices = tier["options"].as_array()?;
+        let default = tier["currentValue"]
+            .as_str()
+            .or_else(|| choices.iter().find(|choice| choice["isDefault"] == true)?["id"].as_str());
+        crate::orchestration::FastServiceTier::from_catalog(
+            choices.iter().filter_map(|choice| choice["id"].as_str()),
+            default,
+        )
+    });
+    let has_fast_mode = descriptors
+        .iter()
+        .any(|item| item["id"] == "fastMode" && item["type"] == "boolean");
+    model.supports_fast = fast_service_tier.is_some() || has_fast_mode;
+    model.fast_service_tier = fast_service_tier;
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CustomModel {
@@ -579,16 +630,21 @@ pub enum CustomModel {
 
 impl CustomModel {
     pub fn set_display_name(&mut self, name: &str) {
+        let capabilities = self.capabilities().cloned();
+        self.update(name, capabilities);
+    }
+
+    pub fn update(&mut self, name: &str, capabilities: Option<serde_json::Value>) {
         let name = (!name.trim().is_empty()).then(|| name.trim().to_owned());
-        match self {
-            Self::Slug(slug) => {
-                *self = Self::Named {
-                    slug: slug.clone(),
-                    name,
-                    capabilities: None,
-                }
-            }
-            Self::Named { name: stored, .. } => *stored = name,
+        let slug = self.slug().to_owned();
+        if name.is_none() && capabilities.is_none() {
+            *self = Self::Slug(slug);
+        } else {
+            *self = Self::Named {
+                slug,
+                name,
+                capabilities,
+            };
         }
     }
 
@@ -605,6 +661,29 @@ impl CustomModel {
             } => name,
             _ => self.slug(),
         }
+    }
+
+    pub fn capabilities(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::Named { capabilities, .. } => capabilities.as_ref(),
+            Self::Slug(_) => None,
+        }
+    }
+
+    pub fn to_provider_model(&self) -> ProviderModel {
+        let mut model = ProviderModel {
+            slug: self.slug().to_owned(),
+            name: self.name().to_owned(),
+            is_default: false,
+            reasoning_efforts: Vec::new(),
+            default_reasoning_effort: None,
+            supports_fast: false,
+            fast_service_tier: None,
+        };
+        if let Some(capabilities) = self.capabilities() {
+            apply_option_descriptors(capabilities, &mut model);
+        }
+        model
     }
 }
 
@@ -635,4 +714,70 @@ pub enum AuthStatus {
     Unknown,
     Authenticated,
     Unauthenticated,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_model_capabilities_populate_provider_model_options() {
+        let mut custom = CustomModel::Slug("deepseek-r1".into());
+        custom.update(
+            "DeepSeek R1",
+            Some(json!({
+                "optionDescriptors": [
+                    {
+                        "id": "effort",
+                        "label": "Reasoning",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [
+                            {"id": "low", "label": "Low"},
+                            {"id": "high", "label": "High", "isDefault": true}
+                        ]
+                    },
+                    {
+                        "id": "fastMode",
+                        "label": "Fast Mode",
+                        "type": "boolean"
+                    }
+                ]
+            })),
+        );
+        let model = custom.to_provider_model();
+        assert_eq!(model.slug, "deepseek-r1");
+        assert_eq!(model.name, "DeepSeek R1");
+        assert_eq!(model.reasoning_efforts, vec!["low", "high"]);
+        assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+        assert!(model.supports_fast);
+        assert!(model.fast_service_tier.is_none());
+    }
+
+    #[test]
+    fn custom_model_service_tier_sets_fast_service_tier() {
+        let custom = CustomModel::Named {
+            slug: "gpt-custom".into(),
+            name: None,
+            capabilities: Some(json!({
+                "optionDescriptors": [
+                    {
+                        "id": "serviceTier",
+                        "label": "Speed",
+                        "type": "select",
+                        "options": [
+                            {"id": "default", "label": "Standard"},
+                            {"id": "fast", "label": "Fast", "isDefault": true}
+                        ]
+                    }
+                ]
+            })),
+        };
+        let model = custom.to_provider_model();
+        assert_eq!(model.name, "gpt-custom");
+        assert!(model.supports_fast);
+        let tier = model.fast_service_tier.expect("fast service tier");
+        assert_eq!(tier.id, "fast");
+        assert!(tier.is_default);
+    }
 }

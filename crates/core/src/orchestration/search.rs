@@ -37,7 +37,7 @@ pub fn message_matches<'a>(
                             .iter()
                             .find(|s| s.id == *id)
                             .map(|s| (id.clone(), "You", s.text.as_str())),
-                        RunItem::Activity(_) => None,
+                        RunItem::Activity(_) | RunItem::Subagent(_) => None,
                     }
                 }));
             }

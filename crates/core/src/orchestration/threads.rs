@@ -42,6 +42,39 @@ pub struct ThreadMetadata {
     pub last_title_regeneration: Option<LastTitleRegeneration>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub title_commands: BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<ThreadHandoffState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<ThreadImportSource>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHandoffState {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_prompt: Option<String>,
+    pub proposed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadImportSource {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub handoff_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -187,6 +220,10 @@ impl Workspace {
 }
 
 impl Thread {
+    pub fn is_subagent(&self) -> bool {
+        self.metadata.delegated_task.is_some()
+    }
+
     pub fn section(&self, now: OffsetDateTime, auto_settle: bool) -> ThreadSection {
         if self.metadata.archived_at.is_some() {
             ThreadSection::Archived

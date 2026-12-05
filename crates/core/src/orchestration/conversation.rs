@@ -95,6 +95,49 @@ pub enum RunItem {
     Reply(Uuid),
     Activity(String),
     Steer(String),
+    Subagent(Uuid),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    Commentary,
+    FinalAnswer,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkRequestStatus {
+    Pending,
+    Linked,
+    Declined,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LinkRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_access: Option<String>,
+    pub status: LinkRequestStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -144,6 +187,16 @@ impl super::Run {
     pub fn pending_runtime_request(&self) -> Option<serde_json::Value> {
         use serde_json::json;
         if !self.status.is_active() {
+            if self.status == super::RunStatus::Completed
+                && let Some(request) = self.questions.iter().find(|q| q.message_response)
+            {
+                return Some(json!({
+                    "id": request.id,
+                    "kind": "user_input",
+                    "createdAt": request.created_at,
+                    "blocking": false,
+                }));
+            }
             return None;
         }
         if let Some(request) = self.approvals.first() {
@@ -155,9 +208,12 @@ impl super::Run {
             return Some(json!({"id":request.id,"kind":kind,"createdAt":request.created_at}));
         }
         if let Some(request) = self.questions.first() {
-            return Some(
-                json!({"id":request.id,"kind":"user_input","createdAt":request.created_at}),
-            );
+            let mut value =
+                json!({"id":request.id,"kind":"user_input","createdAt":request.created_at});
+            if request.message_response {
+                value["blocking"] = json!(false);
+            }
+            return Some(value);
         }
         self.secret_requests
             .iter()

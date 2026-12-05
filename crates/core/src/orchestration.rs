@@ -15,15 +15,16 @@ mod subagents;
 mod threads;
 
 pub use conversation::{
-    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, RunItem, SecretDelivery,
-    SecretField, SecretRequest, SecretStatus,
+    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, LinkRequest,
+    LinkRequestStatus, MessagePhase, RunItem, SecretDelivery, SecretField, SecretRequest,
+    SecretStatus,
 };
 pub use scheduled::{Schedule, ScheduledRunStatus, ScheduledTask, ScheduledTaskSettings};
 pub use side_chat::SideChat;
 pub use subagents::{Subagent, SubagentStatus, record_subagents};
 pub use threads::{
-    LastTitleRegeneration, ThreadMetadata, ThreadMutation, ThreadSection, TitleOutcome,
-    TitleRegeneration,
+    LastTitleRegeneration, ThreadHandoffState, ThreadImportSource, ThreadMetadata, ThreadMutation,
+    ThreadSection, TitleOutcome, TitleRegeneration,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -161,6 +162,8 @@ pub struct PendingQuestion {
     pub id: Uuid,
     pub created_at: String,
     pub questions: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_response: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -234,6 +237,8 @@ pub struct Run {
     pub questions: Vec<PendingQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_requests: Vec<SecretRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_requests: Vec<LinkRequest>,
     pub message_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_turn_id: Option<String>,
@@ -331,6 +336,8 @@ pub struct AssistantMessage {
     pub id: Uuid,
     pub native_item_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<MessagePhase>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -609,6 +616,7 @@ pub enum TimelineEntry<'a> {
     Reply(&'a AssistantMessage),
     Activity(&'a Activity),
     Steer(&'a SteeredMessage),
+    Subagent(Uuid),
 }
 
 impl Run {
@@ -633,6 +641,7 @@ impl Run {
                     RunItem::Steer(id) => {
                         steers.get(id.as_str()).copied().map(TimelineEntry::Steer)
                     }
+                    RunItem::Subagent(task_id) => Some(TimelineEntry::Subagent(*task_id)),
                 }
             }));
         }
@@ -653,6 +662,7 @@ impl Run {
             approvals: Vec::new(),
             questions: Vec::new(),
             secret_requests: Vec::new(),
+            link_requests: Vec::new(),
             message_id,
             provider_turn_id: None,
             provider_thread_id: None,
@@ -690,6 +700,16 @@ impl Run {
         self.started_at = Some(timestamp());
     }
 
+    pub fn record_subagent(&mut self, task_id: Uuid) {
+        if !self
+            .items
+            .iter()
+            .any(|item| matches!(item, RunItem::Subagent(existing) if *existing == task_id))
+        {
+            self.items.push(RunItem::Subagent(task_id));
+        }
+    }
+
     pub fn update_reply(&mut self, item_id: String, text: &str, replace: bool) {
         let now = timestamp();
         let message = match self
@@ -705,6 +725,7 @@ impl Run {
                     id,
                     native_item_id: item_id,
                     text: String::new(),
+                    phase: None,
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 });
@@ -716,6 +737,31 @@ impl Run {
         }
         message.text.push_str(text);
         message.updated_at = now;
+    }
+
+    pub fn set_reply_phase(&mut self, item_id: &str, phase: MessagePhase) {
+        if let Some(message) = self
+            .replies
+            .iter_mut()
+            .find(|message| message.native_item_id == item_id)
+        {
+            message.phase = Some(phase);
+        }
+    }
+
+    pub fn remove_reply(&mut self, native_item_id: &str) {
+        let mut removed = Vec::new();
+        self.replies.retain(|reply| {
+            let keep = reply.native_item_id != native_item_id;
+            if !keep {
+                removed.push(reply.id);
+            }
+            keep
+        });
+        if !removed.is_empty() {
+            self.items
+                .retain(|item| !matches!(item, RunItem::Reply(id) if removed.contains(id)));
+        }
     }
 
     pub fn record_activity(&mut self, mut activity: Activity) {
@@ -764,10 +810,21 @@ impl Run {
         self.error = error;
         self.completed_at = Some(timestamp());
         self.approvals.clear();
-        self.questions.clear();
+        if status == RunStatus::Completed {
+            self.questions.retain(|question| question.message_response);
+        } else {
+            self.questions.clear();
+        }
         for request in &mut self.secret_requests {
             if request.status == SecretStatus::Pending {
                 request.status = SecretStatus::Cancelled;
+            }
+        }
+        if status != RunStatus::Completed {
+            for request in &mut self.link_requests {
+                if request.status == LinkRequestStatus::Pending {
+                    request.status = LinkRequestStatus::Cancelled;
+                }
             }
         }
     }

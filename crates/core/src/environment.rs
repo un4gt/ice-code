@@ -1,6 +1,6 @@
 //! Stable identities for environments that host threads.
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
@@ -32,6 +32,40 @@ impl EnvironmentIdentity {
         let thread_id = utf8_percent_encode(thread_id, encode_set);
         format!("ice-thread://v1/{}/{thread_id}", self.id)
     }
+
+    pub fn thread_markdown_link(&self, thread_id: &str, title: &str) -> String {
+        let clean = title
+            .replace(['\r', '\n'], " ")
+            .replace('[', "\\[")
+            .replace(']', "\\]");
+        let label = clean.trim();
+        let label = if label.is_empty() { thread_id } else { label };
+        format!("[{label}]({})", self.thread_reference(thread_id))
+    }
+}
+
+/// Parse an `ice-thread://v1/<env>/<thread>` or `t3-thread://v2/<env>/<thread>` URI
+/// into `(environment_id, decoded_thread_id)`.
+pub fn parse_thread_reference(uri: &str) -> Option<(Option<String>, String)> {
+    let rest = uri
+        .trim()
+        .strip_prefix("ice-thread://")
+        .or_else(|| uri.trim().strip_prefix("t3-thread://"))?;
+    let mut parts = rest.splitn(3, '/');
+    let version = parts.next()?;
+    if !matches!(version, "v1" | "v2") {
+        return None;
+    }
+    let env_or_thread = parts.next()?;
+    let (env, raw_thread) = match parts.next() {
+        Some(thread) => (
+            (!env_or_thread.is_empty()).then(|| env_or_thread.to_owned()),
+            thread,
+        ),
+        None => (None, env_or_thread),
+    };
+    let decoded = percent_decode_str(raw_thread).decode_utf8().ok()?;
+    (!decoded.is_empty()).then(|| (env, decoded.into_owned()))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -133,7 +167,7 @@ pub enum WritingStyleMode {
     Custom,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ThemePreferences {
     pub default_theme: String,
@@ -143,14 +177,29 @@ pub struct ThemePreferences {
     pub published: BTreeMap<String, ThemeFile>,
 }
 
+pub const DEFAULT_THEME_ID: &str = "ice-code";
+pub const LEGACY_DEFAULT_THEME_ID: &str = "t3-code";
+
 pub const BUILT_IN_THEMES: &[(&str, &str)] = &[
-    ("t3-code", "T3 Code"),
+    (DEFAULT_THEME_ID, "Ice Code"),
     ("t3-chat", "T3 Chat"),
     ("grove", "Grove"),
     ("ocean", "Ocean"),
     ("ember", "Ember"),
     ("iris", "Iris"),
 ];
+
+pub fn normalize_theme_id(id: &str) -> &str {
+    if id.is_empty() || id == LEGACY_DEFAULT_THEME_ID {
+        DEFAULT_THEME_ID
+    } else {
+        id
+    }
+}
+
+pub fn is_built_in_theme(id: &str) -> bool {
+    id == LEGACY_DEFAULT_THEME_ID || BUILT_IN_THEMES.iter().any(|(built_in, _)| *built_in == id)
+}
 
 impl ThemePreferences {
     pub fn selected_appearance(&self) -> Option<Appearance> {
@@ -177,7 +226,7 @@ pub enum Appearance {
     System,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ThemeFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u8>,
