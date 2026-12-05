@@ -21,9 +21,18 @@ pub(super) struct Initialize {
 pub(super) struct Capabilities {
     #[serde(default)]
     pub(super) prompt_capabilities: Value,
+    #[serde(default)]
+    pub(super) mcp_capabilities: McpCapabilities,
     auth: Option<serde_json::Value>,
     load_session: Option<bool>,
     session_capabilities: Option<SessionCapabilities>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct McpCapabilities {
+    #[serde(default)]
+    pub(super) http: bool,
 }
 
 #[derive(Deserialize)]

@@ -6,7 +6,9 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use ice::orchestration::{Activity, ApprovalPrompt, Subagent, TokenUsage, TurnOptions};
+use ice::orchestration::{
+    Activity, ApprovalPrompt, MessagePhase, Subagent, TokenUsage, TurnOptions,
+};
 use serde::{Deserialize, Serialize};
 
 pub mod command;
@@ -124,6 +126,11 @@ pub enum ProviderEvent {
         item_id: String,
         text: String,
     },
+    TextPhase {
+        turn: Turn,
+        item_id: String,
+        phase: MessagePhase,
+    },
     Activity {
         turn: Turn,
         item: Activity,
@@ -163,6 +170,11 @@ pub enum ProviderEvent {
         id: RequestId,
         questions: Vec<serde_json::Value>,
     },
+    AsyncQuestions {
+        turn: Turn,
+        item_id: String,
+        questions: Vec<serde_json::Value>,
+    },
     TurnFinished {
         turn: Turn,
         status: TurnStatus,
@@ -174,6 +186,7 @@ impl ProviderEvent {
         match self {
             Self::TextDelta { turn, .. }
             | Self::TextCompleted { turn, .. }
+            | Self::TextPhase { turn, .. }
             | Self::Activity { turn, .. }
             | Self::ActivityDelta { turn, .. } => Some(turn),
             _ => None,
@@ -184,6 +197,7 @@ impl ProviderEvent {
         match self {
             Self::TextDelta { item_id, delta, .. } => run.update_reply(item_id, &delta, false),
             Self::TextCompleted { item_id, text, .. } => run.update_reply(item_id, &text, true),
+            Self::TextPhase { item_id, phase, .. } => run.set_reply_phase(&item_id, phase),
             Self::Activity { item, .. } => {
                 if run.activities.iter().any(|old| old == &item) {
                     return false;

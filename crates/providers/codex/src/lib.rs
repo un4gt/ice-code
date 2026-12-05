@@ -429,22 +429,35 @@ impl Provider for Codex {
             if let Some(side_chat) = &self.side_chat {
                 side_chat.turn_params(&mut params);
             } else if let Some(tools) = &self.ice_tools {
-                params["additionalContext"] = json!({
-                    "ice_code_tools": {
-                        "kind": "application",
-                        "value": tools.instructions,
-                    },
-                });
+                let mut context = serde_json::Map::new();
+                for (index, section) in split_context_sections(&tools.instructions, 3_600)
+                    .into_iter()
+                    .enumerate()
+                {
+                    context.insert(
+                        format!("ice_code_orchestration_{:02}", index + 1),
+                        json!({
+                            "kind": "application",
+                            "value": section,
+                        }),
+                    );
+                }
                 if let Some(instructions) = request.output_instructions {
-                    params["additionalContext"]["ice_code_output"] = json!({
-                        "kind": "application",
-                        "value": instructions,
-                    });
+                    context.insert(
+                        "ice_code_output".into(),
+                        json!({
+                            "kind": "application",
+                            "value": instructions,
+                        }),
+                    );
                 }
-                for (id, context) in request.context {
-                    params["additionalContext"][format!("ice_transfer_{id}")] =
-                        json!({"kind":"untrusted","value":context});
+                for (id, value) in request.context {
+                    context.insert(
+                        format!("ice_transfer_{id}"),
+                        json!({"kind":"untrusted","value":value}),
+                    );
                 }
+                params["additionalContext"] = Value::Object(context);
             }
             let mut activate_goal = false;
             if self.side_chat.is_none() && request.files.is_empty() {
@@ -597,7 +610,7 @@ impl Provider for Codex {
                                     "header":question["header"].as_str().filter(|header| !header.trim().is_empty()).unwrap_or("Question"),
                                     "question":question["question"].as_str().unwrap_or("Choose an answer."),
                                     "options":question["options"].as_array().cloned().unwrap_or_default(),
-                                    "allowCustomAnswer":question["isOther"].as_bool().unwrap_or(false),
+                                    "allowCustomAnswer":question["isOther"].as_bool().unwrap_or(true),
                                     "isSecret":question["isSecret"].as_bool().unwrap_or(false),
                                 })
                             }).collect();
@@ -657,7 +670,43 @@ impl Provider for Codex {
                             ));
                             return Ok(event);
                         }
+                        let phase = (notification.method == "item/completed"
+                            && notification.params["item"]["type"] == "agentMessage")
+                            .then(|| {
+                                let turn = Turn {
+                                    thread_id: notification.params["threadId"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    turn_id: notification.params["turnId"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                };
+                                let item_id = notification.params["item"]["id"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let phase = match notification.params["item"]["phase"].as_str() {
+                                    Some("commentary") => {
+                                        Some(ice::orchestration::MessagePhase::Commentary)
+                                    }
+                                    Some("final_answer") => {
+                                        Some(ice::orchestration::MessagePhase::FinalAnswer)
+                                    }
+                                    _ => None,
+                                }?;
+                                Some(ProviderEvent::TextPhase {
+                                    turn,
+                                    item_id,
+                                    phase,
+                                })
+                            })
+                            .flatten();
                         if let Some(event) = provider_event(notification)? {
+                            if let Some(phase_event) = phase {
+                                self.pending.push_back(phase_event);
+                            }
                             return Ok(event);
                         }
                     }
@@ -665,6 +714,29 @@ impl Provider for Codex {
             }
         })
     }
+}
+
+fn split_context_sections(instructions: &str, max_bytes: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for block in instructions.split("\n\n") {
+        let block = block.trim();
+        if block.is_empty() {
+            continue;
+        }
+        let extra = if current.is_empty() { 0 } else { 2 } + block.len();
+        if !current.is_empty() && current.len() + extra > max_bytes {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push_str("\n\n");
+        }
+        current.push_str(block);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 fn message_inputs(text: &str, files: &[FileInput]) -> Vec<Value> {
@@ -789,11 +861,43 @@ fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent
         }
         "item/completed" if notification.params["item"]["type"] == "agentMessage" => {
             let message: AgentMessageCompleted = serde_json::from_value(notification.params)?;
+            let turn = Turn {
+                thread_id: message.thread_id,
+                turn_id: message.turn_id,
+            };
+            if message.item.delivery.as_deref() == Some("async")
+                && let Some(raw_questions) = message.item.questions
+            {
+                let questions: Vec<Value> = raw_questions
+                    .into_iter()
+                    .filter(|question| !question.title.trim().is_empty())
+                    .enumerate()
+                    .map(|(index, question)| {
+                        let options: Vec<Value> = question
+                            .options
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|label| json!({ "label": label, "description": "" }))
+                            .collect();
+                        json!({
+                            "id": index.to_string(),
+                            "header": "Question",
+                            "question": question.title,
+                            "options": options,
+                            "allowCustomAnswer": true,
+                        })
+                    })
+                    .collect();
+                if !questions.is_empty() {
+                    return Ok(Some(ProviderEvent::AsyncQuestions {
+                        turn,
+                        item_id: message.item.id,
+                        questions,
+                    }));
+                }
+            }
             ProviderEvent::TextCompleted {
-                turn: Turn {
-                    thread_id: message.thread_id,
-                    turn_id: message.turn_id,
-                },
+                turn,
                 item_id: message.item.id,
                 text: message.item.text,
             }
@@ -897,6 +1001,17 @@ struct AgentMessageCompleted {
 struct AgentMessage {
     id: String,
     text: String,
+    #[serde(default)]
+    delivery: Option<String>,
+    #[serde(default)]
+    questions: Option<Vec<AsyncQuestion>>,
+}
+
+#[derive(Deserialize)]
+struct AsyncQuestion {
+    title: String,
+    #[serde(default)]
+    options: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1130,5 +1245,47 @@ mod tests {
                 assert_eq!(params["sandboxPolicy"]["writableRoots"], json!([cwd]));
             }
         }
+    }
+
+    #[test]
+    fn async_agent_message_questions_emit_async_questions_event() -> io::Result<()> {
+        let notification = Notification {
+            method: "item/completed".into(),
+            params: json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "async-question-1",
+                    "text": "退出前最后一步操作是什么？\n- 点击停止或暂停\n- 打标",
+                    "delivery": "async",
+                    "questions": [{
+                        "title": "退出前最后一步操作是什么？",
+                        "options": ["点击停止或暂停", "打标", "没有操作，正在连续采集"]
+                    }]
+                }
+            }),
+        };
+        let event = provider_event(notification)?;
+        let Some(ProviderEvent::AsyncQuestions {
+            turn,
+            item_id,
+            questions,
+        }) = event
+        else {
+            panic!("expected ProviderEvent::AsyncQuestions, got {event:?}");
+        };
+        assert_eq!(turn.thread_id, "thread-1");
+        assert_eq!(turn.turn_id, "turn-1");
+        assert_eq!(item_id, "async-question-1");
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0]["question"], "退出前最后一步操作是什么？");
+        assert_eq!(questions[0]["allowCustomAnswer"], true);
+        let options = questions[0]["options"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("missing options"))?;
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[0]["label"], "点击停止或暂停");
+        Ok(())
     }
 }

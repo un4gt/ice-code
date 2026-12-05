@@ -52,6 +52,7 @@ pub struct Config {
 
 pub struct Claude {
     pub mcp_servers: Value,
+    pub orchestration_instructions: Option<String>,
     background_replies: HashMap<Uuid, BackgroundReply>,
     transport: Transport,
     cwd: PathBuf,
@@ -103,6 +104,7 @@ impl Claude {
             active: None,
             events: VecDeque::new(),
             mcp_servers: serde_json::json!({}),
+            orchestration_instructions: None,
             background_replies: Default::default(),
             failure: None,
         })
@@ -467,6 +469,7 @@ impl Provider for Claude {
                 plan: request.options.interaction_mode == InteractionMode::Plan,
                 text: prompt,
                 files,
+                system_instructions: self.orchestration_instructions.as_deref(),
                 output_instructions: request.output_instructions,
             })?;
             self.active = Some(ActiveTurn {

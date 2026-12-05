@@ -135,7 +135,11 @@ function optionsFor(run, start, sdk) {
     ...(start.model ? { model: start.model } : {}),
     ...(start.effort ? { effort: start.effort } : {}),
     tools: { type: "preset", preset: "claude_code" },
-    systemPrompt: { type: "preset", preset: "claude_code", append: start.output_instructions ?? "" },
+    systemPrompt: {
+      type: "preset",
+      preset: "claude_code",
+      append: [start.system_instructions, start.output_instructions].filter(Boolean).join("\n\n"),
+    },
     includePartialMessages: true,
     permissionMode: start.plan ? "plan" : mode,
     ...(mode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),

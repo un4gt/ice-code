@@ -113,6 +113,7 @@ impl Pending {
                 "options": field.options,
                 "allowCustomAnswer": field.custom,
                 "multiple": field.kind == "multiselect",
+                "multiSelect": field.kind == "multiselect",
             })).collect();
             self.requests.insert(id.into(), Request::Question(fields));
             return Some(ProviderEvent::Questions {

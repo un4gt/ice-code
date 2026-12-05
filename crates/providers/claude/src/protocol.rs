@@ -41,6 +41,7 @@ pub(super) enum Command<'a> {
         plan: bool,
         text: &'a str,
         files: Vec<File<'a>>,
+        system_instructions: Option<&'a str>,
         output_instructions: Option<&'a str>,
     },
     Interrupt {

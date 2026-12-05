@@ -439,7 +439,14 @@ impl Acp {
             .await?
             .map_err(|e| self.auth_error(e))?;
         }
-        let mut params = json!({"cwd": cwd_text(&session.cwd)?, "mcpServers": self.servers});
+        let mcp_servers: Vec<&Value> = self
+            .servers
+            .iter()
+            .filter(|server| {
+                server["type"].as_str() != Some("http") || self.capabilities.mcp_capabilities.http
+            })
+            .collect();
+        let mut params = json!({"cwd": cwd_text(&session.cwd)?, "mcpServers": mcp_servers});
         if method != "session/new" {
             params["sessionId"] = json!(session.id);
         }
