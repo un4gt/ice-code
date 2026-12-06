@@ -17,7 +17,7 @@ use shadcn_iced::{
 use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Selection};
 use crate::app::{
     brand::provider_icon,
-    scrolling,
+    i18n, scrolling,
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
 };
@@ -34,6 +34,8 @@ impl ModelPicker {
         input_size: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let ct = locale.composer();
         let width = viewport.width;
         let selected = context.and_then(|context| {
             let model = selection.model(context)?;
@@ -41,7 +43,7 @@ impl ModelPicker {
         });
         let label = selected
             .as_ref()
-            .map_or("Model", |(_, model, _)| model.entry.name.as_str());
+            .map_or(ct.model_fallback, |(_, model, _)| model.entry.name.as_str());
         let short_label = selected.as_ref().and_then(|(_, model, _)| {
             let rest = match model.catalog.driver {
                 ProviderDriver::Codex => label
@@ -64,7 +66,7 @@ impl ModelPicker {
         let effort = selected
             .as_ref()
             .and_then(|(_, _, options)| options.reasoning_effort.as_deref())
-            .map(effort_label);
+            .map(|effort| locale.effort_label(effort));
         let label_size = (input_size * 0.92).clamp(9.0, 16.0);
         let show_effort = width >= 370.0 && effort.is_some();
         let model_width = (width - if show_effort { 250.0 } else { 180.0 }).min(166.0);
@@ -104,7 +106,7 @@ impl ModelPicker {
 
         let trigger = container(trigger).id("composer-model");
         let Some((context, model, options)) = selected else {
-            return tooltip(trigger, "Provider models unavailable").into();
+            return tooltip(trigger, ct.provider_models_unavailable).into();
         };
         let shortcut = Shortcut::MODEL_PICKER_LABEL;
         let description = match effort {
@@ -187,7 +189,7 @@ impl ModelPicker {
     ) -> Element<'a, Message> {
         let favorites = rail_tab(
             lucide::STAR.sized(19),
-            "Favorites",
+            i18n::composer().favorites,
             self.favorites,
             Message::Favorites(true),
             cs,
@@ -217,7 +219,8 @@ impl ModelPicker {
         selected: Model<'a>,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let search = input("Search models", &self.query)
+        let ct = i18n::composer();
+        let search = input(ct.search_models, &self.query)
             .id(SEARCH)
             .icon(lucide::SEARCH)
             .chromeless(true)
@@ -236,9 +239,9 @@ impl ModelPicker {
         let mut list = Column::new().width(Fill);
         if models.is_empty() {
             let message = if self.favorites && self.query.trim().is_empty() {
-                "No favorites yet"
+                ct.no_favorites
             } else {
-                "No matching models"
+                ct.no_matching_models
             };
             list = list.push(container(text(message).size(13).color(cs.muted)).padding([10, 4]));
         }
@@ -320,12 +323,13 @@ fn model_row<'a>(
         .padding_x(7.0)
         .width(Fill)
         .on_press(Message::Select(model.selection()));
+    let ct = i18n::composer();
     let favorite_button = style::icon_button(
         lucide::STAR,
         if favorite {
-            "Remove from favorites"
+            ct.remove_favorite
         } else {
-            "Add to favorites"
+            ct.add_favorite
         },
         if favorite {
             ButtonStyle::Selected
@@ -347,8 +351,10 @@ fn reasoning<'a>(
     width: f32,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let locale = i18n::current();
+    let ct = locale.composer();
     let header = row![
-        text("Reasoning").size(style::TEXT_SIZE).color(cs.muted),
+        text(ct.reasoning).size(style::TEXT_SIZE).color(cs.muted),
         Space::new().width(Fill),
         clipped_label(&model.name, 12.0, width - 92.0),
     ]
@@ -357,17 +363,17 @@ fn reasoning<'a>(
     let mut list = Column::new().width(Fill).spacing(1);
     if model.reasoning_efforts.is_empty() {
         list = list.push(
-            container(text("No reasoning settings").size(12).color(cs.muted)).padding([9, 4]),
+            container(text(ct.no_reasoning_settings).size(12).color(cs.muted)).padding([9, 4]),
         );
     }
     for effort in &model.reasoning_efforts {
         let selected = options.reasoning_effort.as_ref() == Some(effort);
         let default = model.default_reasoning_effort.as_ref() == Some(effort);
         let label = row![
-            text(effort_label(effort)).size(style::TEXT_SIZE),
+            text(locale.effort_label(effort)).size(style::TEXT_SIZE),
             Space::new().width(Fill)
         ]
-        .push(default.then(|| text("Default").size(11).color(cs.muted)))
+        .push(default.then(|| text(ct.default_badge).size(11).color(cs.muted)))
         .push(selected.then(|| lucide::CHECK.sized(13)))
         .align_y(Center)
         .spacing(5);
@@ -391,25 +397,18 @@ fn reasoning<'a>(
     .into()
 }
 
-fn effort_label(effort: &str) -> String {
-    if effort == "xhigh" {
-        return "Extra High".into();
-    }
-    let mut chars = effort.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
 fn speed_selector(speed: ModelSpeed, cs: Colors) -> Element<'static, Message> {
-    let standard = style::control("Standard", selection_style(speed == ModelSpeed::Standard))
-        .size(Size::Sm)
-        .text_size(12.0)
-        .padding_x(7.0)
-        .on_press(Message::Speed(ModelSpeed::Standard));
+    let ct = i18n::composer();
+    let standard = style::control(
+        ct.speed_standard,
+        selection_style(speed == ModelSpeed::Standard),
+    )
+    .size(Size::Sm)
+    .text_size(12.0)
+    .padding_x(7.0)
+    .on_press(Message::Speed(ModelSpeed::Standard));
     let fast = style::control_with(
-        row![lucide::ZAP.sized(13), text("Fast").size(12)]
+        row![lucide::ZAP.sized(13), text(ct.speed_fast).size(12)]
             .align_y(Center)
             .spacing(4),
         selection_style(speed == ModelSpeed::Fast),

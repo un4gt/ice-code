@@ -12,7 +12,7 @@ use shadcn_iced::{font, icon::lucide, primitive::Pressable};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::Message;
-use crate::app::{brand, style::Colors, workbench::sidebar};
+use crate::app::{brand, i18n, style::Colors, workbench::sidebar};
 
 pub(super) fn card<'a>(
     task: &'a DelegatedTask,
@@ -140,15 +140,16 @@ fn provider_badge<'a>(
 }
 
 fn status_meta(task: &DelegatedTask, run: Option<&Run>, cs: Colors) -> (&'static str, Color, bool) {
+    let tt = i18n::transcript();
     if task.cancelled {
-        return ("Cancelled", cs.muted, false);
+        return (tt.subagent_cancelled, cs.muted, false);
     }
     match run.map(|run| run.status) {
-        Some(RunStatus::Starting | RunStatus::Running) => ("Running", cs.accent, false),
-        Some(RunStatus::Completed) => ("Completed", cs.success, false),
-        Some(RunStatus::Interrupted) => ("Stopped", cs.muted, false),
-        Some(RunStatus::Failed) => ("Failed", cs.danger, true),
-        None => ("Starting", cs.accent, false),
+        Some(RunStatus::Starting | RunStatus::Running) => (tt.subagent_running, cs.accent, false),
+        Some(RunStatus::Completed) => (tt.completed, cs.success, false),
+        Some(RunStatus::Interrupted) => (tt.stopped, cs.muted, false),
+        Some(RunStatus::Failed) => (tt.failed, cs.danger, true),
+        None => (tt.subagent_starting, cs.accent, false),
     }
 }
 
@@ -194,11 +195,7 @@ fn run_elapsed(run: &Run) -> Option<String> {
         return None;
     };
     let seconds = (end - start).whole_seconds().max(1);
-    Some(if seconds < 60 {
-        format!("{seconds}s")
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    })
+    Some(i18n::current().duration_text(seconds))
 }
 
 fn driver_for(instance_id: &str) -> Option<ProviderDriver> {

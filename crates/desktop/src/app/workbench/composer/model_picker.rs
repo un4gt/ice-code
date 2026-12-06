@@ -11,7 +11,7 @@ use iced::{
     widget::{operation, scrollable::AbsoluteOffset},
 };
 
-use crate::app::style::Colors;
+use crate::app::{i18n, style::Colors};
 
 mod permissions;
 mod view;
@@ -260,13 +260,14 @@ impl Selection {
     pub(super) fn permission_error(&self, context: Context<'_>) -> Option<&'static str> {
         let model = self.model(context)?;
         let driver = model.catalog.driver;
+        let ct = i18n::composer();
         (!driver
             .permissions()
             .contains(&self.permission_mode(model, context)))
         .then_some(if driver == ProviderDriver::Pi {
-            "Pi requires selecting Full access in the model picker."
+            ct.pi_requires_full_access
         } else {
-            "Choose a permission mode supported by this provider."
+            ct.choose_supported_permission
         })
     }
 

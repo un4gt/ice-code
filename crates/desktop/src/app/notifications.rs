@@ -11,6 +11,8 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::i18n;
+
 #[cfg(windows)]
 #[path = "notifications/windows.rs"]
 mod platform;
@@ -43,12 +45,7 @@ impl Mode {
 }
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Off => "Off",
-            Self::Notifications => "Notifications only",
-            Self::Sound => "Sound only",
-            Self::NotificationsAndSound => "Notifications with sound",
-        })
+        f.write_str(i18n::current().notification_mode_label(*self))
     }
 }
 
@@ -65,15 +62,16 @@ enum Kind {
 }
 impl Kind {
     fn title(self) -> &'static str {
+        let t = i18n::updates();
         match self {
-            Self::Approval => "Approval needed",
-            Self::Input => "Input needed",
-            Self::Guest => "Guest request",
-            Self::Limited => "Usage limit reached",
-            Self::Failed => "Thread failed",
-            Self::Completed => "Thread completed",
-            Self::GuideReady => "Review guide ready",
-            Self::GuideFailed => "Review guide failed",
+            Self::Approval => t.notif_approval,
+            Self::Input => t.notif_input,
+            Self::Guest => t.notif_guest,
+            Self::Limited => t.notif_limited,
+            Self::Failed => t.notif_failed,
+            Self::Completed => t.notif_completed,
+            Self::GuideReady => t.notif_guide_ready,
+            Self::GuideFailed => t.notif_guide_failed,
         }
     }
     fn completion(self) -> bool {
@@ -393,9 +391,10 @@ impl Notifications {
             self.active.insert(key.clone(), (token, cancel));
             // Hide can run after the next toast is shown. Give each delivery its own OS tag.
             let tag = token.simple().to_string()[..16].to_owned();
+            let title = kind.title();
             tasks.push(Task::perform(
                 async move {
-                    platform::show(kind.title(), &body, &tag, kind == Kind::Completed, rx)
+                    platform::show(title, &body, &tag, kind == Kind::Completed, rx)
                         .await
                         .map_err(|e| e.to_string())
                 },

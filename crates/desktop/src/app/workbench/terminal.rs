@@ -13,7 +13,10 @@ use iced::{
 use shadcn_iced::icon::lucide;
 use tokio::sync::mpsc;
 
-use crate::app::style::{self, Appearance, ButtonStyle, Colors};
+use crate::app::{
+    i18n,
+    style::{self, Appearance, ButtonStyle, Colors},
+};
 
 mod connection;
 mod grid;
@@ -250,7 +253,7 @@ impl Panel {
             self.driver = None;
             if let Some(active) = &mut self.active {
                 active.status = Status::Error;
-                active.error = Some("Terminal connection ended".into());
+                active.error = Some(i18n::panels().terminal_connection_ended.into());
             }
         }
     }
@@ -286,7 +289,7 @@ impl Panel {
                 if active.status == Status::Running && !bytes.is_empty() =>
             {
                 if bytes.len() > MAX_WRITE_BYTES {
-                    active.error = Some("Terminal input exceeds 256 KiB".into());
+                    active.error = Some(i18n::panels().terminal_input_too_large.into());
                     return;
                 }
                 active.error = None;
@@ -450,8 +453,10 @@ impl Panel {
     }
 
     pub(super) fn view(&self, appearance: Appearance, cs: Colors) -> Element<'_, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         let (Some(tabs), Some(active)) = (self.current_tabs(), &self.active) else {
-            return container(text("Connecting to terminal…").size(12).color(cs.muted))
+            return container(text(pt.terminal_connecting).size(12).color(cs.muted))
                 .center(Fill)
                 .into();
         };
@@ -464,7 +469,7 @@ impl Panel {
                 ButtonStyle::Quiet
             };
             tab_strip = tab_strip.push(
-                style::control(format!("Terminal {}", tab.number), variant)
+                style::control(locale.terminal_tab(tab.number), variant)
                     .text_size(12.0)
                     .on_press_maybe(
                         (!tab.closing && !selected).then_some(Message::Select(tab.number)),
@@ -474,15 +479,16 @@ impl Panel {
         let closing = tabs.selected().is_some_and(|tab| tab.closing);
         let running = active.status == Status::Running && !closing;
         let status = if closing {
-            "Closing…".into()
+            pt.terminal_closing.into()
         } else {
             match active.status {
-                Status::Starting => "Starting…".into(),
+                Status::Starting => pt.terminal_starting.into(),
                 Status::Running => active.label.clone(),
-                Status::Exited => active
-                    .exit_code
-                    .map_or_else(|| "Exited".into(), |code| format!("Exited ({code})")),
-                Status::Error => "Terminal error".into(),
+                Status::Exited => active.exit_code.map_or_else(
+                    || pt.terminal_exited.into(),
+                    |code| locale.terminal_exited_code(code),
+                ),
+                Status::Error => pt.terminal_error.into(),
             }
         };
         let restart = matches!(active.status, Status::Exited | Status::Error) && !closing;
@@ -492,25 +498,25 @@ impl Panel {
             (!on_right).then(|| text(status).size(12).color(cs.muted)),
             style::icon_button(
                 lucide::PLUS,
-                "New terminal",
+                pt.terminal_new,
                 ButtonStyle::Quiet,
                 Some(Message::Add)
             ),
             style::icon_button(
                 lucide::ROTATE_CW,
-                "Restart terminal",
+                pt.terminal_restart,
                 ButtonStyle::Quiet,
                 restart.then_some(Message::Restart)
             ),
             style::icon_button(
                 lucide::ERASER,
-                "Clear terminal",
+                pt.terminal_clear,
                 ButtonStyle::Quiet,
                 active.grid.is_some().then_some(Message::Clear)
             ),
             style::icon_button(
                 lucide::TRASH_2,
-                "Close terminal",
+                pt.terminal_close,
                 ButtonStyle::Quiet,
                 (!closing).then_some(Message::Close)
             ),
@@ -521,9 +527,9 @@ impl Panel {
                     lucide::CHEVRON_DOWN
                 },
                 if on_right {
-                    "Back to surfaces"
+                    pt.terminal_back_to_surfaces
                 } else {
-                    "Hide terminal (Ctrl+J)"
+                    locale.workbench().hide_terminal
                 },
                 ButtonStyle::Quiet,
                 Some(Message::Hide)

@@ -21,11 +21,11 @@ use super::{
     ButtonStyle, Colors, Message as UsageMessage,
     controls::{divider, dropdown, environment_label, environment_menu, text_medium, toggle},
     data::{Environment, Environments, PriceOverrides},
-    style,
+    i18n, style,
 };
 
-const HEADINGS: [&str; 5] = ["Map to", "Input", "Cache read", "Cache write", "Output"];
-const WIDTHS: [Length; 5] = [
+const FIELD_COUNT: usize = 5;
+const WIDTHS: [Length; FIELD_COUNT] = [
     Length::FillPortion(3),
     Length::Fixed(83.0),
     Length::Fixed(83.0),
@@ -33,7 +33,7 @@ const WIDTHS: [Length; 5] = [
     Length::Fixed(83.0),
 ];
 const MODEL_WIDTH: Length = Length::FillPortion(4);
-type Rates = [String; HEADINGS.len()];
+type Rates = [String; FIELD_COUNT];
 type Entries = BTreeMap<Environment, BTreeMap<String, Rates>>;
 
 #[derive(Clone, Debug)]
@@ -70,7 +70,7 @@ struct Editor {
 struct PriceRow {
     existing: bool,
     model: String,
-    edits: [Option<String>; HEADINGS.len()],
+    edits: [Option<String>; FIELD_COUNT],
     reset: bool,
 }
 
@@ -86,7 +86,10 @@ impl Prices {
     pub(super) fn restore(&mut self, config: ConfigFile) {
         match config.read_section("usage_prices") {
             Ok(entries) => self.entries = entries.unwrap_or_default(),
-            Err(error) => self.load_error = Some(format!("Could not read model prices: {error}")),
+            Err(error) => {
+                self.load_error =
+                    Some(i18n::current().usage_could_not_read_prices(&error.to_string()))
+            }
         }
         self.config = Some(config);
     }
@@ -237,6 +240,8 @@ impl Prices {
 
     fn view(&self, editor: &Editor, cs: Colors) -> Element<'static, UsageMessage> {
         use UsageMessage::Prices;
+        let locale = i18n::current();
+        let ut = locale.usage();
         let changed = editor.rows.iter().any(PriceRow::changed);
         let label = environment_label(&editor.environments, &editor.available);
         let target = if changed {
@@ -262,24 +267,26 @@ impl Prices {
             )
         };
         let controls = row![
-            text_medium("Apply to", 13),
+            text_medium(ut.apply_to, 13),
             target,
             Space::new().width(Fill),
-            text("USD / million tokens").size(12).color(cs.muted),
+            text(ut.usd_per_million_tokens).size(12).color(cs.muted),
         ]
         .spacing(7)
         .align_y(Center);
         let content: Element<'static, UsageMessage> = if editor.environments.is_empty() {
-            text("Select an environment to see and change its model prices.")
+            text(ut.select_env_for_prices)
                 .size(13)
                 .color(cs.muted)
                 .into()
         } else {
             column![
                 self.table(editor, cs),
-                text("Blank cache rates use the input price. Enter 0 for free tokens. Mixed cells keep each environment’s rate until you edit them.")
-                    .size(12).color(cs.muted),
-            ].spacing(9).width(Fill).into()
+                text(ut.price_editor_hint).size(12).color(cs.muted),
+            ]
+            .spacing(9)
+            .width(Fill)
+            .into()
         };
         let mut content = column![controls, content].spacing(10).width(Fill);
         if editor.saved {
@@ -295,7 +302,7 @@ impl Prices {
                     .size(12)
                     .width(Fill)
                     .color(cs.muted),
-                    text("Saved").size(12).color(cs.muted),
+                    text(ut.saved).size(12).color(cs.muted),
                 ]);
             }
         }
@@ -304,10 +311,8 @@ impl Prices {
         }
         let header = row![
             column![
-                text_medium("Custom model prices", 18),
-                text("Prices and mappings apply to the selected environments.")
-                    .size(13)
-                    .color(cs.muted),
+                text_medium(ut.custom_model_prices, 18),
+                text(ut.custom_prices_subtitle).size(13).color(cs.muted),
             ]
             .spacing(5)
             .width(Fill),
@@ -316,15 +321,15 @@ impl Prices {
         let save = changed && !editor.environments.is_empty();
         let footer = row![
             container(changed.then(|| {
-                text(format!("Changes apply to {label}"))
+                text(locale.usage_changes_apply_to(&label))
                     .size(12)
                     .color(cs.muted)
             }))
             .width(Fill),
-            changed.then(|| style::control("Discard changes", ButtonStyle::Plain)
+            changed.then(|| style::control(ut.discard_changes, ButtonStyle::Plain)
                 .size(Size::Sm)
                 .on_press(Prices(Message::Discard))),
-            style::control("Save changes", ButtonStyle::Primary)
+            style::control(ut.save_changes, ButtonStyle::Primary)
                 .size(Size::Sm)
                 .disabled(!save)
                 .on_press_maybe(save.then_some(Prices(Message::Save))),
@@ -346,18 +351,20 @@ impl Prices {
 
     fn table(&self, editor: &Editor, cs: Colors) -> Element<'static, UsageMessage> {
         use UsageMessage::Prices;
+        let locale = i18n::current();
+        let ut = locale.usage();
         let mut header =
-            row![container(text("Model ID").size(12).color(cs.muted)).width(MODEL_WIDTH)]
+            row![container(text(ut.model_id).size(12).color(cs.muted)).width(MODEL_WIDTH)]
                 .spacing(6)
                 .align_y(Center);
-        for (label, width) in HEADINGS.into_iter().zip(WIDTHS) {
+        for (label, width) in ut.price_headings.into_iter().zip(WIDTHS) {
             header = header.push(container(text(label).size(12).color(cs.muted)).width(width));
         }
         let mut table = column![
             header
                 .push(style::icon_button(
                     lucide::PLUS,
-                    "Add model price",
+                    ut.add_model_price,
                     ButtonStyle::Quiet,
                     Some(Prices(Message::Add))
                 ))
@@ -369,7 +376,7 @@ impl Prices {
             let model: Element<'_, UsageMessage> = if row.existing {
                 text(row.model.clone()).size(13).into()
             } else {
-                input("Model ID", &row.model)
+                input(ut.model_id, &row.model)
                     .padding([4, 6])
                     .on_input(move |value| Prices(Message::Model(index, value)))
                     .into()
@@ -380,7 +387,7 @@ impl Prices {
                 .width(Fill);
             if row.reset {
                 cells = cells.push(
-                    text("Automatic pricing after saving")
+                    text(ut.automatic_pricing_after_saving)
                         .size(13)
                         .color(cs.muted)
                         .width(Fill),
@@ -389,11 +396,11 @@ impl Prices {
                 for (field, width) in WIDTHS.into_iter().enumerate() {
                     let (value, mixed) = self.cell(editor, row, field);
                     let placeholder = if mixed {
-                        "Mixed"
+                        ut.mixed
                     } else {
                         match field {
-                            0 => "Optional",
-                            2 | 3 => "Input rate",
+                            0 => ut.optional,
+                            2 | 3 => ut.input_rate,
                             _ => "0.00",
                         }
                     };
@@ -408,7 +415,7 @@ impl Prices {
                     );
                     if field == 0 && !value.trim().is_empty() {
                         cells = cells.push(
-                            text(format!("Counted as {value}"))
+                            text(locale.usage_counted_as(&value))
                                 .size(12)
                                 .color(cs.muted)
                                 .width(350),
@@ -418,11 +425,11 @@ impl Prices {
                 }
             }
             let (icon, hint) = if !row.existing {
-                (lucide::X, "Remove row")
+                (lucide::X, ut.remove_row)
             } else if row.reset {
-                (lucide::ROTATE_CCW, "Undo reset")
+                (lucide::ROTATE_CCW, ut.undo_reset)
             } else {
-                (lucide::ROTATE_CCW, "Reset to automatic")
+                (lucide::ROTATE_CCW, ut.reset_to_automatic)
             };
             table = table
                 .push(
@@ -439,13 +446,9 @@ impl Prices {
         }
         if editor.rows.is_empty() {
             table = table.push(
-                container(
-                    text("No custom prices or mappings. Add a row to set one.")
-                        .size(13)
-                        .color(cs.muted),
-                )
-                .center_x(Fill)
-                .padding(22),
+                container(text(ut.no_custom_prices).size(13).color(cs.muted))
+                    .center_x(Fill)
+                    .padding(22),
             );
         }
         container(table)
@@ -512,14 +515,15 @@ fn save(
 }
 
 fn save_rows(current: &Entries, editor: &Editor) -> Result<Entries, String> {
+    let locale = i18n::current();
     let mut visited = BTreeSet::new();
     for row in &editor.rows {
         let model = row.model.trim();
         if row.changed() && model.is_empty() {
-            return Err("Enter a model ID for every edited row.".into());
+            return Err(locale.usage().err_missing_model_id.into());
         }
         if !model.is_empty() && !visited.insert(model) {
-            return Err(format!("{model} is listed more than once."));
+            return Err(locale.usage_duplicate_model(model));
         }
     }
     let mut updated = current.clone();
@@ -539,7 +543,7 @@ fn save_rows(current: &Entries, editor: &Editor) -> Result<Entries, String> {
             }
             if !rates[0].is_empty() {
                 if rates[0] == model {
-                    return Err(format!("{model} cannot map to itself."));
+                    return Err(locale.usage_self_mapping(model));
                 }
                 continue;
             }
@@ -551,10 +555,7 @@ fn save_rows(current: &Entries, editor: &Editor) -> Result<Entries, String> {
                     .parse::<f64>()
                     .is_ok_and(|rate| rate.is_finite() && rate >= 0.0)
                 {
-                    return Err(format!(
-                        "Enter a valid {} rate for {model}.",
-                        HEADINGS[field].to_lowercase()
-                    ));
+                    return Err(locale.usage_invalid_rate(field, model));
                 }
             }
         }
@@ -567,7 +568,7 @@ fn save_rows(current: &Entries, editor: &Editor) -> Result<Entries, String> {
                 .filter(|target| !target.is_empty())
             {
                 if !visited.insert(target) {
-                    return Err(format!("{model} is part of a circular model mapping."));
+                    return Err(locale.usage_circular_mapping(model));
                 }
                 target = next;
             }

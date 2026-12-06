@@ -3,6 +3,8 @@ use std::fmt;
 use ice::orchestration::{ModelSelection, PermissionMode};
 use ice_code_server::local::ProviderCatalogs;
 
+use crate::app::i18n;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ModelOption {
     pub(super) selection: ModelSelection,
@@ -50,11 +52,12 @@ pub(super) struct PermissionOption(pub(super) PermissionMode);
 
 impl fmt::Display for PermissionOption {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let t = i18n::settings();
         formatter.write_str(match self.0 {
-            PermissionMode::Supervised => "Supervised",
-            PermissionMode::AutoAcceptEdits => "Auto-accept edits",
-            PermissionMode::Auto => "Auto",
-            PermissionMode::FullAccess => "Full access",
+            PermissionMode::Supervised => t.permission_supervised,
+            PermissionMode::AutoAcceptEdits => t.permission_auto_accept,
+            PermissionMode::Auto => t.permission_auto,
+            PermissionMode::FullAccess => t.permission_full_access,
         })
     }
 }

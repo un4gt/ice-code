@@ -22,7 +22,7 @@ use shadcn_iced::{button::Size, icon::lucide, popover::popover_with_width, primi
 use uuid::Uuid;
 
 use crate::app::{
-    backend, scrolling,
+    backend, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
     syntax,
 };
@@ -439,7 +439,7 @@ impl Panel {
     pub(super) fn view(&self, colors: Colors) -> Element<'_, Message> {
         let refresh = style::icon_button(
             lucide::REFRESH_CW,
-            "Refresh files",
+            i18n::panels().refresh_files,
             ButtonStyle::Quiet,
             Some(Message::Refresh),
         );
@@ -482,13 +482,14 @@ impl Panel {
         depth: usize,
         colors: Colors,
     ) -> Column<'a, Message> {
+        let pt = i18n::panels();
         let entries = match self.directories.get(path) {
             Some(Load::Done(Ok(entries))) if !entries.is_empty() => entries,
             list => {
                 let label = match list {
                     Some(Load::Done(Err(error))) => text(error).color(colors.danger),
-                    Some(Load::Done(Ok(_))) => text("Empty directory").color(colors.muted),
-                    _ => text("Loading files…").color(colors.muted),
+                    Some(Load::Done(Ok(_))) => text(pt.empty_directory).color(colors.muted),
+                    _ => text(pt.loading_files).color(colors.muted),
                 };
                 return tree
                     .push(row![Space::new().width(indent(depth)), label.size(12)].padding([4, 6]));
@@ -532,12 +533,12 @@ impl Panel {
             let target = |action| Message::OpenEntry(entry.path.clone(), action);
             let mut actions = menu()
                 .item(
-                    item("Open")
+                    item(i18n::common().open)
                         .icon(lucide::PENCIL)
                         .on_select(target(file_actions::Open::Default)),
                 )
                 .item(
-                    item(file_actions::REVEAL_LABEL)
+                    item(file_actions::reveal_label())
                         .icon(lucide::FOLDER_TREE)
                         .on_select(target(file_actions::Open::Reveal)),
                 );
@@ -550,11 +551,11 @@ impl Panel {
                             .on_select(target(file_actions::Open::Editor(editor.clone()))),
                     )
                 });
-                actions = actions.sub("Open with", choices);
+                actions = actions.sub(pt.open_with, choices);
             }
             let actions = actions
-                .item(item("Copy mention").on_select(Message::CopyMention(entry.path.clone())))
-                .item(item("Add to chat").on_select(Message::AddToChat(entry.path.clone())));
+                .item(item(pt.copy_mention).on_select(Message::CopyMention(entry.path.clone())))
+                .item(item(pt.add_to_chat).on_select(Message::AddToChat(entry.path.clone())));
             tree = tree.push(row![
                 Space::new().width(indent(depth)),
                 context_menu(button, actions)
@@ -567,11 +568,12 @@ impl Panel {
     }
 
     fn preview<'a>(&'a self, selection: &'a Selection, colors: Colors) -> Element<'a, Message> {
+        let pt = i18n::panels();
         let path = selection.path.to_string_lossy();
         let can_copy =
             matches!(&selection.preview, Load::Done(Ok(preview)) if preview.file.text.is_some());
         let body: Element<'_, Message> = match &selection.preview {
-            Load::Pending(_) => text("Loading preview…").size(13).color(colors.muted).into(),
+            Load::Pending(_) => text(pt.loading_preview).size(13).color(colors.muted).into(),
             Load::Done(Err(error)) => text(error).size(13).color(colors.danger).into(),
             Load::Done(Ok(preview)) => preview_content(
                 preview,
@@ -585,7 +587,7 @@ impl Panel {
                 text(path).size(13).color(colors.text).width(Fill),
                 can_copy.then(|| style::icon_button(
                     lucide::COPY,
-                    "Copy preview text",
+                    pt.copy_preview_text,
                     ButtonStyle::Quiet,
                     Some(Message::Copy)
                 )),
@@ -602,23 +604,25 @@ impl Panel {
     }
 
     fn editor_menu(&self, colors: Colors) -> Element<'_, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         let icon = lucide::EXTERNAL_LINK;
         if self.opening_editor.is_some() {
-            return style::icon_button(icon, "Opening editor…", ButtonStyle::Quiet, None);
+            return style::icon_button(icon, pt.opening_editor, ButtonStyle::Quiet, None);
         }
         let editors = match &self.editors {
             Some(Load::Done(Ok(editors))) if !editors.is_empty() => editors,
             state => {
                 let hint = match state {
                     Some(Load::Done(Err(error))) => error,
-                    Some(Load::Done(Ok(_))) => "No supported local editors detected",
-                    _ => "Finding local editors…",
+                    Some(Load::Done(Ok(_))) => pt.no_supported_local_editors,
+                    _ => pt.finding_local_editors_ellipsis,
                 };
                 return style::icon_button(icon, hint, ButtonStyle::Quiet, None);
             }
         };
         let options = column(editors.iter().map(|editor| {
-            style::control(format!("Open in {}", editor.label), ButtonStyle::Plain)
+            style::control(locale.open_in_editor(editor.label), ButtonStyle::Plain)
                 .size(Size::Sm)
                 .width(Fill)
                 .on_press(Message::OpenInEditor(editor.id))
@@ -656,25 +660,20 @@ fn preview_content<'a>(
     request: u64,
     colors: Colors,
 ) -> Element<'a, Message> {
+    let locale = i18n::current();
+    let pt = locale.panels();
     let Some(content) = preview.displayed_text() else {
-        return text(format!(
-            "Binary or non-UTF-8 file · {} bytes",
-            preview.file.byte_len
-        ))
-        .size(12)
-        .color(colors.muted)
-        .into();
+        return text(locale.binary_file_bytes(preview.file.byte_len))
+            .size(12)
+            .color(colors.muted)
+            .into();
     };
     if content.is_empty() {
-        return text("Empty file").size(12).color(colors.muted).into();
+        return text(pt.empty_file).size(12).color(colors.muted).into();
     }
     let notice = match (preview.file.truncated, preview.shortened) {
-        (true, true) => Some(format!(
-            "First 1 MiB of {} bytes · Some lines shortened or omitted",
-            preview.file.byte_len
-        )),
-        (true, false) => Some(format!("First 1 MiB of {} bytes", preview.file.byte_len)),
-        (false, true) => Some("Some lines shortened or omitted in the preview".into()),
+        (true, shortened) => Some(locale.file_preview_truncated(preview.file.byte_len, shortened)),
+        (false, true) => Some(pt.preview_lines_shortened.into()),
         (false, false) => None,
     };
     let code: Element<'a, Message> =

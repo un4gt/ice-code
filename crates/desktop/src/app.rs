@@ -14,6 +14,7 @@ use crate::activation;
 mod accessibility;
 mod backend;
 mod brand;
+mod i18n;
 mod notifications;
 mod scrolling;
 mod settings;
@@ -588,8 +589,10 @@ impl Desktop {
                 .map(Message::Workbench),
             settings::Action::OpenPath(path) => {
                 if let Err(error) = open::that_detached(&path) {
-                    self.workbench
-                        .show_settings_error(format!("Could not open {}: {error}", path.display()));
+                    self.workbench.show_settings_error(
+                        i18n::current()
+                            .could_not_open_path(&path.display().to_string(), &error.to_string()),
+                    );
                 }
                 Task::none()
             }
@@ -607,10 +610,10 @@ impl Desktop {
             }
             settings::Action::SaveTask(id, request, settings) => {
                 let session = self.backend.session.clone();
+                let unavailable = i18n::updates().local_service_unavailable;
                 Task::perform(
                     backend::blocking(move || {
-                        let session = session
-                            .ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                        let session = session.ok_or_else(|| io::Error::other(unavailable))?;
                         session.save_scheduled_task(id, *settings)
                     }),
                     move |result| {
@@ -645,10 +648,10 @@ impl Desktop {
             settings::Action::SaveTheme(id, theme) => {
                 let session = self.backend.session.clone();
                 let theme_id = id.clone();
+                let unavailable = i18n::updates().local_service_unavailable;
                 Task::perform(
                     backend::blocking(move || {
-                        let session = session
-                            .ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                        let session = session.ok_or_else(|| io::Error::other(unavailable))?;
                         session.set_theme_preferences(|preferences| {
                             settings::appearance::Change::Save(theme_id, theme).apply(preferences)
                         })
@@ -676,10 +679,10 @@ impl Desktop {
             }
             settings::Action::ConfigureProvider(change, ticket) => {
                 let session = self.backend.session.clone();
+                let unavailable = i18n::updates().local_service_unavailable;
                 Task::perform(
                     async move {
-                        let session =
-                            session.ok_or_else(|| "The local service is unavailable".to_owned())?;
+                        let session = session.ok_or_else(|| unavailable.to_owned())?;
                         change
                             .apply(&session)
                             .await
@@ -704,10 +707,10 @@ impl Desktop {
             }
             settings::Action::RenameProject { id, title, request } => {
                 let session = self.backend.session.clone();
+                let unavailable = i18n::updates().local_service_unavailable;
                 Task::perform(
                     backend::blocking(move || {
-                        let session = session
-                            .ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                        let session = session.ok_or_else(|| io::Error::other(unavailable))?;
                         session.rename_project(&id, &title)?;
                         Ok(title)
                     }),
@@ -726,10 +729,10 @@ impl Desktop {
         operate: impl FnOnce(ice_code_server::local::Session) -> io::Result<()> + Send + 'static,
     ) -> Task<Message> {
         let session = self.backend.session.clone();
+        let unavailable = i18n::updates().local_service_unavailable;
         Task::perform(
             backend::blocking(move || {
-                let session =
-                    session.ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                let session = session.ok_or_else(|| io::Error::other(unavailable))?;
                 operate(session)
             }),
             |result| {
@@ -878,7 +881,7 @@ impl Desktop {
                 match result {
                     Err(e) => {
                         self.workbench
-                            .show_settings_error(format!("System notification: {e}"));
+                            .show_settings_error(i18n::current().system_notification_error(&e));
                         return Task::none();
                     }
                     Ok(false) => return Task::none(),
@@ -973,10 +976,9 @@ impl Desktop {
             return base;
         };
         let mut content = column![].spacing(10);
+        let t = i18n::updates();
         if let Some(run) = record.run.as_ref().filter(|r| r["_tag"] == "Failed") {
-            content = content.push(text(
-                run["detail"].as_str().unwrap_or("Review guide failed"),
-            ));
+            content = content.push(text(run["detail"].as_str().unwrap_or(t.notif_guide_failed)));
         } else if let Some(stops) = record.guide.as_ref().and_then(|g| g["stops"].as_array()) {
             for stop in stops {
                 content = content
@@ -989,7 +991,7 @@ impl Desktop {
         }
         let modal: Element<'_, notifications::Event> =
             shadcn_iced::dialog::dialog(Space::new().width(iced::Fill).height(iced::Fill), true)
-                .title("Review guide")
+                .title(t.review_guide_title)
                 .description(key.clone())
                 .width(640.0)
                 .content(iced::widget::scrollable(content).height(iced::Length::Shrink))
@@ -1024,10 +1026,11 @@ impl Desktop {
             .into();
         }
         if self.settings.remote_selected() && !self.settings.is_open() {
+            let t = i18n::updates();
             let view: Element<'_, workbench::Message> = container(
                 column![
-                    text("Remote workspace unavailable"),
-                    button("Environment settings").on_press(workbench::Message::Sidebar(
+                    text(t.remote_workspace_unavailable),
+                    button(t.environment_settings).on_press(workbench::Message::Sidebar(
                         workbench::sidebar::Message::Settings
                     )),
                 ]

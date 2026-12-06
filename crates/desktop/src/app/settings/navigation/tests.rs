@@ -224,3 +224,40 @@ async fn settings_sidebar_separates_row_hover_from_scrollbar()
     }
     Ok(())
 }
+
+#[test]
+fn bilingual_settings_search_matches_both_directions_with_stable_keys() -> Result<(), &'static str>
+{
+    use crate::app::i18n::{Locale, LocaleGuard};
+
+    {
+        let _en = LocaleGuard::enter(Locale::En);
+        let from_zh = search("界面语言")
+            .find(|result| result.key == "Display language")
+            .ok_or("Chinese query should match Display language in English mode")?;
+        assert_eq!(from_zh.page, Page::Appearance);
+        assert_eq!(from_zh.title, "Display language");
+
+        let from_en = search("delete confirmation")
+            .find(|result| result.key == "Delete confirmation")
+            .ok_or("English query should match Delete confirmation")?;
+        assert_eq!(from_en.page, Page::General);
+        assert_eq!(from_en.title, "Delete confirmation");
+    }
+
+    {
+        let _zh = LocaleGuard::enter(Locale::ZhCn);
+        let from_en = search("display language")
+            .find(|result| result.key == "Display language")
+            .ok_or("English query should match Display language in Chinese mode")?;
+        assert_eq!(from_en.page, Page::Appearance);
+        assert_eq!(from_en.title, "界面语言");
+
+        let from_zh = search("删除前确认")
+            .find(|result| result.key == "Delete confirmation")
+            .ok_or("Chinese query should match Delete confirmation")?;
+        assert_eq!(from_zh.page, Page::General);
+        assert_eq!(from_zh.title, "删除前确认");
+    }
+    Ok(())
+}

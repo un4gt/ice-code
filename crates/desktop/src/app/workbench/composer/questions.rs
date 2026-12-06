@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::Context;
 use crate::app::{
-    backend, scrolling,
+    backend, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -355,6 +355,7 @@ impl Panel {
         thread: Option<&'a Thread>,
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
+        let ct = i18n::composer();
         let pending = match pending(thread)? {
             Request::Secret(request) => return Some(self.secret_card(request, cs)),
             Request::Link(request) => return Some(self.link_card(request, cs)),
@@ -373,7 +374,9 @@ impl Panel {
             valid &= question["optional"] == true
                 || !value.trim().is_empty()
                 || multiple && !selected.is_empty();
-            let header = question["header"].as_str().unwrap_or("Question");
+            let header = question["header"]
+                .as_str()
+                .unwrap_or(ct.question_header_fallback);
             let prompt_text = question["question"].as_str().unwrap_or_default();
             let mut content = column![
                 text(header).size(11).color(cs.muted).font(font::medium()),
@@ -441,9 +444,9 @@ impl Panel {
                     .as_array()
                     .is_some_and(|opts| !opts.is_empty())
                 {
-                    "Or type your own answer…"
+                    ct.custom_answer_placeholder
                 } else {
-                    "Answer"
+                    ct.answer_placeholder
                 };
                 content = content.push(
                     input(placeholder, value)
@@ -466,11 +469,11 @@ impl Panel {
             row![
                 Space::new().width(Fill),
                 pending.message_response.then(|| {
-                    style::control("Dismiss", ButtonStyle::Quiet)
+                    style::control(ct.dismiss, ButtonStyle::Quiet)
                         .size(Size::Sm)
                         .on_press_maybe((!self.sending).then_some(Message::Decline(pending.id)))
                 }),
-                style::control("Submit answers", ButtonStyle::Primary)
+                style::control(ct.submit_answers, ButtonStyle::Primary)
                     .size(Size::Sm)
                     .on_press_maybe((valid && !self.sending).then_some(Message::Send(pending.id)))
             ]
@@ -481,6 +484,7 @@ impl Panel {
     }
 
     fn secret_card<'a>(&'a self, request: &'a SecretRequest, cs: Colors) -> Element<'a, Message> {
+        let ct = i18n::composer();
         let id = request.id;
         let mut valid = true;
         let mut fields = column![
@@ -490,7 +494,7 @@ impl Panel {
         .spacing(6);
         if request.url.is_some() {
             fields = fields.push(
-                style::control("Open setup page", ButtonStyle::Plain)
+                style::control(ct.open_setup_page, ButtonStyle::Plain)
                     .size(Size::Sm)
                     .on_press(Message::OpenUrl(id)),
             );
@@ -519,7 +523,11 @@ impl Panel {
             valid &= !value.trim().is_empty();
             let name = name.to_owned();
             let field = input(
-                placeholder.unwrap_or(if secret { "Secret" } else { "Value" }),
+                placeholder.unwrap_or(if secret {
+                    ct.secret_placeholder
+                } else {
+                    ct.value_placeholder
+                }),
                 value,
             )
             .secure(secret)
@@ -538,10 +546,10 @@ impl Panel {
                 .map(|error| text(error).size(12).color(cs.danger)),
             row![
                 Space::new().width(Fill),
-                style::control("Decline", ButtonStyle::Plain)
+                style::control(ct.decline, ButtonStyle::Plain)
                     .size(Size::Sm)
                     .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
-                style::control("Save secret", ButtonStyle::Primary)
+                style::control(ct.save_secret, ButtonStyle::Primary)
                     .size(Size::Sm)
                     .on_press_maybe((valid && !self.sending).then_some(Message::Send(id))),
             ]
@@ -552,41 +560,37 @@ impl Panel {
     }
 
     fn link_card<'a>(&'a self, request: &'a LinkRequest, cs: Colors) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let ct = locale.composer();
         let id = Request::Link(request).id();
         let address = self.answers.get("address").map_or("", String::as_str);
         let credential = self.answers.get("credential").map_or("", String::as_str);
         let has_embedded_token = address.contains("token=");
         let valid =
             !address.trim().is_empty() && (!credential.trim().is_empty() || has_embedded_token);
-        let heading = match request.hint.as_deref() {
-            Some(hint) => format!("Link environment — {hint}"),
-            None => "Link another environment".into(),
-        };
+        let heading = locale.link_environment_heading(request.hint.as_deref());
         let mut fields = column![text(heading).size(13).font(font::medium())].spacing(6);
         if !request.reason.trim().is_empty() {
             fields = fields.push(text(&request.reason).size(12.5).color(cs.muted));
         }
         if let Some(access) = request.requested_access.as_deref() {
             fields = fields.push(
-                text(format!("Requested access: {access}"))
+                text(locale.requested_access(access))
                     .size(11.5)
                     .color(cs.muted),
             );
         }
         fields = fields.push(
-            input(
-                "Peer URL or pairing link (e.g. http://host:3773/pair#token=...)",
-                address,
-            )
-            .width(Fill)
-            .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
-                request: id,
-                question: "address".into(),
-                answer: AnswerText(value),
-            })),
+            input(ct.link_address_placeholder, address)
+                .width(Fill)
+                .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
+                    request: id,
+                    question: "address".into(),
+                    answer: AnswerText(value),
+                })),
         );
         fields = fields.push(
-            input("Pairing code (leave empty if included in link)", credential)
+            input(ct.link_credential_placeholder, credential)
                 .secure(true)
                 .width(Fill)
                 .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
@@ -602,10 +606,10 @@ impl Panel {
                 .map(|error| text(error).size(12).color(cs.danger)),
             row![
                 Space::new().width(Fill),
-                style::control("Decline", ButtonStyle::Plain)
+                style::control(ct.decline, ButtonStyle::Plain)
                     .size(Size::Sm)
                     .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
-                style::control("Link environment", ButtonStyle::Primary)
+                style::control(ct.link_environment, ButtonStyle::Primary)
                     .size(Size::Sm)
                     .on_press_maybe((valid && !self.sending).then_some(Message::Send(id))),
             ]
@@ -620,46 +624,37 @@ impl Panel {
         handoff: &'a ThreadHandoffState,
         cs: Colors,
     ) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let ct = locale.composer();
         let id = Request::Handoff(handoff).id();
         let env_id = self.answers.get("environmentId").map_or("", String::as_str);
         let project_id = self.answers.get("projectId").map_or("", String::as_str);
-        let heading = match handoff.label.as_deref() {
-            Some(label) => format!("Move thread to {label}"),
-            None => "Move thread to another environment".into(),
-        };
+        let heading = locale.move_thread_heading(handoff.label.as_deref());
         let mut fields = column![
             text(heading).size(13).font(font::medium()),
-            text("This moves the conversation and current Git worktree snapshot to the target environment.")
-                .size(12)
-                .color(cs.muted),
+            text(ct.handoff_description).size(12).color(cs.muted),
         ]
         .spacing(6);
         if handoff.environment_id.is_none() {
             fields = fields.push(
-                input(
-                    "Target linked environment ID (optional if only one is linked)",
-                    env_id,
-                )
-                .width(Fill)
-                .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
-                    request: id,
-                    question: "environmentId".into(),
-                    answer: AnswerText(value),
-                })),
+                input(ct.handoff_env_placeholder, env_id)
+                    .width(Fill)
+                    .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
+                        request: id,
+                        question: "environmentId".into(),
+                        answer: AnswerText(value),
+                    })),
             );
         }
         if handoff.project_id.is_none() {
             fields = fields.push(
-                input(
-                    "Target project ID (optional — auto-matched by name)",
-                    project_id,
-                )
-                .width(Fill)
-                .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
-                    request: id,
-                    question: "projectId".into(),
-                    answer: AnswerText(value),
-                })),
+                input(ct.handoff_project_placeholder, project_id)
+                    .width(Fill)
+                    .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
+                        request: id,
+                        question: "projectId".into(),
+                        answer: AnswerText(value),
+                    })),
             );
         }
         let error_text = self.error.as_deref().or(handoff.failure.as_deref());
@@ -668,10 +663,10 @@ impl Panel {
             error_text.map(|error| text(error).size(12).color(cs.danger)),
             row![
                 Space::new().width(Fill),
-                style::control("Decline", ButtonStyle::Plain)
+                style::control(ct.decline, ButtonStyle::Plain)
                     .size(Size::Sm)
                     .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
-                style::control("Move thread", ButtonStyle::Primary)
+                style::control(ct.move_thread, ButtonStyle::Primary)
                     .size(Size::Sm)
                     .on_press_maybe((!self.sending).then_some(Message::Send(id))),
             ]

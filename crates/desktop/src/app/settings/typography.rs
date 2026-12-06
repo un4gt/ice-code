@@ -5,7 +5,8 @@ use iced::{Element, Font, font, widget::column};
 use serde::{Deserialize, Serialize};
 use shadcn_iced::switch::switch;
 
-use super::{Message, group, separator, setting};
+use super::{Message, group, separator, setting_keyed};
+use crate::app::i18n;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
@@ -73,50 +74,57 @@ impl TextFont {
 
 impl fmt::Display for TextFont {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let t = i18n::settings();
         formatter.write_str(match self {
-            Self::Default => "Default",
-            Self::SansSerif => "Sans serif",
-            Self::Serif => "Serif",
-            Self::Monospace => "Monospace",
+            Self::Default => t.font_default,
+            Self::SansSerif => t.font_sans,
+            Self::Serif => t.font_serif,
+            Self::Monospace => t.font_mono,
         })
     }
 }
 
 pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
+    let t = i18n::settings();
     group(
-        "Typography",
+        t.typography_group,
         column![
-            setting(
+            setting_keyed(
                 "Chat font",
-                "Conversation messages.",
+                t.chat_font_title,
+                t.chat_font_desc,
                 select(Some(preferences.chat_font), Message::ChatFont).options(TextFont::ALL)
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Chat font size",
-                "Size of text in conversation messages.",
+                t.chat_font_size_title,
+                t.chat_font_size_desc,
                 select(Some(preferences.chat_size), Message::ChatFontSize)
                     .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
                     .compact()
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Input font",
-                "The composer’s font family.",
+                t.input_font_title,
+                t.input_font_desc,
                 select(Some(preferences.input_font), Message::InputFont).options(TextFont::ALL)
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Input font size",
-                "Size of text in the composer.",
+                t.input_font_size_title,
+                t.input_font_size_desc,
                 select(Some(preferences.input_size), Message::InputFontSize)
                     .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
                     .compact()
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Word wrap",
-                "Wrap long lines in conversation code blocks.",
+                t.word_wrap_title,
+                t.word_wrap_desc,
                 switch(preferences.wrap_code).on_toggle(Message::WrapCode)
             ),
         ],

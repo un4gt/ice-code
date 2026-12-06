@@ -21,7 +21,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::composer::DraftRow;
 use crate::app::{
-    brand, scrolling,
+    brand, i18n, scrolling,
     settings::ProjectOrder,
     style::{self, ButtonStyle, Colors},
     titlebar, updates,
@@ -292,7 +292,7 @@ impl Sidebar {
             row![
                 container(
                     text(if regenerating {
-                        "Regenerating…".to_owned()
+                        i18n::workbench().regenerating.to_owned()
                     } else {
                         short(&thread.title, max_chars)
                     })
@@ -392,8 +392,9 @@ impl Sidebar {
         can_go_back: bool,
         can_go_forward: bool,
     ) -> Element<'static, Message> {
+        let wt = i18n::workbench();
         let toggle =
-            titlebar::brand_button(lucide::PANEL_LEFT, "Toggle sidebar", Some(Message::Toggle));
+            titlebar::brand_button(lucide::PANEL_LEFT, wt.toggle_sidebar, Some(Message::Toggle));
         let mut header = row![toggle].spacing(6).align_y(Center).height(Fill);
         if self.collapsed {
             return header.padding([0, 11]).into();
@@ -408,12 +409,12 @@ impl Sidebar {
             )
             .push(titlebar::brand_button(
                 lucide::ARROW_LEFT,
-                "Back",
+                wt.back,
                 can_go_back.then_some(Message::Back),
             ))
             .push(titlebar::brand_button(
                 lucide::ARROW_RIGHT,
-                "Forward",
+                wt.forward,
                 can_go_forward.then_some(Message::Forward),
             ));
         header.padding([0, 14]).into()
@@ -425,25 +426,30 @@ impl Sidebar {
         width: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
+        let wt = i18n::workbench();
         let now = OffsetDateTime::now_utc();
         let quiet = ButtonStyle::Quiet;
         let open = style::icon_button(
             lucide::FOLDER_PLUS,
-            "Add project",
+            wt.add_project,
             quiet,
             Some(Message::OpenFolder),
         );
         let compose = style::icon_button(
             lucide::SQUARE_PEN,
-            "New thread (Ctrl+N)",
+            wt.new_thread_shortcut,
             quiet,
             view.project.map(|_| Message::NewThread),
         );
-        let settings =
-            style::icon_button(lucide::SETTINGS, "Settings", quiet, Some(Message::Settings));
+        let settings = style::icon_button(
+            lucide::SETTINGS,
+            wt.settings_title,
+            quiet,
+            Some(Message::Settings),
+        );
         let usage = style::icon_button(
             lucide::CHART_NO_AXES_COLUMN,
-            "Usage",
+            wt.usage_title,
             quiet,
             Some(Message::Usage),
         );
@@ -480,7 +486,7 @@ impl Sidebar {
             .spacing(4)
             .into()
         } else {
-            let search = input("Search", &self.search)
+            let search = input(wt.search_placeholder, &self.search)
                 .id(SEARCH)
                 .icon(lucide::SEARCH)
                 .on_input(Message::Search)
@@ -490,9 +496,9 @@ impl Sidebar {
             let projects = style::icon_button(
                 lucide::FOLDER,
                 if self.projects {
-                    "Hide projects"
+                    wt.hide_projects
                 } else {
-                    "Show projects"
+                    wt.show_projects
                 },
                 if self.projects {
                     ButtonStyle::Selected

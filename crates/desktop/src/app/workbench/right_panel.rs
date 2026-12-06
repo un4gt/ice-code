@@ -17,7 +17,7 @@ use shadcn_iced::{
 use uuid::Uuid;
 
 use crate::app::{
-    backend, scrolling,
+    backend, i18n, scrolling,
     settings::DiffLayout,
     style::{self, ButtonStyle, Colors},
 };
@@ -63,13 +63,24 @@ impl Surface {
         }
     }
 
-    fn presentation(self) -> (&'static str, Icon) {
+    fn id(self) -> &'static str {
         match self {
-            Self::Terminal => ("Terminal", lucide::SQUARE_TERMINAL),
-            Self::Files => ("Files", lucide::FILES),
-            Self::Diff => ("Diff", lucide::FILE_DIFF),
-            Self::PullRequest => ("Pull request", lucide::GIT_PULL_REQUEST),
-            Self::SideChat => ("Side chat", lucide::MESSAGES_SQUARE),
+            Self::Terminal => "Terminal",
+            Self::Files => "Files",
+            Self::Diff => "Diff",
+            Self::PullRequest => "Pull request",
+            Self::SideChat => "Side chat",
+        }
+    }
+
+    fn presentation(self) -> (&'static str, Icon) {
+        let pt = i18n::panels();
+        match self {
+            Self::Terminal => (pt.surface_terminal, lucide::SQUARE_TERMINAL),
+            Self::Files => (pt.surface_files, lucide::FILES),
+            Self::Diff => (pt.surface_diff, lucide::FILE_DIFF),
+            Self::PullRequest => (pt.surface_pull_request, lucide::GIT_PULL_REQUEST),
+            Self::SideChat => (pt.surface_side_chat, lucide::MESSAGES_SQUARE),
         }
     }
 }
@@ -702,8 +713,11 @@ impl Panel {
                 style::icon_control(lucide::X, ButtonStyle::Quiet, Some(Message::Close(surface)));
             row![
                 title,
-                container(ice_ui::tooltip::tooltip(close, format!("Close {name}")))
-                    .id(format!("close-{name}"))
+                container(ice_ui::tooltip::tooltip(
+                    close,
+                    i18n::current().close_surface(name)
+                ))
+                .id(format!("close-{}", surface.id()))
             ]
             .align_y(Center)
             .into()
@@ -757,9 +771,13 @@ impl Panel {
                         .map(SurfaceMessage::SideChat),
                 ),
                 Some(Surface::Terminal) => {
-                    return container(text("Opening terminal…").size(13).color(colors.muted))
-                        .center(Fill)
-                        .into();
+                    return container(
+                        text(i18n::panels().opening_terminal)
+                            .size(13)
+                            .color(colors.muted),
+                    )
+                    .center(Fill)
+                    .into();
                 }
                 None => None,
             };
@@ -790,8 +808,9 @@ fn launcher(
     git_error: Option<&str>,
     colors: Colors,
 ) -> Element<'_, Message> {
+    let locale = i18n::current();
     let body = column![
-        text("Open a surface")
+        text(locale.panels().open_a_surface)
             .size(14)
             .font(shadcn_iced::font::semibold())
             .color(colors.text),
@@ -804,11 +823,9 @@ fn launcher(
         )
         .spacing(3)
         .width(Fill),
-        git_error.map(
-            |error| text(format!("Could not read the Git checkout: {error}"))
-                .size(12)
-                .color(colors.danger)
-        ),
+        git_error.map(|error| text(locale.git_checkout_error(error))
+            .size(12)
+            .color(colors.danger)),
     ]
     .align_x(Center)
     .spacing(13);
@@ -842,6 +859,7 @@ pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
 type SurfaceEntry = (&'static str, Icon, &'static str, Option<Surface>);
 
 fn surfaces(available: Availability) -> [SurfaceEntry; 8] {
+    let pt = i18n::panels();
     let entry = |surface: Surface, key| {
         let (label, icon) = surface.presentation();
         (
@@ -852,13 +870,13 @@ fn surfaces(available: Availability) -> [SurfaceEntry; 8] {
         )
     };
     [
-        ("Browser", lucide::EARTH, "B", None),
+        (pt.surface_browser, lucide::EARTH, "B", None),
         entry(Surface::Terminal, "T"),
         entry(Surface::Files, "F"),
         entry(Surface::Diff, "D"),
         entry(Surface::PullRequest, "P"),
-        ("Linked items", lucide::LINK_2, "L", None),
-        ("Device", lucide::SMARTPHONE, "M", None),
+        (pt.surface_linked_items, lucide::LINK_2, "L", None),
+        (pt.surface_device, lucide::SMARTPHONE, "M", None),
         entry(Surface::SideChat, "S"),
     ]
 }

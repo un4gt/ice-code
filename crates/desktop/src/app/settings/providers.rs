@@ -30,12 +30,11 @@ use super::{
 };
 use crate::app::{
     backend::Backend,
-    brand, scrolling,
+    brand, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
 const DETAIL: Id = Id::new("provider-details");
-const ADD_PROVIDER: &str = "Add provider";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) struct Draft {
@@ -247,13 +246,14 @@ impl Editor {
     }
 
     pub(super) fn connection(&self) -> Element<'_, SettingsMessage> {
+        let t = i18n::providers();
         if self.remote.is_some() {
             return setting(
-                "Remote environment",
+                t.remote_environment,
                 self.remote_snapshot
                     .as_ref()
-                    .map_or("Connecting…", |s| &s.label),
-                style::control("Disconnect", ButtonStyle::Quiet).on_press_maybe(
+                    .map_or(t.connecting, |s| &s.label),
+                style::control(t.disconnect, ButtonStyle::Quiet).on_press_maybe(
                     self.pending
                         .is_empty()
                         .then(|| message(Message::Disconnect)),
@@ -261,18 +261,18 @@ impl Editor {
             );
         }
         setting(
-            "Remote environment",
-            "Connect with the pairing URL printed by ice-server.",
+            t.remote_environment,
+            t.connect_pairing_desc,
             row![
-                input("Pairing URL", &self.pairing)
+                input(t.pairing_url_placeholder, &self.pairing)
                     .secure(true)
                     .on_input(|value| message(Message::Pairing(value)))
                     .width(210),
                 style::control(
                     if self.connecting {
-                        "Connecting…"
+                        t.connecting
                     } else {
-                        "Connect"
+                        t.connect
                     },
                     ButtonStyle::Quiet
                 )
@@ -361,6 +361,8 @@ impl Editor {
         let Some(draft) = self.draft.as_ref().filter(|draft| draft.create) else {
             return base;
         };
+        let t = i18n::providers();
+        let common = i18n::common();
         let saving = self.busy(Some(&draft.id));
         let discover = draft.driver.has_launch_settings();
         let can_save = !saving
@@ -372,34 +374,35 @@ impl Editor {
         let command = draft.clone();
         let activation = draft.clone();
         dialog(base, true)
-            .title(ADD_PROVIDER)
+            .title(t.add_provider)
             .width(480.0)
             .on_close(message(Message::Cancel))
             .content(column![
                 setting(
-                    "Provider",
-                    "The driver used by this instance.",
-                    select(Some(draft.driver.label()), move |kind| {
+                    t.provider_title,
+                    t.provider_driver_desc,
+                    select(Some(draft.driver), move |driver| {
                         let mut draft = provider.clone();
-                        draft.driver = match kind {
-                            "Claude" => ProviderDriver::Claude,
-                            "Antigravity" => ProviderDriver::Antigravity,
-                            "OpenCode" => ProviderDriver::OpenCode,
-                            "Pi" => ProviderDriver::Pi,
-                            _ => ProviderDriver::Acp,
-                        };
+                        draft.driver = driver;
                         draft.instance_settings =
-                            draft.driver.has_launch_settings().then(Default::default);
+                            driver.has_launch_settings().then(Default::default);
                         message(Message::Edit(draft))
                     })
-                    .options(["ACP", "Antigravity", "Claude", "OpenCode", "Pi"])
+                    .option(ProviderDriver::Acp, ProviderDriver::Acp.label())
+                    .option(
+                        ProviderDriver::Antigravity,
+                        ProviderDriver::Antigravity.label(),
+                    )
+                    .option(ProviderDriver::Claude, ProviderDriver::Claude.label())
+                    .option(ProviderDriver::OpenCode, ProviderDriver::OpenCode.label())
+                    .option(ProviderDriver::Pi, ProviderDriver::Pi.label())
                     .disabled(saving),
                 ),
                 (draft.driver == ProviderDriver::Antigravity)
                     .then(|| antigravity::auth_selector(draft, !saving)),
                 setting(
-                    "Provider ID",
-                    "Identifier used in configuration and model selections.",
+                    t.provider_id_title,
+                    t.provider_id_desc,
                     input("my-agent", &draft.id).on_input_maybe((!saving).then_some(
                         move |value| {
                             message(Message::Edit(Draft {
@@ -410,8 +413,8 @@ impl Editor {
                     )),
                 ),
                 setting(
-                    "Display name",
-                    "Name shown in the model picker.",
+                    t.display_name_title,
+                    t.display_name_desc,
                     input(draft.driver.label(), &draft.display_name).on_input_maybe(
                         (!saving).then_some(move |value| {
                             message(Message::Edit(Draft {
@@ -422,11 +425,15 @@ impl Editor {
                     ),
                 ),
                 setting(
-                    if discover { "Binary path" } else { "Command" },
                     if discover {
-                        "Leave empty to discover the provider binary."
+                        t.binary_path_title
                     } else {
-                        "Executable and arguments used to start the agent."
+                        t.command_title
+                    },
+                    if discover {
+                        t.binary_discover_desc
+                    } else {
+                        t.command_desc
                     },
                     input("", &draft.command).on_input_maybe((!saving).then_some(move |value| {
                         message(Message::Edit(Draft {
@@ -436,8 +443,8 @@ impl Editor {
                     })),
                 ),
                 setting(
-                    "Enabled",
-                    "Make this provider available to new threads.",
+                    common.enabled,
+                    t.enabled_desc,
                     switch(draft.enabled)
                         .disabled(saving)
                         .on_toggle(move |enabled| {
@@ -450,10 +457,14 @@ impl Editor {
             ])
             .footer(
                 row![
-                    style::control("Cancel", ButtonStyle::Outline)
+                    style::control(common.cancel, ButtonStyle::Outline)
                         .on_press_maybe((!saving).then_some(message(Message::Cancel))),
                     style::control(
-                        if saving { "Saving…" } else { ADD_PROVIDER },
+                        if saving {
+                            common.saving
+                        } else {
+                            t.add_provider
+                        },
                         ButtonStyle::Primary
                     )
                     .on_press_maybe(can_save.then_some(message(Message::Save))),
@@ -752,13 +763,15 @@ pub(super) fn scope(
     backend: &Backend,
     cs: Colors,
 ) -> Element<'static, SettingsMessage> {
+    let t = i18n::providers();
+    let st = i18n::settings();
     let environment = backend.session.as_ref().map_or_else(
-        || "Local environment".into(),
+        || st.local_environment.into(),
         |session| session.environment().name.clone(),
     );
     let mut scopes = vec![Scope {
         project: None,
-        label: "All projects".into(),
+        label: st.all_projects.into(),
     }];
     let mut projects: Vec<_> = if editor.use_remote {
         editor
@@ -788,7 +801,7 @@ pub(super) fn scope(
     let remote_label = editor
         .remote_snapshot
         .as_ref()
-        .map_or("Remote environment", |s| &s.label);
+        .map_or(t.remote_environment, |s| &s.label);
     let environments = vec![
         Scope {
             project: None,
@@ -806,12 +819,12 @@ pub(super) fn scope(
         .cloned();
     container(
         row![
-            text("Applying settings for").size(TEXT_SM).color(cs.muted),
+            text(t.applying_settings_for).size(TEXT_SM).color(cs.muted),
             select(selected, |scope: Scope| message(Message::Project(
                 scope.project
             )))
             .options(scopes),
-            text("on").size(TEXT_SM).color(cs.muted),
+            text(t.scope_on).size(TEXT_SM).color(cs.muted),
             if editor.remote.is_some() || editor.use_remote {
                 Element::from(
                     select(Some(target), |scope: Scope| {
@@ -854,9 +867,10 @@ pub(super) fn view<'a>(
     content_width: f32,
     viewport_height: f32,
 ) -> Element<'a, SettingsMessage> {
+    let t = i18n::providers();
     let (catalogs, preferences) = if editor.use_remote {
         let Some(state) = &editor.remote_snapshot else {
-            return text("Waiting for the remote environment").into();
+            return text(t.waiting_remote_env).into();
         };
         (Some(&state.providers), &state.preferences)
     } else {
@@ -896,10 +910,12 @@ pub(super) fn view<'a>(
     let add = can_edit.then_some(message(Message::AddProvider));
     let checked = last_checked(catalogs.iter().copied());
     let toolbar = row![
-        text("Providers").size(rem(1.0)).font(font::semibold()),
+        text(i18n::settings().page_providers)
+            .size(rem(1.0))
+            .font(font::semibold()),
         ice_ui::tooltip::tooltip(
             style::icon_control(lucide::PLUS, ButtonStyle::Quiet, add.clone()).size(Size::IconXs),
-            ADD_PROVIDER
+            t.add_provider
         ),
         Space::new().width(Fill),
         style::control(checked, ButtonStyle::Quiet)
@@ -936,7 +952,7 @@ pub(super) fn view<'a>(
         container(
             row![
                 lucide::PLUS.sized(15).color(cs.muted),
-                text(ADD_PROVIDER).size(TEXT_SM).color(cs.muted)
+                text(t.add_provider).size(TEXT_SM).color(cs.muted)
             ]
             .spacing(rem(0.6875))
             .align_y(Center),
@@ -957,7 +973,7 @@ pub(super) fn view<'a>(
     let detail = selected.map_or_else(
         || {
             container(
-                text("Waiting for provider status")
+                text(t.waiting_provider_status)
                     .size(TEXT_SM)
                     .color(cs.muted),
             )
@@ -1015,10 +1031,12 @@ fn provider_row<'a>(
     project_override: bool,
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
+    let t = i18n::providers();
+    let common = i18n::common();
     let foreground = if enabled { cs.text } else { cs.muted };
     let available_status = available_status(catalog);
     let (status, dot_color) = if !enabled {
-        ("Disabled", cs.muted.scale_alpha(0.45))
+        (common.disabled, cs.muted.scale_alpha(0.45))
     } else if catalog.available {
         (available_status.as_str(), cs.success)
     } else if catalog.driver == ProviderDriver::Antigravity
@@ -1027,15 +1045,15 @@ fn provider_row<'a>(
             settings.antigravity_auth == ice::provider::instance::AntigravityAuth::GoogleAccount
         })
     {
-        ("Sign-in required", cs.accent)
+        (t.status_sign_in_required, cs.accent)
     } else if catalog.error.is_some() {
         if catalog.installed {
-            ("Unavailable", cs.danger)
+            (t.status_unavailable, cs.danger)
         } else {
-            ("Not found", cs.danger)
+            (t.status_not_found, cs.danger)
         }
     } else {
-        ("Checking…", cs.accent)
+        (t.status_checking, cs.accent)
     };
     let status_dot = container(Space::new().width(6).height(6)).style(move |_| container::Style {
         background: Some(dot_color.into()),
@@ -1051,7 +1069,7 @@ fn provider_row<'a>(
                 .wrapping(text::Wrapping::None)
         )
         .clip(true),
-        project_override.then(|| text("· Override")
+        project_override.then(|| text(t.override_badge)
             .size(TEXT_XS)
             .color(cs.accent)
             .wrapping(text::Wrapping::None)),
@@ -1135,31 +1153,28 @@ fn list_button_style(theme: &iced::Theme, status: button::Status, focused: bool)
 }
 
 fn last_checked<'a>(catalogs: impl Iterator<Item = &'a ProviderCatalog>) -> String {
+    let locale = i18n::current();
     let checked = catalogs
         .filter(|catalog| catalog.enabled)
         .filter_map(|catalog| OffsetDateTime::parse(&catalog.checked_at, &Rfc3339).ok())
         .max();
     let Some(checked) = checked else {
-        return "Refresh provider status".into();
+        return locale.providers().refresh_provider_status.into();
     };
     let minutes = (OffsetDateTime::now_utc() - checked).whole_minutes();
-    if minutes < 1 {
-        "Checked just now".into()
-    } else if minutes < 60 {
-        format!("Checked {minutes}m ago")
-    } else {
-        format!("Checked {}h ago", minutes / 60)
-    }
+    locale.checked_ago(minutes)
 }
 
 fn available_status(catalog: &ProviderCatalog) -> String {
+    let locale = i18n::current();
+    let t = locale.providers();
     if catalog.runtime.auth == ice::provider::AuthStatus::Authenticated {
         catalog.runtime.auth_label.as_ref().map_or_else(
-            || "Authenticated".into(),
-            |label| format!("Authenticated · {label}"),
+            || t.status_authenticated.into(),
+            |label| locale.authenticated_with(label),
         )
     } else {
-        "Available".into()
+        t.status_available.into()
     }
 }
 
@@ -1182,6 +1197,9 @@ fn detail<'a>(
     device_favorites: &'a [ModelSelection],
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
+    let locale = i18n::current();
+    let t = locale.providers();
+    let common = locale.common();
     let saved = Draft::edit(catalog);
     let draft = editor
         .draft
@@ -1192,11 +1210,11 @@ fn detail<'a>(
     let command = values.clone();
     let available_status = available_status(catalog);
     let status = if !editor.enabled(catalog) {
-        "Disabled"
+        common.disabled
     } else if catalog.available {
         &available_status
     } else {
-        catalog.error.as_deref().unwrap_or("Checking…")
+        catalog.error.as_deref().unwrap_or(t.status_checking)
     };
     let setup = status
         .strip_prefix(ice::provider::claude::SETUP_REQUIRED)
@@ -1204,9 +1222,9 @@ fn detail<'a>(
     let setup_button = setup.map(|reason| {
         style::control(
             if reason.trim().is_empty() {
-                "Install runtime"
+                t.install_runtime
             } else {
-                "Retry"
+                common.retry
             },
             ButtonStyle::Quiet,
         )
@@ -1217,14 +1235,15 @@ fn detail<'a>(
         }))
         .into()
     });
-    let status = setup
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-        .unwrap_or(status);
-    let command_label = if catalog.driver == ProviderDriver::Acp {
-        "Command"
+    let status = match setup {
+        Some(reason) if !reason.trim().is_empty() => reason.trim(),
+        Some(_) => t.claude_setup_required,
+        None => status,
+    };
+    let (command_key, command_label) = if catalog.driver == ProviderDriver::Acp {
+        ("Command", t.command_title)
     } else {
-        "Binary path"
+        ("Binary path", t.binary_path_title)
     };
     let command_placeholder = match catalog.driver {
         ProviderDriver::Codex => "codex",
@@ -1235,27 +1254,24 @@ fn detail<'a>(
         ProviderDriver::Antigravity => "agy",
     };
     let description = if catalog.driver == ProviderDriver::Acp {
-        "Executable and arguments used to start the agent.".to_owned()
+        t.command_desc.to_owned()
     } else {
-        format!(
-            "Path to the {} binary used by this instance.",
-            catalog.driver.label()
-        )
+        locale.provider_binary_desc(catalog.driver.label())
     };
     let changes = draft.filter(|draft| **draft != saved).map(|_| {
         container(
             container(
                 row![
-                    text("Unsaved changes").size(TEXT_XS).color(cs.muted),
+                    text(t.unsaved_changes).size(TEXT_XS).color(cs.muted),
                     Space::new().width(Fill),
-                    style::control("Cancel", ButtonStyle::Outline)
+                    style::control(common.cancel, ButtonStyle::Outline)
                         .size(Size::Sm)
                         .on_press_maybe(can_edit.then_some(message(Message::Cancel))),
                     style::control(
                         if editor.busy(Some(&catalog.instance_id)) {
-                            "Saving…"
+                            common.saving
                         } else {
-                            "Save changes"
+                            t.save_changes
                         },
                         ButtonStyle::Primary
                     )
@@ -1295,14 +1311,14 @@ fn detail<'a>(
         container(
             container(
                 row![
-                    text(format!("Remove \"{}\"?", catalog.display_name))
+                    text(locale.confirm_remove_provider(&catalog.display_name))
                         .size(TEXT_XS)
                         .color(cs.text),
                     Space::new().width(Fill),
-                    style::control("Cancel", ButtonStyle::Outline)
+                    style::control(common.cancel, ButtonStyle::Outline)
                         .size(Size::Xs)
                         .on_press(message(Message::ConfirmRemove(None))),
-                    style::control("Remove", ButtonStyle::Destructive)
+                    style::control(common.remove, ButtonStyle::Destructive)
                         .size(Size::Xs)
                         .on_press_maybe(
                             can_edit.then(|| message(Message::RemoveInstance(remove_id)))
@@ -1341,7 +1357,7 @@ fn detail<'a>(
         let default_name = catalog.driver.label().to_owned();
         style::icon_button(
             lucide::ROTATE_CCW,
-            "Reset display name to default",
+            t.reset_display_name_tooltip,
             ButtonStyle::Quiet,
             can_edit.then(move || {
                 message(Message::Edit(Draft {
@@ -1356,7 +1372,7 @@ fn detail<'a>(
             let reset_draft = values.clone();
             style::icon_button(
                 lucide::ROTATE_CCW,
-                "Clear custom binary path",
+                t.clear_binary_path_tooltip,
                 ButtonStyle::Quiet,
                 can_edit.then(move || {
                     message(Message::Edit(Draft {
@@ -1376,7 +1392,7 @@ fn detail<'a>(
             version(catalog.runtime.version.as_deref(), cs),
             can_remove.then(|| style::icon_button(
                 lucide::TRASH_2,
-                "Remove provider instance",
+                t.remove_provider_instance_tooltip,
                 ButtonStyle::Quiet,
                 can_edit.then(|| {
                     let next = if confirming_remove {
@@ -1393,21 +1409,27 @@ fn detail<'a>(
         .padding([rem(0.25), rem(1.0)]),
         remove_confirm_banner,
         Space::new().height(10),
-        detail_row("Status", Some(status.to_owned()), setup_button, cs),
+        detail_row_keyed(
+            "Status",
+            t.status_title,
+            Some(status.to_owned()),
+            setup_button,
+            cs,
+        ),
         editor.project.as_ref().map(|project| {
             let overridden = catalog.project_enabled.contains_key(project);
             detail_row(
-                "Project setting",
+                t.project_setting_title,
                 Some(
                     if overridden {
-                        "Project override"
+                        t.project_override
                     } else {
-                        "Inherited from environment"
+                        t.inherited_from_env
                     }
                     .into(),
                 ),
                 overridden.then(|| {
-                    style::control("Use environment setting", ButtonStyle::Quiet)
+                    style::control(t.use_env_setting, ButtonStyle::Quiet)
                         .on_press_maybe(
                             can_edit
                                 .then(|| message(Message::Inherit(catalog.instance_id.clone()))),
@@ -1418,8 +1440,9 @@ fn detail<'a>(
             )
         }),
         separator(),
-        detail_row(
+        detail_row_keyed(
             "Display name",
+            t.display_name_title,
             None,
             Some(
                 row![
@@ -1466,8 +1489,9 @@ fn detail<'a>(
             draft.is_none(),
             cs
         )),
-        detail_heading("Runtime"),
-        detail_row(
+        detail_heading(t.runtime_heading),
+        detail_row_keyed(
+            command_key,
             command_label,
             Some(description),
             Some(
@@ -1496,11 +1520,14 @@ fn detail<'a>(
             .as_ref()
             .filter(|_| values.driver != ProviderDriver::Antigravity)
             .map(|settings| launch::runtime(values, settings, can_edit, cs)),
-        catalog
-            .runtime
-            .resolved_path
-            .as_ref()
-            .map(|path| detail_row("Detected CLI", Some(path.display().to_string()), None, cs)),
+        catalog.runtime.resolved_path.as_ref().map(|path| {
+            detail_row(
+                t.detected_cli_title,
+                Some(path.display().to_string()),
+                None,
+                cs,
+            )
+        }),
         values
             .instance_settings
             .as_ref()
@@ -1508,7 +1535,7 @@ fn detail<'a>(
         changes,
     ];
     content
-        .push(detail_heading("Models"))
+        .push(detail_heading(t.models_heading))
         .push(models::view(
             catalog,
             editor,
@@ -1540,6 +1567,16 @@ pub(super) fn detail_row<'a>(
     control: Option<Element<'a, SettingsMessage>>,
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
+    detail_row_keyed(title, title, description, control, cs)
+}
+
+pub(super) fn detail_row_keyed<'a>(
+    key: &'static str,
+    title: &'static str,
+    description: Option<String>,
+    control: Option<Element<'a, SettingsMessage>>,
+    cs: Colors,
+) -> Element<'a, SettingsMessage> {
     let label = column![
         text(title).size(TEXT_SM),
         description.map(|description| text(description).size(TEXT_XS).color(cs.muted)),
@@ -1547,7 +1584,7 @@ pub(super) fn detail_row<'a>(
     .spacing(4)
     .width(Fill);
     container(row![label, control].spacing(16).align_y(Center))
-        .id(navigation::row_id(title))
+        .id(navigation::row_id(key))
         .padding([rem(0.75), rem(1.0)])
         .width(Fill)
         .into()

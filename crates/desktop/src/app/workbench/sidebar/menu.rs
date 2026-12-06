@@ -11,6 +11,7 @@ use shadcn_iced::{
 use time::OffsetDateTime;
 
 use super::{DraftRow, Message as SidebarMessage, View, dialog, short, snooze};
+use crate::app::i18n;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum Origin {
@@ -101,21 +102,20 @@ pub(super) fn draft_actions<'a>(
     project: &Project,
     branch: Option<&str>,
 ) -> Menu<'a, SidebarMessage> {
-    let mut copy = menu().item(
-        item("Path")
-            .icon(lucide::FOLDER)
-            .on_select(SidebarMessage::Menu(Message::Copy(
-                project.root.to_string_lossy().into_owned(),
-            ))),
-    );
+    let wt = i18n::workbench();
+    let mut copy = menu().item(item(wt.menu_path).icon(lucide::FOLDER).on_select(
+        SidebarMessage::Menu(Message::Copy(project.root.to_string_lossy().into_owned())),
+    ));
     if let Some(branch) = branch {
         copy = copy.item(
-            item("Branch")
+            item(wt.menu_branch)
                 .icon(lucide::GIT_BRANCH)
                 .on_select(SidebarMessage::Menu(Message::Copy(branch.to_owned()))),
         );
     }
-    let item = item("Discard draft").icon(lucide::TRASH_2).destructive();
+    let item = item(wt.menu_discard_draft)
+        .icon(lucide::TRASH_2)
+        .destructive();
     let discard = if draft.can_discard {
         item.on_select(SidebarMessage::Menu(Message::DiscardDraft {
             project_id: project.id.clone(),
@@ -125,14 +125,14 @@ pub(super) fn draft_actions<'a>(
         item
     };
     menu()
-        .sub_with_icon(lucide::COPY, "Copy", copy)
+        .sub_with_icon(lucide::COPY, wt.menu_copy, copy)
         .item(project_settings(project))
         .separator()
         .item(discard)
 }
 
 fn project_settings(project: &Project) -> ice_ui::menu::Item<SidebarMessage> {
-    item("Project settings")
+    item(i18n::workbench().menu_project_settings)
         .icon(lucide::SETTINGS)
         .on_select(SidebarMessage::Menu(Message::ProjectSettings(
             project.id.clone(),
@@ -146,6 +146,8 @@ pub(super) fn actions<'a>(
     filter: Option<&str>,
     now: OffsetDateTime,
 ) -> Menu<'a, SidebarMessage> {
+    let locale = i18n::current();
+    let wt = locale.workbench();
     let section = thread.section(now, view.auto_settle);
     let pinned = thread.metadata.pinned_at.is_some();
     let settled = section == ThreadSection::Settled || thread.metadata.settled_at.is_some();
@@ -153,8 +155,8 @@ pub(super) fn actions<'a>(
     let active = thread.runs.last().filter(|run| run.status.is_active());
     let branch = view.branches.get(&project.id).and_then(Option::as_deref);
     let title = branch.map_or_else(
-        || "New thread in project".to_owned(),
-        |branch| format!("New thread on {branch}"),
+        || wt.menu_new_thread_in_project.to_owned(),
+        |branch| locale.new_thread_on_branch(branch),
     );
     let mutate = |mutation| {
         SidebarMessage::Menu(Message::Mutate {
@@ -177,19 +179,23 @@ pub(super) fn actions<'a>(
                 .on_select(SidebarMessage::Menu(Message::NewThread(project.id.clone()))),
         )
         .item(
-            item(if pinned { "Unpin thread" } else { "Pin thread" })
-                .icon(if pinned { lucide::PIN_OFF } else { lucide::PIN })
-                .on_select(if pinned && view.confirm_unpin {
-                    confirm(dialog::Confirmation::Unpin)
-                } else {
-                    mutate(ThreadMutation::Pin(!pinned))
-                }),
+            item(if pinned {
+                wt.menu_unpin_thread
+            } else {
+                wt.menu_pin_thread
+            })
+            .icon(if pinned { lucide::PIN_OFF } else { lucide::PIN })
+            .on_select(if pinned && view.confirm_unpin {
+                confirm(dialog::Confirmation::Unpin)
+            } else {
+                mutate(ThreadMutation::Pin(!pinned))
+            }),
         )
         .item(
             item(if settled {
-                "Activate thread"
+                wt.menu_activate_thread
             } else {
-                "Settle thread"
+                wt.menu_settle_thread
             })
             .icon(lucide::CIRCLE_CHECK)
             .on_select(mutate(if settled {
@@ -200,50 +206,49 @@ pub(super) fn actions<'a>(
         );
     if section == ThreadSection::Snoozed {
         actions = actions.item(
-            item("Wake thread")
+            item(wt.menu_wake_thread)
                 .icon(lucide::CLOCK)
                 .on_select(mutate(ThreadMutation::Wake)),
         );
     } else if active
         .is_some_and(|run| run.status == RunStatus::Starting || !run.approvals.is_empty())
     {
-        actions = actions.item(item("Snooze").icon(lucide::CLOCK));
+        actions = actions.item(item(wt.menu_snooze).icon(lucide::CLOCK));
     } else {
         let mut choices = menu().min_width(164.0);
         for (label, at) in snooze::presets(now) {
             choices = choices.item(item(label).on_select(mutate(ThreadMutation::Snooze(at))));
         }
-        choices = choices
-            .separator()
-            .item(
-                item("Custom…").on_select(SidebarMessage::Menu(Message::Dialog(
-                    dialog::Open::Snooze {
+        choices =
+            choices
+                .separator()
+                .item(item(wt.menu_custom_snooze).on_select(SidebarMessage::Menu(
+                    Message::Dialog(dialog::Open::Snooze {
                         thread_id: thread.id.clone(),
-                    },
-                ))),
-            );
-        actions = actions.sub_with_icon(lucide::CLOCK, "Snooze", choices);
+                    }),
+                )));
+        actions = actions.sub_with_icon(lucide::CLOCK, wt.menu_snooze, choices);
     }
     let regenerate = if view.regenerating.contains(&thread.id) {
-        item("Regenerating…").icon(lucide::REFRESH_CW)
+        item(wt.regenerating).icon(lucide::REFRESH_CW)
     } else {
-        item("Regenerate title")
+        item(wt.menu_regenerate_title)
             .icon(lucide::REFRESH_CW)
             .on_select(SidebarMessage::Menu(Message::Regenerate(thread.id.clone())))
     };
     let unread = thread.metadata.unread;
     let (filter_label, next_filter) = if filter == Some(project.id.as_str()) {
-        ("Show all projects".to_owned(), None)
+        (wt.menu_show_all_projects.to_owned(), None)
     } else {
         (
-            format!("Filter by {}", short(&project.title, 28)),
+            locale.filter_by_project(&short(&project.title, 28)),
             Some(project.id.clone()),
         )
     };
     let archive = item(if archived {
-        "Restore thread"
+        wt.menu_restore_thread
     } else {
-        "Archive thread"
+        wt.menu_archive_thread
     })
     .icon(if archived {
         lucide::ARCHIVE_RESTORE
@@ -262,7 +267,7 @@ pub(super) fn actions<'a>(
     actions
         .separator()
         .item(
-            item("Rename thread")
+            item(wt.menu_rename_thread)
                 .icon(lucide::PENCIL)
                 .on_select(SidebarMessage::Menu(Message::Dialog(
                     dialog::Open::Rename {
@@ -274,9 +279,9 @@ pub(super) fn actions<'a>(
         .item(regenerate)
         .item(
             item(if unread {
-                "Mark as read"
+                wt.menu_mark_read
             } else {
-                "Mark unread"
+                wt.menu_mark_unread
             })
             .icon(lucide::MAIL)
             .on_select(mutate(ThreadMutation::SetUnread(!unread))),
@@ -289,14 +294,14 @@ pub(super) fn actions<'a>(
         .separator()
         .sub_with_icon(
             lucide::COPY,
-            "Copy",
+            wt.menu_copy,
             copy_items(thread, project, view, branch),
         )
         .item(project_settings(project))
         .separator()
         .item(archive)
         .item(
-            item("Delete")
+            item(locale.common().delete)
                 .icon(lucide::TRASH_2)
                 .destructive()
                 .on_select(if view.confirm_delete {
@@ -313,13 +318,14 @@ fn copy_items<'a>(
     view: &View<'_>,
     branch: Option<&str>,
 ) -> Menu<'a, SidebarMessage> {
+    let wt = i18n::workbench();
     let copy = |value| SidebarMessage::Menu(Message::Copy(value));
     let branch = thread.branch.as_deref().or(branch);
-    let branch_item = item("Branch").icon(lucide::GIT_BRANCH);
-    let thread_item = item("Thread").icon(lucide::MESSAGE_SQUARE);
+    let branch_item = item(wt.menu_branch).icon(lucide::GIT_BRANCH);
+    let thread_item = item(wt.menu_thread).icon(lucide::MESSAGE_SQUARE);
     menu()
         .item(
-            item("Path")
+            item(wt.menu_path)
                 .icon(lucide::FOLDER)
                 .on_select(copy(project.root.to_string_lossy().into_owned())),
         )
@@ -334,7 +340,7 @@ fn copy_items<'a>(
             thread_item
         })
         .item(
-            item("Thread ID")
+            item(wt.menu_thread_id)
                 .icon(lucide::HASH)
                 .on_select(copy(thread.id.clone())),
         )

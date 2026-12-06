@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::i18n::workbench::transcript::{ActivityAction, ActivitySummary};
 use iced::{
     Event, Length, Rectangle, Renderer, Theme,
     advanced::{
@@ -39,25 +40,27 @@ pub(super) fn current(item: &Activity) -> String {
     if let Some(label) = super::mcp_presentation::running_label(item) {
         return label;
     }
+    let locale = i18n::current();
+    let tt = locale.transcript();
     if let Some((integration, tool)) = item.integration() {
-        return format!("Using {integration} · {tool}");
+        return locale.activity_using_integration(integration, tool);
     }
     if item.is_read() {
-        return "Reading files…".into();
+        return tt.reading_files.into();
     }
     match item.kind {
-        ActivityKind::Reasoning => thought_preview(item).unwrap_or_else(|| "Thinking…".into()),
-        ActivityKind::Command => format!(
-            "Running {}",
-            super::super::super::sidebar::short(&single_line(display_command(&item.title)), 64)
-        ),
-        ActivityKind::Edit => "Editing files…".into(),
-        ActivityKind::Search => "Searching…".into(),
-        ActivityKind::Plan => "Planning…".into(),
-        ActivityKind::Tool => format!(
-            "Using {}",
-            super::super::super::sidebar::short(&single_line(&item.title), 64)
-        ),
+        ActivityKind::Reasoning => thought_preview(item).unwrap_or_else(|| tt.thinking.into()),
+        ActivityKind::Command => locale.activity_running(&super::super::super::sidebar::short(
+            &single_line(display_command(&item.title)),
+            64,
+        )),
+        ActivityKind::Edit => tt.editing_files.into(),
+        ActivityKind::Search => tt.searching.into(),
+        ActivityKind::Plan => tt.planning.into(),
+        ActivityKind::Tool => locale.activity_using_tool(&super::super::super::sidebar::short(
+            &single_line(&item.title),
+            64,
+        )),
         ActivityKind::Agent => super::super::super::sidebar::short(&single_line(&item.title), 64),
     }
 }
@@ -106,7 +109,8 @@ fn display_command(title: &str) -> &str {
 }
 
 pub(super) fn summary(items: &[&Activity]) -> String {
-    let mut ice_actions: Vec<(&'static str, usize, Option<String>)> = Vec::new();
+    let locale = i18n::current();
+    let mut ice_actions: Vec<ActivityAction> = Vec::new();
     let mut integrations = std::collections::BTreeSet::new();
     let mut read_paths = std::collections::BTreeSet::new();
     let (mut reads, mut commands, mut edits, mut searches, mut tools, mut agents, mut plans) =
@@ -115,14 +119,18 @@ pub(super) fn summary(items: &[&Activity]) -> String {
         if let Some((group, specific)) = super::mcp_presentation::summary_phrase(item) {
             if let Some(existing) = ice_actions
                 .iter_mut()
-                .find(|(existing_group, _, _)| *existing_group == group)
+                .find(|existing| existing.group == group)
             {
-                existing.1 += 1;
-                if existing.1 > 1 {
-                    existing.2 = None;
+                existing.count += 1;
+                if existing.count > 1 {
+                    existing.specific = None;
                 }
             } else {
-                ice_actions.push((group, 1, specific));
+                ice_actions.push(ActivityAction {
+                    group,
+                    count: 1,
+                    specific,
+                });
             }
         } else if let Some((server, _)) = item.integration() {
             integrations.insert(server);
@@ -144,55 +152,25 @@ pub(super) fn summary(items: &[&Activity]) -> String {
             }
         }
     }
-    let mut parts: Vec<String> = ice_actions
-        .into_iter()
-        .map(|(group, count, specific)| {
-            if let Some(specific) = specific
-                && count == 1
-            {
-                specific
-            } else if count == 1 {
-                format!("{group} 1 time")
-            } else {
-                format!("{group} {count} times")
-            }
+    locale
+        .activity_summary(ActivitySummary {
+            ice_actions,
+            integrations: integrations.into_iter().collect(),
+            commands,
+            reads: reads + read_paths.len(),
+            edits,
+            searches,
+            tools,
+            agents,
+            plans,
         })
-        .collect();
-    parts.extend(
-        integrations
-            .into_iter()
-            .map(|name| format!("used {name} integration")),
-    );
-    for (count, verb, noun, plural) in [
-        (commands, "ran", "command", "commands"),
-        (reads + read_paths.len(), "read", "file", "files"),
-        (edits, "made", "edit", "edits"),
-        (searches, "ran", "search", "searches"),
-        (tools, "made", "tool call", "tool calls"),
-        (agents, "ran", "agent action", "agent actions"),
-        (plans, "updated", "plan", "plans"),
-    ] {
-        if count > 0 {
-            parts.push(format!(
-                "{verb} {count} {}",
-                if count == 1 { noun } else { plural }
-            ));
-        }
-    }
-    let Some(last) = parts.pop() else {
-        return items
-            .iter()
-            .rev()
-            .find_map(|item| thought_preview(item))
-            .unwrap_or_else(|| "Reasoning".into());
-    };
-    let mut title = match parts.len() {
-        0 => last,
-        1 => format!("{} and {last}", parts[0]),
-        _ => format!("{}, and {last}", parts.join(", ")),
-    };
-    title[..1].make_ascii_uppercase();
-    title
+        .unwrap_or_else(|| {
+            items
+                .iter()
+                .rev()
+                .find_map(|item| thought_preview(item))
+                .unwrap_or_else(|| locale.transcript().reasoning_fallback.into())
+        })
 }
 
 pub(super) fn entry<'a>(
@@ -279,6 +257,7 @@ pub(super) fn entry<'a>(
     if !open {
         return toggle;
     }
+    let tt = i18n::transcript();
     let body: Element<'a, Message> = match item.kind {
         ActivityKind::Command => {
             let mut sections = column![].spacing(gap * 1.25).width(Fill);
@@ -292,9 +271,9 @@ pub(super) fn entry<'a>(
                 sections = sections.push(
                     column![
                         row![
-                            text("Command").size(size).color(cs.muted),
+                            text(tt.command).size(size).color(cs.muted),
                             Space::new().width(Fill),
-                            copy(command, "Copy command"),
+                            copy(command, tt.copy_command),
                         ]
                         .align_y(Center),
                         container(scroll).max_height(180.0),
@@ -310,9 +289,9 @@ pub(super) fn entry<'a>(
                 sections = sections.push(
                     column![
                         row![
-                            text("Output").size(size).color(cs.muted),
+                            text(tt.output).size(size).color(cs.muted),
                             Space::new().width(Fill),
-                            copy(detail, "Copy output"),
+                            copy(detail, tt.copy_output),
                         ]
                         .align_y(Center),
                         container(scroll).max_height(240.0),
@@ -333,9 +312,9 @@ pub(super) fn entry<'a>(
             style::surface(
                 column![
                     row![
-                        text("Details").size(size).color(cs.muted),
+                        text(tt.details).size(size).color(cs.muted),
                         Space::new().width(Fill),
-                        copy(detail, "Copy output")
+                        copy(detail, tt.copy_output)
                     ]
                     .align_y(Center),
                     container(scroll).max_height(240.0),

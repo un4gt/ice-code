@@ -11,9 +11,9 @@ use shadcn_iced::switch::switch;
 use super::{
     Message, Settings, group,
     models::{ModelOption, PermissionOption},
-    separator, setting,
+    separator, setting_keyed,
 };
-use crate::app::backend::Backend;
+use crate::app::{backend::Backend, i18n};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Change {
@@ -67,19 +67,21 @@ struct WorkspaceMode(ThreadEnvironmentMode);
 
 impl fmt::Display for WorkspaceMode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let t = i18n::settings();
         formatter.write_str(match self.0 {
-            ThreadEnvironmentMode::Local => "Local checkout",
-            ThreadEnvironmentMode::Worktree => "New worktree",
+            ThreadEnvironmentMode::Local => t.workspace_local_checkout,
+            ThreadEnvironmentMode::Worktree => t.workspace_new_worktree,
         })
     }
 }
 
 pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<'a, Message> {
+    let t = i18n::settings();
     let environment = &backend.workspace.environment_preferences;
     let mut scopes = vec![Scope {
         id: None,
         name: backend.session.as_ref().map_or_else(
-            || "Local environment".to_owned(),
+            || t.local_environment.to_owned(),
             |session| session.environment().name.clone(),
         ),
     }];
@@ -101,14 +103,14 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
     let editing_project = project.is_some();
     let disabled = backend.session.is_none();
     let model_default = if editing_project {
-        "Inherit from environment"
+        t.inherit_from_environment
     } else {
-        "Provider default"
+        t.provider_default
     };
     let workspace_default = if editing_project {
-        "Inherit from environment"
+        t.inherit_from_environment
     } else {
-        "Default (local checkout)"
+        t.default_local_checkout
     };
     let project_model = project.and_then(|project| {
         project.default_model.clone().map(|selection| ThreadModel {
@@ -130,20 +132,22 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
     let model_project = project_id.clone();
     let workspace_project = project_id.clone();
     let mut defaults = column![
-        setting(
+        setting_keyed(
             "Settings scope",
-            "Choose where these defaults apply.",
+            t.settings_scope_title,
+            t.settings_scope_desc,
             select(scope, |scope: Scope| Message::ThreadScope(scope.id))
                 .options(scopes)
                 .wide()
         ),
         separator(),
-        setting(
+        setting_keyed(
             "Model",
+            t.model_title,
             if editing_project {
-                "Override the default model for this project."
+                t.model_project_desc
             } else {
-                "The default model used by new threads in this environment."
+                t.model_env_desc
             },
             select(
                 Some(Choice::selected(
@@ -163,12 +167,13 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
             .wide(),
         ),
         separator(),
-        setting(
+        setting_keyed(
             "Workspace",
+            t.workspace_label,
             if editing_project {
-                "Override the default workspace for this project."
+                t.workspace_project_desc
             } else {
-                "Choose the checkout used by new threads."
+                t.workspace_env_desc
             },
             select(
                 Some(Choice::selected(
@@ -195,13 +200,14 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
         ),
     ];
     if !editing_project {
-        defaults = defaults.push(separator()).push(setting(
+        defaults = defaults.push(separator()).push(setting_keyed(
             "Fallback model",
-            "Use this model when the preferred model is unavailable.",
+            t.fallback_model_title,
+            t.fallback_model_desc,
             select(
                 Some(Choice::selected(
                     environment.fallback_thread_model.as_ref().map(model_choice),
-                    "Provider default",
+                    t.provider_default,
                 )),
                 |choice: Choice<ModelOption>| {
                     Message::ThreadDefaults(Change::Fallback(
@@ -209,7 +215,7 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
                     ))
                 },
             )
-            .options(choices("Provider default"))
+            .options(choices(t.provider_default))
             .disabled(disabled)
             .wide(),
         ));
@@ -223,13 +229,14 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
         let permissions_project = project_id.clone();
         let model = model.clone();
         let permissions_model = model.clone();
-        defaults = defaults.push(separator()).push(setting(
+        defaults = defaults.push(separator()).push(setting_keyed(
             "Permissions",
-            "Set the initial permission mode for the selected model.",
+            t.permissions_title,
+            t.permissions_desc,
             select(
                 Some(Choice::selected(
                     model.options.permissions.map(PermissionOption),
-                    "Provider default",
+                    t.provider_default,
                 )),
                 move |choice: Choice<PermissionOption>| {
                     let mut model = permissions_model.clone();
@@ -238,7 +245,7 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
                 },
             )
             .options(
-                std::iter::once(Choice::Default("Provider default")).chain(
+                std::iter::once(Choice::Default(t.provider_default)).chain(
                     catalog
                         .driver
                         .permissions()
@@ -256,17 +263,18 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
             .find(|entry| entry.slug == model.selection.model)
             && !entry.reasoning_efforts.is_empty()
         {
-            let current = Choice::selected(model.options.reasoning_effort.clone(), "Model default");
-            defaults = defaults.push(separator()).push(setting(
+            let current = Choice::selected(model.options.reasoning_effort.clone(), t.model_default);
+            defaults = defaults.push(separator()).push(setting_keyed(
                 "Thinking",
-                "Set the initial reasoning level for the selected model.",
+                t.thinking_title,
+                t.thinking_desc,
                 select(Some(current), move |choice: Choice<String>| {
                     let mut model = model.clone();
                     model.options.reasoning_effort = choice.override_value();
                     Message::ThreadDefaults(Change::Model(project_id.clone(), Some(model)))
                 })
                 .options(
-                    std::iter::once(Choice::Default("Model default")).chain(
+                    std::iter::once(Choice::Default(t.model_default)).chain(
                         entry
                             .reasoning_efforts
                             .iter()
@@ -280,12 +288,13 @@ pub(super) fn view<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<
         }
     }
     column![
-        group("New threads", defaults),
+        group(t.new_threads_group, defaults),
         group(
-            "Auto-settle",
-            setting(
+            t.auto_settle_group,
+            setting_keyed(
                 "Auto-settle inactive threads",
-                "Settle threads after 7 days without activity.",
+                t.auto_settle_title,
+                t.auto_settle_desc,
                 switch(settings.preferences.auto_settle_threads)
                     .on_toggle(Message::AutoSettleThreads),
             ),

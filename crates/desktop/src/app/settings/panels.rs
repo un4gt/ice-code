@@ -6,9 +6,13 @@ use iced::{
 };
 use shadcn_iced::{button::Size as ButtonSize, icon::lucide, switch::switch};
 
-use super::{EnvironmentChange, Message, Page, Settings, group, separator, setting};
+use super::{
+    EnvironmentChange, Message, Page, Settings, group, group_keyed, separator, setting,
+    setting_keyed,
+};
 use crate::app::{
     backend::Backend,
+    i18n,
     style::{self, ButtonStyle, Colors},
     updater::{self, Channel},
 };
@@ -19,14 +23,15 @@ pub(super) fn view<'a>(
     backend: &'a Backend,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let t = i18n::settings();
     match page {
         Page::Diffs => diffs(settings),
         Page::Browser => group(
-            "Links",
+            t.links_group,
             setting(
-                "Open links in",
-                "Web links open with the operating system’s browser.",
-                text("Default browser").size(13).color(cs.muted),
+                t.open_links_in_title,
+                t.open_links_in_desc,
+                text(t.default_browser).size(13).color(cs.muted),
             ),
         ),
         Page::Worktrees => worktrees(backend),
@@ -50,10 +55,11 @@ pub(super) fn view<'a>(
 }
 
 pub(super) fn placeholder(page: Page, cs: Colors) -> Element<'static, Message> {
+    let t = i18n::settings();
     let label = match page {
-        Page::Voice => "Voice settings will appear here.",
-        Page::Snapshots => "SnapShot settings will appear here.",
-        Page::Devices => "Device settings will appear here.",
+        Page::Voice => t.placeholder_voice,
+        Page::Snapshots => t.placeholder_snapshots,
+        Page::Devices => t.placeholder_devices,
         _ => unreachable!("expected a reserved settings page"),
     };
     group(page.name(), note(label, cs))
@@ -66,20 +72,21 @@ fn note(text_value: &str, cs: Colors) -> Element<'_, Message> {
 }
 
 fn diffs(settings: &Settings) -> Element<'_, Message> {
+    let t = i18n::settings();
     column![
         group(
-            "Diffs",
+            t.diffs_group,
             setting(
-                "Diff layout",
-                "Show additions and removals in the same column or side by side.",
+                t.diff_layout_title,
+                t.diff_layout_desc,
                 super::diff_layout_select(settings.preferences.diff_layout),
             ),
         ),
         group(
-            "Pull requests",
+            t.pull_requests_group,
             setting(
-                "Open pull requests in Ice Code",
-                "Show matching pull requests beside the conversation.",
+                t.open_prs_in_app_title,
+                t.open_prs_in_app_desc,
                 switch(settings.preferences.pull_requests_in_app)
                     .on_toggle(Message::PullRequestsInApp),
             ),
@@ -90,14 +97,15 @@ fn diffs(settings: &Settings) -> Element<'_, Message> {
 }
 
 pub(super) fn projects(backend: &Backend, cs: Colors) -> Element<'_, Message> {
+    let t = i18n::settings();
     let mut projects: Vec<_> = backend.workspace.projects.values().collect();
     projects.sort_by_key(|project| (&project.title, &project.id));
     let mut body = column![];
     if projects.is_empty() {
-        body = body.push(note("No projects", cs));
+        body = body.push(note(t.no_projects, cs));
     }
     for project in projects {
-        let edit = style::control("Details", ButtonStyle::Quiet)
+        let edit = style::control(t.details_btn, ButtonStyle::Quiet)
             .size(ButtonSize::Sm)
             .on_press(Message::SelectProject(Box::new(project.clone())));
         body = body.push(setting(
@@ -106,7 +114,7 @@ pub(super) fn projects(backend: &Backend, cs: Colors) -> Element<'_, Message> {
             edit,
         ));
     }
-    group("Project overview", body)
+    group(t.project_overview_group, body)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,10 +122,12 @@ struct WritingStyle(WritingStyleMode);
 
 impl std::fmt::Display for WritingStyle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let locale = i18n::current();
+        let t = locale.settings();
         formatter.write_str(match self.0 {
-            WritingStyleMode::RepoConventions => "Repository conventions",
-            WritingStyleMode::ConventionalCommits => "Conventional Commits",
-            WritingStyleMode::Custom => "Custom",
+            WritingStyleMode::RepoConventions => t.writing_repo_conventions,
+            WritingStyleMode::ConventionalCommits => t.writing_conventional_commits,
+            WritingStyleMode::Custom => locale.common().custom,
         })
     }
 }
@@ -126,16 +136,20 @@ pub(super) fn source_control<'a>(
     settings: &'a Settings,
     backend: &'a Backend,
 ) -> Element<'a, Message> {
+    let locale = i18n::current();
+    let t = locale.settings();
+    let common = locale.common();
     let writing = &backend
         .workspace
         .environment_preferences
         .source_control_writing_style;
     group(
-        "Writing",
+        t.writing_group,
         column![
-            setting(
+            setting_keyed(
                 "Commit and pull request writing",
-                "Share these instructions with agents that write commits and pull requests.",
+                t.writing_title,
+                t.writing_desc,
                 select(Some(WritingStyle(writing.mode)), |WritingStyle(mode)| {
                     Message::Environment(EnvironmentChange::WritingStyle(mode))
                 })
@@ -155,21 +169,19 @@ pub(super) fn source_control<'a>(
                     let changed = draft.text().trim() != writing.custom_instructions;
                     container(
                         column![
-                            text("Custom instructions").size(13),
+                            text(t.custom_instructions_title).size(13),
                             shadcn_iced::primitive::composition(
                                 text_editor(draft)
                                     .height(92)
                                     .size(13)
-                                    .placeholder(
-                                        "Describe your commit and pull request conventions"
-                                    )
+                                    .placeholder(t.custom_instructions_placeholder)
                                     .on_action(Message::Writing)
                             ),
                             row![
-                                style::control("Done", ButtonStyle::Quiet)
+                                style::control(common.done, ButtonStyle::Quiet)
                                     .size(ButtonSize::Sm)
                                     .on_press(Message::CancelWriting),
-                                style::control("Save", ButtonStyle::Primary)
+                                style::control(common.save, ButtonStyle::Primary)
                                     .size(ButtonSize::Sm)
                                     .on_press_maybe(
                                         (changed && backend.session.is_some())
@@ -183,10 +195,11 @@ pub(super) fn source_control<'a>(
                     .padding([12, 10])
                     .into()
                 } else {
-                    setting(
+                    setting_keyed(
                         "Custom instructions",
-                        "Instructions for commit messages and pull requests.",
-                        style::control("Edit", ButtonStyle::Quiet)
+                        t.custom_instructions_title,
+                        t.custom_instructions_desc,
+                        style::control(common.edit, ButtonStyle::Quiet)
                             .size(ButtonSize::Sm)
                             .on_press_maybe(backend.session.is_some().then(|| {
                                 Message::EditWriting(writing.custom_instructions.clone())
@@ -196,8 +209,8 @@ pub(super) fn source_control<'a>(
             }),
             separator(),
             setting(
-                "Follow pull request templates",
-                "Use the repository template when drafting a pull request.",
+                t.follow_pr_templates_title,
+                t.follow_pr_templates_desc,
                 switch(writing.follow_change_request_templates)
                     .disabled(backend.session.is_none())
                     .on_toggle(
@@ -209,6 +222,7 @@ pub(super) fn source_control<'a>(
 }
 
 fn worktrees(backend: &Backend) -> Element<'_, Message> {
+    let t = i18n::settings();
     let prefs = &backend.workspace.environment_preferences;
     let path = prefs
         .worktree_directory
@@ -216,11 +230,12 @@ fn worktrees(backend: &Backend) -> Element<'_, Message> {
         .or_else(|| Some(backend.session.as_ref()?.data_directory().join("worktrees")));
     let writable = backend.session.is_some();
     group(
-        "Creation",
+        t.creation_group,
         column![
-            setting(
+            setting_keyed(
                 "Start from remote",
-                "Fetch the remote base before creating a worktree.",
+                t.start_from_remote_title,
+                t.start_from_remote_desc,
                 switch(prefs.new_worktrees_start_from_origin)
                     .disabled(backend.session.is_none())
                     .on_toggle(|enabled| Message::Environment(
@@ -228,22 +243,23 @@ fn worktrees(backend: &Backend) -> Element<'_, Message> {
                     )),
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Worktree location",
+                t.worktree_location_title,
                 path.map_or_else(
-                    || "Local data directory".into(),
+                    || t.local_data_directory.into(),
                     |path| path.display().to_string()
                 ),
                 row![
                     style::icon_button(
                         lucide::ROTATE_CCW,
-                        "Reset worktree location",
+                        t.reset_worktree_location_tooltip,
                         ButtonStyle::Quiet,
                         (writable && prefs.worktree_directory.is_some()).then_some(
                             Message::Environment(EnvironmentChange::WorktreeDirectory(None))
                         ),
                     ),
-                    style::control("Browse…", ButtonStyle::Quiet)
+                    style::control(t.browse_ellipsis, ButtonStyle::Quiet)
                         .size(ButtonSize::Sm)
                         .on_press_maybe(writable.then_some(Message::ChooseWorktreeDirectory)),
                 ]
@@ -259,31 +275,33 @@ fn environments<'a>(
     backend: &'a Backend,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let t = i18n::settings();
     let body = match &backend.session {
         Some(session) => column![
             setting(
-                "Local environment",
+                t.local_environment,
                 format!("{} · {}", session.environment().name, std::env::consts::OS),
-                text("Connected").color(cs.success).size(13),
+                text(t.connected).color(cs.success).size(13),
             ),
             separator(),
             setting(
-                "Version",
-                "Local environment version.",
+                t.version_title,
+                t.local_env_version_desc,
                 text(env!("CARGO_PKG_VERSION")).size(13).color(cs.muted),
             ),
         ],
-        None => column![note("Waiting for the local environment", cs)],
+        None => column![note(t.waiting_local_env, cs)],
     };
     group(
-        "Environments",
+        t.page_environments,
         body.push(separator())
             .push(settings.provider_editor.connection()),
     )
 }
 
 fn maintenance<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<'a, Message> {
-    let open_config = style::control("Open file", ButtonStyle::Quiet)
+    let t = i18n::settings();
+    let open_config = style::control(t.open_file, ButtonStyle::Quiet)
         .size(ButtonSize::Sm)
         .on_press_maybe(
             settings
@@ -294,10 +312,11 @@ fn maintenance<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<'a, 
         );
     column![
         group(
-            "Updates",
-            setting(
+            t.updates_group,
+            setting_keyed(
                 "Provider update checks",
-                "Check for provider updates in the background.",
+                t.provider_update_checks_title,
+                t.provider_update_checks_desc,
                 switch(
                     backend
                         .workspace
@@ -310,28 +329,30 @@ fn maintenance<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<'a, 
                 )),
             ),
         ),
-        group(
+        group_keyed(
             "Background activity",
+            t.background_activity_title,
             setting(
-                "Background activity",
-                "Choose how frequently the local service checks for changes.",
+                t.background_activity_title,
+                t.background_activity_desc,
                 super::background_profile_select(backend),
             ),
         ),
         group(
-            "Diagnostics",
+            t.diagnostics_group,
             column![
-                setting(
+                setting_keyed(
                     "Configuration file",
+                    t.config_file_title,
                     settings.config.path().display().to_string(),
                     open_config
                 ),
                 backend.session.as_ref().map(|session| {
                     let directory = session.data_directory();
                     setting(
-                        "Data location",
+                        t.data_location_title,
                         directory.display().to_string(),
-                        style::control("Open folder", ButtonStyle::Quiet)
+                        style::control(t.open_folder, ButtonStyle::Quiet)
                             .size(ButtonSize::Sm)
                             .on_press(Message::OpenPath(directory.to_owned())),
                     )
@@ -344,45 +365,52 @@ fn maintenance<'a>(settings: &'a Settings, backend: &'a Backend) -> Element<'a, 
 }
 
 fn labs(settings: &Settings) -> Element<'_, Message> {
+    let t = i18n::settings();
     group(
-        "Beta",
+        t.beta_group,
         setting(
-            "Boring sidebar (group by project)",
-            "Group conversations under their project in the sidebar.",
+            t.boring_sidebar_title,
+            t.boring_sidebar_desc,
             switch(settings.preferences.group_threads).on_toggle(Message::GroupThreads),
         ),
     )
 }
 
 fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
+    let locale = i18n::current();
+    let t = locale.settings();
     let updates = &settings.desktop_updates;
     let action = updates.action().map(Message::DesktopUpdate);
     column![
         group(
-            "App",
-            setting(
+            t.app_group,
+            setting_keyed(
                 "Version",
-                "Ice Code Desktop",
+                t.version_title,
+                t.ice_code_desktop,
                 text(updater::VERSION).size(13).color(cs.muted),
             ),
         ),
         group(
-            "Updates",
+            t.updates_group,
             column![
-                setting(
+                setting_keyed(
                     "Update track",
-                    "Choose which releases Ice Code Desktop checks for.",
+                    t.update_track_title,
+                    t.update_track_desc,
                     select(Some(updates.channel()), Message::UpdateChannel)
-                        .options([Channel::Nightly, Channel::Stable])
+                        .option(Channel::Nightly, locale.channel_label(Channel::Nightly))
+                        .option(Channel::Stable, locale.channel_label(Channel::Stable))
                         .disabled(!updates.can_change_channel()),
                 ),
                 separator(),
-                setting(
+                setting_keyed(
                     "Desktop updates",
+                    t.desktop_updates_title,
                     updates.description(),
                     row![
                         updates.notes_url().map(|_| style::control(
-                            "Release notes",
+                            t.release_notes,
                             ButtonStyle::Quiet
                         )
                         .size(ButtonSize::Sm)
@@ -397,11 +425,12 @@ fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
             ],
         ),
         group(
-            "Legal",
-            setting(
+            t.legal_group,
+            setting_keyed(
                 "Open source licenses",
-                "View the license for the T3 Code reference implementation.",
-                style::control("View license", ButtonStyle::Quiet)
+                t.page_licenses,
+                t.licenses_desc,
+                style::control(t.view_license, ButtonStyle::Quiet)
                     .size(ButtonSize::Sm)
                     .on_press(Message::Page(Page::Licenses)),
             ),
@@ -412,10 +441,13 @@ fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
 }
 
 fn archive<'a>(settings: &'a Settings, backend: &'a Backend, cs: Colors) -> Element<'a, Message> {
+    let locale = i18n::current();
+    let t = locale.settings();
+    let common = locale.common();
     let query = settings.archive_query.trim().to_lowercase();
     let mut content = column![
         container(
-            input("Search archived threads", &settings.archive_query)
+            input(t.search_archived_placeholder, &settings.archive_query)
                 .on_input(Message::ArchiveQuery)
                 .width(Fill)
         )
@@ -432,33 +464,33 @@ fn archive<'a>(settings: &'a Settings, backend: &'a Backend, cs: Colors) -> Elem
         .collect();
     threads.sort_by(|a, b| b.metadata.archived_at.cmp(&a.metadata.archived_at));
     if threads.is_empty() {
-        content = content.push(note("No archived threads", cs));
+        content = content.push(note(t.no_archived_threads, cs));
     }
     for thread in threads {
         let project = backend
             .workspace
             .projects
             .get(&thread.project_id)
-            .map_or("Unavailable project", |project| project.title.as_str());
+            .map_or(t.unavailable_project, |project| project.title.as_str());
         let controls = if settings.delete_thread.as_deref() == Some(&thread.id) {
             row![
-                style::control("Cancel", ButtonStyle::Quiet).on_press(Message::CancelDelete),
-                style::control("Delete permanently", ButtonStyle::Primary)
+                style::control(common.cancel, ButtonStyle::Quiet).on_press(Message::CancelDelete),
+                style::control(t.delete_permanently, ButtonStyle::Primary)
                     .on_press(Message::ConfirmDelete),
             ]
         } else {
             row![
-                style::control("Open", ButtonStyle::Quiet)
+                style::control(common.open, ButtonStyle::Quiet)
                     .on_press(Message::OpenThread(thread.id.clone())),
                 style::icon_button(
                     lucide::ARCHIVE_RESTORE,
-                    "Restore thread",
+                    t.restore_thread_tooltip,
                     ButtonStyle::Quiet,
                     Some(Message::RestoreThread(thread.id.clone())),
                 ),
                 style::icon_button(
                     lucide::TRASH_2,
-                    "Delete thread",
+                    t.delete_thread_tooltip,
                     ButtonStyle::Quiet,
                     Some(Message::DeleteThread(thread.id.clone())),
                 ),
@@ -470,5 +502,5 @@ fn archive<'a>(settings: &'a Settings, backend: &'a Backend, cs: Colors) -> Elem
             controls.spacing(6).align_y(Center),
         ));
     }
-    group("Archived threads", content)
+    group(t.archived_threads_group, content)
 }

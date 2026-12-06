@@ -1,5 +1,8 @@
 use super::{Message, sidebar};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n::{self, Locale},
+    style::{self, ButtonStyle, Colors},
+};
 use ice::orchestration::{Project, Thread, Workspace};
 use iced::{
     Element, Fill, Task,
@@ -93,9 +96,10 @@ impl FilePicker {
 
 impl Search {
     pub(super) fn palette_input(&self) -> Option<(&'static str, &str)> {
+        let pt = i18n::panels();
         match self {
-            Self::Palette(q) => Some(("Search commands, projects, and threads…", q)),
-            Self::Files(files) => Some(("Search files…", &files.query)),
+            Self::Palette(q) => Some((pt.palette_placeholder, q)),
+            Self::Files(files) => Some((pt.files_placeholder, &files.query)),
             _ => None,
         }
     }
@@ -134,12 +138,10 @@ impl Search {
                     Self::Palette(q) => std::mem::take(q),
                     _ => String::new(),
                 };
+                let pt = i18n::panels();
                 let (notice, task) = match project {
-                    None => ("Open a project to search its files.", Task::none()),
-                    Some(_) if remote => (
-                        "File previews are available in local workspaces.",
-                        Task::none(),
-                    ),
+                    None => (pt.files_open_project_notice, Task::none()),
+                    Some(_) if remote => (pt.files_local_only_notice, Task::none()),
                     Some(project) => {
                         let root = thread
                             .and_then(|t| t.metadata.worktree_path.as_ref())
@@ -154,7 +156,7 @@ impl Search {
                             }),
                             move |result| Message::Search(Event::Indexed(request, result)),
                         );
-                        ("Indexing workspace files…", task)
+                        (pt.files_indexing_notice, task)
                     }
                 };
                 *self = Self::Files(FilePicker {
@@ -239,9 +241,10 @@ impl Search {
             .map(|t| matches(t, &folded).collect::<Vec<_>>())
             .unwrap_or_default();
         let current = hits.get(*index);
+        let pt = i18n::panels();
         let change = |event| Message::Search(event);
         let bar = row![
-            text_input("Find in thread", query)
+            text_input(pt.find_placeholder, query)
                 .id("thread-find")
                 .on_input(|q| Message::Search(Event::Query(q)))
                 .on_submit(change(Event::Step(true)))
@@ -253,19 +256,19 @@ impl Search {
             )),
             style::icon_button(
                 lucide::CHEVRON_UP,
-                "Previous match",
+                pt.find_previous,
                 ButtonStyle::Quiet,
                 current.map(|_| change(Event::Step(false)))
             ),
             style::icon_button(
                 lucide::CHEVRON_DOWN,
-                "Next match",
+                pt.find_next,
                 ButtonStyle::Quiet,
                 current.map(|_| change(Event::Step(true)))
             ),
             style::icon_button(
                 lucide::X,
-                "Close find",
+                pt.find_close,
                 ButtonStyle::Quiet,
                 Some(change(Event::Close))
             ),
@@ -293,6 +296,13 @@ impl super::Workbench {
         cs: Colors,
         bindings: &'a crate::app::settings::keybindings::Keybindings,
     ) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
+        let alt_locale = match locale {
+            Locale::En => Locale::ZhCn,
+            Locale::ZhCn => Locale::En,
+        };
+        let alt = alt_locale.panels();
         let project = self.project.as_ref();
         let top = if viewport.width >= 640.0 {
             viewport.height * 0.1
@@ -313,9 +323,9 @@ impl super::Workbench {
                     if files.matches.is_empty() {
                         empty = Some(files.notice.clone().unwrap_or_else(|| {
                             if query.trim().is_empty() {
-                                "No files found."
+                                pt.files_none_found
                             } else {
-                                "No matching files."
+                                pt.files_no_matches
                             }
                             .into()
                         }));
@@ -347,50 +357,74 @@ impl super::Workbench {
                     let mut actions = vec![
                         (
                             project.map_or_else(
-                                || "New thread".into(),
-                                |p| format!("New thread in {}", p.title),
+                                || pt.action_new_thread.into(),
+                                |p| locale.new_thread_in_project(&p.title),
                             ),
+                            Some(project.map_or_else(
+                                || alt.action_new_thread.into(),
+                                |p| alt_locale.new_thread_in_project(&p.title),
+                            )),
                             choose(sidebar::Message::NewThread),
                         ),
-                        ("Go to file".into(), Event::Files),
+                        (
+                            pt.action_go_to_file.into(),
+                            Some(alt.action_go_to_file.into()),
+                            Event::Files,
+                        ),
                     ];
                     if self.thread.is_some() && !self.agents.active() {
-                        actions.push(("Find in current thread".into(), Event::Find));
+                        actions.push((
+                            pt.action_find_in_thread.into(),
+                            Some(alt.action_find_in_thread.into()),
+                            Event::Find,
+                        ));
                     }
                     actions.extend([
                         (
-                            "Open workspace".into(),
+                            pt.action_open_workspace.into(),
+                            Some(alt.action_open_workspace.into()),
                             choose(sidebar::Message::OpenFolder),
                         ),
                         (
-                            "Search threads".into(),
+                            pt.action_search_threads.into(),
+                            Some(alt.action_search_threads.into()),
                             choose(sidebar::Message::FocusSearch),
                         ),
-                        ("Settings".into(), choose(sidebar::Message::Settings)),
-                        ("Usage".into(), choose(sidebar::Message::Usage)),
+                        (
+                            locale.common().settings.into(),
+                            Some(alt_locale.common().settings.into()),
+                            choose(sidebar::Message::Settings),
+                        ),
+                        (
+                            locale.workbench().usage_title.into(),
+                            Some(alt_locale.workbench().usage_title.into()),
+                            choose(sidebar::Message::Usage),
+                        ),
                     ]);
                     let groups = [
-                        ("Actions", actions),
+                        (pt.palette_group_actions, actions),
                         (
-                            "Projects",
+                            pt.palette_group_projects,
                             ws.projects
                                 .values()
                                 .map(|p| {
                                     (
                                         p.title.clone(),
+                                        None,
                                         choose(sidebar::Message::Project(p.id.clone())),
                                     )
                                 })
                                 .collect(),
                         ),
                         (
-                            "Threads",
+                            pt.palette_group_threads,
                             ws.threads
                                 .values()
                                 .filter(|t| !t.is_side_chat() && !t.is_subagent())
                                 .map(|t| {
                                     (
                                         t.title.clone(),
+                                        None,
                                         choose(sidebar::Message::Thread(t.id.clone())),
                                     )
                                 })
@@ -402,14 +436,19 @@ impl super::Workbench {
                     for (group, items) in groups {
                         let mut items = items
                             .into_iter()
-                            .filter(|(name, _)| name.to_lowercase().contains(&query))
+                            .filter(|(name, alias, _)| {
+                                name.to_lowercase().contains(&query)
+                                    || alias
+                                        .as_deref()
+                                        .is_some_and(|other| other.to_lowercase().contains(&query))
+                            })
                             .peekable();
                         if items.peek().is_none() {
                             continue;
                         }
                         any = true;
                         list = list.push(group_label(group, cs));
-                        for (name, event) in items {
+                        for (name, _, event) in items {
                             list = list.item(
                                 container(text(name).size(13)).padding([6, 8]),
                                 Some(Message::Search(event)),
@@ -417,7 +456,7 @@ impl super::Workbench {
                         }
                     }
                     if !any {
-                        empty = Some("No results found.".into());
+                        empty = Some(pt.palette_no_results.into());
                     }
                 }
                 let list_height = (viewport.height - top - 110.0).clamp(40.0, 324.0);
@@ -445,11 +484,21 @@ impl super::Workbench {
                 let footer = row![
                     kbd("↑"),
                     kbd("↓"),
-                    text("Navigate").size(12),
+                    text(pt.palette_navigate).size(12),
                     kbd("Enter"),
-                    text(if files_mode { "Open file" } else { "Select" }).size(12),
+                    text(if files_mode {
+                        pt.open_file
+                    } else {
+                        pt.palette_select
+                    })
+                    .size(12),
                     kbd("Esc"),
-                    text(if files_mode { "Back" } else { "Close" }).size(12)
+                    text(if files_mode {
+                        locale.common().back
+                    } else {
+                        locale.common().close
+                    })
+                    .size(12)
                 ]
                 .spacing(5)
                 .align_y(iced::Center)

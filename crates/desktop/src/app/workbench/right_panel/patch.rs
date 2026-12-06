@@ -3,7 +3,7 @@ use iced::{
     widget::{Column, column, container, row, scrollable, scrollable::Scrollbar, text},
 };
 
-use crate::app::{settings::DiffLayout, style::Colors};
+use crate::app::{i18n, settings::DiffLayout, style::Colors};
 
 const MAX_ROWS: usize = 5_000;
 const MAX_LINE_BYTES: usize = 8_192;
@@ -62,10 +62,8 @@ fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollab
         );
     }
     if lines.next().is_some() {
-        rendered = rendered.push(
-            container(text("Showing the first 5,000 lines of this patch.").size(12))
-                .padding([6, 12]),
-        );
+        rendered = rendered
+            .push(container(text(i18n::panels().patch_first_5000_lines).size(12)).padding([6, 12]));
     }
     let bar = Scrollbar::new().width(6).scroller_width(4);
     scrollable(rendered)
@@ -140,10 +138,8 @@ fn split_view<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrol
     }
     rendered = split_changes(rendered, &mut removed, &mut added, colors);
     if lines.next().is_some() {
-        rendered = rendered.push(
-            container(text("Showing the first 5,000 lines of this patch.").size(12))
-                .padding([6, 12]),
-        );
+        rendered = rendered
+            .push(container(text(i18n::panels().patch_first_5000_lines).size(12)).padding([6, 12]));
     }
     scrollable(rendered.width(Fill)).width(Fill).height(Fill)
 }

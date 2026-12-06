@@ -18,7 +18,7 @@ use shadcn_iced::{
 use uuid::Uuid;
 
 use crate::app::{
-    backend, scrolling,
+    backend, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -61,18 +61,20 @@ impl Source {
     const ALL: [Self; 3] = [Self::Local, Self::New, Self::Clone];
 
     fn label(self) -> &'static str {
+        let pt = i18n::panels();
         match self {
-            Self::Local => "Local folder",
-            Self::New => "New project",
-            Self::Clone => "Repository URL",
+            Self::Local => pt.picker_local_folder,
+            Self::New => pt.picker_new_project,
+            Self::Clone => pt.picker_repo_url,
         }
     }
 
     fn submit_label(self) -> &'static str {
+        let pt = i18n::panels();
         match self {
-            Self::Local => "Use this folder",
-            Self::New => "Create project",
-            Self::Clone => "Clone repository",
+            Self::Local => pt.picker_use_folder,
+            Self::New => pt.picker_create_project,
+            Self::Clone => pt.picker_clone_repo,
         }
     }
 }
@@ -143,7 +145,7 @@ impl Picker {
 
     fn prepare(&mut self, session: Option<&Session>) -> Action {
         let Some(session) = session.cloned() else {
-            self.error = Some("The workspace service is unavailable".to_owned());
+            self.error = Some(i18n::panels().picker_service_unavailable.to_owned());
             return Action::None;
         };
         let parent = PathBuf::from(self.input.trim());
@@ -242,6 +244,7 @@ impl Picker {
     }
 
     pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+        let pt = i18n::panels();
         let busy = self.preparing.is_some();
         let sources = Source::ALL
             .into_iter()
@@ -255,7 +258,7 @@ impl Picker {
                 row.push(
                     style::control(
                         if self.server.is_some() {
-                            "Remote folder"
+                            pt.picker_remote_folder
                         } else {
                             source.label()
                         },
@@ -265,9 +268,9 @@ impl Picker {
                 )
             });
         let directory_label = if self.source == Source::Local {
-            "Directory path"
+            pt.picker_directory_path
         } else {
-            "Parent folder"
+            pt.picker_parent_folder
         };
         let mut directory = input(directory_label, &self.input)
             .invalid(self.error.is_some() && self.source == Source::Local)
@@ -279,7 +282,7 @@ impl Picker {
         let path = row![
             (self.source != Source::Local).then(|| text(directory_label).size(style::TEXT_SIZE)),
             directory,
-            style::control("Browse", ButtonStyle::Quiet)
+            style::control(i18n::common().browse, ButtonStyle::Quiet)
                 .on_press_maybe((!busy).then_some(Message::Browse)),
         ]
         .spacing(8)
@@ -287,7 +290,7 @@ impl Picker {
         let mut list = column![].spacing(3);
         if let Some(listing) = &self.listing {
             if let Some(parent) = listing.parent.parent() {
-                list = list.push(folder_row("↑ Parent folder", parent, busy));
+                list = list.push(folder_row(pt.picker_up_parent_folder, parent, busy));
             }
             for directory in &listing.directories {
                 let name = directory
@@ -300,7 +303,8 @@ impl Picker {
         }
         let mut body = column![sources].spacing(10);
         if self.source == Source::Clone {
-            let mut remote = input("Git repository URL", &self.remote).text_size(style::TEXT_SIZE);
+            let mut remote =
+                input(pt.picker_git_repo_url, &self.remote).text_size(style::TEXT_SIZE);
             if !busy {
                 remote = remote.on_input(Message::Remote);
             }
@@ -308,9 +312,9 @@ impl Picker {
         }
         if self.source != Source::Local {
             let label = if self.source == Source::New {
-                "Project name"
+                pt.picker_project_name
             } else {
-                "New folder name"
+                pt.picker_new_folder_name
             };
             let mut name = input(label, &self.name).text_size(style::TEXT_SIZE);
             if !busy {
@@ -323,17 +327,17 @@ impl Picker {
             body = body.push(text(error).size(13).color(cs.danger));
         }
         let label = match (busy, self.source) {
-            (true, Source::Clone) => "Cloning…",
-            (true, _) => "Creating…",
+            (true, Source::Clone) => pt.picker_cloning,
+            (true, _) => pt.picker_creating,
             (false, source) => source.submit_label(),
         };
         let open = style::control(label, ButtonStyle::Primary)
             .on_press_maybe((!busy && self.ready()).then_some(Message::Open));
         let panel = card()
             .size(Size::Sm)
-            .title("Add project")
+            .title(i18n::workbench().add_project)
             .action(
-                style::control("Cancel", ButtonStyle::Quiet)
+                style::control(i18n::common().cancel, ButtonStyle::Quiet)
                     .on_press_maybe((!busy).then_some(Message::Cancel)),
             )
             .content(body.push(scrolling::vertical(list, |scroll| scroll.height(Fill))))

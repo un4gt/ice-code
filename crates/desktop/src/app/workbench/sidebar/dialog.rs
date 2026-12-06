@@ -11,7 +11,10 @@ use shadcn_iced::{
 use time::OffsetDateTime;
 
 use super::{Message as SidebarMessage, snooze};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n,
+    style::{self, ButtonStyle, Colors},
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Open {
@@ -97,18 +100,21 @@ pub(super) fn view<'a>(
     let Some(active) = active else {
         return overlay.into();
     };
+    let locale = i18n::current();
+    let wt = locale.workbench();
+    let common = locale.common();
     let submit = SidebarMessage::Dialog(Message::Submit);
     let can_submit = active.mutation(now).is_some();
     let (overlay, confirm, destructive) = match &active.kind {
         Open::Rename { .. } => {
-            let mut name = input("Thread title", &active.input)
+            let mut name = input(wt.dialog_thread_title_placeholder, &active.input)
                 .on_input(|value| SidebarMessage::Dialog(Message::Edit(value)));
             if can_submit {
                 name = name.on_submit(submit.clone());
             }
             (
-                overlay.title("Rename thread").content(name),
-                "Rename",
+                overlay.title(wt.menu_rename_thread).content(name),
+                wt.dialog_rename_action,
                 false,
             )
         }
@@ -121,44 +127,46 @@ pub(super) fn view<'a>(
             let error = !can_submit && !active.input.trim().is_empty();
             (
                 overlay
-                    .title("Snooze thread")
-                    .description("Enter a future date and time in your local time zone.")
+                    .title(wt.dialog_snooze_title)
+                    .description(wt.dialog_snooze_desc)
                     .content(
                         column![
                             date,
-                            error.then(|| text("Enter a valid future time as YYYY-MM-DD HH:MM.")
-                                .size(12)
-                                .color(cs.danger)),
+                            error.then(|| text(wt.dialog_snooze_invalid).size(12).color(cs.danger)),
                         ]
                         .spacing(6),
                     ),
-                "Snooze",
+                wt.menu_snooze,
                 false,
             )
         }
         Open::Confirm { title, kind, .. } => match kind {
             Confirmation::Unpin => (
-                overlay.title("Unpin thread").description(format!("Unpin “{title}”?")),
-                "Unpin",
+                overlay
+                    .title(wt.menu_unpin_thread)
+                    .description(locale.confirm_unpin_desc(title)),
+                wt.dialog_unpin_action,
                 false,
             ),
             Confirmation::Archive => (
-                overlay.title("Archive thread").description(format!("Archive “{title}”?")),
-                "Archive",
+                overlay
+                    .title(wt.menu_archive_thread)
+                    .description(locale.confirm_archive_desc(title)),
+                wt.dialog_archive_action,
                 false,
             ),
             Confirmation::Delete => (
-                overlay.title("Delete thread").description(format!(
-                    "Deleting “{title}” stops any running turn and removes its conversation history."
-                )),
-                "Delete",
+                overlay
+                    .title(wt.dialog_delete_title)
+                    .description(locale.confirm_delete_desc(title)),
+                common.delete,
                 true,
             ),
         },
     };
     overlay
         .footer_buttons(|fill| {
-            let cancel = style::control("Cancel", ButtonStyle::Plain)
+            let cancel = style::control(common.cancel, ButtonStyle::Plain)
                 .size(Size::Sm)
                 .on_press(close.clone());
             let confirm = button(confirm)

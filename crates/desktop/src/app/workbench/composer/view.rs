@@ -13,6 +13,7 @@ use shadcn_iced::{
 
 use super::{Composer, Defaults, Draft, Message, active_run, model_picker};
 use crate::app::{
+    i18n,
     settings::{SendShortcut, Settings, keybindings::Keybindings, typography::Typography},
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
@@ -48,6 +49,8 @@ impl Composer {
         viewport: Size,
         cs: Colors,
     ) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let ct = locale.composer();
         let draft = self.current();
         let input_size = settings.preferences.typography.input_size();
         let send_shortcut = settings.preferences.send_shortcut;
@@ -63,7 +66,7 @@ impl Composer {
         let controls = row![
             container(style::icon_button(
                 lucide::PAPERCLIP,
-                "Attach files",
+                ct.attach_files,
                 ButtonStyle::Quiet,
                 (self.active.is_some()
                     && !draft.sending
@@ -98,16 +101,14 @@ impl Composer {
         if let Some(thread) = thread {
             for (index, queued) in thread.queued.iter().enumerate() {
                 let prompt = if queued.run.prompt.is_empty() {
-                    "Attachment"
+                    ct.attachment
                 } else {
                     &queued.run.prompt
                 };
                 body = body.push(
-                    text(format!(
-                        "Queued {} · {}",
-                        index + 1,
-                        super::super::sidebar::short(prompt, 72)
-                    ))
+                    text(
+                        locale.queued_message(index + 1, &super::super::sidebar::short(prompt, 72)),
+                    )
                     .size(input_size)
                     .color(cs.muted),
                 );
@@ -161,7 +162,7 @@ impl Composer {
                     text(label).size(12),
                     style::icon_button(
                         lucide::X,
-                        "Remove attachment",
+                        ct.remove_attachment,
                         ButtonStyle::Quiet,
                         (!draft.sending).then_some(Message::RemoveAttachment(index)),
                     ),
@@ -177,7 +178,7 @@ impl Composer {
         }
         if draft.fresh_context {
             body = body.push(
-                text("Next message starts a fresh session")
+                text(ct.fresh_session_notice)
                     .size(style::TEXT_SIZE)
                     .color(cs.muted),
             );
@@ -286,7 +287,7 @@ fn editor<'a>(
     let max_height = (window_height * 0.24).clamp(line_height * 2.0, line_height * 10.0);
     let editor = text_editor(&draft.text)
         .id(EDITOR)
-        .placeholder("Ask anything. @ files, $ skills, / commands")
+        .placeholder(i18n::composer().placeholder)
         .min_height(line_height * 2.0 + padding[0] * 2.0)
         .max_height(max_height)
         .font(font)

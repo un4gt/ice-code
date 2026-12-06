@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::super::gallery;
 use super::{Message, media};
 use crate::app::{
+    i18n,
     settings::typography::Typography,
     style::{self, ButtonStyle, Colors},
 };
@@ -347,9 +348,9 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             .action(style::icon_button(
                 lucide::WRAP_TEXT,
                 if wrap {
-                    "Disable line wrap"
+                    i18n::transcript().disable_line_wrap
                 } else {
-                    "Wrap lines"
+                    i18n::transcript().wrap_lines
                 },
                 if wrap {
                     ButtonStyle::Selected
@@ -402,12 +403,13 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             name: title.clone(),
             source: gallery::Source::Markdown(url.clone()),
         });
+        let tt = i18n::transcript();
         let status = match self.images.get(url) {
             Some(media::ImageState::Ready(handle)) => {
                 return gallery::thumbnail(media::picture(handle, 560.0, 360.0), inspect);
             }
-            Some(media::ImageState::Failed(_)) => "Image unavailable",
-            _ => "Loading image…",
+            Some(media::ImageState::Failed(_)) => tt.image_unavailable,
+            _ => tt.loading_image,
         };
         style::control_with(
             row![

@@ -2804,3 +2804,129 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn switching_display_language_updates_settings_workbench_and_command_palette_live()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::{
+        i18n::{Language, Locale, LocaleGuard},
+        settings::{Message as SettingsMessage, Page},
+    };
+
+    let _guard = LocaleGuard::enter(Locale::En);
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.show(None);
+    let _ = settings.update(SettingsMessage::Page(Page::Appearance));
+    let backend = Backend::default();
+    let mut workbench = Workbench::default();
+    let mut ui = Interface::new(Size::new(1100.0, 740.0)).await?;
+
+    let en_appearance = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(en_appearance.at("Display language").is_some());
+    assert!(en_appearance.at("Interface").is_some());
+    assert!(
+        en_appearance
+            .containers
+            .contains_key(&Id::from("settings-row/Display language"))
+    );
+
+    let _ = settings.update(SettingsMessage::DisplayLanguage(Language::ZhCn));
+    let zh_appearance = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(zh_appearance.at("界面语言").is_some());
+    assert!(zh_appearance.at("界面").is_some());
+    assert!(zh_appearance.at("Display language").is_none());
+    assert!(
+        zh_appearance
+            .containers
+            .contains_key(&Id::from("settings-row/Display language"))
+    );
+
+    let _ = settings.update(SettingsMessage::Page(Page::General));
+    let zh_general = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(zh_general.at("通知").is_some());
+    assert!(
+        zh_general
+            .containers
+            .contains_key(&Id::from("settings-row/Delete confirmation"))
+    );
+
+    let _ = settings.update(SettingsMessage::Close);
+    let zh_empty = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(zh_empty.at("打开工作区").is_some());
+    assert!(zh_empty.at("添加项目").is_some());
+
+    // Bilingual command palette: English query in Chinese mode
+    let _ = workbench.update(
+        Message::Search(search::Event::Palette),
+        &backend,
+        &mut settings,
+    );
+    let _ = workbench.update(
+        Message::Search(search::Event::Query("Settings".into())),
+        &backend,
+        &mut settings,
+    );
+    let zh_palette = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(zh_palette.at("设置").is_some());
+    let _ = workbench.update(
+        Message::Search(search::Event::Close),
+        &backend,
+        &mut settings,
+    );
+
+    // Switch back to English and verify Chinese query also matches command palette
+    let _ = settings.update(SettingsMessage::DisplayLanguage(Language::En));
+    let en_empty = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(en_empty.at("Open a workspace").is_some());
+    assert!(en_empty.at("Add project").is_some());
+
+    let _ = workbench.update(
+        Message::Search(search::Event::Palette),
+        &backend,
+        &mut settings,
+    );
+    let _ = workbench.update(
+        Message::Search(search::Event::Query("设置".into())),
+        &backend,
+        &mut settings,
+    );
+    let en_palette = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(en_palette.at("Settings").is_some());
+    Ok(())
+}

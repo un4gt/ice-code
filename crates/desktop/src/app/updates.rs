@@ -6,6 +6,7 @@ use shadcn_iced::{button::Size, dialog::dialog};
 use tokio::sync::watch;
 
 use super::{
+    i18n,
     style::{self, ButtonStyle},
     updater::{self, Channel, Download, Release},
 };
@@ -49,10 +50,7 @@ pub(super) struct State {
 
 impl fmt::Display for Channel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Nightly => "Nightly",
-            Self::Stable => "Stable",
-        })
+        f.write_str(i18n::current().channel_label(*self))
     }
 }
 
@@ -106,14 +104,15 @@ impl State {
     }
 
     pub(super) fn label(&self) -> &'static str {
+        let t = i18n::updates();
         match self.phase {
-            Phase::Checking => "Checking…",
-            Phase::Downloading(_) => "Downloading…",
-            Phase::Confirming => "Confirm restart",
-            Phase::Installing => "Restarting…",
-            _ if self.download.is_some() => "Restart to update",
-            _ if self.release.is_some() => "Download update",
-            _ => "Check for updates",
+            Phase::Checking => t.checking,
+            Phase::Downloading(_) => t.downloading,
+            Phase::Confirming => t.confirm_restart,
+            Phase::Installing => t.restarting,
+            _ if self.download.is_some() => t.restart_to_update,
+            _ if self.release.is_some() => t.download_update,
+            _ => t.check_for_updates,
         }
     }
 
@@ -137,24 +136,24 @@ impl State {
     }
 
     pub(super) fn description(&self) -> String {
+        let locale = i18n::current();
+        let t = locale.updates();
         if !self.enabled {
-            return "Desktop updates are unavailable for this build.".to_owned();
+            return t.unavailable_for_build.to_owned();
         }
         if let Some(error) = &self.error {
             return error.clone();
         }
         match self.phase {
-            Phase::Checking => format!("Checking the {} channel…", self.channel),
-            Phase::Downloading(percent) => format!("Downloading desktop update · {percent}%"),
-            Phase::Installing => "Preparing to restart Ice Code Desktop…".to_owned(),
+            Phase::Checking => locale.update_checking_channel(self.channel),
+            Phase::Downloading(percent) => locale.update_downloading_percent(percent),
+            Phase::Installing => t.preparing_restart.to_owned(),
             _ if let Some(download) = &self.download => {
-                format!("Version {} is ready to install.", download.version)
+                locale.update_ready_to_install(&download.version)
             }
-            _ if let Some(release) = &self.release => {
-                format!("Version {} is available.", release.version)
-            }
-            Phase::Current => format!("You’re up to date on {}.", self.channel),
-            _ => format!("Check the {} channel for a new version.", self.channel),
+            _ if let Some(release) = &self.release => locale.update_available(&release.version),
+            Phase::Current => locale.update_up_to_date(self.channel),
+            _ => locale.update_check_channel(self.channel),
         }
     }
 
@@ -267,26 +266,22 @@ impl State {
             return None;
         }
         let download = self.download.as_ref()?;
-        let mut message = format!(
-            "Restart Ice Code Desktop to install version {}?",
-            download.version
-        );
-        if workspace
+        let has_active = workspace
             .threads
             .values()
-            .any(|thread| thread.runs.iter().any(|run| run.status.is_active()))
-        {
-            message.push_str(" Running local agent tasks will be interrupted.");
-        }
+            .any(|thread| thread.runs.iter().any(|run| run.status.is_active()));
+        let locale = i18n::current();
+        let t = locale.updates();
+        let message = locale.update_confirm_message(&download.version, has_active);
         Some(
             dialog(Space::new().width(Fill).height(Fill), true)
-                .title("Restart to update")
+                .title(t.restart_to_update)
                 .description(message)
                 .on_close(false)
                 .footer_buttons(|fill| {
                     [
-                        ("Cancel", ButtonStyle::Plain, false),
-                        ("Restart to update", ButtonStyle::Primary, true),
+                        (locale.common().cancel, ButtonStyle::Plain, false),
+                        (t.restart_to_update, ButtonStyle::Primary, true),
                     ]
                     .map(|(label, variant, confirmed)| {
                         let button = style::control(label, variant)

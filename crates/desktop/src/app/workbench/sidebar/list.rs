@@ -23,6 +23,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{Message, Sidebar, View, menu, short, thread_row};
 use crate::app::{
+    i18n,
     settings::ProjectOrder,
     style::{self, ButtonStyle, Colors},
 };
@@ -185,8 +186,9 @@ impl Sidebar {
                 }
             }
         }
+        let wt = i18n::workbench();
         if !drafts.is_empty() {
-            rows.push(Row::Heading("Drafts", drafts.len(), true, None));
+            rows.push(Row::Heading(wt.section_drafts, drafts.len(), true, None));
             rows.extend(
                 drafts
                     .into_iter()
@@ -195,21 +197,25 @@ impl Sidebar {
         }
         for (section, mut entries) in entries {
             let (label, expanded, toggle) = match section {
-                Section::Pinned => ("Pinned", true, None),
-                Section::Active => ("Active", self.active, Some(Message::ToggleActive)),
-                Section::Working => ("Working", self.working, Some(Message::ToggleWorking)),
+                Section::Pinned => (wt.section_pinned, true, None),
+                Section::Active => (wt.section_active, self.active, Some(Message::ToggleActive)),
+                Section::Working => (
+                    wt.section_working,
+                    self.working,
+                    Some(Message::ToggleWorking),
+                ),
                 Section::Settled => (
-                    "Settled",
+                    wt.section_settled,
                     self.settled || !query.is_empty(),
                     Some(Message::ToggleSettled),
                 ),
                 Section::Snoozed => (
-                    "Snoozed",
+                    wt.section_snoozed,
                     self.snoozed || !query.is_empty(),
                     Some(Message::ToggleSnoozed),
                 ),
                 Section::Archived => (
-                    "Archived",
+                    wt.section_archived,
                     self.archived || !query.is_empty(),
                     Some(Message::ToggleArchived),
                 ),
@@ -279,14 +285,14 @@ impl Sidebar {
             }
         }
         let empty = if view.workspace.projects.is_empty() {
-            Some("Add a project to get started.")
+            Some(wt.empty_add_project)
         } else if !has_threads
             && !query.is_empty()
             && !projects.iter().any(|project| project_matches(project))
         {
-            Some("No matching threads")
+            Some(wt.empty_no_matching_threads)
         } else if !has_threads && query.is_empty() && filter.is_some() {
-            Some("No threads in this project")
+            Some(wt.empty_no_project_threads)
         } else {
             None
         };
@@ -317,12 +323,13 @@ impl Sidebar {
                 .then(|| view.keybindings.jump_label(slot))
                 .flatten()
         };
+        let locale = i18n::current();
         let mut list = Column::new().width(Fill).spacing(2);
         for row in self.rows(view, now) {
             let element: Element<_> = match row {
                 Row::Filter(project) => style::control_with(
                     row![
-                        text(format!("Filtered by {}", short(&project.title, 20))).size(12),
+                        text(locale.filtered_by(&short(&project.title, 20))).size(12),
                         Space::new().width(Fill),
                         lucide::X.sized(13)
                     ]
@@ -354,7 +361,7 @@ impl Sidebar {
                     style::control_with(
                         row![
                             avatars,
-                            text(format!("{count} working…")).size(12).color(cs.muted),
+                            text(locale.working_count(count)).size(12).color(cs.muted),
                             Space::new().width(Fill),
                             lucide::CHEVRON_RIGHT.sized(12).color(cs.muted)
                         ]
@@ -415,11 +422,16 @@ pub(in crate::app::workbench) fn draft_heading(
     input_size: f32,
     cs: Colors,
 ) -> Element<'static, Message> {
+    let wt = i18n::workbench();
     let heading_size = (input_size * 1.5).clamp(17.0, 30.0);
     let inline = width >= heading_size * 23.0;
     let name_width = width - if inline { heading_size * 11.5 } else { 28.0 };
     let title = short(&project.title, if inline { 28 } else { 36 });
-    let label = if inline { format!("{title}?") } else { title };
+    let label = if inline && wt.draft_heading_suffix.is_empty() {
+        format!("{title}?")
+    } else {
+        title
+    };
     let name = container(
         text(label)
             .size(if inline { heading_size } else { input_size })
@@ -445,19 +457,22 @@ pub(in crate::app::workbench) fn draft_heading(
         );
     }
     let choices = choices.separator().item(
-        item("Add project")
+        item(wt.add_project)
             .icon(lucide::FOLDER_PLUS)
             .on_select(Message::OpenFolder),
     );
     let picker =
         dropdown_menu(tooltip(trigger, project.title.clone()), choices).align(Align::Center);
     if inline {
-        row![text("What should we build in").size(heading_size), picker]
-            .align_y(Center)
-            .into()
+        let mut line =
+            row![text(wt.draft_heading_prefix).size(heading_size), picker].align_y(Center);
+        if !wt.draft_heading_suffix.is_empty() {
+            line = line.push(text(wt.draft_heading_suffix).size(heading_size));
+        }
+        line.into()
     } else {
         column![
-            text("What should we build?")
+            text(wt.draft_heading_stacked)
                 .size(heading_size)
                 .align_x(Center),
             picker,

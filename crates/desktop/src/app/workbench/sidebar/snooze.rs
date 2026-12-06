@@ -1,31 +1,34 @@
 use time::{Duration, OffsetDateTime, PrimitiveDateTime, UtcOffset, format_description};
 
+use crate::app::i18n;
+
 const FORMAT: &str = "[year]-[month]-[day] [hour]:[minute]";
 pub(super) const PLACEHOLDER: &str = "YYYY-MM-DD HH:MM";
 
 pub(super) fn presets(now: OffsetDateTime) -> impl Iterator<Item = (&'static str, OffsetDateTime)> {
+    let wt = i18n::workbench();
     let offset = UtcOffset::local_offset_at(now).unwrap_or(UtcOffset::UTC);
     let today = now.to_offset(offset).date();
     let to_next_monday = 7 - i64::from(today.weekday().number_days_from_monday());
     [
-        ("In 1 hour", Some(now + Duration::hours(1))),
-        ("In 3 hours", Some(now + Duration::hours(3))),
+        (wt.snooze_1h, Some(now + Duration::hours(1))),
+        (wt.snooze_3h, Some(now + Duration::hours(3))),
         (
-            "Today at 18:00",
+            wt.snooze_today_18,
             today
                 .with_hms(18, 0, 0)
                 .ok()
                 .and_then(|at| local_time(at, offset)),
         ),
         (
-            "Tomorrow at 09:00",
+            wt.snooze_tomorrow_9,
             (today + Duration::days(1))
                 .with_hms(9, 0, 0)
                 .ok()
                 .and_then(|at| local_time(at, offset)),
         ),
         (
-            "Next Monday at 09:00",
+            wt.snooze_next_monday_9,
             (today + Duration::days(to_next_monday))
                 .with_hms(9, 0, 0)
                 .ok()

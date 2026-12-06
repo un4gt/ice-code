@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 use super::patch;
 use crate::app::{
-    backend, scrolling,
+    backend, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -309,7 +309,7 @@ impl Panel {
         };
         controls.insert(
             "diff-open-file".into(),
-            Control::button("Open file", action(Message::OpenFile)),
+            Control::button(i18n::panels().open_file, action(Message::OpenFile)),
         );
         if let Load::Ready(files) = &self.files {
             for (index, file) in files.files().iter().enumerate() {
@@ -326,13 +326,15 @@ impl Panel {
         colors: Colors,
         layout: crate::app::settings::DiffLayout,
     ) -> Element<'_, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         let toolbar = row![
-            scope_button(Scope::Changes, "Changes", self.scope),
-            scope_button(Scope::Uncommitted, "Uncommitted", self.scope),
+            scope_button(Scope::Changes, pt.changes, self.scope),
+            scope_button(Scope::Uncommitted, pt.uncommitted, self.scope),
             iced::widget::Space::new().width(Fill),
             style::icon_button(
                 lucide::REFRESH_CW,
-                "Refresh changes",
+                pt.refresh_changes,
                 ButtonStyle::Quiet,
                 Some(Message::Refresh),
             ),
@@ -342,11 +344,11 @@ impl Panel {
         let mut body = column![toolbar].spacing(8);
         match &self.files {
             Load::Idle | Load::Loading => {
-                body = body.push(notice("Loading changes…", colors));
+                body = body.push(notice(pt.loading_changes, colors));
             }
             Load::Failed(error) => body = body.push(error_notice(error, colors)),
             Load::Ready(list) => {
-                let mut base = format!("Base · {}", list.base_label());
+                let mut base = locale.diff_base(list.base_label());
                 if let Some(id) = list.base_commit() {
                     base.push_str(" · ");
                     base.push_str(&id.to_string()[..7]);
@@ -354,20 +356,17 @@ impl Panel {
                 body = body.push(notice(base, colors));
                 if list.truncated || list.rename_detection_limited {
                     let limit = match (list.truncated, list.rename_detection_limited) {
-                        (true, true) => "File list and rename detection reached their limits.",
-                        (true, false) => "Showing the first 500 changed files.",
-                        _ => "Rename detection reached its limit.",
+                        (true, true) => pt.diff_limits_both,
+                        (true, false) => pt.diff_limit_files,
+                        _ => pt.diff_limit_renames,
                     };
                     body = body.push(notice(limit, colors));
                 }
                 if list.worktree_verification_limited {
-                    body = body.push(notice(
-                        "Some changes could not be checked against the worktree.",
-                        colors,
-                    ));
+                    body = body.push(notice(pt.diff_worktree_verification_limited, colors));
                 }
                 if list.files().is_empty() {
-                    body = body.push(notice("No changed files.", colors));
+                    body = body.push(notice(pt.no_changed_files, colors));
                 } else {
                     let files = column(list.files().iter().enumerate().map(|(index, file)| {
                         file_row(index, file, self.selected == Some(index), colors)
@@ -382,7 +381,7 @@ impl Panel {
                     if let Some(file) = self.selected.and_then(|index| list.files().get(index)) {
                         body = body.push(self.patch_view(file, colors, layout));
                     } else {
-                        body = body.push(notice("Select a file to view its diff.", colors));
+                        body = body.push(notice(pt.select_file_for_diff, colors));
                     }
                 }
             }
@@ -396,6 +395,7 @@ impl Panel {
         colors: Colors,
         layout: crate::app::settings::DiffLayout,
     ) -> Element<'_, Message> {
+        let pt = i18n::panels();
         let data = match &self.patch {
             Load::Ready(data) => Some(data),
             _ => None,
@@ -422,7 +422,7 @@ impl Panel {
             if data.project_path.is_some() {
                 header = header.push(
                     container(
-                        style::control("Open file", ButtonStyle::Quiet)
+                        style::control(pt.open_file, ButtonStyle::Quiet)
                             .size(Size::Sm)
                             .text_size(12.0)
                             .on_press(Message::OpenFile),
@@ -433,10 +433,10 @@ impl Panel {
         }
         let mut body = column![header].spacing(5);
         match &self.patch {
-            Load::Idle | Load::Loading => body = body.push(notice("Loading patch…", colors)),
+            Load::Idle | Load::Loading => body = body.push(notice(pt.loading_patch, colors)),
             Load::Failed(error) => {
                 body = body.push(error_notice(error, colors)).push(
-                    style::control("Retry patch", ButtonStyle::Quiet)
+                    style::control(pt.retry_patch, ButtonStyle::Quiet)
                         .size(Size::Sm)
                         .text_size(12.0)
                         .on_press(Message::RetryPatch),
@@ -445,18 +445,15 @@ impl Panel {
             Load::Ready(data) => {
                 let label = match data.kind {
                     PatchKind::Text { .. } => None,
-                    PatchKind::Metadata => Some("File metadata changed."),
-                    PatchKind::Binary => Some("Binary file changed."),
-                    PatchKind::TooLarge => Some("This file is too large to display a patch."),
+                    PatchKind::Metadata => Some(pt.file_metadata_changed),
+                    PatchKind::Binary => Some(pt.binary_file_changed),
+                    PatchKind::TooLarge => Some(pt.file_too_large_for_patch),
                 };
                 if let Some(label) = label {
                     body = body.push(notice(label, colors));
                 }
                 if data.truncated {
-                    body = body.push(notice(
-                        "The patch preview reached its display limit.",
-                        colors,
-                    ));
+                    body = body.push(notice(pt.patch_preview_limit, colors));
                 }
                 if !data.contents.is_empty() {
                     body = body.push(

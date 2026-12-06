@@ -5,7 +5,7 @@ use ice_code_server::local::Session;
 use iced::Task;
 use uuid::Uuid;
 
-use crate::app::backend;
+use crate::app::{backend, i18n};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -140,6 +140,7 @@ impl ThreadActions {
     }
 
     pub(super) fn update(&mut self, message: Message) -> Option<Action> {
+        let wt = i18n::workbench();
         match message {
             Message::BranchLoaded { project_id, result } => {
                 self.loading_branches.remove(&project_id);
@@ -153,7 +154,7 @@ impl ThreadActions {
                 Ok(()) if leave_thread => return Some(Action::Leave(thread_id)),
                 Err(detail) => {
                     return Some(Action::Failed {
-                        title: "Thread action failed",
+                        title: wt.thread_action_failed,
                         detail,
                     });
                 }
@@ -164,7 +165,7 @@ impl ThreadActions {
                 return Some(match result {
                     Ok(()) => Action::TitleRegenerated,
                     Err(detail) => Action::Failed {
-                        title: "Could not regenerate title",
+                        title: wt.could_not_regenerate_title,
                         detail,
                     },
                 });
@@ -174,7 +175,7 @@ impl ThreadActions {
                 return Some(match result {
                     Ok(target) => Action::OpenFork { source, target },
                     Err(detail) => Action::Failed {
-                        title: "Could not fork this response",
+                        title: wt.could_not_fork_response,
                         detail,
                     },
                 });

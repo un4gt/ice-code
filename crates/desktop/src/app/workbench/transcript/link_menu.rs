@@ -15,10 +15,8 @@ use iced::{
 use shadcn_iced::icon::lucide;
 use uuid::Uuid;
 
-use super::{
-    super::file_actions::{Link, REVEAL_LABEL},
-    Message,
-};
+use super::{super::file_actions::Link, Message};
+use crate::app::i18n;
 
 pub(super) fn wrap<'a>(
     paragraph: Element<'a, String>,
@@ -53,14 +51,15 @@ struct State {
 }
 
 fn actions(target: &Link) -> Element<'static, Message> {
+    let tt = i18n::transcript();
     let mut options = menu()
         .item(
-            item("Open in editor")
+            item(tt.open_in_editor)
                 .icon(lucide::PENCIL)
                 .on_select(Message::OpenFileInEditor(target.clone())),
         )
         .item(
-            item(REVEAL_LABEL)
+            item(i18n::workbench().reveal_in_file_manager)
                 .icon(lucide::FOLDER_TREE)
                 .on_select(Message::RevealFile(target.absolute.clone())),
         );
@@ -69,14 +68,14 @@ fn actions(target: &Link) -> Element<'static, Message> {
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/");
         options = options.item(
-            item("Copy relative path")
+            item(tt.copy_relative_path)
                 .on_select(Message::Copy(format!("{path}{}", target.position))),
         );
     }
     let full = format!("{}{}", target.absolute.display(), target.position);
     context_menu(
         Space::new(),
-        options.item(item("Copy full path").on_select(Message::Copy(full))),
+        options.item(item(tt.copy_full_path).on_select(Message::Copy(full))),
     )
     .into()
 }

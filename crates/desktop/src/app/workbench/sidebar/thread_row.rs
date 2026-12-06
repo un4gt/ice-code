@@ -14,7 +14,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{DraftRow, Message, View, short};
 use crate::app::{
-    brand,
+    brand, i18n,
     style::{self, Colors},
 };
 
@@ -34,12 +34,14 @@ pub(super) fn view<'a>(
     shortcut: Option<String>,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let locale = i18n::current();
+    let wt = locale.workbench();
     let thread = entry.thread;
     let project = entry.project;
     let active = thread.runs.last().filter(|run| run.status.is_active());
     let regenerating = context.regenerating.contains(&thread.id);
     let hint = match active {
-        _ if regenerating => "Regenerating title…".into(),
+        _ if regenerating => wt.regenerating_title.into(),
         Some(run) => {
             let started = run
                 .started_at
@@ -47,10 +49,10 @@ pub(super) fn view<'a>(
                 .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
                 .or_else(|| OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok())
                 .unwrap_or(now);
-            let duration = elapsed((now - started).whole_seconds(), true);
-            format!("Working {duration}")
+            let duration = locale.relative_elapsed((now - started).whole_seconds(), true);
+            locale.working_elapsed(&duration)
         }
-        None => elapsed((now - thread.activity_at(now)).whole_seconds(), false),
+        None => locale.relative_elapsed((now - thread.activity_at(now)).whole_seconds(), false),
     };
     let selected = context.thread == Some(thread.id.as_str());
     let directory = project
@@ -125,7 +127,7 @@ pub(super) fn draft<'a>(
     .spacing(6);
     let meta = row![
         label(&project.title, 11, 20, cs.muted),
-        text("Unsent draft")
+        text(i18n::workbench().unsent_draft)
             .size(11)
             .color(cs.muted)
             .wrapping(text::Wrapping::None),
@@ -213,16 +215,4 @@ fn provider_icon(instance_id: &str, cs: Colors) -> Element<'static, Message> {
         _ => None,
     };
     brand::provider_icon(driver, cs.muted, 13)
-}
-
-fn elapsed(seconds: i64, working: bool) -> String {
-    let seconds = seconds.max(0);
-    match seconds {
-        0..=59 if working => format!("{seconds}s"),
-        0..=59 => "Now".into(),
-        60..=3599 => format!("{}m", seconds / 60),
-        3600..=86399 => format!("{}h", seconds / 3600),
-        _ if working => format!("{}h", seconds / 3600),
-        _ => format!("{}d", seconds / 86400),
-    }
 }

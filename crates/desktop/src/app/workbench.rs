@@ -19,6 +19,7 @@ use time::OffsetDateTime;
 
 use super::{
     backend::{self, Backend},
+    i18n,
     settings::{self, Settings},
     style::{self, Appearance, ButtonStyle, Colors},
     titlebar,
@@ -543,9 +544,8 @@ impl Workbench {
                             .regenerate(state, thread_id, settings.title_model.clone())
                             .map(Message::ThreadActions)
                     } else {
-                        self.notifications.show_warning_message(
-                            "Connect to the workspace to regenerate its title",
-                        );
+                        self.notifications
+                            .show_warning_message(i18n::workbench().connect_workspace_regenerate);
                         Task::none()
                     }
                 }
@@ -631,7 +631,7 @@ impl Workbench {
                 }
                 Some(thread_actions::Action::TitleRegenerated) => {
                     self.notifications
-                        .show_information_message("Thread title regenerated");
+                        .show_information_message(i18n::workbench().title_regenerated);
                     Task::none()
                 }
                 _ => Task::none(),
@@ -670,7 +670,7 @@ impl Workbench {
             Message::FileOpened(result) => {
                 if let Err(error) = result {
                     self.notifications
-                        .show_error_message("Could not open file", error);
+                        .show_error_message(i18n::workbench().could_not_open_file, error);
                 }
                 Task::none()
             }
@@ -953,7 +953,7 @@ impl Workbench {
         if let Some(project) = project {
             self.select(project.clone(), Some(id), state)
         } else {
-            self.show_settings_error("The archived thread is unavailable".into());
+            self.show_settings_error(i18n::workbench().archived_thread_unavailable.into());
             Task::none()
         }
     }
@@ -969,13 +969,14 @@ impl Workbench {
                 .mutate(session, id, mutation)
                 .map(Message::ThreadActions)
         } else {
-            self.show_settings_error("The local service is unavailable".into());
+            self.show_settings_error(i18n::updates().local_service_unavailable.into());
             Task::none()
         }
     }
 
     pub(super) fn show_settings_error(&mut self, error: String) {
-        self.notifications.show_error_message("Settings", error);
+        self.notifications
+            .show_error_message(i18n::workbench().settings_title, error);
     }
 
     pub(super) fn language_changed(
@@ -989,9 +990,10 @@ impl Workbench {
     }
 
     pub(super) fn notify_completed_turns(&mut self, threads: &[String]) {
+        let locale = i18n::current();
         for title in threads {
             self.notifications
-                .show_information_message(&format!("Turn completed · {title}"));
+                .show_information_message(&locale.turn_completed_notice(title));
         }
     }
 
@@ -1031,11 +1033,10 @@ impl Workbench {
     }
 
     fn open_file_in_editor(&mut self, link: file_actions::Link) -> Task<Message> {
+        let wt = i18n::workbench();
         let Some(editor) = self.details.preferred_editor().cloned() else {
-            self.notifications.show_error_message(
-                "Could not open file",
-                "No supported local editor detected".into(),
-            );
+            self.notifications
+                .show_error_message(wt.could_not_open_file, wt.no_supported_editor.into());
             return Task::none();
         };
         Task::perform(
@@ -1069,9 +1070,10 @@ impl Workbench {
         if let Some(other) = env_id
             && local_env.as_deref().is_some_and(|local| local != other)
         {
+            let locale = i18n::current();
             self.notifications.show_error_message(
-                "Thread is in another environment",
-                format!("Thread {target_id} belongs to environment {other}, not this workspace."),
+                locale.workbench().thread_in_another_environment,
+                locale.thread_in_another_environment_detail(&target_id, other),
             );
             return Task::none();
         }
@@ -1102,7 +1104,7 @@ impl Workbench {
             }
             if let Err(error) = open::that_detached(url.as_str()) {
                 self.notifications
-                    .show_error_message("Could not open link", error.to_string());
+                    .show_error_message(i18n::workbench().could_not_open_link, error.to_string());
             }
             return Task::none();
         }
@@ -1568,10 +1570,11 @@ impl Workbench {
         );
         let mut panels = row![].spacing(4).align_y(Center);
         if let Some(show_details) = show_details {
+            let wt = i18n::workbench();
             let (label, variant) = if show_details {
-                ("Hide thread details (Ctrl+Shift+B)", ButtonStyle::Selected)
+                (wt.hide_thread_details, ButtonStyle::Selected)
             } else {
-                ("Show thread details (Ctrl+Shift+B)", ButtonStyle::Quiet)
+                (wt.show_thread_details, ButtonStyle::Quiet)
             };
             panels = panels.push(titlebar::panel_button(
                 lucide::SQUARE_MENU,
@@ -1627,10 +1630,11 @@ impl Workbench {
     }
 
     fn terminal_toggle(&self) -> Element<'static, Message> {
+        let wt = i18n::workbench();
         let (label, style) = if self.terminal.dock() == Some(terminal::Dock::Bottom) {
-            ("Hide terminal (Ctrl+J)", ButtonStyle::Selected)
+            (wt.hide_terminal, ButtonStyle::Selected)
         } else {
-            ("Show bottom terminal (Ctrl+J)", ButtonStyle::Quiet)
+            (wt.show_bottom_terminal, ButtonStyle::Quiet)
         };
         titlebar::panel_button(
             lucide::PANEL_BOTTOM,
@@ -1642,10 +1646,11 @@ impl Workbench {
     }
 
     fn right_panel_toggle(&self) -> Element<'static, Message> {
+        let wt = i18n::workbench();
         let (label, style) = if self.right_panel.layout() == right_panel::Layout::Closed {
-            ("Show right panel", ButtonStyle::Quiet)
+            (wt.show_right_panel, ButtonStyle::Quiet)
         } else {
-            ("Hide right panel", ButtonStyle::Selected)
+            (wt.hide_right_panel, ButtonStyle::Selected)
         };
         container(titlebar::panel_button(
             lucide::PANEL_RIGHT,
@@ -1662,11 +1667,12 @@ impl Workbench {
         maximized: bool,
         available: right_panel::Availability,
     ) -> Element<'static, Message> {
+        let wt = i18n::workbench();
         let expanded = self.right_panel.layout() == right_panel::Layout::Expanded;
         let (expand_icon, expand_label) = if expanded {
-            (lucide::MINIMIZE_2, "Restore split view")
+            (lucide::MINIMIZE_2, wt.restore_split_view)
         } else {
-            (lucide::MAXIMIZE_2, "Expand right panel")
+            (lucide::MAXIMIZE_2, wt.expand_right_panel)
         };
         let panels = row![
             titlebar::panel_button(
@@ -1863,7 +1869,7 @@ impl Workbench {
             .map(Message::Composer);
         let dock = if viewing_agent {
             column![
-                style::control("Back to thread", ButtonStyle::Quiet)
+                style::control(i18n::workbench().back_to_thread, ButtonStyle::Quiet)
                     .on_press(Message::Agents(agents::Message::Open(Vec::new())))
             ]
         } else {
@@ -1958,14 +1964,15 @@ impl Workbench {
         favorites: &[ice::orchestration::ModelSelection],
         cs: Colors,
     ) -> Element<'_, Message> {
+        let wt = i18n::workbench();
         let mut context = row![
             lucide::MONITOR.sized(13).color(cs.muted),
             text(if backend.remote.is_some() {
-                "Remote checkout"
+                wt.remote_checkout
             } else if width >= 420.0 {
-                "Current checkout"
+                wt.current_checkout
             } else {
-                "Local"
+                wt.local
             })
             .size(11)
             .color(cs.muted),
@@ -1998,19 +2005,21 @@ impl Workbench {
     }
 
     fn empty<'a>(&'a self, state: &'a Backend, cs: Colors) -> Element<'a, Message> {
-        let mut info = empty("Open a workspace").icon(lucide::BOX);
+        let wt = i18n::workbench();
+        let mut info = empty(wt.open_workspace).icon(lucide::BOX);
         if let Some(error) = self.error.as_deref().or(state.error.as_deref()) {
             info = info.extra(text(error).size(style::TEXT_SIZE).color(cs.danger));
             if state.error.is_some() {
                 info = info.content(
-                    style::control("Retry", ButtonStyle::Primary).on_press(Message::Retry),
+                    style::control(i18n::common().retry, ButtonStyle::Primary)
+                        .on_press(Message::Retry),
                 );
             }
         } else if self.requested.is_some() {
-            info = info.description("Opening workspace…");
+            info = info.description(wt.opening_workspace);
         } else {
             info = info.content(
-                style::control("Add project", ButtonStyle::Primary)
+                style::control(wt.add_project, ButtonStyle::Primary)
                     .on_press(Message::Sidebar(sidebar::Message::OpenFolder)),
             );
         }

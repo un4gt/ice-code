@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod zoom_cursor;
 
 use super::{composer::DraftFile, transcript::media::ImageState};
+use crate::app::i18n;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Source {
@@ -144,6 +145,7 @@ impl Gallery {
         markdown: Option<&'a ImageState>,
         viewport: Size,
     ) -> Option<Element<'a, Event>> {
+        let pt = i18n::panels();
         let item = self.selection.current()?;
         let multiple = self.selection.items.len() > 1;
         let handle = if let Some(ImageState::Ready(handle)) = markdown {
@@ -162,15 +164,15 @@ impl Gallery {
         } else if let Some(ImageState::Failed(error)) = markdown {
             column![
                 text(error).color(Color::WHITE),
-                control(text("Retry"), Event::Retry)
+                control(text(i18n::common().retry), Event::Retry)
             ]
             .align_x(Center)
             .spacing(8)
             .into()
         } else if matches!(item.source, Source::Markdown(_)) {
-            text("Loading image…").color(Color::WHITE).into()
+            text(pt.gallery_loading).color(Color::WHITE).into()
         } else {
-            text("Image file is unavailable").color(Color::WHITE).into()
+            text(pt.gallery_unavailable).color(Color::WHITE).into()
         };
         let label = if multiple {
             format!(
@@ -197,7 +199,7 @@ impl Gallery {
                     control(lucide::FOLDER_OPEN.sized(13), Event::Reveal)
                         .id("gallery-folder")
                         .padding(3),
-                    "Show in folder"
+                    pt.gallery_show_in_folder
                 ))
             ]
             .spacing(5)
@@ -228,9 +230,12 @@ impl Gallery {
             .push(
                 container(
                     control(
-                        row![lucide::ARROW_LEFT.sized(16), text("Back").size(13)]
-                            .spacing(5)
-                            .align_y(Center),
+                        row![
+                            lucide::ARROW_LEFT.sized(16),
+                            text(i18n::common().back).size(13)
+                        ]
+                        .spacing(5)
+                        .align_y(Center),
                         Event::Close,
                     )
                     .id("gallery-back"),

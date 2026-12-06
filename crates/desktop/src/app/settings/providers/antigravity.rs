@@ -131,29 +131,17 @@ fn event(m: Message) -> SettingsMessage {
     message(super::Message::Antigravity(m))
 }
 pub(super) fn auth_selector(draft: &Draft, writable: bool) -> Element<'static, SettingsMessage> {
-    let personal = "Google Account";
-    let key = "Gemini API key";
-    let selected = draft.instance_settings.as_ref().map(|s| {
-        if s.antigravity_auth == AntigravityAuth::GeminiApiKey {
-            key
-        } else {
-            personal
-        }
-    });
+    let t = i18n::providers();
+    let selected = draft.instance_settings.as_ref().map(|s| s.antigravity_auth);
     let draft = draft.clone();
     setting(
-        "Authentication",
-        "Credentials used by this instance.",
-        select(selected, move |label| {
-            launch::edit(&draft, |s| {
-                s.antigravity_auth = if label == key {
-                    AntigravityAuth::GeminiApiKey
-                } else {
-                    AntigravityAuth::GoogleAccount
-                };
-            })
+        t.auth_title,
+        t.auth_desc,
+        select(selected, move |auth| {
+            launch::edit(&draft, |s| s.antigravity_auth = auth)
         })
-        .options([personal, key])
+        .option(AntigravityAuth::GoogleAccount, t.google_account)
+        .option(AntigravityAuth::GeminiApiKey, t.gemini_api_key)
         .disabled(!writable),
     )
 }
@@ -169,6 +157,9 @@ pub(super) fn view(
     let Some(settings) = draft.instance_settings.as_ref() else {
         return column![].into();
     };
+    let locale = i18n::current();
+    let t = locale.providers();
+    let common = locale.common();
     let id = &draft.id;
     let state = editor.0.get(id);
     let active = writable && saved && state.is_none_or(|s| s.pending.is_none());
@@ -178,7 +169,7 @@ pub(super) fn view(
     let mut content = column![
         auth_selector(draft, writable),
         button(
-            "Refresh instance",
+            t.refresh_instance,
             Message::Run(id.clone(), Operation::Refresh)
         )
     ];
@@ -192,9 +183,9 @@ pub(super) fn view(
         let edit = draft.clone();
         let field = input(
             if configured {
-                "Replace saved key"
+                t.replace_saved_key
             } else {
-                "Enter key"
+                t.enter_key
             },
             key.map_or("", |v| v.value.as_str()),
         )
@@ -213,7 +204,7 @@ pub(super) fn view(
                 }
             })
         }));
-        let clear = style::control("Clear", ButtonStyle::Quiet).on_press_maybe(
+        let clear = style::control(common.clear, ButtonStyle::Quiet).on_press_maybe(
             (configured && writable).then(|| {
                 launch::edit(draft, |s| {
                     s.environment
@@ -222,12 +213,12 @@ pub(super) fn view(
             }),
         );
         content = content.push(detail_row(
-            "Gemini API key",
+            t.gemini_api_key,
             Some(
                 if configured {
-                    "Key configured"
+                    t.key_configured
                 } else {
-                    "Key required"
+                    t.key_required
                 }
                 .into(),
             ),
@@ -239,16 +230,16 @@ pub(super) fn view(
         let instance = id.clone();
         content = content
             .push(detail_row(
-                "Google sign-in",
+                t.google_sign_in,
                 None,
-                Some(button("Open Google sign-in", Message::Open(id.clone())).into()),
+                Some(button(t.open_google_sign_in, Message::Open(id.clone())).into()),
                 cs,
             ))
             .push(detail_row(
-                "Authorization response",
+                t.auth_response,
                 None,
                 Some(
-                    input("Paste code or callback URL", value)
+                    input(t.paste_code_or_url, value)
                         .secure(true)
                         .on_input(move |v| event(Message::Input(instance.clone(), Response(v))))
                         .into(),
@@ -258,7 +249,7 @@ pub(super) fn view(
             .push(
                 row![
                     button(
-                        "Cancel sign-in",
+                        t.cancel_sign_in,
                         Message::Run(
                             id.clone(),
                             Operation::Cancel {
@@ -266,7 +257,7 @@ pub(super) fn view(
                             }
                         )
                     ),
-                    style::control("Complete sign-in", ButtonStyle::Primary).on_press_maybe(
+                    style::control(t.complete_sign_in, ButtonStyle::Primary).on_press_maybe(
                         (active && !value.trim().is_empty()).then(|| event(Message::Run(
                             id.clone(),
                             Operation::Complete {
@@ -281,21 +272,20 @@ pub(super) fn view(
     } else if catalog.installed {
         let signed_in = catalog.runtime.auth == AuthStatus::Authenticated;
         content = content.push(detail_row(
-            "Google Account",
-            (signed_in && catalog.runtime.environment_auth)
-                .then(|| "Using the environment’s agy login".into()),
+            t.google_account,
+            (signed_in && catalog.runtime.environment_auth).then(|| t.using_env_agy_login.into()),
             (!(signed_in && catalog.runtime.environment_auth)).then(|| {
                 row![
                     button(
                         if signed_in {
-                            "Switch account"
+                            t.switch_account
                         } else {
-                            "Sign in"
+                            t.sign_in
                         },
                         Message::Run(id.clone(), Operation::Login)
                     ),
                     signed_in.then(|| button(
-                        "Sign out",
+                        t.sign_out,
                         Message::Confirm(id.clone(), Some(Operation::Logout))
                     ))
                 ]
@@ -306,22 +296,16 @@ pub(super) fn view(
         ));
     }
     if let Some(status) = catalog.runtime.usage_status.as_ref() {
-        content = content.push(detail_row("Quota", Some(status.clone()), None, cs));
+        content = content.push(detail_row(t.quota_title, Some(status.clone()), None, cs));
     }
     if let Some(limits) = &catalog.runtime.usage_limits {
         for window in &limits.windows {
-            let reset = window
-                .resets_at
-                .as_deref()
-                .map(|v| format!(" · resets {v}"))
-                .unwrap_or_default();
             content = content.push(detail_row(
-                "Quota",
-                Some(format!(
-                    "{} · {:.0}% remaining{}",
-                    window.label,
+                t.quota_title,
+                Some(locale.quota_remaining(
+                    &window.label,
                     100.0 - window.used_percent,
-                    reset
+                    window.resets_at.as_deref(),
                 )),
                 None,
                 cs,
@@ -331,10 +315,10 @@ pub(super) fn view(
     let managed = catalog.runtime.managed_runtime;
     if let Some(bytes) = catalog.runtime.install_bytes {
         content = content.push(detail_row(
-            "Installing Antigravity",
-            Some(format!("{} MiB downloaded", bytes / (1024 * 1024))),
+            t.installing_antigravity,
+            Some(locale.downloaded_mib(bytes / (1024 * 1024))),
             Some(
-                style::control("Cancel download", ButtonStyle::Quiet)
+                style::control(t.cancel_download, ButtonStyle::Quiet)
                     .on_press(event(Message::Run(id.clone(), Operation::CancelInstall)))
                     .into(),
             ),
@@ -342,20 +326,20 @@ pub(super) fn view(
         ));
     } else if managed || catalog.runtime.runtime_missing {
         content = content.push(detail_row(
-            "Managed runtime",
+            t.managed_runtime,
             catalog.runtime.discovery_source.clone(),
             Some(
                 row![
                     button(
                         if managed {
-                            "Update or repair"
+                            t.update_or_repair
                         } else {
-                            "Install Antigravity"
+                            t.install_antigravity
                         },
                         Message::Run(id.clone(), Operation::Install)
                     ),
                     managed.then(|| button(
-                        "Uninstall",
+                        t.uninstall,
                         Message::Confirm(id.clone(), Some(Operation::RemoveRuntime))
                     ))
                 ]
@@ -365,15 +349,15 @@ pub(super) fn view(
             cs,
         ));
     } else if let Some(source) = &catalog.runtime.discovery_source {
-        content = content.push(detail_row("Runtime source", Some(source.clone()), None, cs));
+        content = content.push(detail_row(t.runtime_source, Some(source.clone()), None, cs));
     }
     let reset = if id == "antigravity" {
-        "Reset instance"
+        t.reset_instance
     } else {
-        "Remove instance"
+        t.remove_instance
     };
     content = content.push(detail_row(
-        "Instance",
+        t.instance_title,
         None,
         Some(
             button(
@@ -386,17 +370,20 @@ pub(super) fn view(
     ));
     if let Some(operation) = state.and_then(|s| s.confirmation.as_ref()) {
         let label = match operation {
-            Operation::RemoveRuntime => "Uninstall the shared runtime in this environment?",
-            Operation::Logout => "Sign out of this instance?",
-            _ => "Remove this instance’s settings and credentials?",
+            Operation::RemoveRuntime => t.confirm_uninstall_runtime,
+            Operation::Logout => t.confirm_sign_out_instance,
+            _ => t.confirm_remove_instance,
         };
         content = content.push(detail_row(
-            "Confirm",
+            t.confirm_title,
             Some(label.into()),
             Some(
                 row![
-                    button("Cancel", Message::Confirm(id.clone(), None)),
-                    button("Confirm", Message::Run(id.clone(), operation.clone()))
+                    button(common.cancel, Message::Confirm(id.clone(), None)),
+                    button(
+                        t.confirm_action,
+                        Message::Run(id.clone(), operation.clone())
+                    )
                 ]
                 .spacing(6)
                 .into(),
@@ -406,8 +393,8 @@ pub(super) fn view(
     }
     if state.is_some_and(|s| s.pending.is_some()) {
         content = content.push(detail_row(
-            "Operation",
-            Some("In progress…".into()),
+            t.operation_title,
+            Some(t.in_progress.into()),
             None,
             cs,
         ));

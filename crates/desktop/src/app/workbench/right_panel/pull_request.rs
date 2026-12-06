@@ -14,6 +14,7 @@ use iced::{
 use shadcn_iced::{button::Size, font};
 
 use crate::app::{
+    i18n,
     settings::DiffLayout,
     style::{self, ButtonStyle, Colors},
 };
@@ -50,11 +51,12 @@ pub(in crate::app) enum Section {
 
 impl Section {
     fn label(self) -> &'static str {
+        let pt = i18n::panels();
         match self {
-            Self::Summary => "Summary",
-            Self::Discussion => "Discussion",
-            Self::Files => "Files",
-            Self::Checks => "Checks",
+            Self::Summary => pt.pr_section_summary,
+            Self::Discussion => pt.pr_section_discussion,
+            Self::Files => pt.pr_section_files,
+            Self::Checks => pt.pr_section_checks,
         }
     }
 }
@@ -127,22 +129,20 @@ impl<T> Pages<T> {
     }
 
     fn footer(&self, empty: &'static str, next: Message, colors: Colors) -> Element<'_, Message> {
+        let pt = i18n::panels();
         let mut content = column![].spacing(6);
         if self.loading {
-            content = content.push(note("Loading…", colors));
+            content = content.push(note(i18n::common().loading, colors));
         } else if let Some(error) = &self.error {
             content = content.push(problem(error, colors)).push(button(
-                "Retry",
+                i18n::common().retry,
                 next,
                 ButtonStyle::Quiet,
             ));
         } else {
             content = match self.end {
-                PageEnd::More(_) => content.push(button("Load more", next, ButtonStyle::Quiet)),
-                PageEnd::Limited => content.push(note(
-                    "The list is incomplete. Open GitHub for all results.",
-                    colors,
-                )),
+                PageEnd::More(_) => content.push(button(pt.pr_load_more, next, ButtonStyle::Quiet)),
+                PageEnd::Limited => content.push(note(pt.pr_list_incomplete, colors)),
                 PageEnd::Complete if self.items.is_empty() => content.push(note(empty, colors)),
                 PageEnd::Complete => content,
             };
@@ -512,12 +512,17 @@ impl Panel {
     }
 
     pub(super) fn view(&self, colors: Colors, layout: DiffLayout) -> Element<'_, Message> {
+        let locale = i18n::current();
         let header = row![
             self.checkout
                 .as_ref()
-                .map(|checkout| note(format!("Branch: {}", checkout.branch()), colors)),
+                .map(|checkout| note(locale.pr_branch(checkout.branch()), colors)),
             Space::new().width(Fill),
-            button("Refresh", Message::Refresh, ButtonStyle::Quiet),
+            button(
+                locale.common().refresh,
+                Message::Refresh,
+                ButtonStyle::Quiet
+            ),
         ]
         .spacing(6)
         .align_y(Center);
@@ -536,10 +541,12 @@ impl Panel {
         if let Some(reason) = &self.unavailable {
             return note(reason.to_string(), colors).into();
         }
+        let locale = i18n::current();
+        let pt = locale.panels();
         let mut content = column![].spacing(8).width(Fill);
         if !self.candidates.items.is_empty() {
             content = content.push(
-                text("Select a pull request")
+                text(pt.pr_select_heading)
                     .size(14)
                     .font(font::semibold())
                     .color(colors.text),
@@ -552,7 +559,7 @@ impl Panel {
                         text(format!("#{} {}", candidate.number, candidate.title))
                             .size(13)
                             .color(colors.text),
-                        note(format!("Into {}", candidate.base_ref), colors),
+                        note(locale.pr_into_base(&candidate.base_ref), colors),
                     ]
                     .spacing(3),
                     ButtonStyle::Plain,
@@ -570,30 +577,25 @@ impl Panel {
             Message::MoreCandidates
         };
         content
-            .push(self.candidates.footer(
-                "No open pull requests match the published branch.",
-                next,
-                colors,
-            ))
+            .push(self.candidates.footer(pt.pr_none_matching, next, colors))
             .into()
     }
 
     fn detail_view(&self, number: u64, colors: Colors, layout: DiffLayout) -> Element<'_, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         let choose = (self.candidates.items.len() != 1 || self.candidates.end != PageEnd::Complete)
             .then(|| {
                 button(
-                    "Pull requests",
+                    pt.pr_list_button,
                     Message::ChooseCandidate,
                     ButtonStyle::Quiet,
                 )
             });
         let Some(result) = self.detail.summary.as_ref() else {
-            return column![
-                choose,
-                note(format!("Loading pull request #{number}…"), colors)
-            ]
-            .spacing(8)
-            .into();
+            return column![choose, note(locale.pr_loading(number), colors)]
+                .spacing(8)
+                .into();
         };
         let summary = match result {
             Ok(summary) => summary,
@@ -601,7 +603,11 @@ impl Panel {
                 return column![
                     choose,
                     problem(error, colors),
-                    button("Retry", Message::Candidate(number), ButtonStyle::Quiet)
+                    button(
+                        locale.common().retry,
+                        Message::Candidate(number),
+                        ButtonStyle::Quiet
+                    )
                 ]
                 .spacing(8)
                 .into();
@@ -644,6 +650,8 @@ impl Panel {
     }
 
     fn summary_view<'a>(&'a self, summary: &'a Summary, colors: Colors) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         let branches = self.checkout.as_ref().map(|checkout| {
             format!(
                 "{} → {}",
@@ -652,25 +660,30 @@ impl Panel {
             )
         });
         column![
-            text(if summary.draft { "Open draft" } else { "Open" })
-                .size(13)
-                .color(colors.success),
+            text(if summary.draft {
+                pt.pr_open_draft
+            } else {
+                pt.pr_open
+            })
+            .size(13)
+            .color(colors.success),
             branches.map(|branches| note(branches, colors)),
             note(
-                format!(
-                    "{} · Updated {}",
-                    summary.author.as_deref().unwrap_or("Unknown author"),
-                    summary.updated_at
+                locale.pr_author_updated(
+                    summary.author.as_deref().unwrap_or(pt.pr_unknown_author),
+                    &summary.updated_at,
                 ),
                 colors
             ),
-            note(format!("Head {}", summary.head_sha), colors),
-            button("Open on GitHub", Message::OpenOnGitHub, ButtonStyle::Quiet),
+            note(locale.pr_head(&summary.head_sha), colors),
+            button(
+                pt.pr_open_on_github,
+                Message::OpenOnGitHub,
+                ButtonStyle::Quiet
+            ),
             self.detail
                 .browser_error
-                .then(|| text("Could not open GitHub in the browser.")
-                    .size(13)
-                    .color(colors.danger)),
+                .then(|| text(pt.pr_browser_error).size(13).color(colors.danger)),
             summary
                 .body
                 .as_deref()
@@ -682,6 +695,7 @@ impl Panel {
     }
 
     fn discussion_view(&self, colors: Colors) -> Element<'_, Message> {
+        let pt = i18n::panels();
         let mut content = column![].spacing(12);
         for comment in &self.detail.discussion.items {
             content = content.push(
@@ -689,7 +703,7 @@ impl Panel {
                     note(
                         format!(
                             "{} · {}",
-                            comment.author.as_deref().unwrap_or("Unknown author"),
+                            comment.author.as_deref().unwrap_or(pt.pr_unknown_author),
                             comment.created_at
                         ),
                         colors
@@ -701,7 +715,7 @@ impl Panel {
         }
         content
             .push(self.detail.discussion.footer(
-                "No discussion comments.",
+                pt.pr_no_comments,
                 Message::More(Section::Discussion),
                 colors,
             ))
@@ -714,35 +728,44 @@ impl Panel {
         colors: Colors,
         layout: DiffLayout,
     ) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         if let Some(index) = self.detail.file
             && let Some(file) = self.detail.files.items.get(index)
         {
             let body: Element<'_, _> = match &self.detail.patch {
-                None => note("Loading patch…", colors).into(),
+                None => note(pt.loading_patch, colors).into(),
                 Some(Ok(Some(contents))) => patch::with_layout(contents, layout, colors).into(),
                 Some(Ok(None)) => column![
-                    note(
-                        "GitHub omitted the patch or it exceeds the display limit.",
-                        colors
+                    note(pt.pr_patch_omitted, colors),
+                    button(
+                        pt.pr_open_on_github,
+                        Message::OpenOnGitHub,
+                        ButtonStyle::Quiet
                     ),
-                    button("Open on GitHub", Message::OpenOnGitHub, ButtonStyle::Quiet),
-                    self.detail.browser_error.then(|| text(
-                        "Could not open GitHub in the browser."
-                    )
-                    .size(13)
-                    .color(colors.danger)),
+                    self.detail
+                        .browser_error
+                        .then(|| text(pt.pr_browser_error).size(13).color(colors.danger)),
                 ]
                 .spacing(8)
                 .into(),
                 Some(Err(error)) => column![
                     problem(error, colors),
-                    button("Retry", Message::File(index), ButtonStyle::Quiet)
+                    button(
+                        locale.common().retry,
+                        Message::File(index),
+                        ButtonStyle::Quiet
+                    )
                 ]
                 .spacing(8)
                 .into(),
             };
             return column![
-                button("Back to files", Message::BackToFiles, ButtonStyle::Quiet),
+                button(
+                    pt.pr_back_to_files,
+                    Message::BackToFiles,
+                    ButtonStyle::Quiet
+                ),
                 text(&file.path).size(13),
                 body
             ]
@@ -750,11 +773,8 @@ impl Panel {
             .height(Fill)
             .into();
         }
-        let mut content = column![note(
-            format!("{} changed files", summary.changed_files),
-            colors
-        )]
-        .spacing(5);
+        let mut content =
+            column![note(locale.pr_changed_files(summary.changed_files), colors)].spacing(5);
         for (index, file) in self.detail.files.items.iter().enumerate() {
             let name = match &file.previous_path {
                 Some(previous) => format!("{previous} → {}", file.path),
@@ -777,13 +797,13 @@ impl Panel {
             );
         }
         content = content.push(self.detail.files.footer(
-            "No changed files.",
+            pt.no_changed_files,
             Message::More(Section::Files),
             colors,
         ));
         if self.detail.files.end == PageEnd::Limited {
             content = content.push(button(
-                "Open on GitHub",
+                pt.pr_open_on_github,
                 Message::OpenOnGitHub,
                 ButtonStyle::Quiet,
             ));
@@ -792,9 +812,11 @@ impl Panel {
     }
 
     fn checks_view<'a>(&'a self, summary: &'a Summary, colors: Colors) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         let mut content = column![
-            note(format!("Head {}", summary.head_sha), colors),
-            text("Check runs")
+            note(locale.pr_head(&summary.head_sha), colors),
+            text(pt.pr_check_runs)
                 .size(14)
                 .font(font::semibold())
                 .color(colors.text),
@@ -809,12 +831,12 @@ impl Panel {
         }
         content = content
             .push(self.detail.checks.footer(
-                "No check runs.",
+                pt.pr_no_check_runs,
                 Message::More(Section::Checks),
                 colors,
             ))
             .push(
-                text("Commit statuses")
+                text(pt.pr_commit_statuses)
                     .size(14)
                     .font(font::semibold())
                     .color(colors.text),
@@ -832,11 +854,11 @@ impl Panel {
             );
         }
         content
-            .push(
-                self.detail
-                    .statuses
-                    .footer("No commit statuses.", Message::MoreStatuses, colors),
-            )
+            .push(self.detail.statuses.footer(
+                pt.pr_no_commit_statuses,
+                Message::MoreStatuses,
+                colors,
+            ))
             .into()
     }
 }
@@ -874,7 +896,9 @@ fn check_line<'a>(name: &'a str, state: &str, colors: Colors) -> Element<'a, Mes
     };
     row![
         text(name).size(13).color(colors.text).width(Fill),
-        text(state.replace('_', " ")).size(12).color(tone),
+        text(i18n::current().pr_check_state(state))
+            .size(12)
+            .color(tone),
     ]
     .spacing(7)
     .into()

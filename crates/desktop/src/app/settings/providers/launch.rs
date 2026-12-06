@@ -17,6 +17,7 @@ pub(super) fn runtime(
     writable: bool,
     cs: Colors,
 ) -> Element<'static, SettingsMessage> {
+    let t = i18n::providers();
     let field = |title, help: &str, placeholder, value: &str, set: fn(&mut Options, String)| {
         let draft = draft.clone();
         detail_row(
@@ -35,16 +36,16 @@ pub(super) fn runtime(
         )
     };
     let launch = field(
-        "Launch arguments",
+        t.launch_args_title,
         if draft.driver == ProviderDriver::Pi {
-            "Additional CLI arguments passed to pi --mode rpc on session start."
+            t.launch_args_pi_desc
         } else {
-            "Additional CLI arguments passed on session start."
+            t.launch_args_desc
         },
         if draft.driver == ProviderDriver::Pi {
-            "e.g. --approve"
+            t.launch_args_pi_placeholder
         } else {
-            "e.g. --chrome"
+            t.launch_args_placeholder
         },
         &options.launch_args,
         |s, v| s.launch_args = v,
@@ -56,24 +57,24 @@ pub(super) fn runtime(
     column![
         separator(),
         field(
-            "CLAUDE_CONFIG_DIR path",
-            "Custom Claude home and configuration directory.",
+            t.claude_config_dir_title,
+            t.claude_config_dir_desc,
             "~/.claude",
             &options.claude.home_path,
             |s, v| s.claude.home_path = v
         ),
         separator(),
         field(
-            "Auto-compact after",
-            "Compact after 100,000 to 1,000,000 tokens. Leave empty to use Claude’s default.",
-            "e.g. 300000",
+            t.auto_compact_title,
+            t.auto_compact_desc,
+            t.auto_compact_placeholder,
             &options.claude.auto_compact_window,
             |s, v| s.claude.auto_compact_window = v
         ),
         separator(),
         detail_row(
-            "Compact idle threads",
-            Some("When to compact an idle thread over 200,000 tokens.".into()),
+            t.compact_idle_title,
+            Some(t.compact_idle_instance_desc.into()),
             Some(claude::idle_compaction_select(
                 options.claude.idle_compaction,
                 &[
@@ -99,14 +100,15 @@ pub(super) fn environment(
     writable: bool,
     cs: Colors,
 ) -> Element<'static, SettingsMessage> {
+    let t = i18n::providers();
     let add = edit(draft, |s| s.environment.push(Variable::default()));
     let mut fields = column![
-        detail_heading("Environment"),
+        detail_heading(t.environment_heading),
         detail_row(
-            "Variables",
-            Some("API keys, base URLs, and other per-instance CLI settings.".into()),
+            t.variables_title,
+            Some(t.variables_desc.into()),
             Some(
-                style::control("Add variable", ButtonStyle::Quiet)
+                style::control(t.add_variable, ButtonStyle::Quiet)
                     .icon(lucide::PLUS)
                     .size(Size::Xs)
                     .on_press_maybe(writable.then_some(add))
@@ -128,7 +130,7 @@ pub(super) fn environment(
         fields = fields.push(
             column![
                 row![
-                    input("Name", &var.name)
+                    input(t.var_name_placeholder, &var.name)
                         .text_size(TEXT_SM)
                         .width(Fill)
                         .on_input_maybe(
@@ -149,11 +151,11 @@ pub(super) fn environment(
                 row![
                     input(
                         if var.secret.is_some() {
-                            "Source variable"
+                            t.var_source_placeholder
                         } else if var.value_redacted {
-                            "Saved value"
+                            t.var_saved_placeholder
                         } else {
-                            "Value"
+                            t.var_value_placeholder
                         },
                         var.secret.as_ref().map_or(&var.value, |r| &r.reference)
                     )
@@ -170,9 +172,9 @@ pub(super) fn environment(
                     }))),
                     style::control(
                         if var.secret.is_some() {
-                            "Use value"
+                            t.use_value
                         } else {
-                            "From environment"
+                            t.from_environment
                         },
                         ButtonStyle::Quiet
                     )
@@ -191,7 +193,7 @@ pub(super) fn environment(
                             }
                         }
                     ))),
-                    text("Sensitive").size(TEXT_XS),
+                    text(t.sensitive).size(TEXT_XS),
                     switch(var.sensitive)
                         .disabled(!writable || var.value_redacted || var.secret.is_some())
                         .on_toggle(move |v| edit(&sensitive, |s| s.environment[i].sensitive = v))
@@ -228,8 +230,9 @@ pub(super) fn colors(
     writable: bool,
     cs: Colors,
 ) -> Element<'static, SettingsMessage> {
+    let t = i18n::providers();
     let mut colors = row![
-        style::control("Default", ButtonStyle::Quiet)
+        style::control(i18n::common().default_label, ButtonStyle::Quiet)
             .size(Size::Xs)
             .on_press_maybe(writable.then(|| edit(draft, |s| s.accent_color = None)))
     ];
@@ -247,5 +250,5 @@ pub(super) fn colors(
             .on_press_maybe(writable.then(|| edit(draft, |s| s.accent_color = Some(hex.into())))),
         );
     }
-    detail_row("Accent color", None, Some(colors.into()), cs)
+    detail_row(t.accent_color_title, None, Some(colors.into()), cs)
 }

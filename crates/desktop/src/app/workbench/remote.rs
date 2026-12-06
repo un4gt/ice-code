@@ -2,7 +2,10 @@ use ice::orchestration::Thread;
 use iced::{Task, task::Handle};
 
 use super::{Action, Backend, Message, Settings, Workbench, composer, sidebar, transcript};
-use crate::app::settings::providers::remote::{Remote, Snapshot};
+use crate::app::{
+    i18n,
+    settings::providers::remote::{Remote, Snapshot},
+};
 
 #[derive(Debug, Clone)]
 pub(in crate::app) enum Event {
@@ -99,7 +102,7 @@ impl Workspace {
             Err(error) => {
                 self.workbench
                     .notifications
-                    .show_error_message("Remote conversation", error);
+                    .show_error_message(i18n::panels().remote_conversation, error);
                 Task::none()
             }
             _ => Task::none(),
@@ -147,7 +150,7 @@ impl Workspace {
                         Err(error) => self
                             .workbench
                             .notifications
-                            .show_error_message("Remote thread search", error.clone()),
+                            .show_error_message(i18n::panels().remote_thread_search, error.clone()),
                     }
                 }
                 Action::Task(Task::none())
@@ -191,7 +194,7 @@ impl Workspace {
             | Message::Retry => {
                 self.workbench
                     .notifications
-                    .show_warning_message("This action requires the local workspace");
+                    .show_warning_message(i18n::panels().requires_local_workspace);
                 Action::Task(Task::none())
             }
             _ => self.workbench.update(message, &self.backend, settings),

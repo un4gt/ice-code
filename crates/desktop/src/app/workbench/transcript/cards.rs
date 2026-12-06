@@ -23,6 +23,7 @@ mod activity;
 pub(super) mod mcp_presentation;
 pub(super) mod subagent;
 use crate::app::{
+    i18n,
     settings::{Preferences, TimeFormat},
     style::{self, ButtonStyle, Colors},
 };
@@ -69,8 +70,12 @@ impl Cards<'_> {
         content
             .push(prompt)
             .push(
-                container(activity::animated("Starting…".into(), size, self.colors))
-                    .padding([3, 4]),
+                container(activity::animated(
+                    i18n::transcript().starting.into(),
+                    size,
+                    self.colors,
+                ))
+                .padding([3, 4]),
             )
             .into()
     }
@@ -82,6 +87,7 @@ impl Cards<'_> {
         formatted: Option<Element<'a, Message>>,
         session: Option<&Session>,
     ) -> Element<'a, Message> {
+        let tt = i18n::transcript();
         let preferences = self.preferences;
         let width = self.width;
         let cs = self.colors;
@@ -92,13 +98,13 @@ impl Cards<'_> {
             let label_size = (size * 0.85).max(8.0);
             let marker = row![
                 lucide::REDO_2.sized(label_size).color(cs.muted),
-                text("Steer").size(label_size).color(cs.muted),
+                text(tt.steer).size(label_size).color(cs.muted),
             ]
             .spacing(4)
             .align_y(Center);
             card = card.push(tooltip(
                 container(marker).padding([0, 4]),
-                "Steered the active turn",
+                tt.steered_active_turn,
             ));
         }
         if !message.attachments.is_empty() {
@@ -169,7 +175,7 @@ impl Cards<'_> {
             meta = meta.push(time_label(message.time, preferences.time_format, cs));
         }
         if !message.text.is_empty() {
-            meta = meta.push(copy(message.text, "Copy message"));
+            meta = meta.push(copy(message.text, tt.copy_message));
         }
         if !message.text.is_empty() || show_time {
             card = card.push(meta);
@@ -334,7 +340,7 @@ fn attachment_card<'a>(
         .width(width.min(257.0))
         .action(style::icon_button(
             lucide::FOLDER_OPEN,
-            "Show in folder",
+            i18n::transcript().show_in_folder,
             ButtonStyle::Quiet,
             session.map(|_| Message::RevealAttachment(file.clone())),
         ))
@@ -358,14 +364,12 @@ pub(super) fn changed_files<'a>(
     chat_size: f32,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let locale = i18n::current();
+    let tt = locale.transcript();
     let size = (chat_size * 0.94).clamp(8.0, 22.0);
     let gap = (size * 0.44).max(4.0);
     let (added, removed) = totals(files);
-    let title = match files.len() {
-        0 => "Changed files".into(),
-        1 => "1 changed file".into(),
-        n => format!("{n} changed files"),
-    };
+    let title = locale.changed_files_count(files.len());
     let mut body = column![
         row![
             text(title)
@@ -375,7 +379,7 @@ pub(super) fn changed_files<'a>(
             Space::new().width(Fill),
             style::control_with(
                 row![
-                    text("Open diff").size(size),
+                    text(tt.open_diff).size(size),
                     lucide::ARROW_UP_RIGHT.sized(size + 1.0)
                 ]
                 .align_y(Center)
@@ -538,10 +542,11 @@ pub(super) fn turn_footer<'a>(
     if !has_reply && at.is_none() {
         return None;
     }
+    let tt = i18n::transcript();
     let copy = has_reply.then(|| {
         style::icon_button(
             lucide::COPY,
-            "Copy turn",
+            tt.copy_turn,
             ButtonStyle::Quiet,
             Some(Message::CopyTurn(run.id)),
         )
@@ -553,9 +558,9 @@ pub(super) fn turn_footer<'a>(
             style::icon_button(
                 lucide::GIT_FORK,
                 if fork == ForkButton::Pending {
-                    "Forking…"
+                    tt.forking
                 } else {
-                    "Fork from this response"
+                    tt.fork_from_response
                 },
                 ButtonStyle::Quiet,
                 (fork == ForkButton::Ready).then(|| Message::Fork {
@@ -586,7 +591,9 @@ fn copy<'a>(value: &str, label: &'a str) -> Element<'a, Message> {
 }
 
 fn duration(run: &Run) -> String {
-    let elapsed_str = || {
+    let locale = i18n::current();
+    let tt = locale.transcript();
+    let elapsed_seconds = || {
         let start = run.started_at.as_deref().unwrap_or(&run.requested_at);
         let elapsed = OffsetDateTime::parse(start, &Rfc3339).ok().zip(
             run.completed_at
@@ -594,25 +601,20 @@ fn duration(run: &Run) -> String {
                 .and_then(|end| OffsetDateTime::parse(end, &Rfc3339).ok()),
         );
         let (start, end) = elapsed?;
-        let seconds = (end - start).whole_seconds().max(1);
-        Some(if seconds < 60 {
-            format!("{seconds}s")
-        } else {
-            format!("{}m {}s", seconds / 60, seconds % 60)
-        })
+        Some((end - start).whole_seconds().max(1))
     };
     match run.status {
-        RunStatus::Starting => "Starting…".into(),
-        RunStatus::Running => "Working…".into(),
-        RunStatus::Interrupted => elapsed_str()
-            .map(|d| format!("Stopped after {d}"))
-            .unwrap_or_else(|| "Stopped".into()),
-        RunStatus::Failed => elapsed_str()
-            .map(|d| format!("Failed after {d}"))
-            .unwrap_or_else(|| "Failed".into()),
-        RunStatus::Completed => elapsed_str()
-            .map(|d| format!("Worked for {d}"))
-            .unwrap_or_else(|| "Completed".into()),
+        RunStatus::Starting => tt.starting.into(),
+        RunStatus::Running => tt.working.into(),
+        RunStatus::Interrupted => elapsed_seconds()
+            .map(|seconds| locale.stopped_after(seconds))
+            .unwrap_or_else(|| tt.stopped.into()),
+        RunStatus::Failed => elapsed_seconds()
+            .map(|seconds| locale.failed_after(seconds))
+            .unwrap_or_else(|| tt.failed.into()),
+        RunStatus::Completed => elapsed_seconds()
+            .map(|seconds| locale.worked_for(seconds))
+            .unwrap_or_else(|| tt.completed.into()),
     }
 }
 

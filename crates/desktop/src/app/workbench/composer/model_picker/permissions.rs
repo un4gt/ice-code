@@ -12,7 +12,10 @@ use shadcn_iced::{
 };
 
 use super::view::popover_style;
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n,
+    style::{self, ButtonStyle, Colors},
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -33,28 +36,14 @@ pub(super) struct Permissions {
 }
 
 fn option(mode: PermissionMode) -> (&'static str, &'static str, Icon) {
-    match mode {
-        PermissionMode::Supervised => (
-            "Supervised",
-            "Ask before commands and file changes.",
-            lucide::LOCK,
-        ),
-        PermissionMode::AutoAcceptEdits => (
-            "Auto-accept edits",
-            "Auto-approve workspace edits, ask before other actions.",
-            lucide::PEN_LINE,
-        ),
-        PermissionMode::Auto => (
-            "Auto",
-            "Supported providers approve routine actions; others still ask.",
-            lucide::SHIELD_CHECK,
-        ),
-        PermissionMode::FullAccess => (
-            "Full access",
-            "Allow commands and edits without prompts.",
-            lucide::SHIELD_OFF,
-        ),
-    }
+    let (label, description) = i18n::current().permission_copy(mode);
+    let icon = match mode {
+        PermissionMode::Supervised => lucide::LOCK,
+        PermissionMode::AutoAcceptEdits => lucide::PEN_LINE,
+        PermissionMode::Auto => lucide::SHIELD_CHECK,
+        PermissionMode::FullAccess => lucide::SHIELD_OFF,
+    };
+    (label, description, icon)
 }
 
 impl Permissions {
@@ -82,6 +71,7 @@ impl Permissions {
         options: &[PermissionMode],
         cs: Colors,
     ) -> Element<'static, Message> {
+        let ct = i18n::composer();
         let (label, description, icon) = option(mode);
         let open = self.open == Some(placement);
         let chevron = if open {
@@ -91,7 +81,7 @@ impl Permissions {
         };
         let composer = placement == Placement::Composer;
         let trigger_label = if composer && mode == PermissionMode::AutoAcceptEdits {
-            "Workspace access"
+            ct.workspace_access
         } else {
             label
         };
@@ -133,7 +123,7 @@ impl Permissions {
             });
         let content = container(
             column![
-                text("Permissions").size(12).color(cs.muted),
+                text(ct.permissions_title).size(12).color(cs.muted),
                 style::surface(segments.width(Fill), cs.sidebar, 7.0).padding(2),
                 column![
                     text(label).size(14).font(shadcn_iced::font::medium()),

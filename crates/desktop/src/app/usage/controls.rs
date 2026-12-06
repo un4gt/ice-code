@@ -15,7 +15,7 @@ use shadcn_iced::{
 };
 
 use super::data::{Environment, Environments, Provider};
-use super::{ButtonStyle, Colors, style};
+use super::{ButtonStyle, Colors, i18n, style};
 
 pub(super) fn text_medium<'a>(
     value: impl iced::widget::text::IntoFragment<'a>,
@@ -132,18 +132,19 @@ pub(super) fn environment_menu<M: Clone + 'static>(
     toggle: fn(Option<Environment>) -> M,
     cs: Colors,
 ) -> listbox::Listbox<'static, M> {
+    let all_label = i18n::usage().all_environments;
     let options = listbox::Listbox::new(menu::highlight)
         .width(style::rem(if status.is_some() { 14.0 } else { 11.0 }))
         .typeahead(true)
         .item(
             checked_row(
-                filter_label("All environments"),
+                filter_label(all_label),
                 !available.is_empty() && selected.len() == available.len(),
                 None,
             ),
             Some(toggle(None)),
         )
-        .text_value("All environments")
+        .text_value(all_label)
         .push(menu::separator());
     available.iter().fold(options, |menu, (environment, name)| {
         menu.item(
@@ -162,15 +163,17 @@ pub(super) fn environment_label(
     selected: &BTreeSet<Environment>,
     available: &Environments,
 ) -> String {
+    let locale = i18n::current();
+    let ut = locale.usage();
     match selected.len() {
-        0 => "No environments".to_owned(),
-        count if count == available.len() => "All environments".to_owned(),
+        0 => ut.no_environments.to_owned(),
+        count if count == available.len() => ut.all_environments.to_owned(),
         1 => selected
             .first()
             .and_then(|id| available.get(id))
             .cloned()
             .unwrap_or_default(),
-        count => format!("{count} environments"),
+        count => locale.usage_environments_count(count),
     }
 }
 

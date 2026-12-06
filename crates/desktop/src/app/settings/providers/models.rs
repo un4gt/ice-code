@@ -15,7 +15,10 @@ use shadcn_iced::{button::Size, font, icon::lucide, switch};
 
 use super::super::{TEXT_XS, rem};
 use super::{Change, Editor, Message, SettingsMessage, custom_model, message};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n,
+    style::{self, ButtonStyle, Colors},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::app) enum Group {
@@ -40,6 +43,9 @@ pub(super) fn view<'a>(
     device_favorites: &[ModelSelection],
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
+    let locale = i18n::current();
+    let t = locale.providers();
+    let common = locale.common();
     let id = &catalog.instance_id;
     let prefs = preferences
         .provider_model_preferences
@@ -92,19 +98,7 @@ pub(super) fn view<'a>(
         .map(|entry| entry.model)
         .collect();
     let builtins = built_in_models.len();
-    let mut summary = match models.len() {
-        1 => "1 model".into(),
-        count => format!("{count} models"),
-    };
-    if favorite_count > 0 {
-        summary.push_str(&format!(
-            " · {favorite_count} favorite{}",
-            if favorite_count == 1 { "" } else { "s" }
-        ));
-    }
-    if hidden_count > 0 {
-        summary.push_str(&format!(" · {hidden_count} hidden"));
-    }
+    let summary = locale.models_summary(models.len(), favorite_count, hidden_count);
     let show_filter = models.len() > 8;
     let filter = if show_filter {
         editor.model_filter.trim().to_lowercase()
@@ -116,13 +110,13 @@ pub(super) fn view<'a>(
         ProviderDriver::Acp | ProviderDriver::Antigravity
     ) && editor.model_input.is_none())
     .then(|| {
-        style::control("Add custom model", ButtonStyle::Quiet)
+        style::control(t.add_custom_model, ButtonStyle::Quiet)
             .icon(lucide::PLUS)
             .size(Size::Xs)
             .on_press_maybe(can_edit.then(|| message(Message::ModelInput(Some(String::new())))))
     });
     let toolbar = row![
-        show_filter.then(|| input("Filter models", &editor.model_filter)
+        show_filter.then(|| input(t.filter_models_placeholder, &editor.model_filter)
             .text_size(TEXT_XS)
             .width(rem(10.5))
             .padding([4, 8])
@@ -131,7 +125,7 @@ pub(super) fn view<'a>(
         (builtins > 0).then(|| {
             let hide = hidden_count < builtins;
             style::control(
-                if hide { "Disable all" } else { "Enable all" },
+                if hide { t.disable_all } else { t.enable_all },
                 ButtonStyle::Quiet,
             )
             .size(Size::Xs)
@@ -155,9 +149,7 @@ pub(super) fn view<'a>(
     .align_y(Center)
     .spacing(6);
     let header = column![
-        text("Model preferences and custom models are saved on the selected environment and shared across connected devices.")
-            .size(TEXT_XS)
-            .color(cs.muted),
+        text(t.models_saved_note).size(TEXT_XS).color(cs.muted),
         toolbar,
         add_button.map(|button| row![Space::new().width(Fill), button].align_y(Center)),
     ]
@@ -179,7 +171,7 @@ pub(super) fn view<'a>(
             ProviderDriver::Claude => "claude-sonnet-5",
             ProviderDriver::OpenCode => "openai/gpt-5",
             ProviderDriver::Pi => "anthropic/claude-sonnet-5",
-            ProviderDriver::Acp | ProviderDriver::Antigravity => "Custom model ID",
+            ProviderDriver::Acp | ProviderDriver::Antigravity => t.custom_model_id_placeholder,
         };
         let mut field = input(placeholder, draft)
             .text_size(TEXT_XS)
@@ -191,10 +183,10 @@ pub(super) fn view<'a>(
         let mut add_block = column![
             row![
                 field,
-                style::control("Add", ButtonStyle::Outline)
+                style::control(common.add, ButtonStyle::Outline)
                     .size(Size::Xs)
                     .on_press_maybe(add),
-                style::control("Cancel", ButtonStyle::Quiet)
+                style::control(common.cancel, ButtonStyle::Quiet)
                     .size(Size::Xs)
                     .on_press_maybe(can_edit.then(|| message(Message::ModelInput(None)))),
             ]
@@ -205,7 +197,7 @@ pub(super) fn view<'a>(
         .padding([4, 0]);
         if duplicate {
             add_block = add_block.push(
-                text("That model is already in this provider.")
+                text(t.custom_model_duplicate)
                     .size(TEXT_XS)
                     .color(cs.danger),
             );
@@ -223,9 +215,9 @@ pub(super) fn view<'a>(
         }
         if previous != Some(entry.group) {
             let label = match entry.group {
-                Group::Favorites => Some("Favorites"),
-                Group::Visible => (favorite_count > 0).then_some("All"),
-                Group::Hidden => Some("Hidden from picker"),
+                Group::Favorites => Some(t.group_favorites),
+                Group::Visible => (favorite_count > 0).then_some(common.all),
+                Group::Hidden => Some(t.group_hidden),
             };
             if let Some(label) = label {
                 content = content.push(
@@ -319,11 +311,11 @@ pub(super) fn view<'a>(
                     ))
                 }),
             if entry.custom {
-                "Custom models are always shown in the picker"
+                t.custom_model_always_shown
             } else if entry.visible {
-                "Shown in picker"
+                t.shown_in_picker
             } else {
-                "Hidden from picker"
+                t.group_hidden
             },
         );
         let custom_remove = entry.custom.then(|| {
@@ -340,7 +332,7 @@ pub(super) fn view<'a>(
                     }),
                 )
                 .size(Size::IconXs),
-                "Remove custom model",
+                t.remove_custom_model_tooltip,
             )
         });
         let custom_edit = entry.custom.then(|| {
@@ -367,7 +359,7 @@ pub(super) fn view<'a>(
             tooltip(
                 style::icon_control(lucide::PENCIL, ButtonStyle::Quiet, toggle_action)
                     .size(Size::IconXs),
-                "Edit name and options",
+                t.edit_custom_model_tooltip,
             )
         });
         content = content.push(
@@ -375,24 +367,24 @@ pub(super) fn view<'a>(
                 tooltip(
                     star,
                     if favorite {
-                        "Remove from favorites"
+                        t.remove_from_favorites
                     } else {
-                        "Add to favorites"
+                        t.add_to_favorites
                     }
                 ),
                 tooltip(name, &model.slug),
                 model
                     .supports_fast
-                    .then(|| text("Fast mode").size(rem(0.6875)).color(cs.muted)),
+                    .then(|| text(t.fast_mode).size(rem(0.6875)).color(cs.muted)),
                 entry
                     .custom
-                    .then(|| text("custom").size(rem(0.6875)).color(cs.muted)),
+                    .then(|| text(t.custom_badge).size(rem(0.6875)).color(cs.muted)),
                 show_reorder.then(|| move_button(
                     lucide::ARROW_UP,
-                    "Move up",
+                    t.move_up,
                     index.checked_sub(1)
                 )),
-                show_reorder.then(|| move_button(lucide::ARROW_DOWN, "Move down", Some(index + 1))),
+                show_reorder.then(|| move_button(lucide::ARROW_DOWN, t.move_down, Some(index + 1))),
                 custom_edit,
                 custom_remove,
                 visibility_toggle,
@@ -417,9 +409,9 @@ pub(super) fn view<'a>(
         content = content.push(
             container(
                 text(if filter.is_empty() {
-                    "No models reported for this provider yet."
+                    t.no_models_reported
                 } else {
-                    "No models match."
+                    t.no_models_match
                 })
                 .size(TEXT_XS)
                 .color(cs.muted),

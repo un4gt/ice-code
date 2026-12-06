@@ -24,7 +24,7 @@ use shadcn_iced::{
 use time::OffsetDateTime;
 
 use super::{
-    backend,
+    backend, i18n,
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
     workbench,
@@ -57,11 +57,12 @@ impl Period {
     pub(super) const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::Quarter];
 
     fn label(self) -> &'static str {
+        let ut = i18n::usage();
         match self {
-            Self::Day => "Past 24h",
-            Self::Week => "7 days",
-            Self::Month => "30 days",
-            Self::Quarter => "90 days",
+            Self::Day => ut.period_day,
+            Self::Week => ut.period_week,
+            Self::Month => ut.period_month,
+            Self::Quarter => ut.period_quarter,
         }
     }
 
@@ -75,7 +76,12 @@ impl Period {
     }
 
     fn breakdown_label(self) -> &'static str {
-        if self == Self::Day { "Hour" } else { "Day" }
+        let ut = i18n::usage();
+        if self == Self::Day {
+            ut.breakdown_hour
+        } else {
+            ut.breakdown_day
+        }
     }
 }
 
@@ -92,9 +98,10 @@ impl Metric {
     const ALL: [Self; 2] = [Self::Cost, Self::Tokens];
 
     fn label(self) -> &'static str {
+        let ut = i18n::usage();
         match self {
-            Self::Cost => "Cost",
-            Self::Tokens => "Tokens",
+            Self::Cost => ut.metric_cost,
+            Self::Tokens => ut.metric_tokens,
         }
     }
 }
@@ -422,7 +429,7 @@ impl Usage {
                         self.snapshots.insert(snapshot.environment.id, snapshot);
                         return self.recalculate();
                     }
-                    Err(error) => self.error = Some(format!("Could not refresh usage: {error}")),
+                    Err(error) => self.error = Some(i18n::current().usage_refresh_error(&error)),
                 }
             }
             Message::Cached(..) | Message::Refreshed(..) => {}
@@ -430,7 +437,7 @@ impl Usage {
                 self.price_error = result
                     .as_ref()
                     .err()
-                    .map(|_| "Automatic model prices are temporarily unavailable.".to_owned());
+                    .map(|_| i18n::usage().auto_prices_unavailable.to_owned());
                 if let Ok(prices) = result
                     && self
                         .rate_tables
@@ -448,7 +455,7 @@ impl Usage {
                 }
                 match result {
                     Ok(report) => self.report = report,
-                    Err(error) => self.error = Some(format!("Could not group usage: {error}")),
+                    Err(error) => self.error = Some(i18n::current().usage_group_error(&error)),
                 }
             }
         }
@@ -481,14 +488,15 @@ impl Usage {
     }
 
     fn view(&self, width: f32, wide: bool, cs: Colors) -> Element<'_, Message> {
+        let ut = i18n::usage();
         let metric = self.preferences.metric;
         let period = self.preferences.period;
         let (body, model): (Element<'_, Message>, Option<Element<'_, Message>>) =
             if self.environments.is_empty() {
                 let message = if self.available.is_empty() {
-                    "Waiting for an environment."
+                    ut.waiting_environment
                 } else {
-                    "Select an environment to see usage."
+                    ut.select_environment
                 };
                 (text(message).size(14).color(cs.muted).into(), None)
             } else {
@@ -518,13 +526,9 @@ impl Usage {
                     content = content.push(text(warning.clone()).size(13).color(cs.muted));
                 }
                 if report.models.is_empty() && (self.refreshing || self.calculating) {
-                    content = content.push(text("Loading usage history…").size(14).color(cs.muted));
+                    content = content.push(text(ut.loading_history).size(14).color(cs.muted));
                 } else if report.models.is_empty() {
-                    content = content.push(
-                        text("No usage in the selected range.")
-                            .size(14)
-                            .color(cs.muted),
-                    );
+                    content = content.push(text(ut.no_usage_in_range).size(14).color(cs.muted));
                 } else {
                     content = content.push(overview::view(
                         report,
@@ -587,11 +591,12 @@ impl Usage {
     }
 
     fn header(&self, width: f32, cs: Colors) -> Element<'_, Message> {
+        let ut = i18n::usage();
         let metric = self.preferences.metric;
         let period = self.preferences.period;
         let slash = || breadcrumb::slash(14.0);
         let breadcrumb = row![
-            text_medium("Usage", 14),
+            text_medium(ut.title, 14),
             slash(),
             dropdown(
                 controls::environment_label(&self.environments, &self.available),
@@ -602,16 +607,20 @@ impl Usage {
                     controls::environment_menu(
                         &self.environments,
                         &self.available,
-                        Some(if self.refreshing { "Scanning" } else { "Ready" }),
+                        Some(if self.refreshing {
+                            ut.scanning
+                        } else {
+                            ut.ready
+                        }),
                         Message::Environment,
-                        cs
+                        cs,
                     )
                     .push(menu::separator())
                     .item(
                         listbox::row(
                             row![
                                 lucide::SLIDERS_HORIZONTAL.sized(16),
-                                controls::filter_label("Model prices")
+                                controls::filter_label(ut.model_prices)
                             ]
                             .spacing(8)
                             .align_y(Center),
@@ -620,7 +629,7 @@ impl Usage {
                         .padding([4, 8]),
                         Some(Message::OpenPrices(None)),
                     )
-                    .text_value("Model prices"),
+                    .text_value(ut.model_prices),
                 ),
                 false,
                 cs,
@@ -675,18 +684,18 @@ impl Usage {
             breadcrumb,
             Space::new().width(Fill),
             (self.refreshing || self.calculating)
-                .then(|| text("Updating…").size(11).color(cs.muted)),
+                .then(|| text(ut.updating).size(11).color(cs.muted)),
             periods,
             metrics,
             style::icon_button(
                 lucide::REFRESH_CW,
-                "Refresh usage",
+                ut.refresh_usage,
                 ButtonStyle::Quiet,
                 (!self.refreshing && !self.available.is_empty()).then_some(Message::Refresh)
             ),
             style::icon_button(
                 lucide::X,
-                "Close (Esc)",
+                ut.close_esc,
                 ButtonStyle::Quiet,
                 Some(Message::Close)
             ),
@@ -735,26 +744,29 @@ impl Usage {
     }
 
     fn provider_label(&self) -> String {
+        let locale = i18n::current();
+        let ut = locale.usage();
         let visible: Vec<_> = Provider::READERS
             .into_iter()
             .filter(|provider| !self.preferences.hidden_providers.contains(provider))
             .collect();
         match visible.as_slice() {
-            [] => "No providers".to_owned(),
+            [] => ut.no_providers.to_owned(),
             [provider] => provider.label().to_owned(),
-            providers if providers.len() == Provider::READERS.len() => "All providers".to_owned(),
-            providers => format!("{} providers", providers.len()),
+            providers if providers.len() == Provider::READERS.len() => ut.all_providers.to_owned(),
+            providers => locale.usage_providers_count(providers.len()),
         }
     }
 
     fn provider_menu(&self, cs: Colors) -> Element<'static, Message> {
+        let ut = i18n::usage();
         let hidden = &self.preferences.hidden_providers;
         let mut options = listbox::Listbox::new(menu::highlight)
             .width(style::rem(11.0))
             .typeahead(true)
             .item(
                 controls::checked_row(
-                    controls::filter_label("All providers"),
+                    controls::filter_label(ut.all_providers),
                     Provider::READERS
                         .iter()
                         .all(|provider| !hidden.contains(provider)),
@@ -762,7 +774,7 @@ impl Usage {
                 ),
                 Some(Message::Provider(None)),
             )
-            .text_value("All providers")
+            .text_value(ut.all_providers)
             .push(menu::separator());
         for provider in Provider::READERS {
             let content = row![

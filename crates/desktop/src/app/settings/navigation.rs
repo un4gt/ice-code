@@ -7,6 +7,7 @@ use shadcn_iced::{button::Size as ButtonSize, icon::lucide, kbd::kbd};
 
 use super::{Message, Page, TEXT_SM, TEXT_XS, rem};
 use crate::app::{
+    i18n::{self, Locale},
     scrolling,
     style::{self, ButtonStyle, Colors},
 };
@@ -18,7 +19,25 @@ pub(super) const SIDEBAR_WIDTH: f32 = rem(16.5);
 #[cfg(test)]
 mod tests;
 
-const SECTIONS: &[(Option<&str>, &[Page])] = &[
+#[derive(Clone, Copy)]
+enum SectionHeading {
+    Agents,
+    Code,
+    Connections,
+}
+
+impl SectionHeading {
+    const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::Agents => t.section_agents,
+            Self::Code => t.section_code,
+            Self::Connections => t.section_connections,
+        }
+    }
+}
+
+const SECTIONS: &[(Option<SectionHeading>, &[Page])] = &[
     (
         None,
         &[
@@ -32,7 +51,7 @@ const SECTIONS: &[(Option<&str>, &[Page])] = &[
         ],
     ),
     (
-        Some("Agents"),
+        Some(SectionHeading::Agents),
         &[
             Page::Providers,
             Page::Threads,
@@ -42,7 +61,7 @@ const SECTIONS: &[(Option<&str>, &[Page])] = &[
         ],
     ),
     (
-        Some("Code"),
+        Some(SectionHeading::Code),
         &[
             Page::Projects,
             Page::Languages,
@@ -50,7 +69,10 @@ const SECTIONS: &[(Option<&str>, &[Page])] = &[
             Page::Worktrees,
         ],
     ),
-    (Some("Connections"), &[Page::Environments, Page::Access]),
+    (
+        Some(SectionHeading::Connections),
+        &[Page::Environments, Page::Access],
+    ),
     (
         None,
         &[Page::Maintenance, Page::Labs, Page::About, Page::Archive],
@@ -60,130 +82,243 @@ const SECTIONS: &[(Option<&str>, &[Page])] = &[
 #[derive(Clone, Copy)]
 pub(super) struct SearchResult {
     pub(super) page: Page,
+    pub(super) key: &'static str,
     pub(super) title: &'static str,
 }
 
-const ROWS: &[(Page, &[&str])] = &[
+#[derive(Clone, Copy)]
+struct Row {
+    key: &'static str,
+    title: fn(Locale) -> &'static str,
+    keywords: &'static str,
+}
+
+const fn row_entry(key: &'static str, title: fn(Locale) -> &'static str) -> Row {
+    Row {
+        key,
+        title,
+        keywords: "",
+    }
+}
+
+const fn row_with_keywords(
+    key: &'static str,
+    title: fn(Locale) -> &'static str,
+    keywords: &'static str,
+) -> Row {
+    Row {
+        key,
+        title,
+        keywords,
+    }
+}
+
+const ROWS: &[(Page, &[Row])] = &[
     (
         Page::General,
         &[
-            "Project grouping",
-            "Project order",
-            "Working section",
-            "User message timestamps",
-            "In-app notifications",
-            "Thread notifications",
-            "Time format",
-            "Unpin confirmation",
-            "Archive confirmation",
-            "Delete confirmation",
+            row_entry("Project grouping", |l| l.settings().project_grouping_title),
+            row_entry("Project order", |l| l.settings().project_order_title),
+            row_entry("Working section", |l| l.settings().working_section_title),
+            row_entry("User message timestamps", |l| {
+                l.settings().user_timestamps_title
+            }),
+            row_entry("In-app notifications", |l| {
+                l.settings().in_app_notifications_title
+            }),
+            row_entry("Thread notifications", |l| {
+                l.settings().thread_notifications_title
+            }),
+            row_entry("Time format", |l| l.settings().time_format_title),
+            row_entry("Unpin confirmation", |l| {
+                l.settings().unpin_confirmation_title
+            }),
+            row_entry("Archive confirmation", |l| {
+                l.settings().archive_confirmation_title
+            }),
+            row_entry("Delete confirmation", |l| {
+                l.settings().delete_confirmation_title
+            }),
         ],
     ),
     (
         Page::Appearance,
         &[
-            "Themes",
-            "Color mode",
-            "Thread details",
-            "Chat width",
-            "Chat font",
-            "Chat font size",
-            "Input font",
-            "Input font size",
-            "Word wrap",
+            row_entry("Themes", |l| l.settings().themes_group),
+            row_entry("Color mode", |l| l.settings().color_mode_group),
+            row_with_keywords(
+                "Display language",
+                |l| l.settings().language_title,
+                "language lang locale english chinese 中文 简体中文 语言",
+            ),
+            row_entry("Thread details", |l| l.settings().thread_details_title),
+            row_entry("Chat width", |l| l.settings().chat_width_title),
+            row_entry("Chat font", |l| l.settings().chat_font_title),
+            row_entry("Chat font size", |l| l.settings().chat_font_size_title),
+            row_entry("Input font", |l| l.settings().input_font_title),
+            row_entry("Input font size", |l| l.settings().input_font_size_title),
+            row_entry("Word wrap", |l| l.settings().word_wrap_title),
         ],
     ),
     (
         Page::Chat,
         &[
-            "Send shortcut",
-            "Advanced",
-            "Show skills in slash menu",
-            "Follow-ups",
-            "Follow-up behavior",
+            row_entry("Send shortcut", |l| l.settings().send_shortcut_title),
+            row_entry("Advanced", |l| l.settings().advanced_group),
+            row_entry("Show skills in slash menu", |l| {
+                l.settings().slash_skills_title
+            }),
+            row_entry("Follow-ups", |l| l.settings().follow_ups_group),
+            row_entry("Follow-up behavior", |l| {
+                l.settings().follow_up_behavior_title
+            }),
         ],
     ),
     (
         Page::Providers,
         &[
-            "Thread title model",
-            "Status",
-            "Display name",
-            "Binary path",
-            "Include other provider usage",
+            row_entry("Thread title model", |l| {
+                l.providers().thread_title_model_title
+            }),
+            row_entry("Status", |l| l.providers().status_title),
+            row_entry("Display name", |l| l.providers().display_name_title),
+            row_entry("Binary path", |l| l.providers().binary_path_title),
+            row_entry("Include other provider usage", |l| {
+                l.providers().include_other_usage_title
+            }),
         ],
     ),
     (
         Page::Threads,
         &[
-            "Settings scope",
-            "Model",
-            "Fallback model",
-            "Workspace",
-            "Permissions",
-            "Thinking",
-            "Auto-settle inactive threads",
+            row_entry("Settings scope", |l| l.settings().settings_scope_title),
+            row_entry("Model", |l| l.settings().model_title),
+            row_entry("Fallback model", |l| l.settings().fallback_model_title),
+            row_entry("Workspace", |l| l.settings().workspace_label),
+            row_entry("Permissions", |l| l.settings().permissions_title),
+            row_entry("Thinking", |l| l.settings().thinking_title),
+            row_entry("Auto-settle inactive threads", |l| {
+                l.settings().auto_settle_title
+            }),
         ],
     ),
     (
         Page::SourceControl,
         &[
-            "Review guides (beta)",
-            "Commit and pull request writing",
-            "Custom instructions",
+            row_entry("Review guides (beta)", |l| l.settings().review_guides_title),
+            row_entry("Commit and pull request writing", |l| {
+                l.settings().writing_title
+            }),
+            row_entry("Custom instructions", |l| {
+                l.settings().custom_instructions_title
+            }),
         ],
     ),
-    (Page::Worktrees, &["Start from remote", "Worktree location"]),
+    (
+        Page::Worktrees,
+        &[
+            row_entry("Start from remote", |l| {
+                l.settings().start_from_remote_title
+            }),
+            row_entry("Worktree location", |l| {
+                l.settings().worktree_location_title
+            }),
+        ],
+    ),
     (
         Page::Languages,
-        &["Built-in languages", "Downloadable languages"],
+        &[
+            row_entry("Built-in languages", |l| {
+                l.settings().languages_builtin_group
+            }),
+            row_entry("Downloadable languages", |l| {
+                l.settings().languages_downloadable_group
+            }),
+        ],
     ),
     (
         Page::Maintenance,
         &[
-            "Provider update checks",
-            "Background activity",
-            "Configuration file",
+            row_entry("Provider update checks", |l| {
+                l.settings().provider_update_checks_title
+            }),
+            row_entry("Background activity", |l| {
+                l.settings().background_activity_title
+            }),
+            row_entry("Configuration file", |l| l.settings().config_file_title),
         ],
     ),
     (
         Page::About,
         &[
-            "Version",
-            "Update track",
-            "Desktop updates",
-            "Open source licenses",
+            row_entry("Version", |l| l.settings().version_title),
+            row_entry("Update track", |l| l.settings().update_track_title),
+            row_entry("Desktop updates", |l| l.settings().desktop_updates_title),
+            row_entry("Open source licenses", |l| l.settings().page_licenses),
         ],
     ),
 ];
 
+fn matches_bilingual(query: &str, en: &str, zh: &str, key: &str, keywords: &str) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let en = en.to_lowercase();
+    let zh = zh.to_lowercase();
+    let key = key.to_lowercase();
+    let keywords = keywords.to_lowercase();
+    query.split_whitespace().all(|word| {
+        en.contains(word) || zh.contains(word) || key.contains(word) || keywords.contains(word)
+    })
+}
+
 pub(super) fn search(query: &str) -> impl Iterator<Item = SearchResult> + use<> {
     let query = query.trim().to_lowercase();
+    let locale = i18n::current();
     SECTIONS
         .iter()
         .flat_map(|(_, pages)| pages.iter().copied())
-        .flat_map(|page| {
+        .flat_map(move |page| {
             let rows = ROWS
                 .iter()
                 .find_map(|(candidate, rows)| (page == *candidate).then_some(*rows))
                 .unwrap_or_default();
-            [page.name()]
-                .into_iter()
-                .chain(rows.iter().copied())
-                .map(move |title| SearchResult { page, title })
+            let page_entry = std::iter::once((
+                SearchResult {
+                    page,
+                    key: page.name_in(Locale::En),
+                    title: page.name_in(locale),
+                },
+                page.name_in(Locale::En),
+                page.name_in(Locale::ZhCn),
+                "",
+            ));
+            let row_entries = rows.iter().copied().map(move |row| {
+                (
+                    SearchResult {
+                        page,
+                        key: row.key,
+                        title: (row.title)(locale),
+                    },
+                    (row.title)(Locale::En),
+                    (row.title)(Locale::ZhCn),
+                    row.keywords,
+                )
+            });
+            page_entry.chain(row_entries)
         })
-        .filter(move |result| {
-            !query.is_empty()
-                && query
-                    .split_whitespace()
-                    .all(|word| result.title.to_lowercase().contains(word))
+        .filter_map(move |(result, en, zh, keywords)| {
+            matches_bilingual(&query, en, zh, result.key, keywords).then_some(result)
         })
 }
 
 pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Message> {
+    let locale = i18n::current();
+    let t = locale.settings();
+    let common = locale.common();
     let search_box = row![
         lucide::SEARCH.sized(rem(1.0)).color(cs.muted),
-        input("Search", query)
+        input(common.search, query)
             .id(SEARCH)
             .text_size(TEXT_SM)
             .chromeless(true)
@@ -196,7 +331,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         } else {
             style::icon_button(
                 lucide::X,
-                "Clear search",
+                common.clear_search,
                 ButtonStyle::Quiet,
                 Some(Message::Search(String::new())),
             )
@@ -213,7 +348,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
             let mut group = column![].spacing(rem(0.25));
             if let Some(heading) = heading {
                 group = group.push(
-                    container(text(*heading).size(TEXT_XS).color(cs.muted))
+                    container(text(heading.label(locale)).size(TEXT_XS).color(cs.muted))
                         .padding([0.0, rem(0.5)]),
                 );
             }
@@ -248,14 +383,15 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         let mut results = search(query).peekable();
         if results.peek().is_none() {
             column![
-                container(text("No matching settings").size(TEXT_SM).color(cs.muted)).padding(8)
+                container(text(t.no_matching_settings).size(TEXT_SM).color(cs.muted)).padding(8)
             ]
         } else {
             column(results.map(|result| {
+                let page_name = result.page.name();
                 let label = column![
                     text(result.title).size(TEXT_SM),
-                    (result.title != result.page.name())
-                        .then(|| text(result.page.name()).size(TEXT_XS).color(cs.muted)),
+                    (result.title != page_name)
+                        .then(|| text(page_name).size(TEXT_XS).color(cs.muted)),
                 ]
                 .width(Fill);
                 style::control_with(
@@ -267,7 +403,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
                 .width(Fill)
                 .height(Length::Shrink)
                 .padding([5.0, rem(0.625)])
-                .on_press(Message::Reveal(result.page, result.title))
+                .on_press(Message::Reveal(result.page, result.key))
                 .into()
             }))
             .spacing(3)

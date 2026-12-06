@@ -1,19 +1,25 @@
 use super::{Backend, Message, Workbench, composer, search, sidebar};
-use crate::app::{accessibility::Control, windows::Shortcut};
+use crate::app::{accessibility::Control, i18n, windows::Shortcut};
 use accesskit::Role;
 use iced::widget::Id;
 use std::collections::HashMap;
 
 impl Workbench {
     pub(in crate::app) fn accessible_controls(&self, backend: &Backend) -> HashMap<Id, Control> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         let mut controls = HashMap::new();
         if self.gallery_open() {
             use super::gallery::Event;
             for (id, label, event) in [
-                ("gallery-back", "Back", Event::Close),
-                ("gallery-previous", "Previous image", Event::Step(false)),
-                ("gallery-next", "Next image", Event::Step(true)),
-                ("gallery-folder", "Show in folder", Event::Reveal),
+                ("gallery-back", locale.common().back, Event::Close),
+                (
+                    "gallery-previous",
+                    pt.accessible_prev_image,
+                    Event::Step(false),
+                ),
+                ("gallery-next", pt.accessible_next_image, Event::Step(true)),
+                ("gallery-folder", pt.gallery_show_in_folder, Event::Reveal),
             ] {
                 controls.insert(id.into(), Control::button(label, Message::Gallery(event)));
             }
@@ -24,11 +30,12 @@ impl Workbench {
         };
         add(
             "sidebar-search".into(),
-            Control::new(Role::SearchInput, "Search threads").value(self.sidebar.search.clone()),
+            Control::new(Role::SearchInput, pt.action_search_threads)
+                .value(self.sidebar.search.clone()),
         );
         add(
             "thread-list".into(),
-            Control::new(Role::ListBox, "Conversations"),
+            Control::new(Role::ListBox, pt.accessible_conversations),
         );
         let query = self.sidebar.search.trim().to_lowercase();
         for thread in backend
@@ -48,17 +55,18 @@ impl Workbench {
         }
         add(
             "composer-editor".into(),
-            Control::new(Role::MultilineTextInput, "Message").value(self.composer.text()),
+            Control::new(Role::MultilineTextInput, pt.accessible_message)
+                .value(self.composer.text()),
         );
         for (id, label, action) in [
-            ("composer-send", "Send", composer::Message::Send),
-            ("composer-stop", "Stop", composer::Message::Stop),
+            ("composer-send", pt.side_chat_send, composer::Message::Send),
+            ("composer-stop", pt.accessible_stop, composer::Message::Stop),
         ] {
             let mut control = Control::new(Role::Button, label);
             control.click = Some(Message::Composer(action));
             add(id.into(), control);
         }
-        let mut model = Control::new(Role::Button, "Choose model");
+        let mut model = Control::new(Role::Button, pt.accessible_choose_model);
         model.click = self
             .composer
             .shortcut(Shortcut::ModelPicker)
@@ -66,7 +74,7 @@ impl Workbench {
         add("composer-model".into(), model);
         add(
             "command-dialog".into(),
-            Control::new(Role::Dialog, "Command palette"),
+            Control::new(Role::Dialog, pt.accessible_command_palette),
         );
         if let Some((placeholder, query)) = self.search.palette_input() {
             add(
@@ -77,12 +85,12 @@ impl Workbench {
         if let search::Search::Find { query, .. } = &self.search {
             add(
                 "thread-find".into(),
-                Control::new(Role::SearchInput, "Find in thread").value(query.clone()),
+                Control::new(Role::SearchInput, pt.find_placeholder).value(query.clone()),
             );
         }
         add(
             "settings-dialog".into(),
-            Control::new(Role::Dialog, "Settings"),
+            Control::new(Role::Dialog, locale.common().settings),
         );
         if let Some(thread) = self
             .thread
@@ -92,7 +100,7 @@ impl Workbench {
             use super::transcript::navigation::{message_id, transcript_id};
             add(
                 transcript_id(&thread.id),
-                Control::new(Role::Document, "Conversation"),
+                Control::new(Role::Document, pt.accessible_conversation),
             );
             for run in &thread.runs {
                 add(
@@ -107,25 +115,26 @@ impl Workbench {
                 }
             }
         }
+        let close_files = locale.close_surface(pt.surface_files);
         for (id, label, msg) in [
             (
                 "jump-to-latest",
-                "Jump to latest",
+                locale.transcript().jump_to_latest,
                 Message::Transcript(super::transcript::Message::Latest),
             ),
             (
                 "changes",
-                "Changes",
+                pt.changes,
                 Message::Details(super::details::Message::OpenDiff),
             ),
             (
                 "right-panel-toggle",
-                "Toggle right panel",
+                pt.accessible_toggle_right_panel,
                 Message::RightPanel(super::right_panel::Message::Toggle),
             ),
             (
                 "close-Files",
-                "Close Files",
+                close_files.as_str(),
                 Message::RightPanel(super::right_panel::Message::Close(super::Surface::Files)),
             ),
         ] {

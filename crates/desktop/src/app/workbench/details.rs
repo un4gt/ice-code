@@ -13,7 +13,7 @@ use iced::{
 use shadcn_iced::{card, icon::lucide, primitive::Side, separator::separator};
 
 use crate::app::{
-    backend, scrolling,
+    backend, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -193,7 +193,8 @@ impl Details {
             location,
         )
         .side(Side::Left);
-        let name = environment.map_or("Local environment", |identity| identity.name.as_str());
+        let pt = i18n::panels();
+        let name = environment.map_or(pt.local_environment, |identity| identity.name.as_str());
         let header = row![
             lucide::MONITOR.sized(15).color(cs.muted),
             label(name, 26),
@@ -205,7 +206,7 @@ impl Details {
         let workspace = column![
             header,
             self.editors.view(cs).map(Message::Editors),
-            placeholder(lucide::PLUS, "Add project script", cs),
+            placeholder(lucide::PLUS, pt.add_project_script, cs),
             self.folder_error
                 .as_deref()
                 .map(|error| error_text(error, cs)),

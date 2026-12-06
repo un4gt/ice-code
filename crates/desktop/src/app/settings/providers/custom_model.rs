@@ -14,7 +14,10 @@ use shadcn_iced::{button::Size, icon::lucide, switch, tokens};
 
 use super::super::{TEXT_XS, rem};
 use super::{Message as ProviderMessage, SettingsMessage, message};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n,
+    style::{self, ButtonStyle, Colors},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum Kind {
@@ -24,9 +27,10 @@ pub(in crate::app) enum Kind {
 
 impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let t = i18n::providers();
         f.write_str(match self {
-            Self::Select => "Choices",
-            Self::Boolean => "Toggle",
+            Self::Select => t.custom_model_kind_select,
+            Self::Boolean => t.custom_model_kind_boolean,
         })
     }
 }
@@ -89,16 +93,22 @@ struct Preset {
 
 impl Preset {
     fn to_descriptor(&self) -> Descriptor {
+        let locale = i18n::current();
         Descriptor {
             id: self.id.to_owned(),
-            label: self.label.to_owned(),
+            label: locale
+                .custom_model_preset_label(self.id, self.label)
+                .to_owned(),
             kind: self.kind,
             choices: self
                 .choices
                 .iter()
                 .map(|(id, label, is_default)| Choice {
                     id: (*id).to_owned(),
-                    label: (*label).to_owned(),
+                    label: locale
+                        .custom_model_choice_label(id)
+                        .unwrap_or(label)
+                        .to_owned(),
                     is_default: *is_default,
                     description: None,
                 })
@@ -231,18 +241,9 @@ fn empty_choice() -> Choice {
 }
 
 fn format_choice_label(id: &str) -> String {
-    match id {
-        "off" => "Off".into(),
-        "minimal" => "Minimal".into(),
-        "low" => "Low".into(),
-        "medium" => "Medium".into(),
-        "high" => "High".into(),
-        "xhigh" => "Extra High".into(),
-        "max" => "Max".into(),
-        "default" => "Standard".into(),
-        "fast" | "priority" => "Fast".into(),
-        other => other.to_owned(),
-    }
+    i18n::current()
+        .custom_model_choice_label(id)
+        .map_or_else(|| id.to_owned(), str::to_owned)
 }
 
 fn split_descriptors_from_value(
@@ -355,6 +356,7 @@ pub(super) fn descriptors_from_model(
     model: &ProviderModel,
     driver: ProviderDriver,
 ) -> Vec<Descriptor> {
+    let locale = i18n::current();
     let mut descriptors = Vec::new();
     if !model.reasoning_efforts.is_empty() {
         let (id, label) = match driver {
@@ -368,7 +370,7 @@ pub(super) fn descriptors_from_model(
         let default = model.default_reasoning_effort.as_deref();
         descriptors.push(Descriptor {
             id: id.to_owned(),
-            label: label.to_owned(),
+            label: locale.custom_model_preset_label(id, label).to_owned(),
             kind: Kind::Select,
             choices: model
                 .reasoning_efforts
@@ -387,21 +389,27 @@ pub(super) fn descriptors_from_model(
         });
     }
     if model.supports_fast {
+        let standard_label = locale
+            .custom_model_choice_label("default")
+            .unwrap_or("Standard");
+        let fast_label = locale.custom_model_choice_label("fast").unwrap_or("Fast");
         if let Some(tier) = &model.fast_service_tier {
             descriptors.push(Descriptor {
                 id: "serviceTier".to_owned(),
-                label: "Speed".to_owned(),
+                label: locale
+                    .custom_model_preset_label("serviceTier", "Speed")
+                    .to_owned(),
                 kind: Kind::Select,
                 choices: vec![
                     Choice {
                         id: "default".to_owned(),
-                        label: "Standard".to_owned(),
+                        label: standard_label.to_owned(),
                         is_default: !tier.is_default,
                         description: None,
                     },
                     Choice {
                         id: tier.id.clone(),
-                        label: "Fast".to_owned(),
+                        label: fast_label.to_owned(),
                         is_default: tier.is_default,
                         description: None,
                     },
@@ -414,18 +422,20 @@ pub(super) fn descriptors_from_model(
         } else if driver == ProviderDriver::Codex {
             descriptors.push(Descriptor {
                 id: "serviceTier".to_owned(),
-                label: "Speed".to_owned(),
+                label: locale
+                    .custom_model_preset_label("serviceTier", "Speed")
+                    .to_owned(),
                 kind: Kind::Select,
                 choices: vec![
                     Choice {
                         id: "default".to_owned(),
-                        label: "Standard".to_owned(),
+                        label: standard_label.to_owned(),
                         is_default: true,
                         description: None,
                     },
                     Choice {
                         id: "fast".to_owned(),
-                        label: "Fast".to_owned(),
+                        label: fast_label.to_owned(),
                         is_default: false,
                         description: None,
                     },
@@ -438,7 +448,9 @@ pub(super) fn descriptors_from_model(
         } else {
             descriptors.push(Descriptor {
                 id: "fastMode".to_owned(),
-                label: "Fast Mode".to_owned(),
+                label: locale
+                    .custom_model_preset_label("fastMode", "Fast Mode")
+                    .to_owned(),
                 kind: Kind::Boolean,
                 choices: Vec::new(),
                 current_boolean: None,
@@ -551,35 +563,34 @@ impl Draft {
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
+        let locale = i18n::current();
         let mut seen_ids = BTreeSet::new();
         for (index, descriptor) in self.descriptors.iter().enumerate() {
             let position = index + 1;
             let id = descriptor.id.trim();
             if id.is_empty() {
-                return Err(format!("Option {position} needs an id."));
+                return Err(locale.custom_model_option_needs_id(position));
             }
             if !seen_ids.insert(id.to_owned()) {
-                return Err(format!("Option {position}: id \"{id}\" is used twice."));
+                return Err(locale.custom_model_option_duplicate_id(position, id));
             }
             if descriptor.label.trim().is_empty() {
-                return Err(format!("Option {position} needs a label."));
+                return Err(locale.custom_model_option_needs_label(position));
             }
             if descriptor.kind != Kind::Select {
                 continue;
             }
             if descriptor.choices.is_empty() {
-                return Err(format!("Option {position} needs at least one choice."));
+                return Err(locale.custom_model_option_needs_choice(position));
             }
             let mut seen_choices = BTreeSet::new();
             for choice in &descriptor.choices {
                 let choice_id = choice.id.trim();
                 if choice_id.is_empty() {
-                    return Err(format!("Option {position} has a choice without a value."));
+                    return Err(locale.custom_model_choice_needs_value(position));
                 }
                 if !seen_choices.insert(choice_id.to_owned()) {
-                    return Err(format!(
-                        "Option {position}: choice \"{choice_id}\" is used twice."
-                    ));
+                    return Err(locale.custom_model_choice_duplicate(position, choice_id));
                 }
             }
         }
@@ -715,7 +726,7 @@ impl std::fmt::Display for PresetOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Preset { id, .. } => f.write_str(id),
-            Self::Custom => f.write_str("Custom…"),
+            Self::Custom => f.write_str(i18n::providers().custom_model_preset_custom),
         }
     }
 }
@@ -728,6 +739,9 @@ pub(super) fn view<'a>(
     can_edit: bool,
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
+    let locale = i18n::current();
+    let t = locale.providers();
+    let common = locale.common();
     let presets = presets_for(driver);
     let copy_candidates: Vec<CopyCandidate> = built_in_models
         .iter()
@@ -743,7 +757,7 @@ pub(super) fn view<'a>(
     let save_message = event(Message::Save(provider_id.to_owned()));
 
     let name_section = column![
-        text("Display name").size(TEXT_XS).color(cs.muted),
+        text(t.display_name_title).size(TEXT_XS).color(cs.muted),
         input(&draft.slug, &draft.name)
             .text_size(TEXT_XS)
             .width(rem(18.0))
@@ -754,7 +768,7 @@ pub(super) fn view<'a>(
     .spacing(4);
 
     let options_header = row![
-        text("Options shown in the composer")
+        text(t.custom_model_options_heading)
             .size(TEXT_XS)
             .color(cs.muted),
         Space::new().width(Fill),
@@ -762,7 +776,7 @@ pub(super) fn view<'a>(
             select(None::<CopyCandidate>, |candidate: CopyCandidate| {
                 event(Message::ReplaceDescriptors(candidate.descriptors))
             })
-            .placeholder("Copy from…")
+            .placeholder(t.custom_model_copy_from)
             .options(copy_candidates)
             .disabled(!can_edit)
             .width(rem(11.0))
@@ -774,7 +788,7 @@ pub(super) fn view<'a>(
     let mut options_body = column![options_header].spacing(6);
     if draft.descriptors.is_empty() {
         options_body = options_body.push(
-            text("No custom options. The composer uses the provider's default options.")
+            text(t.custom_model_no_options)
                 .size(TEXT_XS)
                 .color(cs.muted.scale_alpha(0.75)),
         );
@@ -798,14 +812,17 @@ pub(super) fn view<'a>(
         }
         let descriptor = preset.to_descriptor();
         add_bar = add_bar.push(
-            style::control(preset.label, ButtonStyle::Quiet)
-                .icon(lucide::PLUS)
-                .size(Size::Xs)
-                .on_press_maybe(can_edit.then(|| event(Message::AddDescriptor(descriptor)))),
+            style::control(
+                locale.custom_model_preset_label(preset.id, preset.label),
+                ButtonStyle::Quiet,
+            )
+            .icon(lucide::PLUS)
+            .size(Size::Xs)
+            .on_press_maybe(can_edit.then(|| event(Message::AddDescriptor(descriptor)))),
         );
     }
     add_bar = add_bar.push(
-        style::control("Custom option", ButtonStyle::Quiet)
+        style::control(t.custom_model_add_custom_option, ButtonStyle::Quiet)
             .icon(lucide::PLUS)
             .size(Size::Xs)
             .on_press_maybe(can_edit.then(|| event(Message::AddDescriptor(empty_descriptor())))),
@@ -818,10 +835,10 @@ pub(super) fn view<'a>(
     }
     card = card.push(
         row![
-            style::control("Save", ButtonStyle::Outline)
+            style::control(common.save, ButtonStyle::Outline)
                 .size(Size::Sm)
                 .on_press_maybe(can_edit.then_some(save_message)),
-            style::control("Cancel", ButtonStyle::Quiet)
+            style::control(common.cancel, ButtonStyle::Quiet)
                 .size(Size::Sm)
                 .on_press(event(Message::Cancel)),
         ]
@@ -863,6 +880,9 @@ fn render_descriptor<'a>(
     save_message: &SettingsMessage,
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
+    let locale = i18n::current();
+    let t = locale.providers();
+    let common = locale.common();
     let matched_preset = presets.iter().find(|preset| preset.id == descriptor.id);
     let selected_preset = match matched_preset {
         Some(preset) => PresetOption::Preset {
@@ -884,7 +904,7 @@ fn render_descriptor<'a>(
 
     let mut top = row![
         container(
-            text(format!("Option {}", index + 1))
+            text(locale.custom_model_option_number(index + 1))
                 .size(rem(0.6875))
                 .color(cs.muted)
         )
@@ -913,7 +933,7 @@ fn render_descriptor<'a>(
 
     if is_custom_id {
         top = top.push(
-            input("optionId", &descriptor.id)
+            input(t.custom_model_option_id_placeholder, &descriptor.id)
                 .text_size(TEXT_XS)
                 .padding([4, 8])
                 .width(rem(8.0))
@@ -926,7 +946,7 @@ fn render_descriptor<'a>(
 
     top = top
         .push(
-            input("Label", &descriptor.label)
+            input(t.custom_model_label_placeholder, &descriptor.label)
                 .text_size(TEXT_XS)
                 .padding([4, 8])
                 .width(Fill)
@@ -950,7 +970,7 @@ fn render_descriptor<'a>(
                 can_edit.then(|| event(Message::RemoveDescriptor(index))),
             )
             .size(Size::IconXs),
-            format!("Remove option {}", index + 1),
+            locale.custom_model_remove_option_tooltip(index + 1),
         ));
 
     let mut body = column![top].spacing(6);
@@ -960,7 +980,7 @@ fn render_descriptor<'a>(
         for (choice_index, choice) in descriptor.choices.iter().enumerate() {
             choices_col = choices_col.push(
                 row![
-                    input("value", &choice.id)
+                    input(t.custom_model_choice_value_placeholder, &choice.id)
                         .text_size(TEXT_XS)
                         .padding([4, 8])
                         .width(rem(7.0))
@@ -968,7 +988,7 @@ fn render_descriptor<'a>(
                             event(Message::SetChoiceId(index, choice_index, value))
                         }))
                         .on_submit(save_message.clone()),
-                    input("Label", &choice.label)
+                    input(t.custom_model_label_placeholder, &choice.label)
                         .text_size(TEXT_XS)
                         .padding([4, 8])
                         .width(Fill)
@@ -982,7 +1002,7 @@ fn render_descriptor<'a>(
                         .on_toggle(move |checked| {
                             event(Message::SetChoiceDefault(index, choice_index, checked))
                         }),
-                    text("Default").size(rem(0.6875)).color(cs.muted),
+                    text(common.default_label).size(rem(0.6875)).color(cs.muted),
                     tooltip(
                         style::icon_control(
                             lucide::X,
@@ -990,7 +1010,7 @@ fn render_descriptor<'a>(
                             can_edit.then(|| event(Message::RemoveChoice(index, choice_index))),
                         )
                         .size(Size::IconXs),
-                        "Remove choice",
+                        t.custom_model_remove_choice_tooltip,
                     ),
                 ]
                 .spacing(6)
@@ -998,7 +1018,7 @@ fn render_descriptor<'a>(
             );
         }
         choices_col = choices_col.push(
-            style::control("Add choice", ButtonStyle::Quiet)
+            style::control(t.custom_model_add_choice, ButtonStyle::Quiet)
                 .icon(lucide::PLUS)
                 .size(Size::Xs)
                 .on_press_maybe(can_edit.then(|| event(Message::AddChoice(index)))),

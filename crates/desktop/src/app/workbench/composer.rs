@@ -11,7 +11,7 @@ use ice_code_server::local::{
 use iced::{Task, widget::text_editor};
 use uuid::Uuid;
 
-use crate::app::{backend, settings::FollowUpBehavior, windows::Shortcut};
+use crate::app::{backend, i18n, settings::FollowUpBehavior, windows::Shortcut};
 
 mod approval;
 #[cfg(windows)]
@@ -109,17 +109,13 @@ impl<'a> Context<'a> {
             .runtime
             .usage_limits
             .as_ref()?;
+        let locale = i18n::current();
         Some(
             limits
                 .windows
                 .iter()
                 .map(|w| {
-                    let reset = w
-                        .resets_at
-                        .as_deref()
-                        .map(|s| format!(" · resets {s}"))
-                        .unwrap_or_default();
-                    format!("{} · {:.0}% used{reset}", w.label, w.used_percent)
+                    locale.usage_limit_window(&w.label, w.used_percent, w.resets_at.as_deref())
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -208,11 +204,7 @@ impl Draft {
         if let Some(line) = self.text.lines().find(|line| !line.text.trim().is_empty()) {
             return Some(line.text.trim().to_owned());
         }
-        match self.files.len() {
-            0 => None,
-            1 => Some("1 attachment".into()),
-            n => Some(format!("{n} attachments")),
-        }
+        (!self.files.is_empty()).then(|| i18n::current().draft_attachments(self.files.len()))
     }
 }
 
@@ -308,8 +300,11 @@ impl Composer {
                 } else {
                     draft.preview()
                 };
-                let preview =
-                    preview.or_else(|| terminal.has_tabs(id).then(|| "Terminal".to_owned()))?;
+                let preview = preview.or_else(|| {
+                    terminal
+                        .has_tabs(id)
+                        .then(|| i18n::workbench().draft_terminal.to_owned())
+                })?;
                 Some(DraftRow {
                     id,
                     project: &target.project,
@@ -441,7 +436,7 @@ impl Composer {
                             if draft.text.prompt().trim() == prompt {
                                 draft.text = Default::default();
                             }
-                            draft.command_notice = Some(format!("Feedback sent · {id}"));
+                            draft.command_notice = Some(i18n::current().feedback_sent(&id));
                         }
                         Err(error) => draft.error = Some(error),
                     }
@@ -493,11 +488,9 @@ impl Composer {
                 };
                 let draft = self.drafts.entry(target.clone()).or_default();
                 if context.is_none() {
-                    draft.error = Some("Connect to an environment to paste attachments.".into());
+                    draft.error = Some(i18n::composer().connect_env_to_paste.into());
                 } else if draft.files.len() >= MAX_ATTACHMENTS {
-                    draft.error = Some(format!(
-                        "Select up to {MAX_ATTACHMENTS} attachments per message"
-                    ));
+                    draft.error = Some(i18n::current().max_attachments_error(MAX_ATTACHMENTS));
                 } else if !draft.sending && !draft.choosing {
                     draft.error = None;
                     draft.choosing = true;
@@ -521,9 +514,9 @@ impl Composer {
                                     continue;
                                 }
                                 if draft.files.len() == MAX_ATTACHMENTS {
-                                    draft.error = Some(format!(
-                                        "Select up to {MAX_ATTACHMENTS} attachments per message"
-                                    ));
+                                    draft.error = Some(
+                                        i18n::current().max_attachments_error(MAX_ATTACHMENTS),
+                                    );
                                     break;
                                 }
                                 draft.files.push(file);
@@ -609,9 +602,10 @@ impl Composer {
         draft.choosing = true;
         draft.error = None;
         let directory = directory.map(Path::to_owned);
+        let title = i18n::composer().attach_files;
         Action::Task(Task::perform(
             backend::blocking(move || {
-                let mut dialog = rfd::FileDialog::new().set_title("Attach files");
+                let mut dialog = rfd::FileDialog::new().set_title(title);
                 if let Some(directory) = directory {
                     dialog = dialog.set_directory(directory);
                 }
@@ -717,8 +711,7 @@ impl Composer {
                         }) =>
                 {
                     let Some(thread) = context.thread.filter(|t| t.native_id.is_some()) else {
-                        draft.error =
-                            Some("Send a message before submitting Codex feedback.".into());
+                        draft.error = Some(i18n::composer().feedback_needs_message.into());
                         return Action::None;
                     };
                     let id = thread.id.clone();

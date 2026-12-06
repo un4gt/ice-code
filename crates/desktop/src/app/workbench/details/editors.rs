@@ -9,7 +9,7 @@ use shadcn_iced::{icon::lucide, popover::popover_with_width, primitive::Align};
 
 use super::{control, error_text, label};
 use crate::app::{
-    backend, scrolling,
+    backend, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -98,16 +98,18 @@ impl Pane {
     }
 
     pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+        let locale = i18n::current();
+        let pt = locale.panels();
         let available = self.editors.as_deref().unwrap_or_default();
         let preferred = self.preferred();
         let (icon, title) = match preferred {
             Some(editor) => (
                 editor_icon(editor.id, cs),
-                format!("Open in {}", editor.label),
+                locale.open_in_editor(editor.label),
             ),
             None => (
                 lucide::CODE.sized(15).color(cs.muted).into(),
-                "Open in editor".into(),
+                pt.open_in_editor.into(),
             ),
         };
         let launch = control(row![icon, label(&title, 31)].spacing(8).align_y(Center))
@@ -115,9 +117,9 @@ impl Pane {
         let chevron = style::icon_control(lucide::CHEVRON_DOWN, ButtonStyle::Quiet, None);
         let choose: Element<'_, Message> = if available.is_empty() {
             let label = if self.loading {
-                "Finding local editors"
+                pt.finding_local_editors
             } else {
-                "No supported local editors detected"
+                pt.no_supported_local_editors
             };
             ice_ui::tooltip::tooltip(chevron, label).into()
         } else {

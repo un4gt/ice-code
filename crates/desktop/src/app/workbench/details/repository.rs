@@ -22,7 +22,7 @@ use shadcn_iced::{
 
 use super::{control, error_text, label, placeholder};
 use crate::app::{
-    backend, scrolling,
+    backend, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -289,7 +289,11 @@ impl Pane {
                 .push(self.commit_row(repo, cs))
                 .push(changes_row(&repo.comparison, cs));
         }
-        body = body.push(placeholder(lucide::PLUS, "Other repositories…", cs));
+        body = body.push(placeholder(
+            lucide::PLUS,
+            i18n::panels().other_repositories,
+            cs,
+        ));
         if let Some(error) = self.action_error.as_deref().or(self.read_error.as_deref())
             && self.commit.is_none()
         {
@@ -300,11 +304,12 @@ impl Pane {
     }
 
     fn commit_row(&self, repo: &Repository, cs: Colors) -> Element<'_, Message> {
+        let pt = i18n::panels();
         let busy = self.busy();
         let commit = control(
             row![
                 lucide::GIT_COMMIT_HORIZONTAL.sized(15).color(cs.muted),
-                label(if busy { "Git operation…" } else { "Commit" }, 24),
+                label(if busy { pt.git_operation } else { pt.commit }, 24),
             ]
             .align_y(Center)
             .spacing(8),
@@ -315,7 +320,7 @@ impl Pane {
             ButtonStyle::Plain,
         )
         .size(Size::IconSm);
-        let mut push = item("Push repository").icon(lucide::UPLOAD);
+        let mut push = item(pt.push_repository).icon(lucide::UPLOAD);
         if repo.can_push && !busy {
             push = push.on_select(Message::Push);
         }
@@ -336,10 +341,11 @@ impl Pane {
         let Some(form) = open else {
             return modal.into();
         };
+        let pt = i18n::panels();
         let busy = self.busy();
         let submit = Message::Commit(CommitMessage::Save);
         let enabled = self.can_commit(form);
-        let mut field = input("Commit message", &form.text).id("details-commit-message");
+        let mut field = input(pt.commit_message, &form.text).id("details-commit-message");
         if !busy {
             field = field.on_input(|value| Message::Commit(CommitMessage::Edit(value)));
         }
@@ -350,9 +356,9 @@ impl Pane {
             field,
             self.thread.as_ref().map(|_| style::control(
                 if form.generating.is_some() {
-                    "Generating…"
+                    pt.generating
                 } else {
-                    "Generate message"
+                    pt.generate_message
                 },
                 ButtonStyle::Quiet
             )
@@ -361,7 +367,7 @@ impl Pane {
                     .then_some(Message::Commit(CommitMessage::Generate))
             )),
             checkbox(form.stage_all)
-                .label("Stage all repository changes")
+                .label(pt.stage_all_changes)
                 .on_toggle(|value| Message::Commit(CommitMessage::StageAll(value)))
                 .disabled(busy),
             self.action_error
@@ -371,14 +377,14 @@ impl Pane {
         .spacing(10);
         modal
             .width(390.0)
-            .title("Commit changes")
+            .title(pt.commit_changes)
             .content(content)
             .footer_buttons(|fill| {
-                let cancel = style::control("Cancel", ButtonStyle::Plain)
+                let cancel = style::control(i18n::common().cancel, ButtonStyle::Plain)
                     .size(Size::Sm)
                     .on_press_maybe((!busy).then(|| dismiss.clone()));
                 let commit = style::control(
-                    if busy { "Committing…" } else { "Commit" },
+                    if busy { pt.committing } else { pt.commit },
                     ButtonStyle::Primary,
                 )
                 .size(Size::Sm)
@@ -396,7 +402,12 @@ impl Pane {
 fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Message> {
     let line = row![
         lucide::GIT_BRANCH.sized(15).color(cs.muted),
-        label(repo.branch.as_deref().unwrap_or("Detached HEAD"), 32),
+        label(
+            repo.branch
+                .as_deref()
+                .unwrap_or(i18n::panels().detached_head),
+            32
+        ),
         lucide::CHEVRON_DOWN.sized(13).color(cs.muted)
     ]
     .align_y(Center)
@@ -441,10 +452,11 @@ fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Messa
 }
 
 fn changes_row(comparison: &Comparison, cs: Colors) -> Element<'_, Message> {
-    let name = comparison
-        .base
-        .as_deref()
-        .map_or_else(|| "Changes".into(), |base| format!("Changes vs {base}"));
+    let locale = i18n::current();
+    let name = comparison.base.as_deref().map_or_else(
+        || locale.panels().changes.into(),
+        |base| locale.changes_vs(base),
+    );
     let row = row![
         lucide::FILE_DIFF.sized(15).color(cs.muted),
         label(&name, 24),

@@ -14,7 +14,7 @@ use iced::{
 use shadcn_iced::{primitive::Pressable, tokens};
 
 use super::Message;
-use crate::app::{scrolling, style::Colors};
+use crate::app::{i18n, scrolling, style::Colors};
 
 pub(super) const WIDTH: f32 = 30.0;
 const HIT_HEIGHT: f32 = 10.0;
@@ -51,7 +51,7 @@ pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
             run.prompt.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         let title = if summary.is_empty() {
-            "User message".into()
+            i18n::transcript().user_message.into()
         } else {
             super::super::sidebar::short(&summary, 74)
         };

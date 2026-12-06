@@ -3,9 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{Action, Message as SettingsMessage, Settings, group, separator, setting};
+use super::{Action, Message as SettingsMessage, Settings, group_keyed, separator, setting};
 use crate::app::{
-    backend,
+    backend, i18n,
     style::{self, ButtonStyle, Colors},
     syntax,
 };
@@ -42,16 +42,19 @@ impl State {
     }
 
     pub(super) fn view(&self, colors: Colors) -> Element<'_, SettingsMessage> {
+        let locale = i18n::current();
+        let t = locale.settings();
+        let common = locale.common();
         let builtin = syntax::builtin_names().collect::<Vec<_>>().join(", ");
         let mut downloads = column![];
         for (index, package) in syntax::PACKAGES.iter().enumerate() {
             let installed = self.installed.contains(package.id);
             let pending = self.pending.get(package.id);
             let label = match pending {
-                Some(true) => "Downloading…",
-                Some(false) => "Removing…",
-                None if installed => "Remove",
-                None => "Download",
+                Some(true) => t.languages_downloading,
+                Some(false) => t.languages_removing,
+                None if installed => common.remove,
+                None => t.languages_download,
             };
             let formats = package
                 .extensions
@@ -61,7 +64,7 @@ impl State {
                 .join(", ");
             let controls =
                 row![
-                    installed.then(|| text("Installed").size(12).color(colors.muted)),
+                    installed.then(|| text(t.languages_installed).size(12).color(colors.muted)),
                     style::control(label, ButtonStyle::Plain).on_press_maybe(
                         pending.is_none().then_some(SettingsMessage::Language(
                             Message::SetInstalled(package.id, !installed)
@@ -80,11 +83,16 @@ impl State {
             ));
         }
         column![
-            group(
+            group_keyed(
                 "Built-in languages",
+                t.languages_builtin_group,
                 container(text(builtin).size(13).color(colors.muted)).padding([10, 12])
             ),
-            group("Downloadable languages", downloads),
+            group_keyed(
+                "Downloadable languages",
+                t.languages_downloadable_group,
+                downloads,
+            ),
         ]
         .spacing(24)
         .into()

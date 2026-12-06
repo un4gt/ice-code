@@ -17,7 +17,10 @@ use shadcn_iced::{
 };
 
 use super::{sidebar, transcript};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n,
+    style::{self, ButtonStyle, Colors},
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -91,6 +94,7 @@ impl Agents {
                     .collect::<Vec<_>>();
                 self.path = path;
                 let request = self.request;
+                let env_unavailable = i18n::panels().subagent_env_unavailable;
                 return Task::perform(
                     async move {
                         let result = if let Some(remote) = remote {
@@ -106,7 +110,7 @@ impl Agents {
                         } else if let Some(session) = session {
                             session.subagent_thread(&parent, &ids).await
                         } else {
-                            Err(std::io::Error::other("Environment unavailable"))
+                            Err(std::io::Error::other(env_unavailable))
                         };
                         result.map(Box::new).map_err(|e| e.to_string())
                     },
@@ -150,11 +154,15 @@ impl Agents {
             body = body
                 .push(text(error.clone()).size(14).color(cs.danger))
                 .push(
-                    style::control("Retry", ButtonStyle::Quiet)
+                    style::control(i18n::common().retry, ButtonStyle::Quiet)
                         .on_press(Message::Open(self.path.clone())),
                 );
         } else {
-            body = body.push(text("Loading subagent…").size(14).color(cs.muted));
+            body = body.push(
+                text(i18n::panels().subagent_loading)
+                    .size(14)
+                    .color(cs.muted),
+            );
         }
         container(body).center(Fill).into()
     }
@@ -204,20 +212,21 @@ impl Agents {
         .padding_x(4.0)
         .on_press(Message::Toggle);
         let element: Element<'_, Message> = if self.open {
+            let pt = i18n::panels();
             let mut list = menu().width(266.0).item(
-                item("Back to thread")
+                item(i18n::workbench().back_to_thread)
                     .icon(lucide::CORNER_UP_LEFT)
                     .on_select(Message::Open(Vec::new())),
             );
             if count > 1 {
                 list = list.item(
-                    item("Parent subagent")
+                    item(pt.subagent_parent)
                         .icon(lucide::CHEVRON_UP)
                         .on_select(Message::Open(self.path[..count - 1].to_vec())),
                 );
             }
             list = list.item(
-                item("Refresh conversation")
+                item(pt.subagent_refresh)
                     .icon(lucide::REFRESH_CW)
                     .on_select(Message::Open(self.path.clone())),
             );

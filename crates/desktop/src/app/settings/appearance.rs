@@ -16,9 +16,10 @@ use serde::{Deserialize, Serialize};
 use shadcn_iced::{button::Size as ButtonSize, dialog::dialog, icon::lucide, switch::switch};
 use uuid::Uuid;
 
-use super::{Action, Message as SettingsMessage, Settings, group, setting};
+use super::{Action, Message as SettingsMessage, Settings, group_keyed, setting};
 use crate::app::{
     backend::{self, Backend},
+    i18n::{self, Locale},
     scrolling,
     style::{self, ButtonStyle, Colors},
 };
@@ -111,16 +112,20 @@ pub(super) struct Editor {
     saving: bool,
 }
 
-const ROLES: &[(&str, &str)] = &[
-    ("canvas", "Background"),
-    ("accent", "Accent"),
-    ("sidebar", "Sidebar"),
-    ("surface", "Surface"),
-    ("text", "Text"),
-    ("textMuted", "Secondary text"),
-    ("border", "Border"),
-    ("sidebarRowSelected", "Selected row"),
-    ("error", "Error"),
+type RoleEntry = (&'static str, fn(Locale) -> &'static str);
+
+const ROLES: &[RoleEntry] = &[
+    ("canvas", |l| l.settings().theme_role_background),
+    ("accent", |l| l.settings().theme_role_accent),
+    ("sidebar", |l| l.settings().theme_role_sidebar),
+    ("surface", |l| l.settings().theme_role_surface),
+    ("text", |l| l.settings().theme_role_text),
+    ("textMuted", |l| l.settings().theme_role_secondary_text),
+    ("border", |l| l.settings().theme_role_border),
+    ("sidebarRowSelected", |l| {
+        l.settings().theme_role_selected_row
+    }),
+    ("error", |l| l.settings().theme_role_error),
 ];
 
 impl Editor {
@@ -164,11 +169,14 @@ impl Editor {
             Message::Close => *self = Self::default(),
             Message::ConfirmRemoval(id, name) => self.removing = Some((id, name)),
             Message::Import => {
+                let t = i18n::settings();
+                let title = t.theme_add;
+                let filter = t.theme_files_filter;
                 return Ok(Action::Task(Task::perform(
-                    backend::blocking(|| {
+                    backend::blocking(move || {
                         let Some(path) = rfd::FileDialog::new()
-                            .set_title("Add theme")
-                            .add_filter("Theme files", &["json"])
+                            .set_title(title)
+                            .add_filter(filter, &["json"])
                             .pick_file()
                         else {
                             return Ok(None);
@@ -193,11 +201,14 @@ impl Editor {
                 }
             }
             Message::Export(document) => {
+                let t = i18n::settings();
+                let title = t.theme_export_tooltip;
+                let filter = t.theme_files_filter;
                 return Ok(Action::Task(Task::perform(
                     backend::blocking(move || {
                         if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Export theme file")
-                            .add_filter("Theme files", &["json"])
+                            .set_title(title)
+                            .add_filter(filter, &["json"])
                             .set_file_name(format!("{}.json", document.id))
                             .save_file()
                         {
@@ -255,16 +266,19 @@ impl Editor {
         cs: Colors,
         height: f32,
     ) -> Element<'a, SettingsMessage> {
+        let locale = i18n::current();
+        let t = locale.settings();
+        let common = locale.common();
         let close = message(Message::Close);
         if let Some((id, name)) = &self.removing {
             return dialog(base, true)
-                .title("Remove theme")
-                .description(format!("Remove “{name}” from the theme library?"))
+                .title(t.theme_remove_tooltip)
+                .description(locale.remove_theme_description(name))
                 .on_close(close.clone())
                 .footer(
                     row![
-                        style::control("Cancel", ButtonStyle::Quiet).on_press(close),
-                        style::control("Remove theme", ButtonStyle::Primary)
+                        style::control(common.cancel, ButtonStyle::Quiet).on_press(close),
+                        style::control(t.theme_remove_tooltip, ButtonStyle::Primary)
                             .on_press(message(Message::Change(Change::Remove(id.clone())))),
                     ]
                     .spacing(8),
@@ -278,7 +292,7 @@ impl Editor {
         let preview = preview(&draft.id, Some(&draft.theme), mode);
         let mut content = column![
             preview,
-            input("Theme name", &draft.theme.name)
+            input(t.theme_name_placeholder, &draft.theme.name)
                 .on_input(|value| message(Message::Name(value)))
                 .width(Fill),
             row![
@@ -288,7 +302,7 @@ impl Editor {
                 .options([Mode(Appearance::Light), Mode(Appearance::Dark)]),
                 Space::new().width(Fill),
                 switch(self.advanced)
-                    .label("Advanced colors")
+                    .label(t.theme_advanced_colors)
                     .on_toggle(|value| message(Message::Advanced(value))),
             ]
             .align_y(Center)
@@ -310,7 +324,7 @@ impl Editor {
             let color = style::parse_color(value).unwrap_or(cs.background);
             content = content.push(
                 row![
-                    text(label).size(13).width(Fill),
+                    text(label(locale)).size(13).width(Fill),
                     style::surface(Space::new().width(16).height(16), color, 4.0),
                     input("#rrggbb", value)
                         .on_input(move |value| message(Message::Color(role, value)))
@@ -322,7 +336,7 @@ impl Editor {
         }
         dialog(base, true)
             .width(500.0)
-            .title("Theme editor")
+            .title(t.theme_editor_title)
             .on_close(close.clone())
             .content(
                 container(scrolling::vertical(content, |scroll| scroll))
@@ -330,9 +344,9 @@ impl Editor {
             )
             .footer(
                 row![
-                    style::control("Cancel", ButtonStyle::Quiet)
+                    style::control(common.cancel, ButtonStyle::Quiet)
                         .on_press_maybe((!self.saving).then_some(close)),
-                    style::control("Save changes", ButtonStyle::Primary)
+                    style::control(t.theme_save_changes, ButtonStyle::Primary)
                         .on_press_maybe((!self.saving).then(|| message(Message::Save))),
                 ]
                 .spacing(8),
@@ -346,10 +360,11 @@ struct Mode(Appearance);
 
 impl fmt::Display for Mode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let t = i18n::settings();
         formatter.write_str(match self.0 {
-            Appearance::Light => "Light",
-            Appearance::Dark => "Dark",
-            Appearance::System => "System",
+            Appearance::Light => t.mode_light,
+            Appearance::Dark => t.mode_dark,
+            Appearance::System => t.mode_system,
         })
     }
 }
@@ -371,6 +386,7 @@ pub(super) fn view<'a>(
     backend: &'a Backend,
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
+    let t = i18n::settings();
     let themes = &backend.workspace.themes;
     let enabled = backend.session.is_some();
     let current = themes
@@ -381,9 +397,9 @@ pub(super) fn view<'a>(
         });
     let mut modes = row![].spacing(8);
     for (mode, icon, label) in [
-        (Appearance::Light, lucide::SUN, "Light"),
-        (Appearance::Dark, lucide::MOON, "Dark"),
-        (Appearance::System, lucide::MONITOR, "System"),
+        (Appearance::Light, lucide::SUN, t.mode_light),
+        (Appearance::Dark, lucide::MOON, t.mode_dark),
+        (Appearance::System, lucide::MONITOR, t.mode_system),
     ] {
         let control = style::control_with(
             row![icon.sized(15), text(label).size(13)]
@@ -442,9 +458,9 @@ pub(super) fn view<'a>(
         let actions = row![
             style::control(
                 if themes.default_theme == *id {
-                    "Selected"
+                    t.theme_selected
                 } else {
-                    "Use theme"
+                    t.theme_use
                 },
                 ButtonStyle::Quiet
             )
@@ -455,19 +471,19 @@ pub(super) fn view<'a>(
             ),
             style::icon_button(
                 lucide::PENCIL,
-                "Edit theme",
+                t.theme_edit_tooltip,
                 ButtonStyle::Quiet,
                 enabled.then(|| message(Message::Edit(document())))
             ),
             style::icon_button(
                 lucide::DOWNLOAD,
-                "Export theme file",
+                t.theme_export_tooltip,
                 ButtonStyle::Quiet,
                 Some(message(Message::Export(document())))
             ),
             style::icon_button(
                 lucide::TRASH_2,
-                "Remove theme",
+                t.theme_remove_tooltip,
                 ButtonStyle::Quiet,
                 enabled.then(|| message(Message::ConfirmRemoval(id.clone(), theme.name.clone())))
             ),
@@ -482,21 +498,23 @@ pub(super) fn view<'a>(
     }
     library = library.push(
         row![
-            style::control("Create theme", ButtonStyle::Quiet)
+            style::control(t.theme_create, ButtonStyle::Quiet)
                 .size(ButtonSize::Sm)
                 .on_press_maybe(enabled.then(|| message(Message::New))),
-            style::control("Add theme", ButtonStyle::Quiet)
+            style::control(t.theme_add, ButtonStyle::Quiet)
                 .size(ButtonSize::Sm)
                 .on_press_maybe(enabled.then(|| message(Message::Import))),
         ]
         .spacing(8),
     );
     column![
-        group("Color mode", container(modes).padding(8)),
-        group("Themes", container(library).padding(8)),
-        (!enabled).then(|| text("Waiting for the local environment")
-            .size(13)
-            .color(cs.muted)),
+        group_keyed(
+            "Color mode",
+            t.color_mode_group,
+            container(modes).padding(8)
+        ),
+        group_keyed("Themes", t.themes_group, container(library).padding(8)),
+        (!enabled).then(|| text(t.waiting_local_env).size(13).color(cs.muted)),
     ]
     .spacing(24)
     .into()
