@@ -2963,6 +2963,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shadcn-iced",
+ "sys-locale",
  "t3coder-core",
  "tar",
  "tempfile",

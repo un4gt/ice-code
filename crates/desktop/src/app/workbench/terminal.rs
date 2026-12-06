@@ -14,7 +14,10 @@ use t3coder_core::terminal::{
 };
 use tokio::sync::mpsc;
 
-use crate::app::style::{self, Appearance, ButtonStyle};
+use crate::app::{
+    i18n::Locale,
+    style::{self, Appearance, ButtonStyle},
+};
 
 mod connection;
 mod grid;
@@ -70,13 +73,30 @@ struct Tab {
     closing: bool,
 }
 
+enum TerminalError {
+    ConnectionEnded,
+    InputTooLarge,
+    Other(String),
+}
+
+impl TerminalError {
+    fn message(&self, locale: Locale) -> &str {
+        let pt = locale.panels();
+        match self {
+            Self::ConnectionEnded => pt.terminal_connection_ended,
+            Self::InputTooLarge => pt.terminal_input_too_large,
+            Self::Other(error) => error,
+        }
+    }
+}
+
 struct Active {
     key: Key,
     grid: Option<Grid>,
     status: Status,
     label: String,
     exit_code: Option<u32>,
-    error: Option<String>,
+    error: Option<TerminalError>,
 }
 
 impl Panel {
@@ -250,7 +270,7 @@ impl Panel {
             self.driver = None;
             if let Some(active) = &mut self.active {
                 active.status = Status::Error;
-                active.error = Some("Terminal connection ended".into());
+                active.error = Some(TerminalError::ConnectionEnded);
             }
         }
     }
@@ -286,7 +306,7 @@ impl Panel {
                 if active.status == Status::Running && !bytes.is_empty() =>
             {
                 if bytes.len() > MAX_WRITE_BYTES {
-                    active.error = Some("Terminal input exceeds 256 KiB".into());
+                    active.error = Some(TerminalError::InputTooLarge);
                     return;
                 }
                 active.error = None;
@@ -326,7 +346,7 @@ impl Panel {
                     if active.status == Status::Starting {
                         active.status = Status::Error;
                     }
-                    active.error = Some(error);
+                    active.error = Some(TerminalError::Other(error));
                 }
             }
             connection::Message::Closed { key, result } => {
@@ -351,7 +371,7 @@ impl Panel {
         active.status = snapshot.status;
         active.label.clone_from(&snapshot.label);
         active.exit_code = snapshot.exit_code;
-        active.error.clone_from(&snapshot.error);
+        active.error = snapshot.error.clone().map(TerminalError::Other);
         if active.status == Status::Running && snapshot.size != self.size {
             self.command(Command::Resize {
                 view: self.view,
@@ -399,7 +419,7 @@ impl Panel {
             }
             EventKind::Error(error) => {
                 active.status = Status::Error;
-                active.error = Some(error.clone());
+                active.error = Some(TerminalError::Other(error.clone()));
             }
             EventKind::Closed => {}
         }
@@ -425,7 +445,7 @@ impl Panel {
         if let Err(error) = result {
             tabs.entries[index].closing = false;
             if let Some(active) = self.active.as_mut().filter(|active| &active.key == key) {
-                active.error = Some(error);
+                active.error = Some(TerminalError::Other(error));
             }
             return Task::none();
         }
@@ -447,10 +467,11 @@ impl Panel {
         }
     }
 
-    pub(super) fn view(&self, appearance: Appearance) -> Element<'_, Message> {
+    pub(super) fn view(&self, appearance: Appearance, locale: Locale) -> Element<'_, Message> {
+        let pt = locale.panels();
         let cs = appearance.colors();
         let (Some(tabs), Some(active)) = (self.current_tabs(), &self.active) else {
-            return container(text("Connecting to terminal…").size(12).color(cs.muted))
+            return container(text(pt.terminal_connecting).size(12).color(cs.muted))
                 .center(Fill)
                 .into();
         };
@@ -463,7 +484,7 @@ impl Panel {
                 ButtonStyle::Quiet
             };
             tab_strip = tab_strip.push(
-                style::control(format!("Terminal {}", tab.number), variant)
+                style::control(locale.terminal_tab(tab.number), variant)
                     .text_size(12.0)
                     .on_press_maybe(
                         (!tab.closing && !selected).then_some(Message::Select(tab.number)),
@@ -473,15 +494,16 @@ impl Panel {
         let closing = tabs.selected().is_some_and(|tab| tab.closing);
         let running = active.status == Status::Running && !closing;
         let status = if closing {
-            "Closing…".into()
+            pt.terminal_closing.into()
         } else {
             match active.status {
-                Status::Starting => "Starting…".into(),
+                Status::Starting => pt.terminal_starting.into(),
                 Status::Running => active.label.clone(),
-                Status::Exited => active
-                    .exit_code
-                    .map_or_else(|| "Exited".into(), |code| format!("Exited ({code})")),
-                Status::Error => "Terminal error".into(),
+                Status::Exited => active.exit_code.map_or_else(
+                    || pt.terminal_exited.into(),
+                    |code| locale.terminal_exited_code(code),
+                ),
+                Status::Error => pt.terminal_error.into(),
             }
         };
         let restart = matches!(active.status, Status::Exited | Status::Error) && !closing;
@@ -491,25 +513,25 @@ impl Panel {
             (!on_right).then(|| text(status).size(12).color(cs.muted)),
             style::icon_button(
                 lucide::PLUS,
-                "New terminal",
+                pt.terminal_new,
                 ButtonStyle::Quiet,
                 Some(Message::Add)
             ),
             style::icon_button(
                 lucide::ROTATE_CW,
-                "Restart terminal",
+                pt.terminal_restart,
                 ButtonStyle::Quiet,
                 restart.then_some(Message::Restart)
             ),
             style::icon_button(
                 lucide::ERASER,
-                "Clear terminal",
+                pt.terminal_clear,
                 ButtonStyle::Quiet,
                 active.grid.is_some().then_some(Message::Clear)
             ),
             style::icon_button(
                 lucide::TRASH_2,
-                "Close terminal",
+                pt.terminal_close,
                 ButtonStyle::Quiet,
                 (!closing).then_some(Message::Close)
             ),
@@ -520,9 +542,9 @@ impl Panel {
                     lucide::CHEVRON_DOWN
                 },
                 if on_right {
-                    "Back to surfaces"
+                    pt.terminal_back_to_surfaces
                 } else {
-                    "Hide terminal (Ctrl+J)"
+                    locale.workbench().hide_terminal
                 },
                 ButtonStyle::Quiet,
                 Some(Message::Hide)
@@ -539,8 +561,10 @@ impl Panel {
                 .spacing(7)
                 .align_y(Center)
         ];
-        if let Some(error) = active.error.as_deref() {
-            panel = panel.push(container(text(error).size(12).color(cs.danger)).padding([2, 8]));
+        if let Some(error) = active.error.as_ref() {
+            panel = panel.push(
+                container(text(error.message(locale)).size(12).color(cs.danger)).padding([2, 8]),
+            );
         }
         panel
             .push(

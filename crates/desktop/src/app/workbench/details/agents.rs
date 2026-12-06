@@ -10,6 +10,7 @@ use t3coder_core::orchestration::{Subagent, SubagentStatus, Thread, record_subag
 
 use super::{control, error_text, label};
 use crate::app::{
+    i18n::Locale,
     scrolling,
     style::{self, ButtonStyle, Colors},
 };
@@ -126,8 +127,10 @@ impl Pane {
     pub(super) fn view<'a>(
         &'a self,
         thread: Option<&'a Thread>,
+        locale: Locale,
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
+        let pt = locale.panels();
         let agents = self.known(thread);
         if agents.is_empty() {
             return None;
@@ -148,13 +151,13 @@ impl Pane {
                 .filter(|agent| agent.status == SubagentStatus::Running)
                 .count();
             let heading = if running > 0 {
-                format!("Lineage · {running} running")
+                locale.lineage_running(running)
             } else {
-                "Lineage".to_owned()
+                pt.lineage.to_owned()
             };
             body = body
                 .push(container(text(heading).size(12).color(cs.muted)).padding([4, 8]))
-                .push(agent_list(&active, cs));
+                .push(agent_list(&active, locale, cs));
         }
         if previous.is_empty() {
             return Some(body.padding([4, 6]).into());
@@ -169,7 +172,7 @@ impl Pane {
             control(
                 row![
                     lucide::BOT.sized(15).color(cs.muted),
-                    label("Previous agents", 24),
+                    label(pt.previous_agents, 24),
                     count,
                     caret.sized(13).color(cs.muted),
                 ]
@@ -181,40 +184,41 @@ impl Pane {
         if self.open {
             if self.loading {
                 body = body.push(
-                    container(text("Reading agent history…").size(12).color(cs.muted))
+                    container(text(pt.reading_agent_history).size(12).color(cs.muted))
                         .padding([4, 8]),
                 );
             }
             if let Some(error) = &self.error {
                 body = body.push(error_text(error, cs)).push(
-                    style::control("Retry history", ButtonStyle::Quiet).on_press(Message::Load),
+                    style::control(pt.retry_history, ButtonStyle::Quiet).on_press(Message::Load),
                 );
             }
-            body = body.push(agent_list(&previous, cs));
+            body = body.push(agent_list(&previous, locale, cs));
         }
         Some(body.padding([4, 6]).into())
     }
 }
 
-fn agent_list<'a>(agents: &[&Subagent], cs: Colors) -> Element<'a, Message> {
-    let list = column(agents.iter().map(|agent| agent_row(agent, cs)));
+fn agent_list<'a>(agents: &[&Subagent], locale: Locale, cs: Colors) -> Element<'a, Message> {
+    let list = column(agents.iter().map(|agent| agent_row(agent, locale, cs)));
     scrolling::vertical(list, |scroll| {
         scroll.height((agents.len() as f32 * 42.0).min(162.0))
     })
 }
 
-fn agent_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
+fn agent_row<'a>(agent: &Subagent, locale: Locale, cs: Colors) -> Element<'a, Message> {
+    let pt = locale.panels();
     let suffix = agent.id.rsplit('-').next().unwrap_or(&agent.id);
-    let fallback = format!("Agent {}", super::super::sidebar::short(suffix, 10));
+    let fallback = locale.agent_fallback(&super::super::sidebar::short(suffix, 10));
     let title = agent.title.as_deref().unwrap_or(&fallback);
     let (status, tone) = match agent.status {
-        SubagentStatus::Unknown => ("Recorded", cs.muted),
-        SubagentStatus::Pending => ("Pending", cs.muted),
-        SubagentStatus::Running => ("Running", cs.accent),
-        SubagentStatus::Completed => ("Completed", cs.success),
-        SubagentStatus::Interrupted => ("Interrupted", cs.muted),
-        SubagentStatus::Failed => ("Failed", cs.danger),
-        SubagentStatus::Closed => ("Closed", cs.muted),
+        SubagentStatus::Unknown => (pt.agent_status_recorded, cs.muted),
+        SubagentStatus::Pending => (pt.agent_status_pending, cs.muted),
+        SubagentStatus::Running => (pt.agent_status_running, cs.accent),
+        SubagentStatus::Completed => (pt.agent_status_completed, cs.success),
+        SubagentStatus::Interrupted => (pt.agent_status_interrupted, cs.muted),
+        SubagentStatus::Failed => (pt.agent_status_failed, cs.danger),
+        SubagentStatus::Closed => (pt.agent_status_closed, cs.muted),
     };
     let detail = agent
         .model

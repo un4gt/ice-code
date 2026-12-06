@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::super::composer::primary_action::PrimaryAction;
 use crate::app::{
     backend,
+    i18n::Locale,
     style::{self, Colors},
 };
 
@@ -322,15 +323,15 @@ impl Panel {
         &'a self,
         parent_id: &'a str,
         workspace: &'a Workspace,
+        locale: Locale,
         colors: Colors,
     ) -> Element<'a, Message> {
+        let pt = locale.panels();
         let Some(parent) = parent(workspace, parent_id) else {
-            return container(
-                text("Side chat requires a saved local Codex thread.").color(colors.muted),
-            )
-            .padding(14)
-            .center(Fill)
-            .into();
+            return container(text(pt.side_chat_requires_codex).color(colors.muted))
+                .padding(14)
+                .center(Fill)
+                .into();
         };
         let chat = self.chats.get(parent_id);
         let child = selected_child(workspace, parent_id, chat);
@@ -346,35 +347,40 @@ impl Panel {
                 .runs
                 .iter()
                 .position(|run| run.id == id)
-                .map(|index| format!("Context through parent turn {}", index + 1))
-                .unwrap_or_else(|| format!("Parent turn {id}")),
-            Some(None) => "No completed parent turns at opening".into(),
-            None => "Preparing parent context…".into(),
+                .map(|index| locale.side_chat_parent_turn_index(index + 1))
+                .unwrap_or_else(|| locale.side_chat_parent_turn_id(id)),
+            Some(None) => pt.side_chat_no_parent_turns.into(),
+            None => pt.side_chat_preparing_context.into(),
         };
         let header = column![
             row![
                 lucide::LOCK.sized(13).color(colors.muted),
-                text("Read-only").size(13).color(colors.text),
+                text(pt.side_chat_read_only).size(13).color(colors.text),
             ]
             .spacing(6)
             .align_y(Center),
             text(context).size(12).color(colors.muted),
         ]
         .spacing(3);
-        let mut body = column![header, timeline(parent_id, child, colors)].spacing(10);
+        let mut body = column![header, timeline(parent_id, child, locale, colors)].spacing(10);
         if let Some(chat) = chat {
             if let Some(error) = &chat.error {
                 body = body.push(text(error).size(13).color(colors.danger));
             }
             if chat.checking.is_some() {
                 body = body.push(
-                    text("Checking Codex read-only support…")
+                    text(pt.side_chat_checking_support)
                         .size(12)
                         .color(colors.muted),
                 );
             }
             if active_run(child).is_some() || (chat.available && chat.checking.is_none()) {
-                body = body.push(composer(parent_id, chat, active_run(child).is_some()));
+                body = body.push(composer(
+                    parent_id,
+                    chat,
+                    active_run(child).is_some(),
+                    locale,
+                ));
             }
         }
         container(body).padding(12).width(Fill).height(Fill).into()
@@ -401,7 +407,13 @@ fn scroll_id(parent: &str) -> String {
     format!("side-chat-transcript-{parent}")
 }
 
-fn timeline<'a>(parent: &str, thread: Option<&'a Thread>, colors: Colors) -> Element<'a, Message> {
+fn timeline<'a>(
+    parent: &str,
+    thread: Option<&'a Thread>,
+    locale: Locale,
+    colors: Colors,
+) -> Element<'a, Message> {
+    let pt = locale.panels();
     let Some(thread) = thread else {
         return Space::new().height(Fill).into();
     };
@@ -417,10 +429,10 @@ fn timeline<'a>(parent: &str, thread: Option<&'a Thread>, colors: Colors) -> Ele
             messages = messages.push(text(&reply.text).size(14).color(colors.text));
         }
         let status = match run.status {
-            RunStatus::Starting => Some("Starting Codex…"),
-            RunStatus::Running => Some("Codex is working…"),
-            RunStatus::Interrupted => Some("Stopped"),
-            RunStatus::Failed if run.error.is_none() => Some("Failed"),
+            RunStatus::Starting => Some(pt.side_chat_starting),
+            RunStatus::Running => Some(pt.side_chat_working),
+            RunStatus::Interrupted => Some(pt.side_chat_stopped),
+            RunStatus::Failed if run.error.is_none() => Some(pt.side_chat_failed),
             _ => None,
         };
         if let Some(status) = status {
@@ -439,14 +451,20 @@ fn timeline<'a>(parent: &str, thread: Option<&'a Thread>, colors: Colors) -> Ele
         .into()
 }
 
-fn composer<'a>(parent: &str, chat: &'a Chat, running: bool) -> Element<'a, Message> {
+fn composer<'a>(
+    parent: &str,
+    chat: &'a Chat,
+    running: bool,
+    locale: Locale,
+) -> Element<'a, Message> {
+    let pt = locale.panels();
     let parent = parent.to_owned();
     let can_send = !running && chat.sending.is_none() && !chat.input.text().trim().is_empty();
     let edit_parent = parent.clone();
     let key_parent = parent.clone();
     let input = composition(
         text_editor(&chat.input)
-            .placeholder("Ask a side question…")
+            .placeholder(pt.side_chat_placeholder)
             .min_height(42.0)
             .max_height(150.0)
             .size(14)
@@ -466,20 +484,20 @@ fn composer<'a>(parent: &str, chat: &'a Chat, running: bool) -> Element<'a, Mess
     );
     let (kind, label, action) = if running {
         if chat.stopping.is_some() {
-            (PrimaryAction::Stop, "Stopping…", None)
+            (PrimaryAction::Stop, pt.side_chat_stopping, None)
         } else {
             (
                 PrimaryAction::Stop,
-                "Stop generation",
+                pt.side_chat_stop,
                 Some(Message::Stop(parent)),
             )
         }
     } else if chat.sending.is_some() {
-        (PrimaryAction::Sending, "Sending…", None)
+        (PrimaryAction::Sending, pt.side_chat_sending, None)
     } else {
         (
             PrimaryAction::Send,
-            "Send",
+            pt.side_chat_send,
             can_send.then_some(Message::Send(parent)),
         )
     };

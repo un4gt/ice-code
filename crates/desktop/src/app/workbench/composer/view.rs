@@ -13,6 +13,7 @@ use t3coder_core::orchestration::{ModelSelection, Thread};
 
 use super::{Composer, Defaults, Draft, Message, active_run, model_picker};
 use crate::app::{
+    i18n::Locale,
     settings::{SendShortcut, Settings, keybindings::Keybindings, typography::Typography},
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
@@ -28,12 +29,14 @@ impl Composer {
         thread: Option<&Thread>,
         favorites: &[ModelSelection],
         defaults: Defaults<'_>,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'static, Message> {
         self.model_picker
             .workspace_access(
                 &self.current().selection,
                 model_picker::Context::available(catalogs, thread, favorites, defaults),
+                locale,
                 cs,
             )
             .map(Message::ModelPicker)
@@ -48,6 +51,8 @@ impl Composer {
         viewport: Size,
         cs: Colors,
     ) -> Element<'a, Message> {
+        let locale = settings.locale();
+        let ct = locale.composer();
         let draft = self.current();
         let input_size = settings.preferences.typography.input_size();
         let send_shortcut = settings.preferences.send_shortcut;
@@ -58,12 +63,12 @@ impl Composer {
             defaults,
         );
         let permission_error =
-            picker_context.and_then(|context| draft.selection.permission_error(context));
+            picker_context.and_then(|context| draft.selection.permission_error(context, locale));
         let active = active_run(thread);
         let controls = row![
             container(style::icon_button(
                 lucide::PAPERCLIP,
-                "Attach files",
+                ct.attach_files,
                 ButtonStyle::Quiet,
                 (self.active.is_some()
                     && !draft.sending
@@ -74,13 +79,21 @@ impl Composer {
             .id("composer-attach"),
             Space::new().width(Fill),
             self.model_picker
-                .view(&draft.selection, picker_context, viewport, input_size, cs)
+                .view(
+                    &draft.selection,
+                    picker_context,
+                    viewport,
+                    input_size,
+                    locale,
+                    cs
+                )
                 .map(Message::ModelPicker),
             self.primary_button(
                 active,
                 picker_context,
                 permission_error.is_none(),
-                settings.preferences
+                settings.preferences,
+                locale
             ),
         ]
         .align_y(Center)
@@ -88,26 +101,24 @@ impl Composer {
 
         let mut body = column![
             self.approvals
-                .view(thread, cs)
+                .view(thread, locale, cs)
                 .map(|view| view.map(Message::Approval)),
             self.questions
-                .view(thread, cs)
+                .view(thread, locale, cs)
                 .map(|view| view.map(Message::Question)),
         ]
         .spacing(5);
         if let Some(thread) = thread {
             for (index, queued) in thread.queued.iter().enumerate() {
                 let prompt = if queued.run.prompt.is_empty() {
-                    "Attachment"
+                    ct.attachment
                 } else {
                     &queued.run.prompt
                 };
                 body = body.push(
-                    text(format!(
-                        "Queued {} · {}",
-                        index + 1,
-                        super::super::sidebar::short(prompt, 72)
-                    ))
+                    text(
+                        locale.queued_message(index + 1, &super::super::sidebar::short(prompt, 72)),
+                    )
                     .size(input_size)
                     .color(cs.muted),
                 );
@@ -161,7 +172,7 @@ impl Composer {
                     text(label).size(12),
                     style::icon_button(
                         lucide::X,
-                        "Remove attachment",
+                        ct.remove_attachment,
                         ButtonStyle::Quiet,
                         (!draft.sending).then_some(Message::RemoveAttachment(index)),
                     ),
@@ -177,7 +188,7 @@ impl Composer {
         }
         if draft.fresh_context {
             body = body.push(
-                text("Next message starts a fresh session")
+                text(ct.fresh_session_notice)
                     .size(style::TEXT_SIZE)
                     .color(cs.muted),
             );
@@ -192,6 +203,7 @@ impl Composer {
             &settings.keybindings,
             settings.preferences.typography,
             viewport.height,
+            locale,
         ));
         let error = draft.error.as_deref().or(permission_error).or_else(|| {
             let catalogs = backend.providers.as_ref()?;
@@ -214,7 +226,7 @@ impl Composer {
             iced::widget::stack![container(shell).id("composer-shell").style(shell_surface)];
         if let Some(menu) = &self.suggestions {
             layers = layers.push(super::suggestions::popup::view(
-                menu.view(cs),
+                menu.view(locale, cs),
                 input_size * 0.65,
             ));
         }
@@ -256,6 +268,7 @@ fn shell_style(theme: &Theme, status: focus::Status) -> focus::Style {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn editor<'a>(
     draft: &'a Draft,
     suggesting: Option<bool>,
@@ -264,6 +277,7 @@ fn editor<'a>(
     keybindings: &'a Keybindings,
     typography: Typography,
     window_height: f32,
+    locale: Locale,
 ) -> Element<'a, Message> {
     let size = typography.input_size();
     let line_height = (size * 1.625).round();
@@ -272,7 +286,7 @@ fn editor<'a>(
     let max_height = (window_height * 0.24).clamp(line_height * 2.0, line_height * 10.0);
     let editor = text_editor(&draft.text)
         .id(EDITOR)
-        .placeholder("Ask anything. @ files, $ skills, / commands")
+        .placeholder(locale.composer().placeholder)
         .min_height(line_height * 2.0 + padding[0] * 2.0)
         .max_height(max_height)
         .font(font)

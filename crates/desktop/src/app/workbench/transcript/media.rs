@@ -329,6 +329,7 @@ mod tests {
         let mut element = super::super::prose::view(
             document.items(),
             Uuid::nil(),
+            crate::app::i18n::Locale::En,
             colors,
             Default::default(),
             &code,

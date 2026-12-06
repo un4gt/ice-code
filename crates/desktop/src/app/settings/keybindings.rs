@@ -10,13 +10,14 @@ use shadcn_iced::{button::Size, kbd::kbd, separator::separator};
 
 use super::{Message, Settings, group, setting};
 use crate::app::{
+    i18n::Locale,
     style::{self, ButtonStyle},
     windows::Shortcut,
 };
 
 struct Command {
     id: &'static str,
-    title: &'static str,
+    title: fn(Locale) -> &'static str,
     default: &'static str,
     shortcut: Shortcut,
 }
@@ -24,79 +25,79 @@ struct Command {
 const COMMANDS: &[Command] = &[
     Command {
         id: "search",
-        title: "Search threads",
+        title: |l| l.settings().keybinding_search,
         default: "Ctrl+Shift+F",
         shortcut: Shortcut::Search,
     },
     Command {
         id: "find-in-thread",
-        title: "Find in thread",
+        title: |l| l.settings().keybinding_find,
         default: "Ctrl+F",
         shortcut: Shortcut::Find,
     },
     Command {
         id: "command-palette",
-        title: "Command palette",
+        title: |l| l.settings().keybinding_palette,
         default: "Ctrl+K",
         shortcut: Shortcut::Palette,
     },
     Command {
         id: "file-picker",
-        title: "Go to file",
+        title: |l| l.settings().keybinding_file_picker,
         default: "Ctrl+P",
         shortcut: Shortcut::FilePicker,
     },
     Command {
         id: "new-thread",
-        title: "New thread",
+        title: |l| l.settings().keybinding_new_thread,
         default: "Ctrl+N",
         shortcut: Shortcut::NewThread,
     },
     Command {
         id: "open-project",
-        title: "Open workspace",
+        title: |l| l.settings().keybinding_open_project,
         default: "Ctrl+O",
         shortcut: Shortcut::OpenFolder,
     },
     Command {
         id: "thread-details",
-        title: "Toggle thread details",
+        title: |l| l.settings().keybinding_thread_details,
         default: "Ctrl+Shift+B",
         shortcut: Shortcut::Details,
     },
     Command {
         id: "terminal",
-        title: "Toggle terminal",
+        title: |l| l.settings().keybinding_terminal,
         default: "Ctrl+J",
         shortcut: Shortcut::Terminal,
     },
     Command {
         id: "settings",
-        title: "Settings",
+        title: |l| l.settings().keybinding_settings,
         default: "Ctrl+,",
         shortcut: Shortcut::Settings,
     },
     Command {
         id: "usage",
-        title: "Usage",
+        title: |l| l.settings().keybinding_usage,
         default: "Ctrl+U",
         shortcut: Shortcut::Usage,
     },
     Command {
         id: "model-picker",
-        title: "Model picker",
+        title: |l| l.settings().keybinding_model_picker,
         default: Shortcut::MODEL_PICKER_LABEL,
         shortcut: Shortcut::ModelPicker,
     },
     Command {
         id: "back",
-        title: "Go back",
+        title: |l| l.settings().keybinding_back,
         default: "Alt+Left",
         shortcut: Shortcut::Back,
     },
     Command {
         id: "forward",
-        title: "Go forward",
+        title: |l| l.settings().keybinding_forward,
         default: "Alt+Right",
         shortcut: Shortcut::Forward,
     },
@@ -148,11 +149,11 @@ impl Keybindings {
         })
     }
 
-    pub(super) fn conflict(&self, id: &str, chord: &str) -> Option<&'static str> {
+    pub(super) fn conflict(&self, id: &str, chord: &str, locale: Locale) -> Option<&'static str> {
         COMMANDS
             .iter()
             .find(|command| command.id != id && self.label(command) == chord)
-            .map(|command| command.title)
+            .map(|command| (command.title)(locale))
     }
 }
 
@@ -201,33 +202,40 @@ pub(super) fn chord(key: &Key, modifiers: Modifiers) -> Option<String> {
 }
 
 pub(super) fn view(settings: &Settings) -> Element<'_, Message> {
+    let locale = settings.locale();
+    let t = locale.settings();
+    let common = locale.common();
     let mut rows = column![];
     for command in COMMANDS {
         let chord = settings.keybindings.label(command);
         let recording = settings.recording_binding == Some(command.id);
         let chord = if recording {
-            "Press a shortcut"
+            t.keybinding_press_shortcut
         } else if chord.is_empty() {
-            "Unassigned"
+            t.keybinding_unassigned
         } else {
             chord
         };
         rows = rows
             .push(setting(
-                command.title,
-                format!("Default {}", command.default),
+                (command.title)(locale),
+                locale.keybinding_default(command.default),
                 row![
                     kbd(chord),
                     style::control(
-                        if recording { "Cancel" } else { "Record" },
+                        if recording {
+                            common.cancel
+                        } else {
+                            t.keybinding_record
+                        },
                         ButtonStyle::Quiet
                     )
                     .size(Size::Sm)
                     .on_press(Message::RecordBinding((!recording).then_some(command.id))),
-                    style::control("Clear", ButtonStyle::Quiet)
+                    style::control(common.clear, ButtonStyle::Quiet)
                         .size(Size::Sm)
                         .on_press(Message::ChangeBinding(command.id, Some(String::new()))),
-                    style::control("Reset", ButtonStyle::Quiet)
+                    style::control(common.reset, ButtonStyle::Quiet)
                         .size(Size::Sm)
                         .on_press_maybe(
                             settings
@@ -243,11 +251,11 @@ pub(super) fn view(settings: &Settings) -> Element<'_, Message> {
             .push(separator());
     }
     rows = rows.push(setting(
-        "Restore default keybindings",
-        "Restore all Ice Code desktop shortcuts.",
-        style::control("Restore defaults", ButtonStyle::Quiet)
+        t.keybinding_restore_title,
+        t.keybinding_restore_desc,
+        style::control(t.keybinding_restore_btn, ButtonStyle::Quiet)
             .size(Size::Sm)
             .on_press_maybe((!settings.keybindings.0.is_empty()).then_some(Message::ResetBindings)),
     ));
-    group("Keybindings", rows)
+    group(t.page_keybindings, rows)
 }

@@ -17,7 +17,9 @@ use t3coder_core::orchestration::Workspace;
 use uuid::Uuid;
 
 use crate::app::{
-    backend, scrolling,
+    backend,
+    i18n::Locale,
+    scrolling,
     settings::DiffLayout,
     style::{self, ButtonStyle, Colors},
 };
@@ -63,13 +65,24 @@ impl Surface {
         }
     }
 
-    fn presentation(self) -> (&'static str, Icon) {
+    fn id(self) -> &'static str {
         match self {
-            Self::Terminal => ("Terminal", lucide::SQUARE_TERMINAL),
-            Self::Files => ("Files", lucide::FILES),
-            Self::Diff => ("Diff", lucide::FILE_DIFF),
-            Self::PullRequest => ("Pull request", lucide::GIT_PULL_REQUEST),
-            Self::SideChat => ("Side chat", lucide::MESSAGES_SQUARE),
+            Self::Terminal => "Terminal",
+            Self::Files => "Files",
+            Self::Diff => "Diff",
+            Self::PullRequest => "Pull request",
+            Self::SideChat => "Side chat",
+        }
+    }
+
+    fn presentation(self, locale: Locale) -> (&'static str, Icon) {
+        let pt = locale.panels();
+        match self {
+            Self::Terminal => (pt.surface_terminal, lucide::SQUARE_TERMINAL),
+            Self::Files => (pt.surface_files, lucide::FILES),
+            Self::Diff => (pt.surface_diff, lucide::FILE_DIFF),
+            Self::PullRequest => (pt.surface_pull_request, lucide::GIT_PULL_REQUEST),
+            Self::SideChat => (pt.surface_side_chat, lucide::MESSAGES_SQUARE),
         }
     }
 }
@@ -246,12 +259,13 @@ impl Panel {
             iced::widget::Id,
             crate::app::accessibility::Control,
         >,
+        locale: Locale,
     ) {
         if let Some(scope) = self.scope.as_ref()
             && let Some(view) = self.current()
             && view.tabs.active == Some(Surface::Diff)
         {
-            view.diff.accessible_controls(scope, controls);
+            view.diff.accessible_controls(scope, controls, locale);
         }
     }
 
@@ -675,14 +689,14 @@ impl Panel {
         task.map(move |message| Message::Surface(scope.clone(), message))
     }
 
-    pub(super) fn tabs(&self, colors: Colors) -> Option<Element<'_, Message>> {
+    pub(super) fn tabs(&self, locale: Locale, colors: Colors) -> Option<Element<'_, Message>> {
         let view = self.current()?;
         if view.tabs.opened.is_empty() {
             return None;
         }
         let items = row(view.tabs.opened.iter().map(|surface| {
             let surface = *surface;
-            let (name, icon) = surface.presentation();
+            let (name, icon) = surface.presentation(locale);
             let selected = view.tabs.active == Some(surface);
             let variant = if selected {
                 ButtonStyle::Selected
@@ -704,9 +718,9 @@ impl Panel {
                 title,
                 container(shadcn_iced::tooltip::tooltip(
                     close,
-                    format!("Close {name}")
+                    locale.close_surface(name)
                 ))
-                .id(format!("close-{name}"))
+                .id(format!("close-{}", surface.id()))
             ]
             .align_y(Center)
             .into()
@@ -738,31 +752,38 @@ impl Panel {
         &'a self,
         workspace: &'a Workspace,
         available: Availability,
+        locale: Locale,
         colors: Colors,
         diff_layout: DiffLayout,
     ) -> Element<'a, Message> {
         if let Some((scope, view)) = self.scope.as_ref().zip(self.current()) {
             let child = match view.tabs.active {
-                Some(Surface::Files) => Some(view.files.view(colors).map(SurfaceMessage::Files)),
+                Some(Surface::Files) => {
+                    Some(view.files.view(locale, colors).map(SurfaceMessage::Files))
+                }
                 Some(Surface::Diff) => Some(
                     view.diff
-                        .view(colors, diff_layout)
+                        .view(locale, colors, diff_layout)
                         .map(SurfaceMessage::Diff),
                 ),
                 Some(Surface::PullRequest) => Some(
                     view.pull_request
-                        .view(colors, diff_layout)
+                        .view(locale, colors, diff_layout)
                         .map(SurfaceMessage::PullRequest),
                 ),
                 Some(Surface::SideChat) => Some(
                     view.side_chat
-                        .view(&scope.thread, workspace, colors)
+                        .view(&scope.thread, workspace, locale, colors)
                         .map(SurfaceMessage::SideChat),
                 ),
                 Some(Surface::Terminal) => {
-                    return container(text("Opening terminal…").size(13).color(colors.muted))
-                        .center(Fill)
-                        .into();
+                    return container(
+                        text(locale.panels().opening_terminal)
+                            .size(13)
+                            .color(colors.muted),
+                    )
+                    .center(Fill)
+                    .into();
                 }
                 None => None,
             };
@@ -775,7 +796,7 @@ impl Panel {
             .as_ref()
             .and_then(|checkout| checkout.result.as_ref())
             .and_then(|result| result.as_ref().err());
-        launcher(available, git_error.map(String::as_str), colors)
+        launcher(available, git_error.map(String::as_str), locale, colors)
     }
 }
 
@@ -791,15 +812,16 @@ fn show_file(view: &mut Surfaces, scope: Scope, path: PathBuf, session: &Session
 fn launcher(
     available: Availability,
     git_error: Option<&str>,
+    locale: Locale,
     colors: Colors,
 ) -> Element<'_, Message> {
     let body = column![
-        text("Open a surface")
+        text(locale.panels().open_a_surface)
             .size(14)
             .font(shadcn_iced::font::semibold())
             .color(colors.text),
         column(
-            surfaces(available)
+            surfaces(available, locale)
                 .into_iter()
                 .map(|(label, icon, key, surface)| {
                     surface_row(label, icon, key, surface, colors)
@@ -807,11 +829,9 @@ fn launcher(
         )
         .spacing(3)
         .width(Fill),
-        git_error.map(
-            |error| text(format!("Could not read the Git checkout: {error}"))
-                .size(12)
-                .color(colors.danger)
-        ),
+        git_error.map(|error| text(locale.git_checkout_error(error))
+            .size(12)
+            .color(colors.danger)),
     ]
     .align_x(Center)
     .spacing(13);
@@ -825,11 +845,11 @@ fn launcher(
     .into()
 }
 
-pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
+pub(super) fn add_button(available: Availability, locale: Locale) -> Element<'static, Message> {
     let trigger =
         style::control_with(lucide::PLUS.sized(15), ButtonStyle::Quiet).size(Size::IconSm);
     let mut options = menu().width(260.0);
-    for (label, icon, key, surface) in surfaces(available) {
+    for (label, icon, key, surface) in surfaces(available, locale) {
         let mut option = item(label).icon(icon).shortcut(key);
         if let Some(surface) = surface {
             option = option.on_select(Message::Open(surface));
@@ -844,9 +864,10 @@ pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
 
 type SurfaceEntry = (&'static str, Icon, &'static str, Option<Surface>);
 
-fn surfaces(available: Availability) -> [SurfaceEntry; 8] {
+fn surfaces(available: Availability, locale: Locale) -> [SurfaceEntry; 8] {
+    let pt = locale.panels();
     let entry = |surface: Surface, key| {
-        let (label, icon) = surface.presentation();
+        let (label, icon) = surface.presentation(locale);
         (
             label,
             icon,
@@ -855,13 +876,13 @@ fn surfaces(available: Availability) -> [SurfaceEntry; 8] {
         )
     };
     [
-        ("Browser", lucide::EARTH, "B", None),
+        (pt.surface_browser, lucide::EARTH, "B", None),
         entry(Surface::Terminal, "T"),
         entry(Surface::Files, "F"),
         entry(Surface::Diff, "D"),
         entry(Surface::PullRequest, "P"),
-        ("Linked items", lucide::LINK_2, "L", None),
-        ("Device", lucide::SMARTPHONE, "M", None),
+        (pt.surface_linked_items, lucide::LINK_2, "L", None),
+        (pt.surface_device, lucide::SMARTPHONE, "M", None),
         entry(Surface::SideChat, "S"),
     ]
 }

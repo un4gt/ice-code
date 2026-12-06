@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use super::{
     backend::Backend,
+    i18n::{self, Language, Locale},
     scrolling,
     style::{self, Appearance, ButtonStyle, Colors},
     updater::Channel,
@@ -65,6 +66,7 @@ const TEXT_XS: f32 = rem(0.75);
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub(super) struct Preferences {
+    pub language: Language,
     pub appearance: Appearance,
     pub in_app_notifications: bool,
     pub notification_mode: super::notifications::Mode,
@@ -90,6 +92,7 @@ pub(super) struct Preferences {
 
 impl Preferences {
     const DEFAULTS: Self = Self {
+        language: Language::System,
         appearance: Appearance::Light,
         in_app_notifications: false,
         notification_mode: super::notifications::Mode::Off,
@@ -143,14 +146,18 @@ impl TimeFormat {
             Self::TwentyFourHour => format!("{hour:02}:{minute:02}"),
         }
     }
+    pub(in crate::app) const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::TwelveHour => t.time_12h,
+            Self::TwentyFourHour => t.time_24h,
+        }
+    }
 }
 
 impl std::fmt::Display for TimeFormat {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::TwelveHour => "12-hour",
-            Self::TwentyFourHour => "24-hour",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }
 
@@ -178,14 +185,18 @@ impl FollowUpBehavior {
             _ => self,
         }
     }
+    pub(in crate::app) const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::Queue => t.follow_up_queue,
+            Self::Steer => t.follow_up_steer,
+        }
+    }
 }
 
 impl std::fmt::Display for FollowUpBehavior {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Queue => "Queue",
-            Self::Steer => "Steer",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }
 
@@ -222,15 +233,19 @@ impl SendShortcut {
             None
         }
     }
+    pub(in crate::app) const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::Enter => t.send_shortcut_enter,
+            Self::ModEnterMultiline => t.send_shortcut_multiline,
+            Self::ModEnter => t.send_shortcut_always,
+        }
+    }
 }
 
 impl std::fmt::Display for SendShortcut {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Enter => "Enter",
-            Self::ModEnterMultiline => "Ctrl+Enter for multiline prompts",
-            Self::ModEnter => "Ctrl+Enter always",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }
 
@@ -258,13 +273,20 @@ pub(in crate::app) enum ChatWidth {
     Full,
 }
 
+impl ChatWidth {
+    const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::Comfortable => t.chat_width_comfortable,
+            Self::Wide => t.chat_width_wide,
+            Self::Full => t.chat_width_full,
+        }
+    }
+}
+
 impl std::fmt::Display for ChatWidth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Comfortable => "Comfortable",
-            Self::Wide => "Wide",
-            Self::Full => "Full width",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }
 
@@ -275,12 +297,19 @@ pub(in crate::app) enum DiffLayout {
     Split,
 }
 
+impl DiffLayout {
+    const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::Unified => t.diff_unified,
+            Self::Split => t.diff_split,
+        }
+    }
+}
+
 impl std::fmt::Display for DiffLayout {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Unified => "Unified",
-            Self::Split => "Split",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }
 
@@ -290,12 +319,19 @@ pub(in crate::app) enum ProjectOrder {
     Name,
 }
 
+impl ProjectOrder {
+    const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::RecentActivity => t.project_order_recent,
+            Self::Name => t.project_order_name,
+        }
+    }
+}
+
 impl std::fmt::Display for ProjectOrder {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::RecentActivity => "Last activity",
-            Self::Name => "Project name",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }
 
@@ -328,31 +364,32 @@ pub(super) enum Page {
 }
 
 impl Page {
-    fn name(self) -> &'static str {
+    fn name(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
         match self {
-            Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Chat => "Chat",
-            Self::Diffs => "Diffs & pull requests",
-            Self::Keybindings => "Keybindings",
-            Self::Voice => "Voice",
-            Self::Snapshots => "SnapShots",
-            Self::Providers => "Providers",
-            Self::Threads => "Threads",
-            Self::Browser => "Browser",
-            Self::Devices => "Devices",
-            Self::ScheduledTasks => "Scheduled tasks",
-            Self::Projects => "Projects",
-            Self::Languages => "Languages",
-            Self::SourceControl => "Source control & issues",
-            Self::Worktrees => "Worktrees",
-            Self::Environments => "Environments",
-            Self::Access => "Sharing & access",
-            Self::Maintenance => "Maintenance",
-            Self::Labs => "Labs",
-            Self::About => "About",
-            Self::Licenses => "Open source licenses",
-            Self::Archive => "Archive",
+            Self::General => t.page_general,
+            Self::Appearance => t.page_appearance,
+            Self::Chat => t.page_chat,
+            Self::Diffs => t.page_diffs,
+            Self::Keybindings => t.page_keybindings,
+            Self::Voice => t.page_voice,
+            Self::Snapshots => t.page_snapshots,
+            Self::Providers => t.page_providers,
+            Self::Threads => t.page_threads,
+            Self::Browser => t.page_browser,
+            Self::Devices => t.page_devices,
+            Self::ScheduledTasks => t.page_scheduled_tasks,
+            Self::Projects => t.page_projects,
+            Self::Languages => t.page_languages,
+            Self::SourceControl => t.page_source_control,
+            Self::Worktrees => t.page_worktrees,
+            Self::Environments => t.page_environments,
+            Self::Access => t.page_access,
+            Self::Maintenance => t.page_maintenance,
+            Self::Labs => t.page_labs,
+            Self::About => t.page_about,
+            Self::Licenses => t.page_licenses,
+            Self::Archive => t.page_archive,
         }
     }
 }
@@ -392,6 +429,7 @@ pub(super) enum Message {
     DiffLayout(DiffLayout),
     PullRequestsInApp(bool),
     ShowDetails(bool),
+    DisplayLanguage(Language),
     InAppNotifications(bool),
     NotificationMode(super::notifications::Mode),
     ShowTimestamps(bool),
@@ -508,6 +546,7 @@ pub(super) struct Settings {
     pub desktop_updates: updates::State,
     pub preferences: Preferences,
     pub system_theme: iced::theme::Mode,
+    system_locale: Locale,
     pub favorite_models: Vec<ModelSelection>,
     pub title_model: Option<String>,
     pub keybindings: keybindings::Keybindings,
@@ -677,6 +716,10 @@ impl Settings {
     }
 
     pub(super) fn load(userdata: &Path, config: ConfigFile) -> Self {
+        Self::load_with_locale(userdata, config, i18n::detect_system_locale())
+    }
+
+    fn load_with_locale(userdata: &Path, config: ConfigFile, system_locale: Locale) -> Self {
         let state_file = userdata.join("desktop-state.json");
         let mut error = None;
         let mut device = config.read_section("desktop").unwrap_or_else(|cause| {
@@ -719,6 +762,7 @@ impl Settings {
             desktop_updates: updates::State::new(saved.update_channel),
             preferences: saved.preferences,
             system_theme: iced::theme::Mode::None,
+            system_locale,
             favorite_models: saved.favorite_models,
             title_model: saved.title_model,
             keybindings: saved.keybindings,
@@ -743,13 +787,21 @@ impl Settings {
         }
     }
 
+    pub(super) fn locale(&self) -> Locale {
+        self.preferences.language.resolve(self.system_locale)
+    }
+
     pub(super) fn take_error(&mut self) -> Option<String> {
         self.error.take()
     }
 
     #[cfg(test)]
     pub(super) fn load_for_test(userdata: &Path) -> Self {
-        Self::load(userdata, ConfigFile::new(userdata.join("config.toml")))
+        Self::load_with_locale(
+            userdata,
+            ConfigFile::new(userdata.join("config.toml")),
+            Locale::En,
+        )
     }
 
     #[cfg(test)]
@@ -859,11 +911,15 @@ impl Settings {
                 Action::None
             }
             Message::ChangeBinding(command, value) => {
+                let locale = self.locale();
                 if let Some(chord) = &value
                     && !chord.is_empty()
-                    && let Some(existing) = self.keybindings.conflict(command, chord)
+                    && let Some(existing) = self.keybindings.conflict(command, chord, locale)
                 {
-                    self.set_error(format!("{chord} is already assigned to {existing}"));
+                    self.set_error(match locale {
+                        Locale::En => format!("{chord} is already assigned to {existing}"),
+                        Locale::ZhCn => format!("{chord} 已分配给“{existing}”"),
+                    });
                     return Action::None;
                 }
                 self.recording_binding = None;
@@ -880,18 +936,18 @@ impl Settings {
                 self.change(|device| device.keybindings.0.clear())
             }
             Message::SubmitSearch => {
-                if let Some(result) = navigation::search(&self.query).next() {
+                if let Some(result) = navigation::search(&self.query, self.locale()).next() {
                     self.page = result.page;
                     self.query.clear();
-                    Action::Task(navigation::reveal(result.title))
+                    Action::Task(navigation::reveal(result.key))
                 } else {
                     Action::None
                 }
             }
-            Message::Reveal(page, title) => {
+            Message::Reveal(page, key) => {
                 self.page = page;
                 self.query.clear();
-                Action::Task(navigation::reveal(title))
+                Action::Task(navigation::reveal(key))
             }
             Message::SelectProject(project) => {
                 self.select_project(Some(&project));
@@ -926,14 +982,15 @@ impl Settings {
             }),
             Message::EnableTask(id, enabled) => Action::EnableTask(id, enabled),
             Message::RunTask(id) => Action::RunTask(id),
-            Message::ChooseWorktreeDirectory => Action::Task(Task::perform(
-                super::backend::blocking(|| {
-                    Ok(rfd::FileDialog::new()
-                        .set_title("Worktree location")
-                        .pick_folder())
-                }),
-                Message::WorktreeDirectoryChosen,
-            )),
+            Message::ChooseWorktreeDirectory => {
+                let title = self.locale().settings().worktree_location_title;
+                Action::Task(Task::perform(
+                    super::backend::blocking(move || {
+                        Ok(rfd::FileDialog::new().set_title(title).pick_folder())
+                    }),
+                    Message::WorktreeDirectoryChosen,
+                ))
+            }
             Message::WorktreeDirectoryChosen(Ok(Some(path))) => {
                 Action::Environment(EnvironmentChange::WorktreeDirectory(Some(path)))
             }
@@ -1019,6 +1076,9 @@ impl Settings {
             Message::ShowDetails(show) => {
                 self.change(|device| device.preferences.show_details = show)
             }
+            Message::DisplayLanguage(language) => {
+                self.change(|device| device.preferences.language = language)
+            }
             Message::InAppNotifications(enabled) => {
                 self.change(|device| device.preferences.in_app_notifications = enabled)
             }
@@ -1070,13 +1130,16 @@ impl Settings {
             Message::PullRequestsInApp(enabled) => {
                 self.change(|device| device.preferences.pull_requests_in_app = enabled)
             }
-            Message::Theme(message) => match self.theme_editor.update(message) {
-                Ok(action) => action,
-                Err(error) => {
-                    self.set_error(error);
-                    Action::None
+            Message::Theme(message) => {
+                let locale = self.locale();
+                match self.theme_editor.update(message, locale) {
+                    Ok(action) => action,
+                    Err(error) => {
+                        self.set_error(error);
+                        Action::None
+                    }
                 }
-            },
+            }
             Message::ChatFont(font) => {
                 self.change(|device| device.preferences.typography.chat_font = font)
             }
@@ -1192,8 +1255,12 @@ impl Settings {
         size: Size,
         viewport_height: f32,
     ) -> Element<'a, Message> {
+        let locale = self.locale();
+        let t = locale.settings();
+        let common = locale.common();
+        let pt = locale.providers();
         let providers = backend.providers.as_ref();
-        let nav = navigation::sidebar(self.page, &self.query, cs);
+        let nav = navigation::sidebar(self.page, &self.query, cs, locale);
         let content_area = size.width - 2.0 - navigation::SIDEBAR_WIDTH;
         let horizontal_padding = if size.width >= rem(40.0) {
             rem(1.5)
@@ -1204,14 +1271,14 @@ impl Settings {
         let header = row![
             breadcrumb()
                 .separator(lucide::SLASH)
-                .item(text("Settings").size(TEXT_SM).color(cs.muted))
-                .item(text(self.page.name()).size(TEXT_SM).color(cs.text)),
+                .item(text(common.settings).size(TEXT_SM).color(cs.muted))
+                .item(text(self.page.name(locale)).size(TEXT_SM).color(cs.text)),
             Space::new().width(Fill),
             (self.page == Page::General).then(|| {
                 style::control_with(
                     row![
                         lucide::ROTATE_CCW.sized(13),
-                        text("Restore device defaults").size(TEXT_XS)
+                        text(t.restore_device_defaults).size(TEXT_XS)
                     ]
                     .spacing(6)
                     .align_y(Center),
@@ -1227,7 +1294,7 @@ impl Settings {
             }),
             auto_focus(style::icon_button(
                 lucide::X,
-                "Close Settings",
+                t.close_settings,
                 ButtonStyle::Quiet,
                 Some(Message::Close)
             )),
@@ -1239,85 +1306,131 @@ impl Settings {
         let mut body = column![].spacing(rem(2.0)).width(Fill);
         match self.page {
             Page::General => {
+                let language_select = Language::ALL.into_iter().fold(
+                    select(Some(self.preferences.language), Message::DisplayLanguage),
+                    |control, lang| {
+                        control.option(lang, lang.option_label(locale, self.system_locale))
+                    },
+                );
+                let notif_select = super::notifications::Mode::ALL.into_iter().fold(
+                    select(
+                        Some(self.preferences.notification_mode),
+                        Message::NotificationMode,
+                    ),
+                    |control, mode| control.option(mode, locale.notification_mode_label(mode)),
+                );
                 body = body
                     .push(group(
-                        "Notifications",
-                        column![setting(
-                            "Thread notifications",
-                            "System alerts when a thread finishes, fails, or needs your attention while Ice Code is open.",
-                            select(Some(self.preferences.notification_mode),Message::NotificationMode)
-                                .options(super::notifications::Mode::ALL).size(SelectSize::Sm).width(200),
-                        ),separator(),setting(
-                            "In-app notifications",
-                            "Show a notification when an agent finishes a turn.",
-                            switch(self.preferences.in_app_notifications)
-                                .on_toggle(Message::InAppNotifications),
-                        )],
+                        t.language_group,
+                        setting_keyed(
+                            "Display language",
+                            t.language_title,
+                            t.language_description,
+                            language_select.size(SelectSize::Sm).width(200),
+                        ),
                     ))
                     .push(group(
-                        "Sidebar",
+                        t.notifications_group,
                         column![
-                            setting(
+                            setting_keyed(
+                                "Thread notifications",
+                                t.thread_notifications_title,
+                                t.thread_notifications_desc,
+                                notif_select.size(SelectSize::Sm).width(200),
+                            ),
+                            separator(),
+                            setting_keyed(
+                                "In-app notifications",
+                                t.in_app_notifications_title,
+                                t.in_app_notifications_desc,
+                                switch(self.preferences.in_app_notifications)
+                                    .on_toggle(Message::InAppNotifications),
+                            )
+                        ],
+                    ))
+                    .push(group(
+                        t.sidebar_group,
+                        column![
+                            setting_keyed(
                                 "Project grouping",
-                                "Group threads under their workspace.",
+                                t.project_grouping_title,
+                                t.project_grouping_desc,
                                 switch(self.preferences.group_threads)
                                     .on_toggle(Message::GroupThreads),
                             ),
                             separator(),
-                            setting(
+                            setting_keyed(
                                 "Project order",
-                                "Choose the order of workspaces in the sidebar.",
+                                t.project_order_title,
+                                t.project_order_desc,
                                 select(Some(self.preferences.project_order), Message::ProjectOrder)
-                                    .options([ProjectOrder::RecentActivity, ProjectOrder::Name])
+                                    .option(
+                                        ProjectOrder::RecentActivity,
+                                        ProjectOrder::RecentActivity.label(locale),
+                                    )
+                                    .option(ProjectOrder::Name, ProjectOrder::Name.label(locale))
                                     .size(SelectSize::Sm)
                                     .width(146)
                                     .align_item_with_trigger(false),
                             ),
                             separator(),
-                            setting(
+                            setting_keyed(
                                 "Working section",
-                                "Keep active threads together in the recent threads list.",
+                                t.working_section_title,
+                                t.working_section_desc,
                                 switch(self.preferences.working_section)
                                     .on_toggle(Message::WorkingSection),
                             ),
                             separator(),
-                            setting(
+                            setting_keyed(
                                 "User message timestamps",
-                                "Show the time beside messages you send.",
+                                t.user_timestamps_title,
+                                t.user_timestamps_desc,
                                 switch(self.preferences.show_timestamps)
                                     .on_toggle(Message::ShowTimestamps),
                             ),
                             separator(),
-                            setting(
+                            setting_keyed(
                                 "Time format",
-                                "Choose how timestamps appear in conversations.",
+                                t.time_format_title,
+                                t.time_format_desc,
                                 select(Some(self.preferences.time_format), Message::TimeFormat)
-                                    .options([TimeFormat::TwelveHour, TimeFormat::TwentyFourHour])
+                                    .option(
+                                        TimeFormat::TwelveHour,
+                                        TimeFormat::TwelveHour.label(locale),
+                                    )
+                                    .option(
+                                        TimeFormat::TwentyFourHour,
+                                        TimeFormat::TwentyFourHour.label(locale),
+                                    )
                                     .size(SelectSize::Sm)
                                     .width(146),
                             ),
                         ],
                     ))
                     .push(group(
-                        "Confirmations",
+                        t.confirmations_group,
                         column![
-                            setting(
+                            setting_keyed(
                                 "Unpin confirmation",
-                                "Ask before removing a thread from Pinned.",
+                                t.unpin_confirmation_title,
+                                t.unpin_confirmation_desc,
                                 switch(self.preferences.confirm_unpin)
                                     .on_toggle(Message::ConfirmUnpin)
                             ),
                             separator(),
-                            setting(
+                            setting_keyed(
                                 "Archive confirmation",
-                                "Ask before archiving a thread.",
+                                t.archive_confirmation_title,
+                                t.archive_confirmation_desc,
                                 switch(self.preferences.confirm_archive)
                                     .on_toggle(Message::ConfirmArchive)
                             ),
                             separator(),
-                            setting(
+                            setting_keyed(
                                 "Delete confirmation",
-                                "Ask before permanently deleting a thread.",
+                                t.delete_confirmation_title,
+                                t.delete_confirmation_desc,
                                 switch(self.preferences.confirm_delete)
                                     .on_toggle(Message::ConfirmDeleteEnabled)
                             ),
@@ -1327,14 +1440,14 @@ impl Settings {
             Page::Keybindings => {
                 body = body.push(keybindings::view(self));
                 let shortcuts = [
-                    ("Usage metrics", "C / T / L"),
-                    ("Usage period", "Ctrl+Shift+1–4"),
-                    ("Select model in picker", "Ctrl+1–9"),
+                    (t.shortcut_usage_metrics, "C / T / L"),
+                    (t.shortcut_usage_period, "Ctrl+Shift+1–4"),
+                    (t.shortcut_select_model, "Ctrl+1–9"),
                     (
-                        "Send prompt",
+                        t.shortcut_send_prompt,
                         self.preferences.send_shortcut.key("First line"),
                     ),
-                    ("New line", "Shift+Enter"),
+                    (t.shortcut_new_line, "Shift+Enter"),
                 ];
                 let shortcuts = column(shortcuts.into_iter().map(|(label, key)| {
                     row![text(label).size(14).width(Fill), kbd(key)]
@@ -1343,94 +1456,134 @@ impl Settings {
                         .into()
                 }))
                 .spacing(1);
-                body = body.push(group("Context shortcuts", shortcuts));
+                body = body.push(group(t.context_shortcuts_group, shortcuts));
             }
             Page::Appearance => {
                 body = body
                     .push(appearance::view(self, backend, cs))
                     .push(group(
-                        "Interface",
+                        t.interface_group,
                         column![
-                            setting(
+                            setting_keyed(
                                 "Chat width",
-                                "Set the width of messages and the composer.",
+                                t.chat_width_title,
+                                t.chat_width_desc,
                                 select(Some(self.preferences.chat_width), Message::ChatWidth)
-                                    .options([
+                                    .option(
                                         ChatWidth::Comfortable,
-                                        ChatWidth::Wide,
-                                        ChatWidth::Full
-                                    ])
+                                        ChatWidth::Comfortable.label(locale),
+                                    )
+                                    .option(ChatWidth::Wide, ChatWidth::Wide.label(locale))
+                                    .option(ChatWidth::Full, ChatWidth::Full.label(locale))
                                     .size(SelectSize::Sm)
                                     .width(146),
                             ),
                             separator(),
-                            setting(
+                            setting_keyed(
                                 "Thread details",
-                                "Show the workspace and model beside the conversation.",
+                                t.thread_details_title,
+                                t.thread_details_desc,
                                 switch(self.preferences.show_details)
                                     .on_toggle(Message::ShowDetails),
                             ),
                         ],
                     ))
-                    .push(typography::view(self.preferences.typography));
+                    .push(typography::view(self.preferences.typography, locale));
             }
             Page::Chat => {
                 let behavior = self.preferences.follow_up_behavior;
-                let shortcut = match self.preferences.send_shortcut {
-                    SendShortcut::Enter => "Ctrl + Enter",
-                    SendShortcut::ModEnter => "Ctrl + Shift + Enter",
-                    SendShortcut::ModEnterMultiline => {
-                        "Ctrl + Enter for single-line prompts or Ctrl + Shift + Enter for multiline prompts"
-                    }
-                };
-                body = body.push(group(
-                    "Composer",
-                    column![providers::detail_row(
-                        "Send shortcut",
-                        Some("Choose when Enter sends a prompt or inserts a new line".into()),
-                        Some(select(Some(self.preferences.send_shortcut), Message::SendShortcut)
-                            .options([
-                                SendShortcut::Enter,
-                                SendShortcut::ModEnterMultiline,
-                                SendShortcut::ModEnter,
-                            ])
-                            .size(SelectSize::Sm)
-                            .width(if self.preferences.send_shortcut == SendShortcut::ModEnterMultiline { 229 } else { 160 })
-                            .into()),
-                        cs,
-                    ),
-                    separator(),
-                    shadcn_iced::collapsible::collapsible(
-                        "Advanced",
-                        setting(
-                            "Show skills in slash menu",
-                            "Also include skills in the / command menu. Skills always appear when you type $.",
-                            switch(self.preferences.show_skills_in_slash_menu).on_toggle(Message::SlashSkills),
+                body = body
+                    .push(group(
+                        t.composer_group,
+                        column![
+                            providers::detail_row_keyed(
+                                "Send shortcut",
+                                t.send_shortcut_title,
+                                Some(t.send_shortcut_desc.into()),
+                                Some(
+                                    select(
+                                        Some(self.preferences.send_shortcut),
+                                        Message::SendShortcut,
+                                    )
+                                    .option(SendShortcut::Enter, SendShortcut::Enter.label(locale),)
+                                    .option(
+                                        SendShortcut::ModEnterMultiline,
+                                        SendShortcut::ModEnterMultiline.label(locale),
+                                    )
+                                    .option(
+                                        SendShortcut::ModEnter,
+                                        SendShortcut::ModEnter.label(locale),
+                                    )
+                                    .size(SelectSize::Sm)
+                                    .width(
+                                        if self.preferences.send_shortcut
+                                            == SendShortcut::ModEnterMultiline
+                                        {
+                                            229
+                                        } else {
+                                            160
+                                        }
+                                    )
+                                    .into(),
+                                ),
+                                cs,
+                            ),
+                            separator(),
+                            shadcn_iced::collapsible::collapsible(
+                                t.advanced_group,
+                                setting_keyed(
+                                    "Show skills in slash menu",
+                                    t.slash_skills_title,
+                                    t.slash_skills_desc,
+                                    switch(self.preferences.show_skills_in_slash_menu)
+                                        .on_toggle(Message::SlashSkills),
+                                ),
+                            )
+                        ],
+                    ))
+                    .push(group_keyed(
+                        "Follow-ups",
+                        t.follow_ups_group,
+                        providers::detail_row_keyed(
+                            "Follow-up behavior",
+                            t.follow_up_behavior_title,
+                            Some(locale.follow_up_behavior_desc(self.preferences.send_shortcut)),
+                            Some(
+                                row![
+                                    (behavior != Preferences::DEFAULTS.follow_up_behavior).then(
+                                        || style::icon_button(
+                                            lucide::ROTATE_CCW,
+                                            t.follow_up_reset_tooltip,
+                                            ButtonStyle::Quiet,
+                                            Some(Message::FollowUpBehavior(
+                                                Preferences::DEFAULTS.follow_up_behavior,
+                                            )),
+                                        )
+                                    ),
+                                    select(Some(behavior), Message::FollowUpBehavior)
+                                        .option(
+                                            FollowUpBehavior::Queue,
+                                            FollowUpBehavior::Queue.label(locale),
+                                        )
+                                        .option(
+                                            FollowUpBehavior::Steer,
+                                            FollowUpBehavior::Steer.label(locale),
+                                        )
+                                        .align_item_with_trigger(false)
+                                        .size(SelectSize::Sm)
+                                        .width(160)
+                                ]
+                                .spacing(4)
+                                .align_y(Center)
+                                .into(),
+                            ),
+                            cs,
                         ),
-                    )],
-                )).push(group(
-                    "Follow-ups",
-                    providers::detail_row(
-                        "Follow-up behavior",
-                        Some(format!("Queue follow-ups while the agent runs or steer the current run. Press {shortcut} to do the opposite for one message.")),
-                        Some(row![
-                            (behavior != Preferences::DEFAULTS.follow_up_behavior).then(|| style::icon_button(
-                                lucide::ROTATE_CCW, "Reset follow-up behavior to default", ButtonStyle::Quiet,
-                                Some(Message::FollowUpBehavior(Preferences::DEFAULTS.follow_up_behavior)),
-                            )),
-                            select(Some(behavior), Message::FollowUpBehavior)
-                                .options([FollowUpBehavior::Queue, FollowUpBehavior::Steer])
-                                .align_item_with_trigger(false)
-                                .size(SelectSize::Sm)
-                                .width(160)
-                        ].spacing(4).align_y(Center).into()),
-                        cs,
-                    ),
-                ));
+                    ));
             }
             Page::Providers => {
                 body = body
-                    .push(providers::scope(&self.provider_editor, backend, cs))
+                    .push(providers::scope(&self.provider_editor, backend, cs, locale))
                     .push(providers::view(
                         &self.provider_editor,
                         &self.favorite_models,
@@ -1438,26 +1591,35 @@ impl Settings {
                         cs,
                         content_width,
                         viewport_height,
+                        locale,
                     ));
                 if !self.provider_editor.use_remote {
                     body = body.push(group(
-                    "Usage",
-                    setting(
-                        "Include other provider usage",
-                        "Include history from disabled or unconfigured providers and other local CLI directories.",
-                        switch(backend.workspace.environment_preferences.include_other_provider_usage)
+                        pt.usage_group,
+                        setting_keyed(
+                            "Include other provider usage",
+                            pt.include_other_usage_title,
+                            pt.include_other_usage_desc,
+                            switch(
+                                backend
+                                    .workspace
+                                    .environment_preferences
+                                    .include_other_provider_usage,
+                            )
                             .disabled(backend.session.is_none())
                             .on_toggle(|value| {
-                                Message::Environment(EnvironmentChange::IncludeOtherProviderUsage(value))
+                                Message::Environment(EnvironmentChange::IncludeOtherProviderUsage(
+                                    value,
+                                ))
                             }),
-                    ),
-                ));
+                        ),
+                    ));
                     use t3coder_core::provider::claude::IdleCompaction;
                     body = body.push(group(
-                        "Advanced",
+                        t.advanced_group,
                         setting(
-                            "Compact idle threads",
-                            "Default idle compaction behavior for Claude instances.",
+                            pt.compact_idle_title,
+                            pt.compact_idle_env_desc,
                             providers::claude::idle_compaction_select(
                                 backend
                                     .workspace
@@ -1470,13 +1632,14 @@ impl Settings {
                                     IdleCompaction::Off,
                                 ],
                                 backend.session.is_some(),
+                                locale,
                                 |v| Message::Environment(EnvironmentChange::IdleCompaction(v)),
                             ),
                         ),
                     ));
                     let mut title_models = vec![TitleModelOption {
                         slug: None,
-                        label: "Follow thread model".into(),
+                        label: pt.follow_thread_model.into(),
                     }];
                     if let Some(catalog) = providers.and_then(|catalogs| catalogs.get("codex")) {
                         title_models.extend(catalog.models.iter().map(|model| TitleModelOption {
@@ -1491,14 +1654,15 @@ impl Settings {
                         .or_else(|| {
                             self.title_model.as_ref().map(|slug| TitleModelOption {
                                 slug: Some(slug.clone()),
-                                label: format!("{slug} (unavailable)"),
+                                label: locale.model_unavailable_label(slug),
                             })
                         });
                     body = body.push(group(
-                        "Text generators",
-                        setting(
+                        pt.text_generators_group,
+                        setting_keyed(
                             "Thread title model",
-                            "Choose the model Codex uses to generate thread titles.",
+                            pt.thread_title_model_title,
+                            pt.thread_title_model_desc,
                             select(selected, |option: TitleModelOption| {
                                 Message::TitleModel(option.slug)
                             })
@@ -1510,12 +1674,12 @@ impl Settings {
                     ));
                 }
             }
-            Page::Languages => body = body.push(self.languages.view(cs)),
+            Page::Languages => body = body.push(self.languages.view(cs, locale)),
             Page::Projects => {
-                body = body.push(panels::projects(backend, cs));
+                body = body.push(panels::projects(backend, cs, locale));
                 if let Some(project) = &self.project {
                     let save = project.can_save().then_some(Message::SaveProjectName);
-                    let name = input("Project name", &project.name).width(Fill);
+                    let name = input(t.project_name_placeholder, &project.name).width(Fill);
                     let name = if project.saving.is_some() {
                         name
                     } else {
@@ -1527,14 +1691,14 @@ impl Settings {
                         name
                     };
                     body = body.push(group(
-                        "Project details",
+                        t.project_details_group,
                         column![
                             container(
                                 column![
-                                    text("Name").size(13),
+                                    text(t.project_name_label).size(13),
                                     row![
                                         name,
-                                        style::control("Save", ButtonStyle::Primary)
+                                        style::control(common.save, ButtonStyle::Primary)
                                             .size(ButtonSize::Sm)
                                             .on_press_maybe(save),
                                     ]
@@ -1551,7 +1715,7 @@ impl Settings {
                             separator(),
                             container(
                                 column![
-                                    text("Workspace").size(13),
+                                    text(t.workspace_label).size(13),
                                     text(project.workspace.to_string_lossy())
                                         .size(12)
                                         .color(cs.muted),
@@ -1568,10 +1732,11 @@ impl Settings {
             }
             Page::SourceControl => {
                 body = body.push(panels::source_control(self, backend)).push(group(
-                    "Pull requests",
-                    setting(
+                    t.pull_requests_group,
+                    setting_keyed(
                         "Review guides (beta)",
-                        "Use the selected project or thread model to write pull request guides.",
+                        t.review_guides_title,
+                        t.review_guides_desc,
                         switch(backend.workspace.review_guides_enabled)
                             .disabled(backend.session.is_none())
                             .on_toggle(Message::ReviewGuides),
@@ -1579,10 +1744,10 @@ impl Settings {
                 ));
             }
             Page::Voice | Page::Snapshots | Page::Devices => {
-                body = body.push(panels::placeholder(self.page, cs));
+                body = body.push(panels::placeholder(self.page, cs, locale));
             }
             Page::ScheduledTasks => {
-                body = body.push(self.scheduled.view(backend, cs));
+                body = body.push(self.scheduled.view(backend, cs, locale));
             }
             page => {
                 body = body.push(panels::view(page, self, backend, cs));
@@ -1613,10 +1778,12 @@ impl Settings {
         ]
         .into();
         match self.page {
-            Page::ScheduledTasks => self.scheduled.overlay(view, backend, cs, size.height),
-            Page::Appearance => self.theme_editor.overlay(view, cs, size.height),
-            Page::Providers => self.provider_editor.add_dialog(view),
-            Page::Access => self.sharing.overlay(view, size.height),
+            Page::ScheduledTasks => self
+                .scheduled
+                .overlay(view, backend, cs, size.height, locale),
+            Page::Appearance => self.theme_editor.overlay(view, cs, size.height, locale),
+            Page::Providers => self.provider_editor.add_dialog(view, locale),
+            Page::Access => self.sharing.overlay(view, size.height, locale),
             _ => view,
         }
     }
@@ -1633,12 +1800,20 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T
 }
 
 fn group<'a>(title: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    group_keyed(title, title, content)
+}
+
+fn group_keyed<'a>(
+    key: &'a str,
+    title: &'a str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
     let heading = container(text(title).size(rem(1.0)).font(font::semibold()))
         .padding([0.0, rem(1.0)])
         .height(rem(1.75))
         .align_y(Center);
     container(column![heading, card(content)].spacing(rem(0.625)))
-        .id(navigation::row_id(title))
+        .id(navigation::row_id(key))
         .width(Fill)
         .into()
 }
@@ -1660,9 +1835,10 @@ fn card<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Container
         })
 }
 
-fn diff_layout_select(layout: DiffLayout) -> Element<'static, Message> {
+fn diff_layout_select(layout: DiffLayout, locale: Locale) -> Element<'static, Message> {
     select(Some(layout), Message::DiffLayout)
-        .options([DiffLayout::Unified, DiffLayout::Split])
+        .option(DiffLayout::Unified, DiffLayout::Unified.label(locale))
+        .option(DiffLayout::Split, DiffLayout::Split.label(locale))
         .width(146)
         .size(SelectSize::Sm)
         .into()
@@ -1671,17 +1847,24 @@ fn diff_layout_select(layout: DiffLayout) -> Element<'static, Message> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ProfileOption(BackgroundProfile);
 
-impl std::fmt::Display for ProfileOption {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self.0 {
-            BackgroundProfile::Balanced => "Balanced",
-            BackgroundProfile::Performance => "Performance",
-            BackgroundProfile::BatterySaver => "Battery saver",
-        })
+impl ProfileOption {
+    const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self.0 {
+            BackgroundProfile::Balanced => t.bg_balanced,
+            BackgroundProfile::Performance => t.bg_performance,
+            BackgroundProfile::BatterySaver => t.bg_battery_saver,
+        }
     }
 }
 
-fn background_profile_select(backend: &Backend) -> Element<'static, Message> {
+impl std::fmt::Display for ProfileOption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label(Locale::En))
+    }
+}
+
+fn background_profile_select(backend: &Backend, locale: Locale) -> Element<'static, Message> {
     let current = backend
         .workspace
         .environment_preferences
@@ -1690,13 +1873,17 @@ fn background_profile_select(backend: &Backend) -> Element<'static, Message> {
     select(Some(ProfileOption(current)), |ProfileOption(profile)| {
         Message::Environment(EnvironmentChange::BackgroundProfile(profile))
     })
-    .options(
-        [
-            BackgroundProfile::Balanced,
-            BackgroundProfile::Performance,
-            BackgroundProfile::BatterySaver,
-        ]
-        .map(ProfileOption),
+    .option(
+        ProfileOption(BackgroundProfile::Balanced),
+        ProfileOption(BackgroundProfile::Balanced).label(locale),
+    )
+    .option(
+        ProfileOption(BackgroundProfile::Performance),
+        ProfileOption(BackgroundProfile::Performance).label(locale),
+    )
+    .option(
+        ProfileOption(BackgroundProfile::BatterySaver),
+        ProfileOption(BackgroundProfile::BatterySaver).label(locale),
     )
     .width(146)
     .size(SelectSize::Sm)
@@ -1704,6 +1891,15 @@ fn background_profile_select(backend: &Backend) -> Element<'static, Message> {
 }
 
 fn setting<'a>(
+    title: &'a str,
+    description: impl Into<String>,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    setting_keyed(title, title, description, control)
+}
+
+fn setting_keyed<'a>(
+    key: &'a str,
     title: &'a str,
     description: impl Into<String>,
     control: impl Into<Element<'a, Message>>,
@@ -1727,7 +1923,7 @@ fn setting<'a>(
             .spacing(rem(1.0))
             .align_y(Center),
     ))
-    .id(navigation::row_id(title))
+    .id(navigation::row_id(key))
     .padding([rem(0.75), rem(1.0)])
     .width(Fill)
     .into()
@@ -1837,6 +2033,34 @@ mod tests {
         assert_eq!(saved.favorite_models[0].model, "favorite");
         assert!(directory.path().join("config.toml").is_file());
         assert!(directory.path().join("desktop-settings.json").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn language_preference_persists_defaults_to_system_and_resets() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("config.toml"),
+            "[desktop]\nupdate_channel = \"nightly\"\n",
+        )?;
+        let mut settings = Settings::load_for_test(directory.path());
+        assert_eq!(settings.preferences.language, Language::System);
+        assert_eq!(settings.locale(), Locale::En);
+
+        let _ = settings.update(Message::DisplayLanguage(Language::ZhCn));
+        assert_eq!(settings.locale(), Locale::ZhCn);
+        let reloaded = Settings::load_for_test(directory.path());
+        assert_eq!(reloaded.preferences.language, Language::ZhCn);
+        assert_eq!(reloaded.locale(), Locale::ZhCn);
+
+        let _ = settings.update(Message::DisplayLanguage(Language::En));
+        let reloaded = Settings::load_for_test(directory.path());
+        assert_eq!(reloaded.preferences.language, Language::En);
+        assert_eq!(reloaded.locale(), Locale::En);
+
+        let _ = settings.update(Message::RestoreDefaults);
+        let reloaded = Settings::load_for_test(directory.path());
+        assert_eq!(reloaded.preferences.language, Language::System);
         Ok(())
     }
 }

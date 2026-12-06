@@ -22,6 +22,7 @@ use super::{
 };
 use crate::app::{
     backend::Backend,
+    i18n::Locale,
     scrolling,
     style::{self, ButtonStyle, Colors},
     workbench::sidebar::snooze,
@@ -59,14 +60,21 @@ pub(in crate::app) enum Trigger {
     Webhook,
 }
 
+impl Trigger {
+    const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::Fixed => t.trigger_fixed,
+            Self::Once => t.trigger_once,
+            Self::Interval => t.trigger_interval,
+            Self::Webhook => t.trigger_webhook,
+        }
+    }
+}
+
 impl fmt::Display for Trigger {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Fixed => "At a time",
-            Self::Once => "Once",
-            Self::Interval => "Every interval",
-            Self::Webhook => "On webhook",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }
 
@@ -309,8 +317,11 @@ impl State {
         &'a self,
         backend: &'a Backend,
         cs: Colors,
+        locale: Locale,
     ) -> Element<'a, SettingsMessage> {
-        let projects = project_choices(backend);
+        let t = locale.settings();
+        let common = locale.common();
+        let projects = project_choices(backend, locale);
         let project = projects
             .iter()
             .find(|choice| choice.id == self.project)
@@ -325,7 +336,7 @@ impl State {
                 .width(205),
                 iced::widget::Space::new().width(Fill),
                 style::control_with(
-                    row![lucide::PLUS.sized(14), text("New task").size(13)]
+                    row![lucide::PLUS.sized(14), text(t.new_task).size(13)]
                         .spacing(5)
                         .align_y(Center),
                     ButtonStyle::Quiet,
@@ -353,28 +364,28 @@ impl State {
         tasks.sort_by_key(|task| (&task.title, task.id));
         if tasks.is_empty() {
             body = body
-                .push(container(text("No scheduled tasks").size(13).color(cs.muted)).padding(12));
+                .push(container(text(t.no_scheduled_tasks).size(13).color(cs.muted)).padding(12));
         }
         for task in tasks {
             let project = backend
                 .workspace
                 .projects
                 .get(&task.project_id)
-                .map_or("Unavailable project", |project| project.title.as_str());
+                .map_or(t.unavailable_project, |project| project.title.as_str());
             let state = match task.last_run_status {
-                ScheduledRunStatus::Never if !task.enabled => "Disabled",
-                ScheduledRunStatus::Never => "Waiting for the first run",
-                ScheduledRunStatus::Running => "Running",
-                ScheduledRunStatus::Succeeded => "Last run succeeded",
-                ScheduledRunStatus::Failed => "Last run failed",
+                ScheduledRunStatus::Never if !task.enabled => common.disabled,
+                ScheduledRunStatus::Never => t.task_waiting_first_run,
+                ScheduledRunStatus::Running => t.task_running,
+                ScheduledRunStatus::Succeeded => t.task_last_succeeded,
+                ScheduledRunStatus::Failed => t.task_last_failed,
             };
             let (trigger, _, _) = schedule_fields(&task.schedule);
-            let detail = format!("{project} · {trigger} · {state}");
+            let detail = format!("{project} · {} · {state}", trigger.label(locale));
             let controls = row![
                 switch(task.enabled)
                     .disabled(backend.session.is_none())
                     .on_toggle(move |enabled| SettingsMessage::EnableTask(task.id, enabled)),
-                style::control("Run now", ButtonStyle::Quiet)
+                style::control(t.run_now, ButtonStyle::Quiet)
                     .size(ButtonSize::Sm)
                     .on_press_maybe(
                         (backend.session.is_some()
@@ -383,13 +394,13 @@ impl State {
                     ),
                 style::icon_button(
                     lucide::PENCIL,
-                    "Edit task",
+                    t.edit_task,
                     ButtonStyle::Quiet,
                     Some(message(Message::Edit(Box::new(task.clone()))))
                 ),
                 style::icon_button(
                     lucide::TRASH_2,
-                    "Delete task",
+                    t.delete_task,
                     ButtonStyle::Quiet,
                     Some(message(Message::RequestDelete(task.id)))
                 ),
@@ -401,7 +412,7 @@ impl State {
                 .push(setting(&task.title, detail, controls));
             if let Some(at) = &task.next_run_at {
                 body = body.push(
-                    container(text(format!("Next run {at}")).size(12).color(cs.muted))
+                    container(text(locale.next_run_at(at)).size(12).color(cs.muted))
                         .padding([2, 10]),
                 );
             }
@@ -415,7 +426,7 @@ impl State {
             {
                 body = body.push(
                     container(
-                        style::control("Open last run", ButtonStyle::Quiet)
+                        style::control(t.open_last_run, ButtonStyle::Quiet)
                             .size(ButtonSize::Sm)
                             .on_press(SettingsMessage::OpenThread(thread.clone())),
                     )
@@ -423,7 +434,7 @@ impl State {
                 );
             }
         }
-        group("Scheduled tasks", body)
+        group(t.page_scheduled_tasks, body)
     }
 
     pub(super) fn overlay<'a>(
@@ -432,19 +443,22 @@ impl State {
         backend: &'a Backend,
         cs: Colors,
         height: f32,
+        locale: Locale,
     ) -> Element<'a, SettingsMessage> {
+        let t = locale.settings();
+        let common = locale.common();
         let close = message(Message::Close);
         if let Some(id) = self.deleting
             && let Some(task) = backend.workspace.scheduled_tasks.get(&id)
         {
             return dialog(base, true)
-                .title("Delete task")
-                .description(format!("Delete “{}” and its schedule?", task.title))
+                .title(t.delete_task)
+                .description(locale.delete_task_description(&task.title))
                 .on_close(close.clone())
                 .footer(
                     row![
-                        style::control("Cancel", ButtonStyle::Quiet).on_press(close),
-                        shadcn_iced::button::button("Delete")
+                        style::control(common.cancel, ButtonStyle::Quiet).on_press(close),
+                        shadcn_iced::button::button(common.delete)
                             .variant(shadcn_iced::button::Variant::Destructive)
                             .on_press(message(Message::Delete(id))),
                     ]
@@ -461,28 +475,28 @@ impl State {
             && draft.model.is_some()
             && !draft.title.trim().is_empty();
         let form = container(scrolling::vertical(
-            draft.view(backend, cs, enabled),
+            draft.view(backend, cs, enabled, locale),
             |scroll| scroll,
         ))
         .max_height((height - 130.0).max(100.0));
         dialog(base, true)
             .width(560.0)
             .title(if draft.id.is_some() {
-                "Edit task"
+                t.edit_task
             } else {
-                "New task"
+                t.new_task
             })
             .on_close(close.clone())
             .content(form)
             .footer(
                 row![
-                    style::control("Cancel", ButtonStyle::Quiet)
+                    style::control(common.cancel, ButtonStyle::Quiet)
                         .on_press_maybe(draft.saving.is_none().then_some(close)),
                     style::control(
                         if draft.id.is_some() {
-                            "Save task"
+                            t.save_task
                         } else {
-                            "Create task"
+                            t.create_task
                         },
                         ButtonStyle::Primary
                     )
@@ -506,12 +520,12 @@ impl fmt::Display for Choice {
     }
 }
 
-fn project_choices(backend: &Backend) -> Vec<Choice> {
+fn project_choices(backend: &Backend, locale: Locale) -> Vec<Choice> {
     let mut projects: Vec<_> = backend.workspace.projects.values().collect();
     projects.sort_by_key(|project| (&project.title, &project.id));
     std::iter::once(Choice {
         id: None,
-        label: "All projects".to_owned(),
+        label: locale.settings().all_projects.to_owned(),
     })
     .chain(projects.into_iter().map(|project| Choice {
         id: Some(project.id.clone()),
@@ -530,8 +544,11 @@ impl Draft {
         backend: &'a Backend,
         cs: Colors,
         enabled: bool,
+        locale: Locale,
     ) -> Element<'a, SettingsMessage> {
-        let projects: Vec<_> = project_choices(backend)
+        let t = locale.settings();
+        let common = locale.common();
+        let projects: Vec<_> = project_choices(backend, locale)
             .into_iter()
             .filter(|choice| choice.id.is_some())
             .collect();
@@ -541,7 +558,7 @@ impl Draft {
             .cloned();
         let mut threads = vec![Choice {
             id: None,
-            label: "New thread each run".to_owned(),
+            label: t.new_thread_each_run.to_owned(),
         }];
         threads.extend(
             backend
@@ -573,13 +590,13 @@ impl Draft {
             .and_then(|model| backend.providers.as_ref()?.get(&model.instance_id));
         let mut body = column![
             setting(
-                "Runs on",
-                "Environment for this task.",
+                t.runs_on_title,
+                t.runs_on_desc,
                 text(
                     backend
                         .session
                         .as_ref()
-                        .map_or("Local environment", |session| session
+                        .map_or(t.local_environment, |session| session
                             .environment()
                             .name
                             .as_str())
@@ -587,44 +604,44 @@ impl Draft {
                 .size(13)
                 .color(cs.muted),
             ),
-            text("Name").size(13),
-            input("Name", &self.title)
+            text(t.project_name_label).size(13),
+            input(t.project_name_label, &self.title)
                 .on_input(|value| message(Message::Title(value)))
                 .width(Fill),
-            text("Project").size(13),
+            text(t.project_label).size(13),
             select(project, |choice: Choice| choice.id.map_or_else(
                 || message(Message::Close),
                 |id| message(Message::Project(id))
             ))
-            .placeholder("Select a project")
+            .placeholder(t.select_project_placeholder)
             .options(projects)
             .disabled(self.id.is_some() || !enabled)
             .width(Fill),
-            text("Destination").size(13),
+            text(t.destination_label).size(13),
             select(thread, |choice: Choice| message(Message::Thread(choice.id)))
                 .options(threads)
                 .disabled(!enabled)
                 .width(Fill),
             self.thread.is_some().then(|| setting(
-                "Fresh session",
-                "Run without earlier context in the destination thread.",
+                t.fresh_session_title,
+                t.fresh_session_desc,
                 switch(self.fresh_session)
                     .disabled(!enabled)
                     .on_toggle(|value| message(Message::FreshSession(value))),
             )),
-            text("Prompt").size(13),
+            text(t.prompt_label).size(13),
             composition(
                 text_editor(&self.prompt)
-                    .placeholder("What should the agent do each time this runs?")
+                    .placeholder(t.prompt_placeholder)
                     .height(92)
                     .size(13)
                     .on_action(|action| message(Message::Prompt(action)))
             ),
-            text("Model").size(13),
+            text(t.model_title).size(13),
             select(model, |option: ModelOption| message(Message::Model(
                 option.selection
             )))
-            .placeholder("Select a model")
+            .placeholder(t.select_model_placeholder)
             .options(models)
             .disabled(!enabled)
             .width(Fill),
@@ -636,25 +653,22 @@ impl Draft {
                 let mode = catalog.driver.default_permission();
                 catalog.driver.permissions().contains(&mode).then_some(mode)
             });
+            let mut perm_select = select(
+                permission.map(PermissionOption),
+                |option: PermissionOption| message(Message::Permissions(option.0)),
+            );
+            for &mode in catalog.driver.permissions() {
+                let option = PermissionOption(mode);
+                perm_select = perm_select.option(option, option.label(locale));
+            }
             body = body.push(setting(
-                "Permissions",
-                "Choose how the agent asks for approval.",
-                select(
-                    permission.map(PermissionOption),
-                    |option: PermissionOption| message(Message::Permissions(option.0)),
-                )
-                .options(
-                    catalog
-                        .driver
-                        .permissions()
-                        .iter()
-                        .copied()
-                        .map(PermissionOption),
-                )
-                .placeholder("Select permissions")
-                .disabled(!enabled)
-                .width(150)
-                .size(SelectSize::Sm),
+                t.permissions_title,
+                t.task_permissions_desc,
+                perm_select
+                    .placeholder(t.select_permissions_placeholder)
+                    .disabled(!enabled)
+                    .width(150)
+                    .size(SelectSize::Sm),
             ));
             if let Some(model) = self.model.as_ref().and_then(|selection| {
                 catalog
@@ -665,7 +679,7 @@ impl Draft {
             {
                 let levels = std::iter::once(Choice {
                     id: None,
-                    label: "Model default".to_owned(),
+                    label: t.model_default.to_owned(),
                 })
                 .chain(model.reasoning_efforts.iter().map(|level| Choice {
                     id: Some(level.clone()),
@@ -677,8 +691,8 @@ impl Draft {
                     .find(|choice| choice.id == self.options.reasoning_effort)
                     .cloned();
                 body = body.push(setting(
-                    "Thinking",
-                    "Reasoning level for this task.",
+                    t.thinking_title,
+                    t.task_thinking_desc,
                     select(level, |choice: Choice| {
                         message(Message::Reasoning(choice.id))
                     })
@@ -690,10 +704,7 @@ impl Draft {
             }
         }
         let schedule: Element<'_, SettingsMessage> = match self.trigger {
-            Trigger::Webhook => text("Runs on webhook delivery.")
-                .color(cs.muted)
-                .size(13)
-                .into(),
+            Trigger::Webhook => text(t.runs_on_webhook).color(cs.muted).size(13).into(),
             Trigger::Once => input("YYYY-MM-DD HH:MM", &self.value)
                 .on_input(|value| message(Message::ScheduleValue(value)))
                 .width(Fill)
@@ -702,7 +713,7 @@ impl Draft {
                 input("60", &self.value)
                     .on_input(|value| message(Message::ScheduleValue(value)))
                     .width(110),
-                text("minutes").color(cs.muted).size(13),
+                text(t.minutes_unit).color(cs.muted).size(13),
             ]
             .spacing(8)
             .align_y(Center)
@@ -710,13 +721,13 @@ impl Draft {
             Trigger::Fixed => {
                 let mut days = row![].spacing(4).align_y(Center);
                 for (day, label) in [
-                    (1, "Mon"),
-                    (2, "Tue"),
-                    (3, "Wed"),
-                    (4, "Thu"),
-                    (5, "Fri"),
-                    (6, "Sat"),
-                    (0, "Sun"),
+                    (1, t.weekday_mon),
+                    (2, t.weekday_tue),
+                    (3, t.weekday_wed),
+                    (4, t.weekday_thu),
+                    (5, t.weekday_fri),
+                    (6, t.weekday_sat),
+                    (0, t.weekday_sun),
                 ] {
                     let variant = if self.weekdays.contains(&day) {
                         ButtonStyle::Primary
@@ -739,17 +750,19 @@ impl Draft {
                 .into()
             }
         };
-        body.push(text("Schedule").size(13))
+        body.push(text(t.schedule_label).size(13))
             .push(
                 select(Some(self.trigger), |value| message(Message::Trigger(value)))
-                    .options([Trigger::Fixed, Trigger::Once, Trigger::Interval])
+                    .option(Trigger::Fixed, Trigger::Fixed.label(locale))
+                    .option(Trigger::Once, Trigger::Once.label(locale))
+                    .option(Trigger::Interval, Trigger::Interval.label(locale))
                     .disabled(self.trigger == Trigger::Webhook || !enabled)
                     .width(Fill),
             )
             .push(schedule)
             .push(setting(
-                "Enabled",
-                "Disabled tasks stay saved.",
+                common.enabled,
+                t.disabled_tasks_stay_saved,
                 switch(self.enabled)
                     .disabled(!enabled)
                     .on_toggle(|value| message(Message::Enabled(value))),

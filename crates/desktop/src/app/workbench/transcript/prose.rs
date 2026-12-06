@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::super::gallery;
 use super::{Message, media};
 use crate::app::{
+    i18n::Locale,
     settings::typography::Typography,
     style::{self, ButtonStyle, Colors},
 };
@@ -36,9 +37,11 @@ pub(in crate::app) struct CodeKey {
     code: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn view<'a>(
     items: &'a [markdown::Item],
     message: Uuid,
+    locale: Locale,
     colors: Colors,
     typography: Typography,
     wrap_overrides: &'a HashSet<CodeKey>,
@@ -74,6 +77,7 @@ pub(super) fn view<'a>(
         settings,
         &Viewer {
             message,
+            locale,
             selection: selection.clone(),
             wrap_overrides,
             wrap_code: typography.wrap_code,
@@ -99,6 +103,7 @@ struct Viewer<'a> {
     selection: super::selection::Document,
     gallery_items: Rc<RefCell<Vec<gallery::Item>>>,
     message: Uuid,
+    locale: Locale,
     wrap_overrides: &'a HashSet<CodeKey>,
     wrap_code: bool,
     images: &'a media::Images,
@@ -112,6 +117,7 @@ impl<'a> Viewer<'a> {
             paragraph,
             root,
             self.message,
+            self.locale,
             <Self as markdown::Viewer<Message>>::on_link_click,
         )
     }
@@ -225,9 +231,9 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             .action(style::icon_button(
                 lucide::WRAP_TEXT,
                 if wrap {
-                    "Disable line wrap"
+                    self.locale.transcript().disable_line_wrap
                 } else {
-                    "Wrap lines"
+                    self.locale.transcript().wrap_lines
                 },
                 if wrap {
                     ButtonStyle::Selected
@@ -280,12 +286,13 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             name: title.clone(),
             source: gallery::Source::Markdown(url.clone()),
         });
+        let tt = self.locale.transcript();
         let status = match self.images.get(url) {
             Some(media::ImageState::Ready(handle)) => {
                 return gallery::thumbnail(media::picture(handle, 560.0, 360.0), inspect);
             }
-            Some(media::ImageState::Failed(_)) => "Image unavailable",
-            _ => "Loading image…",
+            Some(media::ImageState::Failed(_)) => tt.image_unavailable,
+            _ => tt.loading_image,
         };
         style::control_with(
             row![

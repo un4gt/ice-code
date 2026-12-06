@@ -8,11 +8,13 @@ pub(super) fn usage(
     options: &Options,
     writable: bool,
     cs: Colors,
+    locale: Locale,
 ) -> Element<'static, SettingsMessage> {
+    let t = locale.providers();
     let draft = draft.clone();
     detail_row(
-        "Usage access",
-        Some("Read this instance’s local session history for environment usage.".into()),
+        t.usage_access_title,
+        Some(t.usage_access_desc.into()),
         Some(
             switch(options.claude.usage_access)
                 .disabled(!writable)
@@ -27,10 +29,14 @@ pub(in crate::app::settings) fn idle_compaction_select(
     selected: IdleCompaction,
     choices: &[IdleCompaction],
     writable: bool,
+    locale: Locale,
     on_select: impl Fn(IdleCompaction) -> SettingsMessage + 'static,
 ) -> Element<'static, SettingsMessage> {
-    select(Some(selected), on_select)
-        .options(choices.iter().copied())
+    let mut control = select(Some(selected), on_select);
+    for &choice in choices {
+        control = control.option(choice, locale.idle_compaction_label(choice));
+    }
+    control
         .width(rem(14.0))
         .size(SelectSize::Sm)
         .align_item_with_trigger(false)

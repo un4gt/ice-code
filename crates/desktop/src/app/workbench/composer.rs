@@ -11,7 +11,7 @@ use t3coder_core::orchestration::{ModelSelection, Run, Thread, Workspace, timest
 use t3coder_core::provider::DispatchMode;
 use uuid::Uuid;
 
-use crate::app::{backend, settings::FollowUpBehavior, windows::Shortcut};
+use crate::app::{backend, i18n::Locale, settings::FollowUpBehavior, windows::Shortcut};
 
 mod approval;
 #[cfg(windows)]
@@ -88,6 +88,7 @@ pub(super) enum Service<'a> {
 }
 
 pub(super) struct Context<'a> {
+    pub(super) locale: Locale,
     pub(super) service: Service<'a>,
     pub(super) catalog: Option<&'a ProviderCatalogs>,
     pub(super) thread: Option<&'a Thread>,
@@ -114,12 +115,8 @@ impl<'a> Context<'a> {
                 .windows
                 .iter()
                 .map(|w| {
-                    let reset = w
-                        .resets_at
-                        .as_deref()
-                        .map(|s| format!(" · resets {s}"))
-                        .unwrap_or_default();
-                    format!("{} · {:.0}% used{reset}", w.label, w.used_percent)
+                    self.locale
+                        .usage_limit_window(&w.label, w.used_percent, w.resets_at.as_deref())
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -185,6 +182,21 @@ fn compact_command(prompt: &str) -> bool {
         .is_some_and(|word| word.eq_ignore_ascii_case("/compact"))
 }
 
+#[derive(Clone)]
+enum DraftPreview {
+    Text(String),
+    Attachments(usize),
+}
+
+impl DraftPreview {
+    fn format(&self, locale: Locale) -> String {
+        match self {
+            Self::Text(line) => line.clone(),
+            Self::Attachments(n) => locale.draft_attachments(*n),
+        }
+    }
+}
+
 impl Draft {
     fn can_steer(
         &self,
@@ -204,15 +216,11 @@ impl Draft {
                 || run.provider_turn_id.is_some())
     }
 
-    fn preview(&self) -> Option<String> {
+    fn preview(&self) -> Option<DraftPreview> {
         if let Some(line) = self.text.lines().find(|line| !line.text.trim().is_empty()) {
-            return Some(line.text.trim().to_owned());
+            return Some(DraftPreview::Text(line.text.trim().to_owned()));
         }
-        match self.files.len() {
-            0 => None,
-            1 => Some("1 attachment".into()),
-            n => Some(format!("{n} attachments")),
-        }
+        (!self.files.is_empty()).then_some(DraftPreview::Attachments(self.files.len()))
     }
 }
 
@@ -229,7 +237,7 @@ pub(super) struct Composer {
     pub(super) command_modifier: bool,
     active: Option<Target>,
     // The open draft keeps the sidebar preview it had when it was selected.
-    active_draft_preview: Option<String>,
+    active_draft_preview: Option<DraftPreview>,
     drafts: HashMap<Target, Draft>,
     empty: Draft,
     model_picker: model_picker::ModelPicker,
@@ -294,7 +302,11 @@ impl Composer {
         }
     }
 
-    pub(super) fn draft_rows(&self, terminal: &super::terminal::Panel) -> Vec<DraftRow<'_>> {
+    pub(super) fn draft_rows(
+        &self,
+        terminal: &super::terminal::Panel,
+        locale: Locale,
+    ) -> Vec<DraftRow<'_>> {
         self.drafts
             .iter()
             .filter_map(|(target, draft)| {
@@ -304,12 +316,15 @@ impl Composer {
                 let id = draft.id.as_deref()?;
                 let active = self.active.as_ref() == Some(target);
                 let preview = if active {
-                    self.active_draft_preview.clone()
+                    self.active_draft_preview.as_ref().map(|p| p.format(locale))
                 } else {
-                    draft.preview()
+                    draft.preview().map(|p| p.format(locale))
                 };
-                let preview =
-                    preview.or_else(|| terminal.has_tabs(id).then(|| "Terminal".to_owned()))?;
+                let preview = preview.or_else(|| {
+                    terminal
+                        .has_tabs(id)
+                        .then(|| locale.workbench().draft_terminal.to_owned())
+                })?;
                 Some(DraftRow {
                     id,
                     project: &target.project,
@@ -398,6 +413,7 @@ impl Composer {
     }
 
     pub(super) fn update(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
+        let locale = context.as_ref().map_or(Locale::En, |ctx| ctx.locale);
         match message {
             #[cfg(windows)]
             Message::SetText(value) => {
@@ -441,7 +457,7 @@ impl Composer {
                             if draft.text.prompt().trim() == prompt {
                                 draft.text = Default::default();
                             }
-                            draft.command_notice = Some(format!("Feedback sent · {id}"));
+                            draft.command_notice = Some(locale.feedback_sent(&id));
                         }
                         Err(error) => draft.error = Some(error),
                     }
@@ -484,6 +500,7 @@ impl Composer {
                     context
                         .filter(|c| matches!(c.service, Service::Local(_)))
                         .and_then(|context| context.directory),
+                    locale,
                 );
             }
             #[cfg(windows)]
@@ -493,11 +510,9 @@ impl Composer {
                 };
                 let draft = self.drafts.entry(target.clone()).or_default();
                 if context.is_none() {
-                    draft.error = Some("Connect to an environment to paste attachments.".into());
+                    draft.error = Some(locale.composer().connect_env_to_paste.into());
                 } else if draft.files.len() >= MAX_ATTACHMENTS {
-                    draft.error = Some(format!(
-                        "Select up to {MAX_ATTACHMENTS} attachments per message"
-                    ));
+                    draft.error = Some(locale.max_attachments_error(MAX_ATTACHMENTS));
                 } else if !draft.sending && !draft.choosing {
                     draft.error = None;
                     draft.choosing = true;
@@ -521,9 +536,8 @@ impl Composer {
                                     continue;
                                 }
                                 if draft.files.len() == MAX_ATTACHMENTS {
-                                    draft.error = Some(format!(
-                                        "Select up to {MAX_ATTACHMENTS} attachments per message"
-                                    ));
+                                    draft.error =
+                                        Some(locale.max_attachments_error(MAX_ATTACHMENTS));
                                     break;
                                 }
                                 draft.files.push(file);
@@ -598,7 +612,7 @@ impl Composer {
         Action::None
     }
 
-    fn attach(&mut self, directory: Option<&Path>) -> Action {
+    fn attach(&mut self, directory: Option<&Path>, locale: Locale) -> Action {
         let Some(target) = self.active.clone() else {
             return Action::None;
         };
@@ -609,9 +623,10 @@ impl Composer {
         draft.choosing = true;
         draft.error = None;
         let directory = directory.map(Path::to_owned);
+        let title = locale.composer().attach_files;
         Action::Task(Task::perform(
             backend::blocking(move || {
-                let mut dialog = rfd::FileDialog::new().set_title("Attach files");
+                let mut dialog = rfd::FileDialog::new().set_title(title);
                 if let Some(directory) = directory {
                     dialog = dialog.set_directory(directory);
                 }
@@ -717,8 +732,7 @@ impl Composer {
                         }) =>
                 {
                     let Some(thread) = context.thread.filter(|t| t.native_id.is_some()) else {
-                        draft.error =
-                            Some("Send a message before submitting Codex feedback.".into());
+                        draft.error = Some(context.locale.composer().feedback_needs_message.into());
                         return Action::None;
                     };
                     let id = thread.id.clone();
@@ -790,7 +804,11 @@ impl Composer {
         let Some(picker) = context.picker() else {
             return Action::None;
         };
-        if draft.selection.permission_error(picker).is_some() {
+        if draft
+            .selection
+            .permission_error(picker, context.locale)
+            .is_some()
+        {
             return Action::None;
         }
         let Some((model, options)) = draft.selection.request(picker) else {

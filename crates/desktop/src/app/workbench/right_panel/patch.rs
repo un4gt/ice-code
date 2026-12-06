@@ -3,7 +3,7 @@ use iced::{
     widget::{Column, column, container, row, scrollable, scrollable::Scrollbar, text},
 };
 
-use crate::app::{settings::DiffLayout, style::Colors};
+use crate::app::{i18n::Locale, settings::DiffLayout, style::Colors};
 
 const MAX_ROWS: usize = 5_000;
 const MAX_LINE_BYTES: usize = 8_192;
@@ -11,12 +11,17 @@ const LINE_HEIGHT: f32 = 18.0;
 
 pub(in crate::app::workbench) fn view<'a, M: 'a>(
     contents: &'a str,
+    locale: Locale,
     colors: Colors,
 ) -> Element<'a, M> {
-    unified(contents, colors).into()
+    unified(contents, locale, colors).into()
 }
 
-fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollable<'a, M> {
+fn unified<'a, M: 'a>(
+    contents: &'a str,
+    locale: Locale,
+    colors: Colors,
+) -> scrollable::Scrollable<'a, M> {
     let mut numbers = None;
     let mut rendered = column![];
     let mut lines = contents.lines();
@@ -63,8 +68,7 @@ fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollab
     }
     if lines.next().is_some() {
         rendered = rendered.push(
-            container(text("Showing the first 5,000 lines of this patch.").size(12))
-                .padding([6, 12]),
+            container(text(locale.panels().patch_first_5000_lines).size(12)).padding([6, 12]),
         );
     }
     let bar = Scrollbar::new().width(6).scroller_width(4);
@@ -80,15 +84,20 @@ fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollab
 pub(super) fn with_layout<'a, M: 'a>(
     contents: &'a str,
     layout: DiffLayout,
+    locale: Locale,
     colors: Colors,
 ) -> scrollable::Scrollable<'a, M> {
     match layout {
-        DiffLayout::Unified => unified(contents, colors),
-        DiffLayout::Split => split_view(contents, colors),
+        DiffLayout::Unified => unified(contents, locale, colors),
+        DiffLayout::Split => split_view(contents, locale, colors),
     }
 }
 
-fn split_view<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollable<'a, M> {
+fn split_view<'a, M: 'a>(
+    contents: &'a str,
+    locale: Locale,
+    colors: Colors,
+) -> scrollable::Scrollable<'a, M> {
     let mut rendered = Column::new();
     let mut numbers: Option<(u64, u64)> = None;
     let mut removed = Vec::new();
@@ -141,8 +150,7 @@ fn split_view<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrol
     rendered = split_changes(rendered, &mut removed, &mut added, colors);
     if lines.next().is_some() {
         rendered = rendered.push(
-            container(text("Showing the first 5,000 lines of this patch.").size(12))
-                .padding([6, 12]),
+            container(text(locale.panels().patch_first_5000_lines).size(12)).padding([6, 12]),
         );
     }
     scrollable(rendered.width(Fill)).width(Fill).height(Fill)

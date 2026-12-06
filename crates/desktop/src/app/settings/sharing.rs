@@ -3,6 +3,7 @@ pub(in crate::app) mod wsl;
 use super::{Message as SettingsMessage, group, setting};
 use crate::app::{
     backend::Backend,
+    i18n::Locale,
     style::{self, ButtonStyle, Colors},
 };
 use ice_code_server::sharing::SCOPES;
@@ -185,39 +186,38 @@ impl State {
         &'a self,
         backend: &'a Backend,
         cs: Colors,
+        locale: Locale,
     ) -> Element<'a, SettingsMessage> {
+        let t = locale.settings();
+        let common = locale.common();
         let Some(sharing) = &backend.sharing else {
             return group(
-                "Network access",
+                t.network_access_title,
                 text(
                     backend
                         .sharing_error
                         .as_deref()
-                        .unwrap_or("Connecting to the local service…"),
+                        .unwrap_or(t.connecting_local_service),
                 ),
             );
-        };
-        let mode = if sharing.network() {
-            "Local network"
-        } else {
-            "This machine"
         };
         let url = format!("http://{}/mcp", sharing.address());
         let mut network = column![
             setting(
-                "Version",
+                t.version_title,
                 format!(
                     "{} · http://{}/",
                     env!("CARGO_PKG_VERSION"),
                     sharing.local_address()
                 ),
-                text("Desktop").size(12)
+                text(t.desktop_label).size(12)
             ),
             setting(
-                "Network access",
-                format!("Reachable at http://{}/", sharing.address()),
-                select(Some(mode), |v| msg(Message::Network(v == "Local network")))
-                    .options(["This machine", "Local network"])
+                t.network_access_title,
+                locale.reachable_at(sharing.address()),
+                select(Some(sharing.network()), |lan| msg(Message::Network(lan)))
+                    .option(false, t.this_machine)
+                    .option(true, t.local_network)
                     .width(160)
             ),
         ];
@@ -226,19 +226,25 @@ impl State {
         }
         #[cfg(windows)]
         {
-            let mut targets = vec![wsl::Target::Off, wsl::Target::Default];
-            targets.extend_from_slice(&self.distributions);
+            let mut target_select = select(Some(self.target.clone()), |target| {
+                msg(Message::Wsl(target))
+            })
+            .option(wsl::Target::Off, common.off)
+            .option(wsl::Target::Default, t.wsl_default_distro);
+            for distro in &self.distributions {
+                target_select = target_select.option(distro.clone(), distro.to_string());
+            }
             network = network.push(setting(
-                "WSL backend",
-                "Run the selected distribution alongside Windows. Projects stay on their current filesystem.",
-                select(Some(self.target.clone()), |target| msg(Message::Wsl(target))).options(targets).width(180),
+                t.wsl_backend_title,
+                t.wsl_backend_desc,
+                target_select.width(180),
             ));
             if let Some(error) = &self.wsl_error {
                 network = network.push(text(error).size(12));
             }
             if let Some(remote) = &self.remote {
                 network = network.push(
-                    style::control("Open WSL environment", ButtonStyle::Quiet).on_press(
+                    style::control(t.open_wsl_environment, ButtonStyle::Quiet).on_press(
                         SettingsMessage::Provider(super::providers::Message::Paired(Ok(
                             remote.clone()
                         ))),
@@ -248,46 +254,54 @@ impl State {
         }
         network = network
             .push(setting(
-                "MCP URL",
+                t.mcp_url_title,
                 url.clone(),
-                button("Copy URL", Message::Copy(url)),
+                button(t.copy_url, Message::Copy(url)),
             ))
             .push(setting(
-                "Preview tunnel",
-                "Share a preview outside your network.",
-                text("Coming soon").color(cs.muted),
+                t.preview_tunnel_title,
+                t.preview_tunnel_desc,
+                text(t.coming_soon).color(cs.muted),
             ))
             .push(setting(
-                "Permissions",
-                "Permissions available to this desktop session.",
+                t.permissions_title,
+                t.session_permissions_desc,
                 button(
                     if self.permissions {
-                        "Hide permissions"
+                        t.hide_permissions
                     } else {
-                        "Show permissions"
+                        t.show_permissions
                     },
                     Message::Permissions,
                 ),
             ));
         if self.permissions {
             for (id, label) in SCOPES {
-                network = network.push(setting(label, *id, text("Granted").size(12)));
+                network = network.push(setting(
+                    locale.sharing_scope_label(id, label),
+                    *id,
+                    text(t.granted).size(12),
+                ));
             }
         }
         let count = 1 + backend.clients.iter().filter(|c| !c.pending).count();
         let mut clients = column![setting(
-            "Authorized clients",
-            format!("{count} connected or paired"),
+            t.authorized_clients_title,
+            locale.clients_connected_count(count),
             row![
                 button(
-                    if self.collapsed { "Show" } else { "Hide" },
+                    if self.collapsed {
+                        common.show
+                    } else {
+                        common.hide
+                    },
                     Message::ToggleClients
                 ),
-                style::control("Use in another app (MCP)", ButtonStyle::Quiet).size(Size::Sm),
-                style::control("Revoke others", ButtonStyle::Quiet)
+                style::control(t.use_in_another_app_mcp, ButtonStyle::Quiet).size(Size::Sm),
+                style::control(t.revoke_others, ButtonStyle::Quiet)
                     .size(Size::Sm)
                     .on_press_maybe((count > 1).then(|| msg(Message::Confirm(true)))),
-                style::control("Create link", ButtonStyle::Primary)
+                style::control(t.create_link, ButtonStyle::Primary)
                     .size(Size::Sm)
                     .on_press(msg(Message::Form(true)))
             ]
@@ -295,19 +309,19 @@ impl State {
         )];
         if !self.collapsed {
             clients = clients.push(setting(
-                "Ice Code Desktop",
-                format!("Desktop · 127.0.0.1 · {} permissions", SCOPES.len()),
-                text("This device").size(12),
+                t.ice_code_desktop,
+                locale.desktop_client_detail(SCOPES.len()),
+                text(t.this_device).size(12),
             ));
             for client in &backend.clients {
                 let detail = if client.pending {
-                    "Pending pairing link".into()
+                    t.pending_pairing_link.into()
                 } else {
-                    format!("{} · {} permissions", client.peer, client.scopes.len())
+                    locale.peer_client_detail(&client.peer, client.scopes.len())
                 };
                 clients = clients.push(setting(
                     if client.label.is_empty() {
-                        "Unnamed client"
+                        t.unnamed_client
                     } else {
                         &client.label
                     },
@@ -317,10 +331,10 @@ impl State {
                             .iter()
                             .find(|link| client.pending && link.id == client.id)
                             .map(|link| button(
-                                "Copy link",
+                                t.copy_link,
                                 Message::Copy(link.url(sharing.address()))
                             )),
-                        button("Revoke", Message::Revoke(Some(client.id.clone())))
+                        button(t.revoke, Message::Revoke(Some(client.id.clone())))
                     ]
                     .spacing(6),
                 ));
@@ -343,17 +357,20 @@ impl State {
         &'a self,
         base: Element<'a, SettingsMessage>,
         height: f32,
+        locale: Locale,
     ) -> Element<'a, SettingsMessage> {
+        let t = locale.settings();
+        let common = locale.common();
         if self.confirm {
             return dialog(base, true)
-                .title("Revoke other clients?")
-                .description("Paired clients will lose access immediately.")
+                .title(t.revoke_others_title)
+                .description(t.revoke_others_desc)
                 .width(440.0)
                 .on_close(msg(Message::Confirm(false)))
                 .footer(
                     row![
-                        button("Cancel", Message::Confirm(false)),
-                        button("Revoke others", Message::Revoke(None))
+                        button(common.cancel, Message::Confirm(false)),
+                        button(t.revoke_others, Message::Revoke(None))
                     ]
                     .spacing(8),
                 )
@@ -363,27 +380,27 @@ impl State {
             return base;
         }
         let mut fields = column![
-            text("Client label (optional)").size(13),
-            text_input("Device name", &self.label).on_input(|v| msg(Message::Label(v))),
-            text("Permissions").size(14),
+            text(t.client_label_optional).size(13),
+            text_input(t.device_name_placeholder, &self.label).on_input(|v| msg(Message::Label(v))),
+            text(t.permissions_title).size(14),
         ]
         .spacing(8);
         for &(id, label) in SCOPES {
             fields = fields.push(
                 checkbox(self.scopes.iter().any(|scope| scope == id))
-                    .label(label)
+                    .label(locale.sharing_scope_label(id, label))
                     .on_toggle(move |on| msg(Message::Scope(id, on))),
             );
         }
         if self.scopes.is_empty() {
-            fields = fields.push(text("Select at least one permission.").size(12));
+            fields = fields.push(text(t.select_at_least_one_permission).size(12));
         }
         if let Some(error) = &self.error {
             fields = fields.push(text(error).size(12));
         }
         dialog(base, true)
-            .title("Create pairing link")
-            .description("Choose the permissions to grant when this link is used.")
+            .title(t.create_pairing_link_title)
+            .description(t.create_pairing_link_desc)
             .width(480.0)
             .on_close(msg(Message::Form(false)))
             .content(crate::app::scrolling::vertical(fields, |scroll| {
@@ -391,8 +408,8 @@ impl State {
             }))
             .footer(
                 row![
-                    button("Cancel", Message::Form(false)),
-                    style::control("Create link", ButtonStyle::Primary).on_press_maybe(
+                    button(common.cancel, Message::Form(false)),
+                    style::control(t.create_link, ButtonStyle::Primary).on_press_maybe(
                         (!self.scopes.is_empty() && self.label.chars().count() <= 160)
                             .then(|| msg(Message::Create))
                     )

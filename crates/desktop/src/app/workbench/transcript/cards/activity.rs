@@ -35,23 +35,24 @@ pub(super) fn thought_preview(item: &Activity) -> Option<String> {
     Some(super::super::super::sidebar::short(label, 120))
 }
 
-pub(super) fn current(item: &Activity) -> String {
+pub(super) fn current(item: &Activity, locale: Locale) -> String {
+    let tt = locale.transcript();
     if let Some((integration, tool)) = item.integration() {
-        return format!("Using {integration} · {tool}");
+        return locale.activity_using_integration(integration, tool);
     }
     if item.is_read() {
-        return "Reading files…".into();
+        return tt.reading_files.into();
     }
     match item.kind {
-        ActivityKind::Reasoning => thought_preview(item).unwrap_or_else(|| "Thinking…".into()),
-        ActivityKind::Command => format!(
-            "Running {}",
-            super::super::super::sidebar::short(display_command(&item.title), 64)
-        ),
-        ActivityKind::Edit => "Editing files…".into(),
-        ActivityKind::Search => "Searching…".into(),
-        ActivityKind::Plan => "Planning…".into(),
-        ActivityKind::Tool => format!("Using {}", item.title),
+        ActivityKind::Reasoning => thought_preview(item).unwrap_or_else(|| tt.thinking.into()),
+        ActivityKind::Command => locale.activity_running(&super::super::super::sidebar::short(
+            display_command(&item.title),
+            64,
+        )),
+        ActivityKind::Edit => tt.editing_files.into(),
+        ActivityKind::Search => tt.searching.into(),
+        ActivityKind::Plan => tt.planning.into(),
+        ActivityKind::Tool => locale.activity_using_tool(&item.title),
         ActivityKind::Agent => item.title.clone(),
     }
 }
@@ -82,7 +83,7 @@ fn display_command(title: &str) -> &str {
     body
 }
 
-pub(super) fn summary(items: &[&Activity]) -> String {
+pub(super) fn summary(items: &[&Activity], locale: Locale) -> String {
     let mut integrations = std::collections::BTreeSet::new();
     let mut read_paths = std::collections::BTreeSet::new();
     let (mut reads, mut commands, mut edits, mut searches, mut tools, mut agents, mut plans) =
@@ -108,40 +109,24 @@ pub(super) fn summary(items: &[&Activity]) -> String {
             }
         }
     }
-    let mut parts = integrations
-        .into_iter()
-        .map(|name| format!("used {name} integration"))
-        .collect::<Vec<_>>();
-    for (count, verb, noun, plural) in [
-        (commands, "ran", "command", "commands"),
-        (reads + read_paths.len(), "read", "file", "files"),
-        (edits, "made", "edit", "edits"),
-        (searches, "ran", "search", "searches"),
-        (tools, "made", "tool call", "tool calls"),
-        (agents, "ran", "agent action", "agent actions"),
-        (plans, "updated", "plan", "plans"),
-    ] {
-        if count > 0 {
-            parts.push(format!(
-                "{verb} {count} {}",
-                if count == 1 { noun } else { plural }
-            ));
-        }
-    }
-    let Some(last) = parts.pop() else {
-        return items
-            .iter()
-            .rev()
-            .find_map(|item| thought_preview(item))
-            .unwrap_or_else(|| "Reasoning".into());
-    };
-    let mut title = match parts.len() {
-        0 => last,
-        1 => format!("{} and {last}", parts[0]),
-        _ => format!("{}, and {last}", parts.join(", ")),
-    };
-    title[..1].make_ascii_uppercase();
-    title
+    locale
+        .activity_summary(
+            integrations.into_iter(),
+            commands,
+            reads + read_paths.len(),
+            edits,
+            searches,
+            tools,
+            agents,
+            plans,
+        )
+        .unwrap_or_else(|| {
+            items
+                .iter()
+                .rev()
+                .find_map(|item| thought_preview(item))
+                .unwrap_or_else(|| locale.transcript().reasoning_fallback.into())
+        })
 }
 
 pub(super) fn entry<'a>(
@@ -198,10 +183,11 @@ pub(super) fn entry<'a>(
     }
     let body = match item.kind {
         ActivityKind::Command | ActivityKind::Tool | ActivityKind::Edit => {
+            let tt = cards.locale.transcript();
             let title = if item.kind == ActivityKind::Command {
-                "Output"
+                tt.output
             } else {
-                "Details"
+                tt.details
             };
             let output = cards
                 .selection
@@ -212,7 +198,7 @@ pub(super) fn entry<'a>(
                     row![
                         text(title).size(size).color(cs.muted),
                         Space::new().width(Fill),
-                        copy(detail, "Copy output")
+                        copy(detail, tt.copy_output)
                     ]
                     .align_y(Center),
                     container(scroll).max_height(240.0),
@@ -356,13 +342,13 @@ mod tests {
         let reasoning = item(ActivityKind::Reasoning, "Reasoning", &[]);
         let mut public_thought = reasoning.clone();
         public_thought.detail = Some("**检查生成的图表**\n\n第二段摘要".into());
-        assert_eq!(current(&public_thought), "检查生成的图表");
-        assert_eq!(summary(&[&public_thought]), "检查生成的图表");
-        assert_eq!(current(&reasoning), "Thinking…");
+        assert_eq!(current(&public_thought, Locale::En), "检查生成的图表");
+        assert_eq!(summary(&[&public_thought], Locale::En), "检查生成的图表");
+        assert_eq!(current(&reasoning, Locale::En), "Thinking…");
         let mut group = vec![&mcp, &mcp, &reasoning, &read];
         group.extend(std::iter::repeat_n(&command, 23));
         assert_eq!(
-            summary(&group),
+            summary(&group, Locale::En),
             "Used realontext integration, ran 23 commands, and read 4 files"
         );
         let historical = item(
@@ -370,6 +356,6 @@ mod tests {
             r#"pwsh.exe -Command "Get-Content Cargo.toml""#,
             &[],
         );
-        assert_eq!(summary(&[&historical]), "Read 1 file");
+        assert_eq!(summary(&[&historical], Locale::En), "Read 1 file");
     }
 }

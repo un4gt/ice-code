@@ -43,10 +43,6 @@ pub(in crate::app) struct Model {
     pub(super) id: String,
 }
 
-pub(super) const TOKEN_TYPES: [&str; 4] = ["Input", "Cache read", "Cache write", "Output"];
-pub(super) const COST_TYPES: [&str; 5] = ["Input", "Cache read", "Cache write", "Output", "Other"];
-pub(super) const SPEEDS: [&str; 3] = ["Standard", "Fast", "Ultrafast"];
-
 pub(super) trait MetricValue {
     fn value(self, metric: Metric) -> f64;
 }

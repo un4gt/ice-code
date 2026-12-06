@@ -22,7 +22,9 @@ use shadcn_iced::{button::Size, icon::lucide, popover::popover_with_width, primi
 use uuid::Uuid;
 
 use crate::app::{
-    backend, scrolling,
+    backend,
+    i18n::Locale,
+    scrolling,
     style::{self, ButtonStyle, Colors},
     syntax,
 };
@@ -436,10 +438,11 @@ impl Panel {
         )
     }
 
-    pub(super) fn view(&self, colors: Colors) -> Element<'_, Message> {
+    pub(super) fn view(&self, locale: Locale, colors: Colors) -> Element<'_, Message> {
+        let pt = locale.panels();
         let refresh = style::icon_button(
             lucide::REFRESH_CW,
-            "Refresh files",
+            pt.refresh_files,
             ButtonStyle::Quiet,
             Some(Message::Refresh),
         );
@@ -447,6 +450,7 @@ impl Panel {
             Column::new().spacing(2).width(Fill),
             Path::new(""),
             0,
+            locale,
             colors,
         );
         let tree_height = if self.selection.is_some() {
@@ -465,7 +469,7 @@ impl Panel {
                 .width(Fill)
                 .height(tree_height),
             self.selection.as_ref().map(|selection| {
-                column![rule::horizontal(1), self.preview(selection, colors)]
+                column![rule::horizontal(1), self.preview(selection, locale, colors)]
                     .height(Length::FillPortion(3))
             }),
         ]
@@ -480,15 +484,17 @@ impl Panel {
         mut tree: Column<'a, Message>,
         path: &Path,
         depth: usize,
+        locale: Locale,
         colors: Colors,
     ) -> Column<'a, Message> {
+        let pt = locale.panels();
         let entries = match self.directories.get(path) {
             Some(Load::Done(Ok(entries))) if !entries.is_empty() => entries,
             list => {
                 let label = match list {
                     Some(Load::Done(Err(error))) => text(error).color(colors.danger),
-                    Some(Load::Done(Ok(_))) => text("Empty directory").color(colors.muted),
-                    _ => text("Loading files…").color(colors.muted),
+                    Some(Load::Done(Ok(_))) => text(pt.empty_directory).color(colors.muted),
+                    _ => text(pt.loading_files).color(colors.muted),
                 };
                 return tree
                     .push(row![Space::new().width(indent(depth)), label.size(12)].padding([4, 6]));
@@ -532,12 +538,12 @@ impl Panel {
             let target = |action| Message::OpenEntry(entry.path.clone(), action);
             let mut actions = menu()
                 .item(
-                    item("Open")
+                    item(locale.common().open)
                         .icon(lucide::PENCIL)
                         .on_select(target(file_actions::Open::Default)),
                 )
                 .item(
-                    item(file_actions::REVEAL_LABEL)
+                    item(file_actions::reveal_label(locale))
                         .icon(lucide::FOLDER_TREE)
                         .on_select(target(file_actions::Open::Reveal)),
                 );
@@ -550,33 +556,40 @@ impl Panel {
                             .on_select(target(file_actions::Open::Editor(editor.clone()))),
                     )
                 });
-                actions = actions.sub("Open with", choices);
+                actions = actions.sub(pt.open_with, choices);
             }
             let actions = actions
-                .item(item("Copy mention").on_select(Message::CopyMention(entry.path.clone())))
-                .item(item("Add to chat").on_select(Message::AddToChat(entry.path.clone())));
+                .item(item(pt.copy_mention).on_select(Message::CopyMention(entry.path.clone())))
+                .item(item(pt.add_to_chat).on_select(Message::AddToChat(entry.path.clone())));
             tree = tree.push(row![
                 Space::new().width(indent(depth)),
                 context_menu(button, actions)
             ]);
             if expanded {
-                tree = self.tree(tree, &entry.path, depth + 1, colors);
+                tree = self.tree(tree, &entry.path, depth + 1, locale, colors);
             }
         }
         tree
     }
 
-    fn preview<'a>(&'a self, selection: &'a Selection, colors: Colors) -> Element<'a, Message> {
+    fn preview<'a>(
+        &'a self,
+        selection: &'a Selection,
+        locale: Locale,
+        colors: Colors,
+    ) -> Element<'a, Message> {
+        let pt = locale.panels();
         let path = selection.path.to_string_lossy();
         let can_copy =
             matches!(&selection.preview, Load::Done(Ok(preview)) if preview.file.text.is_some());
         let body: Element<'_, Message> = match &selection.preview {
-            Load::Pending(_) => text("Loading preview…").size(13).color(colors.muted).into(),
+            Load::Pending(_) => text(pt.loading_preview).size(13).color(colors.muted).into(),
             Load::Done(Err(error)) => text(error).size(13).color(colors.danger).into(),
             Load::Done(Ok(preview)) => preview_content(
                 preview,
                 selection.editor.as_ref(),
                 selection.request,
+                locale,
                 colors,
             ),
         };
@@ -585,11 +598,12 @@ impl Panel {
                 text(path).size(13).color(colors.text).width(Fill),
                 can_copy.then(|| style::icon_button(
                     lucide::COPY,
-                    "Copy preview text",
+                    pt.copy_preview_text,
                     ButtonStyle::Quiet,
                     Some(Message::Copy)
                 )),
-                matches!(selection.preview, Load::Done(Ok(_))).then(|| self.editor_menu(colors)),
+                matches!(selection.preview, Load::Done(Ok(_)))
+                    .then(|| self.editor_menu(locale, colors)),
             ]
             .align_y(Center)
             .spacing(4),
@@ -601,24 +615,25 @@ impl Panel {
         .into()
     }
 
-    fn editor_menu(&self, colors: Colors) -> Element<'_, Message> {
+    fn editor_menu(&self, locale: Locale, colors: Colors) -> Element<'_, Message> {
+        let pt = locale.panels();
         let icon = lucide::EXTERNAL_LINK;
         if self.opening_editor.is_some() {
-            return style::icon_button(icon, "Opening editor…", ButtonStyle::Quiet, None);
+            return style::icon_button(icon, pt.opening_editor, ButtonStyle::Quiet, None);
         }
         let editors = match &self.editors {
             Some(Load::Done(Ok(editors))) if !editors.is_empty() => editors,
             state => {
                 let hint = match state {
                     Some(Load::Done(Err(error))) => error,
-                    Some(Load::Done(Ok(_))) => "No supported local editors detected",
-                    _ => "Finding local editors…",
+                    Some(Load::Done(Ok(_))) => pt.no_supported_local_editors,
+                    _ => pt.finding_local_editors_ellipsis,
                 };
                 return style::icon_button(icon, hint, ButtonStyle::Quiet, None);
             }
         };
         let options = column(editors.iter().map(|editor| {
-            style::control(format!("Open in {}", editor.label), ButtonStyle::Plain)
+            style::control(locale.open_in_editor(editor.label), ButtonStyle::Plain)
                 .size(Size::Sm)
                 .width(Fill)
                 .on_press(Message::OpenInEditor(editor.id))
@@ -654,27 +669,22 @@ fn preview_content<'a>(
     preview: &'a PreparedPreview,
     editor: Option<&'a text_editor::Content>,
     request: u64,
+    locale: Locale,
     colors: Colors,
 ) -> Element<'a, Message> {
+    let pt = locale.panels();
     let Some(content) = preview.displayed_text() else {
-        return text(format!(
-            "Binary or non-UTF-8 file · {} bytes",
-            preview.file.byte_len
-        ))
-        .size(12)
-        .color(colors.muted)
-        .into();
+        return text(locale.binary_file_bytes(preview.file.byte_len))
+            .size(12)
+            .color(colors.muted)
+            .into();
     };
     if content.is_empty() {
-        return text("Empty file").size(12).color(colors.muted).into();
+        return text(pt.empty_file).size(12).color(colors.muted).into();
     }
     let notice = match (preview.file.truncated, preview.shortened) {
-        (true, true) => Some(format!(
-            "First 1 MiB of {} bytes · Some lines shortened or omitted",
-            preview.file.byte_len
-        )),
-        (true, false) => Some(format!("First 1 MiB of {} bytes", preview.file.byte_len)),
-        (false, true) => Some("Some lines shortened or omitted in the preview".into()),
+        (true, shortened) => Some(locale.file_preview_truncated(preview.file.byte_len, shortened)),
+        (false, true) => Some(pt.preview_lines_shortened.into()),
         (false, false) => None,
     };
     let code: Element<'a, Message> =
@@ -778,17 +788,22 @@ mod tests {
                 },
             ])),
         );
-        let (labels, _) = ui.prepare(panel.view(colors), None);
+        let (labels, _) = ui.prepare(panel.view(Locale::En, colors), None);
         let row = labels.at("other file.rs").ok_or("missing file row")?;
         let press = |b| Event::Mouse(mouse::Event::ButtonPressed(b));
-        let (_, messages) =
-            ui.prepare(panel.view(colors), Some((press(mouse::Button::Right), row)));
-        assert!(messages.is_empty());
-        let (labels, _) = ui.prepare(panel.view(colors), None);
-        let add = labels.at("Add to chat").ok_or("missing file menu")?;
-        ui.prepare(panel.view(colors), Some((press(mouse::Button::Left), add)));
         let (_, messages) = ui.prepare(
-            panel.view(colors),
+            panel.view(Locale::En, colors),
+            Some((press(mouse::Button::Right), row)),
+        );
+        assert!(messages.is_empty());
+        let (labels, _) = ui.prepare(panel.view(Locale::En, colors), None);
+        let add = labels.at("Add to chat").ok_or("missing file menu")?;
+        ui.prepare(
+            panel.view(Locale::En, colors),
+            Some((press(mouse::Button::Left), add)),
+        );
+        let (_, messages) = ui.prepare(
+            panel.view(Locale::En, colors),
             Some((
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
                 add,
@@ -904,7 +919,7 @@ mod tests {
         let viewport = Size::new(dimensions.width as f32, dimensions.height as f32);
         let bounds = Rectangle::with_size(viewport);
         iced::advanced::Renderer::reset(&mut renderer, bounds);
-        let mut view = panel.preview(selected, colors);
+        let mut view = panel.preview(selected, Locale::En, colors);
         let mut tree = Tree::new(view.as_widget());
         let widget = view.as_widget_mut();
         let node = widget.layout(&mut tree, &renderer, &Limits::new(viewport, viewport));

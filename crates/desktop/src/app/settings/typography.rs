@@ -5,7 +5,8 @@ use iced::{Element, Font, font, widget::column};
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{separator::separator, switch::switch};
 
-use super::{Message, group, setting};
+use super::{Message, group, setting_keyed};
+use crate::app::i18n::Locale;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
@@ -69,62 +70,82 @@ impl TextFont {
             ..Font::DEFAULT
         }
     }
+    pub(in crate::app) fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self {
+            Self::Default => t.font_default,
+            Self::SansSerif => t.font_sans,
+            Self::Serif => t.font_serif,
+            Self::Monospace => t.font_mono,
+        }
+    }
 }
 
 impl fmt::Display for TextFont {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Default => "Default",
-            Self::SansSerif => "Sans serif",
-            Self::Serif => "Serif",
-            Self::Monospace => "Monospace",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }
 
-pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
+fn font_select(
+    selected: TextFont,
+    locale: Locale,
+    on_select: fn(TextFont) -> Message,
+) -> ice_ui::select::Select<'static, TextFont, Message> {
+    TextFont::ALL
+        .into_iter()
+        .fold(select(Some(selected), on_select), |control, font| {
+            control.option(font, font.label(locale))
+        })
+}
+
+pub(super) fn view(preferences: Typography, locale: Locale) -> Element<'static, Message> {
+    let t = locale.settings();
     group(
-        "Typography",
+        t.typography_group,
         column![
-            setting(
+            setting_keyed(
                 "Chat font",
-                "Conversation messages.",
-                select(Some(preferences.chat_font), Message::ChatFont)
-                    .options(TextFont::ALL)
+                t.chat_font_title,
+                t.chat_font_desc,
+                font_select(preferences.chat_font, locale, Message::ChatFont)
                     .width(136)
                     .size(Size::Sm)
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Chat font size",
-                "Size of text in conversation messages.",
+                t.chat_font_size_title,
+                t.chat_font_size_desc,
                 select(Some(preferences.chat_size), Message::ChatFontSize)
                     .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
                     .width(136)
                     .size(Size::Sm)
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Input font",
-                "The composer’s font family.",
-                select(Some(preferences.input_font), Message::InputFont)
-                    .options(TextFont::ALL)
+                t.input_font_title,
+                t.input_font_desc,
+                font_select(preferences.input_font, locale, Message::InputFont)
                     .width(136)
                     .size(Size::Sm)
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Input font size",
-                "Size of text in the composer.",
+                t.input_font_size_title,
+                t.input_font_size_desc,
                 select(Some(preferences.input_size), Message::InputFontSize)
                     .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
                     .width(136)
                     .size(Size::Sm)
             ),
             separator(),
-            setting(
+            setting_keyed(
                 "Word wrap",
-                "Wrap long lines in conversation code blocks.",
+                t.word_wrap_title,
+                t.word_wrap_desc,
                 switch(preferences.wrap_code).on_toggle(Message::WrapCode)
             ),
         ],

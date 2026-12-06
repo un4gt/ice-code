@@ -16,14 +16,16 @@ use shadcn_iced::icon::lucide;
 use uuid::Uuid;
 
 use super::{
-    super::file_actions::{Link, REVEAL_LABEL},
+    super::file_actions::{Link, reveal_label},
     Message,
 };
+use crate::app::i18n::Locale;
 
 pub(super) fn wrap<'a>(
     paragraph: Element<'a, String>,
     root: Option<&'a Path>,
     message: Uuid,
+    locale: Locale,
     activate: fn(String) -> Message,
 ) -> Element<'a, Message> {
     let Some(root) = root else {
@@ -33,6 +35,7 @@ pub(super) fn wrap<'a>(
         paragraph,
         root,
         message,
+        locale,
         activate,
         menu: None,
     })
@@ -42,6 +45,7 @@ struct Links<'a> {
     paragraph: Element<'a, String>,
     root: &'a Path,
     message: Uuid,
+    locale: Locale,
     activate: fn(String) -> Message,
     menu: Option<Element<'static, Message>>,
 }
@@ -52,15 +56,16 @@ struct State {
     target: Option<Link>,
 }
 
-fn actions(target: &Link) -> Element<'static, Message> {
+fn actions(target: &Link, locale: Locale) -> Element<'static, Message> {
+    let tt = locale.transcript();
     let mut options = menu()
         .item(
-            item("Open in editor")
+            item(tt.open_in_editor)
                 .icon(lucide::PENCIL)
                 .on_select(Message::OpenFileInEditor(target.clone())),
         )
         .item(
-            item(REVEAL_LABEL)
+            item(reveal_label(locale))
                 .icon(lucide::FOLDER_TREE)
                 .on_select(Message::RevealFile(target.absolute.clone())),
         );
@@ -69,14 +74,14 @@ fn actions(target: &Link) -> Element<'static, Message> {
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/");
         options = options.item(
-            item("Copy relative path")
+            item(tt.copy_relative_path)
                 .on_select(Message::Copy(format!("{path}{}", target.position))),
         );
     }
     let full = format!("{}{}", target.absolute.display(), target.position);
     context_menu(
         Space::new(),
-        options.item(item("Copy full path").on_select(Message::Copy(full))),
+        options.item(item(tt.copy_full_path).on_select(Message::Copy(full))),
     )
     .into()
 }
@@ -117,7 +122,7 @@ impl Widget<Message, Theme, Renderer> for Links<'_> {
             .downcast_ref::<State>()
             .target
             .as_ref()
-            .map(actions);
+            .map(|target| actions(target, self.locale));
         if let Some(menu) = &mut self.menu {
             tree.children[1].diff(&*menu);
         }
@@ -183,7 +188,7 @@ impl Widget<Message, Theme, Renderer> for Links<'_> {
             else {
                 return;
             };
-            let menu = actions(&target);
+            let menu = actions(&target, self.locale);
             tree.children[1] = Tree::new(&menu);
             self.menu = Some(menu);
             tree.state.downcast_mut::<State>().target = Some(target);
@@ -297,6 +302,7 @@ mod tests {
                 .into(),
                 Some(&root),
                 uuid::Uuid::nil(),
+                Locale::En,
                 Message::OpenLink,
             )
         };

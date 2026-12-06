@@ -24,7 +24,10 @@ use t3coder_core::orchestration::{
 use uuid::Uuid;
 
 use super::{composer::PendingMessage, gallery, right_panel::patch};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n::Locale,
+    style::{self, ButtonStyle, Colors},
+};
 
 mod cards;
 mod link_menu;
@@ -458,19 +461,27 @@ impl Transcript {
         Task::none()
     }
 
-    pub(super) fn rail<'a>(&self, thread: &'a Thread, cs: Colors) -> Element<'a, Message> {
-        navigation::rail(thread, cs)
+    pub(super) fn rail<'a>(
+        &self,
+        thread: &'a Thread,
+        locale: Locale,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        navigation::rail(thread, locale, cs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn view<'a>(
         &'a self,
         conversation: Conversation<'a>,
         session: Option<&Session>,
+        locale: Locale,
         cs: Colors,
         preferences: crate::app::settings::Preferences,
         message_column: MessageColumn,
         fork: ForkButton,
     ) -> Element<'a, Message> {
+        let tt = locale.transcript();
         let Conversation { thread, pending } = conversation;
         let runs = thread.map_or(&[][..], |thread| thread.runs.as_slice());
         let pending =
@@ -481,7 +492,7 @@ impl Transcript {
             .or_else(|| pending.map(|message| message.thread.as_str()));
         let Some(thread_id) = thread_id else {
             return message_column
-                .place(container(empty("New thread").icon(lucide::SQUARE_PEN)).center(Fill))
+                .place(container(empty(tt.new_thread).icon(lucide::SQUARE_PEN)).center(Fill))
                 .height(Fill)
                 .into();
         };
@@ -492,6 +503,7 @@ impl Transcript {
         let selection = selection::Document::default();
         let cards = cards::Cards {
             selection: &selection,
+            locale,
             preferences,
             width,
             colors: cs,
@@ -503,6 +515,7 @@ impl Transcript {
                 prose::view(
                     items,
                     *key,
+                    locale,
                     cs,
                     preferences.typography,
                     &self.wrap_overrides,
@@ -550,6 +563,7 @@ impl Transcript {
                         content = content.push(self.reply(
                             thread_id,
                             reply,
+                            locale,
                             cs,
                             preferences.typography,
                             &selection,
@@ -610,6 +624,7 @@ impl Transcript {
                     &changes.files,
                     &self.expanded,
                     preferences.typography.chat_size(),
+                    locale,
                     cs,
                 ));
             }
@@ -629,6 +644,7 @@ impl Transcript {
                 thread_id,
                 fork,
                 preferences.time_format,
+                locale,
                 cs,
             ));
             turns = turns.push(content);
@@ -653,7 +669,7 @@ impl Transcript {
             let latest = style::control_with(
                 row![
                     lucide::ARROW_DOWN.sized(13).color(cs.text),
-                    text("Jump to latest").size(style::TEXT_SIZE)
+                    text(tt.jump_to_latest).size(style::TEXT_SIZE)
                 ]
                 .align_y(iced::Center)
                 .spacing(5),
@@ -669,13 +685,14 @@ impl Transcript {
                 ),
             );
         }
-        self.with_preview(base.into(), cs)
+        self.with_preview(base.into(), locale, cs)
     }
 
     fn reply<'a>(
         &'a self,
         thread: &str,
         reply: &'a AssistantMessage,
+        locale: Locale,
         cs: Colors,
         typography: crate::app::settings::typography::Typography,
         selection: &selection::Document,
@@ -690,6 +707,7 @@ impl Transcript {
                         Block::Markdown(document) => prose::view(
                             document.items(),
                             reply.id,
+                            locale,
                             cs,
                             typography,
                             &self.wrap_overrides,
@@ -702,6 +720,7 @@ impl Transcript {
                             reply.id,
                             i,
                             typography.chat_size(),
+                            locale,
                             cs,
                         ),
                     }),
@@ -722,18 +741,24 @@ impl Transcript {
             .into()
     }
 
-    fn with_preview<'a>(&'a self, base: Element<'a, Message>, cs: Colors) -> Element<'a, Message> {
+    fn with_preview<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        locale: Locale,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let tt = locale.transcript();
         let content = match &self.preview {
             Some(Preview::Diff(id, file)) => self.changes.get(id).map(|changes| {
                 let selection = file.and_then(|index| changes.files.get(index));
                 let (title, contents) = selection
-                    .map_or(("Turn diff", changes.source.as_str()), |file| {
+                    .map_or((tt.turn_diff, changes.source.as_str()), |file| {
                         (file.path.as_str(), file.patch.contents.as_str())
                     });
                 let body = if contents.is_empty() {
-                    text("No text patch for this file").color(cs.muted).into()
+                    text(tt.no_text_patch).color(cs.muted).into()
                 } else {
-                    patch::view(contents, cs)
+                    patch::view(contents, locale, cs)
                 };
                 preview_panel(
                     title,

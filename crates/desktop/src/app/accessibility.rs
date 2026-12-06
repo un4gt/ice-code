@@ -1,6 +1,7 @@
 //! Publish the live Iced widget tree to Windows UI Automation on demand.
 use super::{
     backend::Backend,
+    i18n::Locale,
     workbench::{self, Workbench},
 };
 use ::windows::Win32::{Foundation::HWND, UI::HiDpi::GetDpiForWindow};
@@ -220,6 +221,7 @@ impl Bridge {
         id: window::Id,
         wb: &Workbench,
         backend: &Backend,
+        locale: Locale,
     ) -> Task<Output> {
         let mut focus = None;
         match event {
@@ -288,7 +290,7 @@ impl Bridge {
         }
         self.busy = true;
         operate(Inspect {
-            controls: wb.accessible_controls(backend),
+            controls: wb.accessible_controls(backend, locale),
             scene: Scene::default(),
             parent: None,
             next: None,

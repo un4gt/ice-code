@@ -14,6 +14,7 @@ use crate::activation;
 mod accessibility;
 mod backend;
 mod brand;
+mod i18n;
 mod notifications;
 mod scrolling;
 mod settings;
@@ -79,11 +80,12 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
         let mut settings = Settings::load(&userdata, config.clone());
         let mut workbench = Workbench::default();
         workbench.restore(&settings);
+        let locale = settings.locale();
         if let Some(error) = settings.take_error() {
-            workbench.show_settings_error(error);
+            workbench.show_settings_error(error, locale);
         }
         if let Some(error) = settings.desktop_updates.error() {
-            workbench.show_settings_error(error.to_owned());
+            workbench.show_settings_error(error.to_owned(), locale);
         }
         let check_updates = settings.desktop_updates.startup().map(Message::Update);
         let mut desktop = Desktop {
@@ -227,6 +229,7 @@ impl Desktop {
         }
         match message {
             Message::Update(event) => {
+                let locale = self.settings.locale();
                 let updates = &mut self.settings.desktop_updates;
                 if matches!(event, updates::Event::InstallerStarted(Ok(()))) && updates.installing()
                 {
@@ -237,7 +240,7 @@ impl Desktop {
                 if let Some(error) = updates.error()
                     && Some(error) != previous_error.as_deref()
                 {
-                    self.workbench.show_settings_error(error.to_owned());
+                    self.workbench.show_settings_error(error.to_owned(), locale);
                 }
                 task.map(Message::Update)
             }
@@ -254,7 +257,13 @@ impl Desktop {
                 };
                 let remote_generation = remote.then_some(self.remote.generation);
                 self.accessibility
-                    .update(event, self.windows.main, workbench, backend)
+                    .update(
+                        event,
+                        self.windows.main,
+                        workbench,
+                        backend,
+                        self.settings.locale(),
+                    )
                     .map(move |event| match event {
                         accessibility::Output::Bridge(e) => Message::Accessibility(e),
                         accessibility::Output::Workbench(m) => {
@@ -338,6 +347,7 @@ impl Desktop {
                     let notices = self.notifications.local(
                         &self.backend.workspace,
                         self.settings.preferences.notification_mode,
+                        self.settings.locale(),
                     );
                     if let Some(error) = self
                         .backend
@@ -345,7 +355,8 @@ impl Desktop {
                         .as_ref()
                         .and_then(|session| session.configuration_error())
                     {
-                        self.workbench.show_settings_error(error.to_owned());
+                        self.workbench
+                            .show_settings_error(error.to_owned(), self.settings.locale());
                     }
                     Task::batch([
                         #[cfg(windows)]
@@ -367,13 +378,15 @@ impl Desktop {
                 }
                 backend::Action::WorkspaceChanged(completed) => {
                     if self.settings.preferences.in_app_notifications {
-                        self.workbench.notify_completed_turns(&completed);
+                        self.workbench
+                            .notify_completed_turns(&completed, self.settings.locale());
                     }
                     Task::batch([
                         self.notifications
                             .local(
                                 &self.backend.workspace,
                                 self.settings.preferences.notification_mode,
+                                self.settings.locale(),
                             )
                             .map(Message::Notification),
                         self.workbench.sync(&self.backend).map(Message::Workbench),
@@ -385,7 +398,9 @@ impl Desktop {
                     return Task::none();
                 }
                 let task = match event {
-                    workbench::remote::Event::Thread(id, result) => self.remote.detail(id, result),
+                    workbench::remote::Event::Thread(id, result) => {
+                        self.remote.detail(id, result, self.settings.locale())
+                    }
                     workbench::remote::Event::Workbench(message) => {
                         let result = self.remote.update(message, &mut self.settings);
                         let task = match result {
@@ -485,6 +500,7 @@ impl Desktop {
                 if remote_changed {
                     if let Some((generation, remote, snapshot)) = self.settings.paired_workspace() {
                         self.notifications.forget_remote(Some(generation));
+                        let locale = self.settings.locale();
                         let notices = snapshot.notification_threads.as_ref().map_or_else(
                             Task::none,
                             |threads| {
@@ -492,6 +508,7 @@ impl Desktop {
                                     Some(generation),
                                     threads.clone(),
                                     self.settings.preferences.notification_mode,
+                                    locale,
                                 )
                             },
                         );
@@ -501,6 +518,7 @@ impl Desktop {
                                     Some(generation),
                                     &snapshot.workspace.pull_request_guides,
                                     self.settings.preferences.notification_mode,
+                                    locale,
                                 )
                                 .map(Message::Notification),
                             notices.map(Message::Notification),
@@ -520,8 +538,9 @@ impl Desktop {
     }
 
     fn update_settings(&mut self, action: settings::Action) -> Task<Message> {
+        let locale = self.settings.locale();
         if let Some(error) = self.settings.take_error() {
-            self.workbench.show_settings_error(error);
+            self.workbench.show_settings_error(error, locale);
         }
         match action {
             settings::Action::Sharing(message) => self
@@ -545,18 +564,20 @@ impl Desktop {
             }
             settings::Action::OpenThread(id) => self
                 .workbench
-                .open_thread_from_settings(id, &self.backend)
+                .open_thread_from_settings(id, &self.backend, locale)
                 .map(Message::Workbench),
             settings::Action::OpenPath(path) => {
                 if let Err(error) = open::that_detached(&path) {
-                    self.workbench
-                        .show_settings_error(format!("Could not open {}: {error}", path.display()));
+                    self.workbench.show_settings_error(
+                        locale.could_not_open_path(&path.display().to_string(), &error.to_string()),
+                        locale,
+                    );
                 }
                 Task::none()
             }
             settings::Action::MutateThread(id, mutation) => self
                 .workbench
-                .mutate_thread_from_settings(id, mutation, &self.backend)
+                .mutate_thread_from_settings(id, mutation, &self.backend, locale)
                 .map(Message::Workbench),
             settings::Action::EnableTask(id, enabled) => self
                 .settings_operation(move |session| session.set_scheduled_task_enabled(id, enabled)),
@@ -568,10 +589,10 @@ impl Desktop {
             }
             settings::Action::SaveTask(id, request, settings) => {
                 let session = self.backend.session.clone();
+                let unavailable = self.settings.locale().updates().local_service_unavailable;
                 Task::perform(
                     backend::blocking(move || {
-                        let session = session
-                            .ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                        let session = session.ok_or_else(|| io::Error::other(unavailable))?;
                         session.save_scheduled_task(id, *settings)
                     }),
                     move |result| {
@@ -606,10 +627,10 @@ impl Desktop {
             settings::Action::SaveTheme(id, theme) => {
                 let session = self.backend.session.clone();
                 let theme_id = id.clone();
+                let unavailable = self.settings.locale().updates().local_service_unavailable;
                 Task::perform(
                     backend::blocking(move || {
-                        let session = session
-                            .ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                        let session = session.ok_or_else(|| io::Error::other(unavailable))?;
                         session.set_theme_preferences(|preferences| {
                             settings::appearance::Change::Save(theme_id, theme).apply(preferences)
                         })
@@ -637,10 +658,10 @@ impl Desktop {
             }
             settings::Action::ConfigureProvider(change, ticket) => {
                 let session = self.backend.session.clone();
+                let unavailable = self.settings.locale().updates().local_service_unavailable;
                 Task::perform(
                     async move {
-                        let session =
-                            session.ok_or_else(|| "The local service is unavailable".to_owned())?;
+                        let session = session.ok_or_else(|| unavailable.to_owned())?;
                         change
                             .apply(&session)
                             .await
@@ -659,16 +680,17 @@ impl Desktop {
                 if let Some(session) = &self.backend.session
                     && let Err(error) = session.set_review_guides_enabled(enabled)
                 {
-                    self.workbench.show_settings_error(error.to_string());
+                    self.workbench
+                        .show_settings_error(error.to_string(), locale);
                 }
                 Task::none()
             }
             settings::Action::RenameProject { id, title, request } => {
                 let session = self.backend.session.clone();
+                let unavailable = self.settings.locale().updates().local_service_unavailable;
                 Task::perform(
                     backend::blocking(move || {
-                        let session = session
-                            .ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                        let session = session.ok_or_else(|| io::Error::other(unavailable))?;
                         session.rename_project(&id, &title)?;
                         Ok(title)
                     }),
@@ -687,10 +709,10 @@ impl Desktop {
         operate: impl FnOnce(ice_code_server::local::Session) -> io::Result<()> + Send + 'static,
     ) -> Task<Message> {
         let session = self.backend.session.clone();
+        let unavailable = self.settings.locale().updates().local_service_unavailable;
         Task::perform(
             backend::blocking(move || {
-                let session =
-                    session.ok_or_else(|| io::Error::other("The local service is unavailable"))?;
+                let session = session.ok_or_else(|| io::Error::other(unavailable))?;
                 operate(session)
             }),
             |result| {
@@ -816,7 +838,9 @@ impl Desktop {
                 if self.settings.paired_workspace().map(|(n, _, _)| n) == Some(g) {
                     match result {
                         Ok(record) => self.notifications.guide = Some((key, record)),
-                        Err(error) => self.workbench.show_settings_error(error),
+                        Err(error) => self
+                            .workbench
+                            .show_settings_error(error, self.settings.locale()),
                     }
                 }
                 Task::none()
@@ -832,14 +856,16 @@ impl Desktop {
                     token,
                     title,
                     self.settings.preferences.notification_mode,
+                    self.settings.locale(),
                 )
                 .map(Message::Notification),
             Event::Finished(key, id, result) => {
                 self.notifications.finished(&key, id);
                 match result {
                     Err(e) => {
+                        let locale = self.settings.locale();
                         self.workbench
-                            .show_settings_error(format!("System notification: {e}"));
+                            .show_settings_error(locale.system_notification_error(&e), locale);
                         return Task::none();
                     }
                     Ok(false) => return Task::none(),
@@ -898,17 +924,18 @@ impl Desktop {
                                 settings::providers::Message::Remote(env.is_some()),
                             ));
                         }
+                        let locale = self.settings.locale();
                         if let Some(g) = env {
                             let open = self
                                 .remote
                                 .workbench
-                                .open_thread_from_settings(id, &self.remote.backend)
+                                .open_thread_from_settings(id, &self.remote.backend, locale)
                                 .map(workbench::remote::Event::Workbench);
                             Task::batch([open, self.remote.subscribe()])
                                 .map(move |e| Message::Remote(g, e))
                         } else {
                             self.workbench
-                                .open_thread_from_settings(id, &self.backend)
+                                .open_thread_from_settings(id, &self.backend, locale)
                                 .map(Message::Workbench)
                         }
                     }
@@ -918,11 +945,13 @@ impl Desktop {
         }
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        let locale = self.settings.locale();
+        let ut = locale.updates();
         let base = self.workspace_view(id);
         if let Some(dialog) = self
             .settings
             .desktop_updates
-            .confirmation(&self.backend.workspace)
+            .confirmation(&self.backend.workspace, locale)
         {
             return iced::widget::stack![
                 base,
@@ -936,7 +965,7 @@ impl Desktop {
         let mut content = column![].spacing(10);
         if let Some(run) = record.run.as_ref().filter(|r| r["_tag"] == "Failed") {
             content = content.push(text(
-                run["detail"].as_str().unwrap_or("Review guide failed"),
+                run["detail"].as_str().unwrap_or(ut.notif_guide_failed),
             ));
         } else if let Some(stops) = record.guide.as_ref().and_then(|g| g["stops"].as_array()) {
             for stop in stops {
@@ -950,7 +979,7 @@ impl Desktop {
         }
         let modal: Element<'_, notifications::Event> =
             shadcn_iced::dialog::dialog(Space::new().width(iced::Fill).height(iced::Fill), true)
-                .title("Review guide")
+                .title(ut.review_guide_title)
                 .description(key.clone())
                 .width(640.0)
                 .content(iced::widget::scrollable(content).height(iced::Length::Shrink))
@@ -983,10 +1012,11 @@ impl Desktop {
             .into();
         }
         if self.settings.remote_selected() && !self.settings.is_open() {
+            let ut = self.settings.locale().updates();
             let view: Element<'_, workbench::Message> = container(
                 column![
-                    text("Remote workspace unavailable"),
-                    button("Environment settings").on_press(workbench::Message::Sidebar(
+                    text(ut.remote_workspace_unavailable),
+                    button(ut.environment_settings).on_press(workbench::Message::Sidebar(
                         workbench::sidebar::Message::Settings
                     )),
                 ]
