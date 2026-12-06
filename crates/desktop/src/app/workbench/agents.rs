@@ -2,13 +2,15 @@ use std::path::Path;
 
 use ice::orchestration::{Subagent, Thread};
 use ice_code_server::local::Session;
-use ice_ui::menu::{item, menu};
+use ice_ui::{
+    breadcrumb::Breadcrumb,
+    menu::{item, menu},
+};
 use iced::{
     Center, Element, Fill, Task,
     widget::{column, container, row, text},
 };
 use shadcn_iced::{
-    breadcrumb::Breadcrumb,
     button::Size,
     icon::lucide,
     primitive::{Align, Anchored, Side},

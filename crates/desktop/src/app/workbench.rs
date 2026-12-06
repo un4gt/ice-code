@@ -4,12 +4,12 @@ use ice::orchestration::{
     ModelSelection, Project, Thread, ThreadMutation, ThreadSection, Workspace,
 };
 use ice_code_server::local::Session;
+use ice_ui::breadcrumb::breadcrumb;
 use iced::{
     Center, Element, Fill, Padding, Size as Viewport, Subscription, Task,
     widget::{Space, Stack, column, container, row, text},
 };
 use shadcn_iced::{
-    breadcrumb::breadcrumb,
     button::Size,
     empty::empty,
     icon::lucide,
@@ -1486,7 +1486,7 @@ impl Workbench {
             .as_deref()
             .or_else(|| project.map(|project| project.title.as_str()));
         let compact = width < 640.0;
-        let mut trail = breadcrumb().separator(lucide::SLASH);
+        let mut trail = breadcrumb().text_size(style::TEXT_SIZE as f32).spacing(4.0);
         if let Some(name) = name {
             let label = row![
                 style::project_icon(name),

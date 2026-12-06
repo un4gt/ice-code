@@ -9,7 +9,7 @@ use ice_code_server::{
     local::Session,
     usage::{PriceTable, Snapshot},
 };
-use ice_ui::menu;
+use ice_ui::{breadcrumb, menu};
 use iced::{
     Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector, border,
     widget::{Space, column, container, row, text},
@@ -589,7 +589,7 @@ impl Usage {
     fn header(&self, width: f32, cs: Colors) -> Element<'_, Message> {
         let metric = self.preferences.metric;
         let period = self.preferences.period;
-        let slash = || lucide::SLASH.sized(13).color(cs.muted.scale_alpha(0.65));
+        let slash = || breadcrumb::slash(14.0);
         let breadcrumb = row![
             text_medium("Usage", 14),
             slash(),

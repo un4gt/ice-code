@@ -1,5 +1,6 @@
 //! Compact desktop UI components layered over `shadcn-iced` primitives.
 
+pub mod breadcrumb;
 pub mod button;
 pub mod ellipsized;
 pub mod input;

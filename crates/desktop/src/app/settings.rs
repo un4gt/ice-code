@@ -9,14 +9,13 @@ use ice::{
     environment::{BackgroundProfile, Preferences as EnvironmentPreferences, WritingStyleMode},
     orchestration::{ModelSelection, Project, ThreadMutation},
 };
-use ice_ui::{input::input, select::select};
+use ice_ui::{breadcrumb::breadcrumb, input::input, select::select};
 use iced::{
     Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector,
     widget::{Space, column, container, row, text, text_editor},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
-    breadcrumb::breadcrumb,
     button::Size as ButtonSize,
     dialog, font,
     icon::lucide,
@@ -1214,7 +1213,6 @@ impl Settings {
         let content_width = (content_area.min(rem(56.0)) - 2.0 * horizontal_padding).max(1.0);
         let header = row![
             breadcrumb()
-                .separator(lucide::SLASH)
                 .item(text("Settings").size(TEXT_SM).color(cs.muted))
                 .item(text(self.page.name()).size(TEXT_SM).color(cs.text)),
             Space::new().width(Fill),
