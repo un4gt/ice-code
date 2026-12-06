@@ -7,7 +7,7 @@ use iced::{
 };
 use uuid::Uuid;
 
-use super::{Colors, Message, style};
+use super::{Colors, Locale, Message, style};
 
 mod chart;
 use chart::Chart;
@@ -118,6 +118,7 @@ impl Charts {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn view<'a>(
         &'a self,
         path: &'a str,
@@ -125,11 +126,13 @@ impl Charts {
         reply: Uuid,
         block: usize,
         size: f32,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'a, Message> {
+        let tt = locale.transcript();
         let content: Element<'a, Message> = match self.0.get(path) {
             Some(Load::Finished(Ok(document))) => {
-                let open = style::control("Open interactive preview", style::ButtonStyle::Quiet)
+                let open = style::control(tt.open_interactive_preview, style::ButtonStyle::Quiet)
                     .text_size(size)
                     .on_press(Message::OpenVisualization(document.clone()));
                 let charts = &document.charts;
@@ -162,9 +165,9 @@ impl Charts {
             }
             state => {
                 let reason = match state {
-                    Some(Load::Loading(_)) => "Loading visualization…",
+                    Some(Load::Loading(_)) => tt.loading_visualization,
                     Some(Load::Finished(Err(error))) => error,
-                    _ => "Visualization requires the local workspace",
+                    _ => tt.visualization_requires_local,
                 };
                 column![
                     text(reason).size(size),
@@ -309,6 +312,7 @@ mod tests {
                 reply,
                 0,
                 14.,
+                Locale::En,
                 crate::app::style::Appearance::Light.colors(),
             );
             let labels = ui.prepare(view, None).0;

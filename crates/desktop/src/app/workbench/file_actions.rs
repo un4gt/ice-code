@@ -1,13 +1,13 @@
+use crate::app::i18n::Locale;
 use ice_code_server::local::Editor;
 use std::{
     io,
     path::{Path, PathBuf},
 };
 
-#[cfg(windows)]
-pub(super) const REVEAL_LABEL: &str = "Reveal in File Explorer";
-#[cfg(not(windows))]
-pub(super) const REVEAL_LABEL: &str = "Reveal in file manager";
+pub(super) fn reveal_label(locale: Locale) -> &'static str {
+    locale.workbench().reveal_in_file_manager
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Open {

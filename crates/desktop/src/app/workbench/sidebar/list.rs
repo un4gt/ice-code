@@ -23,6 +23,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{Message, Sidebar, View, menu, short, thread_row};
 use crate::app::{
+    i18n::Locale,
     settings::ProjectOrder,
     style::{self, ButtonStyle, Colors},
 };
@@ -181,8 +182,9 @@ impl Sidebar {
                 }
             }
         }
+        let wt = view.locale.workbench();
         if !drafts.is_empty() {
-            rows.push(Row::Heading("Drafts", drafts.len(), true, None));
+            rows.push(Row::Heading(wt.section_drafts, drafts.len(), true, None));
             rows.extend(
                 drafts
                     .into_iter()
@@ -191,21 +193,25 @@ impl Sidebar {
         }
         for (section, mut entries) in entries {
             let (label, expanded, toggle) = match section {
-                Section::Pinned => ("Pinned", true, None),
-                Section::Active => ("Active", self.active, Some(Message::ToggleActive)),
-                Section::Working => ("Working", self.working, Some(Message::ToggleWorking)),
+                Section::Pinned => (wt.section_pinned, true, None),
+                Section::Active => (wt.section_active, self.active, Some(Message::ToggleActive)),
+                Section::Working => (
+                    wt.section_working,
+                    self.working,
+                    Some(Message::ToggleWorking),
+                ),
                 Section::Settled => (
-                    "Settled",
+                    wt.section_settled,
                     self.settled || !query.is_empty(),
                     Some(Message::ToggleSettled),
                 ),
                 Section::Snoozed => (
-                    "Snoozed",
+                    wt.section_snoozed,
                     self.snoozed || !query.is_empty(),
                     Some(Message::ToggleSnoozed),
                 ),
                 Section::Archived => (
-                    "Archived",
+                    wt.section_archived,
                     self.archived || !query.is_empty(),
                     Some(Message::ToggleArchived),
                 ),
@@ -275,14 +281,14 @@ impl Sidebar {
             }
         }
         let empty = if view.workspace.projects.is_empty() {
-            Some("Add a project to get started.")
+            Some(wt.empty_add_project)
         } else if !has_threads
             && !query.is_empty()
             && !projects.iter().any(|project| project_matches(project))
         {
-            Some("No matching threads")
+            Some(wt.empty_no_matching_threads)
         } else if !has_threads && query.is_empty() && filter.is_some() {
-            Some("No threads in this project")
+            Some(wt.empty_no_project_threads)
         } else {
             None
         };
@@ -318,7 +324,7 @@ impl Sidebar {
             let element: Element<_> = match row {
                 Row::Filter(project) => style::control_with(
                     row![
-                        text(format!("Filtered by {}", short(&project.title, 20))).size(12),
+                        text(view.locale.filtered_by(&short(&project.title, 20))).size(12),
                         Space::new().width(Fill),
                         lucide::X.sized(13)
                     ]
@@ -350,7 +356,9 @@ impl Sidebar {
                     style::control_with(
                         row![
                             avatars,
-                            text(format!("{count} working…")).size(12).color(cs.muted),
+                            text(view.locale.working_count(count))
+                                .size(12)
+                                .color(cs.muted),
                             Space::new().width(Fill),
                             lucide::CHEVRON_RIGHT.sized(12).color(cs.muted)
                         ]
@@ -369,9 +377,9 @@ impl Sidebar {
                     let open = self.menu_is_open(draft.id, menu::Origin::Sidebar);
                     let actions = open.then(|| {
                         let branch = view.branches.get(&project.id).and_then(Option::as_deref);
-                        menu::draft_actions(draft, project, branch)
+                        menu::draft_actions(draft, project, branch, view.locale)
                     });
-                    let row = thread_row::draft(draft, project, open, next_hint(), cs);
+                    let row = thread_row::draft(draft, project, open, next_hint(), view.locale, cs);
                     menu::anchor(row, draft.id, &project.id, actions)
                 }
                 Row::Thread(entry) => self.thread(&entry, view, now, next_hint(), cs),
@@ -409,13 +417,19 @@ pub(in crate::app::workbench) fn draft_heading(
     order: ProjectOrder,
     width: f32,
     input_size: f32,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'static, Message> {
+    let wt = locale.workbench();
     let heading_size = (input_size * 1.5).clamp(17.0, 30.0);
     let inline = width >= heading_size * 23.0;
     let name_width = width - if inline { heading_size * 11.5 } else { 28.0 };
     let title = short(&project.title, if inline { 28 } else { 36 });
-    let label = if inline { format!("{title}?") } else { title };
+    let label = if inline && wt.draft_heading_suffix.is_empty() {
+        format!("{title}?")
+    } else {
+        title
+    };
     let name = container(
         text(label)
             .size(if inline { heading_size } else { input_size })
@@ -441,19 +455,22 @@ pub(in crate::app::workbench) fn draft_heading(
         );
     }
     let choices = choices.separator().item(
-        item("Add project")
+        item(wt.add_project)
             .icon(lucide::FOLDER_PLUS)
             .on_select(Message::OpenFolder),
     );
     let picker =
         dropdown_menu(tooltip(trigger, project.title.clone()), choices).align(Align::Center);
     if inline {
-        row![text("What should we build in").size(heading_size), picker]
-            .align_y(Center)
-            .into()
+        let mut line =
+            row![text(wt.draft_heading_prefix).size(heading_size), picker].align_y(Center);
+        if !wt.draft_heading_suffix.is_empty() {
+            line = line.push(text(wt.draft_heading_suffix).size(heading_size));
+        }
+        line.into()
     } else {
         column![
-            text("What should we build?")
+            text(wt.draft_heading_stacked)
                 .size(heading_size)
                 .align_x(Center),
             picker,

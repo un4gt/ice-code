@@ -12,7 +12,10 @@ use shadcn_iced::{
     tooltip::tooltip,
 };
 
-use super::style::{self, Appearance, ButtonStyle};
+use super::{
+    i18n::Locale,
+    style::{self, Appearance, ButtonStyle},
+};
 
 mod drag;
 
@@ -88,16 +91,17 @@ pub(super) fn panel_button<'a, M: Clone + 'a>(
         .into()
 }
 
-pub(super) fn window_buttons(maximized: bool) -> Element<'static, Message> {
+pub(super) fn window_buttons(maximized: bool, locale: Locale) -> Element<'static, Message> {
+    let t = locale.updates();
     let (icon, label) = if maximized {
-        (lucide::COPY, "Restore window")
+        (lucide::COPY, t.window_restore)
     } else {
-        (lucide::SQUARE, "Maximize window")
+        (lucide::SQUARE, t.window_maximize)
     };
     row![
-        window_button(lucide::MINUS, "Minimize window", Message::Minimize),
+        window_button(lucide::MINUS, t.window_minimize, Message::Minimize),
         window_button(icon, label, Message::ToggleMaximize),
-        window_button(lucide::X, "Close window", Message::Close),
+        window_button(lucide::X, t.window_close, Message::Close),
     ]
     .height(Fill)
     .into()

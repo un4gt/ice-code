@@ -22,7 +22,9 @@ use t3coder_core::orchestration::Thread;
 
 use super::{control, error_text, label, placeholder};
 use crate::app::{
-    backend, scrolling,
+    backend,
+    i18n::Locale,
+    scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -281,30 +283,32 @@ impl Pane {
         )
     }
 
-    pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+    pub(super) fn view(&self, locale: Locale, cs: Colors) -> Element<'_, Message> {
+        let pt = locale.panels();
         let mut body = column![];
         if let Some(repo) = &self.snapshot {
             body = body
-                .push(branch_picker(repo, self.busy(), cs))
-                .push(self.commit_row(repo, cs))
-                .push(changes_row(&repo.comparison, cs));
+                .push(branch_picker(repo, self.busy(), locale, cs))
+                .push(self.commit_row(repo, locale, cs))
+                .push(changes_row(&repo.comparison, locale, cs));
         }
-        body = body.push(placeholder(lucide::PLUS, "Other repositories…", cs));
+        body = body.push(placeholder(lucide::PLUS, pt.other_repositories, cs));
         if let Some(error) = self.action_error.as_deref().or(self.read_error.as_deref())
             && self.commit.is_none()
         {
             body = body.push(error_text(error, cs));
         }
         let base = container(body.width(Fill)).padding([4, 6]);
-        self.commit_dialog(base.into(), cs)
+        self.commit_dialog(base.into(), locale, cs)
     }
 
-    fn commit_row(&self, repo: &Repository, cs: Colors) -> Element<'_, Message> {
+    fn commit_row(&self, repo: &Repository, locale: Locale, cs: Colors) -> Element<'_, Message> {
+        let pt = locale.panels();
         let busy = self.busy();
         let commit = control(
             row![
                 lucide::GIT_COMMIT_HORIZONTAL.sized(15).color(cs.muted),
-                label(if busy { "Git operation…" } else { "Commit" }, 24),
+                label(if busy { pt.git_operation } else { pt.commit }, 24),
             ]
             .align_y(Center)
             .spacing(8),
@@ -315,7 +319,7 @@ impl Pane {
             ButtonStyle::Plain,
         )
         .size(Size::IconSm);
-        let mut push = item("Push repository").icon(lucide::UPLOAD);
+        let mut push = item(pt.push_repository).icon(lucide::UPLOAD);
         if repo.can_push && !busy {
             push = push.on_select(Message::Push);
         }
@@ -329,7 +333,13 @@ impl Pane {
         .into()
     }
 
-    fn commit_dialog<'a>(&'a self, base: Element<'a, Message>, cs: Colors) -> Element<'a, Message> {
+    fn commit_dialog<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        locale: Locale,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let pt = locale.panels();
         let open = self.commit.as_ref();
         let dismiss = Message::Commit(CommitMessage::Dismiss);
         let modal = dialog(base, open.is_some()).on_close(dismiss.clone());
@@ -339,7 +349,7 @@ impl Pane {
         let busy = self.busy();
         let submit = Message::Commit(CommitMessage::Save);
         let enabled = self.can_commit(form);
-        let mut field = input("Commit message", &form.text).id("details-commit-message");
+        let mut field = input(pt.commit_message, &form.text).id("details-commit-message");
         if !busy {
             field = field.on_input(|value| Message::Commit(CommitMessage::Edit(value)));
         }
@@ -350,9 +360,9 @@ impl Pane {
             field,
             self.thread.as_ref().map(|_| style::control(
                 if form.generating.is_some() {
-                    "Generating…"
+                    pt.generating
                 } else {
-                    "Generate message"
+                    pt.generate_message
                 },
                 ButtonStyle::Quiet
             )
@@ -361,7 +371,7 @@ impl Pane {
                     .then_some(Message::Commit(CommitMessage::Generate))
             )),
             checkbox(form.stage_all)
-                .label("Stage all repository changes")
+                .label(pt.stage_all_changes)
                 .on_toggle(|value| Message::Commit(CommitMessage::StageAll(value)))
                 .disabled(busy),
             self.action_error
@@ -371,14 +381,14 @@ impl Pane {
         .spacing(10);
         modal
             .width(390.0)
-            .title("Commit changes")
+            .title(pt.commit_changes)
             .content(content)
             .footer_buttons(|fill| {
-                let cancel = style::control("Cancel", ButtonStyle::Plain)
+                let cancel = style::control(locale.common().cancel, ButtonStyle::Plain)
                     .size(Size::Sm)
                     .on_press_maybe((!busy).then(|| dismiss.clone()));
                 let commit = style::control(
-                    if busy { "Committing…" } else { "Commit" },
+                    if busy { pt.committing } else { pt.commit },
                     ButtonStyle::Primary,
                 )
                 .size(Size::Sm)
@@ -393,10 +403,20 @@ impl Pane {
     }
 }
 
-fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Message> {
+fn branch_picker(
+    repo: &Repository,
+    busy: bool,
+    locale: Locale,
+    cs: Colors,
+) -> Element<'_, Message> {
     let line = row![
         lucide::GIT_BRANCH.sized(15).color(cs.muted),
-        label(repo.branch.as_deref().unwrap_or("Detached HEAD"), 32),
+        label(
+            repo.branch
+                .as_deref()
+                .unwrap_or(locale.panels().detached_head),
+            32
+        ),
         lucide::CHEVRON_DOWN.sized(13).color(cs.muted)
     ]
     .align_y(Center)
@@ -440,11 +460,11 @@ fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Messa
     .into()
 }
 
-fn changes_row(comparison: &Comparison, cs: Colors) -> Element<'_, Message> {
-    let name = comparison
-        .base
-        .as_deref()
-        .map_or_else(|| "Changes".into(), |base| format!("Changes vs {base}"));
+fn changes_row(comparison: &Comparison, locale: Locale, cs: Colors) -> Element<'_, Message> {
+    let name = comparison.base.as_deref().map_or_else(
+        || locale.panels().changes.into(),
+        |base| locale.changes_vs(base),
+    );
     let row = row![
         lucide::FILE_DIFF.sized(15).color(cs.muted),
         label(&name, 24),

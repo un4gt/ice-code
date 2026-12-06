@@ -8,6 +8,7 @@ use t3coder_core::orchestration::{ApprovalKind, PendingApproval, Run, Thread};
 use super::Context;
 use crate::app::{
     backend,
+    i18n::Locale,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -108,14 +109,16 @@ impl Panel {
     pub(super) fn view<'a>(
         &'a self,
         thread: Option<&'a Thread>,
+        locale: Locale,
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
+        let ct = locale.composer();
         let (_, approval) = pending(thread)?;
         let prompt = &approval.prompt;
         let title = match prompt.kind {
-            ApprovalKind::Command => "Approve command",
-            ApprovalKind::FileChange => "Approve file changes",
-            ApprovalKind::McpElicitation => "Approve MCP tool",
+            ApprovalKind::Command => ct.approve_command,
+            ApprovalKind::FileChange => ct.approve_file_changes,
+            ApprovalKind::McpElicitation => ct.approve_mcp_tool,
         };
         let request = column![
             prompt
@@ -135,13 +138,13 @@ impl Panel {
         let available = self.answering.is_none();
         let decisions = row![
             Space::new().width(Fill),
-            style::control("Decline", ButtonStyle::Plain)
+            style::control(ct.decline, ButtonStyle::Plain)
                 .size(Size::Sm)
                 .on_press_maybe(available.then(|| Message::Answer {
                     approval: approval.clone(),
                     allowed: false
                 })),
-            style::control("Allow once", ButtonStyle::Primary)
+            style::control(ct.allow_once, ButtonStyle::Primary)
                 .size(Size::Sm)
                 .disabled(!prompt.can_approve || !available)
                 .on_press_maybe((available && prompt.can_approve).then(|| Message::Answer {

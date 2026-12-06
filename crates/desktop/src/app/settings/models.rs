@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::app::i18n::Locale;
 use ice_code_server::local::ProviderCatalogs;
 use t3coder_core::orchestration::{ModelSelection, PermissionMode};
 
@@ -48,13 +49,20 @@ impl fmt::Display for ModelOption {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PermissionOption(pub(super) PermissionMode);
 
+impl PermissionOption {
+    pub(super) const fn label(self, locale: Locale) -> &'static str {
+        let t = locale.settings();
+        match self.0 {
+            PermissionMode::Supervised => t.permission_supervised,
+            PermissionMode::AutoAcceptEdits => t.permission_auto_accept,
+            PermissionMode::Auto => t.permission_auto,
+            PermissionMode::FullAccess => t.permission_full_access,
+        }
+    }
+}
+
 impl fmt::Display for PermissionOption {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self.0 {
-            PermissionMode::Supervised => "Supervised",
-            PermissionMode::AutoAcceptEdits => "Auto-accept edits",
-            PermissionMode::Auto => "Auto",
-            PermissionMode::FullAccess => "Full access",
-        })
+        formatter.write_str(self.label(Locale::En))
     }
 }

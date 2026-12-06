@@ -19,6 +19,7 @@ use time::OffsetDateTime;
 
 use super::{
     backend::{self, Backend},
+    i18n::Locale,
     settings::{self, Settings},
     style::{self, Appearance, ButtonStyle, Colors},
     titlebar,
@@ -432,7 +433,7 @@ impl Workbench {
                     .and_then(|id| state.workspace.threads.get(id)),
             ),
             Message::Sidebar(sidebar::Message::Match(id, message)) => {
-                let select = self.open_thread_from_settings(id, state);
+                let select = self.open_thread_from_settings(id, state, settings.locale());
                 select.chain(Task::done(Message::Transcript(transcript::Message::Jump(
                     message,
                 ))))
@@ -527,7 +528,7 @@ impl Workbench {
                             .map(Message::ThreadActions)
                     } else {
                         self.notifications.show_warning_message(
-                            "Connect to the workspace to regenerate its title",
+                            settings.locale().workbench().connect_workspace_regenerate,
                         );
                         Task::none()
                     }
@@ -564,60 +565,63 @@ impl Workbench {
             Message::Composer(message) => {
                 return self.update_composer(message, state, settings);
             }
-            Message::ThreadActions(message) => match self.thread_actions.update(message) {
-                Some(thread_actions::Action::OpenFork { source, target })
-                    if self.thread.as_deref() == Some(&source)
-                        && !self.agents.active()
-                        && self.picker.is_none() =>
-                {
-                    self.project.clone().map_or_else(Task::none, |project| {
-                        self.select(project, Some(target), state)
-                    })
-                }
-                Some(thread_actions::Action::Leave(leaving))
-                    if self.thread.as_deref() == Some(&leaving) =>
-                {
-                    let Some(project) = self.project.clone() else {
-                        return Action::Task(Task::none());
-                    };
-                    let now = OffsetDateTime::now_utc();
-                    let next = state
-                        .workspace
-                        .threads
-                        .values()
-                        .filter(|thread| {
-                            !thread.is_side_chat()
-                                && thread.project_id == project.id
-                                && thread.id != leaving
+            Message::ThreadActions(message) => {
+                match self.thread_actions.update(message, settings.locale()) {
+                    Some(thread_actions::Action::OpenFork { source, target })
+                        if self.thread.as_deref() == Some(&source)
+                            && !self.agents.active()
+                            && self.picker.is_none() =>
+                    {
+                        self.project.clone().map_or_else(Task::none, |project| {
+                            self.select(project, Some(target), state)
                         })
-                        .filter(|thread| {
-                            matches!(
-                                thread.section(now, settings.preferences.auto_settle_threads),
-                                ThreadSection::Pinned | ThreadSection::Active
-                            )
-                        })
-                        .max_by_key(|thread| thread.activity_at(now))
-                        .map(|thread| thread.id.clone());
-                    let project = if next.is_none() {
-                        sidebar::recent_project(&state.workspace, now, Some(&leaving))
-                            .cloned()
-                            .unwrap_or(project)
-                    } else {
-                        project
-                    };
-                    self.select(project, next, state)
+                    }
+                    Some(thread_actions::Action::Leave(leaving))
+                        if self.thread.as_deref() == Some(&leaving) =>
+                    {
+                        let Some(project) = self.project.clone() else {
+                            return Action::Task(Task::none());
+                        };
+                        let now = OffsetDateTime::now_utc();
+                        let next = state
+                            .workspace
+                            .threads
+                            .values()
+                            .filter(|thread| {
+                                !thread.is_side_chat()
+                                    && thread.project_id == project.id
+                                    && thread.id != leaving
+                            })
+                            .filter(|thread| {
+                                matches!(
+                                    thread.section(now, settings.preferences.auto_settle_threads),
+                                    ThreadSection::Pinned | ThreadSection::Active
+                                )
+                            })
+                            .max_by_key(|thread| thread.activity_at(now))
+                            .map(|thread| thread.id.clone());
+                        let project = if next.is_none() {
+                            sidebar::recent_project(&state.workspace, now, Some(&leaving))
+                                .cloned()
+                                .unwrap_or(project)
+                        } else {
+                            project
+                        };
+                        self.select(project, next, state)
+                    }
+                    Some(thread_actions::Action::Failed { title, detail }) => {
+                        self.notifications.show_error_message(title, detail);
+                        Task::none()
+                    }
+                    Some(thread_actions::Action::TitleRegenerated) => {
+                        self.notifications.show_information_message(
+                            settings.locale().workbench().title_regenerated,
+                        );
+                        Task::none()
+                    }
+                    _ => Task::none(),
                 }
-                Some(thread_actions::Action::Failed { title, detail }) => {
-                    self.notifications.show_error_message(title, detail);
-                    Task::none()
-                }
-                Some(thread_actions::Action::TitleRegenerated) => {
-                    self.notifications
-                        .show_information_message("Thread title regenerated");
-                    Task::none()
-                }
-                _ => Task::none(),
-            },
+            }
             Message::Usage(message) => {
                 let task = self
                     .usage
@@ -625,7 +629,7 @@ impl Workbench {
                     .map(Message::Usage);
                 settings.save_usage_preferences(self.usage.preferences());
                 if let Some(error) = settings.take_error() {
-                    self.show_settings_error(error);
+                    self.show_settings_error(error, settings.locale());
                 }
                 task
             }
@@ -651,8 +655,10 @@ impl Workbench {
             ))) => self.open_gallery(selection, true),
             Message::FileOpened(result) => {
                 if let Err(error) = result {
-                    self.notifications
-                        .show_error_message("Could not open file", error);
+                    self.notifications.show_error_message(
+                        settings.locale().workbench().could_not_open_file,
+                        error,
+                    );
                 }
                 Task::none()
             }
@@ -666,14 +672,19 @@ impl Workbench {
             Message::Transcript(transcript::Message::OpenFileInEditor(link))
             | Message::Agents(agents::Message::Transcript(
                 transcript::Message::OpenFileInEditor(link),
-            )) => self.open_file_in_editor(link),
+            )) => self.open_file_in_editor(link, settings.locale()),
             Message::Transcript(transcript::Message::RevealFile(path))
             | Message::Agents(agents::Message::Transcript(transcript::Message::RevealFile(path))) => {
                 Task::perform(file_actions::Open::Reveal.run(path), Message::FileOpened)
             }
             Message::Transcript(transcript::Message::OpenLink(link))
             | Message::Agents(agents::Message::Transcript(transcript::Message::OpenLink(link))) => {
-                self.open_transcript_link(&link, state, settings.preferences.pull_requests_in_app)
+                self.open_transcript_link(
+                    &link,
+                    state,
+                    settings.preferences.pull_requests_in_app,
+                    settings.locale(),
+                )
             }
             Message::Transcript(transcript::Message::Fork { thread_id, run_id }) => {
                 if self.thread.as_deref() == Some(&thread_id)
@@ -924,6 +935,7 @@ impl Workbench {
         &mut self,
         id: String,
         state: &Backend,
+        locale: Locale,
     ) -> Task<Message> {
         let project = state
             .workspace
@@ -933,7 +945,10 @@ impl Workbench {
         if let Some(project) = project {
             self.select(project.clone(), Some(id), state)
         } else {
-            self.show_settings_error("The archived thread is unavailable".into());
+            self.show_settings_error(
+                locale.workbench().archived_thread_unavailable.into(),
+                locale,
+            );
             Task::none()
         }
     }
@@ -943,19 +958,21 @@ impl Workbench {
         id: String,
         mutation: ThreadMutation,
         state: &Backend,
+        locale: Locale,
     ) -> Task<Message> {
         if let Some(session) = &state.session {
             self.thread_actions
                 .mutate(session, id, mutation)
                 .map(Message::ThreadActions)
         } else {
-            self.show_settings_error("The local service is unavailable".into());
+            self.show_settings_error(locale.updates().local_service_unavailable.into(), locale);
             Task::none()
         }
     }
 
-    pub(super) fn show_settings_error(&mut self, error: String) {
-        self.notifications.show_error_message("Settings", error);
+    pub(super) fn show_settings_error(&mut self, error: String, locale: Locale) {
+        self.notifications
+            .show_error_message(locale.workbench().settings_title, error);
     }
 
     pub(super) fn language_changed(
@@ -968,10 +985,10 @@ impl Workbench {
             .map(Message::RightPanel)
     }
 
-    pub(super) fn notify_completed_turns(&mut self, threads: &[String]) {
+    pub(super) fn notify_completed_turns(&mut self, threads: &[String], locale: Locale) {
         for title in threads {
             self.notifications
-                .show_information_message(&format!("Turn completed · {title}"));
+                .show_information_message(&locale.turn_completed_notice(title));
         }
     }
 
@@ -1009,12 +1026,11 @@ impl Workbench {
         Task::batch([panel.map(Message::RightPanel), terminal])
     }
 
-    fn open_file_in_editor(&mut self, link: file_actions::Link) -> Task<Message> {
+    fn open_file_in_editor(&mut self, link: file_actions::Link, locale: Locale) -> Task<Message> {
+        let wt = locale.workbench();
         let Some(editor) = self.details.preferred_editor().cloned() else {
-            self.notifications.show_error_message(
-                "Could not open file",
-                "No supported local editor detected".into(),
-            );
+            self.notifications
+                .show_error_message(wt.could_not_open_file, wt.no_supported_editor.into());
             return Task::none();
         };
         Task::perform(
@@ -1028,6 +1044,7 @@ impl Workbench {
         link: &str,
         state: &Backend,
         in_app_pull_requests: bool,
+        locale: Locale,
     ) -> Task<Message> {
         let parsed = url::Url::parse(link);
         if let Ok(url) = &parsed
@@ -1041,7 +1058,7 @@ impl Workbench {
             }
             if let Err(error) = open::that_detached(url.as_str()) {
                 self.notifications
-                    .show_error_message("Could not open link", error.to_string());
+                    .show_error_message(locale.workbench().could_not_open_link, error.to_string());
             }
             return Task::none();
         }
@@ -1054,7 +1071,7 @@ impl Workbench {
             return Task::none();
         };
         let Some(path) = target.relative else {
-            return self.open_file_in_editor(target);
+            return self.open_file_in_editor(target, locale);
         };
         self.right_panel
             .show_project_file(session, path)
@@ -1142,6 +1159,7 @@ impl Workbench {
             .or_else(|| state.session.as_ref().map(composer::Service::Local));
         let side_chat = self.right_panel_availability(state).side_chat;
         let context = service.map(|service| composer::Context {
+            locale: settings.locale(),
             service,
             catalog: state.providers.as_ref(),
             thread,
@@ -1192,6 +1210,7 @@ impl Workbench {
 
     fn sidebar_view<'a>(&'a self, state: &'a Backend, settings: &'a Settings) -> sidebar::View<'a> {
         sidebar::View {
+            locale: settings.locale(),
             updates: &settings.desktop_updates,
             jump_enabled: self.can_jump()
                 && !settings.is_open()
@@ -1200,7 +1219,7 @@ impl Workbench {
             workspace: &state.workspace,
             project: self.project.as_ref().map(|project| project.id.as_str()),
             thread: self.thread.as_deref(),
-            drafts: self.composer.draft_rows(&self.terminal),
+            drafts: self.composer.draft_rows(&self.terminal, settings.locale()),
             group_threads: settings.preferences.group_threads,
             project_order: settings.preferences.project_order,
             working_section: settings.preferences.working_section,
@@ -1270,64 +1289,67 @@ impl Workbench {
                 + transcript::RAIL_WIDTH;
         let show_details = (details_fit && self.current_path().is_some())
             .then(|| self.details.visible(preferences.show_details));
-        let (header, body): (Element<'a, Message>, Element<'a, Message>) = if layout
-            == right_panel::Layout::Expanded
-        {
-            (
-                self.right_header(maximized, surfaces),
-                self.with_bottom_terminal(
-                    self.right_surface(state, surfaces, preferences),
-                    preferences.appearance,
-                ),
-            )
-        } else {
-            let sidebar_view = self.sidebar_view(state, settings);
-            let sidebar = self
-                .sidebar
-                .view(&sidebar_view, sidebar_width, cs)
-                .map(Message::Sidebar);
-            let header = self.header(
-                (&sidebar_view, sidebar_width),
-                thread,
-                show_details,
-                preferences.appearance,
-                maximized,
-                conversation_width,
-            );
-            let body = if let Some(picker) = &self.picker {
-                picker.view(cs).map(Message::Picker)
-            } else if project.is_some() {
-                self.conversation(
-                    state,
-                    settings,
-                    thread,
-                    show_details.unwrap_or(false),
-                    Viewport::new(conversation_width, viewport.height),
+        let (header, body): (Element<'a, Message>, Element<'a, Message>) =
+            if layout == right_panel::Layout::Expanded {
+                (
+                    self.right_header(maximized, surfaces, settings.locale()),
+                    self.with_bottom_terminal(
+                        self.right_surface(state, surfaces, preferences, settings.locale()),
+                        preferences.appearance,
+                        settings.locale(),
+                    ),
                 )
             } else {
-                self.empty(state, cs)
-            };
-            let left = row![sidebar, body].width(Fill).height(Fill);
-            if layout == right_panel::Layout::Split {
-                let header = row![
-                    container(header).width(workspace_width),
-                    self.right_header(maximized, surfaces),
-                ]
-                .width(Fill);
-                let body = resizable(left, self.right_surface(state, surfaces, preferences))
+                let sidebar_view = self.sidebar_view(state, settings);
+                let sidebar = self
+                    .sidebar
+                    .view(&sidebar_view, sidebar_width, cs)
+                    .map(Message::Sidebar);
+                let header = self.header(
+                    (&sidebar_view, sidebar_width),
+                    thread,
+                    show_details,
+                    preferences.appearance,
+                    maximized,
+                    conversation_width,
+                );
+                let body = if let Some(picker) = &self.picker {
+                    picker.view(settings.locale(), cs).map(Message::Picker)
+                } else if project.is_some() {
+                    self.conversation(
+                        state,
+                        settings,
+                        thread,
+                        show_details.unwrap_or(false),
+                        Viewport::new(conversation_width, viewport.height),
+                    )
+                } else {
+                    self.empty(state, settings.locale(), cs)
+                };
+                let left = row![sidebar, body].width(Fill).height(Fill);
+                if layout == right_panel::Layout::Split {
+                    let header = row![
+                        container(header).width(workspace_width),
+                        self.right_header(maximized, surfaces, settings.locale()),
+                    ]
+                    .width(Fill);
+                    let body = resizable(
+                        left,
+                        self.right_surface(state, surfaces, preferences, settings.locale()),
+                    )
                     .axis(Axis::Horizontal)
                     .ratio(ratio)
                     .limits(lower, upper)
                     .grip(true)
                     .on_resize(|ratio| Message::RightPanel(right_panel::Message::Resize(ratio)));
-                (header.into(), body.into())
-            } else {
-                (header, left.into())
-            }
-        };
+                    (header.into(), body.into())
+                } else {
+                    (header, left.into())
+                }
+            };
         let content = column![
             header,
-            column![].push(self.search.find_bar(thread, cs)),
+            column![].push(self.search.find_bar(thread, settings.locale(), cs)),
             body
         ]
         .width(Fill)
@@ -1341,10 +1363,12 @@ impl Workbench {
                 layers.into(),
                 &state.workspace,
                 viewport,
+                settings.locale(),
                 cs,
                 &settings.keybindings,
             ),
             viewport,
+            settings.locale(),
             cs,
         );
         let base = settings.overlay(base, viewport, state, cs);
@@ -1367,6 +1391,7 @@ impl Workbench {
             self.notifications.overlay(base),
             markdown,
             viewport,
+            settings.locale(),
         )
     }
 
@@ -1379,10 +1404,16 @@ impl Workbench {
         maximized: bool,
         width: f32,
     ) -> Element<'a, Message> {
+        let locale = sidebar_view.locale;
+        let wt = locale.workbench();
         let cs = appearance.colors();
         let brand = self
             .sidebar
-            .header(self.history.can_go_back(), self.history.can_go_forward())
+            .header(
+                self.history.can_go_back(),
+                self.history.can_go_forward(),
+                locale,
+            )
             .map(Message::Sidebar);
         let brand = titlebar::drag_region(
             titlebar::brand(brand, sidebar_width, appearance),
@@ -1435,7 +1466,7 @@ impl Workbench {
                     .title_menu(thread, project, sidebar_view, limit, cs)
                     .map(Message::Sidebar),
             );
-            trail = self.agents.breadcrumbs(trail, compact, cs);
+            trail = self.agents.breadcrumbs(trail, compact, locale, cs);
         }
         let trail = titlebar::drag_region(
             container(container(trail).height(28).clip(true))
@@ -1448,9 +1479,9 @@ impl Workbench {
         let mut panels = row![].spacing(4).align_y(Center);
         if let Some(show_details) = show_details {
             let (label, variant) = if show_details {
-                ("Hide thread details (Ctrl+Shift+B)", ButtonStyle::Selected)
+                (wt.hide_thread_details, ButtonStyle::Selected)
             } else {
-                ("Show thread details (Ctrl+Shift+B)", ButtonStyle::Quiet)
+                (wt.show_thread_details, ButtonStyle::Quiet)
             };
             panels = panels.push(titlebar::panel_button(
                 lucide::SQUARE_MENU,
@@ -1462,14 +1493,16 @@ impl Workbench {
         let window_controls = self.right_panel.layout() == right_panel::Layout::Closed;
         if window_controls {
             panels = panels
-                .push(self.terminal_toggle())
-                .push(self.right_panel_toggle());
+                .push(self.terminal_toggle(locale))
+                .push(self.right_panel_toggle(locale));
         }
         row![
             brand,
             trail,
             panels.padding([0, 10]),
-            window_controls.then(|| titlebar::window_buttons(maximized).map(Message::Titlebar)),
+            window_controls
+                .then(|| titlebar::window_buttons(maximized, sidebar_view.locale)
+                    .map(Message::Titlebar)),
         ]
         .align_y(Center)
         .height(titlebar::HEIGHT)
@@ -1505,11 +1538,12 @@ impl Workbench {
         }
     }
 
-    fn terminal_toggle(&self) -> Element<'static, Message> {
+    fn terminal_toggle(&self, locale: Locale) -> Element<'static, Message> {
+        let wt = locale.workbench();
         let (label, style) = if self.terminal.dock() == Some(terminal::Dock::Bottom) {
-            ("Hide terminal (Ctrl+J)", ButtonStyle::Selected)
+            (wt.hide_terminal, ButtonStyle::Selected)
         } else {
-            ("Show bottom terminal (Ctrl+J)", ButtonStyle::Quiet)
+            (wt.show_bottom_terminal, ButtonStyle::Quiet)
         };
         titlebar::panel_button(
             lucide::PANEL_BOTTOM,
@@ -1520,11 +1554,12 @@ impl Workbench {
         )
     }
 
-    fn right_panel_toggle(&self) -> Element<'static, Message> {
+    fn right_panel_toggle(&self, locale: Locale) -> Element<'static, Message> {
+        let wt = locale.workbench();
         let (label, style) = if self.right_panel.layout() == right_panel::Layout::Closed {
-            ("Show right panel", ButtonStyle::Quiet)
+            (wt.show_right_panel, ButtonStyle::Quiet)
         } else {
-            ("Hide right panel", ButtonStyle::Selected)
+            (wt.hide_right_panel, ButtonStyle::Selected)
         };
         container(titlebar::panel_button(
             lucide::PANEL_RIGHT,
@@ -1540,12 +1575,14 @@ impl Workbench {
         &self,
         maximized: bool,
         available: right_panel::Availability,
+        locale: Locale,
     ) -> Element<'static, Message> {
+        let wt = locale.workbench();
         let expanded = self.right_panel.layout() == right_panel::Layout::Expanded;
         let (expand_icon, expand_label) = if expanded {
-            (lucide::MINIMIZE_2, "Restore split view")
+            (lucide::MINIMIZE_2, wt.restore_split_view)
         } else {
-            (lucide::MAXIMIZE_2, "Expand right panel")
+            (lucide::MAXIMIZE_2, wt.expand_right_panel)
         };
         let panels = row![
             titlebar::panel_button(
@@ -1554,8 +1591,8 @@ impl Workbench {
                 ButtonStyle::Quiet,
                 Some(Message::RightPanel(right_panel::Message::Expand)),
             ),
-            self.terminal_toggle(),
-            self.right_panel_toggle(),
+            self.terminal_toggle(locale),
+            self.right_panel_toggle(locale),
         ]
         .align_y(Center)
         .spacing(4)
@@ -1563,10 +1600,11 @@ impl Workbench {
         let filler =
             titlebar::drag_region(Space::new().width(Fill).height(Fill), Message::Titlebar);
         row![
-            container(right_panel::add_button(available).map(Message::RightPanel)).padding([0, 4]),
+            container(right_panel::add_button(available, locale).map(Message::RightPanel))
+                .padding([0, 4]),
             filler,
             panels,
-            titlebar::window_buttons(maximized).map(Message::Titlebar),
+            titlebar::window_buttons(maximized, locale).map(Message::Titlebar),
         ]
         .align_y(Center)
         .height(titlebar::HEIGHT)
@@ -1579,21 +1617,30 @@ impl Workbench {
         state: &'a Backend,
         available: right_panel::Availability,
         preferences: settings::Preferences,
+        locale: Locale,
     ) -> Element<'a, Message> {
         let appearance = preferences.appearance;
         let colors = appearance.colors();
         let active = if self.right_panel.active() == Some(Surface::Terminal)
             && self.terminal.dock() == Some(terminal::Dock::Right)
         {
-            self.terminal.view(appearance).map(Message::Terminal)
+            self.terminal
+                .view(appearance, locale)
+                .map(Message::Terminal)
         } else {
             self.right_panel
-                .view(&state.workspace, available, colors, preferences.diff_layout)
+                .view(
+                    &state.workspace,
+                    available,
+                    locale,
+                    colors,
+                    preferences.diff_layout,
+                )
                 .map(Message::RightPanel)
         };
         column![
             self.right_panel
-                .tabs(colors)
+                .tabs(locale, colors)
                 .map(|tabs| tabs.map(Message::RightPanel)),
             container(active).width(Fill).height(Fill),
         ]
@@ -1661,6 +1708,7 @@ impl Workbench {
                 Message::Transcript(message)
             }
         };
+        let locale = settings.locale();
         let draft_project = self.project.as_ref().filter(|_| project_draft);
         let timeline: Element<'_, Message> = if let Some(project) = draft_project {
             let heading = sidebar::draft_heading(
@@ -1669,6 +1717,7 @@ impl Workbench {
                 preferences.project_order,
                 chat_width,
                 preferences.typography.input_size(),
+                locale,
                 cs,
             )
             .map(Message::Sidebar);
@@ -1683,7 +1732,7 @@ impl Workbench {
         } else {
             let transcript = if viewing_agent && displayed.is_none() {
                 message_column
-                    .place(self.agents.view_loading(cs).map(Message::Agents))
+                    .place(self.agents.view_loading(locale, cs).map(Message::Agents))
                     .height(Fill)
                     .into()
             } else {
@@ -1706,6 +1755,7 @@ impl Workbench {
                             pending,
                         },
                         state.session.as_ref(),
+                        locale,
                         cs,
                         preferences,
                         message_column,
@@ -1715,7 +1765,11 @@ impl Workbench {
             };
             let mut timeline = Stack::new().push(transcript);
             if let Some(thread) = rail {
-                timeline = timeline.push(transcript_state.rail(thread, cs).map(map_transcript));
+                timeline = timeline.push(
+                    transcript_state
+                        .rail(thread, locale, cs)
+                        .map(map_transcript),
+                );
             }
             container(timeline)
                 .padding(Padding::ZERO.right(titlebar::RESIZE_BORDER))
@@ -1739,7 +1793,7 @@ impl Workbench {
             .map(Message::Composer);
         let dock = if viewing_agent {
             column![
-                style::control("Back to thread", ButtonStyle::Quiet)
+                style::control(locale.workbench().back_to_thread, ButtonStyle::Quiet)
                     .on_press(Message::Agents(agents::Message::Open(Vec::new())))
             ]
         } else {
@@ -1768,6 +1822,7 @@ impl Workbench {
                     state,
                     thread,
                     &settings.favorite_models,
+                    locale,
                     cs,
                 ));
             }
@@ -1792,6 +1847,7 @@ impl Workbench {
                     state.session.as_ref().map(|session| session.environment()),
                     thread,
                     details::width(width),
+                    locale,
                     cs,
                 )
                 .map(Message::Details);
@@ -1801,18 +1857,21 @@ impl Workbench {
                     .align_right(Fill),
             );
         }
-        self.with_bottom_terminal(conversation.into(), preferences.appearance)
+        self.with_bottom_terminal(conversation.into(), preferences.appearance, locale)
     }
 
     fn with_bottom_terminal<'a>(
         &'a self,
         content: Element<'a, Message>,
         appearance: Appearance,
+        locale: Locale,
     ) -> Element<'a, Message> {
         if self.terminal.dock() == Some(terminal::Dock::Bottom) {
             resizable(
                 content,
-                self.terminal.view(appearance).map(Message::Terminal),
+                self.terminal
+                    .view(appearance, locale)
+                    .map(Message::Terminal),
             )
             .axis(Axis::Vertical)
             .ratio(self.terminal.split())
@@ -1831,16 +1890,18 @@ impl Workbench {
         backend: &Backend,
         thread: Option<&Thread>,
         favorites: &[t3coder_core::orchestration::ModelSelection],
+        locale: Locale,
         cs: Colors,
     ) -> Element<'_, Message> {
+        let wt = locale.workbench();
         let mut context = row![
             lucide::MONITOR.sized(13).color(cs.muted),
             text(if backend.remote.is_some() {
-                "Remote checkout"
+                wt.remote_checkout
             } else if width >= 420.0 {
-                "Current checkout"
+                wt.current_checkout
             } else {
-                "Local"
+                wt.local
             })
             .size(11)
             .color(cs.muted),
@@ -1864,6 +1925,7 @@ impl Workbench {
                             &backend.workspace,
                             self.project.as_ref().map(|project| project.id.as_str()),
                         ),
+                        locale,
                         cs,
                     )
                     .map(Message::Composer),
@@ -1872,20 +1934,22 @@ impl Workbench {
             .into()
     }
 
-    fn empty<'a>(&'a self, state: &'a Backend, cs: Colors) -> Element<'a, Message> {
-        let mut info = empty("Open a workspace").icon(lucide::BOX);
+    fn empty<'a>(&'a self, state: &'a Backend, locale: Locale, cs: Colors) -> Element<'a, Message> {
+        let wt = locale.workbench();
+        let mut info = empty(wt.open_workspace).icon(lucide::BOX);
         if let Some(error) = self.error.as_deref().or(state.error.as_deref()) {
             info = info.extra(text(error).size(style::TEXT_SIZE).color(cs.danger));
             if state.error.is_some() {
                 info = info.content(
-                    style::control("Retry", ButtonStyle::Primary).on_press(Message::Retry),
+                    style::control(locale.common().retry, ButtonStyle::Primary)
+                        .on_press(Message::Retry),
                 );
             }
         } else if self.requested.is_some() {
-            info = info.description("Opening workspace…");
+            info = info.description(wt.opening_workspace);
         } else {
             info = info.content(
-                style::control("Add project", ButtonStyle::Primary)
+                style::control(wt.add_project, ButtonStyle::Primary)
                     .on_press(Message::Sidebar(sidebar::Message::OpenFolder)),
             );
         }

@@ -11,6 +11,8 @@ use t3coder_core::orchestration::{ReviewGuideRecord, RunStatus, Thread, Workspac
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::i18n::Locale;
+
 #[cfg(windows)]
 #[path = "notifications/windows.rs"]
 mod platform;
@@ -64,16 +66,17 @@ enum Kind {
     GuideFailed,
 }
 impl Kind {
-    fn title(self) -> &'static str {
+    fn title(self, locale: Locale) -> &'static str {
+        let t = locale.updates();
         match self {
-            Self::Approval => "Approval needed",
-            Self::Input => "Input needed",
-            Self::Guest => "Guest request",
-            Self::Limited => "Usage limit reached",
-            Self::Failed => "Thread failed",
-            Self::Completed => "Thread completed",
-            Self::GuideReady => "Review guide ready",
-            Self::GuideFailed => "Review guide failed",
+            Self::Approval => t.notif_approval,
+            Self::Input => t.notif_input,
+            Self::Guest => t.notif_guest,
+            Self::Limited => t.notif_limited,
+            Self::Failed => t.notif_failed,
+            Self::Completed => t.notif_completed,
+            Self::GuideReady => t.notif_guide_ready,
+            Self::GuideFailed => t.notif_guide_failed,
         }
     }
     fn completion(self) -> bool {
@@ -249,15 +252,15 @@ impl Notifications {
         self.delayed.retain(|k, _| keep(k));
         self.guides.retain(keep);
     }
-    pub fn local(&mut self, workspace: &Workspace, mode: Mode) -> Task<Event> {
+    pub fn local(&mut self, workspace: &Workspace, mode: Mode, locale: Locale) -> Task<Event> {
         let threads = workspace
             .threads
             .iter()
             .map(|(id, t)| (id.clone(), Observation::local(t)))
             .collect();
         Task::batch([
-            self.observe(None, threads, mode),
-            self.review_guides(None, &workspace.pull_request_guides, mode),
+            self.observe(None, threads, mode, locale),
+            self.review_guides(None, &workspace.pull_request_guides, mode, locale),
         ])
     }
     pub fn review_guides(
@@ -265,6 +268,7 @@ impl Notifications {
         env: Option<u64>,
         records: &BTreeMap<String, ReviewGuideRecord>,
         mode: Mode,
+        locale: Locale,
     ) -> Task<Event> {
         let mut tasks = Vec::new();
         for (key, record) in records {
@@ -279,7 +283,7 @@ impl Notifications {
                 } else {
                     continue;
                 };
-                tasks.push(self.present(target, kind, key.clone(), mode));
+                tasks.push(self.present(target, kind, key.clone(), mode, locale));
             }
         }
         self.guides.retain(
@@ -292,6 +296,7 @@ impl Notifications {
         env: Option<u64>,
         mut threads: BTreeMap<String, Observation>,
         mode: Mode,
+        locale: Locale,
     ) -> Task<Event> {
         let children = threads
             .extract_if(.., |_, t| t.parent.is_some())
@@ -358,12 +363,19 @@ impl Notifications {
                     move |_| Event::Release(key, token, t.title),
                 ));
             } else {
-                tasks.push(self.present(key, s.kind, t.title, mode))
+                tasks.push(self.present(key, s.kind, t.title, mode, locale))
             }
         }
         Task::batch(tasks)
     }
-    pub fn release(&mut self, key: Target, id: Uuid, title: String, mode: Mode) -> Task<Event> {
+    pub fn release(
+        &mut self,
+        key: Target,
+        id: Uuid,
+        title: String,
+        mode: Mode,
+        locale: Locale,
+    ) -> Task<Event> {
         if self.delayed.get(&key) != Some(&id) {
             return Task::none();
         }
@@ -371,14 +383,21 @@ impl Notifications {
         if let Some(previous) = self.previous.get_mut(&key) {
             previous.completed_run = previous.signal.as_ref().map(|s| s.id.clone());
         }
-        self.present(key, Kind::Completed, title, mode)
+        self.present(key, Kind::Completed, title, mode, locale)
     }
     pub fn finished(&mut self, key: &Target, id: Uuid) {
         if self.active.get(key).is_some_and(|(token, _)| *token == id) {
             self.active.remove(key);
         }
     }
-    fn present(&mut self, key: Target, kind: Kind, body: String, mode: Mode) -> Task<Event> {
+    fn present(
+        &mut self,
+        key: Target,
+        kind: Kind,
+        body: String,
+        mode: Mode,
+        locale: Locale,
+    ) -> Task<Event> {
         let mut tasks = Vec::new();
         if mode.sound() {
             let slot = &mut self.sounds[usize::from(kind.completion())];
@@ -393,9 +412,10 @@ impl Notifications {
             self.active.insert(key.clone(), (token, cancel));
             // Hide can run after the next toast is shown. Give each delivery its own OS tag.
             let tag = token.simple().to_string()[..16].to_owned();
+            let title = kind.title(locale);
             tasks.push(Task::perform(
                 async move {
-                    platform::show(kind.title(), &body, &tag, kind == Kind::Completed, rx)
+                    platform::show(title, &body, &tag, kind == Kind::Completed, rx)
                         .await
                         .map_err(|e| e.to_string())
                 },
@@ -429,7 +449,7 @@ mod tests {
             if let Some(child) = child {
                 threads.insert("child".into(), Observation::shell(&child));
             }
-            let _ = watcher.observe(None, threads, Mode::Notifications);
+            let _ = watcher.observe(None, threads, Mode::Notifications, Locale::En);
         };
         update(&mut watcher, &header, None);
         assert!(watcher.active.is_empty());
@@ -477,7 +497,7 @@ mod tests {
         let key = Target::Thread(Some(1), "t".into());
         let update = |watcher: &mut Notifications, row: Value| {
             let threads = BTreeMap::from([("t".into(), Observation::shell(&row))]);
-            let _ = watcher.observe(Some(1), threads, Mode::Notifications);
+            let _ = watcher.observe(Some(1), threads, Mode::Notifications, Locale::En);
         };
         update(&mut watcher, json!({"status":"running"}));
         update(
@@ -510,7 +530,7 @@ mod tests {
             &mut watcher,
             json!({"status":"running","latestRunId":"final"}),
         );
-        let _ = watcher.release(key, timer, "Thread".into(), Mode::Notifications);
+        let _ = watcher.release(key, timer, "Thread".into(), Mode::Notifications, Locale::En);
         assert!(watcher.active.is_empty());
     }
 
@@ -529,18 +549,18 @@ mod tests {
                 guide: Some(json!({})),
             },
         );
-        let _ = watcher.local(&workspace, Mode::Notifications);
+        let _ = watcher.local(&workspace, Mode::Notifications, Locale::En);
         assert!(watcher.active.is_empty());
         for failed in [false, true] {
             if let Some(guide) = workspace.pull_request_guides.get_mut(id) {
                 guide.generation = Some(Uuid::new_v4())
             }
-            let _ = watcher.local(&workspace, Mode::Notifications);
+            let _ = watcher.local(&workspace, Mode::Notifications, Locale::En);
             if let Some(guide) = workspace.pull_request_guides.get_mut(id) {
                 guide.generation = None;
                 guide.run = failed.then(|| json!({"_tag":"Failed"}))
             }
-            let _ = watcher.local(&workspace, Mode::Notifications);
+            let _ = watcher.local(&workspace, Mode::Notifications, Locale::En);
             assert!(watcher.active.contains_key(&key));
             watcher.clear();
         }

@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 
 use super::{
     backend,
+    i18n::Locale,
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
     workbench,
@@ -56,12 +57,13 @@ pub(super) enum Period {
 impl Period {
     pub(super) const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::Quarter];
 
-    fn label(self) -> &'static str {
+    fn label(self, locale: Locale) -> &'static str {
+        let ut = locale.usage();
         match self {
-            Self::Day => "Past 24h",
-            Self::Week => "7 days",
-            Self::Month => "30 days",
-            Self::Quarter => "90 days",
+            Self::Day => ut.period_day,
+            Self::Week => ut.period_week,
+            Self::Month => ut.period_month,
+            Self::Quarter => ut.period_quarter,
         }
     }
 
@@ -74,8 +76,13 @@ impl Period {
         }
     }
 
-    fn breakdown_label(self) -> &'static str {
-        if self == Self::Day { "Hour" } else { "Day" }
+    fn breakdown_label(self, locale: Locale) -> &'static str {
+        let ut = locale.usage();
+        if self == Self::Day {
+            ut.breakdown_hour
+        } else {
+            ut.breakdown_day
+        }
     }
 }
 
@@ -91,10 +98,11 @@ pub(super) enum Metric {
 impl Metric {
     const ALL: [Self; 2] = [Self::Cost, Self::Tokens];
 
-    fn label(self) -> &'static str {
+    fn label(self, locale: Locale) -> &'static str {
+        let ut = locale.usage();
         match self {
-            Self::Cost => "Cost",
-            Self::Tokens => "Tokens",
+            Self::Cost => ut.metric_cost,
+            Self::Tokens => ut.metric_tokens,
         }
     }
 }
@@ -136,6 +144,20 @@ pub(super) enum Message {
     Calculated(u64, Result<Arc<Reports>, String>),
 }
 
+enum UsageError {
+    Refresh(String),
+    Group(String),
+}
+
+impl UsageError {
+    fn format(&self, locale: Locale) -> String {
+        match self {
+            Self::Refresh(error) => locale.usage_refresh_error(error),
+            Self::Group(error) => locale.usage_group_error(error),
+        }
+    }
+}
+
 pub(super) struct Usage {
     open: bool,
     preferences: Preferences,
@@ -155,8 +177,8 @@ pub(super) struct Usage {
     report_cache: Arc<Mutex<ReportCache>>,
     revision: u64,
     calculating: bool,
-    error: Option<String>,
-    price_error: Option<String>,
+    error: Option<UsageError>,
+    price_error: bool,
 }
 
 impl Default for Usage {
@@ -181,7 +203,7 @@ impl Default for Usage {
             revision: 0,
             calculating: false,
             error: None,
-            price_error: None,
+            price_error: false,
         }
     }
 }
@@ -422,15 +444,12 @@ impl Usage {
                         self.snapshots.insert(snapshot.environment.id, snapshot);
                         return self.recalculate();
                     }
-                    Err(error) => self.error = Some(format!("Could not refresh usage: {error}")),
+                    Err(error) => self.error = Some(UsageError::Refresh(error)),
                 }
             }
             Message::Cached(..) | Message::Refreshed(..) => {}
             Message::Rates(id, result) => {
-                self.price_error = result
-                    .as_ref()
-                    .err()
-                    .map(|_| "Automatic model prices are temporarily unavailable.".to_owned());
+                self.price_error = result.is_err();
                 if let Ok(prices) = result
                     && self
                         .rate_tables
@@ -448,7 +467,7 @@ impl Usage {
                 }
                 match result {
                     Ok(report) => self.report = report,
-                    Err(error) => self.error = Some(format!("Could not group usage: {error}")),
+                    Err(error) => self.error = Some(UsageError::Group(error)),
                 }
             }
         }
@@ -459,6 +478,7 @@ impl Usage {
         &'a self,
         base: Element<'a, workbench::Message>,
         viewport: Size,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'a, workbench::Message> {
         let inset: f32 = if viewport.width >= 1024.0 { 40.0 } else { 24.0 };
@@ -468,7 +488,7 @@ impl Usage {
         };
         let panel = if self.open {
             let width = (viewport.width - inset * 2.0).min(1280.0);
-            self.view(width, viewport.width >= 1024.0, cs)
+            self.view(width, viewport.width >= 1024.0, locale, cs)
         } else {
             Space::new().into()
         };
@@ -480,15 +500,16 @@ impl Usage {
             .into()
     }
 
-    fn view(&self, width: f32, wide: bool, cs: Colors) -> Element<'_, Message> {
+    fn view(&self, width: f32, wide: bool, locale: Locale, cs: Colors) -> Element<'_, Message> {
+        let ut = locale.usage();
         let metric = self.preferences.metric;
         let period = self.preferences.period;
         let (body, model): (Element<'_, Message>, Option<Element<'_, Message>>) =
             if self.environments.is_empty() {
                 let message = if self.available.is_empty() {
-                    "Waiting for an environment."
+                    ut.waiting_environment
                 } else {
-                    "Select an environment to see usage."
+                    ut.select_environment
                 };
                 (text(message).size(14).color(cs.muted).into(), None)
             } else {
@@ -505,26 +526,30 @@ impl Usage {
                         single,
                         metric,
                         period,
+                        locale,
                         cs,
                     ))
                 });
                 let mut content = column![].spacing(14);
-                for warning in self.error.iter().chain(&self.price_error).chain(
-                    self.environments
-                        .iter()
-                        .filter_map(|id| self.snapshots.get(id))
-                        .flat_map(|snapshot| snapshot.warnings.iter()),
-                ) {
+                if let Some(error) = &self.error {
+                    content = content.push(text(error.format(locale)).size(13).color(cs.muted));
+                }
+                if self.price_error {
+                    content =
+                        content.push(text(ut.auto_prices_unavailable).size(13).color(cs.muted));
+                }
+                for warning in self
+                    .environments
+                    .iter()
+                    .filter_map(|id| self.snapshots.get(id))
+                    .flat_map(|snapshot| snapshot.warnings.iter())
+                {
                     content = content.push(text(warning.clone()).size(13).color(cs.muted));
                 }
                 if report.models.is_empty() && (self.refreshing || self.calculating) {
-                    content = content.push(text("Loading usage history…").size(14).color(cs.muted));
+                    content = content.push(text(ut.loading_history).size(14).color(cs.muted));
                 } else if report.models.is_empty() {
-                    content = content.push(
-                        text("No usage in the selected range.")
-                            .size(14)
-                            .color(cs.muted),
-                    );
+                    content = content.push(text(ut.no_usage_in_range).size(14).color(cs.muted));
                 } else {
                     content = content.push(overview::view(
                         report,
@@ -532,6 +557,7 @@ impl Usage {
                         metric,
                         period,
                         wide,
+                        locale,
                         cs,
                     ));
                 }
@@ -548,7 +574,7 @@ impl Usage {
             .width(Fill);
         let content = container(
             column![
-                self.header(width, cs),
+                self.header(width, locale, cs),
                 divider(1.0),
                 scroll_area(container(body).center_x(Fill)).height(Fill),
             ]
@@ -583,18 +609,19 @@ impl Usage {
         .padding(dialog::LAYER_PADDING)
         .backdrop_with(dialog::backdrop)
         .on_dismiss(Message::CloseModel);
-        self.prices.overlay(content.into(), cs)
+        self.prices.overlay(content.into(), locale, cs)
     }
 
-    fn header(&self, width: f32, cs: Colors) -> Element<'_, Message> {
+    fn header(&self, width: f32, locale: Locale, cs: Colors) -> Element<'_, Message> {
+        let ut = locale.usage();
         let metric = self.preferences.metric;
         let period = self.preferences.period;
         let slash = || lucide::SLASH.sized(13).color(cs.muted.scale_alpha(0.65));
         let breadcrumb = row![
-            text_medium("Usage", 14),
+            text_medium(ut.title, 14),
             slash(),
             dropdown(
-                controls::environment_label(&self.environments, &self.available),
+                controls::environment_label(&self.environments, &self.available, locale),
                 self.filter == Some(Filter::Environments),
                 Message::OpenFilter(Filter::Environments),
                 Message::DismissFilter(Filter::Environments),
@@ -602,16 +629,21 @@ impl Usage {
                     controls::environment_menu(
                         &self.environments,
                         &self.available,
-                        Some(if self.refreshing { "Scanning" } else { "Ready" }),
+                        Some(if self.refreshing {
+                            ut.scanning
+                        } else {
+                            ut.ready
+                        }),
                         Message::Environment,
-                        cs
+                        locale,
+                        cs,
                     )
                     .push(menu::separator())
                     .item(
                         listbox::row(
                             row![
                                 lucide::SLIDERS_HORIZONTAL.sized(16),
-                                controls::filter_label("Model prices")
+                                controls::filter_label(ut.model_prices)
                             ]
                             .spacing(8)
                             .align_y(Center),
@@ -620,18 +652,18 @@ impl Usage {
                         .padding([4, 8]),
                         Some(Message::OpenPrices(None)),
                     )
-                    .text_value("Model prices"),
+                    .text_value(ut.model_prices),
                 ),
                 false,
                 cs,
             ),
             slash(),
             dropdown(
-                self.provider_label(),
+                self.provider_label(locale),
                 self.filter == Some(Filter::Providers),
                 Message::OpenFilter(Filter::Providers),
                 Message::DismissFilter(Filter::Providers),
-                self.provider_menu(cs),
+                self.provider_menu(locale, cs),
                 false,
                 cs,
             ),
@@ -642,14 +674,14 @@ impl Usage {
         let periods = if compact {
             self.options(
                 Filter::Period,
-                Period::ALL.map(|item| (item, item.label())),
+                Period::ALL.map(|item| (item, item.label(locale))),
                 period,
                 Message::Period,
                 cs,
             )
         } else {
             segmented(
-                Period::ALL.map(|item| (item, item.label())),
+                Period::ALL.map(|item| (item, item.label(locale))),
                 period,
                 Message::Period,
                 cs,
@@ -658,14 +690,14 @@ impl Usage {
         let metrics = if compact {
             self.options(
                 Filter::Metric,
-                Metric::ALL.map(|item| (item, item.label())),
+                Metric::ALL.map(|item| (item, item.label(locale))),
                 metric,
                 Message::Metric,
                 cs,
             )
         } else {
             segmented(
-                Metric::ALL.map(|item| (item, item.label())),
+                Metric::ALL.map(|item| (item, item.label(locale))),
                 metric,
                 Message::Metric,
                 cs,
@@ -675,18 +707,18 @@ impl Usage {
             breadcrumb,
             Space::new().width(Fill),
             (self.refreshing || self.calculating)
-                .then(|| text("Updating…").size(11).color(cs.muted)),
+                .then(|| text(ut.updating).size(11).color(cs.muted)),
             periods,
             metrics,
             style::icon_button(
                 lucide::REFRESH_CW,
-                "Refresh usage",
+                ut.refresh_usage,
                 ButtonStyle::Quiet,
                 (!self.refreshing && !self.available.is_empty()).then_some(Message::Refresh)
             ),
             style::icon_button(
                 lucide::X,
-                "Close (Esc)",
+                ut.close_esc,
                 ButtonStyle::Quiet,
                 Some(Message::Close)
             ),
@@ -727,27 +759,29 @@ impl Usage {
         )
     }
 
-    fn provider_label(&self) -> String {
+    fn provider_label(&self, locale: Locale) -> String {
+        let ut = locale.usage();
         let visible: Vec<_> = Provider::READERS
             .into_iter()
             .filter(|provider| !self.preferences.hidden_providers.contains(provider))
             .collect();
         match visible.as_slice() {
-            [] => "No providers".to_owned(),
+            [] => ut.no_providers.to_owned(),
             [provider] => provider.label().to_owned(),
-            providers if providers.len() == Provider::READERS.len() => "All providers".to_owned(),
-            providers => format!("{} providers", providers.len()),
+            providers if providers.len() == Provider::READERS.len() => ut.all_providers.to_owned(),
+            providers => locale.usage_providers_count(providers.len()),
         }
     }
 
-    fn provider_menu(&self, cs: Colors) -> Element<'static, Message> {
+    fn provider_menu(&self, locale: Locale, cs: Colors) -> Element<'static, Message> {
+        let ut = locale.usage();
         let hidden = &self.preferences.hidden_providers;
         let mut options = listbox::Listbox::new(menu::highlight)
             .width(176)
             .typeahead(true)
             .item(
                 controls::checked_row(
-                    controls::filter_label("All providers"),
+                    controls::filter_label(ut.all_providers),
                     Provider::READERS
                         .iter()
                         .all(|provider| !hidden.contains(provider)),
@@ -755,7 +789,7 @@ impl Usage {
                 ),
                 Some(Message::Provider(None)),
             )
-            .text_value("All providers")
+            .text_value(ut.all_providers)
             .push(menu::separator());
         for provider in Provider::READERS {
             let content = row![

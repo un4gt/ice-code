@@ -12,7 +12,9 @@ use t3coder_core::{
 };
 
 use crate::app::{
-    backend, scrolling,
+    backend,
+    i18n::Locale,
+    scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -169,11 +171,13 @@ impl Details {
         environment: Option<&'a EnvironmentIdentity>,
         thread: Option<&'a Thread>,
         width: f32,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'a, Message> {
         let Some(path) = self.path.as_deref() else {
             return Space::new().into();
         };
+        let pt = locale.panels();
         let folder = style::icon_control(
             lucide::FOLDER,
             ButtonStyle::Quiet,
@@ -192,7 +196,7 @@ impl Details {
             location,
         )
         .side(Side::Left);
-        let name = environment.map_or("Local environment", |identity| identity.name.as_str());
+        let name = environment.map_or(pt.local_environment, |identity| identity.name.as_str());
         let header = row![
             lucide::MONITOR.sized(15).color(cs.muted),
             label(name, 26),
@@ -203,8 +207,8 @@ impl Details {
         .padding([0, 8]);
         let workspace = column![
             header,
-            self.editors.view(cs).map(Message::Editors),
-            placeholder(lucide::PLUS, "Add project script", cs),
+            self.editors.view(locale, cs).map(Message::Editors),
+            placeholder(lucide::PLUS, pt.add_project_script, cs),
             self.folder_error
                 .as_deref()
                 .map(|error| error_text(error, cs)),
@@ -213,14 +217,16 @@ impl Details {
         let body = column![
             workspace,
             separator(),
-            self.repository.view(cs).map(|message| match message {
-                repository::Message::OpenDiff => Message::OpenDiff,
-                message => Message::Repository(message),
-            }),
+            self.repository
+                .view(locale, cs)
+                .map(|message| match message {
+                    repository::Message::OpenDiff => Message::OpenDiff,
+                    message => Message::Repository(message),
+                }),
         ]
         .push(
             self.agents
-                .view(thread, cs)
+                .view(thread, locale, cs)
                 .map(|agents| column![separator(), agents.map(Message::Agents)]),
         )
         .width(Fill);

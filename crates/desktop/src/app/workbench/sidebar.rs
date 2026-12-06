@@ -22,7 +22,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::composer::DraftRow;
 use crate::app::{
-    brand, scrolling,
+    brand,
+    i18n::Locale,
+    scrolling,
     settings::ProjectOrder,
     style::{self, ButtonStyle, Colors},
     titlebar, updates,
@@ -92,6 +94,7 @@ pub(super) enum Action {
 }
 
 pub(super) struct View<'a> {
+    pub(super) locale: Locale,
     pub(super) updates: &'a updates::State,
     pub(super) jump_enabled: bool,
     pub(super) keybindings: &'a crate::app::settings::keybindings::Keybindings,
@@ -289,11 +292,12 @@ impl Sidebar {
                 OffsetDateTime::now_utc(),
             )
         });
+        let wt = view.locale.workbench();
         let anchor = style::control_with(
             row![
                 container(
                     text(if regenerating {
-                        "Regenerating…".to_owned()
+                        wt.regenerating.to_owned()
                     } else {
                         short(&thread.title, max_chars)
                     })
@@ -392,9 +396,11 @@ impl Sidebar {
         &self,
         can_go_back: bool,
         can_go_forward: bool,
+        locale: Locale,
     ) -> Element<'static, Message> {
+        let wt = locale.workbench();
         let toggle =
-            titlebar::brand_button(lucide::PANEL_LEFT, "Toggle sidebar", Some(Message::Toggle));
+            titlebar::brand_button(lucide::PANEL_LEFT, wt.toggle_sidebar, Some(Message::Toggle));
         let mut header = row![toggle].spacing(6).align_y(Center).height(Fill);
         if self.collapsed {
             return header.padding([0, 11]).into();
@@ -409,12 +415,12 @@ impl Sidebar {
             )
             .push(titlebar::brand_button(
                 lucide::ARROW_LEFT,
-                "Back",
+                wt.back,
                 can_go_back.then_some(Message::Back),
             ))
             .push(titlebar::brand_button(
                 lucide::ARROW_RIGHT,
-                "Forward",
+                wt.forward,
                 can_go_forward.then_some(Message::Forward),
             ));
         header.padding([0, 14]).into()
@@ -426,32 +432,37 @@ impl Sidebar {
         width: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
+        let wt = view.locale.workbench();
         let now = OffsetDateTime::now_utc();
         let quiet = ButtonStyle::Quiet;
         let open = style::icon_button(
             lucide::FOLDER_PLUS,
-            "Add project",
+            wt.add_project,
             quiet,
             Some(Message::OpenFolder),
         );
         let compose = style::icon_button(
             lucide::SQUARE_PEN,
-            "New thread (Ctrl+N)",
+            wt.new_thread_shortcut,
             quiet,
             view.project.map(|_| Message::NewThread),
         );
-        let settings =
-            style::icon_button(lucide::SETTINGS, "Settings", quiet, Some(Message::Settings));
+        let settings = style::icon_button(
+            lucide::SETTINGS,
+            wt.settings_title,
+            quiet,
+            Some(Message::Settings),
+        );
         let usage = style::icon_button(
             lucide::CHART_NO_AXES_COLUMN,
-            "Usage",
+            wt.usage_title,
             quiet,
             Some(Message::Usage),
         );
         let update: Option<Element<'a, Message>> = view.updates.enabled().then(|| {
             let action = view.updates.action().map(Message::Update);
             let trigger: Element<_> = if !self.collapsed
-                && let Some(label) = view.updates.sidebar_label()
+                && let Some(label) = view.updates.sidebar_label(view.locale)
             {
                 style::control(label, quiet)
                     .size(Size::Sm)
@@ -466,7 +477,7 @@ impl Sidebar {
                 };
                 style::icon_control(icon, quiet, action).into()
             };
-            tooltip(trigger, view.updates.description()).into()
+            tooltip(trigger, view.updates.description(view.locale)).into()
         });
         let body: Element<_> = if self.collapsed {
             column![
@@ -481,7 +492,7 @@ impl Sidebar {
             .spacing(4)
             .into()
         } else {
-            let search = input("Search", &self.search)
+            let search = input(wt.search_placeholder, &self.search)
                 .id(SEARCH)
                 .icon(lucide::SEARCH)
                 .on_input(Message::Search)
@@ -491,9 +502,9 @@ impl Sidebar {
             let projects = style::icon_button(
                 lucide::FOLDER,
                 if self.projects {
-                    "Hide projects"
+                    wt.hide_projects
                 } else {
-                    "Show projects"
+                    wt.show_projects
                 },
                 if self.projects {
                     ButtonStyle::Selected
@@ -531,7 +542,7 @@ impl Sidebar {
         ]
         .height(Fill)
         .into();
-        dialog::view(base, self.dialog.as_ref(), now, cs)
+        dialog::view(base, self.dialog.as_ref(), now, view.locale, cs)
     }
 }
 

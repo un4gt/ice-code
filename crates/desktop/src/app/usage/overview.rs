@@ -15,12 +15,9 @@ use shadcn_iced::{
 use time::OffsetDateTime;
 
 use super::{
-    ButtonStyle, Colors, Message, Metric, Period,
+    ButtonStyle, Colors, Locale, Message, Metric, Period,
     controls::{divider, dot, provider_mark, segmented, text_medium},
-    data::{
-        COST_TYPES, MetricValue, Model, Provider, Report, SPEEDS, TOKEN_TYPES, Totals, mix,
-        provider_color,
-    },
+    data::{MetricValue, Model, Provider, Report, Totals, mix, provider_color},
     style,
 };
 
@@ -30,8 +27,10 @@ pub(super) fn view(
     metric: Metric,
     period: Period,
     wide: bool,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'static, Message> {
+    let ut = locale.usage();
     let totals = report.total;
     let providers = report.active_providers().collect::<Vec<_>>();
     let mut ranked = providers.clone();
@@ -40,25 +39,26 @@ pub(super) fn view(
             .value(metric)
             .total_cmp(&report.providers[*a as usize].value(metric))
     });
-    let mut summary = column![headline(totals, metric, cs)].spacing(20);
+    let mut summary = column![headline(totals, metric, locale, cs)].spacing(20);
     for provider in ranked {
         summary = summary.push(provider_summary(
             provider,
             report.providers[provider as usize],
             totals,
             metric,
+            locale,
             cs,
         ));
     }
     let title = match (period == Period::Day, metric) {
-        (true, Metric::Tokens) => "Hourly processed tokens",
-        (false, Metric::Tokens) => "Daily processed tokens",
-        (true, _) => "Hourly cost",
-        (false, _) => "Daily cost",
+        (true, Metric::Tokens) => ut.hourly_tokens,
+        (false, Metric::Tokens) => ut.daily_tokens,
+        (true, _) => ut.hourly_cost,
+        (false, _) => ut.daily_cost,
     };
     let plot = column![
         text_medium(title, 14),
-        provider_chart(report, &providers, metric, period, cs)
+        provider_chart(report, &providers, metric, period, locale, cs)
     ]
     .spacing(12)
     .width(Fill);
@@ -74,10 +74,10 @@ pub(super) fn view(
             .into()
     };
     let breakdown = row![
-        text_medium("Breakdown", 14),
+        text_medium(ut.breakdown, 14),
         Space::new().width(Fill),
         segmented(
-            [(false, "Model"), (true, period.breakdown_label())],
+            [(false, ut.model), (true, period.breakdown_label(locale))],
             by_time,
             Message::TimeBreakdown,
             cs
@@ -85,16 +85,16 @@ pub(super) fn view(
     ]
     .align_y(Center);
     let table = if by_time {
-        time_breakdown(report, &providers, period, cs)
+        time_breakdown(report, &providers, period, locale, cs)
     } else {
-        model_breakdown(report, metric, cs)
+        model_breakdown(report, metric, locale, cs)
     };
-    let mut body = column![hero, total_metrics(totals, cs)]
+    let mut body = column![hero, total_metrics(totals, locale, cs)]
         .width(Fill)
         .spacing(24);
     if totals.processed() > 0 {
         let bars: Element<'_, Message> = if metric == Metric::Tokens {
-            let bar = token_bar(totals, cs);
+            let bar = token_bar(totals, locale, cs);
             if wide {
                 row![bar, Space::new().width(Fill)]
                     .spacing(48)
@@ -104,8 +104,8 @@ pub(super) fn view(
                 bar
             }
         } else {
-            let cost = cost_bar(totals, cs);
-            if let Some(speed) = speed_bar(totals, cs) {
+            let cost = cost_bar(totals, locale, cs);
+            if let Some(speed) = speed_bar(totals, locale, cs) {
                 if wide {
                     row![cost, speed].spacing(48).width(Fill).into()
                 } else {
@@ -121,23 +121,26 @@ pub(super) fn view(
         .into()
 }
 
-fn headline(total: Totals, metric: Metric, cs: Colors) -> Element<'static, Message> {
-    let sessions = session_label(total.sessions);
+fn headline(
+    total: Totals,
+    metric: Metric,
+    locale: Locale,
+    cs: Colors,
+) -> Element<'static, Message> {
+    let sessions = session_label(total.sessions, locale);
     let detail = if metric == Metric::Cost {
-        format!("{sessions} · API estimate")
+        locale.usage_headline_cost(&sessions)
     } else {
         sessions
     };
     let unpriced = (metric == Metric::Cost && total.unpriced_tokens > 0).then(|| {
+        let pct = percent(share(
+            total.unpriced_tokens as f64,
+            total.processed() as f64,
+        ));
         tooltip(
             lucide::INFO.sized(12).color(cs.muted),
-            format!(
-                "API estimate excludes {} of tokens without known prices.",
-                percent(share(
-                    total.unpriced_tokens as f64,
-                    total.processed() as f64
-                ))
-            ),
+            locale.usage_unpriced_tooltip(&pct),
         )
     });
     column![
@@ -155,13 +158,14 @@ fn provider_summary(
     value: Totals,
     all: Totals,
     metric: Metric,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'static, Message> {
     let ratio = percent(share(value.value(metric), all.value(metric)));
     let detail = if metric == Metric::Cost {
-        format!("{ratio} of cost · {} tokens", tokens(value.processed()))
+        locale.usage_provider_cost_detail(&ratio, &tokens(value.processed()))
     } else {
-        format!("{ratio} of tokens · {}", usd(value.cost()))
+        locale.usage_provider_tokens_detail(&ratio, &usd(value.cost()))
     };
     column![
         row![
@@ -169,7 +173,9 @@ fn provider_summary(
             provider_mark(provider, 16, cs),
             row![
                 text(provider.label()).size(14),
-                text(session_label(value.sessions)).size(11).color(cs.muted)
+                text(session_label(value.sessions, locale))
+                    .size(11)
+                    .color(cs.muted)
             ]
             .spacing(6)
             .align_y(Center)
@@ -191,12 +197,13 @@ fn provider_chart(
     providers: &[Provider],
     metric: Metric,
     period: Period,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'static, Message> {
     let labels = report
         .buckets
         .iter()
-        .map(|bucket| bucket_label(bucket.at, period, true));
+        .map(|bucket| bucket_label(bucket.at, period, true, locale));
     let has_values = report.total.value(metric) > 0.0;
     let mut plot = chart::area(labels)
         .height(230.0)
@@ -248,7 +255,7 @@ fn provider_chart(
             .buckets
             .get(index)
             .map_or_else(String::new, |bucket| {
-                bucket_label(bucket.at, period, false).to_uppercase()
+                bucket_label(bucket.at, period, false, locale).to_uppercase()
             })
     });
     let axis = row![
@@ -272,16 +279,17 @@ fn provider_chart(
     .into()
 }
 
-fn total_metrics(total: Totals, cs: Colors) -> Element<'static, Message> {
+fn total_metrics(total: Totals, locale: Locale, cs: Colors) -> Element<'static, Message> {
+    let ut = locale.usage();
     let metrics = [
-        ("Processed tokens", tokens(total.processed())),
-        ("Cached input", tokens(total.tokens[1])),
-        ("Uncached input", tokens(total.tokens[0])),
-        ("Output", tokens(total.tokens[3])),
-        ("Cache savings", usd(total.cache_savings)),
+        (ut.processed_tokens, tokens(total.processed())),
+        (ut.cached_input, tokens(total.tokens[1])),
+        (ut.uncached_input, tokens(total.tokens[0])),
+        (ut.output, tokens(total.tokens[3])),
+        (ut.cache_savings, usd(total.cache_savings)),
     ];
     column![
-        text_medium("Totals", 14),
+        text_medium(ut.totals, 14),
         metrics_grid(metrics.into_iter(), 5, 16, cs),
     ]
     .spacing(10)
@@ -314,44 +322,51 @@ fn metrics_grid(
     rows.push(line)
 }
 
-fn token_bar(total: Totals, cs: Colors) -> Element<'static, Message> {
+fn token_bar(total: Totals, locale: Locale, cs: Colors) -> Element<'static, Message> {
+    let ut = locale.usage();
     share_bar(
-        "Tokens by type",
-        TOKEN_TYPES,
+        ut.tokens_by_type,
+        ut.token_types,
         total.tokens.map(|value| value as f64),
         [0.60, 0.30, 0.72, 1.0],
         Metric::Tokens,
         None,
+        locale,
         cs,
     )
 }
 
-fn cost_bar(total: Totals, cs: Colors) -> Element<'static, Message> {
+fn cost_bar(total: Totals, locale: Locale, cs: Colors) -> Element<'static, Message> {
+    let ut = locale.usage();
     share_bar(
-        "Cost by type",
-        COST_TYPES,
+        ut.cost_by_type,
+        ut.cost_types,
         total.cost_by_type,
         [0.60, 0.30, 0.72, 1.0, 0.44],
         Metric::Cost,
         None,
+        locale,
         cs,
     )
 }
 
-fn speed_bar(total: Totals, cs: Colors) -> Option<Element<'static, Message>> {
+fn speed_bar(total: Totals, locale: Locale, cs: Colors) -> Option<Element<'static, Message>> {
+    let ut = locale.usage();
     (total.cost_by_speed[1] + total.cost_by_speed[2] > 0.0).then(|| {
         share_bar(
-            "Cost by speed",
-            SPEEDS,
+            ut.cost_by_speed,
+            ut.speeds,
             total.cost_by_speed,
             [0.34, 0.66, 1.0],
             Metric::Cost,
             Some(total.premium),
+            locale,
             cs,
         )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn share_bar<const N: usize>(
     title: &'static str,
     labels: [&'static str; N],
@@ -359,8 +374,10 @@ fn share_bar<const N: usize>(
     shades: [f32; N],
     metric: Metric,
     premium: Option<f64>,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'static, Message> {
+    let ut = locale.usage();
     let total = values.iter().sum();
     let mut bar = row![].spacing(2).width(Fill);
     let mut legend = row![].spacing(12).width(Fill);
@@ -393,7 +410,7 @@ fn share_bar<const N: usize>(
             text_medium(title, 14),
             Space::new().width(Fill),
             premium.map(|amount| row![
-                text("Premium").size(12).color(cs.muted),
+                text(ut.premium).size(12).color(cs.muted),
                 text(usd(amount)).size(12)
             ]
             .spacing(5)),
@@ -407,14 +424,20 @@ fn share_bar<const N: usize>(
     .into()
 }
 
-fn model_breakdown(report: &Report, metric: Metric, cs: Colors) -> Element<'static, Message> {
+fn model_breakdown(
+    report: &Report,
+    metric: Metric,
+    locale: Locale,
+    cs: Colors,
+) -> Element<'static, Message> {
+    let ut = locale.usage();
     let mut rows = column![
         row![
             heading("#", 24, cs),
-            heading("Model", Fill, cs),
-            end_heading("Cost", 100, cs),
-            end_heading("Share", 78, cs),
-            end_heading("Tokens", 92, cs),
+            heading(ut.model, Fill, cs),
+            end_heading(ut.metric_cost, 100, cs),
+            end_heading(ut.share, 78, cs),
+            end_heading(ut.metric_tokens, 92, cs),
         ]
         .padding([8, 8]),
         divider(1.0),
@@ -427,7 +450,7 @@ fn model_breakdown(report: &Report, metric: Metric, cs: Colors) -> Element<'stat
             .then_with(|| b.cost().total_cmp(&a.cost()))
     });
     let Some((_, first)) = models.first() else {
-        return rows.push(empty_row(cs)).into();
+        return rows.push(empty_row(locale, cs)).into();
     };
     let peak = first.value(metric);
     let total = report.total.value(metric);
@@ -451,7 +474,7 @@ fn model_breakdown(report: &Report, metric: Metric, cs: Colors) -> Element<'stat
             );
         }
         let cost = if amount.is_unpriced() {
-            "Unpriced".to_owned()
+            ut.unpriced.to_owned()
         } else {
             usd(amount.cost())
         };
@@ -499,16 +522,18 @@ fn time_breakdown(
     report: &Report,
     providers: &[Provider],
     period: Period,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'static, Message> {
+    let ut = locale.usage();
     let provider_width = if providers.len() > 3 { 102 } else { 113 };
-    let mut header = row![heading(period.breakdown_label(), Fill, cs)];
+    let mut header = row![heading(period.breakdown_label(locale), Fill, cs)];
     for provider in providers {
         header = header.push(end_heading(provider.label(), provider_width, cs));
     }
     header = header
-        .push(end_heading("Total", 85, cs))
-        .push(end_heading("Tokens", 80, cs));
+        .push(end_heading(ut.total, 85, cs))
+        .push(end_heading(ut.metric_tokens, 80, cs));
     let mut rows = column![header.padding([8, 8]), divider(1.0)].width(Fill);
     let mut active = false;
     for bucket in report
@@ -519,7 +544,7 @@ fn time_breakdown(
     {
         active = true;
         let mut line = row![
-            text(bucket_label(bucket.at, period, false))
+            text(bucket_label(bucket.at, period, false, locale))
                 .size(14)
                 .width(Fill)
         ];
@@ -539,11 +564,12 @@ fn time_breakdown(
             .push(divider(0.5));
     }
     if !active {
-        rows = rows.push(empty_row(cs));
+        rows = rows.push(empty_row(locale, cs));
     }
     rows.into()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn model_details(
     model: &Model,
     amount: Totals,
@@ -551,16 +577,17 @@ pub(super) fn model_details(
     single: &Report,
     metric: Metric,
     period: Period,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'static, Message> {
+    let ut = locale.usage();
     let unknown = amount.is_unpriced();
     let label = if unknown {
         model.provider.label().to_owned()
     } else {
-        format!(
-            "{} · {} of cost",
+        locale.usage_model_cost_share(
             model.provider.label(),
-            percent(share(amount.cost(), total.cost()))
+            &percent(share(amount.cost(), total.cost())),
         )
     };
     let header = row![
@@ -579,25 +606,25 @@ pub(super) fn model_details(
     ];
     let mut stats = vec![
         (
-            "Cost",
+            ut.metric_cost,
             if unknown {
-                "Unpriced".into()
+                ut.unpriced.into()
             } else {
                 usd(amount.cost())
             },
         ),
-        ("Tokens", tokens(amount.processed())),
+        (ut.metric_tokens, tokens(amount.processed())),
     ];
     if !unknown && amount.processed() > amount.unpriced_tokens {
         stats.push((
-            "Per 1M tokens",
+            ut.per_million_tokens,
             usd(amount.cost() * 1_000_000.0 / (amount.processed() - amount.unpriced_tokens) as f64),
         ));
     }
     let total_input: u64 = amount.tokens[..3].iter().sum();
     if total_input > 0 {
         stats.push((
-            "Cache hit",
+            ut.cache_hit,
             percent(share(amount.tokens[1] as f64, total_input as f64)),
         ));
     }
@@ -606,11 +633,12 @@ pub(super) fn model_details(
         &[model.provider],
         if unknown { Metric::Tokens } else { metric },
         period,
+        locale,
         cs,
     );
     let bars = row![
-        (!unknown).then(|| cost_bar(amount, cs)),
-        token_bar(amount, cs),
+        (!unknown).then(|| cost_bar(amount, locale, cs)),
+        token_bar(amount, locale, cs),
     ]
     .spacing(36)
     .width(Fill);
@@ -618,20 +646,17 @@ pub(super) fn model_details(
         metrics_grid(stats.into_iter(), 4, 24, cs),
         plot,
         bars,
-        speed_bar(amount, cs)
+        speed_bar(amount, locale, cs)
     ]
     .spacing(24)
     .width(Fill);
     let footer = (amount.unpriced_tokens > 0).then(|| {
         row![
-            text(format!(
-                "{} tokens have no known price",
-                tokens(amount.unpriced_tokens)
-            ))
-            .size(12)
-            .color(cs.muted)
-            .width(Fill),
-            style::control("Set price", ButtonStyle::Primary)
+            text(locale.usage_tokens_no_known_price(&tokens(amount.unpriced_tokens)))
+                .size(12)
+                .color(cs.muted)
+                .width(Fill),
+            style::control(ut.set_price, ButtonStyle::Primary)
                 .size(Size::Sm)
                 .on_press(Message::OpenPrices(Some(model.id.clone()))),
         ]
@@ -666,11 +691,15 @@ fn value_cell(value: String, width: u32, color: Color) -> iced::widget::Text<'st
         .color(color)
 }
 
-fn empty_row(cs: Colors) -> Element<'static, Message> {
-    container(text("No activity in this window.").size(14).color(cs.muted))
-        .center_x(Fill)
-        .padding([24, 0])
-        .into()
+fn empty_row(locale: Locale, cs: Colors) -> Element<'static, Message> {
+    container(
+        text(locale.usage().no_activity_in_window)
+            .size(14)
+            .color(cs.muted),
+    )
+    .center_x(Fill)
+    .padding([24, 0])
+    .into()
 }
 
 fn big_number(value: String, size: u32) -> iced::widget::Text<'static> {
@@ -697,9 +726,8 @@ fn percent(ratio: f64) -> String {
     }
 }
 
-fn session_label(sessions: u64) -> String {
-    let noun = if sessions == 1 { "session" } else { "sessions" };
-    format!("{} {noun}", count(sessions))
+fn session_label(sessions: u64, locale: Locale) -> String {
+    locale.usage_sessions(sessions, &count(sessions))
 }
 
 fn format_value(amount: f64, metric: Metric) -> String {
@@ -754,28 +782,43 @@ fn count(value: u64) -> String {
     grouped
 }
 
-fn bucket_label(at: OffsetDateTime, period: Period, with_date: bool) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let day = || {
-        format!(
-            "{} {}",
-            MONTHS[usize::from(u8::from(at.month())) - 1],
-            at.day()
-        )
-    };
-    if period != Period::Day {
-        return day();
-    }
-    let hour = match at.hour() % 12 {
-        0 => 12,
-        value => value,
-    };
-    let meridiem = if at.hour() < 12 { "AM" } else { "PM" };
-    if with_date {
-        format!("{}, {hour} {meridiem}", day())
-    } else {
-        format!("{hour} {meridiem}")
+fn bucket_label(at: OffsetDateTime, period: Period, with_date: bool, locale: Locale) -> String {
+    match locale {
+        Locale::En => {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let day = || {
+                format!(
+                    "{} {}",
+                    MONTHS[usize::from(u8::from(at.month())) - 1],
+                    at.day()
+                )
+            };
+            if period != Period::Day {
+                return day();
+            }
+            let hour = match at.hour() % 12 {
+                0 => 12,
+                value => value,
+            };
+            let meridiem = if at.hour() < 12 { "AM" } else { "PM" };
+            if with_date {
+                format!("{}, {hour} {meridiem}", day())
+            } else {
+                format!("{hour} {meridiem}")
+            }
+        }
+        Locale::ZhCn => {
+            let day = || format!("{}月{}日", u8::from(at.month()), at.day());
+            if period != Period::Day {
+                return day();
+            }
+            if with_date {
+                format!("{} {:02}:00", day(), at.hour())
+            } else {
+                format!("{:02}:00", at.hour())
+            }
+        }
     }
 }

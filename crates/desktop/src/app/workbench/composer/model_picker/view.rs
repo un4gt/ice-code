@@ -18,6 +18,7 @@ use t3coder_core::provider::ProviderDriver;
 use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Selection};
 use crate::app::{
     brand::provider_icon,
+    i18n::Locale,
     scrolling,
     style::{self, ButtonStyle, Colors},
     windows::Shortcut,
@@ -33,8 +34,10 @@ impl ModelPicker {
         context: Option<Context<'a>>,
         viewport: Viewport,
         input_size: f32,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'a, Message> {
+        let ct = locale.composer();
         let width = viewport.width;
         let selected = context.and_then(|context| {
             let model = selection.model(context)?;
@@ -42,7 +45,7 @@ impl ModelPicker {
         });
         let label = selected
             .as_ref()
-            .map_or("Model", |(_, model, _)| model.entry.name.as_str());
+            .map_or(ct.model_fallback, |(_, model, _)| model.entry.name.as_str());
         let short_label = selected.as_ref().and_then(|(_, model, _)| {
             let rest = match model.catalog.driver {
                 ProviderDriver::Codex => label
@@ -65,7 +68,7 @@ impl ModelPicker {
         let effort = selected
             .as_ref()
             .and_then(|(_, _, options)| options.reasoning_effort.as_deref())
-            .map(effort_label);
+            .map(|effort| locale.effort_label(effort));
         let label_size = (input_size * 0.92).clamp(9.0, 16.0);
         let show_effort = width >= 370.0 && effort.is_some();
         let model_width = (width - if show_effort { 250.0 } else { 180.0 }).min(166.0);
@@ -105,7 +108,7 @@ impl ModelPicker {
 
         let trigger = container(trigger).id("composer-model");
         let Some((context, model, options)) = selected else {
-            return tooltip(trigger, "Provider models unavailable").into();
+            return tooltip(trigger, ct.provider_models_unavailable).into();
         };
         let shortcut = Shortcut::MODEL_PICKER_LABEL;
         let description = match effort {
@@ -117,7 +120,7 @@ impl ModelPicker {
         // Reserve room for the trigger, the popup offset and its footer on short windows.
         let body_height = (viewport.height / 2.0 - 76.0).clamp(120.0, MAX_BODY_HEIGHT);
         let panel_size = Viewport::new(width.clamp(456.0, PANEL_WIDTH), body_height);
-        let content = self.panel(selection, context, model, &options, panel_size, cs);
+        let content = self.panel(selection, context, model, &options, panel_size, locale, cs);
         Anchored::new(trigger, content)
             .open(self.open)
             .on_dismiss(Message::Close)
@@ -132,6 +135,7 @@ impl ModelPicker {
             .into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn panel<'a>(
         &'a self,
         selection: &Selection,
@@ -139,32 +143,35 @@ impl ModelPicker {
         model: Model<'a>,
         options: &TurnOptions,
         size: Viewport,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'a, Message> {
         let width = size.width;
         let reasoning_width = (width * 0.35).round();
         let body = row![
-            self.provider_rail(context, selection, cs),
+            self.provider_rail(context, selection, locale, cs),
             vertical_separator(),
-            self.models(context, selection, model, cs),
+            self.models(context, selection, model, locale, cs),
             vertical_separator(),
-            reasoning(model.entry, options, reasoning_width, cs),
+            reasoning(model.entry, options, reasoning_width, locale, cs),
         ]
         .height(size.height)
         .width(Fill);
 
         let footer = container(
             row![
-                model
-                    .entry
-                    .supports_fast
-                    .then(|| speed_selector(options.speed.unwrap_or(ModelSpeed::Standard), cs)),
+                model.entry.supports_fast.then(|| speed_selector(
+                    options.speed.unwrap_or(ModelSpeed::Standard),
+                    locale,
+                    cs
+                )),
                 Space::new().width(Fill),
                 self.permissions
                     .view(
                         super::permissions::Placement::ModelPicker,
                         selection.permission_mode(model, context),
                         model.catalog.driver.permissions(),
+                        locale,
                         cs
                     )
                     .map(Message::Permissions),
@@ -184,11 +191,12 @@ impl ModelPicker {
         &self,
         context: Context<'a>,
         selection: &Selection,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'a, Message> {
         let favorites = rail_tab(
             lucide::STAR.sized(19),
-            "Favorites",
+            locale.composer().favorites,
             self.favorites,
             Message::Favorites(true),
             cs,
@@ -216,9 +224,11 @@ impl ModelPicker {
         context: Context<'a>,
         selection: &Selection,
         selected: Model<'a>,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let search = input("Search models", &self.query)
+        let ct = locale.composer();
+        let search = input(ct.search_models, &self.query)
             .id(SEARCH)
             .icon(lucide::SEARCH)
             .chromeless(true)
@@ -237,9 +247,9 @@ impl ModelPicker {
         let mut list = Column::new().width(Fill);
         if models.is_empty() {
             let message = if self.favorites && self.query.trim().is_empty() {
-                "No favorites yet"
+                ct.no_favorites
             } else {
-                "No matching models"
+                ct.no_matching_models
             };
             list = list.push(container(text(message).size(13).color(cs.muted)).padding([10, 4]));
         }
@@ -251,6 +261,7 @@ impl ModelPicker {
                 self.keyboard_row == Some(index),
                 selected.catalog.instance_id == model.catalog.instance_id
                     && selected.entry.slug == model.entry.slug,
+                locale,
                 cs,
             ));
         }
@@ -298,8 +309,10 @@ fn model_row<'a>(
     favorite: bool,
     highlighted: bool,
     selected: bool,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let ct = locale.composer();
     let name = container(
         text(&model.entry.name)
             .size(style::TEXT_SIZE)
@@ -324,9 +337,9 @@ fn model_row<'a>(
     let favorite_button = style::icon_button(
         lucide::STAR,
         if favorite {
-            "Remove from favorites"
+            ct.remove_favorite
         } else {
-            "Add to favorites"
+            ct.add_favorite
         },
         if favorite {
             ButtonStyle::Selected
@@ -346,10 +359,12 @@ fn reasoning<'a>(
     model: &'a ProviderModel,
     options: &TurnOptions,
     width: f32,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let ct = locale.composer();
     let header = row![
-        text("Reasoning").size(style::TEXT_SIZE).color(cs.muted),
+        text(ct.reasoning).size(style::TEXT_SIZE).color(cs.muted),
         Space::new().width(Fill),
         clipped_label(&model.name, 12.0, width - 92.0),
     ]
@@ -358,17 +373,17 @@ fn reasoning<'a>(
     let mut list = Column::new().width(Fill).spacing(1);
     if model.reasoning_efforts.is_empty() {
         list = list.push(
-            container(text("No reasoning settings").size(12).color(cs.muted)).padding([9, 4]),
+            container(text(ct.no_reasoning_settings).size(12).color(cs.muted)).padding([9, 4]),
         );
     }
     for effort in &model.reasoning_efforts {
         let selected = options.reasoning_effort.as_ref() == Some(effort);
         let default = model.default_reasoning_effort.as_ref() == Some(effort);
         let label = row![
-            text(effort_label(effort)).size(style::TEXT_SIZE),
+            text(locale.effort_label(effort)).size(style::TEXT_SIZE),
             Space::new().width(Fill)
         ]
-        .push(default.then(|| text("Default").size(11).color(cs.muted)))
+        .push(default.then(|| text(ct.default_badge).size(11).color(cs.muted)))
         .push(selected.then(|| lucide::CHECK.sized(13)))
         .align_y(Center)
         .spacing(5);
@@ -392,25 +407,18 @@ fn reasoning<'a>(
     .into()
 }
 
-fn effort_label(effort: &str) -> String {
-    if effort == "xhigh" {
-        return "Extra High".into();
-    }
-    let mut chars = effort.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-fn speed_selector(speed: ModelSpeed, cs: Colors) -> Element<'static, Message> {
-    let standard = style::control("Standard", selection_style(speed == ModelSpeed::Standard))
-        .size(Size::Sm)
-        .text_size(12.0)
-        .padding_x(7.0)
-        .on_press(Message::Speed(ModelSpeed::Standard));
+fn speed_selector(speed: ModelSpeed, locale: Locale, cs: Colors) -> Element<'static, Message> {
+    let ct = locale.composer();
+    let standard = style::control(
+        ct.speed_standard,
+        selection_style(speed == ModelSpeed::Standard),
+    )
+    .size(Size::Sm)
+    .text_size(12.0)
+    .padding_x(7.0)
+    .on_press(Message::Speed(ModelSpeed::Standard));
     let fast = style::control_with(
-        row![lucide::ZAP.sized(13), text("Fast").size(12)]
+        row![lucide::ZAP.sized(13), text(ct.speed_fast).size(12)]
             .align_y(Center)
             .spacing(4),
         selection_style(speed == ModelSpeed::Fast),

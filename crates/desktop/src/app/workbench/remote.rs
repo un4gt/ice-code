@@ -2,7 +2,10 @@ use iced::{Task, task::Handle};
 use t3coder_core::orchestration::Thread;
 
 use super::{Action, Backend, Message, Settings, Workbench, composer, sidebar, transcript};
-use crate::app::settings::providers::remote::{Remote, Snapshot};
+use crate::app::{
+    i18n::Locale,
+    settings::providers::remote::{Remote, Snapshot},
+};
 
 #[derive(Debug, Clone)]
 pub(in crate::app) enum Event {
@@ -78,7 +81,12 @@ impl Workspace {
         task
     }
 
-    pub fn detail(&mut self, id: String, result: Result<Box<Thread>, String>) -> Task<Event> {
+    pub fn detail(
+        &mut self,
+        id: String,
+        result: Result<Box<Thread>, String>,
+        locale: Locale,
+    ) -> Task<Event> {
         if self.workbench.thread.as_ref() != Some(&id) {
             return Task::none();
         }
@@ -99,7 +107,7 @@ impl Workspace {
             Err(error) => {
                 self.workbench
                     .notifications
-                    .show_error_message("Remote conversation", error);
+                    .show_error_message(locale.panels().remote_conversation, error);
                 Task::none()
             }
             _ => Task::none(),
@@ -144,10 +152,10 @@ impl Workspace {
                 if self.workbench.sidebar.search == *query {
                     match hits {
                         Ok(hits) => self.workbench.sidebar.remote_hits = hits.clone(),
-                        Err(error) => self
-                            .workbench
-                            .notifications
-                            .show_error_message("Remote thread search", error.clone()),
+                        Err(error) => self.workbench.notifications.show_error_message(
+                            settings.locale().panels().remote_thread_search,
+                            error.clone(),
+                        ),
                     }
                 }
                 Action::Task(Task::none())
@@ -191,7 +199,7 @@ impl Workspace {
             | Message::Retry => {
                 self.workbench
                     .notifications
-                    .show_warning_message("This action requires the local workspace");
+                    .show_warning_message(settings.locale().panels().requires_local_workspace);
                 Action::Task(Task::none())
             }
             _ => self.workbench.update(message, &self.backend, settings),

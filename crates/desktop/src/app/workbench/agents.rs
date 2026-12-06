@@ -15,7 +15,25 @@ use shadcn_iced::{
 use t3coder_core::orchestration::{Subagent, Thread};
 
 use super::{sidebar, transcript};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n::Locale,
+    style::{self, ButtonStyle, Colors},
+};
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum LoadError {
+    EnvironmentUnavailable,
+    Raw(String),
+}
+
+impl LoadError {
+    fn message(&self, locale: Locale) -> &str {
+        match self {
+            Self::EnvironmentUnavailable => locale.panels().subagent_env_unavailable,
+            Self::Raw(error) => error,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -24,7 +42,7 @@ pub(in crate::app) enum Message {
     Open(Vec<Subagent>),
     Loaded {
         request: u64,
-        result: Result<Box<Thread>, String>,
+        result: Result<Box<Thread>, LoadError>,
     },
     Transcript(transcript::Message),
 }
@@ -35,7 +53,7 @@ pub(super) struct Agents {
     path: Vec<Subagent>,
     request: u64,
     thread: Option<Box<Thread>>,
-    error: Option<String>,
+    error: Option<LoadError>,
     pub(super) transcript: transcript::Transcript,
 }
 
@@ -91,7 +109,7 @@ impl Agents {
                 let request = self.request;
                 return Task::perform(
                     async move {
-                        let result = if let Some(remote) = remote {
+                        if let Some(remote) = remote {
                             remote
                                 .request(
                                     "orchestration.getSubagentThread",
@@ -101,12 +119,17 @@ impl Agents {
                                 .and_then(|value| {
                                     serde_json::from_value(value).map_err(std::io::Error::other)
                                 })
+                                .map(Box::new)
+                                .map_err(|e| LoadError::Raw(e.to_string()))
                         } else if let Some(session) = session {
-                            session.subagent_thread(&parent, &ids).await
+                            session
+                                .subagent_thread(&parent, &ids)
+                                .await
+                                .map(Box::new)
+                                .map_err(|e| LoadError::Raw(e.to_string()))
                         } else {
-                            Err(std::io::Error::other("Environment unavailable"))
-                        };
-                        result.map(Box::new).map_err(|e| e.to_string())
+                            Err(LoadError::EnvironmentUnavailable)
+                        }
                     },
                     move |result| Message::Loaded { request, result },
                 );
@@ -138,17 +161,25 @@ impl Agents {
         Task::none()
     }
 
-    pub(super) fn view_loading<'a>(&self, cs: Colors) -> Element<'a, Message> {
+    pub(super) fn view_loading<'a>(&self, locale: Locale, cs: Colors) -> Element<'a, Message> {
         let mut body = column![].spacing(9).align_x(Center);
         if let Some(error) = &self.error {
             body = body
-                .push(text(error.clone()).size(14).color(cs.danger))
                 .push(
-                    style::control("Retry", ButtonStyle::Quiet)
+                    text(error.message(locale).to_owned())
+                        .size(14)
+                        .color(cs.danger),
+                )
+                .push(
+                    style::control(locale.common().retry, ButtonStyle::Quiet)
                         .on_press(Message::Open(self.path.clone())),
                 );
         } else {
-            body = body.push(text("Loading subagent…").size(14).color(cs.muted));
+            body = body.push(
+                text(locale.panels().subagent_loading)
+                    .size(14)
+                    .color(cs.muted),
+            );
         }
         container(body).center(Fill).into()
     }
@@ -157,8 +188,10 @@ impl Agents {
         &self,
         mut trail: Breadcrumb<'a, super::Message>,
         compact: bool,
+        locale: Locale,
         cs: Colors,
     ) -> Breadcrumb<'a, super::Message> {
+        let pt = locale.panels();
         let Some(selected) = self.path.last() else {
             return trail;
         };
@@ -199,19 +232,19 @@ impl Agents {
         .on_press(Message::Toggle);
         let element: Element<'_, Message> = if self.open {
             let mut list = menu().width(266.0).item(
-                item("Back to thread")
+                item(locale.workbench().back_to_thread)
                     .icon(lucide::CORNER_UP_LEFT)
                     .on_select(Message::Open(Vec::new())),
             );
             if count > 1 {
                 list = list.item(
-                    item("Parent subagent")
+                    item(pt.subagent_parent)
                         .icon(lucide::CHEVRON_UP)
                         .on_select(Message::Open(self.path[..count - 1].to_vec())),
                 );
             }
             list = list.item(
-                item("Refresh conversation")
+                item(pt.subagent_refresh)
                     .icon(lucide::REFRESH_CW)
                     .on_select(Message::Open(self.path.clone())),
             );

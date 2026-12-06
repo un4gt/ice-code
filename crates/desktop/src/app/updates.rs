@@ -6,6 +6,7 @@ use t3coder_core::orchestration::Workspace;
 use tokio::sync::watch;
 
 use super::{
+    i18n::Locale,
     style::{self, ButtonStyle},
     updater::{self, Channel, Download, Release},
 };
@@ -105,15 +106,16 @@ impl State {
         })
     }
 
-    pub(super) fn label(&self) -> &'static str {
+    pub(super) fn label(&self, locale: Locale) -> &'static str {
+        let t = locale.updates();
         match self.phase {
-            Phase::Checking => "Checking…",
-            Phase::Downloading(_) => "Downloading…",
-            Phase::Confirming => "Confirm restart",
-            Phase::Installing => "Restarting…",
-            _ if self.download.is_some() => "Restart to update",
-            _ if self.release.is_some() => "Download update",
-            _ => "Check for updates",
+            Phase::Checking => t.checking,
+            Phase::Downloading(_) => t.downloading,
+            Phase::Confirming => t.confirm_restart,
+            Phase::Installing => t.restarting,
+            _ if self.download.is_some() => t.restart_to_update,
+            _ if self.release.is_some() => t.download_update,
+            _ => t.check_for_updates,
         }
     }
 
@@ -128,33 +130,32 @@ impl State {
         self.error.as_deref()
     }
 
-    pub(super) fn sidebar_label(&self) -> Option<String> {
+    pub(super) fn sidebar_label(&self, locale: Locale) -> Option<String> {
         match self.phase {
             Phase::Downloading(percent) => Some(format!("{percent}%")),
-            _ if self.release.is_some() => Some(self.label().to_owned()),
+            _ if self.release.is_some() => Some(self.label(locale).to_owned()),
             _ => None,
         }
     }
 
-    pub(super) fn description(&self) -> String {
+    pub(super) fn description(&self, locale: Locale) -> String {
+        let t = locale.updates();
         if !self.enabled {
-            return "Desktop updates are unavailable for this build.".to_owned();
+            return t.unavailable_for_build.to_owned();
         }
         if let Some(error) = &self.error {
             return error.clone();
         }
         match self.phase {
-            Phase::Checking => format!("Checking the {} channel…", self.channel),
-            Phase::Downloading(percent) => format!("Downloading desktop update · {percent}%"),
-            Phase::Installing => "Preparing to restart Ice Code Desktop…".to_owned(),
+            Phase::Checking => locale.update_checking_channel(self.channel),
+            Phase::Downloading(percent) => locale.update_downloading_percent(percent),
+            Phase::Installing => t.preparing_restart.to_owned(),
             _ if let Some(download) = &self.download => {
-                format!("Version {} is ready to install.", download.version)
+                locale.update_ready_to_install(&download.version)
             }
-            _ if let Some(release) = &self.release => {
-                format!("Version {} is available.", release.version)
-            }
-            Phase::Current => format!("You’re up to date on {}.", self.channel),
-            _ => format!("Check the {} channel for a new version.", self.channel),
+            _ if let Some(release) = &self.release => locale.update_available(&release.version),
+            Phase::Current => locale.update_up_to_date(self.channel),
+            _ => locale.update_check_channel(self.channel),
         }
     }
 
@@ -262,31 +263,30 @@ impl State {
         self.phase == Phase::Confirming
     }
 
-    pub(super) fn confirmation(&self, workspace: &Workspace) -> Option<Element<'static, bool>> {
+    pub(super) fn confirmation(
+        &self,
+        workspace: &Workspace,
+        locale: Locale,
+    ) -> Option<Element<'static, bool>> {
         if !self.confirming() {
             return None;
         }
         let download = self.download.as_ref()?;
-        let mut message = format!(
-            "Restart Ice Code Desktop to install version {}?",
-            download.version
-        );
-        if workspace
+        let has_active = workspace
             .threads
             .values()
-            .any(|thread| thread.runs.iter().any(|run| run.status.is_active()))
-        {
-            message.push_str(" Running local agent tasks will be interrupted.");
-        }
+            .any(|thread| thread.runs.iter().any(|run| run.status.is_active()));
+        let t = locale.updates();
+        let message = locale.update_confirm_message(&download.version, has_active);
         Some(
             dialog(Space::new().width(Fill).height(Fill), true)
-                .title("Restart to update")
+                .title(t.restart_to_update)
                 .description(message)
                 .on_close(false)
                 .footer_buttons(|fill| {
                     [
-                        ("Cancel", ButtonStyle::Plain, false),
-                        ("Restart to update", ButtonStyle::Primary, true),
+                        (locale.common().cancel, ButtonStyle::Plain, false),
+                        (t.restart_to_update, ButtonStyle::Primary, true),
                     ]
                     .map(|(label, variant, confirmed)| {
                         let button = style::control(label, variant)

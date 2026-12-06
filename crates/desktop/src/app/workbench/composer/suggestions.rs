@@ -2,6 +2,7 @@ use super::super::ellipsized;
 use super::{Action, Composer, Context, Message, Service, model_picker};
 use crate::app::{
     backend,
+    i18n::Locale,
     style::{self, ButtonStyle, Colors},
 };
 use iced::widget::{container, row};
@@ -194,15 +195,17 @@ impl Composer {
             t.native_id.is_some() && !t.runs.last().is_some_and(|r| r.status.is_active())
         }) && self.current().files.is_empty()
             && content.text().trim() == menu.token;
+        let locale = context.map_or(Locale::En, |ctx| ctx.locale);
+        let ct = locale.composer();
         if file {
-            menu.notice = Some("Searching files…".into());
+            menu.notice = Some(ct.searching_files.into());
         } else {
             if menu.token.starts_with('/') {
-                menu.add("/model", "Switch response model for this thread");
+                menu.add("/model", ct.cmd_model_desc);
                 if menu.at_start {
                     if context.is_some_and(|ctx| ctx.side_chat) {
-                        menu.add("/side", "Ask a side question in a new side chat");
-                        menu.add("/btw", "Same as /side");
+                        menu.add("/side", ct.cmd_side_desc);
+                        menu.add("/btw", ct.cmd_btw_desc);
                     }
                     if context.and_then(|ctx| ctx.thread).is_some_and(|t| {
                         t.runs
@@ -210,14 +213,11 @@ impl Composer {
                             .is_some_and(|r| r.approvals.is_empty() && r.questions.is_empty())
                     }) {
                         menu.fresh_session = true;
-                        menu.add(
-                            "/clear",
-                            "Start a fresh session; earlier messages stay visible",
-                        );
+                        menu.add("/clear", ct.cmd_clear_desc);
                     }
                 }
             }
-            menu.notice = Some("Loading provider commands and skills…".into());
+            menu.notice = Some(ct.loading_commands_and_skills.into());
         }
         self.suggestions = Some(menu);
         Action::Task(Task::perform(
@@ -272,23 +272,30 @@ impl Composer {
             Event::Inventory(request, result) if menu.request == request => match result {
                 Ok(inventory) => {
                     menu.notice = None;
-                    menu.extend(inventory, context.is_some_and(|ctx| ctx.slash_skills));
+                    let locale = context.as_ref().map_or(Locale::En, |ctx| ctx.locale);
+                    menu.extend(
+                        inventory,
+                        context.is_some_and(|ctx| ctx.slash_skills),
+                        locale,
+                    );
                 }
                 Err(error) => menu.notice = Some(error),
             },
             Event::Load(request) if menu.request == request && !menu.token.starts_with('@') => {
+                let locale = context.as_ref().map_or(Locale::En, |ctx| ctx.locale);
+                let ct = locale.composer();
                 let Some(ctx) = context else {
-                    menu.notice = Some("Workspace unavailable".into());
+                    menu.notice = Some(ct.workspace_unavailable.into());
                     return Action::None;
                 };
                 let Some(cwd) = ctx.directory.map(ToOwned::to_owned) else {
-                    menu.notice = Some("Workspace unavailable".into());
+                    menu.notice = Some(ct.workspace_unavailable.into());
                     return Action::None;
                 };
                 let instance = self.provider_instance(&ctx);
                 let Some(instance) = instance else {
                     if let Some(menu) = &mut self.suggestions {
-                        menu.notice = Some("Provider unavailable".into());
+                        menu.notice = Some(ct.provider_unavailable.into());
                     }
                     return Action::None;
                 };
@@ -298,15 +305,17 @@ impl Composer {
                 }));
             }
             Event::Load(request) if menu.request == request => {
+                let locale = context.as_ref().map_or(Locale::En, |ctx| ctx.locale);
+                let ct = locale.composer();
                 let Some((ctx, target)) = context.zip(self.active.as_ref()) else {
-                    menu.notice = Some("Workspace unavailable".into());
+                    menu.notice = Some(ct.workspace_unavailable.into());
                     return Action::None;
                 };
                 let query = menu.token[1..].to_owned();
                 let task = match ctx.service {
                     Service::Local(_) => {
                         let Some(root) = ctx.directory.map(ToOwned::to_owned) else {
-                            menu.notice = Some("Workspace unavailable".into());
+                            menu.notice = Some(ct.workspace_unavailable.into());
                             return Action::None;
                         };
                         Task::future(backend::blocking(move || {
@@ -423,10 +432,11 @@ impl Composer {
     }
 }
 
-fn skill_source(skill: &Skill) -> (&'static str, shadcn_iced::Icon) {
+fn skill_source(skill: &Skill, locale: Locale) -> (&'static str, shadcn_iced::Icon) {
+    let ct = locale.composer();
     let path = skill.path.replace('\\', "/");
     if path.contains("/.codex/plugins/") || path.contains("/.agents/plugins/") {
-        return ("App", lucide::BLOCKS);
+        return (ct.skill_source_app, lucide::BLOCKS);
     }
     match skill
         .scope
@@ -436,11 +446,11 @@ fn skill_source(skill: &Skill) -> (&'static str, shadcn_iced::Icon) {
         .to_ascii_lowercase()
         .as_str()
     {
-        "repo" | "repository" => ("Repo", lucide::FOLDER),
-        "workspace" | "project" | "local" => ("Project", lucide::FOLDER),
-        "user" | "personal" => ("Personal", lucide::USER_ROUND),
-        "system" => ("System", lucide::SETTINGS),
-        _ => ("Provider", lucide::PACKAGE),
+        "repo" | "repository" => (ct.skill_source_repo, lucide::FOLDER),
+        "workspace" | "project" | "local" => (ct.skill_source_project, lucide::FOLDER),
+        "user" | "personal" => (ct.skill_source_personal, lucide::USER_ROUND),
+        "system" => (ct.skill_source_system, lucide::SETTINGS),
+        _ => (ct.skill_source_provider, lucide::PACKAGE),
     }
 }
 
@@ -528,7 +538,8 @@ impl Menu {
         self.choices.insert(at, choice);
     }
 
-    fn extend(&mut self, mut inventory: Inventory, slash_skills: bool) {
+    fn extend(&mut self, mut inventory: Inventory, slash_skills: bool, locale: Locale) {
+        let ct = locale.composer();
         inventory
             .skills
             .retain(|s| s.enabled && s.user_invocable != Some(false));
@@ -549,7 +560,7 @@ impl Menu {
                     cmd.description
                         .as_deref()
                         .or_else(|| cmd.input.as_ref().map(|i| i.hint.as_str()))
-                        .unwrap_or("Run provider command"),
+                        .unwrap_or(ct.run_provider_command),
                 );
             }
         }
@@ -570,13 +581,14 @@ impl Menu {
                         .short_description
                         .as_deref()
                         .or(skill.description.as_deref())
-                        .unwrap_or("Run provider skill"),
+                        .unwrap_or(ct.run_provider_skill),
                     Some(&skill),
                 );
             }
         }
     }
-    pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+    pub(super) fn view(&self, locale: Locale, cs: Colors) -> Element<'_, Message> {
+        let ct = locale.composer();
         let mut list = column![].spacing(2);
         if self.choices.is_empty() || self.notice.is_some() {
             list = list.push(
@@ -584,11 +596,11 @@ impl Menu {
                     self.notice
                         .as_deref()
                         .unwrap_or(if self.token.starts_with('@') {
-                            "No matching files"
+                            ct.no_matching_files
                         } else if self.token.starts_with('/') {
-                            "No matching command"
+                            ct.no_matching_command
                         } else {
-                            "No skills found. Try / to browse provider commands."
+                            ct.no_skills_found
                         }),
                 )
                 .size(12),
@@ -617,11 +629,11 @@ impl Menu {
             .spacing(8)
             .align_y(iced::Center);
             if let Some(skill) = &choice.skill {
-                let (source, icon) = skill_source(skill);
+                let (source, icon) = skill_source(skill, locale);
                 let source = if self.token.starts_with('/') {
                     source.into()
                 } else {
-                    format!("{source} Skill")
+                    locale.skill_badge(source)
                 };
                 label = label.push(
                     container(
@@ -696,7 +708,7 @@ mod tests {
             let skill: Skill = serde_json::from_value(
                 serde_json::json!({"enabled":true,"name":"demo","path":path,"scope":scope}),
             )?;
-            assert_eq!(skill_source(&skill).0, expected);
+            assert_eq!(skill_source(&skill, Locale::En).0, expected);
         }
         Ok(())
     }
@@ -734,7 +746,7 @@ mod tests {
                 assert!(expected.is_empty(), "{input}");
                 continue;
             };
-            menu.extend(inventory.clone(), enabled);
+            menu.extend(inventory.clone(), enabled, Locale::En);
             assert_eq!(
                 menu.choices
                     .iter()

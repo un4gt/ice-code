@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use super::Context;
 use crate::app::{
-    backend, scrolling,
+    backend,
+    i18n::Locale,
+    scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -227,10 +229,12 @@ impl Panel {
     pub(super) fn view<'a>(
         &'a self,
         thread: Option<&'a Thread>,
+        locale: Locale,
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
+        let ct = locale.composer();
         let pending = match pending(thread)? {
-            Request::Secret(request) => return Some(self.secret_card(request, cs)),
+            Request::Secret(request) => return Some(self.secret_card(request, locale, cs)),
             Request::Question(request) => request,
         };
         let mut body = column![].spacing(8);
@@ -246,7 +250,12 @@ impl Panel {
                 || !value.trim().is_empty()
                 || multiple && !selected.is_empty();
             let mut content = column![
-                text(question["header"].as_str().unwrap_or("Question")).size(13),
+                text(
+                    question["header"]
+                        .as_str()
+                        .unwrap_or(ct.question_header_fallback)
+                )
+                .size(13),
                 text(question["question"].as_str().unwrap_or_default()).size(13)
             ]
             .spacing(4);
@@ -295,7 +304,7 @@ impl Panel {
                 let request = pending.id;
                 let question_id = id.to_owned();
                 content = content.push(
-                    text_input("Answer", value)
+                    text_input(ct.answer_placeholder, value)
                         .secure(question["isSecret"] == true)
                         .on_input(move |answer| Message::Edit {
                             request,
@@ -313,7 +322,7 @@ impl Panel {
                 .map(|error| text(error).size(12).color(cs.danger)),
             row![
                 Space::new().width(Fill),
-                style::control("Submit answers", ButtonStyle::Primary)
+                style::control(ct.submit_answers, ButtonStyle::Primary)
                     .size(Size::Sm)
                     .on_press_maybe((valid && !self.sending).then_some(Message::Send(pending.id)))
             ],
@@ -327,7 +336,13 @@ impl Panel {
         )
     }
 
-    fn secret_card<'a>(&'a self, request: &'a SecretRequest, cs: Colors) -> Element<'a, Message> {
+    fn secret_card<'a>(
+        &'a self,
+        request: &'a SecretRequest,
+        locale: Locale,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let ct = locale.composer();
         let id = request.id;
         let mut valid = true;
         let mut fields = column![
@@ -337,7 +352,7 @@ impl Panel {
         .spacing(6);
         if request.url.is_some() {
             fields = fields.push(
-                style::control("Open setup page", ButtonStyle::Plain)
+                style::control(ct.open_setup_page, ButtonStyle::Plain)
                     .size(Size::Sm)
                     .on_press(Message::OpenUrl(id)),
             );
@@ -366,7 +381,11 @@ impl Panel {
             valid &= !value.trim().is_empty();
             let name = name.to_owned();
             let input = text_input(
-                placeholder.unwrap_or(if secret { "Secret" } else { "Value" }),
+                placeholder.unwrap_or(if secret {
+                    ct.secret_placeholder
+                } else {
+                    ct.value_placeholder
+                }),
                 value,
             )
             .secure(secret);
@@ -387,10 +406,10 @@ impl Panel {
                 .map(|error| text(error).size(12).color(cs.danger)),
             row![
                 Space::new().width(Fill),
-                style::control("Decline", ButtonStyle::Plain)
+                style::control(ct.decline, ButtonStyle::Plain)
                     .size(Size::Sm)
                     .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
-                style::control("Save secret", ButtonStyle::Primary)
+                style::control(ct.save_secret, ButtonStyle::Primary)
                     .size(Size::Sm)
                     .on_press_maybe((valid && !self.sending).then_some(Message::Send(id))),
             ]

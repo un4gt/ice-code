@@ -52,16 +52,16 @@ fn usage_filters_intersect_and_allow_empty_selections() {
     let _ = usage.update(Message::Environment(Some(local)), None);
     assert_eq!(usage.filter, Some(Filter::Environments));
     assert_eq!(
-        controls::environment_label(&usage.environments, &usage.available),
+        controls::environment_label(&usage.environments, &usage.available, Locale::En),
         "Local"
     );
 
     let _ = usage.update(Message::OpenFilter(Filter::Providers), None);
     let _ = usage.update(Message::Provider(None), None);
-    assert_eq!(usage.provider_label(), "No providers");
+    assert_eq!(usage.provider_label(Locale::En), "No providers");
     let _ = usage.update(Message::Provider(Some(Provider::OpenCode)), None);
     assert_eq!(usage.filter, Some(Filter::Providers));
-    assert_eq!(usage.provider_label(), "OpenCode");
+    assert_eq!(usage.provider_label(Locale::En), "OpenCode");
 
     let mut cache = ReportCache::default();
     assert!(report(&mut cache, &usage).all.models.is_empty());
@@ -79,10 +79,10 @@ fn usage_filters_intersect_and_allow_empty_selections() {
     let _ = usage.update(Message::Environment(None), None);
     let _ = usage.update(Message::Provider(None), None);
     assert_eq!(
-        controls::environment_label(&usage.environments, &usage.available),
+        controls::environment_label(&usage.environments, &usage.available, Locale::En),
         "All environments"
     );
-    assert_eq!(usage.provider_label(), "All providers");
+    assert_eq!(usage.provider_label(Locale::En), "All providers");
     let all = report(&mut cache, &usage).all;
     assert_eq!(all.total.processed(), 22);
     assert_eq!(all.total.sessions, 2);

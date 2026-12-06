@@ -43,7 +43,7 @@ impl Operation for Geometry {
     }
 
     fn text(&mut self, _: Option<&Id>, bounds: Rectangle, label: &str) {
-        if label == Page::ScheduledTasks.name() {
+        if label == Page::ScheduledTasks.name(Locale::En) {
             self.scheduled_y = Some(bounds.center_y());
         }
     }
@@ -73,7 +73,7 @@ async fn settings_sidebar_separates_row_hover_from_scrollbar()
     for appearance in [Appearance::Light, Appearance::Graphite] {
         let colors = appearance.colors();
         let theme = appearance.theme();
-        let mut view = sidebar(Page::General, "", colors);
+        let mut view = sidebar(Page::General, "", colors, Locale::En);
         let mut tree = Tree::new(view.as_widget());
         let widget = view.as_widget_mut();
         let node = widget.layout(&mut tree, &renderer, &Limits::new(size, size));
@@ -213,7 +213,12 @@ async fn settings_sidebar_separates_row_hover_from_scrollbar()
         }
         assert!(geometry(widget, &mut tree, &renderer).offset > measured.offset);
 
-        let mut filtered = sidebar(Page::General, Page::ScheduledTasks.name(), colors);
+        let mut filtered = sidebar(
+            Page::General,
+            Page::ScheduledTasks.name(Locale::En),
+            colors,
+            Locale::En,
+        );
         tree.diff(filtered.as_widget());
         let widget = filtered.as_widget_mut();
         let node = widget.layout(&mut tree, &renderer, &Limits::new(size, size));
@@ -223,4 +228,43 @@ async fn settings_sidebar_separates_row_hover_from_scrollbar()
         assert_eq!(filtered.content.width, filtered.viewport.width);
     }
     Ok(())
+}
+
+#[test]
+fn bilingual_settings_search_matches_chinese_and_english_with_stable_keys() {
+    for query in ["语言", "中文", "Display language", "english"] {
+        let hits: Vec<_> = search(query, Locale::ZhCn).collect();
+        assert!(
+            hits.iter().any(|hit| {
+                hit.page == Page::General
+                    && hit.key == "Display language"
+                    && hit.title == "界面语言"
+            }),
+            "missing language hit for query {query:?}"
+        );
+    }
+    for query in ["中文", "语言", "language"] {
+        let hits: Vec<_> = search(query, Locale::En).collect();
+        assert!(
+            hits.iter().any(|hit| {
+                hit.page == Page::General
+                    && hit.key == "Display language"
+                    && hit.title == "Display language"
+            }),
+            "missing English-mode language hit for query {query:?}"
+        );
+    }
+    for query in ["通知", "notification"] {
+        let hits: Vec<_> = search(query, Locale::ZhCn).collect();
+        assert!(
+            hits.iter()
+                .any(|hit| { hit.page == Page::General && hit.key == "Thread notifications" }),
+            "missing Thread notifications hit for query {query:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|hit| { hit.page == Page::General && hit.key == "In-app notifications" }),
+            "missing In-app notifications hit for query {query:?}"
+        );
+    }
 }

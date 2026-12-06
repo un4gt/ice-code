@@ -15,6 +15,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use super::{DraftRow, Message, View, short};
 use crate::app::{
     brand,
+    i18n::Locale,
     style::{self, Colors},
 };
 
@@ -34,12 +35,14 @@ pub(super) fn view<'a>(
     shortcut: Option<String>,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let locale = context.locale;
+    let wt = locale.workbench();
     let thread = entry.thread;
     let project = entry.project;
     let active = thread.runs.last().filter(|run| run.status.is_active());
     let regenerating = context.regenerating.contains(&thread.id);
     let hint = match active {
-        _ if regenerating => "Regenerating title…".into(),
+        _ if regenerating => wt.regenerating_title.into(),
         Some(run) => {
             let started = run
                 .started_at
@@ -47,10 +50,10 @@ pub(super) fn view<'a>(
                 .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
                 .or_else(|| OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok())
                 .unwrap_or(now);
-            let duration = elapsed((now - started).whole_seconds(), true);
-            format!("Working {duration}")
+            let duration = locale.relative_elapsed((now - started).whole_seconds(), true);
+            locale.working_elapsed(&duration)
         }
-        None => elapsed((now - thread.activity_at(now)).whole_seconds(), false),
+        None => locale.relative_elapsed((now - thread.activity_at(now)).whole_seconds(), false),
     };
     let directory = project
         .root
@@ -77,7 +80,7 @@ pub(super) fn view<'a>(
     .spacing(5);
     let environment = context
         .environment
-        .map_or("Local", |identity| identity.name.as_str());
+        .map_or(wt.local, |identity| identity.name.as_str());
     let provider = active.map_or(&thread.model, |run| &run.model);
     let footer = row![
         lucide::MONITOR.sized(12).color(cs.muted),
@@ -123,8 +126,10 @@ pub(super) fn draft<'a>(
     project: &Project,
     menu_open: bool,
     shortcut: Option<String>,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let wt = locale.workbench();
     let header = row![
         lucide::SQUARE_PEN.sized(12).color(cs.muted),
         style::project_icon(&project.title),
@@ -137,7 +142,7 @@ pub(super) fn draft<'a>(
         column![
             header,
             title(&draft.preview, cs.text),
-            text("Unsent draft").size(11).color(cs.muted),
+            text(wt.unsent_draft).size(11).color(cs.muted),
         ]
         .spacing(4)
         .width(Fill),
@@ -219,16 +224,4 @@ fn provider_icon(instance_id: &str, cs: Colors) -> Element<'static, Message> {
         _ => None,
     };
     brand::provider_icon(driver, cs.muted, 13)
-}
-
-fn elapsed(seconds: i64, working: bool) -> String {
-    let seconds = seconds.max(0);
-    match seconds {
-        0..=59 if working => format!("{seconds}s"),
-        0..=59 => "Now".into(),
-        60..=3599 => format!("{}m", seconds / 60),
-        3600..=86399 => format!("{}h", seconds / 3600),
-        _ if working => format!("{}h", seconds / 3600),
-        _ => format!("{}d", seconds / 86400),
-    }
 }

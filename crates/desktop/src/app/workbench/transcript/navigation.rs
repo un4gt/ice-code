@@ -15,6 +15,7 @@ use t3coder_core::orchestration::Thread;
 
 use super::Message;
 use crate::app::{
+    i18n::Locale,
     scrolling,
     style::{self, Colors},
 };
@@ -25,7 +26,7 @@ const NORMAL_WIDTH: f32 = 5.0;
 const HOVERED_WIDTH: f32 = 20.0;
 const GROW: Duration = Duration::from_millis(150);
 
-pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
+pub(super) fn rail(thread: &Thread, locale: Locale, cs: Colors) -> Element<'_, Message> {
     let total = thread.runs.len();
     let rows = column(thread.runs.iter().enumerate().map(|(index, run)| {
         let age = index as f32 / total.saturating_sub(1).max(1) as f32;
@@ -54,7 +55,7 @@ pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
             run.prompt.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         let title = if summary.is_empty() {
-            "User message".into()
+            locale.transcript().user_message.into()
         } else {
             super::super::sidebar::short(&summary, 74)
         };

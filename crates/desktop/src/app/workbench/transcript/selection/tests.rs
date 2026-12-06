@@ -33,6 +33,7 @@ async fn copy_drag_across_wrapped_markdown_and_code_in_both_directions()
         let md = super::super::prose::view(
             content.items(),
             uuid::Uuid::nil(),
+            crate::app::i18n::Locale::En,
             Appearance::Light.colors(),
             Default::default(),
             &wraps,

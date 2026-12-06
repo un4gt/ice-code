@@ -19,6 +19,7 @@ use super::super::gallery;
 use super::{Disclosure, ForkButton, Message, navigation};
 mod activity;
 use crate::app::{
+    i18n::Locale,
     settings::{Preferences, TimeFormat},
     style::{self, ButtonStyle, Colors},
 };
@@ -33,6 +34,7 @@ pub(super) struct UserMessage<'a> {
 
 pub(super) struct Cards<'a> {
     pub(super) selection: &'a super::selection::Document,
+    pub(super) locale: Locale,
     pub(super) preferences: Preferences,
     pub(super) width: f32,
     pub(super) colors: Colors,
@@ -65,8 +67,12 @@ impl Cards<'_> {
         content
             .push(prompt)
             .push(
-                container(activity::animated("Starting…".into(), size, self.colors))
-                    .padding([3, 4]),
+                container(activity::animated(
+                    self.locale.transcript().starting.into(),
+                    size,
+                    self.colors,
+                ))
+                .padding([3, 4]),
             )
             .into()
     }
@@ -78,6 +84,7 @@ impl Cards<'_> {
         formatted: Option<Element<'a, Message>>,
         session: Option<&Session>,
     ) -> Element<'a, Message> {
+        let tt = self.locale.transcript();
         let preferences = self.preferences;
         let width = self.width;
         let cs = self.colors;
@@ -88,13 +95,13 @@ impl Cards<'_> {
             let label_size = (size * 0.85).max(8.0);
             let marker = row![
                 lucide::REDO_2.sized(label_size).color(cs.muted),
-                text("Steer").size(label_size).color(cs.muted),
+                text(tt.steer).size(label_size).color(cs.muted),
             ]
             .spacing(4)
             .align_y(Center);
             card = card.push(tooltip(
                 container(marker).padding([0, 4]),
-                "Steered the active turn",
+                tt.steered_active_turn,
             ));
         }
         if !message.attachments.is_empty() {
@@ -136,7 +143,7 @@ impl Cards<'_> {
                         }),
                     ));
                 } else {
-                    files = files.push(attachment_card(file, session, max_width));
+                    files = files.push(attachment_card(file, session, max_width, self.locale));
                 }
             }
             card = card.push(container(files).align_right(Fill));
@@ -165,7 +172,7 @@ impl Cards<'_> {
             meta = meta.push(time_label(message.time, preferences.time_format, cs));
         }
         if !message.text.is_empty() {
-            meta = meta.push(copy(message.text, "Copy message"));
+            meta = meta.push(copy(message.text, tt.copy_message));
         }
         if !message.text.is_empty() || show_time {
             card = card.push(meta);
@@ -189,14 +196,14 @@ impl Cards<'_> {
         let key = Disclosure::Work(run.id, group);
         let opened = expanded.contains(&key);
         let label: Element<'_, Message> = if let Some(item) = live {
-            activity::animated(activity::current(item), font_size, cs)
+            activity::animated(activity::current(item, self.locale), font_size, cs)
         } else if items.is_empty() && run.status.is_active() {
-            activity::animated(duration(run), font_size, cs)
+            activity::animated(duration(run, self.locale), font_size, cs)
         } else {
             let title = if items.is_empty() {
-                duration(run)
+                duration(run, self.locale)
             } else {
-                activity::summary(&items)
+                activity::summary(&items, self.locale)
             };
             text(title).size(font_size).color(cs.muted).into()
         };
@@ -240,6 +247,7 @@ fn attachment_card<'a>(
     file: &Attachment,
     session: Option<&Session>,
     width: f32,
+    locale: Locale,
 ) -> Element<'a, Message> {
     attachment(super::super::sidebar::short(&file.name, 38))
         .icon(if file.kind == AttachmentKind::Image {
@@ -251,7 +259,7 @@ fn attachment_card<'a>(
         .width(width.min(257.0))
         .action(style::icon_button(
             lucide::FOLDER_OPEN,
-            "Show in folder",
+            locale.transcript().show_in_folder,
             ButtonStyle::Quiet,
             session.map(|_| Message::RevealAttachment(file.clone())),
         ))
@@ -273,16 +281,14 @@ pub(super) fn changed_files<'a>(
     files: &'a [TurnFile],
     expanded: &HashSet<Disclosure>,
     chat_size: f32,
+    locale: Locale,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let tt = locale.transcript();
     let size = (chat_size * 0.94).clamp(8.0, 22.0);
     let gap = (size * 0.44).max(4.0);
     let (added, removed) = totals(files);
-    let title = match files.len() {
-        0 => "Changed files".into(),
-        1 => "1 changed file".into(),
-        n => format!("{n} changed files"),
-    };
+    let title = locale.changed_files_count(files.len());
     let mut body = column![
         row![
             text(title)
@@ -292,7 +298,7 @@ pub(super) fn changed_files<'a>(
             Space::new().width(Fill),
             style::control_with(
                 row![
-                    text("Open diff").size(size),
+                    text(tt.open_diff).size(size),
                     lucide::ARROW_UP_RIGHT.sized(size + 1.0)
                 ]
                 .align_y(Center)
@@ -436,8 +442,10 @@ pub(super) fn turn_footer<'a>(
     thread: &str,
     fork: ForkButton,
     time_format: TimeFormat,
+    locale: Locale,
     cs: Colors,
 ) -> Option<Element<'a, Message>> {
+    let tt = locale.transcript();
     if run.status.is_active() {
         return None;
     }
@@ -458,7 +466,7 @@ pub(super) fn turn_footer<'a>(
     let copy = has_reply.then(|| {
         style::icon_button(
             lucide::COPY,
-            "Copy turn",
+            tt.copy_turn,
             ButtonStyle::Quiet,
             Some(Message::CopyTurn(run.id)),
         )
@@ -470,9 +478,9 @@ pub(super) fn turn_footer<'a>(
             style::icon_button(
                 lucide::GIT_FORK,
                 if fork == ForkButton::Pending {
-                    "Forking…"
+                    tt.forking
                 } else {
-                    "Fork from this response"
+                    tt.fork_from_response
                 },
                 ButtonStyle::Quiet,
                 (fork == ForkButton::Ready).then(|| Message::Fork {
@@ -502,12 +510,13 @@ fn copy<'a>(value: &str, label: &'a str) -> Element<'a, Message> {
     )
 }
 
-fn duration(run: &Run) -> String {
+fn duration(run: &Run, locale: Locale) -> String {
+    let tt = locale.transcript();
     match run.status {
-        RunStatus::Starting => "Starting…".into(),
-        RunStatus::Running => "Working…".into(),
-        RunStatus::Interrupted => "Stopped".into(),
-        RunStatus::Failed => "Failed".into(),
+        RunStatus::Starting => tt.starting.into(),
+        RunStatus::Running => tt.working.into(),
+        RunStatus::Interrupted => tt.stopped.into(),
+        RunStatus::Failed => tt.failed.into(),
         RunStatus::Completed => {
             let elapsed = OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok().zip(
                 run.completed_at
@@ -515,14 +524,10 @@ fn duration(run: &Run) -> String {
                     .and_then(|end| OffsetDateTime::parse(end, &Rfc3339).ok()),
             );
             let Some((start, end)) = elapsed else {
-                return "Completed".into();
+                return tt.completed.into();
             };
             let seconds = (end - start).whole_seconds().max(1);
-            if seconds < 60 {
-                format!("Worked for {seconds}s")
-            } else {
-                format!("Worked for {}m {}s", seconds / 60, seconds % 60)
-            }
+            locale.worked_for(seconds)
         }
     }
 }

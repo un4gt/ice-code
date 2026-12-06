@@ -11,7 +11,7 @@ use t3coder_core::{
     },
 };
 
-use crate::app::style::Colors;
+use crate::app::{i18n::Locale, style::Colors};
 
 mod permissions;
 mod view;
@@ -257,16 +257,21 @@ impl Selection {
         Some((model.selection(), self.options_for(model, context)))
     }
 
-    pub(super) fn permission_error(&self, context: Context<'_>) -> Option<&'static str> {
+    pub(super) fn permission_error(
+        &self,
+        context: Context<'_>,
+        locale: Locale,
+    ) -> Option<&'static str> {
         let model = self.model(context)?;
         let driver = model.catalog.driver;
+        let ct = locale.composer();
         (!driver
             .permissions()
             .contains(&self.permission_mode(model, context)))
         .then_some(if driver == ProviderDriver::Pi {
-            "Pi requires selecting Full access in the model picker."
+            ct.pi_requires_full_access
         } else {
-            "Choose a permission mode supported by this provider."
+            ct.choose_supported_permission
         })
     }
 
@@ -368,6 +373,7 @@ impl ModelPicker {
         &self,
         selection: &Selection,
         context: Option<Context<'_>>,
+        locale: Locale,
         cs: Colors,
     ) -> Element<'static, Message> {
         let model = context.and_then(|context| Some((selection.model(context)?, context)));
@@ -381,6 +387,7 @@ impl ModelPicker {
                 permissions::Placement::Composer,
                 mode,
                 driver.permissions(),
+                locale,
                 cs,
             )
             .map(Message::Permissions)
@@ -596,7 +603,7 @@ mod tests {
         let colors = Appearance::Light.colors();
         for (label, id) in [("Fast", "priority"), ("Standard", "default")] {
             let (labels, _) = ui.prepare(
-                picker.view(&selection, Some(context), size, 13.0, colors),
+                picker.view(&selection, Some(context), size, 13.0, Locale::En, colors),
                 None,
             );
             let point = labels.at(label).ok_or("missing speed button")?;
@@ -605,7 +612,7 @@ mod tests {
                 mouse::Event::ButtonReleased(mouse::Button::Left),
             ] {
                 let (_, messages) = ui.prepare(
-                    picker.view(&selection, Some(context), size, 13.0, colors),
+                    picker.view(&selection, Some(context), size, 13.0, Locale::En, colors),
                     Some((Event::Mouse(event), point)),
                 );
                 for message in messages {

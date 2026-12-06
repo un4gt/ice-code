@@ -161,6 +161,7 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
                     pending: None,
                 },
                 None,
+                Locale::En,
                 Appearance::Light.colors(),
                 Default::default(),
                 transcript::MessageColumn {
@@ -253,6 +254,7 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
                         pending: None,
                     },
                     None,
+                    Locale::En,
                     Appearance::Light.colors(),
                     prefs,
                     transcript::MessageColumn {
@@ -357,6 +359,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
                 pending: None,
             },
             Some(&session),
+            Locale::En,
             Appearance::Light.colors(),
             Default::default(),
             transcript::MessageColumn {
@@ -1290,6 +1293,14 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
     };
     let _ = settings.update(SettingsMessage::Page(Page::General));
     let general = wide(&mut ui, &settings, None).0;
+    let first_row = general
+        .containers
+        .get(&Id::from("settings-row/Display language"))
+        .ok_or("missing display language setting")?;
+    let notifications_row = general
+        .containers
+        .get(&Id::from("settings-row/Thread notifications"))
+        .ok_or("missing thread notifications setting")?;
     let last_row = general
         .containers
         .get(&Id::from("settings-row/Delete confirmation"))
@@ -1299,8 +1310,13 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
         .get(&Id::new("settings-dialog"))
         .ok_or("missing settings dialog")?;
     assert!(
-        last_row.y + last_row.height <= dialog.y + dialog.height,
-        "{last_row:?}, {dialog:?}"
+        first_row.y >= dialog.y && first_row.y + first_row.height <= dialog.y + dialog.height,
+        "{first_row:?}, {dialog:?}"
+    );
+    assert!(
+        last_row.y + last_row.height - (notifications_row.y - first_row.y)
+            <= dialog.y + dialog.height,
+        "{first_row:?}, {notifications_row:?}, {last_row:?}, {dialog:?}"
     );
     let _ = settings.update(SettingsMessage::Page(Page::Providers));
 
@@ -1540,6 +1556,7 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
                 pending: None,
             },
             None,
+            Locale::En,
             Appearance::Light.colors(),
             Default::default(),
             transcript::MessageColumn {
@@ -1711,6 +1728,7 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
                 pending: None,
             },
             None,
+            Locale::En,
             Appearance::Light.colors(),
             Default::default(),
             transcript::MessageColumn { left: 0.0, width },
@@ -2125,7 +2143,7 @@ async fn draft_menu_and_settings_keep_their_layout_when_resized()
     assert!(
         workbench
             .composer
-            .draft_rows(&workbench.terminal)
+            .draft_rows(&workbench.terminal, Locale::En)
             .is_empty()
     );
     workbench.composer.select(None, None);
@@ -2433,5 +2451,96 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
     let saved = Settings::load_for_test(directory.path());
     assert_eq!(saved.preferences.typography.chat_size(), 8.0);
     assert_eq!(saved.preferences.typography.input_size(), 8.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_display_language_updates_settings_workbench_and_command_palette_live()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::{
+        i18n::Language,
+        settings::{Message as SettingsMessage, Page},
+    };
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.show(None);
+    let _ = settings.update(SettingsMessage::Page(Page::General));
+    let backend = Backend::default();
+    let mut workbench = Workbench::default();
+    let mut ui = Interface::new(Size::new(1100.0, 740.0)).await?;
+
+    let en_settings = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(en_settings.at("Display language").is_some());
+    assert!(en_settings.at("Notifications").is_some());
+    assert!(
+        en_settings
+            .containers
+            .contains_key(&Id::from("settings-row/Display language"))
+    );
+
+    let _ = settings.update(SettingsMessage::DisplayLanguage(Language::ZhCn));
+    let zh_settings = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(zh_settings.at("界面语言").is_some());
+    assert!(zh_settings.at("通知").is_some());
+    assert!(zh_settings.at("Display language").is_none());
+    assert!(
+        zh_settings
+            .containers
+            .contains_key(&Id::from("settings-row/Display language"))
+    );
+
+    let _ = settings.update(SettingsMessage::Close);
+    let zh_empty = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(zh_empty.at("打开工作区").is_some());
+    assert!(zh_empty.at("添加项目").is_some());
+
+    let _ = workbench.update(
+        Message::Search(search::Event::Palette),
+        &backend,
+        &mut settings,
+    );
+    let _ = workbench.update(
+        Message::Search(search::Event::Query("Settings".into())),
+        &backend,
+        &mut settings,
+    );
+    let zh_palette = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(zh_palette.at("设置").is_some());
+    let _ = workbench.update(
+        Message::Search(search::Event::Close),
+        &backend,
+        &mut settings,
+    );
+
+    let _ = settings.update(SettingsMessage::DisplayLanguage(Language::En));
+    let en_empty = ui
+        .prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(en_empty.at("Open a workspace").is_some());
+    assert!(en_empty.at("Add project").is_some());
     Ok(())
 }

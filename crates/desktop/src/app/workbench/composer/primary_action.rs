@@ -6,7 +6,10 @@ use shadcn_iced::{icon::lucide, primitive::Pressable, spinner::spinner, tokens, 
 use t3coder_core::orchestration::Run;
 
 use super::{Composer, Message, model_picker};
-use crate::app::settings::{FollowUpBehavior, Preferences};
+use crate::app::{
+    i18n::Locale,
+    settings::{FollowUpBehavior, Preferences},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::workbench) enum PrimaryAction {
@@ -85,7 +88,9 @@ impl Composer {
         picker: Option<model_picker::Context<'_>>,
         permissions_ok: bool,
         preferences: Preferences,
+        locale: Locale,
     ) -> Element<'static, Message> {
+        let ct = locale.composer();
         let draft = self.current();
         let prompt = draft.text.text();
         let has_content = !draft.files.is_empty() || !prompt.trim().is_empty();
@@ -93,9 +98,9 @@ impl Composer {
             active.is_some_and(|run| draft.stopping == Some(run.id) || run.stop_requested);
         let stop_button = || {
             let label = if stopping {
-                "Stopping…"
+                ct.stopping
             } else {
-                "Stop generation"
+                ct.stop_generation
             };
             container(
                 PrimaryAction::Stop.button(label.into(), (!stopping).then_some(Message::Stop)),
@@ -113,9 +118,9 @@ impl Composer {
             && draft.pending.is_none();
         let shortcut = preferences.send_shortcut;
         let (kind, label) = if draft.pending.is_some() {
-            (PrimaryAction::Send, "Starting…".into())
+            (PrimaryAction::Send, ct.starting.into())
         } else if draft.sending {
-            (PrimaryAction::Sending, "Submitting message".into())
+            (PrimaryAction::Sending, ct.submitting_message.into())
         } else if let Some(run) = active {
             let model = picker.and_then(|p| draft.selection.request(p));
             let can_steer = draft.can_steer(
@@ -127,13 +132,9 @@ impl Composer {
             let behavior = preferences.follow_up_behavior;
             let key = shortcut.alternate_key(&prompt);
             let label = match (can_steer, behavior) {
-                (false, _) => "Queue message".into(),
-                (true, FollowUpBehavior::Steer) => {
-                    format!("Click to steer, Ctrl-click or {key} to queue")
-                }
-                (true, FollowUpBehavior::Queue) => {
-                    format!("Click to queue, Ctrl-click or {key} to steer")
-                }
+                (false, _) => ct.queue_message.into(),
+                (true, FollowUpBehavior::Steer) => locale.steer_or_queue_hint(key),
+                (true, FollowUpBehavior::Queue) => locale.queue_or_steer_hint(key),
             };
             let kind = match behavior.resolve(can_steer, self.command_modifier) {
                 FollowUpBehavior::Steer => PrimaryAction::Steer,
@@ -143,7 +144,7 @@ impl Composer {
         } else {
             (
                 PrimaryAction::Send,
-                format!("Send ({})", shortcut.key(&prompt)),
+                locale.send_with_shortcut(shortcut.key(&prompt)),
             )
         };
         let send = if active.is_some() && self.command_modifier {

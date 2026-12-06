@@ -18,7 +18,9 @@ use t3coder_core::{
 use uuid::Uuid;
 
 use crate::app::{
-    backend, scrolling,
+    backend,
+    i18n::Locale,
+    scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -60,19 +62,35 @@ pub(in crate::app) enum Source {
 impl Source {
     const ALL: [Self; 3] = [Self::Local, Self::New, Self::Clone];
 
-    fn label(self) -> &'static str {
+    fn label(self, locale: Locale) -> &'static str {
+        let pt = locale.panels();
         match self {
-            Self::Local => "Local folder",
-            Self::New => "New project",
-            Self::Clone => "Repository URL",
+            Self::Local => pt.picker_local_folder,
+            Self::New => pt.picker_new_project,
+            Self::Clone => pt.picker_repo_url,
         }
     }
 
-    fn submit_label(self) -> &'static str {
+    fn submit_label(self, locale: Locale) -> &'static str {
+        let pt = locale.panels();
         match self {
-            Self::Local => "Use this folder",
-            Self::New => "Create project",
-            Self::Clone => "Clone repository",
+            Self::Local => pt.picker_use_folder,
+            Self::New => pt.picker_create_project,
+            Self::Clone => pt.picker_clone_repo,
+        }
+    }
+}
+
+enum PickerError {
+    ServiceUnavailable,
+    Raw(String),
+}
+
+impl PickerError {
+    fn message(&self, locale: Locale) -> &str {
+        match self {
+            Self::ServiceUnavailable => locale.panels().picker_service_unavailable,
+            Self::Raw(error) => error,
         }
     }
 }
@@ -85,7 +103,7 @@ pub(super) struct Picker {
     cwd: PathBuf,
     server: Option<crate::app::settings::providers::remote::Remote>,
     listing: Option<DirectoryListing>,
-    error: Option<String>,
+    error: Option<PickerError>,
     preparing: Option<Uuid>,
 }
 
@@ -143,7 +161,7 @@ impl Picker {
 
     fn prepare(&mut self, session: Option<&Session>) -> Action {
         let Some(session) = session.cloned() else {
-            self.error = Some("The workspace service is unavailable".to_owned());
+            self.error = Some(PickerError::ServiceUnavailable);
             return Action::None;
         };
         let parent = PathBuf::from(self.input.trim());
@@ -170,7 +188,7 @@ impl Picker {
                     self.preparing = None;
                     match result {
                         Ok(project) => return Action::Prepared(project),
-                        Err(error) => self.error = Some(error),
+                        Err(error) => self.error = Some(PickerError::Raw(error)),
                     }
                 }
             }
@@ -210,7 +228,7 @@ impl Picker {
                 }
                 Err(error) => {
                     self.listing = None;
-                    self.error = Some(error);
+                    self.error = Some(PickerError::Raw(error));
                 }
             },
             Message::Listed { .. } => {}
@@ -241,7 +259,8 @@ impl Picker {
         Action::None
     }
 
-    pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+    pub(super) fn view(&self, locale: Locale, cs: Colors) -> Element<'_, Message> {
+        let pt = locale.panels();
         let busy = self.preparing.is_some();
         let sources = Source::ALL
             .into_iter()
@@ -255,9 +274,9 @@ impl Picker {
                 row.push(
                     style::control(
                         if self.server.is_some() {
-                            "Remote folder"
+                            pt.picker_remote_folder
                         } else {
-                            source.label()
+                            source.label(locale)
                         },
                         variant,
                     )
@@ -265,9 +284,9 @@ impl Picker {
                 )
             });
         let directory_label = if self.source == Source::Local {
-            "Directory path"
+            pt.picker_directory_path
         } else {
-            "Parent folder"
+            pt.picker_parent_folder
         };
         let mut directory = input(directory_label, &self.input)
             .invalid(self.error.is_some() && self.source == Source::Local)
@@ -279,7 +298,7 @@ impl Picker {
         let path = row![
             (self.source != Source::Local).then(|| text(directory_label).size(style::TEXT_SIZE)),
             directory,
-            style::control("Browse", ButtonStyle::Quiet)
+            style::control(locale.common().browse, ButtonStyle::Quiet)
                 .on_press_maybe((!busy).then_some(Message::Browse)),
         ]
         .spacing(8)
@@ -287,7 +306,7 @@ impl Picker {
         let mut list = column![].spacing(3);
         if let Some(listing) = &self.listing {
             if let Some(parent) = listing.parent.parent() {
-                list = list.push(folder_row("↑ Parent folder", parent, busy));
+                list = list.push(folder_row(pt.picker_up_parent_folder, parent, busy));
             }
             for directory in &listing.directories {
                 let name = directory
@@ -300,7 +319,8 @@ impl Picker {
         }
         let mut body = column![sources].spacing(10);
         if self.source == Source::Clone {
-            let mut remote = input("Git repository URL", &self.remote).text_size(style::TEXT_SIZE);
+            let mut remote =
+                input(pt.picker_git_repo_url, &self.remote).text_size(style::TEXT_SIZE);
             if !busy {
                 remote = remote.on_input(Message::Remote);
             }
@@ -308,9 +328,9 @@ impl Picker {
         }
         if self.source != Source::Local {
             let label = if self.source == Source::New {
-                "Project name"
+                pt.picker_project_name
             } else {
-                "New folder name"
+                pt.picker_new_folder_name
             };
             let mut name = input(label, &self.name).text_size(style::TEXT_SIZE);
             if !busy {
@@ -320,20 +340,20 @@ impl Picker {
         }
         body = body.push(path);
         if let Some(error) = &self.error {
-            body = body.push(text(error).size(13).color(cs.danger));
+            body = body.push(text(error.message(locale)).size(13).color(cs.danger));
         }
         let label = match (busy, self.source) {
-            (true, Source::Clone) => "Cloning…",
-            (true, _) => "Creating…",
-            (false, source) => source.submit_label(),
+            (true, Source::Clone) => pt.picker_cloning,
+            (true, _) => pt.picker_creating,
+            (false, source) => source.submit_label(locale),
         };
         let open = style::control(label, ButtonStyle::Primary)
             .on_press_maybe((!busy && self.ready()).then_some(Message::Open));
         let panel = card()
             .size(Size::Sm)
-            .title("Add project")
+            .title(locale.workbench().add_project)
             .action(
-                style::control("Cancel", ButtonStyle::Quiet)
+                style::control(locale.common().cancel, ButtonStyle::Quiet)
                     .on_press_maybe((!busy).then_some(Message::Cancel)),
             )
             .content(body.push(scrolling::vertical(list, |scroll| scroll.height(Fill))))

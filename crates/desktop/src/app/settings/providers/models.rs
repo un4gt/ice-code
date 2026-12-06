@@ -14,7 +14,10 @@ use t3coder_core::{
 
 use super::super::{TEXT_XS, rem};
 use super::{Change, Editor, Message, SettingsMessage, message};
-use crate::app::style::{self, ButtonStyle, Colors};
+use crate::app::{
+    i18n::Locale,
+    style::{self, ButtonStyle, Colors},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
@@ -37,7 +40,10 @@ pub(super) fn view<'a>(
     preferences: &Preferences,
     device_favorites: &[ModelSelection],
     cs: Colors,
+    locale: Locale,
 ) -> Element<'a, SettingsMessage> {
+    let t = locale.providers();
+    let common = locale.common();
     let id = &catalog.instance_id;
     let prefs = preferences
         .provider_model_preferences
@@ -82,19 +88,7 @@ pub(super) fn view<'a>(
         .count();
     let hidden_count = models.iter().filter(|entry| !entry.visible).count();
     let builtins = models.iter().filter(|entry| !entry.custom).count();
-    let mut summary = match models.len() {
-        1 => "1 model".into(),
-        count => format!("{count} models"),
-    };
-    if favorite_count > 0 {
-        summary.push_str(&format!(
-            " · {favorite_count} favorite{}",
-            if favorite_count == 1 { "" } else { "s" }
-        ));
-    }
-    if hidden_count > 0 {
-        summary.push_str(&format!(" · {hidden_count} hidden"));
-    }
+    let summary = locale.models_summary(models.len(), favorite_count, hidden_count);
     let show_filter = models.len() > 8;
     let filter = if show_filter {
         editor.model_filter.trim().to_lowercase()
@@ -102,7 +96,7 @@ pub(super) fn view<'a>(
         String::new()
     };
     let toolbar = row![
-        show_filter.then(|| input("Filter models", &editor.model_filter)
+        show_filter.then(|| input(t.filter_models_placeholder, &editor.model_filter)
             .text_size(TEXT_XS)
             .width(rem(10.125))
             .padding([4, 8])
@@ -110,7 +104,7 @@ pub(super) fn view<'a>(
         (builtins > 0).then(|| {
             let hide = hidden_count < builtins;
             style::control(
-                if hide { "Disable all" } else { "Enable all" },
+                if hide { t.disable_all } else { t.enable_all },
                 ButtonStyle::Quiet,
             )
             .size(Size::Xs)
@@ -135,7 +129,7 @@ pub(super) fn view<'a>(
             ProviderDriver::Acp | ProviderDriver::Antigravity
         ) && editor.model_input.is_none())
         .then(|| {
-            style::control("Add custom model", ButtonStyle::Quiet)
+            style::control(t.add_custom_model, ButtonStyle::Quiet)
                 .icon(lucide::PLUS)
                 .size(Size::Xs)
                 .on_press_maybe(can_edit.then(|| message(Message::ModelInput(Some(String::new())))))
@@ -144,7 +138,10 @@ pub(super) fn view<'a>(
     .align_y(Center)
     .spacing(6)
     .wrap();
-    let mut content = column![text("Model preferences and custom models are saved on the selected environment and shared across connected devices.").size(TEXT_XS).color(cs.muted), toolbar];
+    let mut content = column![
+        text(t.models_saved_note).size(TEXT_XS).color(cs.muted),
+        toolbar
+    ];
     if let Some(draft) = &editor.model_input {
         let slug = draft.trim();
         let add =
@@ -155,7 +152,7 @@ pub(super) fn view<'a>(
                     true,
                 )))
             });
-        let mut field = input("Custom model ID", draft)
+        let mut field = input(t.custom_model_id_placeholder, draft)
             .text_size(TEXT_XS)
             .width(Fill)
             .on_input_maybe(can_edit.then_some(|value| message(Message::ModelInput(Some(value)))));
@@ -165,10 +162,10 @@ pub(super) fn view<'a>(
         content = content.push(
             row![
                 field,
-                style::control("Add", ButtonStyle::Quiet)
+                style::control(common.add, ButtonStyle::Quiet)
                     .size(Size::Xs)
                     .on_press_maybe(add),
-                style::control("Cancel", ButtonStyle::Quiet)
+                style::control(common.cancel, ButtonStyle::Quiet)
                     .size(Size::Xs)
                     .on_press_maybe(can_edit.then(|| message(Message::ModelInput(None)))),
             ]
@@ -188,9 +185,9 @@ pub(super) fn view<'a>(
         }
         if previous != Some(entry.group) {
             let label = match entry.group {
-                Group::Favorites => Some("Favorites"),
-                Group::Visible => (favorite_count > 0).then_some("All"),
-                Group::Hidden => Some("Hidden from picker"),
+                Group::Favorites => Some(t.group_favorites),
+                Group::Visible => (favorite_count > 0).then_some(common.all),
+                Group::Hidden => Some(t.group_hidden),
             };
             if let Some(label) = label {
                 content = content.push(
@@ -270,17 +267,17 @@ pub(super) fn view<'a>(
             )));
             content = content.push(
                 row![
-                    input("Display name", name)
+                    input(t.display_name_title, name)
                         .width(Fill)
                         .text_size(TEXT_XS)
                         .on_input_maybe(can_edit.then_some(move |v| message(Message::ModelLabel(
                             Some((key.clone(), v))
                         ))))
                         .on_submit(save.clone()),
-                    style::control("Save", ButtonStyle::Quiet)
+                    style::control(common.save, ButtonStyle::Quiet)
                         .size(Size::Xs)
                         .on_press_maybe(can_edit.then_some(save)),
-                    style::control("Cancel", ButtonStyle::Quiet)
+                    style::control(common.cancel, ButtonStyle::Quiet)
                         .size(Size::Xs)
                         .on_press(message(Message::ModelLabel(None)))
                 ]
@@ -302,7 +299,7 @@ pub(super) fn view<'a>(
                     }),
                 )
                 .size(Size::IconXs),
-                "Remove custom model",
+                t.remove_custom_model_tooltip,
             )
             .into()
         } else {
@@ -321,9 +318,9 @@ pub(super) fn view<'a>(
                         })))
                     }),
                 if entry.visible {
-                    "Shown in picker"
+                    t.shown_in_picker
                 } else {
-                    "Hidden from picker"
+                    t.group_hidden
                 },
             )
             .into()
@@ -333,18 +330,18 @@ pub(super) fn view<'a>(
                 tooltip(
                     star,
                     if favorite {
-                        "Remove from favorites"
+                        t.remove_from_favorites
                     } else {
-                        "Add to favorites"
+                        t.add_to_favorites
                     }
                 ),
                 tooltip(name, &model.slug),
                 model
                     .supports_fast
-                    .then(|| text("Fast mode").size(rem(0.6875)).color(cs.muted)),
+                    .then(|| text(t.fast_mode).size(rem(0.6875)).color(cs.muted)),
                 entry
                     .custom
-                    .then(|| text("custom").size(rem(0.6875)).color(cs.muted)),
+                    .then(|| text(t.custom_badge).size(rem(0.6875)).color(cs.muted)),
                 entry.custom.then(|| style::icon_control(
                     lucide::PENCIL,
                     ButtonStyle::Quiet,
@@ -354,8 +351,8 @@ pub(super) fn view<'a>(
                     )))))
                 )
                 .size(Size::IconXs)),
-                move_button(lucide::ARROW_UP, "Move up", index.checked_sub(1)),
-                move_button(lucide::ARROW_DOWN, "Move down", Some(index + 1)),
+                move_button(lucide::ARROW_UP, t.move_up, index.checked_sub(1)),
+                move_button(lucide::ARROW_DOWN, t.move_down, Some(index + 1)),
                 visibility,
             ]
             .height(rem(1.75).max(Size::IconXs.height()))
@@ -368,9 +365,9 @@ pub(super) fn view<'a>(
         content = content.push(
             container(
                 text(if filter.is_empty() {
-                    "No models reported for this provider yet."
+                    t.no_models_reported
                 } else {
-                    "No models match."
+                    t.no_models_match
                 })
                 .size(TEXT_XS)
                 .color(cs.muted),
