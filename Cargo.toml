@@ -35,6 +35,12 @@ shadcn-iced = { version = "0.3.1", default-features = false }
 tokio = "1"
 url = "2.5.9"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.desktop-release]
 inherits = "release"
 opt-level = "z"
