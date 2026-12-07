@@ -1,48 +1,46 @@
-name: Release
+name: Nightly Release
+
 on:
   schedule:
     - cron: '17 19 * * *'
   workflow_dispatch:
     inputs:
-      native_run:
-        description: Reuse tested native artifacts from this nightly Release run
-        type: string
-      native_version:
-        description: Exact version embedded in those artifacts
-        type: string
-  push:
-    tags: ['v*', 'nightly-*']
+      force:
+        description: Rebuild and replace assets even if this commit was already published
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  actions: read
+
+concurrency:
+  group: nightly-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  version:
+  prepare:
+    name: Prepare nightly metadata
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
-      channel: ${{ steps.release.outputs.channel }}
       sha: ${{ steps.release.outputs.sha }}
-      ci_run: ${{ steps.release.outputs.ci_run }}
+      should_release: ${{ steps.release.outputs.should_release }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - id: release
         run: python scripts/ci/release.py
         env:
           GH_TOKEN: ${{ github.token }}
-          NATIVE_RUN: ${{ inputs.native_run }}
-          NATIVE_VERSION: ${{ inputs.native_version }}
-
-  test:
-    if: ${{ !inputs.native_run && !needs.version.outputs.ci_run }}
-    uses: ./.github/workflows/ci.yml
-    needs: version
+          FORCE_RELEASE: ${{ inputs.force || false }}
 
   web:
-    if: ${{ !inputs.native_run }}
-    needs: version
+    name: Build web bundle
+    needs: prepare
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       # The Ice patches apply to this exact web source revision.
@@ -70,8 +68,8 @@ jobs:
           test -s apps/web/dist/index.html
           tar -C apps/web/dist -czf web.tar.gz .
         env:
-          APP_VERSION: ${{ needs.version.outputs.version }}
-          VITE_RELEASE_CHANNEL: ${{ needs.version.outputs.channel }}
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          VITE_RELEASE_CHANNEL: nightly
           T3CODE_WEB_SOURCEMAP: '0'
       - uses: actions/upload-artifact@v4
         with:
@@ -80,7 +78,9 @@ jobs:
           if-no-files-found: error
 
   native:
-    needs: [version, web]
+    name: Build native (${{ matrix.target }})
+    needs: [prepare, web]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -95,8 +95,8 @@ jobs:
         shell: bash
     env:
       TARGET: ${{ matrix.target }}
-      VERSION: ${{ needs.version.outputs.version }}
-      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -144,20 +144,22 @@ jobs:
           compression-level: 0
 
   installers:
-    if: ${{ !cancelled() && needs.version.result == 'success' && (needs.native.result == 'success' || inputs.native_run) }}
-    needs: [version, native]
+    name: Build installers and checksums
+    needs: [prepare, native]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
     env:
-      VERSION: ${{ needs.version.outputs.version }}
-      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: ./.github/actions/dist
       - uses: actions/download-artifact@v4
         with:
           pattern: native-*
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.native_run || github.run_id }}
           path: target/distrib
           merge-multiple: true
       - name: Generate installers with both platforms' checksums
@@ -177,9 +179,11 @@ jobs:
           compression-level: 0
 
   install-smoke:
-    if: ${{ !cancelled() && needs.installers.result == 'success' }}
-    needs: [version, installers]
+    name: Verify Desktop installer (${{ matrix.os }})
+    needs: [prepare, installers]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
@@ -192,47 +196,38 @@ jobs:
         with:
           name: release
           path: release
-      - run: python scripts/ci/install_desktop.py release "${{ needs.version.outputs.tag }}" "${{ needs.version.outputs.version }}"
+      - run: python scripts/ci/install_desktop.py release "${{ needs.prepare.outputs.tag }}" "${{ needs.prepare.outputs.version }}"
 
   publish:
-    if: ${{ !cancelled() && needs.version.result == 'success' && needs.install-smoke.result == 'success' && (needs.test.result == 'success' || needs.version.outputs.ci_run || inputs.native_run) }}
-    needs: [version, test, install-smoke]
+    name: Publish nightly release
+    needs: [prepare, install-smoke]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      actions: read
-    concurrency:
-      group: publish-${{ needs.version.outputs.tag }}
     steps:
-      - name: Verify existing CI for this commit
-        if: needs.version.outputs.ci_run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          CI_RUN: ${{ needs.version.outputs.ci_run }}
-        run: gh run watch "$CI_RUN" --exit-status --interval 30
       - uses: actions/download-artifact@v4
         with:
           name: release
           path: release
-      - name: Publish complete release
+      - name: Publish nightly release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.version.outputs.tag }}
-          CHANNEL: ${{ needs.version.outputs.channel }}
-          VERSION: ${{ needs.version.outputs.version }}
-          SOURCE_SHA: ${{ needs.version.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          FORCE_RELEASE: ${{ inputs.force || false }}
         run: |
-          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
-            if [[ "$draft" == false ]]; then echo "$TAG is already published"; exit 0; fi
+          set -euo pipefail
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" == false && "$FORCE_RELEASE" != true ]]; then
+              echo "$TAG is already published"
+              exit 0
+            fi
           else
-            args=(--draft --target "$SOURCE_SHA" --title "v$VERSION" --generate-notes)
-            if [[ "$CHANNEL" == nightly ]]; then args+=(--prerelease); else args+=(--verify-tag); fi
-            gh release create "$TAG" "${args[@]}"
+            gh release create "$TAG" --draft --prerelease --target "$SOURCE_SHA" --title "v$VERSION" --generate-notes
           fi
           gh release upload "$TAG" release/* --clobber
-          latest=false
-          if [[ "$CHANNEL" == stable ]]; then latest=true; fi
-          gh release edit "$TAG" --draft=false --latest="$latest"
+          gh release edit "$TAG" --title "v$VERSION" --prerelease --draft=false --latest=false

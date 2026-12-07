@@ -1,20 +1,42 @@
-name: Set up Rust and sccache
-description: Install native build dependencies and cache Rust compilations in Actions
+name: Set up Rust
+description: Install Rust toolchain, optional components, native build dependencies, and sccache
+inputs:
+  components:
+    description: Optional comma-separated rustup components to install (for example rustfmt or clippy)
+    required: false
+    default: ''
+  native-deps:
+    description: Install Linux native build dependencies
+    required: false
+    default: 'true'
+  sccache:
+    description: Configure sccache for Rust compilation caching
+    required: false
+    default: 'true'
 runs:
   using: composite
   steps:
-    - if: runner.os == 'Linux'
+    - if: ${{ runner.os == 'Linux' && inputs.native-deps == 'true' }}
       shell: bash
       run: |
         sudo apt-get update
         sudo apt-get install -y clang cmake nasm pkg-config libssl-dev libfontconfig1-dev libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev
     - shell: bash
+      env:
+        RUST_COMPONENTS: ${{ inputs.components }}
       run: |
-        rustup toolchain install stable --profile minimal --component rustfmt,clippy
+        set -euo pipefail
+        args=(toolchain install stable --profile minimal)
+        if [[ -n "$RUST_COMPONENTS" ]]; then
+          args+=(--component "$RUST_COMPONENTS")
+        fi
+        rustup "${args[@]}"
         rustup default stable
-    - shell: bash
+    - if: ${{ inputs.sccache == 'true' }}
+      shell: bash
       run: |
         echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
         echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
         echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-    - uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
+    - if: ${{ inputs.sccache == 'true' }}
+      uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
