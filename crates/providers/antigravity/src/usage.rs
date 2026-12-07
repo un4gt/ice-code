@@ -20,11 +20,15 @@ struct UsageCommand {
 }
 #[derive(Deserialize)]
 struct Data {
+    #[serde(default)]
+    description: Option<String>,
     groups: Vec<Group>,
 }
 #[derive(Deserialize)]
 struct Group {
     name: String,
+    #[serde(default)]
+    description: Option<String>,
     #[serde(default)]
     buckets: Vec<Bucket>,
 }
@@ -32,6 +36,8 @@ struct Group {
 struct Bucket {
     id: String,
     name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
     window: Option<String>,
     remaining_fraction: Option<f64>,
     reset_time: Option<String>,
@@ -114,6 +120,13 @@ pub(super) async fn read(launch: &Launch) -> io::Result<UsageLimits> {
     result
 }
 
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.and_then(|text| {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 fn parse(data: &[u8]) -> io::Result<UsageLimits> {
     let output: Output = serde_json::from_slice(data).map_err(|_| {
         io::Error::new(
@@ -124,8 +137,11 @@ fn parse(data: &[u8]) -> io::Result<UsageLimits> {
     if output.status != "SUCCESS" || output.command.name != "usage" {
         return Err(io::Error::other("Antigravity quota unavailable"));
     }
+    let description = non_empty(output.command.data.description);
     let mut windows = Vec::new();
     for group in output.command.data.groups {
+        let group_name = group.name.trim().to_owned();
+        let group_description = non_empty(group.description);
         for bucket in group.buckets {
             let Some(fraction) = bucket
                 .remaining_fraction
@@ -138,10 +154,18 @@ fn parse(data: &[u8]) -> io::Result<UsageLimits> {
                 Some("weekly") => ("weekly", "Weekly", Some(10080)),
                 _ => ("other", bucket.name.as_deref().unwrap_or("Quota"), None),
             };
+            let full_label = if group_name.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{group_name} · {label}")
+            };
             windows.push(UsageWindow {
                 id: bucket.id,
                 kind: kind.into(),
-                label: format!("{} · {label}", group.name),
+                label: full_label,
+                group: (!group_name.is_empty()).then(|| group_name.clone()),
+                group_description: group_description.clone(),
+                description: non_empty(bucket.description),
                 used_percent: (1.0 - fraction) * 100.0,
                 resets_at: bucket
                     .reset_time
@@ -156,5 +180,65 @@ fn parse(data: &[u8]) -> io::Result<UsageLimits> {
     Ok(UsageLimits {
         checked_at: timestamp(),
         windows,
+        description,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_preserves_group_metadata_and_descriptions() -> io::Result<()> {
+        let sample = br#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "description": "Will refresh in 5 days, 12 hours.",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.82,
+                                    "reset_time": "2026-12-12T21:56:11Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.80,
+                                    "reset_time": "2026-12-07T10:36:28Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let limits = parse(sample)?;
+        assert_eq!(
+            limits.description.as_deref(),
+            Some("Within each group, models share a weekly limit and a 5-hour limit.")
+        );
+        assert_eq!(limits.windows.len(), 2);
+        assert_eq!(limits.windows[0].group.as_deref(), Some("Gemini Models"));
+        assert_eq!(
+            limits.windows[0].group_description.as_deref(),
+            Some("Models within this group: Gemini 4 Neon, Gemini 4 Carbon")
+        );
+        assert_eq!(
+            limits.windows[0].description.as_deref(),
+            Some("Will refresh in 5 days, 12 hours.")
+        );
+        assert_eq!(limits.windows[0].kind, "weekly");
+        assert_eq!(limits.windows[1].kind, "session");
+        Ok(())
+    }
 }

@@ -496,6 +496,112 @@ pub(in crate::app) const fn text(locale: Locale) -> &'static Text {
     }
 }
 
+pub(in crate::app) struct QuotaResetText {
+    pub(in crate::app) relative: String,
+    pub(in crate::app) absolute: String,
+}
+
+impl Locale {
+    pub(in crate::app) fn quota_reset_at(
+        self,
+        resets_at: &str,
+        now: time::OffsetDateTime,
+    ) -> Option<QuotaResetText> {
+        use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+        let target = OffsetDateTime::parse(resets_at, &Rfc3339).ok()?;
+        let seconds = (target - now).whole_seconds();
+        let relative = match self {
+            Self::En => {
+                if seconds <= 0 {
+                    "Resets now".to_owned()
+                } else if seconds < 60 {
+                    "Resets in <1m".to_owned()
+                } else {
+                    let days = seconds / 86_400;
+                    let hours = (seconds % 86_400) / 3_600;
+                    let minutes = (seconds % 3_600) / 60;
+                    if days > 0 {
+                        if hours > 0 {
+                            format!("Resets in {days}d {hours}h")
+                        } else {
+                            format!("Resets in {days}d")
+                        }
+                    } else if hours > 0 {
+                        if minutes > 0 {
+                            format!("Resets in {hours}h {minutes}m")
+                        } else {
+                            format!("Resets in {hours}h")
+                        }
+                    } else {
+                        format!("Resets in {minutes}m")
+                    }
+                }
+            }
+            Self::ZhCn => {
+                if seconds <= 0 {
+                    "即将重置".to_owned()
+                } else if seconds < 60 {
+                    "1 分钟内重置".to_owned()
+                } else {
+                    let days = seconds / 86_400;
+                    let hours = (seconds % 86_400) / 3_600;
+                    let minutes = (seconds % 3_600) / 60;
+                    if days > 0 {
+                        if hours > 0 {
+                            format!("{days} 天 {hours} 小时后重置")
+                        } else {
+                            format!("{days} 天后重置")
+                        }
+                    } else if hours > 0 {
+                        if minutes > 0 {
+                            format!("{hours} 小时 {minutes} 分钟后重置")
+                        } else {
+                            format!("{hours} 小时后重置")
+                        }
+                    } else {
+                        format!("{minutes} 分钟后重置")
+                    }
+                }
+            }
+        };
+        let offset = UtcOffset::local_offset_at(target).unwrap_or(target.offset());
+        let local = target.to_offset(offset);
+        let stamp = format!("{} {:02}:{:02}", local.date(), local.hour(), local.minute());
+        let absolute = match self {
+            Self::En => format!("Resets at {stamp}"),
+            Self::ZhCn => format!("重置时间：{stamp}"),
+        };
+        Some(QuotaResetText { relative, absolute })
+    }
+
+    pub(in crate::app) fn quota_percent_left(self, remaining_percent: f64) -> String {
+        let clamped = remaining_percent.clamp(0.0, 100.0);
+        match self {
+            Self::En => format!("{clamped:.0}% left"),
+            Self::ZhCn => format!("剩余 {clamped:.0}%"),
+        }
+    }
+
+    pub(in crate::app) fn quota_window_name(
+        self,
+        kind: &str,
+        duration_mins: Option<u64>,
+        fallback: &str,
+    ) -> String {
+        match (self, kind, duration_mins) {
+            (Self::En, "session", Some(300)) => "5-hour".to_owned(),
+            (Self::ZhCn, "session", Some(300)) => "5 小时".to_owned(),
+            (Self::En, "session", Some(m)) if m % 60 == 0 => format!("{}-hour", m / 60),
+            (Self::ZhCn, "session", Some(m)) if m % 60 == 0 => format!("{} 小时", m / 60),
+            (Self::En, "weekly", _) => "Weekly".to_owned(),
+            (Self::ZhCn, "weekly", _) => "每周".to_owned(),
+            (Self::En, "monthly", _) => "Monthly".to_owned(),
+            (Self::ZhCn, "monthly", _) => "每月".to_owned(),
+            _ => fallback.to_owned(),
+        }
+    }
+}
+
 impl Locale {
     pub(in crate::app) const fn providers(self) -> &'static Text {
         text(self)
@@ -581,28 +687,6 @@ impl Locale {
             }
         }
         summary
-    }
-
-    pub(in crate::app) fn quota_remaining(
-        self,
-        label: &str,
-        remaining_percent: f64,
-        resets_at: Option<&str>,
-    ) -> String {
-        match self {
-            Self::En => {
-                let reset = resets_at
-                    .map(|v| format!(" · resets {v}"))
-                    .unwrap_or_default();
-                format!("{label} · {remaining_percent:.0}% remaining{reset}")
-            }
-            Self::ZhCn => {
-                let reset = resets_at
-                    .map(|v| format!(" · 重置于 {v}"))
-                    .unwrap_or_default();
-                format!("{label} · 剩余 {remaining_percent:.0}%{reset}")
-            }
-        }
     }
 
     pub(in crate::app) fn downloaded_mib(self, mib: u64) -> String {

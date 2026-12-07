@@ -166,13 +166,7 @@ pub(super) fn view(
     let button = |label: &'static str, e| {
         style::control(label, ButtonStyle::Quiet).on_press_maybe(active.then_some(event(e)))
     };
-    let mut content = column![
-        auth_selector(draft, writable),
-        button(
-            t.refresh_instance,
-            Message::Run(id.clone(), Operation::Refresh)
-        )
-    ];
+    let mut content = column![auth_selector(draft, writable)];
     if settings.antigravity_auth == AntigravityAuth::GeminiApiKey {
         let key = settings
             .environment
@@ -295,22 +289,23 @@ pub(super) fn view(
             cs,
         ));
     }
-    if let Some(status) = catalog.runtime.usage_status.as_ref() {
-        content = content.push(detail_row(t.quota_title, Some(status.clone()), None, cs));
-    }
-    if let Some(limits) = &catalog.runtime.usage_limits {
-        for window in &limits.windows {
-            content = content.push(detail_row(
-                t.quota_title,
-                Some(locale.quota_remaining(
-                    &window.label,
-                    100.0 - window.used_percent,
-                    window.resets_at.as_deref(),
-                )),
-                None,
-                cs,
-            ));
-        }
+    let quota_refresh = ice_ui::tooltip::tooltip(
+        style::icon_control(
+            lucide::REFRESH_CW,
+            ButtonStyle::Quiet,
+            active.then(|| event(Message::Run(id.clone(), Operation::Refresh))),
+        )
+        .size(Size::IconXs),
+        t.refresh_instance,
+    )
+    .into();
+    if let Some(quota_view) = quota::view(
+        catalog.runtime.usage_limits.as_ref(),
+        catalog.runtime.usage_status.as_deref(),
+        Some(quota_refresh),
+        cs,
+    ) {
+        content = content.push(quota_view);
     }
     let managed = catalog.runtime.managed_runtime;
     if let Some(bytes) = catalog.runtime.install_bytes {
@@ -360,10 +355,17 @@ pub(super) fn view(
         t.instance_title,
         None,
         Some(
-            button(
-                reset,
-                Message::Confirm(id.clone(), Some(Operation::RemoveInstance)),
-            )
+            row![
+                button(
+                    t.refresh_instance,
+                    Message::Run(id.clone(), Operation::Refresh)
+                ),
+                button(
+                    reset,
+                    Message::Confirm(id.clone(), Some(Operation::RemoveInstance)),
+                )
+            ]
+            .spacing(6)
             .into(),
         ),
         cs,

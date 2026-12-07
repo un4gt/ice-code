@@ -319,19 +319,20 @@ impl Locale {
         used_percent: f64,
         resets_at: Option<&str>,
     ) -> String {
+        let now = time::OffsetDateTime::now_utc();
+        let reset = resets_at
+            .map(|stamp| {
+                let formatted = self
+                    .quota_reset_at(stamp, now)
+                    .map(|info| format!("{} ({})", info.relative, info.absolute))
+                    .unwrap_or_else(|| stamp.to_owned());
+                format!(" · {formatted}")
+            })
+            .unwrap_or_default();
+        let remaining = (100.0 - used_percent).clamp(0.0, 100.0);
         match self {
-            Self::En => {
-                let reset = resets_at
-                    .map(|s| format!(" · resets {s}"))
-                    .unwrap_or_default();
-                format!("{label} · {used_percent:.0}% used{reset}")
-            }
-            Self::ZhCn => {
-                let reset = resets_at
-                    .map(|s| format!(" · 重置于 {s}"))
-                    .unwrap_or_default();
-                format!("{label} · 已使用 {used_percent:.0}%{reset}")
-            }
+            Self::En => format!("{label} · {remaining:.0}% left{reset}"),
+            Self::ZhCn => format!("{label} · 剩余 {remaining:.0}%{reset}"),
         }
     }
 

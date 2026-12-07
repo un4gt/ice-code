@@ -127,6 +127,9 @@ pub(super) fn usage_limits(reply: &Value) -> Option<ice::provider::UsageLimits> 
                 id: format!("{name}-{field}"),
                 kind: kind.into(),
                 label: format!("{name} · {period}"),
+                group: Some(name.into()),
+                group_description: None,
+                description: None,
                 used_percent: used_percent.clamp(0.0, 100.0),
                 resets_at: value["resetsAt"]
                     .as_i64()
@@ -142,6 +145,7 @@ pub(super) fn usage_limits(reply: &Value) -> Option<ice::provider::UsageLimits> 
     (!windows.is_empty()).then(|| UsageLimits {
         checked_at: ice::orchestration::timestamp(),
         windows,
+        description: None,
     })
 }
 

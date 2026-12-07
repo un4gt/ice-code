@@ -3,6 +3,7 @@ pub(super) mod claude;
 mod custom_model;
 mod launch;
 mod models;
+mod quota;
 pub(in crate::app) mod remote;
 
 use std::io;
@@ -1491,6 +1492,16 @@ fn detail<'a>(
             draft.is_none(),
             cs
         )),
+        (catalog.driver != ProviderDriver::Antigravity)
+            .then(|| {
+                quota::view(
+                    catalog.runtime.usage_limits.as_ref(),
+                    catalog.runtime.usage_status.as_deref(),
+                    None,
+                    cs,
+                )
+            })
+            .flatten(),
         detail_heading(t.runtime_heading),
         detail_row_keyed(
             command_key,

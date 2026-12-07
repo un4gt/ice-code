@@ -231,6 +231,8 @@ impl ProviderDriver {
 pub struct UsageLimits {
     pub checked_at: String,
     pub windows: Vec<UsageWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -239,6 +241,12 @@ pub struct UsageWindow {
     pub id: String,
     pub kind: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub used_percent: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
