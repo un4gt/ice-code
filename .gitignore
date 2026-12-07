@@ -1,5 +1,9 @@
 /target
 /apps/web/dist/
+/packaging/desktop/ice-desktop
+/packaging/desktop/ice-desktop.exe
+/packaging/desktop/ice_grammars.dll
+/packaging/desktop/libice_grammars.so
 /refrence/
 /.scratch/
 /.issues/
