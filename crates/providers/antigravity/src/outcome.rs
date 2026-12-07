@@ -1,16 +1,21 @@
-use ice_provider::TurnStatus;
+use ice_provider::{DETAIL_BYTES, TurnStatus};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
 use std::{
+    fs,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     time::Duration,
 };
 
-// Antigravity may return end_turn after recording an upstream failure as step type 17.
+// Antigravity may return end_turn after recording an upstream failure as step type 17,
+// or complete background compaction by writing a CHECKPOINT entry to transcript.jsonl.
 pub(crate) struct Baseline {
     database: Option<Connection>,
     profile: PathBuf,
     id: String,
     index: i64,
+    transcript_offset: u64,
 }
 impl Baseline {
     pub(crate) fn start(profile: &Path, id: &str) -> Option<Self> {
@@ -33,11 +38,16 @@ impl Baseline {
                 .ok()?,
             None => -1,
         };
+        let transcript_offset = transcript_path(profile, id)
+            .and_then(|path| fs::metadata(path).ok())
+            .filter(|meta| meta.is_file())
+            .map_or(0, |meta| meta.len());
         Some(Self {
             database,
             profile: profile.into(),
             id: id.into(),
             index,
+            transcript_offset,
         })
     }
 
@@ -77,12 +87,58 @@ impl Baseline {
             message: Some(message.into()),
         })
     }
+    pub(crate) fn compacted(&self) -> Option<Option<String>> {
+        let path = transcript_path(&self.profile, &self.id)?;
+        let mut file = fs::File::open(path).ok()?;
+        let length = file.metadata().ok()?.len();
+        if length <= self.transcript_offset {
+            return None;
+        }
+        let start = self
+            .transcript_offset
+            .max(length.saturating_sub(256 * 1024));
+        file.seek(std::io::SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+        let content = String::from_utf8_lossy(&bytes);
+        let skip_partial = usize::from(start > self.transcript_offset);
+        content
+            .lines()
+            .skip(skip_partial)
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|step| step["type"] == "CHECKPOINT")
+            .last()
+            .map(|step| {
+                step["content"]
+                    .as_str()
+                    .or_else(|| step["summary"].as_str())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| {
+                        text[..text.floor_char_boundary(DETAIL_BYTES.min(text.len()))].to_owned()
+                    })
+            })
+    }
 }
 
 impl ice_provider_acp::TurnOutcome for Baseline {
     fn failure(&self) -> Option<TurnStatus> {
         self.failure()
     }
+
+    fn compacted(&self) -> Option<Option<String>> {
+        self.compacted()
+    }
+}
+
+fn transcript_path(profile: &Path, id: &str) -> Option<PathBuf> {
+    super::safe_path(profile).ok()?;
+    let mut path = profile.to_owned();
+    for component in ["brain", id, ".system_generated", "logs", "transcript.jsonl"] {
+        path.push(component);
+        super::safe_path(&path).ok()?;
+    }
+    Some(path)
 }
 
 pub(super) fn database_path(profile: &Path, id: &str) -> Option<PathBuf> {

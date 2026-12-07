@@ -1416,6 +1416,33 @@ impl Orchestration {
                     });
                     thread.wake_for_attention(OffsetDateTime::now_utc());
                 }
+                ProviderEvent::ModelChanged {
+                    turn: current,
+                    model,
+                    reasoning_effort,
+                } if current == turn => {
+                    let mut changed = false;
+                    if let Some(model) = model
+                        && !model.is_empty()
+                        && run.model.model != model
+                    {
+                        run.model.model = model.clone();
+                        if job.side_chat.is_none() {
+                            thread.model.model = model;
+                        }
+                        changed = true;
+                    }
+                    if let Some(effort) = reasoning_effort {
+                        let effort = effort.filter(|value| !value.trim().is_empty());
+                        if run.options.reasoning_effort != effort {
+                            run.options.reasoning_effort = effort;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        continue;
+                    }
+                }
                 ProviderEvent::TurnFinished {
                     turn: current,
                     status,

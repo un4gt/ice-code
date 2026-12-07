@@ -657,12 +657,16 @@ impl Acp {
                 "ACP supports supervised approvals, default interaction and agent-selected speed",
             ));
         }
-        if request.output_instructions.is_some()
-            || (!self.profile.allow_context && !request.context.is_empty())
-        {
+        if request.output_instructions.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "ACP does not support Ice Code structured outputs or portable thread context",
+                "ACP does not support Ice Code structured outputs",
+            ));
+        }
+        if !self.profile.allow_context && !request.context.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "ACP does not support portable thread context",
             ));
         }
         if let Some(extension) = &self.extension {
@@ -720,6 +724,8 @@ impl Acp {
             .extension
             .as_ref()
             .and_then(|extension| extension.start_outcome(request.thread_id));
+        let is_compact =
+            request.files.is_empty() && request.text.split_whitespace().next() == Some("/compact");
         let request_id = self.connection.request(
             "session/prompt",
             json!({"sessionId": turn.thread_id, "prompt": prompt}),
@@ -730,6 +736,10 @@ impl Acp {
             request.options.permissions,
             baseline,
         );
+        if is_compact && let Some(active) = &mut self.active {
+            let event = active.updates.start_compaction(&turn);
+            self.events.push_back(event);
+        }
         Ok(turn)
     }
 
@@ -793,6 +803,7 @@ impl Acp {
                                     | "agent_thought_chunk"
                                     | "tool_call"
                                     | "plan"
+                                    | "compaction_update"
                             )
                         ) =>
                 {
@@ -1103,6 +1114,7 @@ impl Acp {
                     self.inventory = Some(inventory);
                     return Ok(());
                 }
+                let is_replay = replay.is_some();
                 let Some(session) = replay.or(self.session.as_mut()) else {
                     return Ok(());
                 };
@@ -1132,7 +1144,21 @@ impl Acp {
                     let options = update["configOptions"]
                         .as_array()
                         .ok_or_else(|| invalid("config_option_update omitted configOptions"))?;
+                    let prev_model = session.options.current_model().map(str::to_owned);
+                    let prev_effort = session.options.current_effort().map(str::to_owned);
                     session.options = Options::parse(options.clone())?;
+                    let new_model = session.options.current_model().map(str::to_owned);
+                    let new_effort = session.options.current_effort().map(str::to_owned);
+                    if !is_replay
+                        && let Some(active) = &self.active
+                        && (new_model != prev_model || new_effort != prev_effort)
+                    {
+                        self.events.push_back(ProviderEvent::ModelChanged {
+                            turn: active.turn.clone(),
+                            model: (new_model != prev_model).then_some(new_model).flatten(),
+                            reasoning_effort: (new_effort != prev_effort).then_some(new_effort),
+                        });
+                    }
                 } else if update["sessionUpdate"] == "tool_call_update"
                     && let Some(id) = update["toolCallId"].as_str()
                     && let Some((turn, tool)) = self.background.get_mut(id)
@@ -1301,7 +1327,21 @@ impl Acp {
     }
 
     fn finish(&mut self, status: TurnStatus) {
-        if let Some(active) = self.active.take() {
+        if let Some(mut active) = self.active.take() {
+            if let Some(event) = active.updates.finish_compaction(&active.turn, &status) {
+                self.events.push_back(event);
+            } else if status == TurnStatus::Completed
+                && !active.updates.saw_compaction
+                && let Some(detail) = active
+                    .baseline
+                    .as_ref()
+                    .and_then(|baseline| baseline.compacted())
+            {
+                let event = active
+                    .updates
+                    .record_completed_compaction(&active.turn, detail);
+                self.events.push_back(event);
+            }
             if let Some(extension) = &self.extension
                 && let Ok(agents) = extension.subagents(&active.turn.thread_id)
                 && !agents.is_empty()

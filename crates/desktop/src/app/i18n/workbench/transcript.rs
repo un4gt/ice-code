@@ -25,6 +25,12 @@ pub(in crate::app) struct Text {
     pub(in crate::app) subagent_running: &'static str,
     pub(in crate::app) subagent_starting: &'static str,
 
+    // Context compaction markers
+    pub(in crate::app) compacting_context: &'static str,
+    pub(in crate::app) context_compacted: &'static str,
+    pub(in crate::app) context_compaction_failed: &'static str,
+    pub(in crate::app) context_compaction_stopped: &'static str,
+
     // Activity live & details
     pub(in crate::app) reading_files: &'static str,
     pub(in crate::app) thinking: &'static str,
@@ -76,6 +82,11 @@ const EN: Text = Text {
     subagent_running: "Running",
     subagent_starting: "Starting",
 
+    compacting_context: "Compacting context",
+    context_compacted: "Context compacted",
+    context_compaction_failed: "Context compaction failed",
+    context_compaction_stopped: "Context compaction stopped",
+
     reading_files: "Reading files…",
     thinking: "Thinking…",
     editing_files: "Editing files…",
@@ -124,6 +135,11 @@ const ZH_CN: Text = Text {
     subagent_cancelled: "已取消",
     subagent_running: "运行中",
     subagent_starting: "启动中",
+
+    compacting_context: "正在压缩上下文",
+    context_compacted: "上下文已压缩",
+    context_compaction_failed: "上下文压缩失败",
+    context_compaction_stopped: "上下文压缩已中断",
 
     reading_files: "正在读取文件…",
     thinking: "正在思考…",

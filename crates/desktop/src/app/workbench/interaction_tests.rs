@@ -159,6 +159,7 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
             transcript.view(
                 transcript::Conversation {
                     workspace: &empty_ws,
+                    providers: None,
                     thread: Some(thread),
                     pending: None,
                 },
@@ -254,6 +255,7 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
                 transcript.view(
                     transcript::Conversation {
                         workspace: &workspace,
+                        providers: None,
                         thread: Some(thread),
                         pending: None,
                     },
@@ -360,6 +362,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
         transcript.view(
             transcript::Conversation {
                 workspace: &empty_ws,
+                providers: None,
                 thread: Some(thread),
                 pending: None,
             },
@@ -1588,6 +1591,7 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
         transcript.view(
             transcript::Conversation {
                 workspace: &empty_ws,
+                providers: None,
                 thread: Some(thread),
                 pending: None,
             },
@@ -1761,6 +1765,7 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
         transcript.view(
             transcript::Conversation {
                 workspace: &empty_ws,
+                providers: None,
                 thread: Some(thread),
                 pending: None,
             },
@@ -2527,6 +2532,7 @@ async fn multiline_command_stays_single_line_until_expanded()
             transcript.view(
                 transcript::Conversation {
                     workspace: &empty_ws,
+                    providers: None,
                     thread: Some(thread),
                     pending: None,
                 },
@@ -2736,6 +2742,7 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
             transcript.view(
                 transcript::Conversation {
                     workspace: &workspace,
+                    providers: None,
                     thread: Some(main_thread),
                     pending: None,
                 },
@@ -2928,5 +2935,194 @@ async fn switching_display_language_updates_settings_workbench_and_command_palet
         )
         .0;
     assert!(en_palette.at("Settings").is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_change_and_compaction_dividers_render_across_locales()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::i18n::{Locale, LocaleGuard};
+    use ice::orchestration::{
+        Activity, ActivityKind, ActivityStatus, MessagePhase, ProviderModel, Run, RunStatus,
+        TurnOptions,
+    };
+    use ice_code_server::local::{ProviderCatalog, ProviderCatalogs, ProviderDriver};
+
+    let _guard = LocaleGuard::enter(Locale::En);
+    let mut providers = ProviderCatalogs::new();
+    providers.insert(
+        "codex".into(),
+        ProviderCatalog {
+            instance_settings: None,
+            instance_id: "codex".into(),
+            display_name: "Codex".into(),
+            driver: ProviderDriver::Codex,
+            enabled: true,
+            command: None,
+            project_enabled: Default::default(),
+            custom_models: Vec::new(),
+            runtime: Default::default(),
+            models: vec![
+                ProviderModel {
+                    slug: "sol-6.2".into(),
+                    name: "6.2 Sol".into(),
+                    is_default: true,
+                    reasoning_efforts: vec!["max".into()],
+                    default_reasoning_effort: Some("max".into()),
+                    fast_service_tier: None,
+                    supports_fast: false,
+                },
+                ProviderModel {
+                    slug: "astra-6.2".into(),
+                    name: "6.2 Astra".into(),
+                    is_default: false,
+                    reasoning_efforts: vec!["high".into()],
+                    default_reasoning_effort: Some("high".into()),
+                    fast_service_tier: None,
+                    supports_fast: false,
+                },
+            ],
+            installed: true,
+            available: true,
+            checked_at: String::new(),
+            error: None,
+        },
+    );
+
+    let mut workspace = Workspace::default();
+    workspace.add_project(
+        "p-1".into(),
+        std::env::current_dir()?,
+        "Project".into(),
+        None,
+    )?;
+    let sol = ModelSelection {
+        instance_id: "codex".into(),
+        model: "sol-6.2".into(),
+    };
+    let astra = ModelSelection {
+        instance_id: "codex".into(),
+        model: "astra-6.2".into(),
+    };
+    workspace.open_thread(
+        "t-dividers".into(),
+        "p-1".into(),
+        "Dividers".into(),
+        astra.clone(),
+    )?;
+
+    let mut run1 = Run::new(
+        sol,
+        TurnOptions {
+            reasoning_effort: Some("max".into()),
+            ..Default::default()
+        },
+        "m-1".into(),
+        "First turn".into(),
+        Vec::new(),
+    );
+    run1.record_activity(Activity {
+        read_paths: Vec::new(),
+        id: "cmd-1".into(),
+        kind: ActivityKind::Command,
+        status: ActivityStatus::Completed,
+        title: "git status".into(),
+        detail: None,
+    });
+    run1.record_activity(Activity {
+        read_paths: Vec::new(),
+        id: "cmp-1".into(),
+        kind: ActivityKind::Compaction,
+        status: ActivityStatus::Completed,
+        title: "Context compaction".into(),
+        detail: None,
+    });
+    run1.update_reply("reply-1".into(), "Done with first turn.", false);
+    if let Some(reply) = run1.replies.last_mut() {
+        reply.phase = Some(MessagePhase::FinalAnswer);
+    }
+    run1.finish(RunStatus::Completed, None);
+
+    let mut run2 = Run::new(
+        astra,
+        TurnOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        },
+        "m-2".into(),
+        "Check upstream updates".into(),
+        Vec::new(),
+    );
+    run2.status = RunStatus::Running;
+    run2.record_activity(Activity {
+        read_paths: Vec::new(),
+        id: "cmp-2".into(),
+        kind: ActivityKind::Compaction,
+        status: ActivityStatus::Running,
+        title: "Context compaction".into(),
+        detail: None,
+    });
+
+    {
+        let thread = workspace.thread_mut("t-dividers")?;
+        thread.runs.push(run1);
+        thread.runs.push(run2);
+    }
+    let thread = workspace
+        .threads
+        .get("t-dividers")
+        .ok_or("dividers thread")?;
+    let mut transcript = transcript::Transcript::default();
+    let _ = transcript.sync(Some(thread), None, None);
+    let mut ui = Interface::new(Size::new(720.0, 900.0)).await?;
+    let render = |ui: &mut Interface| {
+        ui.prepare(
+            transcript.view(
+                transcript::Conversation {
+                    workspace: &workspace,
+                    providers: Some(&providers),
+                    thread: Some(thread),
+                    pending: None,
+                },
+                None,
+                Appearance::Light.colors(),
+                Default::default(),
+                transcript::MessageColumn {
+                    left: 0.0,
+                    width: 680.0,
+                },
+                transcript::ForkButton::Hidden,
+            ),
+            None,
+        )
+        .0
+    };
+
+    let en = render(&mut ui);
+    let divider = en
+        .at("6.2 Sol Max → 6.2 Astra High")
+        .ok_or("missing English model change divider")?;
+    let second_prompt = en
+        .containers
+        .get(&transcript::navigation::message_id("t-dividers", "m-2"))
+        .ok_or("missing second prompt")?;
+    assert!(
+        divider.y < second_prompt.y,
+        "model change divider should appear above the switched turn prompt"
+    );
+    assert!(
+        en.at("Context compacted").is_some(),
+        "completed compaction divider should stay visible even when turn work is collapsed"
+    );
+    assert!(
+        en.at("Compacting context").is_some(),
+        "active compaction divider should render"
+    );
+
+    let _zh = LocaleGuard::enter(Locale::ZhCn);
+    let zh = render(&mut ui);
+    assert!(zh.at("6.2 Sol 最高 → 6.2 Astra 高").is_some());
+    assert!(zh.at("上下文已压缩").is_some());
+    assert!(zh.at("正在压缩上下文").is_some());
     Ok(())
 }

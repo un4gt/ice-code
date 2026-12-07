@@ -145,8 +145,29 @@ async fn workspace_skill_and_compaction_use_pi_controls() -> io::Result<()> {
     let prompt = pi.skill_prompt("See $guide").await?;
     assert!(prompt.contains("Follow this guide.") && !prompt.contains("---"));
     let turn = start(&mut pi, &id, "/compact retain decisions").await?;
-    let (_, status) = terminal(&mut pi, &turn).await?;
+    let (events, status) = terminal(&mut pi, &turn).await?;
     assert_eq!(status, TurnStatus::Completed);
+    let compactions: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::Activity { item, .. }
+                if item.kind == ice::orchestration::ActivityKind::Compaction =>
+            {
+                Some((item.id.as_str(), item.status))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compactions.len(), 2);
+    assert_eq!(compactions[0].0, compactions[1].0);
+    assert_eq!(
+        compactions[0].1,
+        ice::orchestration::ActivityStatus::Running
+    );
+    assert_eq!(
+        compactions[1].1,
+        ice::orchestration::ActivityStatus::Completed
+    );
     assert!(
         fixture
             .wire()?

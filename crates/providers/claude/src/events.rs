@@ -14,6 +14,9 @@ pub(super) struct Projection {
     request_output: u64,
     text: BTreeMap<(String, u64), TextBlock>,
     tools: BTreeMap<String, Activity>,
+    compactions: u64,
+    active_compaction: Option<String>,
+    settled_compaction: Option<String>,
     seen: HashSet<String>,
     saw_result: bool,
 }
@@ -40,48 +43,113 @@ impl Projection {
         }
 
         match message["type"].as_str() {
-            Some("system") => {
-                use ice::orchestration::{Subagent, SubagentStatus};
-                let Some(id) = message["task_id"].as_str() else {
-                    return;
-                };
-                let started = message["subtype"] == "task_started";
-                if started
-                    && !matches!(
-                        message["task_type"].as_str(),
-                        Some("local_workflow" | "local_agent")
-                    )
-                {
-                    return;
-                }
-                let status = if started {
-                    SubagentStatus::Running
-                } else if message["subtype"] == "task_notification" {
-                    match message["status"].as_str() {
-                        Some("completed") => SubagentStatus::Completed,
-                        Some("failed") => SubagentStatus::Failed,
-                        Some("stopped") => SubagentStatus::Interrupted,
-                        _ => return,
+            Some("system") => match message["subtype"].as_str() {
+                Some("status") => {
+                    if message["status"] == "compacting" {
+                        if self.active_compaction.is_none() {
+                            self.compactions += 1;
+                            let id = format!("{}:compaction:{}", turn.turn_id, self.compactions);
+                            self.active_compaction = Some(id.clone());
+                            self.settled_compaction = None;
+                            events.push_back(ProviderEvent::Activity {
+                                turn: turn.clone(),
+                                item: Activity {
+                                    read_paths: Vec::new(),
+                                    id,
+                                    kind: ActivityKind::Compaction,
+                                    status: ActivityStatus::Running,
+                                    title: "Context compaction".into(),
+                                    detail: None,
+                                },
+                            });
+                        }
+                    } else if message["status"].is_null()
+                        && let Some(id) = self.active_compaction.take()
+                    {
+                        self.settled_compaction = Some(id.clone());
+                        events.push_back(ProviderEvent::Activity {
+                            turn: turn.clone(),
+                            item: Activity {
+                                read_paths: Vec::new(),
+                                id,
+                                kind: ActivityKind::Compaction,
+                                status: ActivityStatus::Completed,
+                                title: "Context compaction".into(),
+                                detail: None,
+                            },
+                        });
                     }
-                } else {
-                    return;
-                };
-                events.push_back(ProviderEvent::Subagents {
-                    parent: turn.thread_id.clone(),
-                    discover: started,
-                    agents: vec![Subagent {
-                        id: id.into(),
-                        title: message["description"].as_str().map(str::to_owned),
-                        path: None,
-                        model: None,
-                        parent: message["parent_task_id"].as_str().map(str::to_owned),
-                        status,
-                    }],
-                });
-            }
+                }
+                Some("compact_boundary") => {
+                    let id = self
+                        .active_compaction
+                        .take()
+                        .or_else(|| self.settled_compaction.take())
+                        .unwrap_or_else(|| {
+                            self.compactions += 1;
+                            format!("{}:compaction:{}", turn.turn_id, self.compactions)
+                        });
+                    events.push_back(ProviderEvent::Activity {
+                        turn: turn.clone(),
+                        item: Activity {
+                            read_paths: Vec::new(),
+                            id,
+                            kind: ActivityKind::Compaction,
+                            status: ActivityStatus::Completed,
+                            title: "Context compaction".into(),
+                            detail: None,
+                        },
+                    });
+                }
+                _ => {
+                    use ice::orchestration::{Subagent, SubagentStatus};
+                    let Some(id) = message["task_id"].as_str() else {
+                        return;
+                    };
+                    let started = message["subtype"] == "task_started";
+                    if started
+                        && !matches!(
+                            message["task_type"].as_str(),
+                            Some("local_workflow" | "local_agent")
+                        )
+                    {
+                        return;
+                    }
+                    let status = if started {
+                        SubagentStatus::Running
+                    } else if message["subtype"] == "task_notification" {
+                        match message["status"].as_str() {
+                            Some("completed") => SubagentStatus::Completed,
+                            Some("failed") => SubagentStatus::Failed,
+                            Some("stopped") => SubagentStatus::Interrupted,
+                            _ => return,
+                        }
+                    } else {
+                        return;
+                    };
+                    events.push_back(ProviderEvent::Subagents {
+                        parent: turn.thread_id.clone(),
+                        discover: started,
+                        agents: vec![Subagent {
+                            id: id.into(),
+                            title: message["description"].as_str().map(str::to_owned),
+                            path: None,
+                            model: None,
+                            parent: message["parent_task_id"].as_str().map(str::to_owned),
+                            status,
+                        }],
+                    });
+                }
+            },
             Some("stream_event") => self.stream(turn, &message["event"], events),
-            Some("assistant") => self.assistant(turn, &message, events),
-            Some("user") => self.tool_results(turn, &message["message"]["content"], events),
+            Some("assistant") => {
+                self.settled_compaction = None;
+                self.assistant(turn, &message, events);
+            }
+            Some("user") => {
+                self.settled_compaction = None;
+                self.tool_results(turn, &message["message"]["content"], events);
+            }
             Some("result") if !self.saw_result => {
                 self.saw_result = true;
                 if self.text.is_empty()
@@ -349,6 +417,26 @@ impl Projection {
                 });
             }
         }
+        if let Some(id) = self.active_compaction {
+            let final_status = match status {
+                TurnStatus::Completed => ActivityStatus::Completed,
+                TurnStatus::Interrupted => ActivityStatus::Interrupted,
+                TurnStatus::Failed { .. }
+                | TurnStatus::UsageLimit { .. }
+                | TurnStatus::InvalidHistory { .. } => ActivityStatus::Failed,
+            };
+            events.push_back(ProviderEvent::Activity {
+                turn: turn.clone(),
+                item: Activity {
+                    read_paths: Vec::new(),
+                    id,
+                    kind: ActivityKind::Compaction,
+                    status: final_status,
+                    title: "Context compaction".into(),
+                    detail: None,
+                },
+            });
+        }
     }
 }
 
@@ -398,4 +486,51 @@ fn usage(usage: &Value) -> Option<TokenUsage> {
         cached_input_tokens: cached,
         output_tokens: tokens("output_tokens"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compaction_status_and_boundary_share_one_activity() {
+        let turn = Turn {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-1".into(),
+        };
+        let mut projection = Projection::default();
+        let mut events = VecDeque::new();
+
+        projection.message(
+            &turn,
+            json!({"type": "system", "subtype": "status", "status": "compacting"}),
+            &mut events,
+        );
+        projection.message(
+            &turn,
+            json!({"type": "system", "subtype": "status", "status": null}),
+            &mut events,
+        );
+        projection.message(
+            &turn,
+            json!({"type": "system", "subtype": "compact_boundary", "uuid": "b-1"}),
+            &mut events,
+        );
+
+        let activities: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                ProviderEvent::Activity { item, .. } => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(activities.len(), 3);
+        assert_eq!(activities[0].kind, ActivityKind::Compaction);
+        assert_eq!(activities[0].status, ActivityStatus::Running);
+        assert_eq!(activities[1].id, activities[0].id);
+        assert_eq!(activities[1].status, ActivityStatus::Completed);
+        assert_eq!(activities[2].id, activities[0].id);
+        assert_eq!(activities[2].status, ActivityStatus::Completed);
+    }
 }

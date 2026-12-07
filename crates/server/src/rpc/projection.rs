@@ -461,6 +461,9 @@ fn activity_item(activity: &Activity) -> Value {
         ActivityKind::Search if !activity.is_read() => {
             json!({"type":"file_search","pattern":activity.detail.as_ref().unwrap_or(&activity.title)})
         }
+        ActivityKind::Compaction => {
+            json!({"type":"context_compaction","iceKind":"compaction","title":activity.title})
+        }
         _ => {
             json!({"type":"dynamic_tool","toolName":activity.title,"input":activity.read_paths.first().map(|p|json!({"path":p}))})
         }
@@ -475,7 +478,7 @@ fn activity_item(activity: &Activity) -> Value {
     if let Some(detail) = &activity.detail {
         match item["type"].as_str() {
             Some("command_execution" | "dynamic_tool") => item["output"] = json!(detail),
-            Some("file_change") => item["iceDetail"] = json!(detail),
+            Some("file_change" | "context_compaction") => item["iceDetail"] = json!(detail),
             _ => {}
         }
     }

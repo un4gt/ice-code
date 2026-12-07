@@ -141,6 +141,12 @@ for line in sys.stdin:
                 update("tool_call_update",toolCallId="daemon",status="completed")
             emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
             continue
+        if text == "switch-and-compact":
+            update("config_option_update", configOptions=options("alternate"))
+            update("compaction_update", compactionId="cmp-agy", status="in_progress")
+            update("compaction_update", compactionId="cmp-agy", status="completed", summary="Kept active edits")
+            emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
+            continue
         endpoint = os.environ["GOOGLE_GEMINI_BASE_URL"]
         assert endpoint.startswith("http://127.0.0.1:")
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

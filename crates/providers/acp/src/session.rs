@@ -171,6 +171,18 @@ impl Options {
         Ok(options)
     }
 
+    pub(super) fn current_model(&self) -> Option<&str> {
+        self.model
+            .as_ref()
+            .map(|selector| selector.current_value.as_str())
+    }
+
+    pub(super) fn current_effort(&self) -> Option<&str> {
+        self.thought_level
+            .as_ref()
+            .map(|selector| selector.current_value.as_str())
+    }
+
     pub(super) fn model_change(&self, value: &str) -> io::Result<Option<String>> {
         match &self.model {
             Some(selector) => selector.change(value, "model"),

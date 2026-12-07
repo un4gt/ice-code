@@ -113,6 +113,11 @@ pub fn item(entry: &Value, started: bool) -> Option<Activity> {
             .into(),
             info(entry, "agentPath"),
         ),
+        "contextCompaction" => (
+            ActivityKind::Compaction,
+            "Context compaction".into(),
+            info(entry, "summary").or_else(|| info(entry, "text")),
+        ),
         _ => return None,
     };
     let status = match entry["status"].as_str() {

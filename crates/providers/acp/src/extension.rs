@@ -42,7 +42,7 @@ impl Default for Profile {
             probe_model_efforts: false,
             allow_permission_modes: false,
             allow_plan_mode: false,
-            allow_context: false,
+            allow_context: true,
             allow_steering: false,
             settle_background_work: false,
             rich_tool_fields: false,
@@ -52,10 +52,14 @@ impl Default for Profile {
     }
 }
 
-/// Inspects agent-side state after a prompt finishes to surface failures that
-/// were not reported in the JSON-RPC stop reason.
+/// Inspects agent-side state after a prompt finishes to surface failures or
+/// background context compactions that were not reported in JSON-RPC updates.
 pub trait TurnOutcome: Send {
     fn failure(&self) -> Option<TurnStatus>;
+
+    fn compacted(&self) -> Option<Option<String>> {
+        None
+    }
 }
 
 /// Provider-specific hooks layered onto the generic ACP v1 transport.

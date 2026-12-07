@@ -1832,6 +1832,7 @@ impl Workbench {
                     .view(
                         transcript::Conversation {
                             workspace: &state.workspace,
+                            providers: state.providers.as_ref(),
                             thread: displayed,
                             pending,
                         },

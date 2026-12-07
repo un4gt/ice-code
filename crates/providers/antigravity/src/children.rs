@@ -315,16 +315,37 @@ pub fn history(
     steps.sort_by_key(|step| step["step_index"].as_i64());
     steps.dedup_by_key(|step| step["step_index"].as_i64());
     for (position, step) in steps.iter().enumerate() {
-        let Some(kind) = step["type"]
-            .as_str()
-            .filter(|s| matches!(*s, "PLANNER_RESPONSE" | "USER_INPUT" | "ERROR_MESSAGE"))
-        else {
+        let Some(kind) = step["type"].as_str().filter(|s| {
+            matches!(
+                *s,
+                "PLANNER_RESPONSE" | "USER_INPUT" | "ERROR_MESSAGE" | "CHECKPOINT"
+            )
+        }) else {
             continue;
         };
         let Some(index) = step["step_index"].as_i64() else {
             continue;
         };
         let text = step["content"].as_str().unwrap_or_default();
+        if kind == "CHECKPOINT" {
+            if let Some(run) = thread.runs.last_mut() {
+                let detail = step["content"]
+                    .as_str()
+                    .or_else(|| step["summary"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(8000).collect());
+                run.record_activity(Activity {
+                    id: format!("{index}:compaction"),
+                    title: "Context compaction".into(),
+                    kind: ActivityKind::Compaction,
+                    status: ActivityStatus::Completed,
+                    read_paths: vec![],
+                    detail,
+                });
+            }
+            continue;
+        }
         if kind == "USER_INPUT" || thread.runs.is_empty() {
             if let Some(run) = thread.runs.last_mut().filter(|r| r.status.is_active()) {
                 run.finish(RunStatus::Completed, None);

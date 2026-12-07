@@ -175,6 +175,11 @@ pub enum ProviderEvent {
         item_id: String,
         questions: Vec<serde_json::Value>,
     },
+    ModelChanged {
+        turn: Turn,
+        model: Option<String>,
+        reasoning_effort: Option<Option<String>>,
+    },
     TurnFinished {
         turn: Turn,
         status: TurnStatus,

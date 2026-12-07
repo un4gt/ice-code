@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use ice::orchestration::{Activity, ActivityKind, ActivityStatus, ApprovalKind, ApprovalPrompt};
 use serde_json::Value;
 
-use ice_provider::{DETAIL_BYTES, ProviderEvent, Turn};
+use ice_provider::{DETAIL_BYTES, ProviderEvent, Turn, TurnStatus};
 
 #[derive(Default)]
 pub(super) struct Updates {
@@ -11,6 +11,9 @@ pub(super) struct Updates {
     last_chunk: Option<(Chunk, String)>,
     sequence: u64,
     thoughts: HashSet<String>,
+    compactions: u64,
+    active_compaction: Option<String>,
+    pub(super) saw_compaction: bool,
     pub(super) tools: HashMap<String, Tool>,
 }
 
@@ -40,12 +43,173 @@ impl Updates {
                 self.last_chunk = None;
                 plan(turn, update)
             }
+            Some("compaction_update") => {
+                self.last_chunk = None;
+                self.compaction_update(turn, update)
+            }
+            Some("compaction_summary_chunk") => {
+                self.last_chunk = None;
+                self.compaction_summary_chunk(turn, update)
+            }
             Some("user_message_chunk") => {
                 self.last_chunk = None;
                 None
             }
             _ => None,
         }
+    }
+
+    pub(super) fn start_compaction(&mut self, turn: &Turn) -> ProviderEvent {
+        self.saw_compaction = true;
+        let id = self.active_compaction.clone().unwrap_or_else(|| {
+            self.compactions += 1;
+            let id = format!("acp:compaction:{}:{}", turn.turn_id, self.compactions);
+            self.active_compaction = Some(id.clone());
+            id
+        });
+        ProviderEvent::Activity {
+            turn: turn.clone(),
+            item: Activity {
+                read_paths: Vec::new(),
+                id,
+                kind: ActivityKind::Compaction,
+                status: ActivityStatus::Running,
+                title: "Context compaction".into(),
+                detail: None,
+            },
+        }
+    }
+
+    pub(super) fn finish_compaction(
+        &mut self,
+        turn: &Turn,
+        status: &TurnStatus,
+    ) -> Option<ProviderEvent> {
+        let id = self.active_compaction.take()?;
+        let final_status = match status {
+            TurnStatus::Completed => ActivityStatus::Completed,
+            TurnStatus::Interrupted => ActivityStatus::Interrupted,
+            TurnStatus::Failed { .. }
+            | TurnStatus::UsageLimit { .. }
+            | TurnStatus::InvalidHistory { .. } => ActivityStatus::Failed,
+        };
+        Some(ProviderEvent::Activity {
+            turn: turn.clone(),
+            item: Activity {
+                read_paths: Vec::new(),
+                id,
+                kind: ActivityKind::Compaction,
+                status: final_status,
+                title: "Context compaction".into(),
+                detail: None,
+            },
+        })
+    }
+
+    pub(super) fn record_completed_compaction(
+        &mut self,
+        turn: &Turn,
+        detail: Option<String>,
+    ) -> ProviderEvent {
+        self.saw_compaction = true;
+        self.compactions += 1;
+        ProviderEvent::Activity {
+            turn: turn.clone(),
+            item: Activity {
+                read_paths: Vec::new(),
+                id: format!("acp:compaction:{}:{}", turn.turn_id, self.compactions),
+                kind: ActivityKind::Compaction,
+                status: ActivityStatus::Completed,
+                title: "Context compaction".into(),
+                detail: detail.and_then(bounded),
+            },
+        }
+    }
+
+    fn compaction_update(&mut self, turn: &Turn, update: &Value) -> Option<ProviderEvent> {
+        self.saw_compaction = true;
+        let status = match update["status"].as_str() {
+            Some("completed" | "done") => ActivityStatus::Completed,
+            Some("failed" | "error") => ActivityStatus::Failed,
+            Some("cancelled" | "canceled" | "interrupted") => ActivityStatus::Interrupted,
+            Some("in_progress" | "running" | "started") | None => ActivityStatus::Running,
+            Some(_) => ActivityStatus::Running,
+        };
+        let remote_id = update["compactionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("acp:compaction:{id}"));
+        let id = if status == ActivityStatus::Running {
+            match (&self.active_compaction, remote_id) {
+                (Some(existing), _) => existing.clone(),
+                (None, Some(id)) => {
+                    self.active_compaction = Some(id.clone());
+                    id
+                }
+                (None, None) => {
+                    self.compactions += 1;
+                    let id = format!("acp:compaction:{}:{}", turn.turn_id, self.compactions);
+                    self.active_compaction = Some(id.clone());
+                    id
+                }
+            }
+        } else {
+            self.active_compaction
+                .take()
+                .or(remote_id)
+                .unwrap_or_else(|| {
+                    self.compactions += 1;
+                    format!("acp:compaction:{}:{}", turn.turn_id, self.compactions)
+                })
+        };
+        let detail = field(update, &["summary", "text", "error", "message"]);
+        Some(ProviderEvent::Activity {
+            turn: turn.clone(),
+            item: Activity {
+                read_paths: Vec::new(),
+                id,
+                kind: ActivityKind::Compaction,
+                status,
+                title: "Context compaction".into(),
+                detail,
+            },
+        })
+    }
+
+    fn compaction_summary_chunk(&mut self, turn: &Turn, update: &Value) -> Option<ProviderEvent> {
+        let delta = update["content"]["text"]
+            .as_str()
+            .or_else(|| update["delta"].as_str())
+            .or_else(|| update["text"].as_str())
+            .filter(|text| !text.is_empty())?;
+        self.saw_compaction = true;
+        if let Some(id) = self.active_compaction.clone() {
+            return Some(ProviderEvent::ActivityDelta {
+                turn: turn.clone(),
+                item_id: id,
+                delta: delta.to_owned(),
+            });
+        }
+        let id = update["compactionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("acp:compaction:{id}"))
+            .unwrap_or_else(|| {
+                self.compactions += 1;
+                format!("acp:compaction:{}:{}", turn.turn_id, self.compactions)
+            });
+        self.active_compaction = Some(id.clone());
+        Some(ProviderEvent::Activity {
+            turn: turn.clone(),
+            item: Activity {
+                read_paths: Vec::new(),
+                id,
+                kind: ActivityKind::Compaction,
+                status: ActivityStatus::Running,
+                title: "Context compaction".into(),
+                detail: bounded(delta.to_owned()),
+            },
+        })
     }
 
     fn chunk(&mut self, turn: &Turn, update: &Value, kind: Chunk) -> Option<ProviderEvent> {
@@ -358,4 +522,53 @@ fn combine<const N: usize>(parts: [Option<String>; N]) -> Option<String> {
 fn bounded(mut text: String) -> Option<String> {
     text.truncate(text.floor_char_boundary(DETAIL_BYTES.min(text.len())));
     (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compaction_updates_and_summary_chunks_share_one_activity() {
+        let turn = Turn {
+            thread_id: "s-1".into(),
+            turn_id: "t-1".into(),
+        };
+        let mut updates = Updates::new(true);
+
+        let started = updates.start_compaction(&turn);
+        let ProviderEvent::Activity { item: first, .. } = started else {
+            panic!("expected Activity");
+        };
+        assert_eq!(first.kind, ActivityKind::Compaction);
+        assert_eq!(first.status, ActivityStatus::Running);
+
+        let chunk = updates.event(
+            &turn,
+            &json!({"sessionUpdate":"compaction_summary_chunk","content":{"type":"text","text":"Retained plan"}}),
+        );
+        assert!(matches!(
+            chunk,
+            Some(ProviderEvent::ActivityDelta { item_id, delta, .. })
+                if item_id == first.id && delta == "Retained plan"
+        ));
+
+        let completed = updates.event(
+            &turn,
+            &json!({"sessionUpdate":"compaction_update","compactionId":"remote-1","status":"completed"}),
+        );
+        assert!(matches!(
+            completed,
+            Some(ProviderEvent::Activity { item, .. })
+                if item.id == first.id
+                    && item.kind == ActivityKind::Compaction
+                    && item.status == ActivityStatus::Completed
+        ));
+        assert!(
+            updates
+                .finish_compaction(&turn, &TurnStatus::Completed)
+                .is_none()
+        );
+    }
 }

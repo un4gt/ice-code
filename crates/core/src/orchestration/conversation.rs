@@ -28,6 +28,7 @@ pub enum ActivityKind {
     Tool,
     Search,
     Agent,
+    Compaction,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

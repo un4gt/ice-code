@@ -71,6 +71,10 @@ impl Run {
         Ok(run)
     }
 
+    pub(super) fn start_compaction(&mut self, events: &mut VecDeque<ProviderEvent>) {
+        self.transcript.compaction_started(&self.turn, events);
+    }
+
     fn submit(&mut self, rpc: &mut Rpc, command: &'static str, mut frame: Value) -> io::Result<()> {
         frame["type"] = json!(command);
         let id = rpc.submit(frame)?;
@@ -282,9 +286,10 @@ impl Run {
         match pending.command {
             "compact" => {
                 let data = reply.data("compact")?;
-                self.transcript.notice(
+                self.transcript.compaction_finished(
                     &self.turn,
-                    data["summary"].as_str().unwrap_or("Context compacted."),
+                    ice::orchestration::ActivityStatus::Completed,
+                    data["summary"].as_str(),
                     events,
                 );
                 return Ok(Progress::Finish(TurnStatus::Completed));

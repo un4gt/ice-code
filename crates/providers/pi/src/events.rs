@@ -10,6 +10,8 @@ pub(super) struct Transcript {
     assistant: u64,
     message_ended: bool,
     activities: BTreeMap<String, Activity>,
+    compactions: u64,
+    active_compaction: Option<String>,
     notices: u64,
     usage: TokenUsage,
     status: Option<TurnStatus>,
@@ -44,6 +46,20 @@ impl Transcript {
             }
             Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
                 self.tool(turn, frame, pending);
+            }
+            Some("auto_compaction_start") => self.compaction_started(turn, pending),
+            Some("auto_compaction_end") => {
+                let status = if frame["aborted"] == true {
+                    ActivityStatus::Interrupted
+                } else if frame["errorMessage"].as_str().is_some() {
+                    ActivityStatus::Failed
+                } else {
+                    ActivityStatus::Completed
+                };
+                let summary = frame["result"]["summary"]
+                    .as_str()
+                    .or_else(|| frame["errorMessage"].as_str());
+                self.compaction_finished(turn, status, summary, pending);
             }
             Some("auto_retry_end") if frame["success"] == false => {
                 let message = frame["finalError"]
@@ -86,6 +102,60 @@ impl Transcript {
                 item,
             });
         }
+    }
+
+    pub(super) fn compaction_started(
+        &mut self,
+        turn: &Turn,
+        pending: &mut VecDeque<ProviderEvent>,
+    ) {
+        if self.active_compaction.is_some() {
+            return;
+        }
+        self.compactions += 1;
+        let id = format!("{}-compaction-{}", turn.turn_id, self.compactions);
+        let item = Activity {
+            read_paths: Vec::new(),
+            id: id.clone(),
+            kind: ActivityKind::Compaction,
+            status: ActivityStatus::Running,
+            title: "Context compaction".into(),
+            detail: None,
+        };
+        self.active_compaction = Some(id.clone());
+        self.activities.insert(id, item.clone());
+        pending.push_back(ProviderEvent::Activity {
+            turn: turn.clone(),
+            item,
+        });
+    }
+
+    pub(super) fn compaction_finished(
+        &mut self,
+        turn: &Turn,
+        status: ActivityStatus,
+        summary: Option<&str>,
+        pending: &mut VecDeque<ProviderEvent>,
+    ) {
+        let id = self.active_compaction.take().unwrap_or_else(|| {
+            self.compactions += 1;
+            format!("{}-compaction-{}", turn.turn_id, self.compactions)
+        });
+        self.activities.remove(&id);
+        pending.push_back(ProviderEvent::Activity {
+            turn: turn.clone(),
+            item: Activity {
+                read_paths: Vec::new(),
+                id,
+                kind: ActivityKind::Compaction,
+                status,
+                title: "Context compaction".into(),
+                detail: summary
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(limit),
+            },
+        });
     }
 
     pub(super) fn notice(

@@ -8,7 +8,7 @@ use ice::orchestration::{
     SteeredMessage, Thread, TimelineEntry, Workspace,
 };
 use ice_code_server::local::{
-    Session,
+    ProviderCatalogs, Session,
     diff::{self, TurnFile},
 };
 use iced::{
@@ -42,6 +42,7 @@ pub(super) const RAIL_WIDTH: f32 = navigation::WIDTH;
 
 pub(super) struct Conversation<'a> {
     pub(super) workspace: &'a Workspace,
+    pub(super) providers: Option<&'a ProviderCatalogs>,
     pub(super) thread: Option<&'a Thread>,
     pub(super) pending: Option<&'a PendingMessage>,
 }
@@ -504,6 +505,7 @@ impl Transcript {
         let tt = i18n::transcript();
         let Conversation {
             workspace,
+            providers,
             thread,
             pending,
         } = conversation;
@@ -551,6 +553,7 @@ impl Transcript {
                 )
             })
         };
+        let mut previous_run: Option<&Run> = None;
         for run in runs {
             let prompt = cards.prompt(
                 thread_id,
@@ -564,9 +567,16 @@ impl Transcript {
                 formatted(&run.message_id),
                 session,
             );
-            let mut content = column![prompt]
+            let mut content = column![]
                 .spacing(preferences.typography.chat_size() * 0.8)
                 .width(Fill);
+            if let Some(previous) = previous_run
+                && let Some(divider) = cards.model_change(previous, run, providers)
+            {
+                content = content.push(divider);
+            }
+            previous_run = Some(run);
+            content = content.push(prompt);
 
             let entries = build_run_items(run, workspace);
             let has_active_subagent = entries.iter().any(|entry| {
@@ -642,6 +652,9 @@ impl Transcript {
                         group += 1;
                         cards.work(run, current_group, actions, live, &self.expanded)
                     }
+                    RunItemView::Compaction(activity) => {
+                        cards.compaction(run.id, activity, &self.expanded)
+                    }
                     RunItemView::Subagent(task, child) => cards.subagent_card(task, child),
                 }
             };
@@ -660,6 +673,12 @@ impl Transcript {
                     for (idx, entry) in before {
                         content = content.push(render_entry(idx, entry));
                     }
+                } else {
+                    for (idx, entry) in before {
+                        if matches!(entry, RunItemView::Compaction(_)) {
+                            content = content.push(render_entry(idx, entry));
+                        }
+                    }
                 }
                 for (idx, entry) in iter {
                     content = content.push(render_entry(idx, entry));
@@ -668,10 +687,21 @@ impl Transcript {
                 let had_subagents = entries
                     .iter()
                     .any(|entry| matches!(entry, RunItemView::Subagent(_, _)));
+                let had_compaction = entries
+                    .iter()
+                    .any(|entry| matches!(entry, RunItemView::Compaction(_)));
+                let has_live_compaction = entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        RunItemView::Compaction(item) if item.status == ActivityStatus::Running
+                    )
+                });
                 for (idx, entry) in entries.into_iter().enumerate() {
                     content = content.push(render_entry(idx, entry));
                 }
-                if (group == 0 && !had_subagents) || (run.status.is_active() && !has_live_group) {
+                if (group == 0 && !had_subagents && !had_compaction)
+                    || (run.status.is_active() && !has_live_group && !has_live_compaction)
+                {
                     content =
                         content.push(cards.work(run, group, Vec::new(), None, &self.expanded));
                 }
@@ -865,6 +895,7 @@ enum RunItemView<'a> {
     Reply(&'a AssistantMessage),
     Steer(&'a SteeredMessage, bool),
     ActivityGroup(Vec<&'a Activity>),
+    Compaction(&'a Activity),
     Subagent(&'a DelegatedTask, &'a Thread),
 }
 
@@ -923,6 +954,11 @@ fn build_run_items<'a>(run: &'a Run, workspace: &'a Workspace) -> Vec<RunItemVie
                 }
             }
             TimelineEntry::Activity(activity) => {
+                if activity.kind == ice::orchestration::ActivityKind::Compaction {
+                    flush_activities(&mut pending_activities, &mut entries);
+                    entries.push(RunItemView::Compaction(activity));
+                    continue;
+                }
                 if cards::mcp_presentation::is_delegate_task(activity)
                     && activity.status != ActivityStatus::Failed
                     && !run_tasks.is_empty()
@@ -972,7 +1008,9 @@ fn find_final_reply(entries: &[RunItemView<'_>]) -> Option<usize> {
         !entries[idx + 1..].iter().any(|entry| {
             matches!(
                 entry,
-                RunItemView::ActivityGroup(_) | RunItemView::Subagent(_, _)
+                RunItemView::ActivityGroup(_)
+                    | RunItemView::Compaction(_)
+                    | RunItemView::Subagent(_, _)
             )
         })
     };

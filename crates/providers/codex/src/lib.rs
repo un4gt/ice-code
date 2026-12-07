@@ -1101,6 +1101,39 @@ mod tests {
         )
         .ok_or_else(|| io::Error::other("missing final summary"))?;
         assert_eq!(completed.detail.as_deref(), Some("First\n\nSecond"));
+
+        let started_compaction = activity::event(
+            "item/started",
+            &json!({"threadId":"t","turnId":"r","item":{"type":"contextCompaction","id":"cmp-1"}}),
+        );
+        assert!(matches!(
+            started_compaction,
+            Some(ProviderEvent::Activity {
+                item: ice::orchestration::Activity {
+                    id,
+                    kind: ice::orchestration::ActivityKind::Compaction,
+                    status: ice::orchestration::ActivityStatus::Running,
+                    ..
+                },
+                ..
+            }) if id == "cmp-1"
+        ));
+        let finished_compaction = activity::event(
+            "item/completed",
+            &json!({"threadId":"t","turnId":"r","item":{"type":"contextCompaction","id":"cmp-1","status":"completed"}}),
+        );
+        assert!(matches!(
+            finished_compaction,
+            Some(ProviderEvent::Activity {
+                item: ice::orchestration::Activity {
+                    id,
+                    kind: ice::orchestration::ActivityKind::Compaction,
+                    status: ice::orchestration::ActivityStatus::Completed,
+                    ..
+                },
+                ..
+            }) if id == "cmp-1"
+        ));
         Ok(())
     }
 

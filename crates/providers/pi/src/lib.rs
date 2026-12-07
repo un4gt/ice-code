@@ -515,7 +515,9 @@ impl Provider for Pi {
                     thread_id: request.thread_id.to_owned(),
                     turn_id: Uuid::new_v4().to_string(),
                 };
-                self.active = Some(Run::start(turn.clone(), false, &mut self.rpc, params)?);
+                let mut run = Run::start(turn.clone(), false, &mut self.rpc, params)?;
+                run.start_compaction(&mut self.events);
+                self.active = Some(run);
                 return Ok(turn);
             }
             let accepts_images = model.has_images();

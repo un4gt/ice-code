@@ -181,7 +181,12 @@ function sdkMessage(run, start, message) {
       run.tasks.delete(message.task_id);
       run.awaited.delete(message.task_id);
     }
-    if (["task_started","task_notification"].includes(message.subtype)) event(run,"message",{message});
+    if (
+      ["task_started", "task_notification", "compact_boundary"].includes(message.subtype)
+      || (message.subtype === "status" && (message.status === "compacting" || message.status == null))
+    ) {
+      event(run, "message", { message });
+    }
   }
   if (message.parent_tool_use_id != null || message.isReplay === true) return;
   if (message.session_id && message.session_id !== start.session_id) {

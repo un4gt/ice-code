@@ -87,10 +87,14 @@ impl ActiveTurn {
         }
     }
 
-    pub(super) fn command(&mut self, boundary: Option<String>) {
+    pub(super) fn command(&mut self, boundary: Option<String>, is_compaction: bool) {
         self.pending_input.clear();
         self.command_boundary = Some(boundary);
         self.delivered = true;
+        if is_compaction {
+            self.projection
+                .compaction_started(&self.turn, &mut self.events);
+        }
         self.check_delivery();
     }
 
@@ -310,6 +314,15 @@ impl ActiveTurn {
                         self.projection
                             .history(&self.turn, &message, &mut self.events)
                     }
+                    Some("compaction") => self.projection.compaction_finished(
+                        &self.turn,
+                        message["id"].as_str().map(|id| format!("{id}/compaction")),
+                        ice::orchestration::ActivityStatus::Completed,
+                        message["summary"]
+                            .as_str()
+                            .or_else(|| message["text"].as_str()),
+                        &mut self.events,
+                    ),
                     Some("idle") => {
                         self.terminal = Some(match message["outcome"].as_str() {
                             Some("succeeded") => TurnStatus::Completed,
@@ -387,7 +400,10 @@ impl ActiveTurn {
                     newer.reverse();
                     return Ok(Some(newer));
                 }
-                if matches!(message["type"].as_str(), Some("assistant" | "idle")) {
+                if matches!(
+                    message["type"].as_str(),
+                    Some("assistant" | "idle" | "compaction")
+                ) {
                     newer.push(message);
                 }
             }
@@ -435,6 +451,8 @@ impl ActiveTurn {
         }
         self.requests.clear(&mut self.events);
         if let Some(status) = self.terminal.take() {
+            self.projection
+                .finish_compaction(&self.turn, &status, &mut self.events);
             self.events.push_back(ProviderEvent::TurnFinished {
                 turn: self.turn.clone(),
                 status,

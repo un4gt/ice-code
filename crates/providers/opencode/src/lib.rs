@@ -450,7 +450,7 @@ impl Provider for OpenCode {
                     .and_then(|m| m["id"].as_str())
                     .map(str::to_owned);
                 self.active = Some(ActiveTurn::new(turn.clone(), stream));
-                self.active(&turn)?.command(boundary);
+                self.active(&turn)?.command(boundary, endpoint == "compact");
                 Api::send(
                     instance
                         .api

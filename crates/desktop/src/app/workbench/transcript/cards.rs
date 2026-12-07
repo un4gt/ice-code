@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use ice::orchestration::{
-    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, DelegatedTask, Run,
-    RunStatus, Thread,
+    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, DelegatedTask,
+    ModelSelection, ModelSpeed, Run, RunStatus, Thread,
 };
 use ice_code_server::local::{
-    Session,
+    ProviderCatalogs, Session,
     diff::{PatchKind, TurnFile},
 };
 use ice_ui::tooltip::tooltip;
@@ -250,6 +250,112 @@ impl Cards<'_> {
         card.into()
     }
 
+    pub(super) fn model_change<'a>(
+        &self,
+        previous: &Run,
+        current: &Run,
+        providers: Option<&ProviderCatalogs>,
+    ) -> Option<Element<'a, Message>> {
+        let (from, to) = model_change_labels(previous, current, providers)?;
+        let size = (self.preferences.typography.chat_size() * 0.85).clamp(11.0, 12.5);
+        let label = text(format!("{from} → {to}"))
+            .size(size)
+            .color(self.colors.muted)
+            .wrapping(text::Wrapping::None);
+        Some(timeline_divider(label, self.colors))
+    }
+
+    pub(super) fn compaction<'a>(
+        &self,
+        run_id: Uuid,
+        item: &'a Activity,
+        expanded: &HashSet<Disclosure>,
+    ) -> Element<'a, Message> {
+        let cs = self.colors;
+        let tt = i18n::transcript();
+        let size = (self.preferences.typography.chat_size() * 0.88).clamp(11.5, 13.0);
+        let (color, label): (iced::Color, Element<'a, Message>) = match item.status {
+            ActivityStatus::Running => (
+                cs.muted,
+                activity::animated(tt.compacting_context.into(), size, cs),
+            ),
+            ActivityStatus::Completed => (
+                cs.muted,
+                text(tt.context_compacted)
+                    .size(size)
+                    .color(cs.muted)
+                    .wrapping(text::Wrapping::None)
+                    .into(),
+            ),
+            ActivityStatus::Failed => (
+                cs.danger,
+                text(tt.context_compaction_failed)
+                    .size(size)
+                    .color(cs.danger)
+                    .wrapping(text::Wrapping::None)
+                    .into(),
+            ),
+            ActivityStatus::Interrupted => {
+                let muted = cs.muted.scale_alpha(0.65);
+                (
+                    muted,
+                    text(tt.context_compaction_stopped)
+                        .size(size)
+                        .color(muted)
+                        .wrapping(text::Wrapping::None)
+                        .into(),
+                )
+            }
+        };
+        let detail = item
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty() && item.status != ActivityStatus::Running);
+        let mut center = row![lucide::MINIMIZE_2.sized(size).color(color), label]
+            .align_y(Center)
+            .spacing(6);
+        let Some(detail) = detail else {
+            return timeline_divider(center, cs);
+        };
+        let key = Disclosure::Activity(run_id, item.id.clone());
+        let open = expanded.contains(&key);
+        let arrow = if open {
+            lucide::CHEVRON_DOWN
+        } else {
+            lucide::CHEVRON_RIGHT
+        };
+        center = center.push(arrow.sized(size).color(color));
+        let toggle = shadcn_iced::primitive::Pressable::new(center)
+            .padding([2.0, 6.0])
+            .focusable(true)
+            .style(|theme, status| {
+                shadcn_iced::button::style(theme, status, shadcn_iced::button::Variant::Ghost)
+            })
+            .on_press(Message::Toggle(key));
+        let divider = timeline_divider(toggle, cs);
+        if !open {
+            return divider;
+        }
+        let body = style::surface(
+            self.selection.plain(
+                detail,
+                (size - 0.5).max(10.5),
+                self.preferences.typography.chat_font.font(),
+                Some(if item.status == ActivityStatus::Failed {
+                    cs.danger
+                } else {
+                    cs.muted
+                }),
+            ),
+            cs.surface,
+            8.0,
+        )
+        .padding([8, 11])
+        .width(Fill);
+        column![divider, body].spacing(6).width(Fill).into()
+    }
+
     pub(super) fn subagent_card<'a>(
         &self,
         task: &'a DelegatedTask,
@@ -323,6 +429,107 @@ impl Cards<'_> {
             header.into()
         }
     }
+}
+
+fn divider_rule<'a, M: 'a>(cs: Colors) -> Element<'a, M> {
+    container(Space::new().width(Fill).height(1.0))
+        .style(move |_| container::Style {
+            background: Some(cs.line.scale_alpha(0.75).into()),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn timeline_divider<'a, M: 'a>(center: impl Into<Element<'a, M>>, cs: Colors) -> Element<'a, M> {
+    container(
+        row![divider_rule(cs), center.into(), divider_rule(cs)]
+            .align_y(Center)
+            .spacing(12)
+            .width(Fill),
+    )
+    .padding([4, 0])
+    .width(Fill)
+    .into()
+}
+
+fn model_change_labels(
+    previous: &Run,
+    current: &Run,
+    providers: Option<&ProviderCatalogs>,
+) -> Option<(String, String)> {
+    if previous.model == current.model
+        && previous.options.reasoning_effort == current.options.reasoning_effort
+        && previous.options.speed == current.options.speed
+    {
+        return None;
+    }
+    let (prev_name, prev_provider) = resolve_model_name(&previous.model, providers);
+    let (curr_name, curr_provider) = resolve_model_name(&current.model, providers);
+    let disambiguate_provider =
+        previous.model.instance_id != current.model.instance_id && prev_name == curr_name;
+    let show_speed = previous.options.speed != current.options.speed
+        || previous.options.speed == Some(ModelSpeed::Fast)
+        || current.options.speed == Some(ModelSpeed::Fast);
+    let from = format_model_label(
+        prev_name,
+        disambiguate_provider.then_some(prev_provider),
+        previous,
+        show_speed,
+    );
+    let to = format_model_label(
+        curr_name,
+        disambiguate_provider.then_some(curr_provider),
+        current,
+        show_speed,
+    );
+    (from != to).then_some((from, to))
+}
+
+fn resolve_model_name<'a>(
+    selection: &'a ModelSelection,
+    providers: Option<&'a ProviderCatalogs>,
+) -> (&'a str, &'a str) {
+    let Some(catalog) = providers.and_then(|catalogs| catalogs.get(&selection.instance_id)) else {
+        return (selection.model.as_str(), selection.instance_id.as_str());
+    };
+    let name = catalog
+        .models
+        .iter()
+        .find(|entry| entry.matches_slug(&selection.model))
+        .map_or(selection.model.as_str(), |entry| entry.name.as_str());
+    let provider = if catalog.display_name.trim().is_empty() {
+        selection.instance_id.as_str()
+    } else {
+        catalog.display_name.as_str()
+    };
+    (name, provider)
+}
+
+fn format_model_label(name: &str, provider: Option<&str>, run: &Run, show_speed: bool) -> String {
+    let locale = i18n::current();
+    let mut parts = Vec::with_capacity(4);
+    if let Some(provider) = provider {
+        parts.push(format!("{provider} · {name}"));
+    } else {
+        parts.push(name.to_owned());
+    }
+    if let Some(effort) = run
+        .options
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+    {
+        parts.push(locale.effort_label(effort));
+    }
+    if show_speed {
+        let ct = locale.composer();
+        match run.options.speed {
+            Some(ModelSpeed::Fast) => parts.push(ct.speed_fast.to_owned()),
+            Some(ModelSpeed::Standard) | None => parts.push(ct.speed_standard.to_owned()),
+        }
+    }
+    parts.join(" ")
 }
 
 fn attachment_card<'a>(

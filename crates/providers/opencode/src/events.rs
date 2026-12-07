@@ -11,14 +11,106 @@ use super::stream::Event;
 pub(super) struct Projection {
     finished_text: HashSet<String>,
     activities: HashMap<String, Activity>,
+    compactions: u64,
+    active_compaction: Option<String>,
     snapshot_tools: HashSet<String>,
     usage_steps: HashSet<String>,
     usage: TokenUsage,
 }
 
 impl Projection {
+    pub(super) fn compaction_started(&mut self, turn: &Turn, out: &mut VecDeque<ProviderEvent>) {
+        if self.active_compaction.is_some() {
+            return;
+        }
+        self.compactions += 1;
+        let id = format!("{}/compaction/{}", turn.turn_id, self.compactions);
+        self.active_compaction = Some(id.clone());
+        self.activity(
+            turn,
+            Activity {
+                read_paths: Vec::new(),
+                id,
+                kind: ActivityKind::Compaction,
+                status: ActivityStatus::Running,
+                title: "Context compaction".into(),
+                detail: None,
+            },
+            out,
+        );
+    }
+
+    pub(super) fn compaction_finished(
+        &mut self,
+        turn: &Turn,
+        stable_id: Option<String>,
+        status: ActivityStatus,
+        summary: Option<&str>,
+        out: &mut VecDeque<ProviderEvent>,
+    ) {
+        let id = self
+            .active_compaction
+            .take()
+            .or(stable_id)
+            .unwrap_or_else(|| {
+                self.compactions += 1;
+                format!("{}/compaction/{}", turn.turn_id, self.compactions)
+            });
+        self.activity(
+            turn,
+            Activity {
+                read_paths: Vec::new(),
+                id,
+                kind: ActivityKind::Compaction,
+                status,
+                title: "Context compaction".into(),
+                detail: summary
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(detail),
+            },
+            out,
+        );
+    }
+
+    pub(super) fn finish_compaction(
+        &mut self,
+        turn: &Turn,
+        status: &TurnStatus,
+        out: &mut VecDeque<ProviderEvent>,
+    ) {
+        if self.active_compaction.is_none() {
+            return;
+        }
+        let status = match status {
+            TurnStatus::Completed => ActivityStatus::Completed,
+            TurnStatus::Interrupted => ActivityStatus::Interrupted,
+            TurnStatus::Failed { .. }
+            | TurnStatus::UsageLimit { .. }
+            | TurnStatus::InvalidHistory { .. } => ActivityStatus::Failed,
+        };
+        self.compaction_finished(turn, None, status, None, out);
+    }
+
     pub(super) fn event(&mut self, turn: &Turn, event: Event, out: &mut VecDeque<ProviderEvent>) {
         let data = &event.data;
+        match event.kind.as_str() {
+            "session.compaction.started" => {
+                self.compaction_started(turn, out);
+                return;
+            }
+            "session.compacted" | "session.compaction.ended" => {
+                self.compaction_finished(
+                    turn,
+                    None,
+                    ActivityStatus::Completed,
+                    data["summary"].as_str(),
+                    out,
+                );
+                return;
+            }
+            _ => {}
+        }
         let Some(message) = data["assistantMessageID"].as_str() else {
             return;
         };
@@ -116,6 +208,13 @@ impl Projection {
                     thoughts += 1;
                 }
                 Some("tool") => self.tool_history(turn, id, part, out),
+                Some("compaction") => self.compaction_finished(
+                    turn,
+                    Some(format!("{id}/compaction")),
+                    ActivityStatus::Completed,
+                    part["summary"].as_str().or_else(|| part["text"].as_str()),
+                    out,
+                ),
                 _ => {}
             }
         }

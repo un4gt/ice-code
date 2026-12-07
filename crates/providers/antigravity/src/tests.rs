@@ -557,3 +557,129 @@ fn internal_auth_errors_only_prompt_for_login_for_a_signed_out_google_instance()
         assert_eq!(auth_error(error, google).kind(), expected);
     }
 }
+
+#[tokio::test]
+async fn antigravity_model_switch_compaction_and_checkpoint_fallback_emit_events() -> io::Result<()>
+{
+    use ice::orchestration::{ActivityKind, ActivityStatus, ModelSelection, TurnOptions};
+    use ice_provider::{Provider, ProviderEvent, ThreadRequest, TurnRequest, TurnStatus};
+
+    // 1. Live ACP config_option_update + compaction_update
+    let root = tempfile::tempdir()?;
+    let config = fixture(root.path())?;
+    let launch = Launch::prepare(&config, root.path(), "agy-live", &mut Default::default()).await?;
+    fs::write(
+        launch
+            .profile
+            .join("antigravity-acp/antigravity-oauth-token"),
+        "fixture-account",
+    )?;
+    let mut agent =
+        acp::Acp::connect(&launch.config(), root.path(), root.path(), "agy-live").await?;
+    let native = agent
+        .open_thread(ThreadRequest::New {
+            cwd: root.path(),
+            model: Some("fixture-model"),
+        })
+        .await?;
+    let turn = agent
+        .start_turn(TurnRequest {
+            thread_id: &native,
+            model: Some("fixture-model"),
+            workspace: Some(root.path()),
+            text: "switch-and-compact",
+            context: &[],
+            options: &TurnOptions::default(),
+            output_instructions: None,
+            files: &[],
+        })
+        .await?;
+
+    let mut saw_model_change = false;
+    let mut compactions = Vec::new();
+    loop {
+        match agent.next_event().await? {
+            ProviderEvent::ModelChanged {
+                turn: actual,
+                model,
+                reasoning_effort,
+            } if actual == turn => {
+                assert_eq!(model.as_deref(), Some("alternate"));
+                assert_eq!(reasoning_effort, Some(Some("medium".into())));
+                saw_model_change = true;
+            }
+            ProviderEvent::Activity { turn: actual, item }
+                if actual == turn && item.kind == ActivityKind::Compaction =>
+            {
+                compactions.push((item.id, item.status, item.detail));
+            }
+            ProviderEvent::TurnFinished {
+                turn: actual,
+                status: TurnStatus::Completed,
+            } if actual == turn => break,
+            _ => {}
+        }
+    }
+    agent.shutdown().await?;
+    assert!(saw_model_change);
+    assert_eq!(compactions.len(), 2);
+    assert_eq!(compactions[0].0, compactions[1].0);
+    assert_eq!(compactions[0].1, ActivityStatus::Running);
+    assert_eq!(compactions[1].1, ActivityStatus::Completed);
+    assert_eq!(compactions[1].2.as_deref(), Some("Kept active edits"));
+
+    // 2. Baseline CHECKPOINT fallback + subagent history CHECKPOINT
+    let dir = tempfile::tempdir()?;
+    let logs = dir.path().join("brain/conv-1/.system_generated/logs");
+    fs::create_dir_all(&logs)?;
+    let transcript = logs.join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        concat!(
+            r#"{"step_index":1,"type":"USER_INPUT","content":"Start"}"#,
+            "\n",
+            r#"{"step_index":2,"type":"CHECKPOINT","content":"Old checkpoint"}"#,
+            "\n",
+        ),
+    )?;
+    let baseline = outcome::Baseline::start(dir.path(), "conv-1")
+        .ok_or_else(|| io::Error::other("missing baseline"))?;
+    assert!(baseline.compacted().is_none());
+    let mut file = fs::OpenOptions::new().append(true).open(&transcript)?;
+    std::io::Write::write_all(
+        &mut file,
+        br#"{"step_index":3,"type":"CHECKPOINT","summary":"Compacted after step 2"}"#,
+    )?;
+    std::io::Write::write_all(&mut file, b"\n")?;
+    assert_eq!(
+        baseline.compacted(),
+        Some(Some("Compacted after step 2".into()))
+    );
+
+    let parent = dir.path().join("brain/parent/.system_generated");
+    fs::create_dir_all(parent.join("subagents"))?;
+    fs::write(
+        parent.join("subagents/conv-1.json"),
+        br#"{"conversationId":"conv-1","subagentDescriptor":{"role":"Worker"}}"#,
+    )?;
+    let model = ModelSelection {
+        instance_id: "antigravity".into(),
+        model: "fixture-model".into(),
+    };
+    let history = children::history(dir.path(), "parent", &["conv-1".into()], &model)?;
+    let history_compactions: Vec<_> = history.runs[0]
+        .activities
+        .iter()
+        .filter(|a| a.kind == ActivityKind::Compaction)
+        .collect();
+    assert_eq!(history_compactions.len(), 2);
+    assert_eq!(
+        history_compactions[0].detail.as_deref(),
+        Some("Old checkpoint")
+    );
+    assert_eq!(
+        history_compactions[1].detail.as_deref(),
+        Some("Compacted after step 2")
+    );
+    Ok(())
+}

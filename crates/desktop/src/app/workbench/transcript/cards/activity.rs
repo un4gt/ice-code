@@ -62,6 +62,7 @@ pub(super) fn current(item: &Activity) -> String {
             64,
         )),
         ActivityKind::Agent => super::super::super::sidebar::short(&single_line(&item.title), 64),
+        ActivityKind::Compaction => tt.compacting_context.into(),
     }
 }
 
@@ -148,7 +149,7 @@ pub(super) fn summary(items: &[&Activity]) -> String {
                 ActivityKind::Tool => tools += 1,
                 ActivityKind::Agent => agents += 1,
                 ActivityKind::Plan => plans += 1,
-                ActivityKind::Reasoning => {}
+                ActivityKind::Reasoning | ActivityKind::Compaction => {}
             }
         }
     }
@@ -212,6 +213,7 @@ pub(super) fn entry<'a>(
                 ActivityKind::Tool => lucide::WRENCH,
                 ActivityKind::Search => lucide::SEARCH,
                 ActivityKind::Agent => lucide::BOT,
+                ActivityKind::Compaction => lucide::MINIMIZE_2,
             };
             icon.sized(size).color(color).into()
         }
