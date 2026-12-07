@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use ::windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{InvalidateRect, ValidateRect},
+    Graphics::Gdi::{InvalidateRect, MONITOR_DEFAULTTONULL, MonitorFromWindow, ValidateRect},
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
@@ -51,6 +51,18 @@ pub(super) fn restore<M: Send + 'static>(id: window::Id) -> Task<M> {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+    })
+}
+
+pub(super) fn is_on_monitor(id: window::Id) -> Task<bool> {
+    window::run(id, |win| {
+        if let Ok(handle) = win.window_handle()
+            && let window::raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw()
+        {
+            let hwnd = HWND(raw.hwnd.get() as _);
+            return unsafe { !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid() };
+        }
+        true
     })
 }
 

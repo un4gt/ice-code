@@ -75,11 +75,12 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
         let userdata = paths.userdata_dir();
         #[cfg(windows)]
         let (accessibility, listen) = accessibility::Bridge::new();
+        let mut settings = Settings::load(&userdata, config.clone());
         let (windows, main_window) = Windows::open_main(
+            settings.saved_window(),
             #[cfg(windows)]
             accessibility.sender.clone(),
         );
-        let mut settings = Settings::load(&userdata, config.clone());
         let mut workbench = Workbench::default();
         workbench.restore(&settings);
         if let Some(error) = settings.take_error() {
@@ -842,6 +843,9 @@ impl Desktop {
     fn shutdown(&mut self) -> Task<Message> {
         self.closing = true;
         self.notifications.clear();
+        if let Err(error) = self.settings.save_window(self.windows.saved_state()) {
+            eprintln!("ice code: could not save window bounds: {error}");
+        }
         if self.backend.session.is_some() {
             let tabs = self.workbench.saved_right_panel(&self.backend.workspace);
             if let Err(error) = self.settings.save_right_panel_tabs(tabs) {

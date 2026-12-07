@@ -3,6 +3,7 @@ use iced::{
     keyboard::{self, Key, Modifiers, key::Named},
     window,
 };
+use serde::{Deserialize, Serialize};
 
 use super::{
     brand,
@@ -15,11 +16,55 @@ use super::{
 #[cfg(windows)]
 mod native;
 
+const DEFAULT_WINDOW_SIZE: Size = Size::new(1500.0, 960.0);
+const MIN_WINDOW_SIZE: Size = Size::new(850.0, 545.0);
+const MIN_VALID_COORD: f32 = -10_000.0;
+const MAX_VALID_COORD: f32 = 20_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct WindowState {
+    pub(super) width: f32,
+    pub(super) height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) y: Option<f32>,
+    #[serde(default)]
+    pub(super) maximized: bool,
+}
+
+impl WindowState {
+    fn sanitized_size(self) -> Option<Size> {
+        (self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= MIN_WINDOW_SIZE.width
+            && self.height >= MIN_WINDOW_SIZE.height
+            && self.width <= MAX_VALID_COORD
+            && self.height <= MAX_VALID_COORD)
+            .then_some(Size::new(self.width.round(), self.height.round()))
+    }
+
+    fn sanitized_position(self) -> Option<Point> {
+        let (x, y) = (self.x?, self.y?);
+        (x.is_finite()
+            && y.is_finite()
+            && (MIN_VALID_COORD..=MAX_VALID_COORD).contains(&x)
+            && (MIN_VALID_COORD..=MAX_VALID_COORD).contains(&y))
+        .then_some(Point::new(x.round(), y.round()))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     CloseRequested(window::Id),
     Closed(window::Id),
     Resized(window::Id, Size),
+    Moved(window::Id, Point),
+    BoundsChecked {
+        size: Option<Size>,
+        position: Option<Point>,
+        maximized: bool,
+    },
     Focus(window::Id, bool),
     KeyPress(window::Id, KeyPress),
     Modifiers(window::Id, Modifiers),
@@ -69,13 +114,21 @@ pub(super) struct Windows {
     pub(super) main: window::Id,
     pub(super) main_size: Size,
     pub(super) main_maximized: bool,
+    normal_size: Size,
+    normal_position: Option<Point>,
 }
 
 impl Windows {
     pub(super) fn open_main(
+        saved: Option<WindowState>,
         #[cfg(windows)] sender: super::accessibility::Sender,
     ) -> (Self, Task<Message>) {
-        let settings = main_settings();
+        let normal_size = saved
+            .and_then(WindowState::sanitized_size)
+            .unwrap_or(DEFAULT_WINDOW_SIZE);
+        let normal_position = saved.and_then(WindowState::sanitized_position);
+        let start_maximized = saved.is_some_and(|state| state.maximized);
+        let settings = main_settings(normal_size, normal_position);
         let main_size = settings.size;
         let (main, open) = window::open(settings);
         let open = open.then(move |id| {
@@ -86,7 +139,34 @@ impl Windows {
                 } else {
                     window::resize(id, size)
                 };
-                resize.chain(window::set_mode(id, window::Mode::Windowed))
+                let recenter: Task<Message> = if normal_position.is_some() {
+                    #[cfg(windows)]
+                    {
+                        native::is_on_monitor(id).then(move |visible| {
+                            if !visible && let Some(monitor) = monitor {
+                                window::move_to(id, initial_position(size, monitor))
+                            } else {
+                                Task::none()
+                            }
+                        })
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        Task::none()
+                    }
+                } else {
+                    Task::none()
+                };
+                let reveal = resize
+                    .chain(recenter)
+                    .chain(window::set_mode(id, window::Mode::Windowed));
+                if start_maximized {
+                    reveal
+                        .chain(window::maximize(id, true))
+                        .chain(window::is_maximized(id).map(Message::MainMaximized))
+                } else {
+                    reveal
+                }
             });
             #[cfg(windows)]
             let show = native::install(id, sender.clone()).chain(show);
@@ -96,10 +176,22 @@ impl Windows {
             Self {
                 main,
                 main_size,
-                main_maximized: false,
+                main_maximized: start_maximized,
+                normal_size,
+                normal_position,
             },
             open,
         )
+    }
+
+    pub(super) fn saved_state(&self) -> WindowState {
+        WindowState {
+            width: self.normal_size.width.round(),
+            height: self.normal_size.height.round(),
+            x: self.normal_position.map(|point| point.x.round()),
+            y: self.normal_position.map(|point| point.y.round()),
+            maximized: self.main_maximized,
+        }
     }
 
     pub(super) fn subscription() -> Subscription<Message> {
@@ -138,7 +230,51 @@ impl Windows {
             Message::Resized(id, size) => {
                 if id == self.main {
                     self.main_size = size;
-                    return Action::Task(window::is_maximized(id).map(Message::MainMaximized));
+                    return Action::Task(window::is_maximized(id).map(move |maximized| {
+                        Message::BoundsChecked {
+                            size: Some(size),
+                            position: None,
+                            maximized,
+                        }
+                    }));
+                }
+                Action::Task(Task::none())
+            }
+            Message::Moved(id, point) => {
+                if id == self.main {
+                    return Action::Task(window::is_maximized(id).map(move |maximized| {
+                        Message::BoundsChecked {
+                            size: None,
+                            position: Some(point),
+                            maximized,
+                        }
+                    }));
+                }
+                Action::Task(Task::none())
+            }
+            Message::BoundsChecked {
+                size,
+                position,
+                maximized,
+            } => {
+                self.main_maximized = maximized;
+                if !maximized {
+                    if let Some(size) = size
+                        && size.width.is_finite()
+                        && size.height.is_finite()
+                        && size.width >= MIN_WINDOW_SIZE.width
+                        && size.height >= MIN_WINDOW_SIZE.height
+                    {
+                        self.normal_size = size;
+                    }
+                    if let Some(point) = position
+                        && point.x.is_finite()
+                        && point.y.is_finite()
+                        && (MIN_VALID_COORD..=MAX_VALID_COORD).contains(&point.x)
+                        && (MIN_VALID_COORD..=MAX_VALID_COORD).contains(&point.y)
+                    {
+                        self.normal_position = Some(point);
+                    }
                 }
                 Action::Task(Task::none())
             }
@@ -174,6 +310,9 @@ fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Mess
     match &event {
         Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
             return Some(Message::Modifiers(id, *modifiers));
+        }
+        Event::Window(window::Event::Moved(point)) => {
+            return Some(Message::Moved(id, *point));
         }
         Event::Window(window::Event::Unfocused) => {
             return Some(Message::Focus(id, false));
@@ -299,11 +438,14 @@ impl Shortcut {
     }
 }
 
-fn main_settings() -> window::Settings {
+fn main_settings(size: Size, position: Option<Point>) -> window::Settings {
     window::Settings {
-        size: Size::new(1440.0, 860.0),
-        min_size: Some(Size::new(850.0, 545.0)),
-        position: window::Position::SpecificWith(initial_position),
+        size,
+        min_size: Some(MIN_WINDOW_SIZE),
+        position: match position {
+            Some(point) => window::Position::Specific(point),
+            None => window::Position::SpecificWith(initial_position),
+        },
         visible: false,
         decorations: false,
         icon: Some(brand::window_icon()),
@@ -377,5 +519,55 @@ mod tests {
         ));
         let repeat = press("t", Modifiers::empty(), true);
         assert!(shortcut(repeat, event::Status::Captured, true).is_none());
+    }
+
+    #[test]
+    fn window_state_preserves_normal_bounds_across_maximize_and_minimize() {
+        let mut windows = Windows {
+            main: window::Id::unique(),
+            main_size: DEFAULT_WINDOW_SIZE,
+            main_maximized: false,
+            normal_size: DEFAULT_WINDOW_SIZE,
+            normal_position: None,
+        };
+        let bindings = Keybindings::default();
+        let _ = windows.update(
+            Message::BoundsChecked {
+                size: Some(Size::new(1600.0, 1020.0)),
+                position: Some(Point::new(120.0, 80.0)),
+                maximized: false,
+            },
+            &bindings,
+            false,
+            false,
+        );
+        // Maximizing must not overwrite normal size or position.
+        let _ = windows.update(
+            Message::BoundsChecked {
+                size: Some(Size::new(2560.0, 1400.0)),
+                position: Some(Point::new(0.0, 0.0)),
+                maximized: true,
+            },
+            &bindings,
+            false,
+            false,
+        );
+        // Minimizing on Windows reports -32000 coordinates and 0x0 size; ignore them.
+        let _ = windows.update(
+            Message::BoundsChecked {
+                size: Some(Size::new(0.0, 0.0)),
+                position: Some(Point::new(-32_000.0, -32_000.0)),
+                maximized: false,
+            },
+            &bindings,
+            false,
+            false,
+        );
+        let saved = windows.saved_state();
+        assert_eq!(saved.width, 1600.0);
+        assert_eq!(saved.height, 1020.0);
+        assert_eq!(saved.x, Some(120.0));
+        assert_eq!(saved.y, Some(80.0));
+        assert!(!saved.maximized);
     }
 }

@@ -574,6 +574,8 @@ struct SavedState {
     wsl: sharing::wsl::Target,
     right_panel_tabs: Vec<SavedPanel>,
     usage: usage::Preferences,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<super::windows::WindowState>,
 }
 
 #[derive(Default, Deserialize)]
@@ -808,6 +810,19 @@ impl Settings {
                 self.set_error(format!("Could not save usage preferences: {error}"));
             }
         }
+    }
+
+    pub(super) fn saved_window(&self) -> Option<super::windows::WindowState> {
+        self.state.window
+    }
+
+    pub(super) fn save_window(&mut self, window: super::windows::WindowState) -> io::Result<()> {
+        if self.state.window != Some(window) {
+            let mut state = self.state.clone();
+            state.window = Some(window);
+            self.save_state(state)?;
+        }
+        Ok(())
     }
 
     pub(super) fn save_right_panel_tabs(&mut self, tabs: Vec<SavedPanel>) -> io::Result<()> {
@@ -1188,15 +1203,18 @@ impl Settings {
         backend: &'a Backend,
         cs: Colors,
     ) -> Element<'a, workbench::Message> {
-        let inset = if viewport.width.min(viewport.height) >= rem(64.0) {
+        // Match Usage modal and T3Code (80rem × 60rem at standard 16px rem = 1280×960 logical px).
+        const MAX_WIDTH: f32 = 1280.0;
+        const MAX_HEIGHT: f32 = 960.0;
+        let inset = if viewport.width.min(viewport.height) >= 820.0 {
             rem(2.5)
         } else {
             rem(1.5)
         };
         let panel: Element<'a, Message> = if self.open {
             let size = Size::new(
-                (viewport.width - 2.0 * inset).clamp(1.0, rem(80.0)),
-                (viewport.height - 2.0 * inset).clamp(1.0, rem(60.0)),
+                (viewport.width - 2.0 * inset).clamp(1.0, MAX_WIDTH),
+                (viewport.height - 2.0 * inset).clamp(1.0, MAX_HEIGHT),
             );
             container(self.view(backend, cs, size, viewport.height))
                 .id("settings-dialog")
@@ -1259,7 +1277,10 @@ impl Settings {
         } else {
             rem(1.25)
         };
-        let content_width = (content_area.min(rem(56.0)) - 2.0 * horizontal_padding).max(1.0);
+        // Match T3Code's readable Settings column (max-w-4xl = 56rem at 16px = 896 logical px).
+        const CONTENT_MAX_WIDTH: f32 = 896.0;
+        let content_width =
+            (content_area.min(CONTENT_MAX_WIDTH) - 2.0 * horizontal_padding).max(1.0);
         let header = row![
             breadcrumb()
                 .item(ui_text(common.settings).size(text_sm()).color(cs.muted))
