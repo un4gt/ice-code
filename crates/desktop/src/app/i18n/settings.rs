@@ -366,6 +366,10 @@ pub(in crate::app) struct Text {
     pub(in crate::app) select_at_least_one_permission: &'static str,
     pub(in crate::app) create_pairing_link_title: &'static str,
     pub(in crate::app) create_pairing_link_desc: &'static str,
+    pub(in crate::app) mcp_dialog_title: &'static str,
+    pub(in crate::app) mcp_dialog_desc: &'static str,
+    pub(in crate::app) mcp_config_snippet_title: &'static str,
+    pub(in crate::app) copy_config: &'static str,
 }
 
 const EN: Text = Text {
@@ -721,6 +725,10 @@ const EN: Text = Text {
     select_at_least_one_permission: "Select at least one permission.",
     create_pairing_link_title: "Create pairing link",
     create_pairing_link_desc: "Choose the permissions to grant when this link is used.",
+    mcp_dialog_title: "Use Ice Code in another app (MCP)",
+    mcp_dialog_desc: "Connect an MCP-compatible app to this environment using the Streamable HTTP endpoint below. Pair a client first if your app requires an authorization token.",
+    mcp_config_snippet_title: "MCP client configuration",
+    copy_config: "Copy config",
 };
 
 const ZH_CN: Text = Text {
@@ -1076,6 +1084,10 @@ const ZH_CN: Text = Text {
     select_at_least_one_permission: "请至少选择一项权限。",
     create_pairing_link_title: "创建配对链接",
     create_pairing_link_desc: "选择使用此链接配对后授予的权限。",
+    mcp_dialog_title: "在其他应用中使用 Ice Code（MCP）",
+    mcp_dialog_desc: "使用下方 Streamable HTTP 端点将支持 MCP 的应用连接到当前环境。若客户端需要认证，请先创建配对链接。",
+    mcp_config_snippet_title: "MCP 客户端配置片段",
+    copy_config: "复制配置",
 };
 
 pub(super) const fn text(locale: Locale) -> &'static Text {

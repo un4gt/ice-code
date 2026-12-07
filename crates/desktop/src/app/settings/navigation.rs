@@ -251,6 +251,32 @@ const ROWS: &[(Page, &[Row])] = &[
         ],
     ),
     (
+        Page::Access,
+        &[
+            row_with_keywords(
+                "Network access",
+                |l| l.settings().network_access_title,
+                "network access lan sharing remote port host 局域网 网络 访问 共享 端口",
+            ),
+            #[cfg(windows)]
+            row_with_keywords(
+                "WSL backend",
+                |l| l.settings().wsl_backend_title,
+                "wsl linux distro backend 后端 发行版",
+            ),
+            row_with_keywords(
+                "MCP URL",
+                |l| l.settings().mcp_url_title,
+                "mcp endpoint url http server client 接口 地址",
+            ),
+            row_with_keywords(
+                "Authorized clients",
+                |l| l.settings().authorized_clients_title,
+                "clients pairing link revoke token mcp 客户端 配对 链接 授权",
+            ),
+        ],
+    ),
+    (
         Page::Maintenance,
         &[
             row_entry("Provider update checks", |l| {

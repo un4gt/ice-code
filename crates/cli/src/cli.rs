@@ -116,7 +116,6 @@ impl ServerArgs {
         log_level: Option<LogLevel>,
     ) -> io::Result<LaunchOptions> {
         let unavailable = [
-            (self.lan, "--lan"),
             (self.tailscale_serve, "--tailscale-serve"),
             (
                 self.tailscale_serve_port.is_some(),
@@ -140,6 +139,12 @@ impl ServerArgs {
             RuntimeModeArg::Desktop => RuntimeMode::Desktop,
         };
         let host = self.host.as_deref().map(parse_host).transpose()?;
+        if self.lan && host.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot combine --lan with an explicit --host",
+            ));
+        }
         let log_websocket_events = self.log_websocket_events
             && matches!(
                 log_level.unwrap_or(LogLevel::Info),
@@ -149,6 +154,7 @@ impl ServerArgs {
             mode,
             host,
             port: self.port,
+            lan: self.lan,
             base_dir: self.data.base_dir,
             cwd: self.cwd,
             dev_url: self.dev_url,

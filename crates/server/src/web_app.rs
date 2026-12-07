@@ -76,6 +76,12 @@ pub(super) async fn file(
             (key.as_str(), bytes)
         } else if use_index && let Some(index) = embedded("index.html") {
             ("index.html", index)
+        } else if use_index && BUNDLED.is_empty() {
+            let mut response = HttpResponse::Ok()
+                .content_type("text/html; charset=utf-8")
+                .body(include_str!("web_app/landing.html"));
+            set_asset_headers(&mut response, true);
+            return Ok(response);
         } else {
             return Ok(HttpResponse::NotFound().finish());
         };

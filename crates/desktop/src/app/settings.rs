@@ -1757,7 +1757,7 @@ impl Settings {
             Page::ScheduledTasks => self.scheduled.overlay(view, backend, cs, size.height),
             Page::Appearance => self.theme_editor.overlay(view, cs, size.height),
             Page::Providers => self.provider_editor.add_dialog(view),
-            Page::Access => self.sharing.overlay(view, size.height),
+            Page::Access => self.sharing.overlay(view, backend, cs, size.height),
             _ => view,
         }
     }

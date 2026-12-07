@@ -43,6 +43,16 @@ impl RuntimeBinding {
         })
     }
 
+    /// Resolve a LAN binding (`0.0.0.0`) and the fallback allowed after a port conflict.
+    pub fn resolve_lan(mode: RuntimeMode, port: Option<u16>) -> io::Result<Self> {
+        let host: IpAddr = Ipv4Addr::UNSPECIFIED.into();
+        Ok(Self {
+            address: SocketAddr::new(host, port.unwrap_or(DEFAULT_PORT)),
+            fallback_address: (mode == RuntimeMode::Web && port.is_none())
+                .then(|| SocketAddr::new(host, 0)),
+        })
+    }
+
     pub fn address(self) -> SocketAddr {
         self.address
     }

@@ -27,10 +27,32 @@ use crate::{ServerState, auth, orchestration::Orchestration, rpc, web_app};
 
 pub use ice::runtime::DEFAULT_PORT;
 
+/// Locate an on-disk built web frontend when assets are not embedded in the binary.
+pub(crate) fn discover_web_dir() -> Option<PathBuf> {
+    if !web_app::BUNDLED.is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = env::var_os("ICE_WEB_DIST").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(dir));
+    }
+    candidates.push(PathBuf::from("apps/web/dist"));
+    if let Ok(exe) = env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.join("web-dist"));
+        candidates.push(parent.join("apps/web/dist"));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist"));
+    candidates.into_iter().find_map(|candidate| {
+        let canonical = candidate.canonicalize().ok()?;
+        canonical.join("index.html").is_file().then_some(canonical)
+    })
+}
+
 /// The standalone server historically serves this path relative to its working directory.
 pub fn standalone_web_dir() -> Option<PathBuf> {
-    (web_app::BUNDLED.is_empty() && Path::new("apps/web/dist/index.html").is_file())
-        .then(|| PathBuf::from("apps/web/dist"))
+    discover_web_dir()
 }
 
 #[derive(Default)]
@@ -39,6 +61,7 @@ pub struct LaunchOptions {
     pub parent_stdin: bool,
     pub host: Option<IpAddr>,
     pub port: Option<u16>,
+    pub lan: bool,
     pub base_dir: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
     pub dev_url: Option<Url>,
@@ -53,7 +76,11 @@ pub fn run(options: LaunchOptions) -> io::Result<()> {
 }
 
 async fn run_server(options: LaunchOptions) -> io::Result<()> {
-    let binding = RuntimeBinding::resolve(options.mode, options.host, options.port)?;
+    let binding = if options.lan && options.host.is_none() {
+        RuntimeBinding::resolve_lan(options.mode, options.port)?
+    } else {
+        RuntimeBinding::resolve(options.mode, options.host, options.port)?
+    };
 
     let dev_url = options.dev_url.map(validate_dev_url).transpose()?;
     let web_dir = if dev_url.is_none() && options.web_dir.is_some() {
@@ -108,12 +135,22 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
         return result;
     }
     orchestration.probe();
+    let display_address = if address.ip().is_unspecified() {
+        SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), address.port())
+    } else {
+        address
+    };
     let browser_origin = dev_url.as_ref().map_or_else(
-        || format!("http://{address}"),
+        || format!("http://{display_address}"),
         |url| url.origin().ascii_serialization(),
     );
     let pairing_url = format!("{browser_origin}/pair#token={startup_credential}");
     println!("ice code listening on http://{address}");
+    if address.ip().is_unspecified()
+        && let Some(lan_ip) = crate::sharing::preferred_lan_ip()
+    {
+        println!("lan: http://{lan_ip}:{}", address.port());
+    }
     println!("pairingUrl: {pairing_url}");
     if options.open_browser
         && let Err(error) = open_browser(&pairing_url)
@@ -327,6 +364,41 @@ async fn descriptor(state: web::Data<ServerState>) -> HttpResponse {
         .json(&state.environment)
 }
 
+fn host_port(host: &str) -> Option<(&str, u16)> {
+    if let Some(rest) = host.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?.parse::<u16>().ok()?;
+        Some((addr, port))
+    } else {
+        let (addr, port) = host.rsplit_once(':')?;
+        let port = port.parse::<u16>().ok()?;
+        Some((addr, port))
+    }
+}
+
+fn is_allowed_host(host: &str, state: &ServerState) -> bool {
+    if host.eq_ignore_ascii_case(&state.address.to_string()) {
+        return true;
+    }
+    if state.dev_url.as_ref().is_some_and(|url| {
+        host.eq_ignore_ascii_case(&url[Position::BeforeHost..Position::AfterPort])
+    }) {
+        return true;
+    }
+    let Some((name, port)) = host_port(host) else {
+        return false;
+    };
+    if port != state.address.port() || name.is_empty() {
+        return false;
+    }
+    if state.address.ip().is_loopback() {
+        return name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1";
+    }
+    !name
+        .chars()
+        .any(|c| c.is_whitespace() || c == '/' || c == '\\')
+}
+
 pub(crate) async fn check_origin(
     request: ServiceRequest,
     next: Next<impl MessageBody>,
@@ -338,19 +410,16 @@ pub(crate) async fn check_origin(
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    let allowed_host = host.filter(|host| {
-        *host == state.address.to_string()
-            || (state.address.ip().is_loopback()
-                && host.eq_ignore_ascii_case(&format!("localhost:{}", state.address.port())))
-            || state.dev_url.as_ref().is_some_and(|url| {
-                host.eq_ignore_ascii_case(&url[Position::BeforeHost..Position::AfterPort])
-            })
-    });
+    let allowed_host = host.filter(|host| is_allowed_host(host, state));
     let same_origin = allowed_host.is_some_and(|host| {
         headers.get(header::ORIGIN).is_none_or(|origin| {
-            origin.as_bytes() == format!("http://{host}").as_bytes()
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            origin_str.eq_ignore_ascii_case(&format!("http://{host}"))
+                || origin_str.eq_ignore_ascii_case(&format!("https://{host}"))
                 || state.dev_url.as_ref().is_some_and(|url| {
-                    origin.as_bytes() == url.origin().ascii_serialization().as_bytes()
+                    origin_str.eq_ignore_ascii_case(&url.origin().ascii_serialization())
                 })
         })
     });

@@ -3,6 +3,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr, TcpListener},
     path::Path,
+    time::Duration,
 };
 
 use actix_web::{App, HttpServer, dev::ServerHandle, middleware, web};
@@ -25,12 +26,20 @@ impl PairingLink {
 
 struct Listener {
     address: SocketAddr,
-    handle: ServerHandle,
+    handle: Option<ServerHandle>,
+}
+
+impl Listener {
+    fn take_handle(&mut self) -> Option<ServerHandle> {
+        self.handle.take()
+    }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        drop(self.handle.stop(false));
+        if let Some(handle) = self.handle.take() {
+            drop(handle.stop(false));
+        }
     }
 }
 
@@ -63,14 +72,20 @@ impl Sharing {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .map_err(io::Error::other)?;
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        let preferred_port = if port == 0 {
+            launch::DEFAULT_PORT
+        } else {
+            port
+        };
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, preferred_port))
+            .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, launch::DEFAULT_PORT)))
             .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
         let address = socket.local_addr()?;
         settings
             .execute("UPDATE listener SET port=?1 WHERE id=1", [address.port()])
             .map_err(io::Error::other)?;
         let auth = BrowserAuth::open(directory, address.port(), None)?;
-        let state = launch::state_for(
+        let mut state = launch::state_for(
             address,
             session.0.clone(),
             auth,
@@ -78,6 +93,7 @@ impl Sharing {
             std::env::current_dir()?,
             false,
         )?;
+        state.web_dir = launch::discover_web_dir();
         let local = listen(socket, &state)?;
         let mut sharing = Self {
             runtime: tokio::runtime::Handle::current(),
@@ -111,42 +127,40 @@ impl Sharing {
         if self.network() == enabled && self.restore_error.is_none() {
             return Ok(());
         }
+        if !enabled {
+            self.state.auth.set_lan(false)?;
+            let old = std::mem::take(&mut self.network);
+            stop_listeners(&self.runtime, old);
+            self.restore_error = None;
+            return Ok(());
+        }
         let _guard = self.runtime.enter();
+        let ips = ranked_lan_ips()?;
+        let port = self.local.address.port();
         let mut listeners = Vec::new();
-        if enabled {
-            let mut ips = if_addrs::get_if_addrs()?
-                .into_iter()
-                .filter_map(|iface| match iface.ip() {
-                    std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
-                        Some(ip)
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            ips.sort();
-            ips.dedup();
-            // Prefer the interface selected by the default route for links.
-            if let Ok(socket) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                && socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).is_ok()
-                && let Ok(preferred) = socket.local_addr()
-            {
-                ips.sort_by_key(|ip| std::net::IpAddr::V4(*ip) != preferred.ip());
-            }
-            for ip in ips {
-                listeners.push(listen(
-                    TcpListener::bind((ip, self.local.address.port()))?,
-                    &self.state,
-                )?);
-            }
-            if listeners.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "No local network interface is available",
-                ));
+        let mut last_error: Option<io::Error> = None;
+        for ip in ips {
+            match bind_with_retry(ip, port) {
+                Ok(socket) => match listen(socket, &self.state) {
+                    Ok(listener) => listeners.push(listener),
+                    Err(error) => last_error = Some(error),
+                },
+                Err(error) => last_error = Some(error),
             }
         }
-        self.state.auth.set_lan(enabled)?;
-        self.network = listeners;
+        if listeners.is_empty() {
+            return Err(last_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "No local network interface is available",
+                )
+            }));
+        }
+        self.state.auth.set_lan(true)?;
+        let old = std::mem::replace(&mut self.network, listeners);
+        if !old.is_empty() {
+            stop_listeners(&self.runtime, old);
+        }
         self.restore_error = None;
         Ok(())
     }
@@ -166,6 +180,171 @@ impl Sharing {
             .auth
             .revoke(id, id.is_none().then_some(false), None)
             .map(|_| ())
+    }
+}
+
+pub(crate) fn preferred_lan_ip() -> Option<Ipv4Addr> {
+    ranked_lan_ips().ok()?.into_iter().next()
+}
+
+fn ranked_lan_ips() -> io::Result<Vec<Ipv4Addr>> {
+    let entries = if_addrs::get_if_addrs()?
+        .into_iter()
+        .filter_map(|iface| match iface.ip() {
+            std::net::IpAddr::V4(ip) => Some((iface.name, ip)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    Ok(rank_lan_candidates(entries, default_route_ip()))
+}
+
+fn default_route_ip() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_documentation()
+}
+
+fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+fn is_benchmark_tun(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 198 && (18..=19).contains(&b)
+}
+
+fn is_virtual_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("br-") || lower.starts_with("bridge") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            matches!(
+                token,
+                "vethernet"
+                    | "wsl"
+                    | "hyper"
+                    | "docker"
+                    | "vmware"
+                    | "virtualbox"
+                    | "mihomo"
+                    | "clash"
+                    | "meta"
+                    | "metacubex"
+                    | "wintun"
+                    | "tailscale"
+                    | "zerotier"
+                    | "nordlynx"
+                    | "hamachi"
+                    | "loopback"
+                    | "npcap"
+                    | "singbox"
+                    | "ipsec"
+                    | "ppp"
+                    | "tun"
+                    | "tap"
+                    | "wg"
+                    | "veth"
+                    | "virbr"
+            ) || token.starts_with("utun")
+                || token.starts_with("tun")
+                || token.starts_with("tap")
+                || token.starts_with("wg")
+                || token.starts_with("vmnet")
+                || token.starts_with("vboxnet")
+                || token.starts_with("veth")
+                || token.starts_with("virbr")
+                || token.starts_with("docker")
+                || token.starts_with("bridge")
+        })
+}
+
+fn candidate_tier(name: &str, ip: Ipv4Addr) -> u8 {
+    let virtual_iface = is_virtual_interface(name);
+    if ip.is_private() && !virtual_iface {
+        0
+    } else if !virtual_iface && !is_tailscale_cgnat(ip) && !is_benchmark_tun(ip) {
+        1
+    } else if is_tailscale_cgnat(ip) {
+        2
+    } else {
+        3
+    }
+}
+
+fn rank_lan_candidates(
+    entries: Vec<(String, Ipv4Addr)>,
+    default_route: Option<Ipv4Addr>,
+) -> Vec<Ipv4Addr> {
+    let mut ranked = entries
+        .into_iter()
+        .filter(|(_, ip)| is_usable_lan_ipv4(*ip))
+        .map(|(name, ip)| {
+            let tier = candidate_tier(&name, ip);
+            let preferred_route = default_route != Some(ip);
+            (tier, preferred_route, ip)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_unstable();
+    let mut ips = Vec::with_capacity(ranked.len());
+    for (_, _, ip) in ranked {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+fn bind_with_retry(ip: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
+    let mut attempts = 0;
+    loop {
+        match TcpListener::bind((ip, port)) {
+            Ok(socket) => return Ok(socket),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempts < 16 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn stop_listeners(runtime: &tokio::runtime::Handle, mut listeners: Vec<Listener>) {
+    let handles = listeners
+        .iter_mut()
+        .filter_map(Listener::take_handle)
+        .collect::<Vec<_>>();
+    if handles.is_empty() {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        let _ = runtime.block_on(tokio::time::timeout(Duration::from_secs(2), async {
+            for handle in handles {
+                handle.stop(false).await;
+            }
+        }));
+    } else {
+        for handle in handles {
+            runtime.spawn(async move {
+                handle.stop(false).await;
+            });
+        }
     }
 }
 
@@ -190,14 +369,64 @@ fn listen(socket: TcpListener, state: &ServerState) -> io::Result<Listener> {
     tokio::runtime::Handle::try_current()
         .map_err(io::Error::other)?
         .spawn(server);
-    Ok(Listener { address, handle })
+    Ok(Listener {
+        address,
+        handle: Some(handle),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ice::http::{Client, Method, Options};
-    use std::time::Duration;
+
+    #[test]
+    fn rank_lan_candidates_prefers_physical_private_lan_over_vpn_and_apipa() {
+        let candidates = vec![
+            ("vEthernet (WSL)".into(), Ipv4Addr::new(172, 24, 16, 1)),
+            ("Meta".into(), Ipv4Addr::new(198, 18, 0, 1)),
+            ("Wi-Fi".into(), Ipv4Addr::new(169, 254, 12, 34)),
+            ("Tailscale".into(), Ipv4Addr::new(100, 88, 12, 5)),
+            ("Ethernet".into(), Ipv4Addr::new(192, 168, 1, 42)),
+            ("Loopback".into(), Ipv4Addr::new(127, 0, 0, 1)),
+        ];
+        // Even when a TUN adapter owns the default route, real private LAN must come first.
+        let ranked = rank_lan_candidates(candidates, Some(Ipv4Addr::new(198, 18, 0, 1)));
+        assert_eq!(
+            ranked.first().copied(),
+            Some(Ipv4Addr::new(192, 168, 1, 42))
+        );
+        assert!(!ranked.contains(&Ipv4Addr::new(169, 254, 12, 34)));
+        assert!(!ranked.contains(&Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(ranked.get(1).copied(), Some(Ipv4Addr::new(100, 88, 12, 5)));
+    }
+
+    #[actix_web::test]
+    async fn sharing_serves_root_and_enforces_origin_checks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let session = Session::open(home.path())?;
+        let sharing = Sharing::start(&session, home.path())?;
+        let local = sharing.local_address();
+        let http = Client::new(Options {
+            timeout: Some(Duration::from_secs(5)),
+            ..Options::default()
+        })?;
+        let root = http.get(format!("http://{local}/")).send().await?;
+        assert_eq!(root.status(), 200);
+        let localhost_health = http
+            .get(format!("http://localhost:{}/health", local.port()))
+            .send()
+            .await?;
+        assert_eq!(localhost_health.status(), 200);
+        let rejected = http
+            .get(format!("http://{local}/health"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await?;
+        assert_eq!(rejected.status(), 403);
+        Ok(())
+    }
 
     #[actix_web::test]
     #[ignore = "binds a real LAN interface"]

@@ -1,6 +1,9 @@
 #[cfg(windows)]
 pub(in crate::app) mod wsl;
-use super::{Message as SettingsMessage, group, separator, setting, text_sm, text_xs, ui_text};
+use super::{
+    Message as SettingsMessage, group, rem, separator, setting, setting_keyed, text_sm, text_xs,
+    ui_text,
+};
 use crate::app::{
     backend::Backend,
     i18n,
@@ -9,10 +12,10 @@ use crate::app::{
 use ice_code_server::sharing::SCOPES;
 use ice_ui::{input::input, select::select};
 use iced::{
-    Element, Task,
-    widget::{column, row},
+    Element, Fill, Task,
+    widget::{column, container, row, text},
 };
-use shadcn_iced::{button::Size, checkbox::checkbox, dialog::dialog};
+use shadcn_iced::{button::Size, checkbox::checkbox, dialog::dialog, font};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -29,6 +32,7 @@ pub(in crate::app) enum Message {
     Permissions,
     ToggleClients,
     Form(bool),
+    McpDialog(bool),
     Label(String),
     Scope(&'static str, bool),
     Create,
@@ -52,10 +56,12 @@ pub(in crate::app) struct State {
     permissions: bool,
     collapsed: bool,
     form: bool,
+    mcp_dialog: bool,
     confirm: bool,
     label: String,
     scopes: Vec<String>,
     links: Vec<ice_code_server::sharing::PairingLink>,
+    network_error: Option<String>,
     error: Option<String>,
 }
 
@@ -72,9 +78,10 @@ fn button(label: &str, message: Message) -> Element<'_, SettingsMessage> {
 
 impl State {
     pub(super) fn dismiss(&mut self) -> bool {
-        let open = self.form || self.confirm;
+        let open = self.form || self.confirm || self.mcp_dialog;
         self.form = false;
         self.confirm = false;
+        self.mcp_dialog = false;
         open
     }
     #[cfg(windows)]
@@ -136,7 +143,13 @@ impl State {
                 }
                 Ok(())
             }
-            Message::Network(lan) => sharing.set_network(lan),
+            Message::Network(lan) => {
+                self.network_error = None;
+                if let Err(error) = sharing.set_network(lan) {
+                    self.network_error = Some(error.to_string());
+                }
+                Ok(())
+            }
             Message::ToggleClients => {
                 self.collapsed = !self.collapsed;
                 Ok(())
@@ -150,6 +163,10 @@ impl State {
                 self.collapsed = false;
                 self.label.clear();
                 self.scopes = ice_code_server::sharing::standard_scopes();
+                Ok(())
+            }
+            Message::McpDialog(open) => {
+                self.mcp_dialog = open;
                 Ok(())
             }
             Message::Label(label) => {
@@ -219,17 +236,21 @@ impl State {
                 ui_text(t.desktop_label).size(text_sm()).color(cs.muted)
             ),
             separator(),
-            setting(
+            setting_keyed(
+                "Network access",
                 t.network_access_title,
                 locale.reachable_at(sharing.address()),
                 select(Some(mode), move |v| {
                     msg(Message::Network(v == t.local_network))
                 })
-                .options([t.this_machine, t.local_network])
+                .options([t.this_machine, t.local_network]),
             ),
         ];
-        if let Some(error) = sharing.restore_error() {
-            network = network.push(ui_text(error).size(text_xs()).color(cs.danger));
+        if let Some(error) = self.network_error.as_deref().or(sharing.restore_error()) {
+            network = network.push(
+                container(ui_text(error).size(text_xs()).color(cs.danger))
+                    .padding([rem(0.25), rem(1.0)]),
+            );
         }
         #[cfg(windows)]
         {
@@ -241,27 +262,35 @@ impl State {
             for distro in &self.distributions {
                 target_select = target_select.option(distro.clone(), distro.to_string());
             }
-            network = network.push(separator()).push(setting(
+            network = network.push(separator()).push(setting_keyed(
+                "WSL backend",
                 t.wsl_backend_title,
                 t.wsl_backend_desc,
                 target_select.wide(),
             ));
             if let Some(error) = &self.wsl_error {
-                network = network.push(ui_text(error).size(text_xs()).color(cs.danger));
+                network = network.push(
+                    container(ui_text(error).size(text_xs()).color(cs.danger))
+                        .padding([rem(0.25), rem(1.0)]),
+                );
             }
             if let Some(remote) = &self.remote {
                 network = network.push(
-                    style::control(t.open_wsl_environment, ButtonStyle::Outline).on_press(
-                        SettingsMessage::Provider(super::providers::Message::Paired(Ok(
-                            remote.clone()
-                        ))),
-                    ),
+                    container(
+                        style::control(t.open_wsl_environment, ButtonStyle::Outline).on_press(
+                            SettingsMessage::Provider(super::providers::Message::Paired(Ok(
+                                remote.clone(),
+                            ))),
+                        ),
+                    )
+                    .padding([rem(0.25), rem(1.0)]),
                 );
             }
         }
         network = network
             .push(separator())
-            .push(setting(
+            .push(setting_keyed(
+                "MCP URL",
                 t.mcp_url_title,
                 url.clone(),
                 button(t.copy_url, Message::Copy(url)),
@@ -295,7 +324,8 @@ impl State {
             }
         }
         let count = 1 + backend.clients.iter().filter(|c| !c.pending).count();
-        let mut clients = column![setting(
+        let mut clients = column![setting_keyed(
+            "Authorized clients",
             t.authorized_clients_title,
             locale.clients_connected_count(count),
             row![
@@ -307,7 +337,9 @@ impl State {
                     },
                     Message::ToggleClients
                 ),
-                style::control(t.use_in_another_app_mcp, ButtonStyle::Quiet).size(Size::Sm),
+                style::control(t.use_in_another_app_mcp, ButtonStyle::Quiet)
+                    .size(Size::Sm)
+                    .on_press(msg(Message::McpDialog(true))),
                 style::control(t.revoke_others, ButtonStyle::Quiet)
                     .size(Size::Sm)
                     .on_press_maybe((count > 1).then(|| msg(Message::Confirm(true)))),
@@ -363,11 +395,66 @@ impl State {
     pub(super) fn overlay<'a>(
         &'a self,
         base: Element<'a, SettingsMessage>,
+        backend: &'a Backend,
+        cs: Colors,
         height: f32,
     ) -> Element<'a, SettingsMessage> {
         let locale = i18n::current();
         let t = locale.settings();
         let common = locale.common();
+        if self.mcp_dialog {
+            let mcp_url = backend
+                .sharing
+                .as_ref()
+                .map(|s| format!("http://{}/mcp", s.address()))
+                .unwrap_or_else(|| "http://127.0.0.1:3774/mcp".to_owned());
+            let snippet = serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "ice-code": {
+                        "type": "http",
+                        "url": mcp_url
+                    }
+                }
+            }))
+            .unwrap_or_default();
+            let content = column![
+                ui_text(t.mcp_url_title).size(text_sm()),
+                style::surface(
+                    container(text(mcp_url.clone()).size(text_xs()).font(font::mono()))
+                        .padding([rem(0.5), rem(0.75)])
+                        .width(Fill),
+                    cs.surface,
+                    6.0,
+                ),
+                ui_text(t.mcp_config_snippet_title).size(text_sm()),
+                style::surface(
+                    container(text(snippet.clone()).size(text_xs()).font(font::mono()))
+                        .padding([rem(0.5), rem(0.75)])
+                        .width(Fill),
+                    cs.surface,
+                    6.0,
+                ),
+            ]
+            .spacing(8)
+            .width(Fill);
+            return dialog(base, true)
+                .title(t.mcp_dialog_title)
+                .description(t.mcp_dialog_desc)
+                .width(520.0)
+                .on_close(msg(Message::McpDialog(false)))
+                .content(content)
+                .footer(
+                    row![
+                        button(common.close, Message::McpDialog(false)),
+                        button(t.copy_url, Message::Copy(mcp_url)),
+                        style::control(t.copy_config, ButtonStyle::Primary)
+                            .size(Size::Sm)
+                            .on_press(msg(Message::Copy(snippet))),
+                    ]
+                    .spacing(8),
+                )
+                .into();
+        }
         if self.confirm {
             return dialog(base, true)
                 .title(t.revoke_others_title)
