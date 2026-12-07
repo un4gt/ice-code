@@ -40,7 +40,12 @@ use super::{
 };
 
 pub(super) mod appearance;
+mod cli;
 pub(super) mod keybindings;
+
+pub(super) fn cleanup_cli_on_uninstall(userdata: &Path) {
+    cli::uninstall_for_userdata(userdata);
+}
 mod languages;
 mod models;
 mod navigation;
@@ -364,6 +369,7 @@ impl Page {
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     Sharing(sharing::Message),
+    CliCommand(cli::Message),
     DesktopUpdate(updates::Command),
     UpdateChannel(Channel),
     OpenReleaseNotes,
@@ -512,6 +518,7 @@ impl EnvironmentChange {
 
 pub(super) struct Settings {
     pub sharing: sharing::State,
+    cli_command: cli::State,
     pub desktop_updates: updates::State,
     pub preferences: Preferences,
     pub system_theme: iced::theme::Mode,
@@ -603,6 +610,10 @@ impl Settings {
     #[cfg(windows)]
     pub(super) fn start_wsl(&mut self) -> Task<Message> {
         self.sharing.start_wsl(self.state.wsl.clone())
+    }
+
+    pub(super) fn refresh_cli_command(&self) -> Task<Message> {
+        self.cli_command.refresh()
     }
     pub(super) fn is_open(&self) -> bool {
         self.open
@@ -746,6 +757,7 @@ impl Settings {
             provider_editor: providers::Editor::default(),
             languages: languages::State::load(userdata),
             sharing: sharing::State::default(),
+            cli_command: cli::State::new(userdata),
             scheduled: scheduled::State::default(),
             theme_editor: appearance::Editor::default(),
             thread_scope: None,
@@ -847,6 +859,7 @@ impl Settings {
                 Action::Sharing(sharing::Message::Wsl(target))
             }
             Message::Sharing(message) => Action::Sharing(message),
+            Message::CliCommand(message) => self.update_cli_command(message),
             Message::DesktopUpdate(command) => Action::DesktopUpdate(command),
             Message::UpdateChannel(channel) => {
                 if !self.desktop_updates.can_change_channel()
@@ -888,7 +901,12 @@ impl Settings {
                 self.query.clear();
                 self.delete_thread = None;
                 self.recording_binding = None;
-                Action::Task(navigation::scroll_to_top())
+                let scroll = navigation::scroll_to_top();
+                if page == Page::About {
+                    Action::Task(Task::batch([scroll, self.cli_command.refresh()]))
+                } else {
+                    Action::Task(scroll)
+                }
             }
             Message::Search(query) => {
                 self.query = query;
@@ -923,7 +941,12 @@ impl Settings {
                 if let Some(result) = navigation::search(&self.query).next() {
                     self.page = result.page;
                     self.query.clear();
-                    Action::Task(navigation::reveal(result.key))
+                    let reveal = navigation::reveal(result.key);
+                    if result.page == Page::About {
+                        Action::Task(Task::batch([reveal, self.cli_command.refresh()]))
+                    } else {
+                        Action::Task(reveal)
+                    }
                 } else {
                     Action::None
                 }
@@ -931,7 +954,12 @@ impl Settings {
             Message::Reveal(page, key) => {
                 self.page = page;
                 self.query.clear();
-                Action::Task(navigation::reveal(key))
+                let reveal = navigation::reveal(key);
+                if page == Page::About {
+                    Action::Task(Task::batch([reveal, self.cli_command.refresh()]))
+                } else {
+                    Action::Task(reveal)
+                }
             }
             Message::SelectProject(project) => {
                 self.select_project(Some(&project));
@@ -1899,17 +1927,31 @@ fn setting_keyed<'a>(
     description: impl Into<String>,
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let label = column![
-        ui_text(title)
-            .size(text_sm())
-            .font(ui_font_medium())
-            .line_height(1.43),
+    setting_with_description(
+        key,
+        title,
         ui_text(description.into())
             .size(text_xs())
             .line_height(1.5)
             .style(|theme| text::Style {
                 color: Some(shadcn_iced::tokens(theme).palette.muted_foreground),
             }),
+        control,
+    )
+}
+
+fn setting_with_description<'a>(
+    key: &'a str,
+    title: &'a str,
+    description: impl Into<Element<'a, Message>>,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let label = column![
+        ui_text(title)
+            .size(text_sm())
+            .font(ui_font_medium())
+            .line_height(1.43),
+        description.into(),
     ]
     .width(Fill)
     .spacing(rem(0.25));

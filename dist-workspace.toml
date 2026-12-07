@@ -1,5 +1,5 @@
 [workspace]
-members = ["cargo:.", "dist:packaging/desktop"]
+members = ["cargo:."]
 
 [dist]
 cargo-dist-version = "0.30.4"

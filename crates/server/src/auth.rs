@@ -206,6 +206,16 @@ impl BrowserAuth {
             .map_err(io::Error::other)?;
         Ok(())
     }
+    pub(crate) fn set_preference(&self, key: &str, value: &str) -> io::Result<()> {
+        self.lock()?
+            .execute(
+                "INSERT INTO preferences (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
     fn lock(&self) -> io::Result<MutexGuard<'_, Connection>> {
         self.db
             .lock()

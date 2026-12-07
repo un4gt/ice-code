@@ -395,14 +395,18 @@ fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
     column![
         group(
             t.app_group,
-            setting_keyed(
-                "Version",
-                t.version_title,
-                t.ice_code_desktop,
-                style::ui_text(updater::VERSION)
-                    .size(style::scaled(13.0))
-                    .color(cs.muted),
-            ),
+            column![
+                setting_keyed(
+                    "Version",
+                    t.version_title,
+                    t.ice_code_desktop,
+                    style::ui_text(updater::VERSION)
+                        .size(style::scaled(13.0))
+                        .color(cs.muted),
+                ),
+                separator(),
+                settings.cli_command.view(),
+            ],
         ),
         group(
             t.updates_group,

@@ -54,7 +54,7 @@
 <body>
 <main>
   <h1 id="env-name">Ice Code</h1>
-  <p id="summary">Local Ice Code service is running. Build or bundle the web UI to open the full browser interface here, or connect from another Ice Code Desktop or MCP client.</p>
+  <p id="summary">Local Ice Code service is running, but the Web frontend bundle (<code>web-dist/</code>) is not installed alongside this build. Open a pairing link created in Ice Code Desktop (Settings → Sharing &amp; access → Create link), or connect from another Ice Code Desktop or MCP client.</p>
   <div class="row">
     <div>
       <div style="font-size:12px;opacity:0.7">MCP Endpoint</div>
@@ -68,9 +68,6 @@
       <code id="health-status">Checking…</code>
     </div>
     <a class="btn" href="/health">Open JSON</a>
-  </div>
-  <div class="actions">
-    <a class="btn" href="/pair">Pair browser</a>
   </div>
 </main>
 <script>

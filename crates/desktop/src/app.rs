@@ -21,6 +21,12 @@ mod settings;
 mod style;
 mod syntax;
 pub(crate) use syntax::check_grammars;
+
+pub(crate) fn cleanup_cli_on_uninstall() {
+    if let Ok(paths) = RuntimePaths::resolve(None) {
+        settings::cleanup_cli_on_uninstall(&paths.userdata_dir());
+    }
+}
 mod titlebar;
 mod updater;
 mod updates;
@@ -90,6 +96,9 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
             workbench.show_settings_error(error.to_owned());
         }
         let check_updates = settings.desktop_updates.startup().map(Message::Update);
+        let refresh_cli = settings
+            .refresh_cli_command()
+            .map(|message| Message::Workbench(workbench::Message::Settings(message)));
         let backend = Backend::default();
         let remote = workbench::remote::Workspace::default();
         let theme = style::AppTheme::new(
@@ -143,6 +152,7 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
             Task::batch([
                 main_window.map(Message::Window),
                 check_updates,
+                refresh_cli,
                 activation,
                 #[cfg(windows)]
                 listen.map(Message::Accessibility),

@@ -215,8 +215,11 @@ pub(crate) struct DesktopArgs {
 
 impl DesktopArgs {
     pub(crate) fn run(self) -> io::Result<()> {
-        let executable =
-            env::current_exe()?.with_file_name(format!("ice-desktop{}", env::consts::EXE_SUFFIX));
+        let executable = match env::var_os("ICE_DESKTOP_EXE").filter(|value| !value.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => env::current_exe()?
+                .with_file_name(format!("ice-desktop{}", env::consts::EXE_SUFFIX)),
+        };
         if !executable.try_exists()? {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,

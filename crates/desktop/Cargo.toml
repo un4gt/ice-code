@@ -63,6 +63,7 @@ tree-sitter-yaml = "0.7.2"
 uuid = { version = "1", features = ["serde", "v4"] }
 url.workspace = true
 unicode-segmentation = "1"
+velopack = "1.2.161"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { version = "5.4", features = ["std"] }

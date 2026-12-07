@@ -1,17 +1,27 @@
 //! Desktop-owned HTTP listeners for the existing local environment.
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     path::Path,
     time::Duration,
 };
 
 use actix_web::{App, HttpServer, dev::ServerHandle, middleware, web};
+use rusqlite::OptionalExtension;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 pub use crate::auth::{Client, SCOPES, standard_scopes};
 use crate::{ServerState, auth::BrowserAuth, launch, local::Session};
+
+const PORT_SCAN_SPAN: u16 = 100;
+const PRIMARY_NETWORK_IP_KEY: &str = "primary_network_ip";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkEndpoint {
+    pub label: String,
+    pub address: SocketAddr,
+}
 
 pub struct PairingLink {
     pub id: String,
@@ -25,6 +35,7 @@ impl PairingLink {
 }
 
 struct Listener {
+    label: String,
     address: SocketAddr,
     handle: Option<ServerHandle>,
 }
@@ -48,6 +59,7 @@ pub struct Sharing {
     state: ServerState,
     local: Listener,
     network: Vec<Listener>,
+    primary_network: Option<Ipv4Addr>,
     restore_error: Option<String>,
 }
 
@@ -63,27 +75,31 @@ impl Sharing {
     pub fn start(session: &Session, directory: &Path) -> io::Result<Self> {
         let settings = rusqlite::Connection::open(directory.join("sharing.sqlite3"))
             .map_err(io::Error::other)?;
-        settings.execute_batch(
-            "CREATE TABLE IF NOT EXISTS listener (id INTEGER PRIMARY KEY, port INTEGER NOT NULL, lan INTEGER NOT NULL);
-             INSERT OR IGNORE INTO listener VALUES(1,0,0);"
-        ).map_err(io::Error::other)?;
-        let (port, lan): (u16, bool) = settings
-            .query_row("SELECT port,lan FROM listener WHERE id=1", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(io::Error::other)?;
-        let preferred_port = if port == 0 {
-            launch::DEFAULT_PORT
-        } else {
-            port
-        };
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, preferred_port))
-            .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, launch::DEFAULT_PORT)))
-            .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
-        let address = socket.local_addr()?;
         settings
-            .execute("UPDATE listener SET port=?1 WHERE id=1", [address.port()])
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS listener (id INTEGER PRIMARY KEY, port INTEGER NOT NULL, lan INTEGER NOT NULL);
+                 INSERT OR IGNORE INTO listener VALUES(1,0,0);
+                 CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )
             .map_err(io::Error::other)?;
+        let lan: bool = settings
+            .query_row("SELECT lan FROM listener WHERE id=1", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        let primary_network = settings
+            .query_row(
+                "SELECT value FROM preferences WHERE key=?1",
+                [PRIMARY_NETWORK_IP_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(io::Error::other)?
+            .and_then(|value| value.parse::<Ipv4Addr>().ok());
+        // Always clear legacy persisted ephemeral ports so startups prefer DEFAULT_PORT again.
+        settings
+            .execute("UPDATE listener SET port=0 WHERE id=1", [])
+            .map_err(io::Error::other)?;
+        let socket = bind_local_listener()?;
+        let address = socket.local_addr()?;
         let auth = BrowserAuth::open(directory, address.port(), None)?;
         let mut state = launch::state_for(
             address,
@@ -94,12 +110,13 @@ impl Sharing {
             false,
         )?;
         state.web_dir = launch::discover_web_dir();
-        let local = listen(socket, &state)?;
+        let local = listen(socket, String::new(), &state)?;
         let mut sharing = Self {
             runtime: tokio::runtime::Handle::current(),
             state,
             local,
             network: Vec::new(),
+            primary_network,
             restore_error: None,
         };
         if lan && let Err(error) = sharing.set_network(true) {
@@ -114,6 +131,41 @@ impl Sharing {
     pub fn network(&self) -> bool {
         !self.network.is_empty()
     }
+    pub fn network_count(&self) -> usize {
+        self.network.len()
+    }
+    pub fn network_endpoints(&self) -> Vec<NetworkEndpoint> {
+        self.network
+            .iter()
+            .map(|listener| NetworkEndpoint {
+                label: listener.label.clone(),
+                address: listener.address,
+            })
+            .collect()
+    }
+    pub fn set_primary_network_address(&mut self, address: SocketAddr) -> io::Result<()> {
+        let IpAddr::V4(ip) = address.ip() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Default network address must be an IPv4 endpoint",
+            ));
+        };
+        if !self
+            .network
+            .iter()
+            .any(|listener| listener.address == address)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Selected network address is not active",
+            ));
+        }
+        self.state
+            .auth
+            .set_preference(PRIMARY_NETWORK_IP_KEY, &ip.to_string())?;
+        self.primary_network = Some(ip);
+        Ok(())
+    }
     pub fn restore_error(&self) -> Option<&str> {
         self.restore_error.as_deref()
     }
@@ -121,7 +173,15 @@ impl Sharing {
         self.local.address
     }
     pub fn address(&self) -> SocketAddr {
-        self.network.first().unwrap_or(&self.local).address
+        self.primary_network
+            .and_then(|preferred| {
+                self.network
+                    .iter()
+                    .find(|listener| listener.address.ip() == IpAddr::V4(preferred))
+            })
+            .or_else(|| self.network.first())
+            .unwrap_or(&self.local)
+            .address
     }
     pub fn set_network(&mut self, enabled: bool) -> io::Result<()> {
         if self.network() == enabled && self.restore_error.is_none() {
@@ -135,13 +195,13 @@ impl Sharing {
             return Ok(());
         }
         let _guard = self.runtime.enter();
-        let ips = ranked_lan_ips()?;
+        let interfaces = ranked_lan_interfaces()?;
         let port = self.local.address.port();
         let mut listeners = Vec::new();
         let mut last_error: Option<io::Error> = None;
-        for ip in ips {
+        for (label, ip) in interfaces {
             match bind_with_retry(ip, port) {
-                Ok(socket) => match listen(socket, &self.state) {
+                Ok(socket) => match listen(socket, label, &self.state) {
                     Ok(listener) => listeners.push(listener),
                     Err(error) => last_error = Some(error),
                 },
@@ -183,11 +243,34 @@ impl Sharing {
     }
 }
 
-pub(crate) fn preferred_lan_ip() -> Option<Ipv4Addr> {
-    ranked_lan_ips().ok()?.into_iter().next()
+fn bind_local_listener() -> io::Result<TcpListener> {
+    for offset in 0..PORT_SCAN_SPAN {
+        let port = launch::DEFAULT_PORT.saturating_add(offset);
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(socket) => return Ok(socket),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
 }
 
-fn ranked_lan_ips() -> io::Result<Vec<Ipv4Addr>> {
+pub(crate) fn preferred_lan_ip() -> Option<Ipv4Addr> {
+    ranked_lan_interfaces()
+        .ok()?
+        .into_iter()
+        .next()
+        .map(|(_, ip)| ip)
+}
+
+fn ranked_lan_interfaces() -> io::Result<Vec<(String, Ipv4Addr)>> {
     let entries = if_addrs::get_if_addrs()?
         .into_iter()
         .filter_map(|iface| match iface.ip() {
@@ -291,24 +374,24 @@ fn candidate_tier(name: &str, ip: Ipv4Addr) -> u8 {
 fn rank_lan_candidates(
     entries: Vec<(String, Ipv4Addr)>,
     default_route: Option<Ipv4Addr>,
-) -> Vec<Ipv4Addr> {
+) -> Vec<(String, Ipv4Addr)> {
     let mut ranked = entries
         .into_iter()
         .filter(|(_, ip)| is_usable_lan_ipv4(*ip))
         .map(|(name, ip)| {
             let tier = candidate_tier(&name, ip);
             let preferred_route = default_route != Some(ip);
-            (tier, preferred_route, ip)
+            (tier, preferred_route, ip, name)
         })
         .collect::<Vec<_>>();
     ranked.sort_unstable();
-    let mut ips = Vec::with_capacity(ranked.len());
-    for (_, _, ip) in ranked {
-        if !ips.contains(&ip) {
-            ips.push(ip);
+    let mut interfaces: Vec<(String, Ipv4Addr)> = Vec::with_capacity(ranked.len());
+    for (_, _, ip, name) in ranked {
+        if !interfaces.iter().any(|(_, existing)| *existing == ip) {
+            interfaces.push((name.trim().to_owned(), ip));
         }
     }
-    ips
+    interfaces
 }
 
 fn bind_with_retry(ip: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
@@ -348,7 +431,7 @@ fn stop_listeners(runtime: &tokio::runtime::Handle, mut listeners: Vec<Listener>
     }
 }
 
-fn listen(socket: TcpListener, state: &ServerState) -> io::Result<Listener> {
+fn listen(socket: TcpListener, label: String, state: &ServerState) -> io::Result<Listener> {
     let address = socket.local_addr()?;
     let state = web::Data::new(ServerState {
         address,
@@ -358,6 +441,7 @@ fn listen(socket: TcpListener, state: &ServerState) -> io::Result<Listener> {
         App::new()
             .app_data(state.clone())
             .app_data(web::JsonConfig::default().limit(4096))
+            .wrap(middleware::Compress::default())
             .wrap(middleware::from_fn(launch::check_origin))
             .configure(launch::routes)
     })
@@ -370,6 +454,7 @@ fn listen(socket: TcpListener, state: &ServerState) -> io::Result<Listener> {
         .map_err(io::Error::other)?
         .spawn(server);
     Ok(Listener {
+        label,
         address,
         handle: Some(handle),
     })
@@ -393,12 +478,23 @@ mod tests {
         // Even when a TUN adapter owns the default route, real private LAN must come first.
         let ranked = rank_lan_candidates(candidates, Some(Ipv4Addr::new(198, 18, 0, 1)));
         assert_eq!(
-            ranked.first().copied(),
-            Some(Ipv4Addr::new(192, 168, 1, 42))
+            ranked.first(),
+            Some(&("Ethernet".to_owned(), Ipv4Addr::new(192, 168, 1, 42)))
         );
-        assert!(!ranked.contains(&Ipv4Addr::new(169, 254, 12, 34)));
-        assert!(!ranked.contains(&Ipv4Addr::new(127, 0, 0, 1)));
-        assert_eq!(ranked.get(1).copied(), Some(Ipv4Addr::new(100, 88, 12, 5)));
+        assert!(
+            !ranked
+                .iter()
+                .any(|(_, ip)| *ip == Ipv4Addr::new(169, 254, 12, 34))
+        );
+        assert!(
+            !ranked
+                .iter()
+                .any(|(_, ip)| *ip == Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            ranked.get(1),
+            Some(&("Tailscale".to_owned(), Ipv4Addr::new(100, 88, 12, 5)))
+        );
     }
 
     #[actix_web::test]
@@ -425,6 +521,153 @@ mod tests {
             .send()
             .await?;
         assert_eq!(rejected.status(), 403);
+        Ok(())
+    }
+
+    #[actix_web::test]
+    async fn legacy_persisted_ephemeral_port_resets_to_default_port()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let db_path = home.path().join("sharing.sqlite3");
+        {
+            let db = rusqlite::Connection::open(&db_path)?;
+            db.execute_batch(
+                "CREATE TABLE listener (id INTEGER PRIMARY KEY, port INTEGER NOT NULL, lan INTEGER NOT NULL);
+                 INSERT INTO listener VALUES(1, 10499, 0);",
+            )?;
+        }
+        let session = Session::open(home.path())?;
+        let sharing = Sharing::start(&session, home.path())?;
+        let bound_port = sharing.local_address().port();
+        assert_ne!(bound_port, 10499);
+        assert!(
+            (launch::DEFAULT_PORT..launch::DEFAULT_PORT.saturating_add(PORT_SCAN_SPAN))
+                .contains(&bound_port)
+        );
+        let stored_port: u16 = rusqlite::Connection::open(&db_path)?.query_row(
+            "SELECT port FROM listener WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored_port, 0);
+        Ok(())
+    }
+
+    #[actix_web::test]
+    async fn discover_web_dir_prefers_exe_web_dist_and_serves_spa()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let exe_dir = root.path().join("install");
+        let exe_web = exe_dir.join("web-dist");
+        let cwd_dir = root.path().join("project");
+        let cwd_web = cwd_dir.join("apps/web/dist");
+        std::fs::create_dir_all(exe_web.join("assets"))?;
+        std::fs::create_dir_all(&cwd_web)?;
+        let expected_index =
+            r#"<!doctype html><script type="module" src="/assets/app.js"></script>"#;
+        std::fs::write(exe_web.join("index.html"), expected_index)?;
+        std::fs::write(exe_web.join("assets/app.js"), "console.log('ice');")?;
+        std::fs::write(cwd_web.join("index.html"), "<!doctype html>other")?;
+
+        let discovered = launch::discover_web_dir_from(None, Some(&exe_dir), Some(&cwd_dir), None);
+        assert_eq!(discovered, Some(exe_web.canonicalize()?));
+
+        let home = tempfile::tempdir()?;
+        let session = Session::open(home.path())?;
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = socket.local_addr()?;
+        let auth = BrowserAuth::open(home.path(), address.port(), None)?;
+        let mut state = launch::state_for(
+            address,
+            session.0.clone(),
+            auth,
+            home.path(),
+            std::env::current_dir()?,
+            false,
+        )?;
+        state.web_dir = discovered;
+        let _listener = listen(socket, String::new(), &state)?;
+
+        async fn read_text(mut response: ice::http::Response) -> io::Result<String> {
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                body.extend_from_slice(&chunk);
+            }
+            String::from_utf8(body).map_err(io::Error::other)
+        }
+
+        let http = Client::new(Options {
+            timeout: Some(Duration::from_secs(5)),
+            ..Options::default()
+        })?;
+        let root_resp = http.get(format!("http://{address}/")).send().await?;
+        assert_eq!(root_resp.status(), 200);
+        assert_eq!(read_text(root_resp).await?, expected_index);
+
+        let pair_resp = http
+            .get(format!("http://{address}/pair"))
+            .header("Accept", "text/html")
+            .send()
+            .await?;
+        assert_eq!(pair_resp.status(), 200);
+        assert_eq!(read_text(pair_resp).await?, expected_index);
+
+        let asset_resp = http
+            .get(format!("http://{address}/assets/app.js"))
+            .send()
+            .await?;
+        assert_eq!(asset_resp.status(), 200);
+        assert_eq!(read_text(asset_resp).await?, "console.log('ice');");
+        Ok(())
+    }
+
+    #[actix_web::test]
+    async fn primary_network_endpoint_switches_and_persists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let session = Session::open(home.path())?;
+        let mut sharing = Sharing::start(&session, home.path())?;
+        let port = sharing.local_address().port();
+        let first = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), port));
+        let second = SocketAddr::from((Ipv4Addr::new(100, 88, 12, 5), port));
+        sharing.network = vec![
+            Listener {
+                label: "Ethernet".into(),
+                address: first,
+                handle: None,
+            },
+            Listener {
+                label: "Tailscale".into(),
+                address: second,
+                handle: None,
+            },
+        ];
+
+        assert_eq!(sharing.address(), first);
+        assert_eq!(sharing.network_count(), 2);
+        assert_eq!(
+            sharing.network_endpoints(),
+            vec![
+                NetworkEndpoint {
+                    label: "Ethernet".into(),
+                    address: first,
+                },
+                NetworkEndpoint {
+                    label: "Tailscale".into(),
+                    address: second,
+                },
+            ]
+        );
+
+        sharing.set_primary_network_address(second)?;
+        assert_eq!(sharing.address(), second);
+        let persisted: String = rusqlite::Connection::open(home.path().join("sharing.sqlite3"))?
+            .query_row(
+                "SELECT value FROM preferences WHERE key=?1",
+                [PRIMARY_NETWORK_IP_KEY],
+                |row| row.get(0),
+            )?;
+        assert_eq!(persisted, "100.88.12.5");
         Ok(())
     }
 

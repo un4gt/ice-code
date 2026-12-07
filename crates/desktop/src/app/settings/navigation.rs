@@ -292,6 +292,11 @@ const ROWS: &[(Page, &[Row])] = &[
         Page::About,
         &[
             row_entry("Version", |l| l.settings().version_title),
+            row_with_keywords(
+                "Command line",
+                |l| l.settings().cli_command_title,
+                "cli command ice terminal path install uninstall 命令行 终端 安装 卸载",
+            ),
             row_entry("Update track", |l| l.settings().update_track_title),
             row_entry("Desktop updates", |l| l.settings().desktop_updates_title),
             row_entry("Open source licenses", |l| l.settings().page_licenses),

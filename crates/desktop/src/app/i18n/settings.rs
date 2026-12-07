@@ -238,6 +238,15 @@ pub(in crate::app) struct Text {
     pub(in crate::app) boring_sidebar_desc: &'static str,
     pub(in crate::app) app_group: &'static str,
     pub(in crate::app) ice_code_desktop: &'static str,
+    pub(in crate::app) cli_command_title: &'static str,
+    pub(in crate::app) cli_checking: &'static str,
+    pub(in crate::app) cli_install_desc: &'static str,
+    pub(in crate::app) cli_missing_bundled_desc: &'static str,
+    pub(in crate::app) cli_install: &'static str,
+    pub(in crate::app) cli_installing: &'static str,
+    pub(in crate::app) cli_removing: &'static str,
+    pub(in crate::app) cli_add_to_path: &'static str,
+    pub(in crate::app) cli_updating_path: &'static str,
     pub(in crate::app) update_track_title: &'static str,
     pub(in crate::app) update_track_desc: &'static str,
     pub(in crate::app) desktop_updates_title: &'static str,
@@ -328,9 +337,12 @@ pub(in crate::app) struct Text {
 
     // Sharing & access
     pub(in crate::app) network_access_title: &'static str,
+    pub(in crate::app) network_limited_this_machine: &'static str,
+    pub(in crate::app) reachable_at_prefix: &'static str,
+    pub(in crate::app) endpoint_default_badge: &'static str,
+    pub(in crate::app) set_as_default: &'static str,
     pub(in crate::app) connecting_local_service: &'static str,
     pub(in crate::app) desktop_label: &'static str,
-    pub(in crate::app) this_machine: &'static str,
     pub(in crate::app) local_network: &'static str,
     #[cfg(windows)]
     pub(in crate::app) wsl_backend_title: &'static str,
@@ -600,6 +612,15 @@ const EN: Text = Text {
     boring_sidebar_desc: "Group conversations under their project in the sidebar.",
     app_group: "App",
     ice_code_desktop: "Ice Code Desktop",
+    cli_command_title: "Command line (ice)",
+    cli_checking: "Checking `ice` CLI installation…",
+    cli_install_desc: "Run Ice Code's CLI as `ice` from any terminal.",
+    cli_missing_bundled_desc: "No bundled `ice` executable was found beside Ice Code Desktop.",
+    cli_install: "Install",
+    cli_installing: "Installing…",
+    cli_removing: "Removing…",
+    cli_add_to_path: "Add to PATH",
+    cli_updating_path: "Updating PATH…",
     update_track_title: "Update track",
     update_track_desc: "Choose which releases Ice Code Desktop checks for.",
     desktop_updates_title: "Desktop updates",
@@ -687,9 +708,12 @@ const EN: Text = Text {
     weekday_sun: "Sun",
 
     network_access_title: "Network access",
+    network_limited_this_machine: "Limited to this machine.",
+    reachable_at_prefix: "Reachable at",
+    endpoint_default_badge: "Default",
+    set_as_default: "Set as default",
     connecting_local_service: "Connecting to the local service…",
     desktop_label: "Desktop",
-    this_machine: "This machine",
     local_network: "Local network",
     #[cfg(windows)]
     wsl_backend_title: "WSL backend",
@@ -959,6 +983,15 @@ const ZH_CN: Text = Text {
     boring_sidebar_desc: "在侧边栏中将对话按所属项目分组展示。",
     app_group: "应用",
     ice_code_desktop: "Ice Code 桌面端",
+    cli_command_title: "命令行工具（ice）",
+    cli_checking: "正在检查 `ice` 命令行安装状态…",
+    cli_install_desc: "安装后可在任意终端直接使用 `ice` 命令。",
+    cli_missing_bundled_desc: "未在 Ice Code 桌面端同目录下找到内置的 `ice` 可执行文件。",
+    cli_install: "安装",
+    cli_installing: "安装中…",
+    cli_removing: "移除中…",
+    cli_add_to_path: "添加到 PATH",
+    cli_updating_path: "正在写入 PATH…",
     update_track_title: "更新频道",
     update_track_desc: "选择 Ice Code 桌面端检查更新的发布频道。",
     desktop_updates_title: "桌面端更新",
@@ -1046,9 +1079,12 @@ const ZH_CN: Text = Text {
     weekday_sun: "周日",
 
     network_access_title: "网络访问",
+    network_limited_this_machine: "仅限本机访问。",
+    reachable_at_prefix: "访问地址：",
+    endpoint_default_badge: "默认",
+    set_as_default: "设为默认",
     connecting_local_service: "正在连接本地服务…",
     desktop_label: "桌面端",
-    this_machine: "仅本机",
     local_network: "局域网",
     #[cfg(windows)]
     wsl_backend_title: "WSL 后端",
@@ -1191,6 +1227,49 @@ impl Locale {
         match self {
             Self::En => format!("{peer} · {permissions} permissions"),
             Self::ZhCn => format!("{peer} · {permissions} 项权限"),
+        }
+    }
+
+    pub(in crate::app) fn cli_shadowed_desc(self, path: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Another `ice` at {path} runs first in a new terminal. Remove it to use Ice Code's."
+            ),
+            Self::ZhCn => format!(
+                "新终端中会优先运行位于 {path} 的其他 `ice` 命令，移除它后才能使用 Ice Code 提供的版本。"
+            ),
+        }
+    }
+
+    pub(in crate::app) fn cli_installed_on_path_desc(self, path: &str) -> String {
+        match self {
+            Self::En => format!("Installed at {path}. Open a new terminal to use `ice`."),
+            Self::ZhCn => format!("已安装到 {path}，重新打开终端即可使用 `ice`。"),
+        }
+    }
+
+    pub(in crate::app) fn cli_installed_profile_added_desc(self, path: &str, file: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Installed at {path} and added to PATH in {file}. Open a new terminal to use `ice`."
+            ),
+            Self::ZhCn => format!("已安装到 {path} 并写入 {file}，重新打开终端即可使用 `ice`。"),
+        }
+    }
+
+    pub(in crate::app) fn cli_installed_off_path_desc(self, path: &str) -> String {
+        match self {
+            Self::En => format!("Installed at {path}, which is not on your PATH yet."),
+            Self::ZhCn => format!("已安装到 {path}，但该目录尚未加入 PATH。"),
+        }
+    }
+
+    pub(in crate::app) fn cli_installed_manual_path_desc(self, path: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Installed at {path}, which is not on your PATH yet. Add its folder to your PATH to run `ice`."
+            ),
+            Self::ZhCn => format!("已安装到 {path}，请将其所在目录加入 PATH 后运行 `ice`。"),
         }
     }
 

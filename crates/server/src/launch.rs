@@ -32,18 +32,41 @@ pub(crate) fn discover_web_dir() -> Option<PathBuf> {
     if !web_app::BUNDLED.is_empty() {
         return None;
     }
+    let env_dir = env::var_os("ICE_WEB_DIST")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let cwd = env::current_dir().ok();
+    discover_web_dir_from(
+        env_dir,
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+    )
+}
+
+pub(crate) fn discover_web_dir_from(
+    env_dir: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    manifest_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(dir) = env::var_os("ICE_WEB_DIST").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(dir));
+    if let Some(dir) = env_dir {
+        candidates.push(dir);
     }
-    candidates.push(PathBuf::from("apps/web/dist"));
-    if let Ok(exe) = env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
+    if let Some(parent) = exe_dir {
         candidates.push(parent.join("web-dist"));
         candidates.push(parent.join("apps/web/dist"));
     }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist"));
+    if let Some(cwd) = cwd {
+        candidates.push(cwd.join("apps/web/dist"));
+    }
+    if let Some(manifest) = manifest_dir {
+        candidates.push(manifest.join("../../apps/web/dist"));
+    }
     candidates.into_iter().find_map(|candidate| {
         let canonical = candidate.canonicalize().ok()?;
         canonical.join("index.html").is_file().then_some(canonical)

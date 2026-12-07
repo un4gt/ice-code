@@ -31,7 +31,7 @@ foreach ($file in Get-ChildItem -LiteralPath $web -File -Recurse -Force) {
     if ($relative -match '(^|/)(node_modules|@anthropic-ai|claude|claude-agent-sdk|node\.exe|claude\.exe|sidecar\.mjs)(/|$)') {
         throw "Unexpected runtime dependency in the Web build: $relative"
     }
-    $files["apps/web/dist/$relative"] = $file.FullName
+    $files["web-dist/$relative"] = $file.FullName
 }
 
 $directory = [IO.Directory]::CreateDirectory($OutputDir).FullName

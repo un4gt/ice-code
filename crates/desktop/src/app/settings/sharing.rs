@@ -1,21 +1,21 @@
 #[cfg(windows)]
 pub(in crate::app) mod wsl;
 use super::{
-    Message as SettingsMessage, group, rem, separator, setting, setting_keyed, text_sm, text_xs,
-    ui_text,
+    Message as SettingsMessage, group, rem, separator, setting, setting_keyed,
+    setting_with_description, text_sm, text_xs, ui_font_medium, ui_text,
 };
 use crate::app::{
     backend::Backend,
     i18n,
     style::{self, ButtonStyle, Colors},
 };
-use ice_code_server::sharing::SCOPES;
+use ice_code_server::sharing::{NetworkEndpoint, SCOPES};
 use ice_ui::{input::input, select::select};
 use iced::{
-    Element, Fill, Task,
-    widget::{column, container, row, text},
+    Center, Element, Fill, Length, Task, border,
+    widget::{Space, column, container, row, text},
 };
-use shadcn_iced::{button::Size, checkbox::checkbox, dialog::dialog, font};
+use shadcn_iced::{button::Size, checkbox::checkbox, dialog::dialog, font, switch::switch};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -29,6 +29,8 @@ pub(in crate::app) enum Message {
         Result<super::providers::remote::Remote, String>,
     ),
     Network(bool),
+    ToggleEndpoints,
+    SetDefaultEndpoint(std::net::SocketAddr),
     Permissions,
     ToggleClients,
     Form(bool),
@@ -54,6 +56,7 @@ pub(in crate::app) struct State {
     #[cfg(windows)]
     wsl_error: Option<String>,
     permissions: bool,
+    endpoints_expanded: bool,
     collapsed: bool,
     form: bool,
     mcp_dialog: bool,
@@ -74,6 +77,85 @@ fn button(label: &str, message: Message) -> Element<'_, SettingsMessage> {
         .size(Size::Sm)
         .on_press(msg(message))
         .into()
+}
+
+fn endpoint_row(
+    endpoint: NetworkEndpoint,
+    is_default: bool,
+    cs: Colors,
+) -> Element<'static, SettingsMessage> {
+    let t = i18n::settings();
+    let label = if endpoint.label.is_empty() {
+        t.local_network.to_owned()
+    } else {
+        endpoint.label
+    };
+    let endpoint_url = format!("http://{}/", endpoint.address);
+    let indicator: Element<'static, SettingsMessage> = if is_default {
+        container(Space::new().width(3.0).height(rem(1.25)))
+            .style(move |_| container::Style {
+                background: Some(cs.accent.into()),
+                border: border::rounded(2.0),
+                ..Default::default()
+            })
+            .into()
+    } else {
+        Space::new().width(3.0).height(rem(1.25)).into()
+    };
+    let action: Element<'static, SettingsMessage> = if is_default {
+        container(
+            ui_text(t.endpoint_default_badge)
+                .size(text_xs())
+                .font(ui_font_medium())
+                .color(cs.accent),
+        )
+        .padding([2.0, 8.0])
+        .style(move |_| container::Style {
+            background: Some(cs.accent.scale_alpha(0.12).into()),
+            border: border::rounded(6.0)
+                .width(1.0)
+                .color(cs.accent.scale_alpha(0.32)),
+            ..Default::default()
+        })
+        .into()
+    } else {
+        style::control(t.set_as_default, ButtonStyle::Outline)
+            .size(Size::Xs)
+            .on_press(msg(Message::SetDefaultEndpoint(endpoint.address)))
+            .into()
+    };
+    let info = row![
+        ui_text(label)
+            .size(text_sm())
+            .font(ui_font_medium())
+            .wrapping(text::Wrapping::None),
+        ui_text(endpoint_url)
+            .size(text_xs())
+            .color(cs.muted)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(rem(0.75))
+    .align_y(Center)
+    .width(Fill);
+    container(
+        row![indicator, info, action]
+            .spacing(rem(0.75))
+            .align_y(Center),
+    )
+    .padding([rem(0.625), rem(1.0)])
+    .width(Fill)
+    .style(move |theme| {
+        let dark = theme.extended_palette().is_dark;
+        let tint = shadcn_iced::tokens(theme)
+            .palette
+            .muted
+            .scale_alpha(if dark { 0.2 } else { 0.35 });
+        container::Style {
+            background: Some(tint.into()),
+            ..Default::default()
+        }
+    })
+    .into()
 }
 
 impl State {
@@ -145,7 +227,21 @@ impl State {
             }
             Message::Network(lan) => {
                 self.network_error = None;
+                if !lan {
+                    self.endpoints_expanded = false;
+                }
                 if let Err(error) = sharing.set_network(lan) {
+                    self.network_error = Some(error.to_string());
+                }
+                Ok(())
+            }
+            Message::ToggleEndpoints => {
+                self.endpoints_expanded = !self.endpoints_expanded;
+                Ok(())
+            }
+            Message::SetDefaultEndpoint(address) => {
+                self.network_error = None;
+                if let Err(error) = sharing.set_primary_network_address(address) {
                     self.network_error = Some(error.to_string());
                 }
                 Ok(())
@@ -219,12 +315,59 @@ impl State {
                 .size(text_sm()),
             );
         };
-        let mode = if sharing.network() {
-            t.local_network
-        } else {
-            t.this_machine
-        };
+        let endpoints = sharing.network_endpoints();
+        let hidden_endpoint_count = endpoints.len().saturating_sub(1);
         let url = format!("http://{}/mcp", sharing.address());
+        let network_description: Element<'a, SettingsMessage> = if sharing.network() {
+            if hidden_endpoint_count > 0 {
+                let primary_url = format!("http://{}/", sharing.address());
+                let toggle_label = if self.endpoints_expanded {
+                    common.hide.to_owned()
+                } else {
+                    format!("+{hidden_endpoint_count}")
+                };
+                row![
+                    ui_text(t.reachable_at_prefix)
+                        .size(text_xs())
+                        .line_height(1.5)
+                        .color(cs.muted),
+                    style::control_with(
+                        row![
+                            ui_text(primary_url)
+                                .size(text_xs())
+                                .line_height(1.5)
+                                .color(cs.muted),
+                            ui_text(toggle_label)
+                                .size(text_xs())
+                                .font(ui_font_medium())
+                                .line_height(1.5)
+                                .color(cs.text),
+                        ]
+                        .spacing(6)
+                        .align_y(Center),
+                        ButtonStyle::Plain,
+                    )
+                    .height(Length::Shrink)
+                    .padding([0.0, 2.0])
+                    .on_press(msg(Message::ToggleEndpoints)),
+                ]
+                .spacing(4)
+                .align_y(Center)
+                .into()
+            } else {
+                ui_text(locale.reachable_at(sharing.address()))
+                    .size(text_xs())
+                    .line_height(1.5)
+                    .color(cs.muted)
+                    .into()
+            }
+        } else {
+            ui_text(t.network_limited_this_machine)
+                .size(text_xs())
+                .line_height(1.5)
+                .color(cs.muted)
+                .into()
+        };
         let mut network = column![
             setting(
                 t.version_title,
@@ -236,16 +379,21 @@ impl State {
                 ui_text(t.desktop_label).size(text_sm()).color(cs.muted)
             ),
             separator(),
-            setting_keyed(
+            setting_with_description(
                 "Network access",
                 t.network_access_title,
-                locale.reachable_at(sharing.address()),
-                select(Some(mode), move |v| {
-                    msg(Message::Network(v == t.local_network))
-                })
-                .options([t.this_machine, t.local_network]),
+                network_description,
+                switch(sharing.network()).on_toggle(|enabled| msg(Message::Network(enabled))),
             ),
         ];
+        if self.endpoints_expanded && sharing.network() && endpoints.len() > 1 {
+            for endpoint in endpoints {
+                let is_default = endpoint.address == sharing.address();
+                network = network
+                    .push(separator())
+                    .push(endpoint_row(endpoint, is_default, cs));
+            }
+        }
         if let Some(error) = self.network_error.as_deref().or(sharing.restore_error()) {
             network = network.push(
                 container(ui_text(error).size(text_xs()).color(cs.danger))

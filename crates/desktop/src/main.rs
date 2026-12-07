@@ -37,6 +37,13 @@ struct Options {
 }
 
 fn main() -> ExitCode {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    velopack::VelopackApp::build()
+        .on_before_uninstall_fast_callback(|_| {
+            app::cleanup_cli_on_uninstall();
+        })
+        .run();
+
     #[cfg(all(windows, not(debug_assertions)))]
     if !has_standard_handle(STD_OUTPUT_HANDLE) && !has_standard_handle(STD_ERROR_HANDLE) {
         // SAFETY: This can only attach to a console already owned by the parent process.
