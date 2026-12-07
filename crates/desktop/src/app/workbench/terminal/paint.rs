@@ -1,4 +1,4 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use alacritty_terminal::{
     term::{cell::Flags, color::Colors},
@@ -21,6 +21,37 @@ use crate::app::style::{Appearance, Colors as ThemeColors};
 pub(super) const FONT_SIZE: f32 = 14.0;
 pub(super) const INSET: f32 = 8.0;
 
+fn terminal_font_family(fonts: &FontSystem) -> Family<'static> {
+    static FAMILY: OnceLock<Family<'static>> = OnceLock::new();
+    *FAMILY.get_or_init(|| {
+        // Resolve a concrete installed monospace font once so cosmic-text never
+        // falls back to scanning the entire system fonts directory for "Noto Sans Mono"
+        // on the UI thread (especially on Windows).
+        #[cfg(windows)]
+        const CANDIDATES: &[&str] = &[
+            "Cascadia Mono",
+            "Cascadia Code",
+            "Consolas",
+            "Geist Mono",
+            "Lucida Console",
+        ];
+        #[cfg(not(windows))]
+        const CANDIDATES: &[&str] = &["Geist Mono", "JetBrains Mono", "DejaVu Sans Mono"];
+
+        let db = fonts.db();
+        for candidate in CANDIDATES {
+            if db.faces().any(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
+            }) {
+                return Family::Name(candidate);
+            }
+        }
+        Family::Monospace
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Metrics {
     pub width: f32,
@@ -31,14 +62,17 @@ impl Metrics {
     pub(super) fn measure() -> Self {
         static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
             let height = 20.0;
-            let mut font = font_system().write().unwrap();
+            let mut font = font_system()
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
             let font = font.raw();
+            let family = terminal_font_family(font);
             let mut buffer = Buffer::new(font, TextMetrics::new(FONT_SIZE, height));
             buffer.set_text(
                 font,
                 "0",
-                &Attrs::new().family(Family::Monospace),
-                Shaping::Advanced,
+                &Attrs::new().family(family),
+                Shaping::Basic,
                 None,
             );
             let width = buffer
@@ -352,7 +386,7 @@ impl Row {
             }
             let [r, g, b, a] = fg.into_rgba8();
             let attrs = Attrs::new()
-                .family(Family::Monospace)
+                .family(terminal_font_family(fonts))
                 .color(cosmic_text::Color::rgba(r, g, b, a))
                 .weight(if cell.flags.contains(Flags::BOLD) {
                     Weight::BOLD
@@ -415,6 +449,12 @@ impl Row {
             }
         }
         if spans.iter().any(|(text, _)| !text.is_empty()) {
+            let family = terminal_font_family(fonts);
+            let shaping = if spans.iter().all(|(text, _)| text.is_ascii()) {
+                Shaping::Basic
+            } else {
+                Shaping::Advanced
+            };
             let mut buffer = Buffer::new(fonts, TextMetrics::new(FONT_SIZE, metrics.height));
             buffer.set_wrap(fonts, Wrap::None);
             buffer.set_monospace_width(fonts, Some(metrics.width));
@@ -423,8 +463,8 @@ impl Row {
                 spans
                     .iter()
                     .map(|(text, attrs)| (text.as_str(), attrs.clone())),
-                &Attrs::new().family(Family::Monospace),
-                Shaping::Advanced,
+                &Attrs::new().family(family),
+                shaping,
                 Some(Align::Left),
             );
             self.text.push(TextRun {

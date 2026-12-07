@@ -1,7 +1,11 @@
+#[cfg(not(windows))]
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::io::Write;
 use std::{
     collections::BTreeMap,
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     io,
     path::Path,
     sync::{Arc, Mutex, mpsc},
@@ -10,21 +14,26 @@ use std::{
 };
 
 use ice::terminal::Size;
-use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
+use portable_pty::ExitStatus;
+#[cfg(not(windows))]
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use super::{Shared, history};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(windows)]
+mod windows;
 
 const INPUT_QUEUE: usize = 32;
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub(super) struct Process {
     control: Arc<Mutex<Option<Control>>>,
     finished: mpsc::Receiver<()>,
 }
 
+#[cfg(not(windows))]
 struct Control {
     input: mpsc::SyncSender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
@@ -33,9 +42,19 @@ struct Control {
     pid: Option<u32>,
 }
 
+#[cfg(windows)]
+struct Control {
+    input: mpsc::SyncSender<Vec<u8>>,
+    console: windows::PseudoConsole,
+    pid: u32,
+    job: Option<windows::Job>,
+}
+
 // Owns the child even if launching the supervising thread fails.
+#[cfg(not(windows))]
 struct ChildProcess(Option<Box<dyn Child + Send + Sync>>);
 
+#[cfg(not(windows))]
 impl ChildProcess {
     fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.0.as_mut().expect("live PTY child").wait()?;
@@ -44,6 +63,7 @@ impl ChildProcess {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for ChildProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -54,6 +74,7 @@ impl Drop for ChildProcess {
 }
 
 impl Process {
+    #[cfg(not(windows))]
     pub(super) fn start(
         shared: Arc<Shared>,
         cwd: &Path,
@@ -63,6 +84,106 @@ impl Process {
         Self::spawn(shared, size, command(cwd, variables)?)
     }
 
+    #[cfg(windows)]
+    pub(super) fn start(
+        shared: Arc<Shared>,
+        cwd: &Path,
+        size: Size,
+        variables: &BTreeMap<String, String>,
+    ) -> io::Result<Self> {
+        let shell = env::var_os("ICE_TERMINAL_SHELL")
+            .filter(|value| !value.is_empty())
+            .or_else(default_shell)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "No terminal shell is installed")
+            })?;
+        let name = Path::new(&shell)
+            .file_stem()
+            .unwrap_or(&shell)
+            .to_string_lossy();
+        let args: &[&str] =
+            if name.eq_ignore_ascii_case("pwsh") || name.eq_ignore_ascii_case("powershell") {
+                let load_profile = env::var_os("ICE_TERMINAL_LOAD_PROFILE")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                if load_profile {
+                    &["-NoLogo", "-NoExit"]
+                } else {
+                    &["-NoLogo", "-NoProfile", "-NoExit"]
+                }
+            } else {
+                &[]
+            };
+        let spawned = windows::spawn(&shell, args, cwd, size, variables)?;
+        let windows::Spawned {
+            console,
+            reader,
+            mut writer,
+            mut child,
+            pid,
+            job,
+            label,
+        } = spawned;
+        let (input, commands) = mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE);
+        let dsr_input = input.clone();
+        let control = Arc::new(Mutex::new(Some(Control {
+            input,
+            console,
+            pid,
+            job,
+        })));
+        let (finished, done) = mpsc::channel();
+        let (start, ready) = mpsc::channel();
+        let active = Arc::clone(&control);
+        let data = Arc::clone(&shared);
+
+        thread::Builder::new()
+            .name("ice-pty".into())
+            .spawn(move || {
+                if ready.recv().is_err() {
+                    return;
+                }
+                let result = thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let mut handshake = windows::StartupHandshake::new(dsr_input);
+                        history::read(reader, |text| {
+                            handshake.filter(text, |out| data.output(out));
+                        });
+                        handshake.flush(|out| data.output(out));
+                    });
+                    scope.spawn(move || {
+                        for bytes in commands {
+                            if writer
+                                .write_all(&bytes)
+                                .and_then(|()| writer.flush())
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    let status = child.wait().map(ExitStatus::with_exit_code);
+                    drop(child);
+                    // Keep reading while dropping the ConPTY master so its output pipe drains.
+                    let live = active
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    drop(live);
+                    status
+                });
+                data.ended(result);
+                let _ = finished.send(());
+            })?;
+
+        shared.started(Some(pid), label);
+        let _ = start.send(());
+        Ok(Self {
+            control,
+            finished: done,
+        })
+    }
+
+    #[cfg(not(windows))]
     fn spawn(shared: Arc<Shared>, size: Size, command: CommandBuilder) -> io::Result<Self> {
         let label = Path::new(&command.get_argv()[0])
             .file_stem()
@@ -118,8 +239,6 @@ impl Process {
                     });
                     let status = child.wait();
                     drop(child);
-                    // The Windows console can wait for its output pipe to drain during close.
-                    // Keep reading while dropping the master, then publish exit after the tail.
                     let live = active
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
@@ -159,15 +278,36 @@ impl Process {
 
     pub(super) fn resize(&self, size: Size) -> io::Result<()> {
         self.with_control(|control| {
-            control
-                .master
-                .resize(pty_size(size))
-                .map_err(io::Error::other)
+            #[cfg(windows)]
+            {
+                control.console.resize(size)
+            }
+            #[cfg(not(windows))]
+            {
+                control
+                    .master
+                    .resize(pty_size(size))
+                    .map_err(io::Error::other)
+            }
         })
     }
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
         self.kill();
+        #[cfg(windows)]
+        {
+            match self.finished.recv_timeout(Duration::from_millis(250)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let live = self
+                        .control
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    drop(live);
+                }
+            }
+        }
         match self.finished.recv_timeout(STOP_TIMEOUT) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
@@ -192,8 +332,20 @@ impl Process {
                 if let Some(pid) = control.pid.and_then(|pid| Pid::from_raw(pid as i32)) {
                     let _ = kill_process(pid, Signal::KILL);
                 }
+                control.killer.kill()
             }
-            control.killer.kill()
+            #[cfg(windows)]
+            {
+                if let Some(job) = &control.job {
+                    job.terminate();
+                }
+                windows::terminate_pid(control.pid);
+                Ok(())
+            }
+            #[cfg(all(not(unix), not(windows)))]
+            {
+                control.killer.kill()
+            }
         });
     }
 
@@ -279,6 +431,7 @@ fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "Terminal is not running")
 }
 
+#[cfg(not(windows))]
 fn pty_size(size: Size) -> PtySize {
     PtySize {
         cols: size.cols,
@@ -288,22 +441,13 @@ fn pty_size(size: Size) -> PtySize {
     }
 }
 
+#[cfg(not(windows))]
 fn command(cwd: &Path, variables: &BTreeMap<String, String>) -> io::Result<CommandBuilder> {
     let shell = env::var_os("ICE_TERMINAL_SHELL")
         .filter(|value| !value.is_empty())
         .or_else(default_shell)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No terminal shell is installed"))?;
     let mut command = CommandBuilder::new(&shell);
-    #[cfg(windows)]
-    {
-        let name = Path::new(&shell)
-            .file_stem()
-            .unwrap_or(&shell)
-            .to_string_lossy();
-        if name.eq_ignore_ascii_case("pwsh") || name.eq_ignore_ascii_case("powershell") {
-            command.args(["-NoLogo", "-NoExit"]);
-        }
-    }
     command.cwd(cwd);
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
@@ -338,4 +482,74 @@ fn default_shell() -> Option<OsString> {
                 .find(|path| Path::new(path).is_file())
                 .map(Into::into)
         })
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::terminal::Manager;
+    use ice::terminal::{EventKind, Key};
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn windows_terminal_unblocks_conpty_and_stops_promptly() -> io::Result<()> {
+        let work = tempfile::tempdir()?;
+        let size = Size::default();
+        let manager = Manager::new();
+        let mut events = manager.events();
+        let shared = Arc::new(Shared::new(
+            Key {
+                thread_id: "thread".into(),
+                terminal_id: "win-term-1".into(),
+            },
+            work.path().to_owned(),
+            size,
+            Arc::clone(&manager.notifications),
+        ));
+        let started = Instant::now();
+        let mut process = Process::start(Arc::clone(&shared), work.path(), size, &BTreeMap::new())?;
+        let saw_ready = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut output = String::new();
+            let mut sent_echo = false;
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        if let EventKind::Output(text) = &event.kind {
+                            output.push_str(text);
+                            if !sent_echo && (output.contains('>') || output.contains("PS ")) {
+                                sent_echo = true;
+                                let _ = process.write(b"echo ICE_READY\r\n".to_vec());
+                            }
+                            if output.contains("ICE_READY") {
+                                return true;
+                            }
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("ConPTY stalled for {:?}", started.elapsed()),
+            )
+        })?;
+        assert!(saw_ready, "expected shell output");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "terminal startup took {:?}",
+            started.elapsed()
+        );
+
+        let stopping = Instant::now();
+        process.stop()?;
+        assert!(
+            stopping.elapsed() < Duration::from_secs(2),
+            "terminal stop took {:?}",
+            stopping.elapsed()
+        );
+        Ok(())
+    }
 }

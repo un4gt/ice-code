@@ -269,16 +269,63 @@ impl Manager {
         let session = registry
             .sessions
             .get_mut(&key)
-            .expect("registered terminal");
+            .ok_or_else(unknown_terminal)?;
         if start {
-            session.stop()?;
+            let old_process = session.process.take();
             session.shared.prepare(cwd.clone(), size, context_changed);
             session.env = launch.env;
             session.stop_on_settle = launch.stop_on_settle;
-            match process::Process::start(Arc::clone(&session.shared), &cwd, size, &session.env) {
-                Ok(process) => session.process = Some(process),
+            let shared = Arc::clone(&session.shared);
+            let env = session.env.clone();
+            drop(registry);
+
+            // Never hold the global registry mutex across blocking PTY stop or spawn.
+            if let Some(mut old) = old_process {
+                old.stop()?;
+            }
+            let started = process::Process::start(Arc::clone(&shared), &cwd, size, &env);
+
+            let mut registry = self.registry()?;
+            if registry.shutdown {
+                drop(registry);
+                if let Ok(mut process) = started {
+                    let _ = process.stop();
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Terminal service is shutting down",
+                ));
+            }
+            let Some(session) = registry.sessions.get_mut(&key) else {
+                drop(registry);
+                if let Ok(mut process) = started {
+                    let _ = process.stop();
+                }
+                return Err(unknown_terminal());
+            };
+            match started {
+                Ok(process) => {
+                    let replaced = session.process.replace(process);
+                    if let Some(mut stale) = replaced {
+                        drop(registry);
+                        let _ = stale.stop();
+                        let registry = self.registry()?;
+                        let session = registry.sessions.get(&key).ok_or_else(unknown_terminal)?;
+                        let lease = matches!(mode, OpenMode::Attach { .. })
+                            .then(|| session.shared.attach());
+                        return Ok(Some(Opened {
+                            snapshot: session.shared.snapshot(limit),
+                            lease,
+                        }));
+                    }
+                }
                 Err(error) => session.shared.ended(Err(error)),
             }
+            let lease = matches!(mode, OpenMode::Attach { .. }).then(|| session.shared.attach());
+            return Ok(Some(Opened {
+                snapshot: session.shared.snapshot(limit),
+                lease,
+            }));
         } else if size != prior_size
             && session.shared.primary().is_none()
             && let Some(process) = &session.process
@@ -368,13 +415,21 @@ impl Manager {
     }
 
     pub(super) fn shutdown(&self) {
-        if let Ok(mut registry) = self.registry() {
+        let sessions: Vec<(Arc<Shared>, Option<process::Process>)> = {
+            let Ok(mut registry) = self.registry() else {
+                return;
+            };
             registry.shutdown = true;
-            let mut sessions = std::mem::take(&mut registry.sessions);
-            for session in sessions.values_mut() {
-                let _ = session.stop();
-                session.shared.closed();
+            std::mem::take(&mut registry.sessions)
+                .into_values()
+                .map(|mut session| (session.shared, session.process.take()))
+                .collect()
+        };
+        for (shared, process) in sessions {
+            if let Some(mut process) = process {
+                let _ = process.stop();
             }
+            shared.closed();
         }
     }
 
@@ -383,31 +438,47 @@ impl Manager {
         matches: impl Fn(&Key, &Session) -> bool,
         delete: bool,
     ) -> io::Result<()> {
-        let mut registry = self.registry()?;
-        let selected: Vec<_> = registry
-            .sessions
-            .iter()
-            .filter(|(key, session)| matches(key, session))
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut first_error = None;
-        for key in selected {
-            let session = registry
+        let taken: Vec<(Key, Arc<Shared>, Option<process::Process>)> = {
+            let mut registry = self.registry()?;
+            let selected: Vec<_> = registry
                 .sessions
-                .get_mut(&key)
-                .expect("registered terminal");
-            if let Err(error) = session.stop() {
+                .iter()
+                .filter(|(key, session)| matches(key, session))
+                .map(|(key, _)| key.clone())
+                .collect();
+            let mut items = Vec::with_capacity(selected.len());
+            for key in selected {
+                if let Some(session) = registry.sessions.get_mut(&key) {
+                    items.push((key, Arc::clone(&session.shared), session.process.take()));
+                }
+            }
+            items
+        };
+
+        let mut stopped = Vec::with_capacity(taken.len());
+        let mut first_error = None;
+        for (key, shared, process) in taken {
+            if let Some(mut process) = process
+                && let Err(error) = process.stop()
+            {
                 first_error.get_or_insert(error);
                 continue;
             }
-            session.shared.closed();
-            if delete {
-                registry.sessions.remove(&key);
-            }
-            registry.closed.retain(|closed| closed != &key);
-            registry.closed.push_back(key);
-            if registry.closed.len() > REMEMBERED_CLOSES {
-                registry.closed.pop_front();
+            shared.closed();
+            stopped.push(key);
+        }
+
+        if !stopped.is_empty() {
+            let mut registry = self.registry()?;
+            for key in stopped {
+                if delete {
+                    registry.sessions.remove(&key);
+                }
+                registry.closed.retain(|closed| closed != &key);
+                registry.closed.push_back(key);
+                if registry.closed.len() > REMEMBERED_CLOSES {
+                    registry.closed.pop_front();
+                }
             }
         }
         self.notifications.metadata.send_replace(());
@@ -427,16 +498,6 @@ impl Manager {
     ) -> io::Result<T> {
         let registry = self.registry()?;
         run(registry.sessions.get(key).ok_or_else(unknown_terminal)?)
-    }
-}
-
-impl Session {
-    fn stop(&mut self) -> io::Result<()> {
-        if let Some(process) = &mut self.process {
-            process.stop()?;
-            self.process = None;
-        }
-        Ok(())
     }
 }
 
