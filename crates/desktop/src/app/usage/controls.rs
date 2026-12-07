@@ -122,7 +122,10 @@ pub(super) fn checked_row<'a, M: 'a>(
 }
 
 pub(super) fn filter_label(label: impl iced::widget::text::IntoFragment<'static>) -> Text<'static> {
-    text(label).size(ice_ui::DEFAULT_TEXT_SIZE)
+    text(label)
+        .size(style::text_sm())
+        .font(style::ui_font())
+        .wrapping(iced::widget::text::Wrapping::None)
 }
 
 pub(super) fn environment_menu<M: Clone + 'static>(
@@ -134,7 +137,7 @@ pub(super) fn environment_menu<M: Clone + 'static>(
 ) -> listbox::Listbox<'static, M> {
     let all_label = i18n::usage().all_environments;
     let options = listbox::Listbox::new(menu::highlight)
-        .width(style::rem(if status.is_some() { 14.0 } else { 11.0 }))
+        .min_width(style::rem(if status.is_some() { 16.0 } else { 12.0 }))
         .typeahead(true)
         .item(
             checked_row(
@@ -151,7 +154,14 @@ pub(super) fn environment_menu<M: Clone + 'static>(
             checked_row(
                 filter_label(name.clone()),
                 selected.contains(environment),
-                status.map(|status| text(status).size(12).color(cs.muted).into()),
+                status.map(|status| {
+                    text(status)
+                        .size(style::text_xs())
+                        .font(style::ui_font())
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .color(cs.muted)
+                        .into()
+                }),
             ),
             Some(toggle(Some(*environment))),
         )

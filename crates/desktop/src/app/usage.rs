@@ -721,7 +721,7 @@ impl Usage {
             .find(|(value, _)| *value == current)
             .map_or("", |(_, label)| *label);
         let mut options = listbox::Listbox::new(menu::highlight)
-            .width(style::rem(9.0))
+            .min_width(style::rem(9.0))
             .highlighted(items.iter().position(|(item, _)| *item == current))
             .typeahead(true);
         for (item, label) in items {
@@ -762,7 +762,7 @@ impl Usage {
         let ut = i18n::usage();
         let hidden = &self.preferences.hidden_providers;
         let mut options = listbox::Listbox::new(menu::highlight)
-            .width(style::rem(11.0))
+            .min_width(style::rem(11.5))
             .typeahead(true)
             .item(
                 controls::checked_row(
