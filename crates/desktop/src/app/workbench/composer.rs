@@ -226,6 +226,7 @@ pub(super) struct Composer {
     empty: Draft,
     model_picker: model_picker::ModelPicker,
     suggestions: Option<suggestions::Menu>,
+    inventory_cache: suggestions::InventoryCache,
     approvals: approval::Panel,
     questions: questions::Panel,
 }

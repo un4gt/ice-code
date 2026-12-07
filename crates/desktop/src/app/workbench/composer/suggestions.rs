@@ -11,10 +11,75 @@ use iced::{
     widget::{column, text, text_editor},
 };
 use shadcn_iced::icon::lucide;
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 pub(super) mod popup;
+
+const INVENTORY_CACHE_TTL: Duration = Duration::from_secs(300);
+const INVENTORY_CACHE_LIMIT: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) struct CacheKey {
+    instance_id: String,
+    cwd: PathBuf,
+}
+
+struct CachedInventory {
+    inventory: Inventory,
+    checked_at: String,
+    fetched_at: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct InventoryCache {
+    entries: HashMap<CacheKey, CachedInventory>,
+    in_flight: HashSet<CacheKey>,
+}
+
+impl InventoryCache {
+    fn get(&self, key: &CacheKey, checked_at: &str) -> Option<(&Inventory, bool)> {
+        let entry = self.entries.get(key)?;
+        let fresh =
+            entry.fetched_at.elapsed() < INVENTORY_CACHE_TTL && entry.checked_at == checked_at;
+        Some((&entry.inventory, fresh))
+    }
+
+    fn insert(&mut self, key: CacheKey, inventory: Inventory, checked_at: String) {
+        self.in_flight.remove(&key);
+        if self.entries.len() >= INVENTORY_CACHE_LIMIT
+            && !self.entries.contains_key(&key)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            CachedInventory {
+                inventory,
+                checked_at,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+
+    fn finish_error(&mut self, key: &CacheKey) {
+        self.in_flight.remove(key);
+    }
+
+    fn begin_fetch(&mut self, key: &CacheKey) -> bool {
+        self.in_flight.insert(key.clone())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Event {
@@ -23,9 +88,15 @@ pub(in crate::app) enum Event {
     Accept,
     Close,
     Load(Uuid),
-    Inventory(Uuid, Result<Inventory, String>),
+    Inventory(CacheKey, String, Result<Inventory, String>),
     Files(Uuid, Result<Vec<String>, String>),
-    ResolveSkills(super::Target, String, Uuid, Result<Inventory, String>),
+    ResolveSkills(
+        super::Target,
+        CacheKey,
+        String,
+        Uuid,
+        Result<Inventory, String>,
+    ),
 }
 
 struct Choice {
@@ -39,6 +110,7 @@ struct Choice {
 pub(super) struct Menu {
     token: String,
     request: Uuid,
+    inventory_key: Option<CacheKey>,
     choices: Vec<Choice>,
     at_start: bool,
     compact: bool,
@@ -127,6 +199,32 @@ impl Composer {
             .or_else(|| ctx.catalog?.get("codex").map(|c| c.instance_id.clone()))
     }
 
+    fn provider_checked_at(&self, ctx: &Context<'_>, instance: &str) -> String {
+        ctx.catalog
+            .and_then(|catalog| catalog.get(instance))
+            .map(|entry| entry.checked_at.clone())
+            .unwrap_or_default()
+    }
+
+    fn fetch_inventory_task(
+        &mut self,
+        ctx: &Context<'_>,
+        key: CacheKey,
+        checked_at: String,
+    ) -> Option<Task<Message>> {
+        if !self.inventory_cache.begin_fetch(&key) {
+            return None;
+        }
+        let task = inventory(ctx.service, key.instance_id.clone(), key.cwd.clone());
+        Some(task.map(move |result| {
+            Message::Suggest(Event::Inventory(
+                key.clone(),
+                checked_at.clone(),
+                result.map_err(|e| e.to_string()),
+            ))
+        }))
+    }
+
     pub(super) fn after_text_edit(
         &mut self,
         context: Option<&Context<'_>>,
@@ -142,15 +240,31 @@ impl Composer {
         let Some((instance, cwd)) = self.provider_instance(ctx).zip(ctx.directory) else {
             return suggestions;
         };
+        let key = CacheKey {
+            instance_id: instance.clone(),
+            cwd: cwd.to_owned(),
+        };
+        let checked_at = self.provider_checked_at(ctx, &instance);
+        if let Some((cached, true)) = self.inventory_cache.get(&key, &checked_at) {
+            let skills = cached.skills.clone();
+            if let Some(draft) = self.edit() {
+                draft.text.resolve(&skills);
+                if draft.text.at_mark_end() {
+                    self.suggestions = None;
+                }
+            }
+            return suggestions;
+        }
         let Some(draft) = self.edit() else {
             return suggestions;
         };
         let request = Uuid::new_v4();
         draft.skill_request = Some(request);
-        let task = inventory(ctx.service, instance.clone(), cwd.to_owned()).map(move |result| {
+        let task = inventory(ctx.service, instance, cwd.to_owned()).map(move |result| {
             Message::Suggest(Event::ResolveSkills(
                 target.clone(),
-                instance.clone(),
+                key.clone(),
+                checked_at.clone(),
                 request,
                 result.map_err(|e| e.to_string()),
             ))
@@ -161,6 +275,7 @@ impl Composer {
             Action::Task(task)
         }
     }
+
     pub(super) fn suggest(&mut self, context: Option<&Context<'_>>) -> Action {
         let text = &self.current().text;
         let Some(token) = token(text).filter(|_| !text.at_mark_end()) else {
@@ -178,50 +293,80 @@ impl Composer {
         }
         let request = Uuid::new_v4();
         let file = token.starts_with('@');
+        let selected_instance = context.and_then(|ctx| self.provider_instance(ctx));
+        let inventory_key = (!file)
+            .then(|| {
+                selected_instance
+                    .as_ref()
+                    .zip(context.and_then(|ctx| ctx.directory))
+                    .map(|(instance_id, cwd)| CacheKey {
+                        instance_id: instance_id.clone(),
+                        cwd: Path::to_path_buf(cwd),
+                    })
+            })
+            .flatten();
         let mut menu = Menu {
             token,
             request,
+            inventory_key: inventory_key.clone(),
             choices: Vec::new(),
             selected: 0,
             notice: None,
-            at_start: false,
+            at_start,
             compact: false,
             fresh_session: false,
         };
         let content = &self.current().text;
-        menu.at_start = at_start;
         menu.compact = context.and_then(|ctx| ctx.thread).is_some_and(|t| {
-            t.native_id.is_some() && !t.runs.last().is_some_and(|r| r.status.is_active())
+            t.native_id.is_some()
+                && selected_instance.as_deref() == Some(t.model.instance_id.as_str())
+                && !t.runs.last().is_some_and(|r| r.status.is_active())
         }) && self.current().files.is_empty()
             && content.text().trim() == menu.token;
         let ct = i18n::composer();
         if file {
             menu.notice = Some(ct.searching_files.into());
-        } else {
-            if menu.token.starts_with('/') {
-                menu.add("/model", ct.cmd_model_desc);
-                if menu.at_start {
-                    if context.is_some_and(|ctx| ctx.side_chat) {
-                        menu.add("/side", ct.cmd_side_desc);
-                        menu.add("/btw", ct.cmd_btw_desc);
-                    }
-                    if context.and_then(|ctx| ctx.thread).is_some_and(|t| {
-                        t.runs
-                            .last()
-                            .is_some_and(|r| r.approvals.is_empty() && r.questions.is_empty())
-                    }) {
-                        menu.fresh_session = true;
-                        menu.add("/clear", ct.cmd_clear_desc);
-                    }
-                }
-            }
-            menu.notice = Some(ct.loading_commands_and_skills.into());
+            self.suggestions = Some(menu);
+            return Action::Task(Task::perform(
+                async { tokio::time::sleep(Duration::from_millis(120)).await },
+                move |()| Message::Suggest(Event::Load(request)),
+            ));
         }
+
+        menu.add_builtins(context);
+
+        let Some(ctx) = context else {
+            menu.notice = Some(ct.loading_commands_and_skills.into());
+            self.suggestions = Some(menu);
+            return Action::None;
+        };
+        let Some(key) = inventory_key else {
+            menu.notice = Some(if ctx.directory.is_none() {
+                ct.workspace_unavailable.into()
+            } else {
+                ct.provider_unavailable.into()
+            });
+            self.suggestions = Some(menu);
+            return Action::None;
+        };
+
+        let checked_at = self.provider_checked_at(ctx, &key.instance_id);
+        let slash_skills = ctx.slash_skills;
+        if let Some((cached, fresh)) = self.inventory_cache.get(&key, &checked_at) {
+            menu.extend(cached.clone(), slash_skills);
+            self.suggestions = Some(menu);
+            if fresh {
+                return Action::None;
+            }
+            return self
+                .fetch_inventory_task(ctx, key, checked_at)
+                .map_or(Action::None, Action::Task);
+        }
+
+        menu.notice = Some(ct.loading_commands_and_skills.into());
         self.suggestions = Some(menu);
-        Action::Task(Task::perform(
-            async { tokio::time::sleep(std::time::Duration::from_millis(120)).await },
-            move |()| Message::Suggest(Event::Load(request)),
-        ))
+        self.fetch_inventory_task(ctx, key, checked_at)
+            .map_or(Action::None, Action::Task)
     }
 
     pub(super) fn update_suggestions(
@@ -229,20 +374,54 @@ impl Composer {
         event: Event,
         context: Option<Context<'_>>,
     ) -> Action {
-        if let Event::ResolveSkills(target, instance, request, result) = event {
-            if self.active.as_ref() == Some(&target)
-                && context
-                    .as_ref()
-                    .and_then(|ctx| self.provider_instance(ctx))
-                    .as_ref()
-                    == Some(&instance)
-                && let Some(draft) = self.drafts.get_mut(&target)
-                && draft.skill_request == Some(request)
-                && let Ok(inventory) = result
-            {
-                draft.text.resolve(&inventory.skills);
-                if draft.text.at_mark_end() {
-                    self.suggestions = None;
+        if let Event::ResolveSkills(target, key, checked_at, request, result) = event {
+            if let Ok(inventory) = result {
+                self.inventory_cache
+                    .insert(key.clone(), inventory.clone(), checked_at);
+                if self.active.as_ref() == Some(&target)
+                    && context
+                        .as_ref()
+                        .and_then(|ctx| self.provider_instance(ctx))
+                        .as_deref()
+                        == Some(key.instance_id.as_str())
+                    && let Some(draft) = self.drafts.get_mut(&target)
+                    && draft.skill_request == Some(request)
+                {
+                    draft.text.resolve(&inventory.skills);
+                    if draft.text.at_mark_end() {
+                        self.suggestions = None;
+                    }
+                }
+            }
+            return Action::None;
+        }
+        if let Event::Inventory(key, checked_at, result) = event {
+            match result {
+                Ok(inventory) => {
+                    self.inventory_cache
+                        .insert(key.clone(), inventory.clone(), checked_at);
+                    if let Some(menu) = &mut self.suggestions
+                        && menu.inventory_key.as_ref() == Some(&key)
+                    {
+                        let previous_value =
+                            menu.choices.get(menu.selected).map(|c| c.value.clone());
+                        menu.choices.clear();
+                        menu.add_builtins(context.as_ref());
+                        menu.extend(inventory, context.is_some_and(|ctx| ctx.slash_skills));
+                        menu.notice = None;
+                        menu.selected = previous_value
+                            .and_then(|val| menu.choices.iter().position(|c| c.value == val))
+                            .unwrap_or(0);
+                    }
+                }
+                Err(error) => {
+                    self.inventory_cache.finish_error(&key);
+                    if let Some(menu) = &mut self.suggestions
+                        && menu.inventory_key.as_ref() == Some(&key)
+                        && menu.notice.is_some()
+                    {
+                        menu.notice = Some(error);
+                    }
                 }
             }
             return Action::None;
@@ -267,36 +446,7 @@ impl Composer {
                     iced::widget::scrollable::RelativeOffset { x: 0.0, y },
                 ));
             }
-            Event::Inventory(request, result) if menu.request == request => match result {
-                Ok(inventory) => {
-                    menu.notice = None;
-                    menu.extend(inventory, context.is_some_and(|ctx| ctx.slash_skills));
-                }
-                Err(error) => menu.notice = Some(error),
-            },
-            Event::Load(request) if menu.request == request && !menu.token.starts_with('@') => {
-                let ct = i18n::composer();
-                let Some(ctx) = context else {
-                    menu.notice = Some(ct.workspace_unavailable.into());
-                    return Action::None;
-                };
-                let Some(cwd) = ctx.directory.map(ToOwned::to_owned) else {
-                    menu.notice = Some(ct.workspace_unavailable.into());
-                    return Action::None;
-                };
-                let instance = self.provider_instance(&ctx);
-                let Some(instance) = instance else {
-                    if let Some(menu) = &mut self.suggestions {
-                        menu.notice = Some(ct.provider_unavailable.into());
-                    }
-                    return Action::None;
-                };
-                let task = inventory(ctx.service, instance, cwd);
-                return Action::Task(task.map(move |r| {
-                    Message::Suggest(Event::Inventory(request, r.map_err(|e| e.to_string())))
-                }));
-            }
-            Event::Load(request) if menu.request == request => {
+            Event::Load(request) if menu.request == request && menu.token.starts_with('@') => {
                 let ct = i18n::composer();
                 let Some((ctx, target)) = context.zip(self.active.as_ref()) else {
                     menu.notice = Some(ct.workspace_unavailable.into());
@@ -470,6 +620,28 @@ impl Menu {
     pub(super) fn has_choices(&self) -> bool {
         !self.choices.is_empty()
     }
+
+    fn add_builtins(&mut self, context: Option<&Context<'_>>) {
+        let ct = i18n::composer();
+        if self.token.starts_with('/') {
+            self.add("/model", ct.cmd_model_desc);
+            if self.at_start {
+                if context.is_some_and(|ctx| ctx.side_chat) {
+                    self.add("/side", ct.cmd_side_desc);
+                    self.add("/btw", ct.cmd_btw_desc);
+                }
+                if context.and_then(|ctx| ctx.thread).is_some_and(|t| {
+                    t.runs
+                        .last()
+                        .is_some_and(|r| r.approvals.is_empty() && r.questions.is_empty())
+                }) {
+                    self.fresh_session = true;
+                    self.add("/clear", ct.cmd_clear_desc);
+                }
+            }
+        }
+    }
+
     fn add(&mut self, label: &str, description: &str) {
         self.add_item(label, label, description, None);
     }
@@ -779,6 +951,7 @@ mod tests {
         assert_eq!(token(&draft.text).as_deref(), Some("@Cargo.toml"));
         composer.suggestions = Some(Menu {
             token: "@Cargo.toml".into(),
+            inventory_key: None,
             choices: vec![Choice {
                 value: "crates/desktop/Cargo.toml".into(),
                 label: "Cargo.toml".into(),
@@ -801,6 +974,171 @@ mod tests {
             "请看 [Cargo.toml](crates/desktop/Cargo.toml) "
         );
         assert!(composer.suggestions.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_inventory_serves_slash_menu_immediately_across_clear_and_retype()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice::{
+            orchestration::{ProviderModel, Workspace},
+            provider::{ProviderCatalog, ProviderDriver},
+        };
+        use ice_code_server::local::Session;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir()?;
+        let session = Session::open(dir.path())?;
+        let workspace = Workspace::default();
+        let mut catalogs = BTreeMap::new();
+        catalogs.insert(
+            "codex".to_owned(),
+            ProviderCatalog {
+                instance_id: "codex".into(),
+                display_name: "Codex".into(),
+                driver: ProviderDriver::Codex,
+                enabled: true,
+                project_enabled: BTreeMap::new(),
+                custom_models: Vec::new(),
+                command: None,
+                instance_settings: None,
+                runtime: Default::default(),
+                models: vec![ProviderModel {
+                    slug: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    is_default: true,
+                    reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
+                    supports_fast: false,
+                    fast_service_tier: None,
+                }],
+                installed: true,
+                available: true,
+                checked_at: "2026-12-07T00:00:00Z".into(),
+                error: None,
+            },
+        );
+        fn make_ctx<'a>(
+            session: &'a Session,
+            catalogs: &'a BTreeMap<String, ProviderCatalog>,
+            workspace: &'a Workspace,
+            dir: &'a Path,
+        ) -> Context<'a> {
+            Context {
+                service: Service::Local(session),
+                catalog: Some(catalogs),
+                thread: None,
+                favorites: &[],
+                side_chat: false,
+                follow_up_behavior: crate::app::settings::FollowUpBehavior::Queue,
+                slash_skills: true,
+                title_model: None,
+                directory: Some(dir),
+                defaults: model_picker::Defaults::new(workspace, None),
+            }
+        }
+
+        let mut composer = Composer::default();
+        composer.select(Some("project"), None);
+        let set_input = |composer: &mut Composer, value: &str| {
+            let Some(draft) = composer.edit() else {
+                return;
+            };
+            draft.text = super::super::skill_text::DraftText::default();
+            if !value.is_empty() {
+                draft
+                    .text
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        Arc::new(value.into()),
+                    )));
+            }
+        };
+
+        // Cold open: starts async fetch and shows loading notice.
+        set_input(&mut composer, "/");
+        let ctx = make_ctx(&session, &catalogs, &workspace, dir.path());
+        assert!(matches!(composer.suggest(Some(&ctx)), Action::Task(_)));
+        assert!(
+            composer
+                .suggestions
+                .as_ref()
+                .and_then(|m| m.notice.as_ref())
+                .is_some()
+        );
+
+        // Deliver inventory response -> populates cache & clears loading notice.
+        let inv: Inventory = serde_json::from_value(serde_json::json!({
+            "slashCommands": [{"name": "goal", "description": "Set a goal"}],
+            "skills": [{"name": "review", "displayName": "Code Review", "enabled": true, "path": "skills/review"}]
+        }))?;
+        let key = CacheKey {
+            instance_id: "codex".into(),
+            cwd: dir.path().to_path_buf(),
+        };
+        let _ = composer.update_suggestions(
+            Event::Inventory(key.clone(), "2026-12-07T00:00:00Z".into(), Ok(inv)),
+            Some(make_ctx(&session, &catalogs, &workspace, dir.path())),
+        );
+        let menu = composer.suggestions.as_ref().ok_or("missing menu")?;
+        assert!(menu.notice.is_none());
+        assert!(menu.choices.iter().any(|c| c.value == "/goal"));
+        assert!(menu.choices.iter().any(|c| c.value == "/skill:review"));
+
+        // Clear input -> closes menu.
+        set_input(&mut composer, "");
+        assert!(matches!(
+            composer.suggest(Some(&make_ctx(&session, &catalogs, &workspace, dir.path()))),
+            Action::None
+        ));
+        assert!(composer.suggestions.is_none());
+
+        // Re-type `/` -> served instantaneously from cache with NO loading notice & NO task!
+        set_input(&mut composer, "/");
+        assert!(matches!(
+            composer.suggest(Some(&make_ctx(&session, &catalogs, &workspace, dir.path()))),
+            Action::None
+        ));
+        let reopened = composer
+            .suggestions
+            .as_ref()
+            .ok_or("missing reopened menu")?;
+        assert!(reopened.notice.is_none());
+        assert!(reopened.choices.iter().any(|c| c.value == "/goal"));
+        assert!(reopened.choices.iter().any(|c| c.value == "/skill:review"));
+
+        // Continue typing `/go` -> client-side filtered instantaneously with NO loading notice!
+        set_input(&mut composer, "/go");
+        assert!(matches!(
+            composer.suggest(Some(&make_ctx(&session, &catalogs, &workspace, dir.path()))),
+            Action::None
+        ));
+        let filtered = composer
+            .suggestions
+            .as_ref()
+            .ok_or("missing filtered menu")?;
+        assert!(filtered.notice.is_none());
+        assert_eq!(
+            filtered
+                .choices
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/goal"]
+        );
+
+        // When provider checked_at advances, stale cache still renders immediately without loading
+        // flash while triggering a background refresh.
+        if let Some(entry) = catalogs.get_mut("codex") {
+            entry.checked_at = "2026-12-07T00:05:00Z".into();
+        }
+        set_input(&mut composer, "/");
+        assert!(matches!(
+            composer.suggest(Some(&make_ctx(&session, &catalogs, &workspace, dir.path()))),
+            Action::Task(_)
+        ));
+        let stale = composer.suggestions.as_ref().ok_or("missing stale menu")?;
+        assert!(stale.notice.is_none());
+        assert!(stale.choices.iter().any(|c| c.value == "/goal"));
         Ok(())
     }
 }

@@ -201,6 +201,7 @@ mod tests {
         let mut menu = super::super::Menu {
             token: "$".into(),
             request: uuid::Uuid::new_v4(),
+            inventory_key: None,
             choices: Vec::new(),
             at_start: true,
             compact: false,
