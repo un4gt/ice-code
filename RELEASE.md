@@ -8,9 +8,9 @@ GitHub Actions 为 Windows x64（MSVC）和 Linux x86-64（Ubuntu 24.04 构建�
 
 | 频道 | 触发方式 | GitHub Release |
 | --- | --- | --- |
-| Nightly | 在 Actions 手动触发 `Nightly Release`（可选勾选 `force` 强制重打已发布提交） | 标签为 `nightly-<12 位提交哈希>`，标题为 `v<workspace.version>-nightly.YYYYMMDD.<run_number>.<run_attempt>`，标记为 prerelease |
+| Nightly | 在 Actions 手动触发 `Nightly Release`（可选勾选 `force` 强制重打已发布提交） | 标签与标题均为 `v<workspace.version>-nightly.YYYYMMDD.<run_number>.<run_attempt>`，标记为 prerelease |
 
-手动触发使用所选分支或提交，不启用定时任务。工作流在首阶段检查当前提交对应的 `nightly-<12 位提交哈希>` 是否已经发布：若已发布且未勾选 `force`，会直接跳过整轮编译与打包。每次发版在临时检出中写入版本和仓库地址，先验证 CLI 和 Server 归档能正常启动并服务内嵌 Web 资源，再生成安装脚本、更新清单和 `SHA256SUMS`，并在双平台实测 Desktop 安装器与 15 种语法库加载。所有资产上传到草稿后才公开。
+手动触发使用所选分支或提交，不启用定时任务。工作流在首阶段检查当前提交是否已经发布过 Nightly：若已发布且未勾选 `force`，会直接跳过整轮编译与打包。每次发版在临时检出中写入版本和仓库地址，先验证 CLI 和 Server 归档能正常启动并服务内嵌 Web 资源，再生成安装脚本、更新清单和 `SHA256SUMS`，并在双平台实测 Desktop 安装器与 15 种语法库加载。所有资产上传到草稿后才公开。
 
 ## CLI 和 Server
 
@@ -20,8 +20,6 @@ GitHub Actions 为 Windows x64（MSVC）和 Linux x86-64（Ubuntu 24.04 构建�
 | --- | --- | --- | --- |
 | CLI | `ice-code-cli-installer.ps1` | `ice-code-cli-installer.sh` | `ice update` |
 | Server | `ice-code-server-installer.ps1` | `ice-code-server-installer.sh` | `ice-server --update` |
-
-`nightly-0df256b01117` 的 CLI 和 Server 使用旧安装包名 `t3coder` 和 `t3coder-server`。从该版本迁移时，运行新版对应的安装脚本一次，以便更新器使用新的包名查找后续版本。
 
 安装脚本将更新器放在程序旁。Nightly 安装会向 cargo-dist 更新器传入 `--prerelease`，以便查找最新的预发布版本。手动解压 CLI 或 Server 归档的用户可以再次下载归档，或运行同一版本的安装脚本以启用更新。替换正在使用的 Server 前请先停止服务。
 

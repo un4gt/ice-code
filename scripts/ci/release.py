@@ -25,45 +25,42 @@ def nightly_version():
     return version
 
 
-def nightly_tag(sha):
-    if not re.fullmatch("[0-9a-f]{40}", sha):
-        raise ValueError("Invalid commit SHA")
-    return f"nightly-{sha[:12]}"
-
-
-def is_published(repo, tag):
+def published_tag_for_commit(repo, sha):
     result = subprocess.run(
-        ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
+        ["gh", "api", f"repos/{repo}/releases?per_page=50"],
         capture_output=True,
         text=True,
     )
-    if result.returncode == 0:
-        data = json.loads(result.stdout)
-        return not data.get("draft", False)
-    try:
-        payload = json.loads(result.stdout) if result.stdout.strip() else {}
-    except json.JSONDecodeError:
-        payload = {}
-    if str(payload.get("status")) == "404" or "HTTP 404" in result.stderr:
-        return False
-    detail = result.stderr.strip() or result.stdout.strip()
-    raise RuntimeError(f"Failed to query GitHub release {tag}: {detail}")
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"Failed to list GitHub releases: {detail}")
+    releases = json.loads(result.stdout)
+    for release in releases:
+        if (
+            not release.get("draft", False)
+            and release.get("prerelease", False)
+            and release.get("target_commitish") == sha
+        ):
+            return release.get("tag_name")
+    return None
 
 
 def resolve_release():
     repo = os.environ["GITHUB_REPOSITORY"]
     sha = os.environ["GITHUB_SHA"]
-    tag = nightly_tag(sha)
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("Invalid commit SHA")
     version = nightly_version()
+    tag = f"v{version}"
     force = os.environ.get("FORCE_RELEASE", "").strip().lower() == "true"
-    published = is_published(repo, tag)
-    should_release = force or not published
-    if published and not force:
-        print(f"Nightly {tag} is already published; skipping build.")
-    elif published and force:
-        print(f"Nightly {tag} is already published; force=true, rebuilding as v{version}.")
+    existing_tag = published_tag_for_commit(repo, sha)
+    should_release = force or existing_tag is None
+    if existing_tag and not force:
+        print(f"Commit {sha[:12]} is already published as {existing_tag}; skipping build.")
+    elif existing_tag and force:
+        print(f"Commit {sha[:12]} was already published as {existing_tag}; force=true, rebuilding as {tag}.")
     else:
-        print(f"Preparing nightly {tag} (v{version}).")
+        print(f"Preparing nightly {tag} for {sha[:12]}.")
     return version, tag, sha, should_release
 
 
@@ -110,26 +107,12 @@ def prepare(version, repository):
                                        f"https://github.com/{repository}"), encoding="utf8")
 
 
-def set_download_tag(manifest_path, tag):
-    # dist selects packages by SemVer. Its global installer build reuses the
-    # hosting URLs from these native manifests, including the actual Git tag.
-    manifest = json.loads(manifest_path.read_text(encoding="utf8"))
-    for release in manifest["releases"]:
-        github = release["hosting"]["github"]
-        base, _ = github["artifact_download_path"].rsplit("/", 1)
-        github["artifact_download_path"] = f"{base}/{tag}"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf8")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--prepare", metavar="VERSION")
-    parser.add_argument("--set-download-tag", metavar="MANIFEST", type=Path)
     args = parser.parse_args()
     if args.prepare:
         prepare(args.prepare, os.environ["GITHUB_REPOSITORY"])
-    elif args.set_download_tag:
-        set_download_tag(args.set_download_tag, os.environ["TAG"])
     else:
         version, tag, sha, should_release = resolve_release()
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
