@@ -201,11 +201,13 @@ impl Orchestration {
                 }
                 return Ok(delivery);
             } else {
-                if fresh_context {
-                    thread.native_id = None;
-                }
-                let (thread, _) = self.apply_prompt(&mut store, draft, thread_id, Some(prompt))?;
-                return Ok(Delivery::started(thread.runs.last().expect("started run")));
+                let (thread, _) =
+                    self.apply_prompt(&mut store, draft, thread_id, Some(prompt), fresh_context)?;
+                let started = thread
+                    .runs
+                    .last()
+                    .ok_or_else(|| io::Error::other("Run did not start for delivered prompt"))?;
+                return Ok(Delivery::started(started));
             }
         };
         steering
@@ -241,11 +243,11 @@ impl Orchestration {
             if queued.fresh_context || queued.run.output_schema.is_some() {
                 return Err(invalid("This queued message needs a separate turn."));
             }
-            if !thread
-                .runs
-                .last()
-                .is_some_and(|run| run.id == target_id && run.status == RunStatus::Running)
-            {
+            if !thread.runs.last().is_some_and(|run| {
+                run.id == target_id
+                    && run.status == RunStatus::Running
+                    && run.model == queued.run.model
+            }) {
                 return Err(invalid("The target run is no longer steerable."));
             }
             let message = SteeredMessage {
@@ -373,11 +375,14 @@ impl Orchestration {
         }
         let mut draft = store.workspace.clone();
         let thread = draft.thread_mut(thread_id)?;
-        let queued = thread.queued.remove(0);
-        if queued.fresh_context {
-            thread.native_id = None;
-        }
-        self.prepare_antigravity_switch(&mut draft, thread_id, &queued.run.model)?;
+        let mut queued = thread.queued.remove(0);
+        self.prepare_provider_switch(
+            &mut draft,
+            thread_id,
+            &queued.run.model,
+            queued.fresh_context,
+        )?;
+        queued.run.fresh_context = queued.fresh_context;
         let thread = draft.thread_mut(thread_id)?;
         thread.select_model(queued.run.model.clone())?;
         thread.runs.push(queued.run);

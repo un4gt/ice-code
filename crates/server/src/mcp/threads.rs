@@ -475,19 +475,35 @@ fn configure(context: &Context<'_>, input: Configure) -> Result<Value> {
     if let Some(model) = input.model_selection {
         let mut options = model.turn_options(None)?;
         let (_, sequence) = context.service.edit(|workspace| {
-            context.write_thread(workspace, id)?;
+            let (project_id, switching, inherited_permissions, inherited_interaction) = {
+                let thread = context.write_thread(workspace, id)?;
+                (
+                    thread.project_id.clone(),
+                    thread.model.instance_id != model.selection.instance_id,
+                    permissions(thread),
+                    defaults(thread).interaction_mode,
+                )
+            };
             context
                 .service
-                .prepare_antigravity_switch(workspace, id, &model.selection)?;
-            let thread = workspace.thread_mut(id)?;
-            context
-                .service
-                .validate_model(&model.selection, Some(&thread.project_id))?;
-            options.permissions = Some(permissions(thread));
-            options.interaction_mode = defaults(thread).interaction_mode;
+                .validate_model(&model.selection, Some(&project_id))?;
+            options.permissions = (!switching
+                || context
+                    .service
+                    .permission_supported(&model.selection.instance_id, inherited_permissions))
+            .then_some(inherited_permissions);
+            options.interaction_mode = if switching {
+                Default::default()
+            } else {
+                inherited_interaction
+            };
             context
                 .service
                 .validate_options(&model.selection, &options)?;
+            context
+                .service
+                .prepare_provider_switch(workspace, id, &model.selection, false)?;
+            let thread = workspace.thread_mut(id)?;
             thread.select_model(model.selection)?;
             thread.metadata.model_options = Some(options);
             Ok(())

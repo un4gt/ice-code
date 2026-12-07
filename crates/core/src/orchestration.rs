@@ -279,6 +279,8 @@ pub struct Run {
     pub restart_of: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_task: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_context: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -687,6 +689,7 @@ impl Run {
             delivery: None,
             restart_of: None,
             scheduled_task: None,
+            fresh_context: false,
         }
     }
 

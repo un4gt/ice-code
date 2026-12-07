@@ -468,26 +468,43 @@ pub(super) async fn dispatch(
         } => {
             service
                 .edit(|workspace| {
-                    service.prepare_antigravity_switch(
+                    let (project_id, switching, previous_permissions, previous_interaction) = {
+                        let thread = workspace.thread_mut(&thread_id)?;
+                        if thread.is_side_chat() {
+                            return Err(missing("Thread"));
+                        }
+                        let previous = thread
+                            .metadata
+                            .model_options
+                            .as_ref()
+                            .or_else(|| thread.local_runs().last().map(|run| &run.options));
+                        (
+                            thread.project_id.clone(),
+                            thread.model.instance_id != model_selection.selection.instance_id,
+                            previous.and_then(|o| o.permissions),
+                            previous.map_or(Default::default(), |o| o.interaction_mode),
+                        )
+                    };
+                    let mut options = model_selection.turn_options(None)?;
+                    options.permissions = previous_permissions.filter(|mode| {
+                        !switching
+                            || service
+                                .permission_supported(&model_selection.selection.instance_id, *mode)
+                    });
+                    options.interaction_mode = if switching {
+                        Default::default()
+                    } else {
+                        previous_interaction
+                    };
+                    service.validate_model(&model_selection.selection, Some(&project_id))?;
+                    service.validate_options(&model_selection.selection, &options)?;
+                    service.prepare_provider_switch(
                         workspace,
                         &thread_id,
                         &model_selection.selection,
+                        false,
                     )?;
                     let thread = workspace.thread_mut(&thread_id)?;
-                    if thread.is_side_chat() {
-                        return Err(missing("Thread"));
-                    }
-                    let mut options = model_selection.turn_options(None)?;
-                    let previous = thread
-                        .metadata
-                        .model_options
-                        .as_ref()
-                        .or_else(|| thread.local_runs().last().map(|run| &run.options));
-                    options.permissions = previous.and_then(|o| o.permissions);
-                    options.interaction_mode =
-                        previous.map_or(Default::default(), |o| o.interaction_mode);
-                    service.validate_model(&model_selection.selection, Some(&thread.project_id))?;
-                    service.validate_options(&model_selection.selection, &options)?;
                     thread.select_model(model_selection.selection)?;
                     thread.metadata.model_options = Some(options);
                     Ok(())

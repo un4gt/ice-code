@@ -138,7 +138,7 @@ impl Orchestration {
                 ));
             }
         };
-        self.apply_prompt(&mut store, draft, id, Some(prompt))?;
+        self.apply_prompt(&mut store, draft, id, Some(prompt), false)?;
         Ok(id.to_owned())
     }
 

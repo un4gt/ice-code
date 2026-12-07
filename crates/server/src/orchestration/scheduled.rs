@@ -351,9 +351,9 @@ impl Orchestration {
                 });
                 return Ok(None);
             }
-            if task.fresh_session {
-                thread.native_id = None;
-            }
+            self.prepare_provider_switch(&mut draft, &thread_id, &run.model, task.fresh_session)?;
+            run.fresh_context = task.fresh_session;
+            let thread = draft.thread_mut(&thread_id)?;
             thread.select_model(run.model.clone())?;
             thread.runs.push(run);
             let thread = &draft.threads[&thread_id];

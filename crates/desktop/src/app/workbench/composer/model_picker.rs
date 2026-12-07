@@ -165,16 +165,6 @@ impl<'a> Context<'a> {
                 .models
                 .iter()
                 .any(|model| self.current_or_visible(catalog, &model.slug))
-            && self.thread.is_none_or(|thread| {
-                (thread.native_id.is_none() && super::active_run(Some(thread)).is_none())
-                    || (super::active_run(Some(thread)).is_none()
-                        && catalog.driver == ice::provider::ProviderDriver::Antigravity
-                        && self
-                            .catalogs
-                            .get(&thread.model.instance_id)
-                            .is_some_and(|c| c.driver == catalog.driver))
-                    || thread.model.instance_id == catalog.instance_id
-            })
     }
 
     fn provider(self, id: &str) -> Option<&'a ProviderCatalog> {
@@ -322,12 +312,15 @@ impl Selection {
     }
 
     fn permission_mode(&self, model: Model<'_>, context: Context<'_>) -> PermissionMode {
+        let supported = model.catalog.driver.permissions();
         self.options
             .permissions
             .or_else(|| {
-                context
-                    .thread
-                    .and_then(|thread| thread.runs.last()?.options.permissions)
+                let run = context.thread.and_then(|thread| thread.runs.last())?;
+                let inherited = run.options.permissions?;
+                (run.model.instance_id == model.catalog.instance_id
+                    || supported.contains(&inherited))
+                .then_some(inherited)
             })
             .or_else(|| {
                 if context.thread.is_some() {
@@ -451,6 +444,7 @@ impl ModelPicker {
             Message::Select(choice) => {
                 if let Some(model) = context.find_model(&choice) {
                     selection.choose(context, model);
+                    self.provider = Some(model.catalog.instance_id.clone());
                     self.keyboard_row = None;
                 }
             }
@@ -526,11 +520,13 @@ impl ModelPicker {
 
     fn visible_models<'a>(&self, context: Context<'a>, selection: &Selection) -> Vec<Model<'a>> {
         let query = self.query.trim().to_lowercase();
+        let searching = !query.is_empty();
         let active = self.active_provider(context, selection);
         context
             .providers()
             .filter(|catalog| {
-                self.favorites
+                searching
+                    || self.favorites
                     || active.is_some_and(|active| active.instance_id == catalog.instance_id)
             })
             .flat_map(|catalog| {
@@ -555,11 +551,12 @@ impl ModelPicker {
                 }
                 models
             })
-            .filter(|model| !self.favorites || context.is_favorite(*model))
+            .filter(|model| searching || !self.favorites || context.is_favorite(*model))
             .filter(|model| {
-                query.is_empty()
+                !searching
                     || model.entry.name.to_lowercase().contains(&query)
                     || model.entry.slug.to_lowercase().contains(&query)
+                    || model.catalog.display_name.to_lowercase().contains(&query)
             })
             .collect()
     }
@@ -626,6 +623,133 @@ mod tests {
             assert_eq!(parsed.reasoning_effort, options.reasoning_effort);
             assert_eq!(parsed.speed, options.speed);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn started_thread_allows_cross_provider_pick_search_and_permission_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalogs: ProviderCatalogs = serde_json::from_value(json!({
+            "codex": {
+                "instance_id": "codex", "display_name": "Codex", "driver": "codex",
+                "enabled": true, "available": true, "installed": true, "checked_at": "",
+                "models": [{"slug": "gpt-5.4", "name": "GPT-5.4", "is_default": true, "reasoning_efforts": [], "supports_fast": false}]
+            },
+            "claude": {
+                "instance_id": "claude", "display_name": "Claude", "driver": "claude",
+                "enabled": true, "available": true, "installed": true, "checked_at": "",
+                "models": [{"slug": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6", "is_default": true, "reasoning_efforts": [], "supports_fast": false}]
+            },
+            "acp": {
+                "instance_id": "acp", "display_name": "Custom ACP", "driver": "acp",
+                "enabled": true, "available": true, "installed": true, "checked_at": "",
+                "models": [{"slug": "acp-default", "name": "ACP Agent", "is_default": true, "reasoning_efforts": [], "supports_fast": false}]
+            },
+            "pi": {
+                "instance_id": "pi", "display_name": "Pi", "driver": "pi",
+                "enabled": true, "available": true, "installed": true, "checked_at": "",
+                "models": [{"slug": "pi-model", "name": "Pi Model", "is_default": true, "reasoning_efforts": [], "supports_fast": false}]
+            }
+        }))?;
+        let mut workspace = Workspace::default();
+        workspace.add_project(
+            "p".into(),
+            std::path::PathBuf::new(),
+            "Project".into(),
+            None,
+        )?;
+        workspace.open_thread(
+            "t".into(),
+            "p".into(),
+            "Started thread".into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "gpt-5.4".into(),
+            },
+        )?;
+        let thread = workspace.thread_mut("t")?;
+        thread.native_id = Some("codex-native".into());
+        thread.begin_with_options(
+            "m1".into(),
+            "Hello".into(),
+            None,
+            TurnOptions {
+                permissions: Some(PermissionMode::AutoAcceptEdits),
+                ..Default::default()
+            },
+        )?;
+        if let Some(run) = thread.runs.last_mut() {
+            run.finish(ice::orchestration::RunStatus::Completed, None);
+        }
+        let thread = workspace.threads.get("t").ok_or("missing thread")?;
+        let context = Context::available(
+            Some(&catalogs),
+            Some(thread),
+            &[],
+            Defaults::new(&workspace, Some("p")),
+        )
+        .ok_or("context")?;
+
+        // All four providers must be offered on a started thread.
+        let ids: Vec<_> = context
+            .providers()
+            .map(|catalog| catalog.instance_id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.contains(&"claude"));
+        assert!(ids.contains(&"acp"));
+        assert!(ids.contains(&"pi"));
+
+        // Searching from Codex finds Claude models across providers.
+        let mut picker = ModelPicker::default();
+        let mut selection = Selection::default();
+        let _ = picker.update(Message::Toggle, &mut selection, Some(context));
+        let _ = picker.update(
+            Message::Search("sonnet".into()),
+            &mut selection,
+            Some(context),
+        );
+        let found = picker.visible_models(context, &selection);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].catalog.instance_id, "claude");
+
+        // Switching to Claude inherits supported AutoAcceptEdits with no permission error.
+        let _ = picker.update(
+            Message::Select(ModelSelection {
+                instance_id: "claude".into(),
+                model: "claude-sonnet-4-6".into(),
+            }),
+            &mut selection,
+            Some(context),
+        );
+        assert!(selection.permission_error(context).is_none());
+        let (model, options) = selection.request(context).ok_or("claude request")?;
+        assert_eq!(model.instance_id, "claude");
+        assert_eq!(options.permissions, Some(PermissionMode::AutoAcceptEdits));
+
+        // Switching to ACP falls back to Supervised (unsupported AutoAcceptEdits does not block).
+        let _ = picker.update(
+            Message::Select(ModelSelection {
+                instance_id: "acp".into(),
+                model: "acp-default".into(),
+            }),
+            &mut selection,
+            Some(context),
+        );
+        assert!(selection.permission_error(context).is_none());
+        let (_, options) = selection.request(context).ok_or("acp request")?;
+        assert_eq!(options.permissions, Some(PermissionMode::Supervised));
+
+        // Switching to Pi still requires explicit FullAccess opt-in.
+        let _ = picker.update(
+            Message::Select(ModelSelection {
+                instance_id: "pi".into(),
+                model: "pi-model".into(),
+            }),
+            &mut selection,
+            Some(context),
+        );
+        assert!(selection.permission_error(context).is_some());
         Ok(())
     }
 }

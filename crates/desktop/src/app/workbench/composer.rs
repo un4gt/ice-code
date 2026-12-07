@@ -710,7 +710,13 @@ impl Composer {
                             provider.driver == ice::provider::ProviderDriver::Codex
                         }) =>
                 {
-                    let Some(thread) = context.thread.filter(|t| t.native_id.is_some()) else {
+                    let Some(thread) = context.thread.filter(|t| {
+                        t.native_id.is_some()
+                            && context
+                                .catalog
+                                .and_then(|c| c.get(&t.model.instance_id))
+                                .is_some_and(|p| p.driver == ice::provider::ProviderDriver::Codex)
+                    }) else {
                         draft.error = Some(i18n::composer().feedback_needs_message.into());
                         return Action::None;
                     };

@@ -740,6 +740,17 @@ impl Orchestration {
         Ok(())
     }
 
+    pub(crate) fn permission_supported(
+        &self,
+        instance_id: &str,
+        mode: ice::orchestration::PermissionMode,
+    ) -> bool {
+        self.catalog
+            .borrow()
+            .get(instance_id)
+            .is_some_and(|catalog| catalog.driver.permissions().contains(&mode))
+    }
+
     pub(super) fn validate_options(
         &self,
         selection: &ModelSelection,
@@ -812,7 +823,7 @@ impl Orchestration {
             draft.thread_mut(&thread.id)?.branch = thread.branch;
         }
         initialize(&mut draft, created)?;
-        self.apply_prompt(&mut store, draft, &thread.id, prompt)
+        self.apply_prompt(&mut store, draft, &thread.id, prompt, false)
     }
 
     pub(super) fn send(self: &Arc<Self>, thread_id: &str, prompt: Prompt) -> io::Result<u64> {
@@ -834,7 +845,7 @@ impl Orchestration {
             .iter()
             .any(|run| run.message_id == prompt.id);
         prepare(&mut draft, seen)?;
-        self.apply_prompt(&mut store, draft, thread_id, Some(prompt))
+        self.apply_prompt(&mut store, draft, thread_id, Some(prompt), false)
             .map(|(_, sequence)| sequence)
     }
 
@@ -844,6 +855,7 @@ impl Orchestration {
         mut draft: Workspace,
         thread_id: &str,
         prompt: Option<Prompt>,
+        fresh_context: bool,
     ) -> io::Result<(Thread, u64)> {
         if store.shutting_down {
             return Err(io::Error::new(
@@ -851,21 +863,19 @@ impl Orchestration {
                 "Server is shutting down",
             ));
         }
-        if let Some(p) = prompt.as_ref()
-            && let Some(model) = p.model.as_ref()
-            && !draft
-                .thread_mut(thread_id)?
-                .runs
-                .iter()
-                .any(|r| r.message_id == p.id)
-        {
-            self.prepare_antigravity_switch(&mut draft, thread_id, model)?;
-        }
-        let thread = draft.thread_mut(thread_id)?;
         let run = if let Some(prompt) = prompt {
-            let model = prompt.model.as_ref().unwrap_or(&thread.model);
-            self.validate_model(model, Some(&thread.project_id))?;
-            self.validate_options(model, &prompt.options)?;
+            let (project_id, target_model, seen) = {
+                let thread = draft.thread_mut(thread_id)?;
+                let target_model = prompt.model.clone().unwrap_or_else(|| thread.model.clone());
+                let seen = thread.runs.iter().any(|r| r.message_id == prompt.id);
+                (thread.project_id.clone(), target_model, seen)
+            };
+            self.validate_model(&target_model, Some(&project_id))?;
+            self.validate_options(&target_model, &prompt.options)?;
+            if !seen {
+                self.prepare_provider_switch(&mut draft, thread_id, &target_model, fresh_context)?;
+            }
+            let thread = draft.thread_mut(thread_id)?;
             let id = thread.begin_with_attachments(
                 prompt.id,
                 prompt.text,
@@ -875,23 +885,21 @@ impl Orchestration {
             )?;
             if id.is_some() {
                 thread.metadata.queue_held = false;
-                thread
-                    .runs
-                    .last_mut()
-                    .expect("begin appended a run")
-                    .output_schema = prompt.output_schema;
+                if let Some(last) = thread.runs.last_mut() {
+                    last.output_schema = prompt.output_schema;
+                    last.fresh_context = fresh_context;
+                }
             }
             id
         } else {
             None
         };
-        let thread = thread.clone();
-        let job = run.map(|_| {
-            Job::new(
-                &draft,
-                &thread,
-                thread.runs.last().expect("begin appended a run"),
-            )
+        let thread = draft.thread_mut(thread_id)?.clone();
+        let job = run.and_then(|_| {
+            thread
+                .runs
+                .last()
+                .map(|last| Job::new(&draft, &thread, last))
         });
         let sequence = self.commit(store, draft)?;
         if let Some(job) = job {
@@ -1469,16 +1477,19 @@ impl Orchestration {
 
     fn publish(&self, store: &mut Store, draft: Workspace) -> u64 {
         for (_, idle) in store.idle_codex.extract_if(|id, _| {
-            draft
-                .threads
-                .get(id)
-                .is_none_or(|thread| thread.metadata.archived_at.is_some())
+            draft.threads.get(id).is_none_or(|thread| {
+                thread.metadata.archived_at.is_some()
+                    || thread.model.instance_id != CODEX_INSTANCE
+                    || thread.native_id.is_none()
+            })
         }) {
             self.runtime.spawn(idle.close());
         }
         for (_, idle) in store.idle_acp.extract_if(|id, idle| {
             draft.threads.get(id).is_none_or(|thread| {
-                thread.metadata.archived_at.is_some() || thread.model.instance_id != idle.instance
+                thread.metadata.archived_at.is_some()
+                    || thread.model.instance_id != idle.instance
+                    || thread.native_id.is_none()
             })
         }) {
             self.runtime.spawn(idle.close());
