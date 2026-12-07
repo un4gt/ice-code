@@ -31,6 +31,7 @@ use crate::app::{
 };
 
 mod cards;
+mod hover_reveal;
 mod link_menu;
 pub(super) mod media;
 pub(super) mod navigation;
@@ -567,9 +568,8 @@ impl Transcript {
                 formatted(&run.message_id),
                 session,
             );
-            let mut content = column![]
-                .spacing(preferences.typography.chat_size() * 0.8)
-                .width(Fill);
+            let gap = preferences.typography.chat_size() * 0.8;
+            let mut content = column![].spacing(gap).width(Fill);
             if let Some(previous) = previous_run
                 && let Some(divider) = cards.model_change(previous, run, providers)
             {
@@ -579,6 +579,13 @@ impl Transcript {
             content = content.push(prompt);
 
             let entries = build_run_items(run, workspace);
+            let assistant_start = entries
+                .iter()
+                .rposition(|entry| matches!(entry, RunItemView::Steer(_, _)))
+                .filter(|&idx| idx + 1 < entries.len())
+                .map_or(0, |idx| idx + 1);
+            let mut assistant = column![].spacing(gap).width(Fill);
+            let mut assistant_has_items = false;
             let has_active_subagent = entries.iter().any(|entry| {
                 matches!(entry, RunItemView::Subagent(_, child) if child.local_runs().last().is_some_and(|r| r.status.is_active()))
             });
@@ -661,7 +668,8 @@ impl Transcript {
 
             if can_collapse_turn && let Some(split) = final_reply_index {
                 let opened = self.expanded.contains(&Disclosure::TurnWork(run.id));
-                content = content.push(cards.turn_work_header(run, opened));
+                assistant = assistant.push(cards.turn_work_header(run, opened));
+                assistant_has_items = true;
                 let mut iter = entries.into_iter().enumerate();
                 let mut before = Vec::with_capacity(split);
                 for _ in 0..split {
@@ -671,17 +679,17 @@ impl Transcript {
                 }
                 if opened {
                     for (idx, entry) in before {
-                        content = content.push(render_entry(idx, entry));
+                        assistant = assistant.push(render_entry(idx, entry));
                     }
                 } else {
                     for (idx, entry) in before {
                         if matches!(entry, RunItemView::Compaction(_)) {
-                            content = content.push(render_entry(idx, entry));
+                            assistant = assistant.push(render_entry(idx, entry));
                         }
                     }
                 }
                 for (idx, entry) in iter {
-                    content = content.push(render_entry(idx, entry));
+                    assistant = assistant.push(render_entry(idx, entry));
                 }
             } else {
                 let had_subagents = entries
@@ -697,26 +705,34 @@ impl Transcript {
                     )
                 });
                 for (idx, entry) in entries.into_iter().enumerate() {
-                    content = content.push(render_entry(idx, entry));
+                    let rendered = render_entry(idx, entry);
+                    if idx < assistant_start {
+                        content = content.push(rendered);
+                    } else {
+                        assistant = assistant.push(rendered);
+                        assistant_has_items = true;
+                    }
                 }
                 if (group == 0 && !had_subagents && !had_compaction)
                     || (run.status.is_active() && !has_live_group && !has_live_compaction)
                 {
-                    content =
-                        content.push(cards.work(run, group, Vec::new(), None, &self.expanded));
+                    assistant =
+                        assistant.push(cards.work(run, group, Vec::new(), None, &self.expanded));
+                    assistant_has_items = true;
                 }
             }
             if let Some(changes) = self.changes.get(&run.id).filter(|c| !c.files.is_empty()) {
-                content = content.push(cards::changed_files(
+                assistant = assistant.push(cards::changed_files(
                     run.id,
                     &changes.files,
                     &self.expanded,
                     preferences.typography.chat_size(),
                     cs,
                 ));
+                assistant_has_items = true;
             }
             if let Some(error) = &run.error {
-                content = content.push(
+                assistant = assistant.push(
                     style::surface(
                         selection.plain(error, 13.0, iced::Font::DEFAULT, Some(cs.danger)),
                         cs.danger.scale_alpha(0.10),
@@ -725,14 +741,25 @@ impl Transcript {
                     .padding([8, 11])
                     .width(Fill),
                 );
+                assistant_has_items = true;
             }
-            content = content.extend(cards::turn_footer(
-                run,
-                thread_id,
-                fork,
-                preferences.time_format,
-                cs,
-            ));
+            if let Some(footer) =
+                cards::turn_footer(run, thread_id, fork, preferences.time_format, cs)
+            {
+                if assistant_has_items {
+                    content = content.push(
+                        hover_reveal::HoverReveal::new(assistant, footer)
+                            .width(Fill)
+                            .align(iced::alignment::Horizontal::Left)
+                            .spacing(gap)
+                            .always_visible(fork == ForkButton::Pending),
+                    );
+                } else {
+                    content = content.push(footer);
+                }
+            } else if assistant_has_items {
+                content = content.push(assistant);
+            }
             turns = turns.push(content);
         }
         if let Some(pending) = pending {

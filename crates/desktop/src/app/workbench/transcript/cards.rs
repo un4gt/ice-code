@@ -10,7 +10,8 @@ use ice_code_server::local::{
 };
 use ice_ui::tooltip::tooltip;
 use iced::{
-    Center, ContentFit, Element, Fill, Right,
+    Center, ContentFit, Element, Fill, Length, Right,
+    alignment::Horizontal,
     widget::{Space, column, container, image, row, text},
 };
 use shadcn_iced::{attachment::attachment, bubble, button::Size, icon::lucide};
@@ -18,7 +19,7 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use super::super::gallery;
-use super::{Disclosure, ForkButton, Message, navigation};
+use super::{Disclosure, ForkButton, Message, hover_reveal::HoverReveal, navigation};
 mod activity;
 pub(super) mod mcp_presentation;
 pub(super) mod subagent;
@@ -93,7 +94,7 @@ impl Cards<'_> {
         let cs = self.colors;
         let typography = preferences.typography;
         let size = typography.chat_size();
-        let mut card = column![].width(Fill).spacing(size * 0.5).align_x(Right);
+        let mut card = column![].spacing(size * 0.5).align_x(Right);
         if message.show_steer_marker {
             let label_size = (size * 0.85).max(8.0);
             let marker = row![
@@ -109,7 +110,7 @@ impl Cards<'_> {
         }
         if !message.attachments.is_empty() {
             let max_width = (width * 0.78).min(322.0);
-            let mut files = column![].align_x(Right).spacing(size * 0.5).width(Fill);
+            let mut files = column![].align_x(Right).spacing(size * 0.5);
             let mut images = Vec::new();
             let previews: Vec<_> = message
                 .attachments
@@ -149,7 +150,7 @@ impl Cards<'_> {
                     files = files.push(attachment_card(file, session, max_width));
                 }
             }
-            card = card.push(container(files).align_right(Fill));
+            card = card.push(files);
         }
         if !message.text.trim().is_empty() {
             let body = formatted.unwrap_or_else(|| {
@@ -169,20 +170,25 @@ impl Cards<'_> {
                     }),
             );
         }
-        let mut meta = row![].spacing(4).align_y(Center);
         let show_time = preferences.show_timestamps && !message.time.is_empty();
-        if show_time {
-            meta = meta.push(time_label(message.time, preferences.time_format, cs));
-        }
-        if !message.text.is_empty() {
-            meta = meta.push(copy(message.text, tt.copy_message));
-        }
-        if !message.text.is_empty() || show_time {
-            card = card.push(meta);
-        }
-        container(card)
+        let time = show_time.then(|| time_label(message.time, preferences.time_format, cs));
+        let content: Element<'a, Message> = if !message.text.is_empty() {
+            HoverReveal::new(card, copy(message.text, tt.copy_message))
+                .pinned(time)
+                .width(Length::Shrink)
+                .align(Horizontal::Right)
+                .spacing(size * 0.5)
+                .footer_spacing(4.0)
+                .into()
+        } else {
+            if let Some(time) = time {
+                card = card.push(time);
+            }
+            card.into()
+        };
+        container(content)
             .id(navigation::message_id(thread, message.id))
-            .width(Fill)
+            .align_right(Fill)
             .into()
     }
 

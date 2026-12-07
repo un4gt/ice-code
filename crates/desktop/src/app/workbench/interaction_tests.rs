@@ -1646,6 +1646,180 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
 }
 
 #[tokio::test]
+async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::RunStatus;
+
+    {
+        let mut fonts = iced::advanced::graphics::text::font_system()
+            .write()
+            .map_err(|_| "Could not load desktop fonts")?;
+        for font in shadcn_iced::font::all() {
+            fonts.load_font(font);
+        }
+    }
+
+    let mut workspace = Workspace::default();
+    workspace.add_project("project".into(), PathBuf::new(), "Project".into(), None)?;
+    workspace.open_thread(
+        "thread".into(),
+        "project".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = workspace.thread_mut("thread")?;
+    thread.begin("prompt".into(), "Hello".into(), None)?;
+    let run = thread.runs.last_mut().ok_or("missing run")?;
+    run.update_reply("response".into(), "Assistant reply", true);
+    run.finish(RunStatus::Completed, None);
+
+    let width: u32 = 480;
+    let height: u32 = 320;
+    let size = Size::new(width as f32, height as f32);
+    let viewport = Rectangle::with_size(size);
+    let mut renderer =
+        <Renderer as Headless>::new(shadcn_iced::font::sans(), Pixels(13.0), Some("tiny-skia"))
+            .await
+            .ok_or("tiny-skia renderer")?;
+    let mut tree = Tree::empty();
+    let transcript = transcript::Transcript::default();
+    let empty_ws = Workspace::default();
+    let appearance = Appearance::Light;
+    let colors = appearance.colors();
+    let theme = appearance.theme();
+
+    let render = |tree: &mut Tree, renderer: &mut Renderer, cursor: Option<Point>| {
+        let mut element = transcript.view(
+            transcript::Conversation {
+                workspace: &empty_ws,
+                providers: None,
+                thread: Some(thread),
+                pending: None,
+            },
+            None,
+            colors,
+            Default::default(),
+            transcript::MessageColumn {
+                left: 0.0,
+                width: size.width,
+            },
+            transcript::ForkButton::Ready,
+        );
+        tree.diff(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(tree, renderer, &Limits::new(size, size));
+        let layout = Layout::new(&node);
+        let mut labels = Labels::default();
+        widget.operate(tree, layout, renderer, &mut labels);
+        let cursor_state = cursor.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
+        let event = cursor.map_or(Event::Mouse(mouse::Event::CursorLeft), |position| {
+            Event::Mouse(mouse::Event::CursorMoved { position })
+        });
+        let mut messages = Vec::new();
+        widget.update(
+            tree,
+            &event,
+            layout,
+            cursor_state,
+            renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        iced::advanced::Renderer::reset(renderer, viewport);
+        widget.draw(
+            tree,
+            renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            cursor_state,
+            &viewport,
+        );
+        let pixels = renderer.screenshot(Size::new(width, height), 1.0, colors.background);
+        (labels, pixels)
+    };
+
+    let bg = [
+        (colors.background.r * 255.0).round() as u8,
+        (colors.background.g * 255.0).round() as u8,
+        (colors.background.b * 255.0).round() as u8,
+    ];
+    let has_ink = |pixels: &[u8], center: Point| {
+        let cx = center.x.round() as i32;
+        let cy = center.y.round() as i32;
+        for dy in -8..=8 {
+            for dx in -8..=8 {
+                let x = cx + dx;
+                let y = cy + dy;
+                if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+                    continue;
+                }
+                let index = (y as usize * width as usize + x as usize) * 4;
+                if pixels[index].abs_diff(bg[0]) > 8
+                    || pixels[index + 1].abs_diff(bg[1]) > 8
+                    || pixels[index + 2].abs_diff(bg[2]) > 8
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let (idle_labels, idle_pixels) = render(&mut tree, &mut renderer, None);
+    let prompt_point = idle_labels.at("Hello").ok_or("missing prompt")?;
+    let reply_point = idle_labels.at("Assistant reply").ok_or("missing reply")?;
+    let user_copy = idle_labels
+        .focusable
+        .iter()
+        .copied()
+        .find(|point| point.y > prompt_point.y && point.y < reply_point.y)
+        .ok_or("missing user copy button")?;
+    let assistant_copy = idle_labels
+        .focusable
+        .iter()
+        .copied()
+        .filter(|point| point.y > reply_point.y)
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .ok_or("missing assistant copy button")?;
+
+    // Neither copy button paints when idle.
+    assert!(!has_ink(&idle_pixels, user_copy));
+    assert!(!has_ink(&idle_pixels, assistant_copy));
+
+    // Hovering empty whitespace to the left of the right-aligned user bubble keeps it hidden.
+    let (_, blank_pixels) = render(
+        &mut tree,
+        &mut renderer,
+        Some(Point::new(10.0, prompt_point.y)),
+    );
+    assert!(!has_ink(&blank_pixels, user_copy));
+    assert!(!has_ink(&blank_pixels, assistant_copy));
+
+    // Hovering the user bubble reveals only the user copy button without shifting layout.
+    let (user_labels, user_pixels) = render(&mut tree, &mut renderer, Some(prompt_point));
+    assert!(has_ink(&user_pixels, user_copy));
+    assert!(!has_ink(&user_pixels, assistant_copy));
+    assert_eq!(user_labels.at("Assistant reply"), Some(reply_point));
+
+    // Hovering the assistant reply reveals only the assistant footer without shifting layout.
+    let (assistant_labels, assistant_pixels) = render(&mut tree, &mut renderer, Some(reply_point));
+    assert!(!has_ink(&assistant_pixels, user_copy));
+    assert!(has_ink(&assistant_pixels, assistant_copy));
+    assert_eq!(assistant_labels.at("Hello"), Some(prompt_point));
+
+    // Leaving both regions hides both again.
+    let (_, left_pixels) = render(&mut tree, &mut renderer, None);
+    assert!(!has_ink(&left_pixels, user_copy));
+    assert!(!has_ink(&left_pixels, assistant_copy));
+    Ok(())
+}
+
+#[tokio::test]
 async fn previous_agents_excludes_the_main_agent_and_leaves_its_breadcrumb_alone()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::orchestration::{Subagent, SubagentStatus};
