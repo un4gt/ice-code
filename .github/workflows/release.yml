@@ -1,8 +1,7 @@
 name: Nightly Release
+run-name: "Nightly Release · ${{ github.ref_name }}${{ inputs.force && ' (force)' || '' }}"
 
 on:
-  schedule:
-    - cron: '17 19 * * *'
   workflow_dispatch:
     inputs:
       force:

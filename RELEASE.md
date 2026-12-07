@@ -2,14 +2,15 @@
 
 GitHub Actions 为 Windows x64（MSVC）和 Linux x86-64（Ubuntu 24.04 构建，glibc）发布 CLI、Server 和 Desktop。CI 与发版职责分离，Rust 编译使用 sccache：
 
-- **CI（`.github/workflows/ci.yml`）**：在 PR、`main` 分支推送或手动触发时并行运行独立的格式检查（`fmt`）、依赖禁令（`deny`）、双平台 `clippy` 与双平台工作区测试（`test`）。
+- **Test（`.github/workflows/test.yml`）**：在 PR、`main` 分支推送或手动触发时运行双平台工作区测试。
+- **Lint（`.github/workflows/lint.yml`）**：在 PR、`main` 分支推送或手动触发时并行运行格式检查（`Format`）、依赖禁令（`Dependency bans`）与双平台 `Clippy`。
 - **Nightly Release（`.github/workflows/release.yml`）**：当前阶段仅发布 Nightly 预发布版本，暂不发布 Stable。发版流程只负责构建 Web 资源、双平台二进制与安装器，并对产物执行 CLI/Server/Desktop 冒烟验证，不执行任何 lint 或单元测试。
 
 | 频道 | 触发方式 | GitHub Release |
 | --- | --- | --- |
-| Nightly | 默认分支每日 UTC 19:17 定时触发，或在 Actions 手动触发 `Nightly Release`（可选勾选 `force` 强制重打已发布提交） | 标签为 `nightly-<12 位提交哈希>`，标题为 `v<workspace.version>-nightly.YYYYMMDD.<run_number>.<run_attempt>`，标记为 prerelease |
+| Nightly | 在 Actions 手动触发 `Nightly Release`（可选勾选 `force` 强制重打已发布提交） | 标签为 `nightly-<12 位提交哈希>`，标题为 `v<workspace.version>-nightly.YYYYMMDD.<run_number>.<run_attempt>`，标记为 prerelease |
 
-定时任务使用默认分支，手动任务使用所选提交。工作流在首阶段检查当前提交对应的 `nightly-<12 位提交哈希>` 是否已经发布：若已发布且未勾选 `force`，会直接跳过整轮编译与打包。每次发版在临时检出中写入版本和仓库地址，先验证 CLI 和 Server 归档能正常启动并服务内嵌 Web 资源，再生成安装脚本、更新清单和 `SHA256SUMS`，并在双平台实测 Desktop 安装器与 15 种语法库加载。所有资产上传到草稿后才公开。
+手动触发使用所选分支或提交，不启用定时任务。工作流在首阶段检查当前提交对应的 `nightly-<12 位提交哈希>` 是否已经发布：若已发布且未勾选 `force`，会直接跳过整轮编译与打包。每次发版在临时检出中写入版本和仓库地址，先验证 CLI 和 Server 归档能正常启动并服务内嵌 Web 资源，再生成安装脚本、更新清单和 `SHA256SUMS`，并在双平台实测 Desktop 安装器与 15 种语法库加载。所有资产上传到草稿后才公开。
 
 ## CLI 和 Server
 
