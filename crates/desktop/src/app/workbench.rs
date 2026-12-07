@@ -1490,13 +1490,13 @@ impl Workbench {
             .as_deref()
             .or_else(|| project.map(|project| project.title.as_str()));
         let compact = width < 640.0;
-        let mut trail = breadcrumb().text_size(style::TEXT_SIZE as f32).spacing(4.0);
+        let mut trail = breadcrumb().text_size(style::text_size()).spacing(4.0);
         if let Some(name) = name {
             let label = row![
                 style::project_icon(name),
                 container(
-                    text(sidebar::short(name, if compact { 7 } else { 30 }))
-                        .size(style::TEXT_SIZE)
+                    style::ui_text(sidebar::short(name, if compact { 7 } else { 30 }))
+                        .size(style::text_size())
                         .color(cs.muted)
                         .wrapping(text::Wrapping::None)
                 )
@@ -1529,8 +1529,8 @@ impl Workbench {
                 60
             };
             for ancestor in subagent_ancestors {
-                let label = text(sidebar::short(&ancestor.title, limit))
-                    .size(style::TEXT_SIZE)
+                let label = style::ui_text(sidebar::short(&ancestor.title, limit))
+                    .size(style::text_size())
                     .color(cs.muted)
                     .wrapping(text::Wrapping::None);
                 trail = trail.item(
@@ -1545,9 +1545,9 @@ impl Workbench {
             if thread.is_subagent() {
                 let label = row![
                     lucide::BOT.sized(13).color(cs.muted),
-                    text(sidebar::short(&thread.title, limit))
-                        .size(style::TEXT_SIZE)
-                        .font(shadcn_iced::font::medium())
+                    style::ui_text(sidebar::short(&thread.title, limit))
+                        .size(style::text_size())
+                        .font(style::ui_font_medium())
                         .wrapping(text::Wrapping::None),
                 ]
                 .spacing(5)
@@ -1970,14 +1970,14 @@ impl Workbench {
         let wt = i18n::workbench();
         let mut context = row![
             lucide::MONITOR.sized(13).color(cs.muted),
-            text(if backend.remote.is_some() {
+            style::ui_text(if backend.remote.is_some() {
                 wt.remote_checkout
             } else if width >= 420.0 {
                 wt.current_checkout
             } else {
                 wt.local
             })
-            .size(11)
+            .size(style::scaled(11.0))
             .color(cs.muted),
         ]
         .spacing(6)
@@ -1985,7 +1985,11 @@ impl Workbench {
         if let Some(branch) = self.details.branch() {
             context = context
                 .push(lucide::GIT_BRANCH.sized(13).color(cs.muted))
-                .push(text(sidebar::short(branch, 18)).size(11).color(cs.muted));
+                .push(
+                    style::ui_text(sidebar::short(branch, 18))
+                        .size(style::scaled(11.0))
+                        .color(cs.muted),
+                );
         }
         context
             .push(Space::new().width(Fill))
@@ -2011,7 +2015,11 @@ impl Workbench {
         let wt = i18n::workbench();
         let mut info = empty(wt.open_workspace).icon(lucide::BOX);
         if let Some(error) = self.error.as_deref().or(state.error.as_deref()) {
-            info = info.extra(text(error).size(style::TEXT_SIZE).color(cs.danger));
+            info = info.extra(
+                style::ui_text(error)
+                    .size(style::text_size())
+                    .color(cs.danger),
+            );
             if state.error.is_some() {
                 info = info.content(
                     style::control(i18n::common().retry, ButtonStyle::Primary)

@@ -3,11 +3,19 @@ use iced::{
     widget::{Column, column, container, row, scrollable, scrollable::Scrollbar, text},
 };
 
-use crate::app::{i18n, settings::DiffLayout, style::Colors};
+use crate::app::{
+    i18n,
+    settings::DiffLayout,
+    style::{self, Colors},
+};
 
 const MAX_ROWS: usize = 5_000;
 const MAX_LINE_BYTES: usize = 8_192;
 const LINE_HEIGHT: f32 = 18.0;
+
+fn line_height() -> f32 {
+    style::scaled(LINE_HEIGHT)
+}
 
 pub(in crate::app::workbench) fn view<'a, M: 'a>(
     contents: &'a str,
@@ -54,7 +62,7 @@ fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollab
                 .spacing(9),
             )
             .padding([0, 8])
-            .height(LINE_HEIGHT)
+            .height(line_height())
             .style(move |_| container::Style {
                 background: shaded.then(|| color.scale_alpha(0.11).into()),
                 ..Default::default()
@@ -62,8 +70,12 @@ fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollab
         );
     }
     if lines.next().is_some() {
-        rendered = rendered
-            .push(container(text(i18n::panels().patch_first_5000_lines).size(12)).padding([6, 12]));
+        rendered = rendered.push(
+            container(
+                style::ui_text(i18n::panels().patch_first_5000_lines).size(style::scaled(12.0)),
+            )
+            .padding([6, 12]),
+        );
     }
     let bar = Scrollbar::new().width(6).scroller_width(4);
     scrollable(rendered)
@@ -138,8 +150,12 @@ fn split_view<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrol
     }
     rendered = split_changes(rendered, &mut removed, &mut added, colors);
     if lines.next().is_some() {
-        rendered = rendered
-            .push(container(text(i18n::panels().patch_first_5000_lines).size(12)).padding([6, 12]));
+        rendered = rendered.push(
+            container(
+                style::ui_text(i18n::panels().patch_first_5000_lines).size(style::scaled(12.0)),
+            )
+            .padding([6, 12]),
+        );
     }
     scrollable(rendered.width(Fill)).width(Fill).height(Fill)
 }
@@ -176,7 +192,7 @@ fn split_cell<'a, M: 'a>(
         ]
         .spacing(8),
     )
-    .height(LINE_HEIGHT)
+    .height(line_height())
     .width(Fill)
     .padding([0, 5])
     .clip(true)
@@ -208,16 +224,16 @@ fn hunk_start(line: &str) -> Option<(u64, u64)> {
 fn number<'a>(value: Option<u64>, colors: Colors) -> iced::widget::Text<'a> {
     code(value.map_or_else(String::new, |value| value.to_string()))
         .align_x(Right)
-        .width(52)
+        .width(style::scaled(52.0))
         .color(colors.muted)
 }
 
 fn code<'a>(value: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
     text(value)
         .font(Font::MONOSPACE)
-        .size(12)
+        .size(style::scaled(12.0))
         .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
-            LINE_HEIGHT,
+            line_height(),
         )))
         .wrapping(iced::widget::text::Wrapping::None)
 }

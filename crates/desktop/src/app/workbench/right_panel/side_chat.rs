@@ -5,7 +5,7 @@ use ice_code_server::local::{Session, SideChatDraft, SideChatTarget};
 use iced::{
     Center, Element, Fill, Task,
     keyboard::{Key, key::Named},
-    widget::{Space, column, container, row, scrollable, text, text_editor},
+    widget::{Space, column, container, row, scrollable, text_editor},
 };
 use shadcn_iced::{icon::lucide, primitive::composition, scroll_area::scroll_area, textarea};
 use uuid::Uuid;
@@ -327,10 +327,14 @@ impl Panel {
         let locale = i18n::current();
         let pt = locale.panels();
         let Some(parent) = parent(workspace, parent_id) else {
-            return container(text(pt.side_chat_requires_codex).color(colors.muted))
-                .padding(14)
-                .center(Fill)
-                .into();
+            return container(
+                style::ui_text(pt.side_chat_requires_codex)
+                    .size(style::scaled(14.0))
+                    .color(colors.muted),
+            )
+            .padding(14)
+            .center(Fill)
+            .into();
         };
         let chat = self.chats.get(parent_id);
         let child = selected_child(workspace, parent_id, chat);
@@ -354,22 +358,30 @@ impl Panel {
         let header = column![
             row![
                 lucide::LOCK.sized(13).color(colors.muted),
-                text(pt.side_chat_read_only).size(13).color(colors.text),
+                style::ui_text(pt.side_chat_read_only)
+                    .size(style::scaled(13.0))
+                    .color(colors.text),
             ]
             .spacing(6)
             .align_y(Center),
-            text(context).size(12).color(colors.muted),
+            style::ui_text(context)
+                .size(style::scaled(12.0))
+                .color(colors.muted),
         ]
         .spacing(3);
         let mut body = column![header, timeline(parent_id, child, colors)].spacing(10);
         if let Some(chat) = chat {
             if let Some(error) = &chat.error {
-                body = body.push(text(error).size(13).color(colors.danger));
+                body = body.push(
+                    style::ui_text(error)
+                        .size(style::scaled(13.0))
+                        .color(colors.danger),
+                );
             }
             if chat.checking.is_some() {
                 body = body.push(
-                    text(pt.side_chat_checking_support)
-                        .size(12)
+                    style::ui_text(pt.side_chat_checking_support)
+                        .size(style::scaled(12.0))
                         .color(colors.muted),
                 );
             }
@@ -409,13 +421,22 @@ fn timeline<'a>(parent: &str, thread: Option<&'a Thread>, colors: Colors) -> Ele
     let mut messages = column![].spacing(13).width(Fill);
     for run in &thread.runs {
         let prompt = style::surface(
-            container(text(&run.prompt).size(14).color(colors.text)).padding(9),
+            container(
+                style::ui_text(&run.prompt)
+                    .size(style::scaled(14.0))
+                    .color(colors.text),
+            )
+            .padding(9),
             colors.selected,
             9.0,
         );
         messages = messages.push(container(prompt).align_right(Fill));
         for reply in &run.replies {
-            messages = messages.push(text(&reply.text).size(14).color(colors.text));
+            messages = messages.push(
+                style::ui_text(&reply.text)
+                    .size(style::scaled(14.0))
+                    .color(colors.text),
+            );
         }
         let status = match run.status {
             RunStatus::Starting => Some(pt.side_chat_starting),
@@ -425,10 +446,18 @@ fn timeline<'a>(parent: &str, thread: Option<&'a Thread>, colors: Colors) -> Ele
             _ => None,
         };
         if let Some(status) = status {
-            messages = messages.push(text(status).size(12).color(colors.muted));
+            messages = messages.push(
+                style::ui_text(status)
+                    .size(style::scaled(12.0))
+                    .color(colors.muted),
+            );
         }
         if let Some(error) = &run.error {
-            messages = messages.push(text(error).size(13).color(colors.danger));
+            messages = messages.push(
+                style::ui_text(error)
+                    .size(style::scaled(13.0))
+                    .color(colors.danger),
+            );
         }
     }
     let parent = parent.to_owned();
@@ -449,9 +478,10 @@ fn composer<'a>(parent: &str, chat: &'a Chat, running: bool) -> Element<'a, Mess
     let input = composition(
         text_editor(&chat.input)
             .placeholder(pt.side_chat_placeholder)
+            .font(style::ui_font())
             .min_height(42.0)
             .max_height(150.0)
-            .size(14)
+            .size(style::scaled(14.0))
             .on_action(move |action| Message::Edit(edit_parent.clone(), action))
             .style(|theme, status| textarea::style(theme, status, false))
             .key_binding(move |key| {

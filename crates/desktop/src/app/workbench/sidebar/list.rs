@@ -329,7 +329,8 @@ impl Sidebar {
             let element: Element<_> = match row {
                 Row::Filter(project) => style::control_with(
                     row![
-                        text(locale.filtered_by(&short(&project.title, 20))).size(12),
+                        style::ui_text(locale.filtered_by(&short(&project.title, 20)))
+                            .size(style::scaled(12.0)),
                         Space::new().width(Fill),
                         lucide::X.sized(13)
                     ]
@@ -361,7 +362,9 @@ impl Sidebar {
                     style::control_with(
                         row![
                             avatars,
-                            text(locale.working_count(count)).size(12).color(cs.muted),
+                            style::ui_text(locale.working_count(count))
+                                .size(style::scaled(12.0))
+                                .color(cs.muted),
                             Space::new().width(Fill),
                             lucide::CHEVRON_RIGHT.sized(12).color(cs.muted)
                         ]
@@ -386,9 +389,13 @@ impl Sidebar {
                     menu::anchor(row, draft.id, &project.id, actions)
                 }
                 Row::Thread(entry) => self.thread(&entry, view, now, next_hint(), cs),
-                Row::Empty(label) => container(text(label).size(13).color(cs.muted))
-                    .padding(7)
-                    .into(),
+                Row::Empty(label) => container(
+                    style::ui_text(label)
+                        .size(style::scaled(13.0))
+                        .color(cs.muted),
+                )
+                .padding(7)
+                .into(),
             };
             list = list.push(element);
         }
@@ -433,9 +440,9 @@ pub(in crate::app::workbench) fn draft_heading(
         title
     };
     let name = container(
-        text(label)
+        style::ui_text(label)
             .size(if inline { heading_size } else { input_size })
-            .font(shadcn_iced::font::medium())
+            .font(style::ui_font_medium())
             .wrapping(text::Wrapping::None),
     )
     .max_width(name_width)
@@ -448,7 +455,7 @@ pub(in crate::app::workbench) fn draft_heading(
     )
     .size(if inline { Size::Default } else { Size::Sm })
     .padding_x(5.0);
-    let mut choices = menu().width(252.0);
+    let mut choices = menu().width(style::scaled(252.0).min(340.0));
     for candidate in ordered_projects(workspace, order, OffsetDateTime::now_utc(), None) {
         choices = choices.radio(
             short(&candidate.title, 28),
@@ -464,15 +471,18 @@ pub(in crate::app::workbench) fn draft_heading(
     let picker =
         dropdown_menu(tooltip(trigger, project.title.clone()), choices).align(Align::Center);
     if inline {
-        let mut line =
-            row![text(wt.draft_heading_prefix).size(heading_size), picker].align_y(Center);
+        let mut line = row![
+            style::ui_text(wt.draft_heading_prefix).size(heading_size),
+            picker
+        ]
+        .align_y(Center);
         if !wt.draft_heading_suffix.is_empty() {
-            line = line.push(text(wt.draft_heading_suffix).size(heading_size));
+            line = line.push(style::ui_text(wt.draft_heading_suffix).size(heading_size));
         }
         line.into()
     } else {
         column![
-            text(wt.draft_heading_stacked)
+            style::ui_text(wt.draft_heading_stacked)
                 .size(heading_size)
                 .align_x(Center),
             picker,
@@ -533,7 +543,7 @@ fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<'a, Message
     style::control_with(
         row![
             style::project_icon(&project.title),
-            text(short(&project.title, 26)).size(13)
+            style::ui_text(short(&project.title, 26)).size(style::scaled(13.0))
         ]
         .align_y(Center)
         .spacing(6)
@@ -564,9 +574,13 @@ fn heading<'a>(
         lucide::CHEVRON_RIGHT
     };
     let content = row![
-        text(label).size(12).color(cs.muted),
+        style::ui_text(label)
+            .size(style::scaled(12.0))
+            .color(cs.muted),
         Space::new().width(Fill),
-        text(count.to_string()).size(12).color(cs.muted),
+        style::ui_text(count.to_string())
+            .size(style::scaled(12.0))
+            .color(cs.muted),
         toggle.as_ref().map(|_| chevron.sized(12).color(cs.muted)),
     ]
     .align_y(Center)

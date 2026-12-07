@@ -11,7 +11,7 @@ use crate::app::{
 };
 use iced::{
     Center, Element, Task,
-    widget::{column, container, row, text},
+    widget::{column, container, row},
 };
 
 #[derive(Clone, Debug)]
@@ -64,7 +64,11 @@ impl State {
                 .join(", ");
             let controls =
                 row![
-                    installed.then(|| text(t.languages_installed).size(12).color(colors.muted)),
+                    installed.then(|| {
+                        style::ui_text(t.languages_installed)
+                            .size(style::scaled(12.0))
+                            .color(colors.muted)
+                    }),
                     style::control(label, ButtonStyle::Plain).on_press_maybe(
                         pending.is_none().then_some(SettingsMessage::Language(
                             Message::SetInstalled(package.id, !installed)
@@ -86,7 +90,12 @@ impl State {
             group_keyed(
                 "Built-in languages",
                 t.languages_builtin_group,
-                container(text(builtin).size(13).color(colors.muted)).padding([10, 12])
+                container(
+                    style::ui_text(builtin)
+                        .size(style::scaled(13.0))
+                        .color(colors.muted),
+                )
+                .padding([10, 12])
             ),
             group_keyed(
                 "Downloadable languages",

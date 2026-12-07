@@ -27,11 +27,12 @@ pub fn tooltip<'a, Message: Clone + 'a>(
     trigger: impl Into<Element<'a, Message>>,
     content: impl text::IntoFragment<'a>,
 ) -> Tooltip<'a, Message> {
-    let text_size = crate::DEFAULT_TEXT_SIZE;
+    let text_size = crate::ui_text_size();
     custom(
         trigger,
         text(content)
             .size(text_size)
+            .font(crate::ui_font())
             .line_height(Pixels(crate::line_height_px(text_size))),
     )
 }

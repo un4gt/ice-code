@@ -1,13 +1,10 @@
 use ice::orchestration::ThreadMutation;
-use iced::{
-    Element,
-    widget::{column, text},
-};
-use shadcn_iced::{
+use ice_ui::{
     button::{Size, Variant, button},
-    dialog::dialog,
     input::input,
 };
+use iced::{Element, widget::column};
+use shadcn_iced::dialog::dialog;
 use time::OffsetDateTime;
 
 use super::{Message as SidebarMessage, snooze};
@@ -132,7 +129,11 @@ pub(super) fn view<'a>(
                     .content(
                         column![
                             date,
-                            error.then(|| text(wt.dialog_snooze_invalid).size(12).color(cs.danger)),
+                            error.then(|| {
+                                style::ui_text(wt.dialog_snooze_invalid)
+                                    .size(style::scaled(12.0))
+                                    .color(cs.danger)
+                            }),
                         ]
                         .spacing(6),
                     ),

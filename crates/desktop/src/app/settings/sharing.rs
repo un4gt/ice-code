@@ -1,6 +1,6 @@
 #[cfg(windows)]
 pub(in crate::app) mod wsl;
-use super::{Message as SettingsMessage, TEXT_SM, TEXT_XS, group, separator, setting};
+use super::{Message as SettingsMessage, group, separator, setting, text_sm, text_xs, ui_text};
 use crate::app::{
     backend::Backend,
     i18n,
@@ -10,7 +10,7 @@ use ice_code_server::sharing::SCOPES;
 use ice_ui::{input::input, select::select};
 use iced::{
     Element, Task,
-    widget::{column, row, text},
+    widget::{column, row},
 };
 use shadcn_iced::{button::Size, checkbox::checkbox, dialog::dialog};
 
@@ -193,12 +193,13 @@ impl State {
         let Some(sharing) = &backend.sharing else {
             return group(
                 t.network_access_title,
-                text(
+                ui_text(
                     backend
                         .sharing_error
                         .as_deref()
                         .unwrap_or(t.connecting_local_service),
-                ),
+                )
+                .size(text_sm()),
             );
         };
         let mode = if sharing.network() {
@@ -215,7 +216,7 @@ impl State {
                     env!("CARGO_PKG_VERSION"),
                     sharing.local_address()
                 ),
-                text(t.desktop_label).size(TEXT_SM).color(cs.muted)
+                ui_text(t.desktop_label).size(text_sm()).color(cs.muted)
             ),
             separator(),
             setting(
@@ -228,7 +229,7 @@ impl State {
             ),
         ];
         if let Some(error) = sharing.restore_error() {
-            network = network.push(text(error).size(TEXT_XS).color(cs.danger));
+            network = network.push(ui_text(error).size(text_xs()).color(cs.danger));
         }
         #[cfg(windows)]
         {
@@ -246,7 +247,7 @@ impl State {
                 target_select.wide(),
             ));
             if let Some(error) = &self.wsl_error {
-                network = network.push(text(error).size(TEXT_XS).color(cs.danger));
+                network = network.push(ui_text(error).size(text_xs()).color(cs.danger));
             }
             if let Some(remote) = &self.remote {
                 network = network.push(
@@ -269,7 +270,7 @@ impl State {
             .push(setting(
                 t.preview_tunnel_title,
                 t.preview_tunnel_desc,
-                text(t.coming_soon).size(TEXT_SM).color(cs.muted),
+                ui_text(t.coming_soon).size(text_sm()).color(cs.muted),
             ))
             .push(separator())
             .push(setting(
@@ -289,7 +290,7 @@ impl State {
                 network = network.push(separator()).push(setting(
                     locale.sharing_scope_label(id, label),
                     id,
-                    text(t.granted).size(TEXT_XS).color(cs.muted),
+                    ui_text(t.granted).size(text_xs()).color(cs.muted),
                 ));
             }
         }
@@ -320,7 +321,7 @@ impl State {
             clients = clients.push(separator()).push(setting(
                 t.ice_code_desktop,
                 locale.desktop_client_detail(SCOPES.len()),
-                text(t.this_device).size(TEXT_XS).color(cs.muted),
+                ui_text(t.this_device).size(text_xs()).color(cs.muted),
             ));
             for client in &backend.clients {
                 let detail = if client.pending {
@@ -355,7 +356,7 @@ impl State {
         ]
         .spacing(20);
         if let Some(error) = self.error.as_ref().or(backend.sharing_error.as_ref()) {
-            body = body.push(text(error).size(TEXT_XS).color(cs.danger));
+            body = body.push(ui_text(error).size(text_xs()).color(cs.danger));
         }
         body.into()
     }
@@ -386,9 +387,9 @@ impl State {
             return base;
         }
         let mut fields = column![
-            text(t.client_label_optional).size(TEXT_SM),
+            ui_text(t.client_label_optional).size(text_sm()),
             input(t.device_name_placeholder, &self.label).on_input(|v| msg(Message::Label(v))),
-            text(t.permissions_title).size(TEXT_SM),
+            ui_text(t.permissions_title).size(text_sm()),
         ]
         .spacing(8);
         for &(id, label) in SCOPES {
@@ -399,10 +400,10 @@ impl State {
             );
         }
         if self.scopes.is_empty() {
-            fields = fields.push(text(t.select_at_least_one_permission).size(TEXT_XS));
+            fields = fields.push(ui_text(t.select_at_least_one_permission).size(text_xs()));
         }
         if let Some(error) = &self.error {
-            fields = fields.push(text(error).size(TEXT_XS));
+            fields = fields.push(ui_text(error).size(text_xs()));
         }
         dialog(base, true)
             .title(t.create_pairing_link_title)

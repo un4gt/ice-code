@@ -69,8 +69,8 @@ pub(super) fn view<'a>(
             .then(|| lucide::CIRCLE.sized(7).color(cs.accent)),
         match shortcut {
             Some(label) => shortcut_badge(label),
-            None => text(hint)
-                .size(11)
+            None => style::ui_text(hint)
+                .size(style::scaled(11.0))
                 .wrapping(text::Wrapping::None)
                 .color(if active.is_some() || regenerating {
                     cs.accent
@@ -84,7 +84,7 @@ pub(super) fn view<'a>(
     .spacing(6);
     let provider = active.map_or(&thread.model, |run| &run.model);
     let meta = row![
-        label(directory, 11, 24, cs.muted),
+        label(directory, style::scaled(11.0), 24, cs.muted),
         provider_icon(&provider.instance_id, cs),
     ]
     .align_y(Center)
@@ -93,10 +93,12 @@ pub(super) fn view<'a>(
     container(pressable(
         column![
             primary,
-            entry.hit.as_ref().map(
-                |h| container(text(h.snippet.clone()).size(11).color(cs.muted))
-                    .padding(iced::Padding::ZERO.left(24.0))
-            ),
+            entry.hit.as_ref().map(|h| container(
+                style::ui_text(h.snippet.clone())
+                    .size(style::scaled(11.0))
+                    .color(cs.muted)
+            )
+            .padding(iced::Padding::ZERO.left(24.0))),
             meta,
         ]
         .spacing(3)
@@ -126,9 +128,9 @@ pub(super) fn draft<'a>(
     .align_y(Center)
     .spacing(6);
     let meta = row![
-        label(&project.title, 11, 20, cs.muted),
-        text(i18n::workbench().unsent_draft)
-            .size(11)
+        label(&project.title, style::scaled(11.0), 20, cs.muted),
+        style::ui_text(i18n::workbench().unsent_draft)
+            .size(style::scaled(11.0))
             .color(cs.muted)
             .wrapping(text::Wrapping::None),
     ]
@@ -145,11 +147,15 @@ pub(super) fn draft<'a>(
 }
 
 fn shortcut_badge(label: String) -> Element<'static, Message> {
-    container(text(label).size(11).wrapping(text::Wrapping::None))
-        .center_y(16)
-        .padding([0, 4])
-        .style(shadcn_iced::kbd::style)
-        .into()
+    container(
+        style::ui_text(label)
+            .size(style::scaled(11.0))
+            .wrapping(text::Wrapping::None),
+    )
+    .center_y(style::scaled(16.0))
+    .padding([0, 4])
+    .style(shadcn_iced::kbd::style)
+    .into()
 }
 
 fn pressable<'a>(
@@ -190,12 +196,12 @@ fn pressable<'a>(
 
 fn label(
     value: &str,
-    size: u32,
+    size: f32,
     max_chars: usize,
     color: iced::Color,
 ) -> Element<'static, Message> {
     container(
-        text(short(value, max_chars))
+        style::ui_text(short(value, max_chars))
             .size(size)
             .color(color)
             .wrapping(text::Wrapping::None),

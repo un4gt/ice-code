@@ -8,7 +8,7 @@ use ice_ui::{
 };
 use iced::{
     Center, Element, Fill, Task,
-    widget::{Space, column, container, row, scrollable, text},
+    widget::{Space, column, container, row, scrollable},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
@@ -701,9 +701,12 @@ impl Panel {
                 ButtonStyle::Quiet
             };
             let title = style::control_with(
-                row![icon.sized(13), text(name).size(12)]
-                    .spacing(5)
-                    .align_y(Center),
+                row![
+                    icon.sized(13),
+                    style::ui_text(name).size(style::scaled(12.0))
+                ]
+                .spacing(5)
+                .align_y(Center),
                 variant,
             )
             .size(Size::Sm)
@@ -772,8 +775,8 @@ impl Panel {
                 ),
                 Some(Surface::Terminal) => {
                     return container(
-                        text(i18n::panels().opening_terminal)
-                            .size(13)
+                        style::ui_text(i18n::panels().opening_terminal)
+                            .size(style::scaled(13.0))
                             .color(colors.muted),
                     )
                     .center(Fill)
@@ -810,9 +813,9 @@ fn launcher(
 ) -> Element<'_, Message> {
     let locale = i18n::current();
     let body = column![
-        text(locale.panels().open_a_surface)
-            .size(14)
-            .font(shadcn_iced::font::semibold())
+        style::ui_text(locale.panels().open_a_surface)
+            .size(style::scaled(14.0))
+            .font(style::ui_font_semibold())
             .color(colors.text),
         column(
             surfaces(available)
@@ -823,15 +826,15 @@ fn launcher(
         )
         .spacing(3)
         .width(Fill),
-        git_error.map(|error| text(locale.git_checkout_error(error))
-            .size(12)
+        git_error.map(|error| style::ui_text(locale.git_checkout_error(error))
+            .size(style::scaled(12.0))
             .color(colors.danger)),
     ]
     .align_x(Center)
     .spacing(13);
     container(
         container(body)
-            .max_width(LAUNCHER_WIDTH)
+            .max_width(style::scaled(LAUNCHER_WIDTH).min(420.0))
             .padding([0, 12])
             .width(Fill),
     )
@@ -842,7 +845,7 @@ fn launcher(
 pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
     let trigger =
         style::control_with(lucide::PLUS.sized(15), ButtonStyle::Quiet).size(Size::IconSm);
-    let mut options = menu().width(260.0);
+    let mut options = menu().width(style::scaled(260.0).min(340.0));
     for (label, icon, key, surface) in surfaces(available) {
         let mut option = item(label).icon(icon).shortcut(key);
         if let Some(surface) = surface {
@@ -895,7 +898,7 @@ fn surface_row(
     };
     let content = row![
         icon.sized(15).color(tone),
-        text(label).size(14).color(tone),
+        style::ui_text(label).size(style::scaled(14.0)).color(tone),
         Space::new().width(Fill),
         (key == "B").then(|| lucide::CHEVRON_DOWN.sized(12).color(tone)),
         kbd(key),

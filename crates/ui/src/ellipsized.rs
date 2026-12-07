@@ -1,5 +1,5 @@
 use iced::{
-    Color, Element, Length, Pixels, Rectangle, Renderer, Shrink, Size, Theme,
+    Color, Element, Font, Length, Pixels, Rectangle, Renderer, Shrink, Size, Theme,
     advanced::{
         Layout, Widget, layout, mouse, renderer,
         text::{self, Paragraph, Renderer as TextRenderer, paragraph::Plain},
@@ -23,6 +23,7 @@ pub fn sized_label<'a, Message: 'a>(
         color,
         width,
         size,
+        font: crate::ui_font(),
     })
 }
 
@@ -31,6 +32,7 @@ struct Title {
     color: Option<Color>,
     size: f32,
     width: Length,
+    font: Font,
 }
 
 #[derive(Default)]
@@ -56,7 +58,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Title {
     fn layout(
         &mut self,
         tree: &mut Tree,
-        renderer: &Renderer,
+        _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
@@ -64,7 +66,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Title {
         let format = text::Text {
             content: self.value.as_str(),
             bounds: Size::INFINITE,
-            font: renderer.default_font(),
+            font: self.font,
             size: Pixels(self.size),
             line_height: Default::default(),
             align_x: Default::default(),
@@ -155,6 +157,7 @@ mod tests {
             color: Some(Color::BLACK),
             size: 10.0,
             width: iced::Fill,
+            font: shadcn_iced::font::sans(),
         };
         let mut tree = Tree::new(&title as &dyn Widget<(), Theme, Renderer>);
         for width in [500.0, 95.0, 160.0, 500.0] {

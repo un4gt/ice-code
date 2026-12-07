@@ -44,9 +44,9 @@ pub fn select<'a, T: PartialEq + 'a, Message: Clone + 'a>(
         entries: Vec::new(),
         on_select: Box::new(on_select),
         placeholder: String::new(),
-        width: crate::rem(11.0).into(),
+        width: (crate::rem(11.0) * crate::ui_scale().clamp(1.0, 1.35)).into(),
         size: Size::Sm,
-        text_size: crate::DEFAULT_TEXT_SIZE,
+        text_size: crate::ui_text_size(),
         disabled: false,
         invalid: false,
         align_item_with_trigger: false,
@@ -104,12 +104,12 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> Select<'a, T, Message> {
 
     /// Uses the wide preset width for settings controls.
     pub fn wide(self) -> Self {
-        self.width(crate::rem(16.0))
+        self.width(crate::rem(16.0) * crate::ui_scale().clamp(1.0, 1.35))
     }
 
     /// Uses the compact preset width for short numeric or code options.
     pub fn compact(self) -> Self {
-        self.width(crate::rem(5.5))
+        self.width(crate::rem(5.5) * crate::ui_scale().clamp(1.0, 1.35))
     }
 
     /// Sets the height density of the trigger.
@@ -143,10 +143,15 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> Select<'a, T, Message> {
     }
 }
 
-fn trigger_height(size: Size) -> f32 {
-    match size {
+fn trigger_height(size: Size, text_size: f32) -> f32 {
+    let base: f32 = match size {
         Size::Sm => 28.0,
         Size::Default => 32.0,
+    };
+    if crate::ui_scale() <= 1.0 && text_size <= crate::DEFAULT_TEXT_SIZE {
+        base
+    } else {
+        base.max((crate::line_height_px(text_size) + 12.0).round())
     }
 }
 
@@ -202,7 +207,7 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
                 .height(Length::Fill),
         )
         .width(select.width)
-        .height(trigger_height(size))
+        .height(trigger_height(size, text_size))
         .padding(Padding {
             top: 0.0,
             right: 8.0,
@@ -289,52 +294,52 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
         let mut selected_shortcut = None;
 
         for entry in select.entries {
-            list =
-                match entry {
-                    Entry::Option(value, label, disabled) => {
-                        let is_selected = select.selected.as_ref() == Some(&value);
-                        let text_value = label.clone();
-                        let message = (!disabled).then(|| (select.on_select)(value));
-                        if let Some(message) = &message {
-                            if is_selected {
-                                selected_shortcut = Some(shortcuts.len());
-                            }
-                            shortcuts.push((label.clone(), message.clone()));
+            list = match entry {
+                Entry::Option(value, label, disabled) => {
+                    let is_selected = select.selected.as_ref() == Some(&value);
+                    let text_value = label.clone();
+                    let message = (!disabled).then(|| (select.on_select)(value));
+                    if let Some(message) = &message {
+                        if is_selected {
+                            selected_shortcut = Some(shortcuts.len());
                         }
-                        let label = text(label)
-                            .size(text_size)
-                            .line_height(Pixels(line_height))
-                            .wrapping(text::Wrapping::None)
-                            .style(move |theme: &Theme| text::Style {
-                                color: disabled.then(|| {
-                                    alpha(
-                                        menu_tokens(theme).palette.popover_foreground,
-                                        style::DISABLED_OPACITY,
-                                    )
-                                }),
-                            });
-                        let check = container(is_selected.then(|| lucide::CHECK.sized(icon_size)))
-                            .width(icon_size)
-                            .into();
-
-                        list.item(
-                            listbox::row(label, Some(check))
-                                .spacing(8.0)
-                                .padding(menu::ITEM_PADDING.right(8)),
-                            message,
-                        )
-                        .text_value(text_value)
+                        shortcuts.push((label.clone(), message.clone()));
                     }
-                    Entry::Label(label) => list.push(
-                        container(text(label).size(label_size).style(|theme: &Theme| {
-                            text::Style {
-                                color: Some(menu_tokens(theme).palette.muted_foreground),
-                            }
-                        }))
-                        .padding(menu::ITEM_PADDING),
-                    ),
-                    Entry::Separator => list.push(container(menu::separator()).padding([4, 0])),
-                };
+                    let label = text(label)
+                        .size(text_size)
+                        .font(crate::ui_font())
+                        .line_height(Pixels(line_height))
+                        .wrapping(text::Wrapping::None)
+                        .style(move |theme: &Theme| text::Style {
+                            color: disabled.then(|| {
+                                alpha(
+                                    menu_tokens(theme).palette.popover_foreground,
+                                    style::DISABLED_OPACITY,
+                                )
+                            }),
+                        });
+                    let check = container(is_selected.then(|| lucide::CHECK.sized(icon_size)))
+                        .width(icon_size)
+                        .into();
+
+                    list.item(
+                        listbox::row(label, Some(check))
+                            .spacing(8.0)
+                            .padding(menu::ITEM_PADDING.right(8)),
+                        message,
+                    )
+                    .text_value(text_value)
+                }
+                Entry::Label(label) => list.push(
+                    container(text(label).size(label_size).font(crate::ui_font()).style(
+                        |theme: &Theme| text::Style {
+                            color: Some(menu_tokens(theme).palette.muted_foreground),
+                        },
+                    ))
+                    .padding(menu::ITEM_PADDING),
+                ),
+                Entry::Separator => list.push(container(menu::separator()).padding([4, 0])),
+            };
         }
 
         let panel = container(listbox::region(

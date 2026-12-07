@@ -12,7 +12,7 @@ pub use shadcn_iced::menu::{Kind, highlight, panel_with, separator};
 use shadcn_iced::primitive::anchored::{self, TouchOpen};
 use shadcn_iced::primitive::{Align, Anchored, Side, listbox, tracked};
 use shadcn_iced::theme::alpha;
-use shadcn_iced::{Element, font, style, tokens};
+use shadcn_iced::{Element, style, tokens};
 
 /// An item in a compact [`Menu`].
 pub struct Item<Message> {
@@ -354,6 +354,7 @@ fn label_text<'a>(
 ) -> text::Text<'a> {
     text(label)
         .size(text_size)
+        .font(crate::ui_font())
         .style(move |theme: &Theme| text::Style {
             color: item_color(theme, disabled, destructive),
         })
@@ -408,7 +409,7 @@ fn group_label<'a, Message: 'a>(
     container(
         text(label)
             .size(size)
-            .font(font::medium())
+            .font(crate::ui_font_medium())
             .style(|theme: &Theme| text::Style {
                 color: Some(menu_tokens(theme).palette.muted_foreground),
             }),
@@ -434,7 +435,7 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
         let kind = menu.kind;
         let min_width = menu.min_width.unwrap_or_else(|| menu.default_min_width());
         let width = menu.width;
-        let text_size = menu.text_size.unwrap_or(crate::DEFAULT_TEXT_SIZE);
+        let text_size = menu.text_size.unwrap_or_else(crate::ui_text_size);
         let line_height = crate::line_height_px(text_size);
         let icon_size = crate::icon_size(text_size);
         let mut list = listbox::Listbox::new(highlight).typeahead(true);
@@ -529,13 +530,12 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
                 Entry::Label(label, inset) => {
                     if kind == Kind::Menubar {
                         list.push(
-                            container(text(label).size(text_size).font(font::medium())).padding(
-                                if inset {
+                            container(text(label).size(text_size).font(crate::ui_font_medium()))
+                                .padding(if inset {
                                     ITEM_PADDING.left(INSET)
                                 } else {
                                     ITEM_PADDING
-                                },
-                            ),
+                                }),
                         )
                     } else {
                         list.push(group_label(label, text_size, inset))

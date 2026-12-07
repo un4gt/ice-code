@@ -4,7 +4,7 @@ use ice::orchestration::{Subagent, SubagentStatus, Thread, record_subagents};
 use ice_code_server::local::Session;
 use iced::{
     Center, Element, Fill, Task,
-    widget::{column, container, row, text},
+    widget::{column, container, row},
 };
 use shadcn_iced::icon::lucide;
 
@@ -155,7 +155,14 @@ impl Pane {
                 pt.lineage.to_owned()
             };
             body = body
-                .push(container(text(heading).size(12).color(cs.muted)).padding([4, 8]))
+                .push(
+                    container(
+                        style::ui_text(heading)
+                            .size(style::scaled(12.0))
+                            .color(cs.muted),
+                    )
+                    .padding([4, 8]),
+                )
                 .push(agent_list(&active, cs));
         }
         if previous.is_empty() {
@@ -166,7 +173,11 @@ impl Pane {
         } else {
             lucide::CHEVRON_RIGHT
         };
-        let count = (!self.open).then(|| text(previous.len().to_string()).size(12).color(cs.muted));
+        let count = (!self.open).then(|| {
+            style::ui_text(previous.len().to_string())
+                .size(style::scaled(12.0))
+                .color(cs.muted)
+        });
         body = body.push(
             control(
                 row![
@@ -183,8 +194,12 @@ impl Pane {
         if self.open {
             if self.loading {
                 body = body.push(
-                    container(text(pt.reading_agent_history).size(12).color(cs.muted))
-                        .padding([4, 8]),
+                    container(
+                        style::ui_text(pt.reading_agent_history)
+                            .size(style::scaled(12.0))
+                            .color(cs.muted),
+                    )
+                    .padding([4, 8]),
                 );
             }
             if let Some(error) = &self.error {
@@ -201,7 +216,7 @@ impl Pane {
 fn agent_list<'a>(agents: &[&Subagent], cs: Colors) -> Element<'a, Message> {
     let list = column(agents.iter().map(|agent| agent_row(agent, cs)));
     scrolling::vertical(list, |scroll| {
-        scroll.height((agents.len() as f32 * 42.0).min(162.0))
+        scroll.height((agents.len() as f32 * style::scaled(42.0)).min(style::scaled(162.0)))
     })
 }
 
@@ -229,14 +244,14 @@ fn agent_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
             lucide::BOT.sized(14).color(cs.muted),
             column![
                 label(title, 31),
-                text(super::super::sidebar::short(&detail, 36))
-                    .size(11)
+                style::ui_text(super::super::sidebar::short(&detail, 36))
+                    .size(style::scaled(11.0))
                     .color(tone),
             ]
             .width(Fill)
             .spacing(2)
         ]
-        .height(42)
+        .height(style::scaled(42.0))
         .padding([2, 8])
         .spacing(8)
         .align_y(Center),

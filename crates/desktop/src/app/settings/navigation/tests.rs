@@ -258,6 +258,18 @@ fn bilingual_settings_search_matches_both_directions_with_stable_keys() -> Resul
             .ok_or("Chinese query should match Delete confirmation")?;
         assert_eq!(from_zh.page, Page::General);
         assert_eq!(from_zh.title, "删除前确认");
+
+        let ui_font_from_en = search("interface font")
+            .find(|result| result.key == "Interface font")
+            .ok_or("English query should match Interface font in Chinese mode")?;
+        assert_eq!(ui_font_from_en.page, Page::Appearance);
+        assert_eq!(ui_font_from_en.title, "界面字体");
+
+        let ui_size_from_zh = search("界面字号")
+            .find(|result| result.key == "Interface font size")
+            .ok_or("Chinese query should match Interface font size")?;
+        assert_eq!(ui_size_from_zh.page, Page::Appearance);
+        assert_eq!(ui_size_from_zh.title, "界面字号");
     }
     Ok(())
 }

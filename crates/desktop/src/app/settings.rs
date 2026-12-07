@@ -17,7 +17,7 @@ use iced::{
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     button::Size as ButtonSize,
-    dialog, font,
+    dialog,
     icon::lucide,
     kbd::kbd,
     primitive::{
@@ -51,8 +51,7 @@ pub(super) mod sharing;
 pub(super) mod threads;
 pub(super) mod typography;
 
-use super::style::{TEXT_SM, rem};
-const TEXT_XS: f32 = rem(0.75);
+use super::style::{rem, scaled, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
@@ -414,6 +413,8 @@ pub(super) enum Message {
     FollowUpBehavior(FollowUpBehavior),
     ChatWidth(ChatWidth),
     Theme(appearance::Message),
+    UiFont(typography::TextFont),
+    UiFontSize(u8),
     ChatFont(typography::TextFont),
     ChatFontSize(u8),
     InputFont(typography::TextFont),
@@ -754,6 +755,7 @@ impl Settings {
             error,
         };
         i18n::set_active_locale(settings.locale());
+        settings.preferences.typography.apply_ui();
         settings
     }
 
@@ -1104,6 +1106,12 @@ impl Settings {
                     Action::None
                 }
             },
+            Message::UiFont(font) => {
+                self.change(|device| device.preferences.typography.ui_font = font)
+            }
+            Message::UiFontSize(size) => {
+                self.change(|device| device.preferences.typography.ui_size = size)
+            }
             Message::ChatFont(font) => {
                 self.change(|device| device.preferences.typography.chat_font = font)
             }
@@ -1152,6 +1160,7 @@ impl Settings {
         self.title_model = device.title_model;
         self.keybindings = device.keybindings;
         i18n::set_active_locale(self.locale());
+        self.preferences.typography.apply_ui();
         Ok(())
     }
 
@@ -1244,7 +1253,7 @@ impl Settings {
         let pt = locale.providers();
         let providers = backend.providers.as_ref();
         let nav = navigation::sidebar(self.page, &self.query, cs);
-        let content_area = size.width - 2.0 - navigation::SIDEBAR_WIDTH;
+        let content_area = size.width - 2.0 - navigation::sidebar_width();
         let horizontal_padding = if size.width >= rem(40.0) {
             rem(1.5)
         } else {
@@ -1253,14 +1262,14 @@ impl Settings {
         let content_width = (content_area.min(rem(56.0)) - 2.0 * horizontal_padding).max(1.0);
         let header = row![
             breadcrumb()
-                .item(text(common.settings).size(TEXT_SM).color(cs.muted))
-                .item(text(self.page.name()).size(TEXT_SM).color(cs.text)),
+                .item(ui_text(common.settings).size(text_sm()).color(cs.muted))
+                .item(ui_text(self.page.name()).size(text_sm()).color(cs.text)),
             Space::new().width(Fill),
             if self.page == Page::General {
                 style::control_with(
                     row![
                         lucide::ROTATE_CCW.sized(13),
-                        text(t.restore_device_defaults).size(TEXT_XS)
+                        ui_text(t.restore_device_defaults).size(text_xs())
                     ]
                     .spacing(6)
                     .align_y(Center),
@@ -1411,7 +1420,7 @@ impl Settings {
                     (t.shortcut_new_line, "Shift+Enter"),
                 ];
                 let shortcuts = column(shortcuts.into_iter().map(|(label, key)| {
-                    row![text(label).size(14).width(Fill), kbd(key)]
+                    row![ui_text(label).size(scaled(14.0)).width(Fill), kbd(key)]
                         .align_y(Center)
                         .padding([8, 12])
                         .into()
@@ -1642,7 +1651,7 @@ impl Settings {
                         column![
                             container(
                                 column![
-                                    text(t.project_name_label).size(13),
+                                    ui_text(t.project_name_label).size(scaled(13.0)),
                                     row![
                                         name,
                                         style::control(common.save, ButtonStyle::Primary)
@@ -1651,10 +1660,9 @@ impl Settings {
                                     ]
                                     .spacing(8)
                                     .align_y(Center),
-                                    project
-                                        .error
-                                        .as_ref()
-                                        .map(|error| text(error).size(13).color(cs.danger)),
+                                    project.error.as_ref().map(|error| ui_text(error)
+                                        .size(scaled(13.0))
+                                        .color(cs.danger)),
                                 ]
                                 .spacing(8)
                             )
@@ -1662,9 +1670,9 @@ impl Settings {
                             separator(),
                             container(
                                 column![
-                                    text(t.workspace_label).size(13),
-                                    text(project.workspace.to_string_lossy())
-                                        .size(12)
+                                    ui_text(t.workspace_label).size(scaled(13.0)),
+                                    ui_text(project.workspace.to_string_lossy())
+                                        .size(scaled(12.0))
                                         .color(cs.muted),
                                 ]
                                 .spacing(6)
@@ -1753,10 +1761,14 @@ fn group_keyed<'a>(
     title: &'a str,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let heading = container(text(title).size(rem(1.0)).font(font::semibold()))
-        .padding([0.0, rem(1.0)])
-        .height(rem(1.75))
-        .align_y(Center);
+    let heading = container(
+        ui_text(title)
+            .size(scaled(rem(1.0)))
+            .font(ui_font_semibold()),
+    )
+    .padding([0.0, rem(1.0)])
+    .height(rem(1.75).max(scaled(rem(1.75))))
+    .align_y(Center);
     container(column![heading, card(content)].spacing(rem(0.625)))
         .id(navigation::row_id(key))
         .width(Fill)
@@ -1867,12 +1879,12 @@ fn setting_keyed<'a>(
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let label = column![
-        text(title)
-            .size(TEXT_SM)
-            .font(font::medium())
+        ui_text(title)
+            .size(text_sm())
+            .font(ui_font_medium())
             .line_height(1.43),
-        text(description.into())
-            .size(TEXT_XS)
+        ui_text(description.into())
+            .size(text_xs())
             .line_height(1.5)
             .style(|theme| text::Style {
                 color: Some(shadcn_iced::tokens(theme).palette.muted_foreground),

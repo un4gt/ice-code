@@ -25,8 +25,8 @@ use shadcn_iced::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    Action, Message as SettingsMessage, Settings, TEXT_SM, TEXT_XS, card, navigation, rem,
-    separator, setting, vertical_separator,
+    Action, Message as SettingsMessage, Settings, card, navigation, rem, scaled, separator,
+    setting, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text, vertical_separator,
 };
 use crate::app::{
     backend::Backend,
@@ -819,12 +819,14 @@ pub(super) fn scope(
         .cloned();
     container(
         row![
-            text(t.applying_settings_for).size(TEXT_SM).color(cs.muted),
+            ui_text(t.applying_settings_for)
+                .size(text_sm())
+                .color(cs.muted),
             select(selected, |scope: Scope| message(Message::Project(
                 scope.project
             )))
             .options(scopes),
-            text(t.scope_on).size(TEXT_SM).color(cs.muted),
+            ui_text(t.scope_on).size(text_sm()).color(cs.muted),
             if editor.remote.is_some() || editor.use_remote {
                 Element::from(
                     select(Some(target), |scope: Scope| {
@@ -833,7 +835,7 @@ pub(super) fn scope(
                     .options(environments),
                 )
             } else {
-                scope_label(text(environment).size(TEXT_SM))
+                scope_label(ui_text(environment).size(text_sm()))
             }
         ]
         .spacing(6)
@@ -870,7 +872,7 @@ pub(super) fn view<'a>(
     let t = i18n::providers();
     let (catalogs, preferences) = if editor.use_remote {
         let Some(state) = &editor.remote_snapshot else {
-            return text(t.waiting_remote_env).into();
+            return ui_text(t.waiting_remote_env).size(text_sm()).into();
         };
         (Some(&state.providers), &state.preferences)
     } else {
@@ -910,9 +912,9 @@ pub(super) fn view<'a>(
     let add = can_edit.then_some(message(Message::AddProvider));
     let checked = last_checked(catalogs.iter().copied());
     let toolbar = row![
-        text(i18n::settings().page_providers)
-            .size(rem(1.0))
-            .font(font::semibold()),
+        ui_text(i18n::settings().page_providers)
+            .size(scaled(rem(1.0)))
+            .font(ui_font_semibold()),
         ice_ui::tooltip::tooltip(
             style::icon_control(lucide::PLUS, ButtonStyle::Quiet, add.clone()).size(Size::IconXs),
             t.add_provider
@@ -952,7 +954,7 @@ pub(super) fn view<'a>(
         container(
             row![
                 lucide::PLUS.sized(15).color(cs.muted),
-                text(t.add_provider).size(TEXT_SM).color(cs.muted)
+                ui_text(t.add_provider).size(text_sm()).color(cs.muted)
             ]
             .spacing(rem(0.6875))
             .align_y(Center),
@@ -973,8 +975,8 @@ pub(super) fn view<'a>(
     let detail = selected.map_or_else(
         || {
             container(
-                text(t.waiting_provider_status)
-                    .size(TEXT_SM)
+                ui_text(t.waiting_provider_status)
+                    .size(text_sm())
                     .color(cs.muted),
             )
             .padding(16)
@@ -1063,14 +1065,14 @@ fn provider_row<'a>(
     let status_line = row![
         status_dot,
         container(
-            text(status.to_owned())
-                .size(TEXT_XS)
+            ui_text(status.to_owned())
+                .size(text_xs())
                 .color(cs.muted)
                 .wrapping(text::Wrapping::None)
         )
         .clip(true),
-        project_override.then(|| text(t.override_badge)
-            .size(TEXT_XS)
+        project_override.then(|| ui_text(t.override_badge)
+            .size(text_xs())
             .color(cs.accent)
             .wrapping(text::Wrapping::None)),
     ]
@@ -1079,9 +1081,9 @@ fn provider_row<'a>(
     let label = column![
         row![
             container(
-                text(&catalog.display_name)
-                    .size(TEXT_SM)
-                    .font(font::medium())
+                ui_text(&catalog.display_name)
+                    .size(text_sm())
+                    .font(ui_font_medium())
                     .color(foreground)
                     .wrapping(text::Wrapping::None)
             )
@@ -1182,7 +1184,7 @@ fn version(version: Option<&str>, cs: Colors) -> Option<Element<'static, Setting
     version.map(|version| {
         text(format!("v{version}"))
             .font(font::mono())
-            .size(TEXT_XS)
+            .size(text_xs())
             .color(cs.muted)
             .wrapping(text::Wrapping::None)
             .into()
@@ -1262,7 +1264,7 @@ fn detail<'a>(
         container(
             container(
                 row![
-                    text(t.unsaved_changes).size(TEXT_XS).color(cs.muted),
+                    ui_text(t.unsaved_changes).size(text_xs()).color(cs.muted),
                     Space::new().width(Fill),
                     style::control(common.cancel, ButtonStyle::Outline)
                         .size(Size::Sm)
@@ -1311,8 +1313,8 @@ fn detail<'a>(
         container(
             container(
                 row![
-                    text(locale.confirm_remove_provider(&catalog.display_name))
-                        .size(TEXT_XS)
+                    ui_text(locale.confirm_remove_provider(&catalog.display_name))
+                        .size(text_xs())
                         .color(cs.text),
                     Space::new().width(Fill),
                     style::control(common.cancel, ButtonStyle::Outline)
@@ -1385,9 +1387,9 @@ fn detail<'a>(
     let content = column![
         row![
             brand::provider_icon(Some(catalog.driver), launch::accent(catalog, cs.text), 16),
-            text(&catalog.display_name)
-                .size(rem(1.0))
-                .font(font::semibold()),
+            ui_text(&catalog.display_name)
+                .size(scaled(rem(1.0)))
+                .font(ui_font_semibold()),
             Space::new().width(Fill),
             version(catalog.runtime.version.as_deref(), cs),
             can_remove.then(|| style::icon_button(
@@ -1457,7 +1459,7 @@ fn detail<'a>(
                         )
                         .size(Size::IconXs)),
                     input(catalog.driver.label(), &values.display_name)
-                        .text_size(TEXT_SM)
+                        .text_size(text_sm())
                         .on_input_maybe(can_edit.then_some(move |value| {
                             message(Message::Edit(Draft {
                                 display_name: value,
@@ -1498,7 +1500,7 @@ fn detail<'a>(
                 row![
                     reset_command,
                     input(command_placeholder, &values.command)
-                        .text_size(TEXT_SM)
+                        .text_size(text_sm())
                         .on_input_maybe(can_edit.then_some(move |value| {
                             message(Message::Edit(Draft {
                                 command: value,
@@ -1550,15 +1552,19 @@ fn detail<'a>(
 }
 
 fn detail_heading(title: &'static str) -> Element<'static, SettingsMessage> {
-    container(text(title).size(rem(1.0)).font(font::semibold()))
-        .padding(
-            Padding::ZERO
-                .top(rem(1.5))
-                .bottom(rem(0.4375))
-                .left(rem(1.0))
-                .right(rem(1.0)),
-        )
-        .into()
+    container(
+        ui_text(title)
+            .size(scaled(rem(1.0)))
+            .font(ui_font_semibold()),
+    )
+    .padding(
+        Padding::ZERO
+            .top(rem(1.5))
+            .bottom(rem(0.4375))
+            .left(rem(1.0))
+            .right(rem(1.0)),
+    )
+    .into()
 }
 
 pub(super) fn detail_row<'a>(
@@ -1578,8 +1584,8 @@ pub(super) fn detail_row_keyed<'a>(
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
     let label = column![
-        text(title).size(TEXT_SM),
-        description.map(|description| text(description).size(TEXT_XS).color(cs.muted)),
+        ui_text(title).size(text_sm()),
+        description.map(|description| ui_text(description).size(text_xs()).color(cs.muted)),
     ]
     .spacing(4)
     .width(Fill);

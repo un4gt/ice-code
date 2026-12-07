@@ -9,9 +9,9 @@ use ice_code_server::local::{
 };
 use iced::{
     Center, Element, Fill, Task, task,
-    widget::{Space, column, container, row, scrollable, text},
+    widget::{Space, column, container, row, scrollable},
 };
-use shadcn_iced::{button::Size, font};
+use shadcn_iced::button::Size;
 
 use crate::app::{
     i18n,
@@ -546,9 +546,9 @@ impl Panel {
         let mut content = column![].spacing(8).width(Fill);
         if !self.candidates.items.is_empty() {
             content = content.push(
-                text(pt.pr_select_heading)
-                    .size(14)
-                    .font(font::semibold())
+                style::ui_text(pt.pr_select_heading)
+                    .size(style::scaled(14.0))
+                    .font(style::ui_font_semibold())
                     .color(colors.text),
             );
         }
@@ -556,8 +556,8 @@ impl Panel {
             content = content.push(
                 style::control_with(
                     column![
-                        text(format!("#{} {}", candidate.number, candidate.title))
-                            .size(13)
+                        style::ui_text(format!("#{} {}", candidate.number, candidate.title))
+                            .size(style::scaled(13.0))
                             .color(colors.text),
                         note(locale.pr_into_base(&candidate.base_ref), colors),
                     ]
@@ -637,9 +637,9 @@ impl Panel {
         };
         column![
             choose,
-            text(format!("#{number} {}", summary.title))
-                .size(16)
-                .font(font::semibold())
+            style::ui_text(format!("#{number} {}", summary.title))
+                .size(style::scaled(16.0))
+                .font(style::ui_font_semibold())
                 .color(colors.text),
             tabs,
             body,
@@ -660,12 +660,12 @@ impl Panel {
             )
         });
         column![
-            text(if summary.draft {
+            style::ui_text(if summary.draft {
                 pt.pr_open_draft
             } else {
                 pt.pr_open
             })
-            .size(13)
+            .size(style::scaled(13.0))
             .color(colors.success),
             branches.map(|branches| note(branches, colors)),
             note(
@@ -681,14 +681,20 @@ impl Panel {
                 Message::OpenOnGitHub,
                 ButtonStyle::Quiet
             ),
-            self.detail
-                .browser_error
-                .then(|| text(pt.pr_browser_error).size(13).color(colors.danger)),
+            self.detail.browser_error.then(|| {
+                style::ui_text(pt.pr_browser_error)
+                    .size(style::scaled(13.0))
+                    .color(colors.danger)
+            }),
             summary
                 .body
                 .as_deref()
                 .filter(|body| !body.is_empty())
-                .map(|body| text(body).size(14).color(colors.text)),
+                .map(|body| {
+                    style::ui_text(body)
+                        .size(style::scaled(14.0))
+                        .color(colors.text)
+                }),
         ]
         .spacing(8)
         .into()
@@ -708,7 +714,9 @@ impl Panel {
                         ),
                         colors
                     ),
-                    text(&comment.body).size(14).color(colors.text),
+                    style::ui_text(&comment.body)
+                        .size(style::scaled(14.0))
+                        .color(colors.text),
                 ]
                 .spacing(4),
             );
@@ -743,9 +751,11 @@ impl Panel {
                         Message::OpenOnGitHub,
                         ButtonStyle::Quiet
                     ),
-                    self.detail
-                        .browser_error
-                        .then(|| text(pt.pr_browser_error).size(13).color(colors.danger)),
+                    self.detail.browser_error.then(|| {
+                        style::ui_text(pt.pr_browser_error)
+                            .size(style::scaled(13.0))
+                            .color(colors.danger)
+                    }),
                 ]
                 .spacing(8)
                 .into(),
@@ -766,7 +776,7 @@ impl Panel {
                     Message::BackToFiles,
                     ButtonStyle::Quiet
                 ),
-                text(&file.path).size(13),
+                style::ui_text(&file.path).size(style::scaled(13.0)),
                 body
             ]
             .spacing(7)
@@ -783,7 +793,9 @@ impl Panel {
             content = content.push(
                 style::control_with(
                     column![
-                        text(name).size(13).color(colors.text),
+                        style::ui_text(name)
+                            .size(style::scaled(13.0))
+                            .color(colors.text),
                         note(
                             format!("{}  +{}  −{}", file.status, file.additions, file.deletions),
                             colors
@@ -816,9 +828,9 @@ impl Panel {
         let pt = locale.panels();
         let mut content = column![
             note(locale.pr_head(&summary.head_sha), colors),
-            text(pt.pr_check_runs)
-                .size(14)
-                .font(font::semibold())
+            style::ui_text(pt.pr_check_runs)
+                .size(style::scaled(14.0))
+                .font(style::ui_font_semibold())
                 .color(colors.text),
         ]
         .spacing(8);
@@ -836,9 +848,9 @@ impl Panel {
                 colors,
             ))
             .push(
-                text(pt.pr_commit_statuses)
-                    .size(14)
-                    .font(font::semibold())
+                style::ui_text(pt.pr_commit_statuses)
+                    .size(style::scaled(14.0))
+                    .font(style::ui_font_semibold())
                     .color(colors.text),
             );
         for status in &self.detail.statuses.items {
@@ -870,7 +882,7 @@ fn scrolled(content: Element<'_, Message>) -> Element<'_, Message> {
 fn button<'a>(label: &'static str, action: Message, variant: ButtonStyle) -> Element<'a, Message> {
     style::control(label, variant)
         .size(Size::Sm)
-        .text_size(12.0)
+        .text_size(style::scaled(12.0))
         .padding_x(6.0)
         .on_press(action)
         .into()
@@ -880,11 +892,15 @@ fn note<'a>(
     label: impl iced::widget::text::IntoFragment<'a>,
     colors: Colors,
 ) -> iced::widget::Text<'a> {
-    text(label).size(12).color(colors.muted)
+    style::ui_text(label)
+        .size(style::scaled(12.0))
+        .color(colors.muted)
 }
 
 fn problem(error: &Error, colors: Colors) -> iced::widget::Text<'static> {
-    text(error.to_string()).size(13).color(colors.danger)
+    style::ui_text(error.to_string())
+        .size(style::scaled(13.0))
+        .color(colors.danger)
 }
 
 fn check_line<'a>(name: &'a str, state: &str, colors: Colors) -> Element<'a, Message> {
@@ -895,9 +911,12 @@ fn check_line<'a>(name: &'a str, state: &str, colors: Colors) -> Element<'a, Mes
         _ => colors.muted,
     };
     row![
-        text(name).size(13).color(colors.text).width(Fill),
-        text(i18n::current().pr_check_state(state))
-            .size(12)
+        style::ui_text(name)
+            .size(style::scaled(13.0))
+            .color(colors.text)
+            .width(Fill),
+        style::ui_text(i18n::current().pr_check_state(state))
+            .size(style::scaled(12.0))
             .color(tone),
     ]
     .spacing(7)

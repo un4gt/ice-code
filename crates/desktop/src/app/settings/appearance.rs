@@ -10,7 +10,7 @@ use ice::{
 use ice_ui::{input::input, select::select};
 use iced::{
     Center, Element, Fill, Length, Task, border,
-    widget::{Space, column, container, row, text},
+    widget::{Space, column, container, row},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{button::Size as ButtonSize, dialog::dialog, icon::lucide, switch::switch};
@@ -324,7 +324,9 @@ impl Editor {
             let color = style::parse_color(value).unwrap_or(cs.background);
             content = content.push(
                 row![
-                    text(label(locale)).size(13).width(Fill),
+                    style::ui_text(label(locale))
+                        .size(style::scaled(13.0))
+                        .width(Fill),
                     style::surface(Space::new().width(16).height(16), color, 4.0),
                     input("#rrggbb", value)
                         .on_input(move |value| message(Message::Color(role, value)))
@@ -402,9 +404,12 @@ pub(super) fn view<'a>(
         (Appearance::System, lucide::MONITOR, t.mode_system),
     ] {
         let control = style::control_with(
-            row![icon.sized(15), text(label).size(13)]
-                .spacing(7)
-                .align_y(Center),
+            row![
+                icon.sized(15),
+                style::ui_text(label).size(style::scaled(13.0))
+            ]
+            .spacing(7)
+            .align_y(Center),
             if current == mode {
                 ButtonStyle::Selected
             } else {
@@ -428,7 +433,7 @@ pub(super) fn view<'a>(
                             preview(id, None, Appearance::Dark)
                         ]
                         .spacing(4),
-                        text(name).size(12),
+                        style::ui_text(name).size(style::scaled(12.0)),
                     ]
                     .spacing(6)
                     .width(Fill),
@@ -514,7 +519,11 @@ pub(super) fn view<'a>(
             container(modes).padding(8)
         ),
         group_keyed("Themes", t.themes_group, container(library).padding(8)),
-        (!enabled).then(|| text(t.waiting_local_env).size(13).color(cs.muted)),
+        (!enabled).then(|| {
+            style::ui_text(t.waiting_local_env)
+                .size(style::scaled(13.0))
+                .color(cs.muted)
+        }),
     ]
     .spacing(24)
     .into()

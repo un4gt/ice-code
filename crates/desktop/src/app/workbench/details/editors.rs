@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use ice_code_server::local::{Editor, installed_editors};
 use iced::{
     Center, Element, Fill, Task,
-    widget::{Space, column, row, svg, text},
+    widget::{Space, column, row, svg},
 };
 use shadcn_iced::{icon::lucide, popover::popover_with_width, primitive::Align};
 
@@ -128,8 +128,8 @@ impl Pane {
                 control(
                     row![
                         editor_icon(editor.id, cs),
-                        text(editor.label)
-                            .size(ice_ui::DEFAULT_TEXT_SIZE)
+                        style::ui_text(editor.label)
+                            .size(ice_ui::ui_text_size())
                             .width(Fill),
                         selected.then(|| lucide::CHECK.sized(14).color(cs.accent)),
                     ]
@@ -146,9 +146,11 @@ impl Pane {
                 )
                 .size(shadcn_iced::button::Size::IconSm),
                 scrolling::vertical(options, |scroll| {
-                    scroll.height((available.len() as f32 * 28.0).min(252.0))
+                    scroll.height(
+                        (available.len() as f32 * style::scaled(28.0)).min(style::scaled(252.0)),
+                    )
                 }),
-                222.0,
+                style::scaled(222.0).min(300.0),
             )
             .align(Align::End)
             .close_on_select(true)

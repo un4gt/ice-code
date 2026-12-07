@@ -13,7 +13,7 @@ use iced::{
 };
 use shadcn_iced::{button::Size, font, icon::lucide, switch};
 
-use super::super::{TEXT_XS, rem};
+use super::super::{rem, scaled, text_xs, ui_text};
 use super::{Change, Editor, Message, SettingsMessage, custom_model, message};
 use crate::app::{
     i18n,
@@ -117,7 +117,7 @@ pub(super) fn view<'a>(
     });
     let toolbar = row![
         show_filter.then(|| input(t.filter_models_placeholder, &editor.model_filter)
-            .text_size(TEXT_XS)
+            .text_size(text_xs())
             .width(rem(10.5))
             .padding([4, 8])
             .on_input(|value| message(Message::ModelFilter(value)))),
@@ -144,12 +144,12 @@ pub(super) fn view<'a>(
                 }))
             }))
         }),
-        text(summary).size(rem(0.6875)).color(cs.muted),
+        ui_text(summary).size(scaled(rem(0.6875))).color(cs.muted),
     ]
     .align_y(Center)
     .spacing(6);
     let header = column![
-        text(t.models_saved_note).size(TEXT_XS).color(cs.muted),
+        ui_text(t.models_saved_note).size(text_xs()).color(cs.muted),
         toolbar,
         add_button.map(|button| row![Space::new().width(Fill), button].align_y(Center)),
     ]
@@ -174,7 +174,7 @@ pub(super) fn view<'a>(
             ProviderDriver::Acp | ProviderDriver::Antigravity => t.custom_model_id_placeholder,
         };
         let mut field = input(placeholder, draft)
-            .text_size(TEXT_XS)
+            .text_size(text_xs())
             .width(Fill)
             .on_input_maybe(can_edit.then_some(|value| message(Message::ModelInput(Some(value)))));
         if let Some(submit) = &add {
@@ -197,8 +197,8 @@ pub(super) fn view<'a>(
         .padding([4, 0]);
         if duplicate {
             add_block = add_block.push(
-                text(t.custom_model_duplicate)
-                    .size(TEXT_XS)
+                ui_text(t.custom_model_duplicate)
+                    .size(text_xs())
                     .color(cs.danger),
             );
         }
@@ -221,7 +221,7 @@ pub(super) fn view<'a>(
             };
             if let Some(label) = label {
                 content = content.push(
-                    container(text(label).size(rem(0.6875)).color(cs.muted))
+                    container(ui_text(label).size(scaled(rem(0.6875))).color(cs.muted))
                         .padding(Padding::ZERO.top(12).bottom(4)),
                 );
             }
@@ -273,13 +273,13 @@ pub(super) fn view<'a>(
         };
         let name = container(
             row![
-                text(&model.name)
-                    .size(TEXT_XS)
+                ui_text(&model.name)
+                    .size(text_xs())
                     .wrapping(text::Wrapping::None)
                     .color(if entry.visible { cs.text } else { cs.muted }),
                 (model.name != model.slug).then(|| text(&model.slug)
                     .font(font::mono())
-                    .size(rem(0.6875))
+                    .size(scaled(rem(0.6875)))
                     .color(cs.muted)
                     .wrapping(text::Wrapping::None)),
             ]
@@ -373,12 +373,12 @@ pub(super) fn view<'a>(
                     }
                 ),
                 tooltip(name, &model.slug),
-                model
-                    .supports_fast
-                    .then(|| text(t.fast_mode).size(rem(0.6875)).color(cs.muted)),
-                entry
-                    .custom
-                    .then(|| text(t.custom_badge).size(rem(0.6875)).color(cs.muted)),
+                model.supports_fast.then(|| ui_text(t.fast_mode)
+                    .size(scaled(rem(0.6875)))
+                    .color(cs.muted)),
+                entry.custom.then(|| ui_text(t.custom_badge)
+                    .size(scaled(rem(0.6875)))
+                    .color(cs.muted)),
                 show_reorder.then(|| move_button(
                     lucide::ARROW_UP,
                     t.move_up,
@@ -389,7 +389,7 @@ pub(super) fn view<'a>(
                 custom_remove,
                 visibility_toggle,
             ]
-            .height(rem(1.75).max(Size::IconXs.height()))
+            .height(scaled(rem(1.75)).max(Size::IconXs.height()))
             .width(Fill)
             .spacing(4)
             .align_y(Center),
@@ -408,12 +408,12 @@ pub(super) fn view<'a>(
     if previous.is_none() {
         content = content.push(
             container(
-                text(if filter.is_empty() {
+                ui_text(if filter.is_empty() {
                     t.no_models_reported
                 } else {
                     t.no_models_match
                 })
-                .size(TEXT_XS)
+                .size(text_xs())
                 .color(cs.muted),
             )
             .padding([8, 0]),

@@ -381,7 +381,7 @@ impl Pane {
         if repo.can_push && !busy {
             push = push.on_select(Message::Push);
         }
-        let options = menu().item(push).width(180.0);
+        let options = menu().item(push).width(style::scaled(180.0).min(240.0));
         row![
             commit,
             dropdown_menu(trigger, options).align(Align::End),
@@ -484,8 +484,8 @@ fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Messa
         control(
             row![
                 icon.sized(14).color(cs.muted),
-                text(title)
-                    .size(ice_ui::DEFAULT_TEXT_SIZE)
+                style::ui_text(title)
+                    .size(ice_ui::ui_text_size())
                     .width(Fill)
                     .wrapping(iced::widget::text::Wrapping::None),
                 current.then(|| lucide::CHECK.sized(13).color(cs.accent))
@@ -499,9 +499,11 @@ fn branch_picker(repo: &Repository, busy: bool, cs: Colors) -> Element<'_, Messa
     popover_with_width(
         trigger,
         scrolling::vertical(options, |scroll| {
-            scroll.height((repo.branches.len() as f32 * 28.0).min(236.0))
+            scroll.height(
+                (repo.branches.len() as f32 * style::scaled(28.0)).min(style::scaled(236.0)),
+            )
         }),
-        252.0,
+        style::scaled(252.0).min(340.0),
     )
     .align(Align::End)
     .close_on_select(true)
@@ -530,8 +532,12 @@ fn changes_row(comparison: &Comparison, cs: Colors) -> Element<'_, Message> {
 
 fn counts<'a>(added: u64, removed: u64, cs: Colors) -> Element<'a, Message> {
     row![
-        text(format!("+{added}")).size(12).color(cs.success),
-        text(format!("−{removed}")).size(12).color(cs.danger)
+        style::ui_text(format!("+{added}"))
+            .size(style::scaled(12.0))
+            .color(cs.success),
+        style::ui_text(format!("−{removed}"))
+            .size(style::scaled(12.0))
+            .color(cs.danger)
     ]
     .align_y(Center)
     .spacing(6)

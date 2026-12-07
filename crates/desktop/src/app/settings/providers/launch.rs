@@ -25,7 +25,7 @@ pub(super) fn runtime(
             Some(help.into()),
             Some(
                 input(placeholder, value)
-                    .text_size(TEXT_SM)
+                    .text_size(text_sm())
                     .width(rem(14.0))
                     .padding([4, 8])
                     .on_input_maybe(writable.then_some(move |v| edit(&draft, |s| set(s, v))))
@@ -131,7 +131,7 @@ pub(super) fn environment(
             column![
                 row![
                     input(t.var_name_placeholder, &var.name)
-                        .text_size(TEXT_SM)
+                        .text_size(text_sm())
                         .width(Fill)
                         .on_input_maybe(
                             (writable && !var.value_redacted)
@@ -159,7 +159,7 @@ pub(super) fn environment(
                         },
                         var.secret.as_ref().map_or(&var.value, |r| &r.reference)
                     )
-                    .text_size(TEXT_SM)
+                    .text_size(text_sm())
                     .width(Fill)
                     .secure(var.sensitive && var.secret.is_none())
                     .on_input_maybe(writable.then_some(move |v| edit(&value, |s| {
@@ -193,7 +193,7 @@ pub(super) fn environment(
                             }
                         }
                     ))),
-                    text(t.sensitive).size(TEXT_XS),
+                    ui_text(t.sensitive).size(text_xs()),
                     switch(var.sensitive)
                         .disabled(!writable || var.value_redacted || var.secret.is_some())
                         .on_toggle(move |v| edit(&sensitive, |s| s.environment[i].sensitive = v))

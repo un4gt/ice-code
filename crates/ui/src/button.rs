@@ -12,7 +12,7 @@ pub use shadcn_iced::button::{Size, Variant, disabled, disabled_over};
 use shadcn_iced::icon::Icon;
 use shadcn_iced::primitive::{Pressable, underline};
 use shadcn_iced::theme::{alpha, mix};
-use shadcn_iced::{Element, Tokens, font, style, tokens};
+use shadcn_iced::{Element, Tokens, style, tokens};
 
 enum Content<'a, Message> {
     Label(String),
@@ -233,9 +233,15 @@ fn size_line_height(size: Size) -> text::LineHeight {
 impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message> {
     fn from(button: Button<'a, Message>) -> Self {
         let size = button.size;
-        let default_height = size.height();
         let icon_size = size.icon_size();
-        let text_size = button.text_size.unwrap_or_else(|| size.text_size());
+        let scale = crate::ui_scale();
+        let text_size = button.text_size.unwrap_or_else(|| size.text_size() * scale);
+        let default_height = if size.is_icon() || scale <= 1.0 {
+            size.height()
+        } else {
+            size.height()
+                .max((crate::line_height_px(text_size) + 8.0).round())
+        };
         let padding = if let Some(custom) = button.padding {
             Padding {
                 top: custom.top + 1.0,
@@ -257,7 +263,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             Content::Label(label) => text(label)
                 .size(text_size)
                 .line_height(size_line_height(size))
-                .font(font::medium())
+                .font(crate::ui_font_medium())
                 .wrapping(text::Wrapping::None)
                 .into(),
             Content::Icon(icon) => icon.sized(icon_size).into(),

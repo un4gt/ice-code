@@ -38,14 +38,17 @@ pub fn breadcrumb<'a, Message: Clone + 'a>() -> Breadcrumb<'a, Message> {
     Breadcrumb {
         items: Vec::new(),
         separator: Separator::Text("/"),
-        text_size: crate::DEFAULT_TEXT_SIZE,
+        text_size: crate::ui_text_size(),
         spacing: 8.0,
     }
 }
 
 /// Renders a muted `/` breadcrumb separator matching surrounding text size.
 pub fn slash<'a>(size: impl Into<Pixels>) -> Text<'a> {
-    text("/").size(size).style(separator_style)
+    text("/")
+        .size(size)
+        .font(crate::ui_font())
+        .style(separator_style)
 }
 
 impl<'a, Message: Clone + 'a> Breadcrumb<'a, Message> {
@@ -139,9 +142,14 @@ impl<'a, Message: Clone + 'a> From<Breadcrumb<'a, Message>> for Element<'a, Mess
             let element: Element<'a, Message> = match item {
                 Item::Link(label, on_press) => {
                     let interactive = on_press.is_some();
-                    let link = Pressable::new(text(label).size(text_size).line_height(line_height))
-                        .on_press_maybe(on_press)
-                        .style(link_style);
+                    let link = Pressable::new(
+                        text(label)
+                            .size(text_size)
+                            .font(crate::ui_font())
+                            .line_height(line_height),
+                    )
+                    .on_press_maybe(on_press)
+                    .style(link_style);
 
                     if interactive {
                         link.focusable(true)
@@ -158,6 +166,7 @@ impl<'a, Message: Clone + 'a> From<Breadcrumb<'a, Message>> for Element<'a, Mess
                 }
                 Item::Page(label) => text(label)
                     .size(text_size)
+                    .font(crate::ui_font())
                     .line_height(line_height)
                     .style(|theme: &Theme| text::Style {
                         color: Some(tokens(theme).palette.foreground),
@@ -177,9 +186,11 @@ impl<'a, Message: Clone + 'a> From<Breadcrumb<'a, Message>> for Element<'a, Mess
 
             if index + 1 < count {
                 let sep: Element<'a, Message> = match breadcrumb.separator {
-                    Separator::Text(label) => {
-                        text(label).size(text_size).style(separator_style).into()
-                    }
+                    Separator::Text(label) => text(label)
+                        .size(text_size)
+                        .font(crate::ui_font())
+                        .style(separator_style)
+                        .into(),
                     Separator::Icon(icon) => icon
                         .sized(crate::icon_size(text_size))
                         .style(separator_style)

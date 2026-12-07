@@ -960,6 +960,7 @@ impl Desktop {
         }
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        self.settings.preferences.typography.apply_ui();
         let base = self.workspace_view(id);
         if let Some(dialog) = self
             .settings

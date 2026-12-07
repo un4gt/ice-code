@@ -11,7 +11,7 @@ use shadcn_iced::{
 use time::OffsetDateTime;
 
 use super::{DraftRow, Message as SidebarMessage, View, dialog, short, snooze};
-use crate::app::i18n;
+use crate::app::{i18n, style};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum Origin {
@@ -172,7 +172,7 @@ pub(super) fn actions<'a>(
         }))
     };
     let mut actions = menu()
-        .width(272.0)
+        .width(style::scaled(272.0).min(360.0))
         .item(
             item(title)
                 .icon(lucide::SQUARE_PEN)
@@ -215,7 +215,7 @@ pub(super) fn actions<'a>(
     {
         actions = actions.item(item(wt.menu_snooze).icon(lucide::CLOCK));
     } else {
-        let mut choices = menu().min_width(164.0);
+        let mut choices = menu().min_width(style::scaled(164.0));
         for (label, at) in snooze::presets(now) {
             choices = choices.item(item(label).on_select(mutate(ThreadMutation::Snooze(at))));
         }

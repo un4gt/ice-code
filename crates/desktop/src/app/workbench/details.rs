@@ -8,7 +8,7 @@ use ice_code_server::local::Session;
 use ice_ui::tooltip;
 use iced::{
     Center, Element, Fill, Task, clipboard,
-    widget::{Space, column, container, mouse_area, row, text},
+    widget::{Space, column, container, mouse_area, row},
 };
 use shadcn_iced::{card, icon::lucide, primitive::Side, separator::separator};
 
@@ -22,9 +22,10 @@ mod editors;
 mod repository;
 
 pub(super) fn width(conversation_width: f32) -> f32 {
+    let scale = style::ui_scale().clamp(1.0, 1.35);
     (conversation_width * 0.22)
-        .min(style::TEXT_SIZE as f32 * 25.0)
-        .max(208.0)
+        .min(style::TEXT_SIZE as f32 * 25.0 * scale)
+        .max(208.0 * scale)
 }
 
 #[derive(Clone, Debug)]
@@ -181,8 +182,8 @@ impl Details {
             Some(Message::OpenFolder),
         );
         let location = container(
-            text(path.to_string_lossy().into_owned())
-                .size(12)
+            style::ui_text(path.to_string_lossy().into_owned())
+                .size(style::scaled(12.0))
                 .wrapping(iced::widget::text::Wrapping::Glyph),
         )
         .max_width(width - 16.0)
@@ -236,8 +237,8 @@ impl Details {
 
 fn label<'a, M: 'a>(value: &str, chars: usize) -> Element<'a, M> {
     container(
-        text(super::sidebar::short(value, chars))
-            .size(style::TEXT_SIZE)
+        style::ui_text(super::sidebar::short(value, chars))
+            .size(style::text_size())
             .wrapping(iced::widget::text::Wrapping::None),
     )
     .width(Fill)
@@ -259,11 +260,13 @@ fn placeholder<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     row![
         icon.sized(15).color(cs.muted),
-        text(title).size(style::TEXT_SIZE).color(cs.muted)
+        style::ui_text(title)
+            .size(style::text_size())
+            .color(cs.muted)
     ]
     .align_y(Center)
     .spacing(8)
-    .height(style::TEXT_SIZE as f32 * 2.4)
+    .height(style::text_size() * 2.4)
     .padding([0, 8])
     .width(Fill)
     .into()
@@ -271,8 +274,8 @@ fn placeholder<'a, M: Clone + 'a>(
 
 fn error_text<'a, M: 'a>(error: &str, cs: Colors) -> Element<'a, M> {
     container(
-        text(super::sidebar::short(error, 240))
-            .size(12)
+        style::ui_text(super::sidebar::short(error, 240))
+            .size(style::scaled(12.0))
             .color(cs.danger)
             .wrapping(iced::widget::text::Wrapping::Glyph),
     )

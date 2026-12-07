@@ -457,9 +457,11 @@ impl Panel {
         let directory = scrolling::vertical(tree, |scroll| scroll.height(Fill).width(Fill));
         column![
             row![Space::new().width(Fill), refresh].padding([2, 8]),
-            self.editor_error
-                .as_ref()
-                .map(|error| text(error).size(12).color(colors.danger)),
+            self.editor_error.as_ref().map(|error| {
+                style::ui_text(error)
+                    .size(style::scaled(12.0))
+                    .color(colors.danger)
+            }),
             container(directory)
                 .padding([0, 8])
                 .width(Fill)
@@ -487,12 +489,19 @@ impl Panel {
             Some(Load::Done(Ok(entries))) if !entries.is_empty() => entries,
             list => {
                 let label = match list {
-                    Some(Load::Done(Err(error))) => text(error).color(colors.danger),
-                    Some(Load::Done(Ok(_))) => text(pt.empty_directory).color(colors.muted),
-                    _ => text(pt.loading_files).color(colors.muted),
+                    Some(Load::Done(Err(error))) => style::ui_text(error).color(colors.danger),
+                    Some(Load::Done(Ok(_))) => {
+                        style::ui_text(pt.empty_directory).color(colors.muted)
+                    }
+                    _ => style::ui_text(pt.loading_files).color(colors.muted),
                 };
-                return tree
-                    .push(row![Space::new().width(indent(depth)), label.size(12)].padding([4, 6]));
+                return tree.push(
+                    row![
+                        Space::new().width(indent(depth)),
+                        label.size(style::scaled(12.0))
+                    ]
+                    .padding([4, 6]),
+                );
             }
         };
         for entry in entries {
@@ -516,7 +525,10 @@ impl Panel {
             let button = style::control_with(
                 row![
                     icon.sized(14).color(colors.muted),
-                    text(name).size(13).color(colors.text).width(Fill)
+                    style::ui_text(name)
+                        .size(style::scaled(13.0))
+                        .color(colors.text)
+                        .width(Fill)
                 ]
                 .align_y(Center)
                 .spacing(7),
@@ -573,8 +585,14 @@ impl Panel {
         let can_copy =
             matches!(&selection.preview, Load::Done(Ok(preview)) if preview.file.text.is_some());
         let body: Element<'_, Message> = match &selection.preview {
-            Load::Pending(_) => text(pt.loading_preview).size(13).color(colors.muted).into(),
-            Load::Done(Err(error)) => text(error).size(13).color(colors.danger).into(),
+            Load::Pending(_) => style::ui_text(pt.loading_preview)
+                .size(style::scaled(13.0))
+                .color(colors.muted)
+                .into(),
+            Load::Done(Err(error)) => style::ui_text(error)
+                .size(style::scaled(13.0))
+                .color(colors.danger)
+                .into(),
             Load::Done(Ok(preview)) => preview_content(
                 preview,
                 selection.editor.as_ref(),
@@ -584,7 +602,10 @@ impl Panel {
         };
         column![
             row![
-                text(path).size(13).color(colors.text).width(Fill),
+                style::ui_text(path)
+                    .size(style::scaled(13.0))
+                    .color(colors.text)
+                    .width(Fill),
                 can_copy.then(|| style::icon_button(
                     lucide::COPY,
                     pt.copy_preview_text,
@@ -634,10 +655,10 @@ impl Panel {
             trigger,
             scrolling::vertical(options, |scroll| {
                 scroll
-                    .height((editors.len() as f32 * 28.0).min(196.0))
+                    .height((editors.len() as f32 * style::scaled(28.0)).min(style::scaled(196.0)))
                     .width(Fill)
             }),
-            204.0,
+            style::scaled(204.0).min(280.0),
         )
         .align(Align::End)
         .close_on_select(true)
@@ -663,13 +684,16 @@ fn preview_content<'a>(
     let locale = i18n::current();
     let pt = locale.panels();
     let Some(content) = preview.displayed_text() else {
-        return text(locale.binary_file_bytes(preview.file.byte_len))
-            .size(12)
+        return style::ui_text(locale.binary_file_bytes(preview.file.byte_len))
+            .size(style::scaled(12.0))
             .color(colors.muted)
             .into();
     };
     if content.is_empty() {
-        return text(pt.empty_file).size(12).color(colors.muted).into();
+        return style::ui_text(pt.empty_file)
+            .size(style::scaled(12.0))
+            .color(colors.muted)
+            .into();
     }
     let notice = match (preview.file.truncated, preview.shortened) {
         (true, shortened) => Some(locale.file_preview_truncated(preview.file.byte_len, shortened)),
@@ -682,7 +706,7 @@ fn preview_content<'a>(
             let dark = background.r * 0.2126 + background.g * 0.7152 + background.b * 0.0722 < 0.5;
             text_editor(editor)
                 .font(Font::MONOSPACE)
-                .size(12)
+                .size(style::scaled(12.0))
                 .padding([4, 2])
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .height(Fill)
@@ -704,7 +728,7 @@ fn preview_content<'a>(
         } else {
             let text = text(content)
                 .font(Font::MONOSPACE)
-                .size(12)
+                .size(style::scaled(12.0))
                 .wrapping(text::Wrapping::None)
                 .color(colors.text);
             scrollable(container(text).padding([4, 2]))
@@ -718,7 +742,11 @@ fn preview_content<'a>(
                 .into()
         };
     column![
-        notice.map(|notice| text(notice).size(12).color(colors.muted)),
+        notice.map(|notice| {
+            style::ui_text(notice)
+                .size(style::scaled(12.0))
+                .color(colors.muted)
+        }),
         code
     ]
     .height(Fill)

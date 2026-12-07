@@ -1,11 +1,11 @@
 use ice_ui::input::input;
 use iced::{
     Border, Color, Element, Fill, Length, Task, border,
-    widget::{Id, column, container, operation, row, scrollable::AbsoluteOffset, svg, text},
+    widget::{Id, column, container, operation, row, scrollable::AbsoluteOffset, svg},
 };
 use shadcn_iced::{button::Size as ButtonSize, icon::lucide, kbd::kbd};
 
-use super::{Message, Page, TEXT_SM, TEXT_XS, rem};
+use super::{Message, Page, rem, scaled, text_sm, text_xs, ui_text};
 use crate::app::{
     i18n::{self, Locale},
     scrolling,
@@ -15,6 +15,10 @@ use crate::app::{
 pub(super) const CONTENT: Id = Id::new("settings-content");
 pub(in crate::app) const SEARCH: Id = Id::new("settings-search");
 pub(super) const SIDEBAR_WIDTH: f32 = rem(16.5);
+
+pub(super) fn sidebar_width() -> f32 {
+    SIDEBAR_WIDTH * style::ui_scale().clamp(1.0, 1.35)
+}
 
 #[cfg(test)]
 mod tests;
@@ -153,6 +157,16 @@ const ROWS: &[(Page, &[Row])] = &[
             ),
             row_entry("Thread details", |l| l.settings().thread_details_title),
             row_entry("Chat width", |l| l.settings().chat_width_title),
+            row_with_keywords(
+                "Interface font",
+                |l| l.settings().ui_font_title,
+                "ui interface font sidebar panel settings 界面 字体 侧边栏 面板 设置",
+            ),
+            row_with_keywords(
+                "Interface font size",
+                |l| l.settings().ui_font_size_title,
+                "ui interface font size sidebar panel settings 界面 字号 大小 侧边栏 面板 设置",
+            ),
             row_entry("Chat font", |l| l.settings().chat_font_title),
             row_entry("Chat font size", |l| l.settings().chat_font_size_title),
             row_entry("Input font", |l| l.settings().input_font_title),
@@ -320,7 +334,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         lucide::SEARCH.sized(rem(1.0)).color(cs.muted),
         input(common.search, query)
             .id(SEARCH)
-            .text_size(TEXT_SM)
+            .text_size(text_sm())
             .chromeless(true)
             .padding([4, 0])
             .on_input(Message::Search)
@@ -340,7 +354,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
     .align_y(iced::Center)
     .spacing(8);
     let search_box = container(search_box)
-        .height(rem(2.25))
+        .height(rem(2.25).max(scaled(rem(2.25))))
         .align_y(iced::Center)
         .padding([0, 8]);
     let body = if query.trim().is_empty() {
@@ -348,8 +362,12 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
             let mut group = column![].spacing(rem(0.25));
             if let Some(heading) = heading {
                 group = group.push(
-                    container(text(heading.label(locale)).size(TEXT_XS).color(cs.muted))
-                        .padding([0.0, rem(0.5)]),
+                    container(
+                        ui_text(heading.label(locale))
+                            .size(text_xs())
+                            .color(cs.muted),
+                    )
+                    .padding([0.0, rem(0.5)]),
                 );
             }
             for target in *pages {
@@ -360,7 +378,10 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
                     style::control_with(
                         row![
                             icon(*target, ink),
-                            text(target.name()).size(TEXT_SM).color(ink).width(Fill),
+                            ui_text(target.name())
+                                .size(text_sm())
+                                .color(ink)
+                                .width(Fill),
                         ]
                         .spacing(rem(0.5))
                         .align_y(iced::Center),
@@ -383,15 +404,20 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         let mut results = search(query).peekable();
         if results.peek().is_none() {
             column![
-                container(text(t.no_matching_settings).size(TEXT_SM).color(cs.muted)).padding(8)
+                container(
+                    ui_text(t.no_matching_settings)
+                        .size(text_sm())
+                        .color(cs.muted)
+                )
+                .padding(8)
             ]
         } else {
             column(results.map(|result| {
                 let page_name = result.page.name();
                 let label = column![
-                    text(result.title).size(TEXT_SM),
+                    ui_text(result.title).size(text_sm()),
                     (result.title != page_name)
-                        .then(|| text(page_name).size(TEXT_XS).color(cs.muted)),
+                        .then(|| ui_text(page_name).size(text_xs()).color(cs.muted)),
                 ]
                 .width(Fill);
                 style::control_with(
@@ -420,7 +446,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
         .padding(rem(0.5))
         .spacing(7),
     )
-    .width(SIDEBAR_WIDTH - 1.0)
+    .width(sidebar_width() - 1.0)
     .height(Fill)
     .clip(true)
     .style(move |_| container::Style {

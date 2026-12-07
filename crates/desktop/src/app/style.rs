@@ -21,10 +21,24 @@ use shadcn_iced::{
 
 pub(super) mod ellipsized;
 
-pub(super) use ice_ui::rem;
-pub(super) const TEXT_SM: f32 = ice_ui::DEFAULT_TEXT_SIZE;
+pub(super) use ice_ui::{
+    rem, scaled, ui_font, ui_font_medium, ui_font_semibold, ui_scale, ui_text,
+};
 
+pub(super) const TEXT_SM: f32 = ice_ui::DEFAULT_TEXT_SIZE;
 pub(super) const TEXT_SIZE: u32 = 10;
+
+pub(super) fn text_size() -> f32 {
+    scaled(TEXT_SIZE as f32)
+}
+
+pub(super) fn text_sm() -> f32 {
+    scaled(TEXT_SM)
+}
+
+pub(super) fn text_xs() -> f32 {
+    scaled(rem(0.75))
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) enum Appearance {

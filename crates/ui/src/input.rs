@@ -8,6 +8,6 @@ pub use shadcn_iced::input::{Input, style};
 /// Creates a compact desktop [`Input`] with fixed desktop font sizing.
 pub fn input<'a, Message: Clone + 'a>(placeholder: &str, value: &str) -> Input<'a, Message> {
     shadcn_iced::input::input(placeholder, value)
-        .text_size(crate::DEFAULT_TEXT_SIZE)
+        .text_size(crate::ui_text_size())
         .padding([5, 10])
 }

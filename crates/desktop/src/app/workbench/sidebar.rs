@@ -151,9 +151,10 @@ impl Sidebar {
         if self.collapsed {
             46.0
         } else {
+            let scale = style::ui_scale().clamp(1.0, 1.35);
             (window_width * 0.16)
-                .min(style::TEXT_SIZE as f32 * 22.0)
-                .max(200.0)
+                .min(style::TEXT_SIZE as f32 * 22.0 * scale)
+                .max(200.0 * scale)
         }
     }
 
@@ -291,12 +292,12 @@ impl Sidebar {
         let anchor = style::control_with(
             row![
                 container(
-                    text(if regenerating {
+                    style::ui_text(if regenerating {
                         i18n::workbench().regenerating.to_owned()
                     } else {
                         short(&thread.title, max_chars)
                     })
-                    .size(style::TEXT_SIZE)
+                    .size(style::text_size())
                     .wrapping(text::Wrapping::None)
                 )
                 .max_width(if max_chars <= 10 {
@@ -492,7 +493,7 @@ impl Sidebar {
                 .on_input(Message::Search)
                 .chromeless(true)
                 .padding([6, 4])
-                .text_size(style::TEXT_SIZE);
+                .text_size(style::text_size());
             let projects = style::icon_button(
                 lucide::FOLDER,
                 if self.projects {

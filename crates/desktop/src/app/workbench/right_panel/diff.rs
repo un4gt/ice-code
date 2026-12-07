@@ -376,7 +376,10 @@ impl Panel {
                             .id(self.list_scroll.id.clone())
                             .on_scroll(|view| Message::Scrolled(false, view.absolute_offset()))
                             .width(Fill)
-                            .height((list.files().len() as f32 * 32.0).min(192.0))
+                            .height(
+                                (list.files().len() as f32 * style::scaled(32.0))
+                                    .min(style::scaled(192.0)),
+                            )
                     }));
                     if let Some(file) = self.selected.and_then(|index| list.files().get(index)) {
                         body = body.push(self.patch_view(file, colors, layout));
@@ -402,9 +405,9 @@ impl Panel {
         };
         let mut header = row![
             container(
-                text(file_name(file))
-                    .size(12)
-                    .font(shadcn_iced::font::semibold())
+                style::ui_text(file_name(file))
+                    .size(style::scaled(12.0))
+                    .font(style::ui_font_semibold())
                     .color(colors.text)
                     .wrapping(text::Wrapping::None)
             )
@@ -416,15 +419,23 @@ impl Panel {
         if let Some(data) = data {
             if let PatchKind::Text { added, removed } = data.kind {
                 header = header
-                    .push(text(format!("+{added}")).size(11).color(colors.success))
-                    .push(text(format!("−{removed}")).size(11).color(colors.danger));
+                    .push(
+                        style::ui_text(format!("+{added}"))
+                            .size(style::scaled(11.0))
+                            .color(colors.success),
+                    )
+                    .push(
+                        style::ui_text(format!("−{removed}"))
+                            .size(style::scaled(11.0))
+                            .color(colors.danger),
+                    );
             }
             if data.project_path.is_some() {
                 header = header.push(
                     container(
                         style::control(pt.open_file, ButtonStyle::Quiet)
                             .size(Size::Sm)
-                            .text_size(12.0)
+                            .text_size(style::scaled(12.0))
                             .on_press(Message::OpenFile),
                     )
                     .id("diff-open-file"),
@@ -438,7 +449,7 @@ impl Panel {
                 body = body.push(error_notice(error, colors)).push(
                     style::control(pt.retry_patch, ButtonStyle::Quiet)
                         .size(Size::Sm)
-                        .text_size(12.0)
+                        .text_size(style::scaled(12.0))
                         .on_press(Message::RetryPatch),
                 );
             }
@@ -506,7 +517,7 @@ fn scope_button(scope: Scope, label: &'static str, active: Scope) -> Element<'st
     };
     style::control(label, style)
         .size(Size::Sm)
-        .text_size(12.0)
+        .text_size(style::scaled(12.0))
         .on_press(Message::SetScope(scope))
         .into()
 }
@@ -528,16 +539,22 @@ fn file_row(
         FileStatus::Unreadable | FileStatus::Conflicted => ("!", colors.danger),
     };
     let name = container(
-        text(file_name(file))
-            .size(12)
+        style::ui_text(file_name(file))
+            .size(style::scaled(12.0))
             .color(colors.text)
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
     .clip(true);
-    let content = row![text(label).size(12).color(tone).width(13), name]
-        .align_y(Center)
-        .spacing(6);
+    let content = row![
+        style::ui_text(label)
+            .size(style::scaled(12.0))
+            .color(tone)
+            .width(style::scaled(13.0)),
+        name
+    ]
+    .align_y(Center)
+    .spacing(6);
     let style = if active {
         ButtonStyle::Selected
     } else {
@@ -571,12 +588,15 @@ fn file_name(file: &FileChange) -> String {
 }
 
 fn notice<'a>(label: impl text::IntoFragment<'a>, colors: Colors) -> Element<'a, Message> {
-    text(label).size(12).color(colors.muted).into()
+    style::ui_text(label)
+        .size(style::scaled(12.0))
+        .color(colors.muted)
+        .into()
 }
 
 fn error_notice(error: &str, colors: Colors) -> Element<'_, Message> {
-    text(error)
-        .size(12)
+    style::ui_text(error)
+        .size(style::scaled(12.0))
         .color(colors.danger)
         .wrapping(text::Wrapping::Glyph)
         .into()

@@ -7,5 +7,5 @@ pub(in crate::app) fn label<Message: 'static>(
     color: Color,
     width: Length,
 ) -> Element<'static, Message> {
-    ice_ui::ellipsized::sized_label(value, Some(color), width, style::TEXT_SIZE as f32)
+    ice_ui::ellipsized::sized_label(value, Some(color), width, style::text_size())
 }

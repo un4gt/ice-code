@@ -152,15 +152,19 @@ impl Agents {
         let mut body = column![].spacing(9).align_x(Center);
         if let Some(error) = &self.error {
             body = body
-                .push(text(error.clone()).size(14).color(cs.danger))
+                .push(
+                    style::ui_text(error.clone())
+                        .size(style::scaled(14.0))
+                        .color(cs.danger),
+                )
                 .push(
                     style::control(i18n::common().retry, ButtonStyle::Quiet)
                         .on_press(Message::Open(self.path.clone())),
                 );
         } else {
             body = body.push(
-                text(i18n::panels().subagent_loading)
-                    .size(14)
+                style::ui_text(i18n::panels().subagent_loading)
+                    .size(style::scaled(14.0))
                     .color(cs.muted),
             );
         }
@@ -199,9 +203,13 @@ impl Agents {
         let title = label(selected, if compact { 7 } else { 28 });
         let trigger = style::control_with(
             row![
-                container(text(title).size(14).wrapping(text::Wrapping::None))
-                    .max_width(if compact { 56.0 } else { 210.0 })
-                    .clip(true),
+                container(
+                    style::ui_text(title)
+                        .size(style::scaled(14.0))
+                        .wrapping(text::Wrapping::None)
+                )
+                .max_width(if compact { 56.0 } else { 210.0 })
+                .clip(true),
                 lucide::CHEVRON_DOWN.sized(12).color(cs.muted)
             ]
             .align_y(Center)
@@ -213,7 +221,7 @@ impl Agents {
         .on_press(Message::Toggle);
         let element: Element<'_, Message> = if self.open {
             let pt = i18n::panels();
-            let mut list = menu().width(266.0).item(
+            let mut list = menu().width(style::scaled(266.0).min(350.0)).item(
                 item(i18n::workbench().back_to_thread)
                     .icon(lucide::CORNER_UP_LEFT)
                     .on_select(Message::Open(Vec::new())),

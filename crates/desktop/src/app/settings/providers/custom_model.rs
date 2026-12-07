@@ -7,12 +7,12 @@ use ice::{
 use ice_ui::{input::input, select::select, tooltip::tooltip};
 use iced::{
     Center, Element, Fill, Padding,
-    widget::{Space, column, container, row, text},
+    widget::{Space, column, container, row},
 };
 use serde_json::{Value, json};
 use shadcn_iced::{button::Size, icon::lucide, switch, tokens};
 
-use super::super::{TEXT_XS, rem};
+use super::super::{rem, scaled, text_xs, ui_text};
 use super::{Message as ProviderMessage, SettingsMessage, message};
 use crate::app::{
     i18n,
@@ -757,9 +757,11 @@ pub(super) fn view<'a>(
     let save_message = event(Message::Save(provider_id.to_owned()));
 
     let name_section = column![
-        text(t.display_name_title).size(TEXT_XS).color(cs.muted),
+        ui_text(t.display_name_title)
+            .size(text_xs())
+            .color(cs.muted),
         input(&draft.slug, &draft.name)
-            .text_size(TEXT_XS)
+            .text_size(text_xs())
             .width(rem(18.0))
             .padding([5, 8])
             .on_input_maybe(can_edit.then_some(|value| event(Message::SetName(value))))
@@ -768,8 +770,8 @@ pub(super) fn view<'a>(
     .spacing(4);
 
     let options_header = row![
-        text(t.custom_model_options_heading)
-            .size(TEXT_XS)
+        ui_text(t.custom_model_options_heading)
+            .size(text_xs())
             .color(cs.muted),
         Space::new().width(Fill),
         (!copy_candidates.is_empty()).then(|| {
@@ -788,8 +790,8 @@ pub(super) fn view<'a>(
     let mut options_body = column![options_header].spacing(6);
     if draft.descriptors.is_empty() {
         options_body = options_body.push(
-            text(t.custom_model_no_options)
-                .size(TEXT_XS)
+            ui_text(t.custom_model_no_options)
+                .size(text_xs())
                 .color(cs.muted.scale_alpha(0.75)),
         );
     }
@@ -831,7 +833,7 @@ pub(super) fn view<'a>(
 
     let mut card = column![name_section, options_body].spacing(10);
     if let Some(error) = &draft.error {
-        card = card.push(text(error).size(TEXT_XS).color(cs.danger));
+        card = card.push(ui_text(error).size(text_xs()).color(cs.danger));
     }
     card = card.push(
         row![
@@ -904,8 +906,8 @@ fn render_descriptor<'a>(
 
     let mut top = row![
         container(
-            text(locale.custom_model_option_number(index + 1))
-                .size(rem(0.6875))
+            ui_text(locale.custom_model_option_number(index + 1))
+                .size(scaled(rem(0.6875)))
                 .color(cs.muted)
         )
         .width(rem(3.5)),
@@ -934,7 +936,7 @@ fn render_descriptor<'a>(
     if is_custom_id {
         top = top.push(
             input(t.custom_model_option_id_placeholder, &descriptor.id)
-                .text_size(TEXT_XS)
+                .text_size(text_xs())
                 .padding([4, 8])
                 .width(rem(8.0))
                 .on_input_maybe(
@@ -947,7 +949,7 @@ fn render_descriptor<'a>(
     top = top
         .push(
             input(t.custom_model_label_placeholder, &descriptor.label)
-                .text_size(TEXT_XS)
+                .text_size(text_xs())
                 .padding([4, 8])
                 .width(Fill)
                 .on_input_maybe(
@@ -981,7 +983,7 @@ fn render_descriptor<'a>(
             choices_col = choices_col.push(
                 row![
                     input(t.custom_model_choice_value_placeholder, &choice.id)
-                        .text_size(TEXT_XS)
+                        .text_size(text_xs())
                         .padding([4, 8])
                         .width(rem(7.0))
                         .on_input_maybe(can_edit.then_some(move |value| {
@@ -989,7 +991,7 @@ fn render_descriptor<'a>(
                         }))
                         .on_submit(save_message.clone()),
                     input(t.custom_model_label_placeholder, &choice.label)
-                        .text_size(TEXT_XS)
+                        .text_size(text_xs())
                         .padding([4, 8])
                         .width(Fill)
                         .on_input_maybe(can_edit.then_some(move |value| {
@@ -1002,7 +1004,9 @@ fn render_descriptor<'a>(
                         .on_toggle(move |checked| {
                             event(Message::SetChoiceDefault(index, choice_index, checked))
                         }),
-                    text(common.default_label).size(rem(0.6875)).color(cs.muted),
+                    ui_text(common.default_label)
+                        .size(scaled(rem(0.6875)))
+                        .color(cs.muted),
                     tooltip(
                         style::icon_control(
                             lucide::X,

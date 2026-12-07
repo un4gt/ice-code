@@ -31,7 +31,9 @@ pub(super) fn view<'a>(
             setting(
                 t.open_links_in_title,
                 t.open_links_in_desc,
-                text(t.default_browser).size(13).color(cs.muted),
+                style::ui_text(t.default_browser)
+                    .size(style::scaled(13.0))
+                    .color(cs.muted),
             ),
         ),
         Page::Worktrees => worktrees(backend),
@@ -44,7 +46,7 @@ pub(super) fn view<'a>(
             "T3 Code",
             container(
                 text(include_str!("../../../../../LICENSE.t3code"))
-                    .size(12)
+                    .size(style::scaled(12.0))
                     .font(iced::Font::MONOSPACE),
             )
             .padding(12),
@@ -66,9 +68,13 @@ pub(super) fn placeholder(page: Page, cs: Colors) -> Element<'static, Message> {
 }
 
 fn note(text_value: &str, cs: Colors) -> Element<'_, Message> {
-    container(text(text_value).size(13).color(cs.muted))
-        .padding([12, 10])
-        .into()
+    container(
+        style::ui_text(text_value)
+            .size(style::scaled(13.0))
+            .color(cs.muted),
+    )
+    .padding([12, 10])
+    .into()
 }
 
 fn diffs(settings: &Settings) -> Element<'_, Message> {
@@ -169,11 +175,12 @@ pub(super) fn source_control<'a>(
                     let changed = draft.text().trim() != writing.custom_instructions;
                     container(
                         column![
-                            text(t.custom_instructions_title).size(13),
+                            style::ui_text(t.custom_instructions_title).size(style::scaled(13.0)),
                             shadcn_iced::primitive::composition(
                                 text_editor(draft)
                                     .height(92)
-                                    .size(13)
+                                    .size(style::scaled(13.0))
+                                    .font(style::ui_font())
                                     .placeholder(t.custom_instructions_placeholder)
                                     .on_action(Message::Writing)
                             ),
@@ -281,13 +288,17 @@ fn environments<'a>(
             setting(
                 t.local_environment,
                 format!("{} · {}", session.environment().name, std::env::consts::OS),
-                text(t.connected).color(cs.success).size(13),
+                style::ui_text(t.connected)
+                    .color(cs.success)
+                    .size(style::scaled(13.0)),
             ),
             separator(),
             setting(
                 t.version_title,
                 t.local_env_version_desc,
-                text(env!("CARGO_PKG_VERSION")).size(13).color(cs.muted),
+                style::ui_text(env!("CARGO_PKG_VERSION"))
+                    .size(style::scaled(13.0))
+                    .color(cs.muted),
             ),
         ],
         None => column![note(t.waiting_local_env, cs)],
@@ -388,7 +399,9 @@ fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
                 "Version",
                 t.version_title,
                 t.ice_code_desktop,
-                text(updater::VERSION).size(13).color(cs.muted),
+                style::ui_text(updater::VERSION)
+                    .size(style::scaled(13.0))
+                    .color(cs.muted),
             ),
         ),
         group(

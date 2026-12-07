@@ -7,7 +7,7 @@ use ice::orchestration::{
 use ice_ui::{input::input, select::select};
 use iced::{
     Center, Element, Fill,
-    widget::{column, container, row, text, text_editor},
+    widget::{column, container, row, text_editor},
 };
 use shadcn_iced::{
     button::Size as ButtonSize, dialog::dialog, icon::lucide, primitive::composition,
@@ -328,9 +328,12 @@ impl State {
                 .wide(),
                 iced::widget::Space::new().width(Fill),
                 style::control_with(
-                    row![lucide::PLUS.sized(14), text(t.new_task).size(13)]
-                        .spacing(5)
-                        .align_y(Center),
+                    row![
+                        lucide::PLUS.sized(14),
+                        style::ui_text(t.new_task).size(style::scaled(13.0))
+                    ]
+                    .spacing(5)
+                    .align_y(Center),
                     ButtonStyle::Quiet,
                 )
                 .size(ButtonSize::Sm)
@@ -355,8 +358,14 @@ impl State {
             .collect();
         tasks.sort_by_key(|task| (&task.title, task.id));
         if tasks.is_empty() {
-            body = body
-                .push(container(text(t.no_scheduled_tasks).size(13).color(cs.muted)).padding(12));
+            body = body.push(
+                container(
+                    style::ui_text(t.no_scheduled_tasks)
+                        .size(style::scaled(13.0))
+                        .color(cs.muted),
+                )
+                .padding(12),
+            );
         }
         for task in tasks {
             let project = backend
@@ -404,12 +413,23 @@ impl State {
                 .push(setting(&task.title, detail, controls));
             if let Some(at) = &task.next_run_at {
                 body = body.push(
-                    container(text(locale.next_run_at(at)).size(12).color(cs.muted))
-                        .padding([2, 10]),
+                    container(
+                        style::ui_text(locale.next_run_at(at))
+                            .size(style::scaled(12.0))
+                            .color(cs.muted),
+                    )
+                    .padding([2, 10]),
                 );
             }
             if let Some(error) = &task.last_run_error {
-                body = body.push(container(text(error).size(12).color(cs.danger)).padding([2, 10]));
+                body = body.push(
+                    container(
+                        style::ui_text(error)
+                            .size(style::scaled(12.0))
+                            .color(cs.danger),
+                    )
+                    .padding([2, 10]),
+                );
             }
             if let Some(thread) = task
                 .last_thread
@@ -583,7 +603,7 @@ impl Draft {
             setting(
                 t.runs_on_title,
                 t.runs_on_desc,
-                text(
+                style::ui_text(
                     backend
                         .session
                         .as_ref()
@@ -592,14 +612,14 @@ impl Draft {
                             .name
                             .as_str())
                 )
-                .size(13)
+                .size(style::scaled(13.0))
                 .color(cs.muted),
             ),
-            text(t.project_name_label).size(13),
+            style::ui_text(t.project_name_label).size(style::scaled(13.0)),
             input(t.project_name_label, &self.title)
                 .on_input(|value| message(Message::Title(value)))
                 .width(Fill),
-            text(t.project_label).size(13),
+            style::ui_text(t.project_label).size(style::scaled(13.0)),
             select(project, |choice: Choice| choice.id.map_or_else(
                 || message(Message::Close),
                 |id| message(Message::Project(id))
@@ -608,7 +628,7 @@ impl Draft {
             .options(projects)
             .disabled(self.id.is_some() || !enabled)
             .width(Fill),
-            text(t.destination_label).size(13),
+            style::ui_text(t.destination_label).size(style::scaled(13.0)),
             select(thread, |choice: Choice| message(Message::Thread(choice.id)))
                 .options(threads)
                 .disabled(!enabled)
@@ -620,15 +640,16 @@ impl Draft {
                     .disabled(!enabled)
                     .on_toggle(|value| message(Message::FreshSession(value))),
             )),
-            text(t.prompt_label).size(13),
+            style::ui_text(t.prompt_label).size(style::scaled(13.0)),
             composition(
                 text_editor(&self.prompt)
                     .placeholder(t.prompt_placeholder)
                     .height(92)
-                    .size(13)
+                    .size(style::scaled(13.0))
+                    .font(style::ui_font())
                     .on_action(|action| message(Message::Prompt(action)))
             ),
-            text(t.model_title).size(13),
+            style::ui_text(t.model_title).size(style::scaled(13.0)),
             select(model, |option: ModelOption| message(Message::Model(
                 option.selection
             )))
@@ -694,7 +715,10 @@ impl Draft {
             }
         }
         let schedule: Element<'_, SettingsMessage> = match self.trigger {
-            Trigger::Webhook => text(t.runs_on_webhook).color(cs.muted).size(13).into(),
+            Trigger::Webhook => style::ui_text(t.runs_on_webhook)
+                .color(cs.muted)
+                .size(style::scaled(13.0))
+                .into(),
             Trigger::Once => input("YYYY-MM-DD HH:MM", &self.value)
                 .on_input(|value| message(Message::ScheduleValue(value)))
                 .width(Fill)
@@ -703,7 +727,9 @@ impl Draft {
                 input("60", &self.value)
                     .on_input(|value| message(Message::ScheduleValue(value)))
                     .width(110),
-                text(t.minutes_unit).color(cs.muted).size(13),
+                style::ui_text(t.minutes_unit)
+                    .color(cs.muted)
+                    .size(style::scaled(13.0)),
             ]
             .spacing(8)
             .align_y(Center)
@@ -740,7 +766,7 @@ impl Draft {
                 .into()
             }
         };
-        body.push(text(t.schedule_label).size(13))
+        body.push(style::ui_text(t.schedule_label).size(style::scaled(13.0)))
             .push(
                 select(Some(self.trigger), |value| message(Message::Trigger(value)))
                     .options([Trigger::Fixed, Trigger::Once, Trigger::Interval])
