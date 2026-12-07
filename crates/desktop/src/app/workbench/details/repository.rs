@@ -1,7 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
 };
+
+const MAX_CACHED_REPOSITORIES: usize = 64;
 
 use ice::orchestration::Thread;
 use ice_code_server::local::{
@@ -9,15 +11,16 @@ use ice_code_server::local::{
 };
 use ice_ui::{
     dropdown_menu,
+    input::input,
     menu::{item, menu},
 };
 use iced::{
     Center, Element, Fill, Task,
-    widget::{column, container, row, text},
+    widget::{column, container, row},
 };
 use shadcn_iced::{
-    button::Size, checkbox::checkbox, dialog::dialog, icon::lucide, input::input,
-    popover::popover_with_width, primitive::Align,
+    button::Size, checkbox::checkbox, dialog::dialog, icon::lucide, popover::popover_with_width,
+    primitive::Align,
 };
 
 use super::{control, error_text, label, placeholder};
@@ -30,6 +33,7 @@ use crate::app::{
 pub(in crate::app) enum Message {
     Read {
         request: u64,
+        path: PathBuf,
         snapshot: Result<Option<Repository>, String>,
     },
     Switch(Branch),
@@ -59,6 +63,8 @@ pub(super) struct Pane {
     thread: Option<String>,
     completed_at: Option<String>,
     snapshot: Option<Repository>,
+    cache: HashMap<PathBuf, Option<Repository>>,
+    cache_order: VecDeque<PathBuf>,
     request: u64,
     reading: bool,
     refresh_again: bool,
@@ -86,17 +92,33 @@ impl Pane {
         let thread_id = thread.map(|t| t.id.as_str());
         let switched = self.thread.as_deref() != thread_id;
         self.thread = thread_id.map(str::to_owned);
-        if self.path.as_deref() != path || switched {
+        if self.path.as_deref() != path {
             self.path = path.map(ToOwned::to_owned);
             self.completed_at = completed.map(ToOwned::to_owned);
             self.request += 1;
             self.reading = false;
             self.refresh_again = false;
-            self.snapshot = None;
+            self.snapshot = path
+                .and_then(|path| self.cache.get(path))
+                .cloned()
+                .flatten();
             self.commit = None;
             self.read_error = None;
             self.action_error = None;
             return self.refresh();
+        }
+        if switched {
+            self.completed_at = completed.map(ToOwned::to_owned);
+            self.commit = None;
+            self.action_error = None;
+            if let Some(path) = path
+                && !self.cache.contains_key(path)
+                && !self.reading
+                && self.read_error.is_none()
+            {
+                return self.refresh();
+            }
+            return Task::none();
         }
         if self.completed_at.as_deref() != completed {
             self.completed_at = completed.map(ToOwned::to_owned);
@@ -105,6 +127,25 @@ impl Pane {
             }
         }
         Task::none()
+    }
+
+    fn remember(&mut self, path: &Path, snapshot: Option<Repository>) {
+        if self.cache.contains_key(path) {
+            self.cache_order.retain(|entry| entry.as_path() != path);
+        } else if self.cache.len() >= MAX_CACHED_REPOSITORIES
+            && let Some(oldest) = self.cache_order.pop_front()
+        {
+            self.cache.remove(&oldest);
+        }
+        let key = path.to_path_buf();
+        self.cache.insert(key.clone(), snapshot);
+        self.cache_order.push_back(key);
+    }
+
+    fn forget(&mut self, path: &Path) {
+        if self.cache.remove(path).is_some() {
+            self.cache_order.retain(|entry| entry.as_path() != path);
+        }
     }
 
     fn busy(&self) -> bool {
@@ -127,9 +168,14 @@ impl Pane {
         self.reading = true;
         self.request += 1;
         let request = self.request;
+        let read_path = path.clone();
         Task::perform(
-            backend::blocking(move || WorkspaceFiles(path).repository()),
-            move |snapshot| Message::Read { request, snapshot },
+            backend::blocking(move || WorkspaceFiles(read_path).repository()),
+            move |snapshot| Message::Read {
+                request,
+                path,
+                snapshot,
+            },
         )
     }
 
@@ -139,20 +185,30 @@ impl Pane {
         session: Option<&ice_code_server::local::Session>,
     ) -> Task<Message> {
         match message {
-            Message::Read { request, snapshot } if request == self.request => {
-                self.reading = false;
-                match snapshot {
-                    Ok(snapshot) => {
-                        self.snapshot = snapshot;
-                        self.read_error = None;
-                    }
-                    Err(error) => self.read_error = Some(error),
+            Message::Read {
+                request,
+                path,
+                snapshot,
+            } => {
+                if let Ok(repo) = &snapshot
+                    && !self.pending.contains(&path)
+                {
+                    self.remember(&path, repo.clone());
                 }
-                if std::mem::take(&mut self.refresh_again) {
-                    return self.refresh();
+                if request == self.request && self.path.as_ref() == Some(&path) {
+                    self.reading = false;
+                    match snapshot {
+                        Ok(snapshot) => {
+                            self.snapshot = snapshot;
+                            self.read_error = None;
+                        }
+                        Err(error) => self.read_error = Some(error),
+                    }
+                    if std::mem::take(&mut self.refresh_again) {
+                        return self.refresh();
+                    }
                 }
             }
-            Message::Read { .. } => {}
             Message::Switch(branch) => {
                 return self.apply(RepositoryAction::Switch(branch));
             }
@@ -167,6 +223,7 @@ impl Pane {
                     }
                     return self.refresh();
                 }
+                self.forget(&path);
             }
             Message::OpenDiff => {}
         }
@@ -479,4 +536,94 @@ fn counts<'a>(added: u64, removed: u64, cs: Colors) -> Element<'a, Message> {
     .align_y(Center)
     .spacing(6)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ice::orchestration::{ModelSelection, Workspace};
+
+    fn sample_repo(branch: &str) -> Repository {
+        Repository {
+            branch: Some(branch.into()),
+            branches: vec![Branch::Local(branch.into())],
+            staged: false,
+            dirty: false,
+            can_push: false,
+            comparison: Comparison::default(),
+        }
+    }
+
+    #[test]
+    fn switching_threads_in_same_path_keeps_snapshot_and_caches_per_path() -> std::io::Result<()> {
+        let mut workspace = Workspace::default();
+        let path_a = PathBuf::from("repo-a");
+        let path_b = PathBuf::from("repo-b");
+        workspace.add_project("p-a".into(), path_a.clone(), "Repo A".into(), None)?;
+        workspace.add_project("p-b".into(), path_b.clone(), "Repo B".into(), None)?;
+        let model = ModelSelection {
+            instance_id: "codex".into(),
+            model: "gpt-5".into(),
+        };
+        workspace.open_thread("t-a1".into(), "p-a".into(), "A1".into(), model.clone())?;
+        workspace.open_thread("t-a2".into(), "p-a".into(), "A2".into(), model.clone())?;
+        workspace.open_thread("t-b1".into(), "p-b".into(), "B1".into(), model)?;
+        let thread_a1 = workspace
+            .threads
+            .get("t-a1")
+            .ok_or_else(|| std::io::Error::other("missing t-a1"))?;
+        let thread_a2 = workspace
+            .threads
+            .get("t-a2")
+            .ok_or_else(|| std::io::Error::other("missing t-a2"))?;
+        let thread_b1 = workspace
+            .threads
+            .get("t-b1")
+            .ok_or_else(|| std::io::Error::other("missing t-b1"))?;
+
+        let mut pane = Pane::default();
+
+        let _ = pane.sync(Some(&path_a), Some(thread_a1));
+        assert!(pane.reading);
+        assert!(pane.snapshot.is_none());
+        let req_a = pane.request;
+
+        let _ = pane.update(
+            Message::Read {
+                request: req_a,
+                path: path_a.clone(),
+                snapshot: Ok(Some(sample_repo("main"))),
+            },
+            None,
+        );
+        assert!(!pane.reading);
+        assert_eq!(pane.branch(), Some("main"));
+
+        // Switching to another thread in the same checkout keeps the snapshot without re-reading.
+        let _ = pane.sync(Some(&path_a), Some(thread_a2));
+        assert!(!pane.reading);
+        assert_eq!(pane.request, req_a);
+        assert_eq!(pane.branch(), Some("main"));
+
+        // Switching to an uncached checkout clears the visible snapshot and starts a read.
+        let _ = pane.sync(Some(&path_b), Some(thread_b1));
+        assert!(pane.reading);
+        assert!(pane.snapshot.is_none());
+        let req_b = pane.request;
+        let _ = pane.update(
+            Message::Read {
+                request: req_b,
+                path: path_b.clone(),
+                snapshot: Ok(Some(sample_repo("topic"))),
+            },
+            None,
+        );
+        assert_eq!(pane.branch(), Some("topic"));
+
+        // Switching back to repo-a immediately restores the cached snapshot while refreshing.
+        let _ = pane.sync(Some(&path_a), Some(thread_a1));
+        assert_eq!(pane.branch(), Some("main"));
+        assert!(pane.reading);
+        Ok(())
+    }
 }

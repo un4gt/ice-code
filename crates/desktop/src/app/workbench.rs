@@ -70,6 +70,7 @@ pub(super) enum Message {
     Transcript(transcript::Message),
     Agents(agents::Message),
     Details(details::Message),
+    CheckoutWatchReady,
     CheckoutChanged(PathBuf),
     RightPanel(right_panel::Message),
     Terminal(terminal::Message),
@@ -765,6 +766,7 @@ impl Workbench {
                         .map(Message::Agents)
                 }
             }
+            Message::CheckoutWatchReady => Task::none(),
             Message::CheckoutChanged(path) => {
                 if self.checkout_path(state) == Some(path.as_path()) {
                     let details = if self.details.visible(settings.preferences.show_details) {

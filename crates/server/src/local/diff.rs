@@ -15,7 +15,7 @@ const MAX_FILES: usize = 500;
 const MAX_RENAME_CANDIDATES: usize = 200;
 const MAX_RENAME_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_REVERSION_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 1024 * 1024;
 const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_PATCH_LINES: usize = 5_000;
@@ -156,9 +156,9 @@ struct Checkout {
 }
 
 #[derive(Debug)]
-struct Base {
-    label: String,
-    commit: Option<Oid>,
+pub(super) struct Base {
+    pub(super) label: String,
+    pub(super) commit: Option<Oid>,
 }
 
 impl Session {
@@ -230,7 +230,7 @@ impl Checkout {
 }
 
 impl Base {
-    fn select(repo: &Repository, head: Option<Oid>, scope: Scope) -> io::Result<Self> {
+    pub(super) fn select(repo: &Repository, head: Option<Oid>, scope: Scope) -> io::Result<Self> {
         let Some(head) = head else {
             return Ok(Self {
                 label: "Empty tree".into(),
@@ -279,7 +279,7 @@ impl Base {
         })
     }
 
-    fn tree<'repo>(&self, repo: &'repo Repository) -> io::Result<Option<Tree<'repo>>> {
+    pub(super) fn tree<'repo>(&self, repo: &'repo Repository) -> io::Result<Option<Tree<'repo>>> {
         self.commit
             .map(|id| repo.find_commit(id)?.tree())
             .transpose()
@@ -526,7 +526,10 @@ fn change_paths<'diff>(delta: &DiffDelta<'diff>) -> Option<ChangePaths<'diff>> {
     Some((status, old, new))
 }
 
-fn detect_renames_within_budget(repo: &Repository, diff: &mut Diff<'_>) -> io::Result<bool> {
+pub(super) fn detect_renames_within_budget(
+    repo: &Repository,
+    diff: &mut Diff<'_>,
+) -> io::Result<bool> {
     let source = diff
         .deltas()
         .any(|delta| matches!(delta.status(), Delta::Deleted | Delta::Typechange));
@@ -629,7 +632,7 @@ fn checkout_changed() -> io::Error {
     )
 }
 
-fn native_path(bytes: &[u8]) -> Option<&Path> {
+pub(super) fn native_path(bytes: &[u8]) -> Option<&Path> {
     #[cfg(unix)]
     let path = {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};

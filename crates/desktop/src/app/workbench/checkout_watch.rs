@@ -80,16 +80,20 @@ fn watch(root: &Path, signal: mpsc::Sender<()>) -> notify::Result<RecommendedWat
 pub(super) fn changes(path: &Path) -> impl Stream<Item = Message> + use<> {
     let path = path.to_owned();
     iced::stream::channel(1, async move |mut output| {
+        let mut initial = true;
         loop {
             let (signal, mut events) = mpsc::channel(1);
             let root = path.clone();
             let watcher = tokio::task::spawn_blocking(move || watch(&root, signal)).await;
-            // Read once after registration, including changes missed while the watch was down.
-            if output
-                .send(Message::CheckoutChanged(path.clone()))
-                .await
-                .is_err()
-            {
+            // First registration does not trigger a duplicate read because switching
+            // paths already reads; re-registration after an error rescans missed changes.
+            let event = if initial {
+                initial = false;
+                Message::CheckoutWatchReady
+            } else {
+                Message::CheckoutChanged(path.clone())
+            };
+            if output.send(event).await.is_err() {
                 return;
             }
             if let Ok(Ok(_watcher)) = watcher {
