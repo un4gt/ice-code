@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -50,7 +50,13 @@ impl Provider {
         Self::Pi,
         Self::Muse,
     ];
-    pub const READERS: [Self; 4] = [Self::Codex, Self::Claude, Self::OpenCode, Self::Pi];
+    pub const READERS: [Self; 5] = [
+        Self::Codex,
+        Self::Claude,
+        Self::OpenCode,
+        Self::Antigravity,
+        Self::Pi,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -124,10 +130,26 @@ impl Record {
 }
 
 #[derive(Clone, Debug)]
+pub struct SourceSnapshot {
+    pub provider: Provider,
+    pub root: PathBuf,
+    pub exists: bool,
+    pub scanned_files: usize,
+    pub skipped_files: usize,
+    pub malformed_records: u64,
+    pub partial: bool,
+    pub records: Arc<[Record]>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     pub environment: EnvironmentIdentity,
+    /// Providers currently in scope for this environment (enabled or with collected usage).
+    pub providers: BTreeSet<Provider>,
     /// Records sorted by timestamp within each provider.
     pub records: BTreeMap<Provider, Arc<[Record]>>,
+    /// Per-source snapshots preserving real directory identity and scan diagnostics.
+    pub sources: Vec<SourceSnapshot>,
     pub scanned_at: Option<i64>,
     pub warnings: Vec<String>,
 }
@@ -165,13 +187,21 @@ impl Service {
             .as_mut()
             .ok_or_else(|| io::Error::other("Usage cache unavailable"))?;
         let now = chrono::Utc::now().timestamp_millis();
-        let sources = sources::discover(userdata, config, used, include_other)?;
+        let discovered = sources::discover(userdata, config, used, include_other)?;
         if refresh {
-            cache.refresh(sources, now)?;
+            cache.refresh(discovered.sources, now)?;
         } else {
-            cache.select_sources(sources, now);
+            cache.select_sources(discovered.sources, now);
         }
-        Ok(cache.snapshot(environment.clone()))
+        let mut snapshot = cache.snapshot(environment.clone());
+        let mut providers = discovered.providers;
+        for (&provider, records) in &snapshot.records {
+            if !records.is_empty() {
+                providers.insert(provider);
+            }
+        }
+        snapshot.providers = providers;
+        Ok(snapshot)
     }
 
     pub(crate) async fn refresh_prices(&self, userdata: &Path) -> io::Result<Arc<PriceTable>> {
@@ -195,6 +225,11 @@ impl Service {
             Ok(table) => self.store_prices(modified, table),
             Err(_) => Arc::default(),
         }
+    }
+
+    pub(crate) fn price_metadata(&self, userdata: &Path) -> (Option<SystemTime>, bool) {
+        let modified = pricing::modified(userdata);
+        (modified, pricing::fresh(modified))
     }
 
     fn remembered_prices(&self, modified: Option<SystemTime>) -> Option<Arc<PriceTable>> {

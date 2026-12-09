@@ -283,6 +283,19 @@ pub struct Run {
     pub fresh_context: bool,
 }
 
+impl Run {
+    pub const DELEGATED_TASK_COMPLETION_PREFIX: &str = "ice-task-completion:";
+
+    pub fn delegated_task_completion_id(&self) -> Option<&str> {
+        self.message_id
+            .strip_prefix(Self::DELEGATED_TASK_COMPLETION_PREFIX)
+    }
+
+    pub fn is_system_delivery(&self) -> bool {
+        self.delegated_task_completion_id().is_some()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct QueuedRun {
     pub run: Run,
@@ -523,11 +536,24 @@ impl Workspace {
     pub fn recover_runs(&mut self) {
         for thread in self.threads.values_mut() {
             thread.metadata.title_regeneration = None;
+            let mut changed = false;
             if let Some(run) = thread.runs.last_mut().filter(|run| run.status.is_active()) {
                 run.finish(
                     RunStatus::Interrupted,
                     Some("Server restarted during this run".into()),
                 );
+                changed = true;
+            }
+            for agent in &mut thread.subagents {
+                if matches!(
+                    agent.status,
+                    SubagentStatus::Running | SubagentStatus::Pending
+                ) {
+                    agent.status = SubagentStatus::Interrupted;
+                    changed = true;
+                }
+            }
+            if changed {
                 thread.updated_at = timestamp();
             }
         }

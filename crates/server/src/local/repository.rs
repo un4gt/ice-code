@@ -79,7 +79,7 @@ impl Session {
                 "Enter a single folder name",
             ));
         }
-        let parent = workspace::open_directory(parent, cwd, false)?;
+        let parent = workspace::open_directory(parent, cwd, true)?;
         // Reserve the requested name exclusively and remove partial Git output on error.
         let directory = tempfile::Builder::new()
             .prefix(name)

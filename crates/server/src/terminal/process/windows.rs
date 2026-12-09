@@ -398,13 +398,25 @@ const DSR_REPLY: &[u8] = b"\x1b[1;1R";
 const DA1_QUERY: &str = "\x1b[c";
 const DA1_ZERO_QUERY: &str = "\x1b[0c";
 const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
-const STARTUP_SCAN_LIMIT: usize = 512;
+const DA2_QUERY: &str = "\x1b[>c";
+const DA2_ZERO_QUERY: &str = "\x1b[>0c";
+const DA2_REPLY: &[u8] = b"\x1b[>0;10;1c";
+const STARTUP_SCAN_LIMIT: usize = 4096;
 
-/// Answers initial startup probes (`\x1b[6n` DSR cursor position and `\x1b[c` DA1 primary
-/// device attributes) if emitted by ConPTY before any frontend attaches.
+#[derive(Clone, Copy)]
+enum StartupProbe {
+    Dsr,
+    Da1,
+    Da2,
+}
+
+/// Answers initial startup probes (`\x1b[6n` DSR cursor position, `\x1b[c` DA1 primary device
+/// attributes, and `\x1b[>c` DA2 secondary device attributes) if emitted by ConPTY before any
+/// frontend attaches.
 pub(super) struct StartupHandshake {
     answered_dsr: bool,
     answered_da1: bool,
+    answered_da2: bool,
     scanned: usize,
     pending: String,
     input: mpsc::SyncSender<Vec<u8>>,
@@ -415,6 +427,7 @@ impl StartupHandshake {
         Self {
             answered_dsr: false,
             answered_da1: false,
+            answered_da2: false,
             scanned: 0,
             pending: String::new(),
             input,
@@ -422,7 +435,8 @@ impl StartupHandshake {
     }
 
     fn is_done(&self) -> bool {
-        (self.answered_dsr && self.answered_da1) || self.scanned >= STARTUP_SCAN_LIMIT
+        (self.answered_dsr && self.answered_da1 && self.answered_da2)
+            || self.scanned >= STARTUP_SCAN_LIMIT
     }
 
     pub(super) fn filter(&mut self, chunk: &str, mut emit: impl FnMut(&str)) {
@@ -437,29 +451,34 @@ impl StartupHandshake {
 
         while !self.is_done() {
             let rest = &combined[cursor..];
-            let next_dsr = (!self.answered_dsr)
-                .then(|| rest.find(DSR_QUERY).map(|pos| (pos, DSR_QUERY.len(), true)))
-                .flatten();
-            let next_da1 = (!self.answered_da1)
-                .then(|| {
-                    let a = rest.find(DA1_QUERY).map(|pos| (pos, DA1_QUERY.len()));
-                    let b = rest
-                        .find(DA1_ZERO_QUERY)
-                        .map(|pos| (pos, DA1_ZERO_QUERY.len()));
-                    match (a, b) {
-                        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
-                        (Some(x), None) | (None, Some(x)) => Some(x),
-                        (None, None) => None,
-                    }
-                    .map(|(pos, len)| (pos, len, false))
-                })
-                .flatten();
-            let next = match (next_dsr, next_da1) {
-                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
+            let mut next: Option<(usize, usize, StartupProbe)> = None;
+            let mut consider = |pos: usize, len: usize, probe: StartupProbe| {
+                if next.is_none_or(|(best, _, _)| pos < best) {
+                    next = Some((pos, len, probe));
+                }
             };
-            let Some((rel_pos, len, is_dsr)) = next else {
+            if !self.answered_dsr
+                && let Some(pos) = rest.find(DSR_QUERY)
+            {
+                consider(pos, DSR_QUERY.len(), StartupProbe::Dsr);
+            }
+            if !self.answered_da1 {
+                if let Some(pos) = rest.find(DA1_QUERY) {
+                    consider(pos, DA1_QUERY.len(), StartupProbe::Da1);
+                }
+                if let Some(pos) = rest.find(DA1_ZERO_QUERY) {
+                    consider(pos, DA1_ZERO_QUERY.len(), StartupProbe::Da1);
+                }
+            }
+            if !self.answered_da2 {
+                if let Some(pos) = rest.find(DA2_QUERY) {
+                    consider(pos, DA2_QUERY.len(), StartupProbe::Da2);
+                }
+                if let Some(pos) = rest.find(DA2_ZERO_QUERY) {
+                    consider(pos, DA2_ZERO_QUERY.len(), StartupProbe::Da2);
+                }
+            }
+            let Some((rel_pos, len, probe)) = next else {
                 break;
             };
             let before = &rest[..rel_pos];
@@ -467,12 +486,19 @@ impl StartupHandshake {
                 emit(before);
                 self.scanned += before.len();
             }
-            if is_dsr {
-                self.answered_dsr = true;
-                let _ = self.input.try_send(DSR_REPLY.to_vec());
-            } else {
-                self.answered_da1 = true;
-                let _ = self.input.try_send(DA1_REPLY.to_vec());
+            match probe {
+                StartupProbe::Dsr => {
+                    self.answered_dsr = true;
+                    let _ = self.input.try_send(DSR_REPLY.to_vec());
+                }
+                StartupProbe::Da1 => {
+                    self.answered_da1 = true;
+                    let _ = self.input.try_send(DA1_REPLY.to_vec());
+                }
+                StartupProbe::Da2 => {
+                    self.answered_da2 = true;
+                    let _ = self.input.try_send(DA2_REPLY.to_vec());
+                }
             }
             cursor += rel_pos + len;
         }
@@ -485,7 +511,12 @@ impl StartupHandshake {
             return;
         }
 
-        let keep = partial_probe_suffix(tail, !self.answered_dsr, !self.answered_da1);
+        let keep = partial_probe_suffix(
+            tail,
+            !self.answered_dsr,
+            !self.answered_da1,
+            !self.answered_da2,
+        );
         let ready_len = tail.len() - keep;
         self.scanned += ready_len;
         if self.scanned >= STARTUP_SCAN_LIMIT {
@@ -506,6 +537,7 @@ impl StartupHandshake {
     pub(super) fn flush(&mut self, mut emit: impl FnMut(&str)) {
         self.answered_dsr = true;
         self.answered_da1 = true;
+        self.answered_da2 = true;
         if !self.pending.is_empty() {
             let tail = std::mem::take(&mut self.pending);
             emit(&tail);
@@ -513,7 +545,7 @@ impl StartupHandshake {
     }
 }
 
-fn partial_probe_suffix(text: &str, want_dsr: bool, want_da1: bool) -> usize {
+fn partial_probe_suffix(text: &str, want_dsr: bool, want_da1: bool, want_da2: bool) -> usize {
     let mut best = 0;
     if want_dsr {
         for candidate in ["\x1b[6", "\x1b[", "\x1b"] {
@@ -525,6 +557,14 @@ fn partial_probe_suffix(text: &str, want_dsr: bool, want_da1: bool) -> usize {
     }
     if want_da1 {
         for candidate in ["\x1b[0", "\x1b[", "\x1b"] {
+            if text.ends_with(candidate) {
+                best = best.max(candidate.len());
+                break;
+            }
+        }
+    }
+    if want_da2 {
+        for candidate in ["\x1b[>0", "\x1b[>", "\x1b[", "\x1b"] {
             if text.ends_with(candidate) {
                 best = best.max(candidate.len());
                 break;
@@ -560,5 +600,12 @@ mod tests {
         handshake.filter("\x1b[6n\x1b[c", |text| emitted.push_str(text));
         assert!(rx.try_recv().is_err());
         assert_eq!(emitted, "\x1b[1t\x1b[1;1HPS C:\\> \x1b[6n\x1b[c");
+
+        // DA2 probe during startup is also answered across split chunks.
+        handshake.filter("\x1b[>", |text| emitted.push_str(text));
+        assert!(rx.try_recv().is_err());
+        handshake.filter("0c!", |text| emitted.push_str(text));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some(DA2_REPLY));
+        assert_eq!(emitted, "\x1b[1t\x1b[1;1HPS C:\\> \x1b[6n\x1b[c!");
     }
 }

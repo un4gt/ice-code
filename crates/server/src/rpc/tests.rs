@@ -1,0 +1,613 @@
+use super::*;
+use crate::{launch, orchestration::Orchestration};
+use actix_web::{App, test};
+use ice::orchestration::{ModelSelection, Run, RunStatus};
+use time::Duration;
+use uuid::Uuid;
+
+fn test_client(id: &str) -> auth::Client {
+    auth::Client {
+        id: id.to_owned(),
+        label: "Test".to_owned(),
+        scopes: auth::standard_scopes(),
+        peer: "127.0.0.1".to_owned(),
+        pending: false,
+        expires: OffsetDateTime::now_utc().unix_timestamp() + 3600,
+    }
+}
+
+#[actix_web::test]
+async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project_dir = root.join("workspace-a");
+    std::fs::create_dir_all(&project_dir)?;
+    let favicon = project_dir.join("favicon.png");
+    image::RgbaImage::new(2, 2)
+        .save(&favicon)
+        .map_err(io::Error::other)?;
+
+    let token = Uuid::new_v4();
+    let service = Orchestration::open(root)?;
+    let address = ([127, 0, 0, 1], 3821).into();
+    let state = web::Data::new(launch::state_for(
+        address,
+        service.clone(),
+        auth::BrowserAuth::open(root, 3821, Some(token))?,
+        root,
+        root.into(),
+        false,
+    )?);
+    let client = test_client("client-1");
+    let mut subs = HashMap::new();
+
+    // Create project + update faviconPath
+    let created = commands::project(
+        &state,
+        json!({
+            "type": "project.create",
+            "projectId": "p1",
+            "title": "Workspace A",
+            "workspaceRoot": project_dir,
+        }),
+    )
+    .await?;
+    assert_eq!(created["id"], "p1");
+    let updated = commands::project(
+        &state,
+        json!({
+            "type": "project.update",
+            "projectId": "p1",
+            "faviconPath": "favicon.png",
+        }),
+    )
+    .await?;
+    assert_eq!(updated["faviconPath"], "favicon.png");
+
+    // Seed two threads (one parent with runs + diff, one delegated subagent child, one older settled thread)
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "gpt-5".into(),
+    };
+    service.edit(|ws| {
+        ws.open_thread(
+            "t1".into(),
+            "p1".into(),
+            "Alpha thread".into(),
+            model.clone(),
+        )?;
+        let mut r1 = Run::new(
+            model.clone(),
+            Default::default(),
+            "m1".into(),
+            "Inspect authentication flow".into(),
+            vec![],
+        );
+        r1.start();
+        r1.update_reply("n1".into(), "Authentication flow looks healthy.", false);
+        r1.diff = Some("diff --git a/a.rs b/a.rs\n+hello\n".into());
+        r1.finish(RunStatus::Completed, None);
+        ws.thread_mut("t1")?.runs.push(r1);
+
+        ws.open_thread(
+            "t1-child".into(),
+            "p1".into(),
+            "Subtask".into(),
+            model.clone(),
+        )?;
+        let child = ws.thread_mut("t1-child")?;
+        child.metadata.parent_thread = Some("t1".into());
+        child.metadata.delegated_task = Some(Uuid::new_v4());
+
+        ws.open_thread(
+            "t2".into(),
+            "p1".into(),
+            "Old settled thread".into(),
+            model.clone(),
+        )?;
+        ws.thread_mut("t2")?.metadata.settled_at = Some("2025-01-01T00:00:00Z".into());
+        Ok(())
+    })?;
+
+    // Thread mutations: pin + reorder + active reorder + interaction/runtime mode + settle/unsettle + snooze/unsnooze + visit + mark-unread + archive/unarchive
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.pin", "threadId": "t1", "orderKey": "a0"}),
+        &client.id,
+    )
+    .await?;
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.pin.reorder", "threadId": "t1", "orderKey": "a1"}),
+        &client.id,
+    )
+    .await?;
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.active.reorder", "threadId": "t1", "orderKey": "b0"}),
+        &client.id,
+    )
+    .await?;
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.interaction-mode.set", "threadId": "t1", "interactionMode": "plan"}),
+        &client.id,
+    )
+    .await?;
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.runtime-mode.set", "threadId": "t1", "runtimeMode": "full-access"}),
+        &client.id,
+    )
+    .await?;
+    let shell_pinned = service
+        .read(|ws| projection::thread_shell(&ws.threads["t1"], &service.catalog.borrow()))?;
+    assert!(shell_pinned["pinnedAt"].is_string());
+    assert_eq!(shell_pinned["pinOrderKey"], "a1");
+    assert_eq!(shell_pinned["activeOrderKey"], "b0");
+    assert_eq!(shell_pinned["interactionMode"], "plan");
+    assert_eq!(shell_pinned["runtimeMode"], "full-access");
+
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.unpin", "threadId": "t1"}),
+        &client.id,
+    )
+    .await?;
+    let future = (OffsetDateTime::now_utc() + Duration::hours(2))
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(io::Error::other)?;
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.snooze", "threadId": "t1", "snoozedUntil": future}),
+        &client.id,
+    )
+    .await?;
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.unsnooze", "threadId": "t1"}),
+        &client.id,
+    )
+    .await?;
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.settle", "threadId": "t1"}),
+        &client.id,
+    )
+    .await?;
+    let shell_settled = service
+        .read(|ws| projection::thread_shell(&ws.threads["t1"], &service.catalog.borrow()))?;
+    assert_eq!(shell_settled["settledOverride"], "settled");
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.unsettle", "threadId": "t1", "reason": "user"}),
+        &client.id,
+    )
+    .await?;
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.visit", "threadId": "t1", "visitedAt": "2026-01-01T00:00:00Z"}),
+        &client.id,
+    )
+    .await?;
+    let shell_visited = service
+        .read(|ws| projection::thread_shell(&ws.threads["t1"], &service.catalog.borrow()))?;
+    assert_eq!(shell_visited["lastVisitedAt"], "2026-01-01T00:00:00Z");
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.mark-unread", "threadId": "t1"}),
+        &client.id,
+    )
+    .await?;
+    let shell_unread = service
+        .read(|ws| projection::thread_shell(&ws.threads["t1"], &service.catalog.borrow()))?;
+    assert!(shell_unread["lastVisitedAt"].is_null());
+
+    // Archive + getArchivedShellSnapshot + unarchive
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.archive", "threadId": "t1"}),
+        &client.id,
+    )
+    .await?;
+    let archived = queries::archived_shell_snapshot(&state)?;
+    assert_eq!(archived["threads"].as_array().map(Vec::len), Some(1));
+    assert_eq!(archived["threads"][0]["id"], "t1");
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.unarchive", "threadId": "t1"}),
+        &client.id,
+    )
+    .await?;
+
+    // Queries: turn diff, full diff, turn item, thread family, older settled threads, search threads
+    let turn_diff = queries::get_turn_diff(
+        &state,
+        json!({"threadId": "t1", "fromTurnCount": 0, "toTurnCount": 1}),
+    )?;
+    assert!(
+        turn_diff["diff"]
+            .as_str()
+            .is_some_and(|d| d.contains("+hello"))
+    );
+    let full_diff =
+        queries::get_full_thread_diff(&state, json!({"threadId": "t1", "toTurnCount": 1}))?;
+    assert_eq!(full_diff["fromTurnCount"], 0);
+    assert!(
+        full_diff["diff"]
+            .as_str()
+            .is_some_and(|d| d.contains("+hello"))
+    );
+
+    let item = queries::get_turn_item(&state, json!({"threadId": "t1", "itemId": "message:m1"}))?;
+    assert_eq!(item["item"]["type"], "user_message");
+    assert_eq!(item["item"]["text"], "Inspect authentication flow");
+
+    let family = queries::get_thread_family(&state, json!({"threadId": "t1-child"}))?;
+    let family_ids: Vec<_> = family["threads"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing family threads"))?
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(family_ids.contains(&"t1"));
+    assert!(family_ids.contains(&"t1-child"));
+
+    let older_counts = queries::get_older_settled_threads(
+        &state,
+        json!({"before": {"settledAt": "2026-01-01T00:00:00Z"}, "limit": 0}),
+    )?;
+    assert_eq!(older_counts["counts"][0]["projectId"], "p1");
+    assert_eq!(older_counts["counts"][0]["count"], 1);
+    let older_page = queries::get_older_settled_threads(
+        &state,
+        json!({"before": {"settledAt": "2026-01-01T00:00:00Z"}, "limit": 10}),
+    )?;
+    assert_eq!(older_page["threads"][0]["id"], "t2");
+
+    let search = queries::search_threads(
+        &state,
+        json!({"query": "authentication", "olderSettledBefore": "2026-01-01T00:00:00Z"}),
+    )?;
+    assert_eq!(search["matches"][0]["threadId"], "t1");
+    assert_eq!(search["matches"][0]["source"], "assistant");
+    assert_eq!(search["matches"][0]["hits"], 2);
+
+    // Asset minting + HTTP serve + traversal block
+    let app =
+        test::init_service(App::new().app_data(state.clone()).configure(launch::routes)).await;
+    let minted = assets::create_url(
+        &state,
+        &client,
+        json!({"resource": {"_tag": "project-favicon", "cwd": project_dir}}),
+    )
+    .await?;
+    let relative_url = minted["relativeUrl"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing relativeUrl"))?;
+    assert!(relative_url.starts_with("/api/assets/"));
+    assert_eq!(minted["imageDimensions"]["width"], 2);
+    let asset_res = test::call_service(
+        &app,
+        test::TestRequest::get().uri(relative_url).to_request(),
+    )
+    .await;
+    assert_eq!(asset_res.status(), 200);
+    assert_eq!(
+        asset_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert!(
+        assets::create_url(
+            &state,
+            &client,
+            json!({"resource": {"_tag": "workspace-file", "threadId": "t1", "path": "../escape.png"}}),
+        )
+        .await
+        .is_err()
+    );
+
+    // Non-empty thread delete + project.delete (requires force when non-empty)
+    assert!(
+        commands::project(&state, json!({"type": "project.delete", "projectId": "p1"}))
+            .await
+            .is_err()
+    );
+    // onlyIfUnused leaves non-empty thread intact
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.delete", "threadId": "t1", "onlyIfUnused": true}),
+        &client.id,
+    )
+    .await?;
+    assert!(service.read(|ws| ws.threads.contains_key("t1"))?);
+    // Non-empty delete removes t1
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.delete", "threadId": "t1"}),
+        &client.id,
+    )
+    .await?;
+    assert!(!service.read(|ws| ws.threads.contains_key("t1"))?);
+    // project.delete with force removes remaining threads and project
+    let deleted_project = commands::project(
+        &state,
+        json!({"type": "project.delete", "projectId": "p1", "force": true}),
+    )
+    .await?;
+    assert!(deleted_project["deletedAt"].is_string());
+    assert!(service.read(|ws| !ws.projects.contains_key("p1"))?);
+
+    // Verify WS dispatch router accepts new operation names cleanly
+    let probe = reply(
+        ClientMessage::Request {
+            id: RequestId::Number(1),
+            tag: "orchestration.getThreadFamily".into(),
+            payload: json!({"threadId": "unknown"}),
+            is_notification: false,
+        },
+        &client,
+        &state,
+        &mut subs,
+    )
+    .await
+    .ok_or_else(|| io::Error::other("missing reply"))?;
+    assert_eq!(probe["exit"]["_tag"], "Success");
+    Ok(())
+}
+
+#[actix_web::test]
+async fn regressions_for_diff_assets_project_validation_and_forks() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project_a = root.join("project-a");
+    let project_b = root.join("project-b");
+    let sub_repo = project_b.join("nested-repo");
+    std::fs::create_dir_all(&project_a)?;
+    std::fs::create_dir_all(&sub_repo)?;
+    git2::Repository::init(&project_a).map_err(io::Error::other)?;
+    git2::Repository::init(&sub_repo).map_err(io::Error::other)?;
+    // Uncommitted change in project_a that must NEVER leak into thread history diffs.
+    std::fs::write(project_a.join("live.txt"), "uncommitted workspace change\n")?;
+
+    let token = Uuid::new_v4();
+    let service = Orchestration::open(root)?;
+    let address = ([127, 0, 0, 1], 3822).into();
+    let state = web::Data::new(launch::state_for(
+        address,
+        service.clone(),
+        auth::BrowserAuth::open(root, 3822, Some(token))?,
+        root,
+        root.into(),
+        false,
+    )?);
+    let client = test_client("client-2");
+
+    commands::project(
+        &state,
+        json!({
+            "type": "project.create",
+            "projectId": "pa",
+            "title": "Project A",
+            "workspaceRoot": project_a,
+        }),
+    )
+    .await?;
+    commands::project(
+        &state,
+        json!({
+            "type": "project.create",
+            "projectId": "pb",
+            "title": "Project B",
+            "workspaceRoot": project_b,
+        }),
+    )
+    .await?;
+
+    // #13: updating pa to pb's root must be rejected (duplicate root).
+    assert!(
+        commands::project(
+            &state,
+            json!({
+                "type": "project.update",
+                "projectId": "pa",
+                "workspaceRoot": project_b,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    // #13: moving pb to a fresh directory refreshes discovered_folders.
+    let project_c = root.join("project-c");
+    let sub_c = project_c.join("fresh-sub");
+    std::fs::create_dir_all(&sub_c)?;
+    git2::Repository::init(&sub_c).map_err(io::Error::other)?;
+    let moved = commands::project(
+        &state,
+        json!({
+            "type": "project.update",
+            "projectId": "pb",
+            "workspaceRoot": project_c,
+        }),
+    )
+    .await?;
+    let tracked = moved["trackedFolders"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing trackedFolders"))?;
+    assert!(tracked.iter().any(|f| f["name"] == "fresh-sub"));
+    assert!(!tracked.iter().any(|f| f["name"] == "nested-repo"));
+
+    // #14: invalid scripts must be rejected; valid scripts accepted.
+    assert!(
+        commands::project(
+            &state,
+            json!({
+                "type": "project.update",
+                "projectId": "pa",
+                "scripts": [{"id": "s1"}],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    commands::project(
+        &state,
+        json!({
+            "type": "project.update",
+            "projectId": "pa",
+            "scripts": [{
+                "id": "s1",
+                "name": "Test",
+                "command": "cargo test",
+                "icon": "test",
+                "runOnWorktreeCreate": false,
+            }],
+        }),
+    )
+    .await?;
+
+    // #2: getFullThreadDiff with no stored run diffs must NOT read live workspace git diff.
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "gpt-5".into(),
+    };
+    service.edit(|ws| {
+        ws.open_thread(
+            "t-nodiff".into(),
+            "pa".into(),
+            "No diff".into(),
+            model.clone(),
+        )?;
+        let mut r = Run::new(
+            model.clone(),
+            Default::default(),
+            "m-nodiff".into(),
+            "Just a question".into(),
+            vec![],
+        );
+        r.finish(RunStatus::Completed, None);
+        ws.thread_mut("t-nodiff")?.runs.push(r);
+
+        // #15: normal fork thread (parent_thread set, not side-chat, not subagent).
+        ws.open_thread(
+            "t-fork".into(),
+            "pa".into(),
+            "Forked investigation".into(),
+            model.clone(),
+        )?;
+        let fork = ws.thread_mut("t-fork")?;
+        fork.metadata.parent_thread = Some("t-nodiff".into());
+        fork.metadata.settled_at = Some("2025-01-01T00:00:00Z".into());
+        let mut fr = Run::new(
+            model.clone(),
+            Default::default(),
+            "m-fork".into(),
+            "UniqueForkKeyword".into(),
+            vec![],
+        );
+        fr.finish(RunStatus::Completed, None);
+        fork.runs.push(fr);
+
+        // #5: unused thread vs used thread with onlyIfUnused.
+        ws.open_thread("t-empty".into(), "pa".into(), "Draft".into(), model.clone())?;
+        Ok(())
+    })?;
+
+    let full_diff =
+        queries::get_full_thread_diff(&state, json!({"threadId": "t-nodiff", "toTurnCount": 1}))?;
+    assert_eq!(full_diff["diff"], "");
+
+    // #15: fork thread must appear in searchThreads and getOlderSettledThreads.
+    let search = queries::search_threads(&state, json!({"query": "UniqueForkKeyword"}))?;
+    assert_eq!(search["matches"][0]["threadId"], "t-fork");
+    let older = queries::get_older_settled_threads(
+        &state,
+        json!({"before": {"settledAt": "2026-01-01T00:00:00Z"}, "limit": 10}),
+    )?;
+    let older_ids: Vec<_> = older["threads"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing older threads"))?
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(older_ids.contains(&"t-fork"));
+
+    // #5: onlyIfUnused deletes empty thread atomically and leaves used thread intact.
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.delete", "threadId": "t-empty", "onlyIfUnused": true}),
+        &client.id,
+    )
+    .await?;
+    assert!(!service.read(|ws| ws.threads.contains_key("t-empty"))?);
+    commands::dispatch(
+        &state,
+        json!({"type": "thread.delete", "threadId": "t-nodiff", "onlyIfUnused": true}),
+        &client.id,
+    )
+    .await?;
+    assert!(service.read(|ws| ws.threads.contains_key("t-nodiff"))?);
+
+    // #3: parameterized SVG attachment must still receive CSP sandbox header.
+    let app =
+        test::init_service(App::new().app_data(state.clone()).configure(launch::routes)).await;
+    let svg_id = Uuid::new_v4();
+    let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+    let svg_dir = service
+        .attachment_root()
+        .join(svg_id.to_string())
+        .join("original");
+    std::fs::create_dir_all(&svg_dir)?;
+    std::fs::write(svg_dir.join("diagram.svg"), svg_bytes)?;
+    service.edit(|ws| {
+        let run = ws
+            .thread_mut("t-nodiff")?
+            .runs
+            .first_mut()
+            .ok_or_else(|| io::Error::other("missing run"))?;
+        run.attachments.push(ice::orchestration::Attachment {
+            id: svg_id,
+            name: "diagram.svg".into(),
+            kind: ice::orchestration::AttachmentKind::File,
+            bytes: svg_bytes.len() as u64,
+            mime_type: Some("image/svg+xml; charset=utf-8".into()),
+        });
+        Ok(())
+    })?;
+    let minted_svg = assets::create_url(
+        &state,
+        &client,
+        json!({
+            "resource": {
+                "_tag": "attachment",
+                "attachmentId": svg_id.to_string(),
+                "disposition": "inline",
+            }
+        }),
+    )
+    .await?;
+    let svg_url = minted_svg["relativeUrl"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing svg url"))?;
+    let svg_res =
+        test::call_service(&app, test::TestRequest::get().uri(svg_url).to_request()).await;
+    assert_eq!(svg_res.status(), 200);
+    assert_eq!(
+        svg_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    assert_eq!(
+        svg_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; sandbox")
+    );
+    Ok(())
+}

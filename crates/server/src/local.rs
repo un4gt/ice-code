@@ -294,6 +294,10 @@ impl Session {
         self.0.usage.cached_prices(self.data_directory())
     }
 
+    pub fn usage_price_metadata(&self) -> (Option<std::time::SystemTime>, bool) {
+        self.0.usage.price_metadata(self.data_directory())
+    }
+
     pub async fn refresh_usage_prices(&self) -> io::Result<Arc<crate::usage::PriceTable>> {
         self.0.usage.refresh_prices(self.data_directory()).await
     }
@@ -450,7 +454,16 @@ impl Session {
     }
 
     pub fn open_project(&self, path: &Path, cwd: &Path) -> io::Result<Project> {
-        let root = workspace::open_directory(path, cwd, false)?;
+        self.open_or_create_project(path, cwd, false)
+    }
+
+    pub fn open_or_create_project(
+        &self,
+        path: &Path,
+        cwd: &Path,
+        create: bool,
+    ) -> io::Result<Project> {
+        let root = workspace::open_directory(path, cwd, create)?;
         let matches_root = |project: &&Project| project.root == root;
         if let Some(project) = self
             .0
@@ -873,16 +886,196 @@ impl Session {
     }
 }
 
+const MAX_INITIAL_TITLE_CHARS: usize = 72;
+
+struct TitleBuilder {
+    buf: String,
+    chars: usize,
+    pending_space: bool,
+    truncated: bool,
+}
+
+impl TitleBuilder {
+    fn new() -> Self {
+        Self {
+            buf: String::with_capacity(MAX_INITIAL_TITLE_CHARS),
+            chars: 0,
+            pending_space: false,
+            truncated: false,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.truncated
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if self.truncated {
+            return;
+        }
+        if ch.is_whitespace() {
+            if self.chars > 0 {
+                self.pending_space = true;
+            }
+            return;
+        }
+        if self.pending_space {
+            if self.chars >= MAX_INITIAL_TITLE_CHARS {
+                self.truncated = true;
+                return;
+            }
+            self.buf.push(' ');
+            self.chars += 1;
+            self.pending_space = false;
+        }
+        if self.chars >= MAX_INITIAL_TITLE_CHARS {
+            self.truncated = true;
+            return;
+        }
+        self.buf.push(ch);
+        self.chars += 1;
+    }
+
+    fn push_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.truncated {
+                break;
+            }
+            self.push_char(ch);
+        }
+    }
+
+    fn push_unescaped_label(&mut self, raw: &str) {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && !self.truncated {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let next = bytes[i + 1] as char;
+                if matches!(next, '\\' | '[' | ']' | '*' | '_' | '(' | ')') {
+                    self.push_char(next);
+                    i += 2;
+                    continue;
+                }
+            }
+            let Some(ch) = raw[i..].chars().next() else {
+                break;
+            };
+            self.push_char(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.chars == 0 {
+            return "New thread".into();
+        }
+        if self.truncated {
+            self.buf.pop();
+            self.buf.push('…');
+        }
+        self.buf
+    }
+}
+
 fn initial_title(prompt: &str) -> String {
-    let normalized = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return "New thread".into();
+    let bytes = prompt.as_bytes();
+    let mut out = TitleBuilder::new();
+    let mut i = 0;
+    let mut no_more_close_paren = false;
+
+    while i < bytes.len() && !out.is_full() {
+        if bytes[i] == b'[' && !no_more_close_paren {
+            let mut j = i + 1;
+            let mut closed_bracket = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    let next = bytes[j + 1] as char;
+                    if matches!(next, '\\' | '[' | ']' | '*' | '_' | '(' | ')') {
+                        j += 2;
+                        continue;
+                    }
+                }
+                if bytes[j] == b']' {
+                    closed_bracket = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed_bracket {
+                out.push_str(&prompt[i..]);
+                break;
+            }
+            let after_bracket = j + 1;
+            if after_bracket >= bytes.len() || bytes[after_bracket] != b'(' {
+                out.push_str(&prompt[i..=j]);
+                i = after_bracket;
+                continue;
+            }
+            if j == i + 1 {
+                out.push_str(&prompt[i..=j]);
+                i = after_bracket;
+                continue;
+            }
+            let mut k = after_bracket + 1;
+            let mut depth = 1usize;
+            let mut saw_close_paren = false;
+            while k < bytes.len() && depth > 0 {
+                match bytes[k] {
+                    b'\\' if k + 1 < bytes.len() && bytes[k + 1].is_ascii() => k += 2,
+                    b'(' => {
+                        depth += 1;
+                        k += 1;
+                    }
+                    b')' => {
+                        saw_close_paren = true;
+                        depth -= 1;
+                        k += 1;
+                    }
+                    _ => k += 1,
+                }
+            }
+            if depth == 0 {
+                out.push_unescaped_label(&prompt[i + 1..j]);
+                i = k;
+                continue;
+            }
+            if !saw_close_paren {
+                no_more_close_paren = true;
+            }
+            out.push_str(&prompt[i..=after_bracket]);
+            i = after_bracket + 1;
+            continue;
+        }
+        let Some(ch) = prompt[i..].chars().next() else {
+            break;
+        };
+        out.push_char(ch);
+        i += ch.len_utf8();
     }
-    let mut chars = normalized.chars();
-    let mut title: String = chars.by_ref().take(72).collect();
-    if chars.next().is_some() {
-        title.pop();
-        title.push('…');
+    out.finish()
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn initial_title_strips_escaped_markdown_links() {
+        let title =
+            initial_title("检查 [serial\\_pair\\_probe.py](tools/serial_pair_probe.py) 的输出");
+        assert_eq!(title, "检查 serial_pair_probe.py 的输出");
     }
-    title
+
+    #[test]
+    fn initial_title_handles_many_unclosed_brackets_and_parens_linearly() {
+        let unclosed_brackets = "[".repeat(100_000);
+        let title = initial_title(&unclosed_brackets);
+        assert_eq!(title.chars().count(), MAX_INITIAL_TITLE_CHARS);
+        assert!(title.ends_with('…'));
+
+        let unclosed_parens = "[a](".repeat(25_000);
+        let title = initial_title(&unclosed_parens);
+        assert_eq!(title.chars().count(), MAX_INITIAL_TITLE_CHARS);
+        assert!(title.ends_with('…'));
+    }
 }

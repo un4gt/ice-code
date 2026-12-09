@@ -316,60 +316,43 @@ impl Orchestration {
         history_limit: usize,
     ) -> io::Result<Option<Opened>> {
         let thread = key.thread_id.clone();
-        self.read(|workspace| side_chat::main_thread_only(workspace, &thread))??;
+        // Resolve workspace roots once before locking the terminal registry so PTY attach
+        // never nests `store.lock()` inside `terminal::Manager.registry`.
+        let allowed = self.read(|workspace| {
+            side_chat::main_thread_only(workspace, &thread)?;
+            Ok::<_, io::Error>(if let Some(thread) = workspace.threads.get(&thread) {
+                TerminalRoots::Thread(
+                    workspace
+                        .projects
+                        .get(&thread.project_id)
+                        .filter(|_| thread.metadata.archived_at.is_none())
+                        .map(|project| {
+                            vec![
+                                thread
+                                    .metadata
+                                    .worktree_path
+                                    .clone()
+                                    .unwrap_or_else(|| project.root.clone()),
+                            ]
+                        })
+                        .unwrap_or_default(),
+                )
+            } else if Uuid::parse_str(&thread).is_ok() {
+                TerminalRoots::Draft(
+                    workspace
+                        .projects
+                        .values()
+                        .map(|project| project.root.clone())
+                        .collect(),
+                )
+            } else {
+                TerminalRoots::Missing
+            })
+        })??;
         self.terminals
             .open(key, launch, mode, history_limit, |requested| {
-                self.terminal_directory(&thread, requested)
+                resolve_terminal_directory(&allowed, requested)
             })
-    }
-
-    fn terminal_directory(&self, id: &str, requested: Option<&Path>) -> io::Result<PathBuf> {
-        let roots = self.read(|workspace| {
-            if let Some(thread) = workspace.threads.get(id) {
-                return Ok(workspace
-                    .projects
-                    .get(&thread.project_id)
-                    .filter(|_| thread.metadata.archived_at.is_none())
-                    .map(|project| {
-                        vec![
-                            thread
-                                .metadata
-                                .worktree_path
-                                .clone()
-                                .unwrap_or_else(|| project.root.clone()),
-                        ]
-                    })
-                    .unwrap_or_default());
-            }
-            // The Web and local clients allocate draft IDs before saving a thread.
-            if Uuid::parse_str(id).is_ok() && requested.is_some_and(Path::is_absolute) {
-                Ok(workspace
-                    .projects
-                    .values()
-                    .map(|project| project.root.clone())
-                    .collect())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "Terminal thread does not exist",
-                ))
-            }
-        })??;
-        let root = roots.first().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "The terminal has no active workspace",
-            )
-        })?;
-        let cwd = workspace::open_directory(requested.unwrap_or(root), root, false)?;
-        if roots.iter().any(|root| cwd.starts_with(root)) {
-            Ok(cwd)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Terminal directory must be inside its workspace",
-            ))
-        }
     }
 
     pub(super) fn probe(self: &Arc<Self>) {
@@ -485,17 +468,20 @@ impl Orchestration {
             if !enabled || only.is_some() {
                 self.catalog.send_modify(|entries| {
                     if enabled
-                        && catalog.driver != ProviderDriver::Antigravity
                         && let Some(previous) = entries.get_mut(&id)
                         && previous.driver == catalog.driver
-                        && previous.command == catalog.command
-                        && previous.instance_settings == catalog.instance_settings
                     {
                         previous.enabled = catalog.enabled;
                         previous
                             .project_enabled
                             .clone_from(&catalog.project_enabled);
                         previous.display_name.clone_from(&catalog.display_name);
+                        previous.command.clone_from(&catalog.command);
+                        previous
+                            .instance_settings
+                            .clone_from(&catalog.instance_settings);
+                        previous.custom_models.clone_from(&catalog.custom_models);
+                        registry::include_custom_models(previous);
                     } else {
                         entries.insert(id.clone(), catalog.clone());
                     }
@@ -709,6 +695,40 @@ impl Orchestration {
         let result = edit(&mut draft)?;
         let sequence = self.commit(&mut store, draft)?;
         Ok((result, sequence))
+    }
+
+    pub(crate) fn delete_thread_if_unused(&self, thread_id: &str) -> io::Result<(bool, u64)> {
+        let (deleted, sequence) = {
+            let mut store = self.lock()?;
+            let removable = store
+                .workspace
+                .threads
+                .get(thread_id)
+                .is_some_and(|thread| {
+                    thread.runs.is_empty()
+                        && thread.queued.is_empty()
+                        && !store
+                            .workspace
+                            .threads
+                            .values()
+                            .any(|child| child.is_side_chat_of(thread_id))
+                });
+            if !removable {
+                return Ok((false, store.workspace.sequence));
+            }
+            let mut draft = store.workspace.clone();
+            draft.mutate_thread(
+                thread_id,
+                ice::orchestration::ThreadMutation::Delete,
+                OffsetDateTime::now_utc(),
+            )?;
+            let sequence = self.commit(&mut store, draft)?;
+            (true, sequence)
+        };
+        if deleted && let Err(error) = self.terminals.close(thread_id, None, true) {
+            eprintln!("ice code: could not close terminal for {thread_id}: {error}");
+        }
+        Ok((deleted, sequence))
     }
 
     pub(super) fn validate_model(
@@ -1569,4 +1589,42 @@ fn failed_catalog(mut catalog: ProviderCatalog, error: io::Error) -> ProviderCat
         || (catalog.driver == ProviderDriver::Acp && error.kind() != io::ErrorKind::NotFound);
     catalog.error = Some(error.to_string());
     catalog
+}
+
+enum TerminalRoots {
+    Thread(Vec<PathBuf>),
+    Draft(Vec<PathBuf>),
+    Missing,
+}
+
+fn resolve_terminal_directory(
+    allowed: &TerminalRoots,
+    requested: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let roots = match allowed {
+        TerminalRoots::Thread(roots) => roots,
+        // The Web and local clients allocate draft IDs before saving a thread.
+        TerminalRoots::Draft(roots) if requested.is_some_and(Path::is_absolute) => roots,
+        TerminalRoots::Draft(_) | TerminalRoots::Missing => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Terminal thread does not exist",
+            ));
+        }
+    };
+    let root = roots.first().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "The terminal has no active workspace",
+        )
+    })?;
+    let cwd = workspace::open_directory(requested.unwrap_or(root), root, false)?;
+    if roots.iter().any(|root| cwd.starts_with(root)) {
+        Ok(cwd)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Terminal directory must be inside its workspace",
+        ))
+    }
 }

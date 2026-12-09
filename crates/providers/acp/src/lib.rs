@@ -678,16 +678,17 @@ impl Acp {
                 prompt.push(json!({"type":"text","text":context}));
             }
         }
+        let rewritten = rewrite_slash_skills(request.text, self.inventory.as_ref());
         let text = if self.profile.allow_plan_mode
             && request.options.interaction_mode == InteractionMode::Plan
         {
-            if request.text.split_whitespace().next() == Some("/plan") {
-                request.text.to_owned()
+            if rewritten.split_whitespace().next() == Some("/plan") {
+                rewritten
             } else {
-                format!("/plan {}", request.text)
+                format!("/plan {rewritten}")
             }
         } else {
-            request.text.to_owned()
+            rewritten
         };
         prompt.push(json!({"type":"text","text":text}));
         let mut attached_bytes = 0;
@@ -985,19 +986,8 @@ impl Acp {
                     .is_some_and(|active| active.request_id.as_ref() == Some(&id))
                 {
                     if let (Some(active), Ok(response)) = (&self.active, &outcome)
-                        && let Some(usage) = response.get("usage")
-                        && let (Some(input), Some(output)) = (
-                            usage["inputTokens"].as_u64(),
-                            usage["outputTokens"].as_u64(),
-                        )
+                        && let Some(last) = parse_usage(response.get("usage"))
                     {
-                        let last = ice::orchestration::TokenUsage {
-                            input_tokens: input,
-                            output_tokens: output,
-                            cached_input_tokens: usage["cachedReadTokens"]
-                                .as_u64()
-                                .unwrap_or_default(),
-                        };
                         self.events.push_back(ProviderEvent::Usage {
                             turn: active.turn.clone(),
                             total: last,
@@ -1122,6 +1112,17 @@ impl Acp {
                     return Ok(());
                 }
                 let update = &params["update"];
+                if update["sessionUpdate"] == "usage_update"
+                    && let Some(active) = &self.active
+                    && let Some(last) =
+                        parse_usage(update.get("usage")).or_else(|| parse_usage(Some(update)))
+                {
+                    self.events.push_back(ProviderEvent::Usage {
+                        turn: active.turn.clone(),
+                        total: last,
+                        last,
+                    });
+                }
                 if let Some(active) = &mut self.active
                     && active.settled_activity.is_some()
                 {
@@ -1478,6 +1479,17 @@ impl Provider for Acp {
     }
 }
 
+fn parse_usage(value: Option<&Value>) -> Option<ice::orchestration::TokenUsage> {
+    let usage = value?;
+    let input = usage["inputTokens"].as_u64()?;
+    let output = usage["outputTokens"].as_u64()?;
+    Some(ice::orchestration::TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cached_input_tokens: usage["cachedReadTokens"].as_u64().unwrap_or_default(),
+    })
+}
+
 fn prompt_status(reply: Result<Value, RpcError>) -> io::Result<TurnStatus> {
     let response = match reply {
         Ok(response) => response,
@@ -1554,5 +1566,101 @@ fn permission_outcome(choice: Option<&str>) -> Value {
     match choice {
         Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
         None => json!({"outcome":{"outcome":"cancelled"}}),
+    }
+}
+
+fn rewrite_slash_skills(
+    text: &str,
+    inventory: Option<&ice::provider::inventory::Inventory>,
+) -> String {
+    let Some(inventory) = inventory else {
+        return text.to_owned();
+    };
+    if !text.contains('$') || inventory.slash_commands.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at_boundary = true;
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if at_boundary && bytes[index] == b'$' {
+            let name_start = index + 1;
+            let mut name_end = name_start;
+            while name_end < bytes.len() {
+                let byte = bytes[name_end];
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':') {
+                    name_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if name_end > name_start {
+                let name = &text[name_start..name_end];
+                let end_ok = name_end == bytes.len()
+                    || text[name_end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_whitespace);
+                let advertised_as_slash = end_ok
+                    && inventory
+                        .slash_commands
+                        .iter()
+                        .any(|cmd| cmd.name.trim_start_matches('/').eq_ignore_ascii_case(name))
+                    && !inventory
+                        .skills
+                        .iter()
+                        .any(|skill| skill.name.eq_ignore_ascii_case(name));
+                if advertised_as_slash {
+                    out.push('/');
+                    out.push_str(name);
+                    index = name_end;
+                    at_boundary = false;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        at_boundary = ch.is_whitespace();
+        index += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod slash_skill_tests {
+    use super::*;
+    use ice::provider::inventory::{Inventory, Skill};
+
+    #[test]
+    fn rewrites_skill_chips_advertised_as_slash_commands() {
+        let mut inventory = Inventory::default();
+        inventory.add_command("git-commit", "Commit changes", None);
+        inventory.skills.push(Skill {
+            name: "native-skill".into(),
+            path: "acp://skill/native-skill".into(),
+            scope: None,
+            enabled: true,
+            description: None,
+            short_description: None,
+            display_name: None,
+            user_invocable: None,
+        });
+
+        assert_eq!(
+            rewrite_slash_skills("$git-commit fix bug", Some(&inventory)),
+            "/git-commit fix bug"
+        );
+        assert_eq!(
+            rewrite_slash_skills("$native-skill keep dollar", Some(&inventory)),
+            "$native-skill keep dollar"
+        );
+        assert_eq!(
+            rewrite_slash_skills("price is $100 and foo$git-commit", Some(&inventory)),
+            "price is $100 and foo$git-commit"
+        );
     }
 }

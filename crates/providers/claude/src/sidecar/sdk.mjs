@@ -1,7 +1,8 @@
 import { execFile, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, extname, isAbsolute, join } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -97,7 +98,84 @@ async function skillMetadata(cwd, name) {
   }
 }
 
-async function endpointFor(cwd) {
+function readSettingsSourceSync(spec, cwd) {
+  if (typeof spec !== "string") return undefined;
+  const trimmed = spec.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const expanded =
+    trimmed === "~"
+      ? homedir()
+      : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+        ? join(homedir(), trimmed.slice(2))
+        : trimmed;
+  const path = isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractLaunchSettings(launchArgs, cwd) {
+  const args = Array.isArray(launchArgs) ? launchArgs : [];
+  const remainingArgs = [];
+  let settings;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    let spec;
+    if (arg === "--settings" && i + 1 < args.length) {
+      spec = args[++i];
+    } else if (typeof arg === "string" && arg.startsWith("--settings=")) {
+      spec = arg.slice("--settings=".length);
+    } else {
+      remainingArgs.push(arg);
+      continue;
+    }
+    const parsed = readSettingsSourceSync(spec, cwd);
+    if (parsed) {
+      settings = mergeSettingsObjects(settings, parsed);
+    } else {
+      remainingArgs.push("--settings", spec);
+    }
+  }
+  return { settings, remainingArgs };
+}
+
+function mergeSettingsObjects(base, overlay) {
+  if (!base) return overlay ? { ...overlay } : undefined;
+  if (!overlay) return { ...base };
+  const merged = { ...base, ...overlay };
+  if (base.env || overlay.env) {
+    merged.env = { ...(base.env ?? {}), ...(overlay.env ?? {}) };
+  }
+  if (base.permissions || overlay.permissions) {
+    const baseAsk = Array.isArray(base.permissions?.ask) ? base.permissions.ask : [];
+    const overlayAsk = Array.isArray(overlay.permissions?.ask) ? overlay.permissions.ask : [];
+    merged.permissions = {
+      ...(base.permissions ?? {}),
+      ...(overlay.permissions ?? {}),
+      ...(baseAsk.length || overlayAsk.length
+        ? { ask: [...new Set([...baseAsk, ...overlayAsk])] }
+        : {}),
+    };
+  }
+  return merged;
+}
+
+async function endpointFor(cwd, launchArgs) {
+  const { settings: launchSettings } = extractLaunchSettings(launchArgs, cwd);
+  if (typeof launchSettings?.env?.ANTHROPIC_BASE_URL === "string") {
+    return launchSettings.env.ANTHROPIC_BASE_URL;
+  }
   const paths = [
     join(cwd, ".claude", "settings.local.json"), join(cwd, ".claude", "settings.json"),
     join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "settings.json"),
@@ -121,7 +199,7 @@ export async function probe(sdk, signal) {
   }
   let customEndpoint = false;
   try {
-    const endpoint = new URL(await endpointFor(sdk.cwd));
+    const endpoint = new URL(await endpointFor(sdk.cwd, sdk.launchArgs));
     customEndpoint = endpoint.origin !== "https://api.anthropic.com";
   } catch { /* Stock endpoint or no override. */ }
   if (!customEndpoint && auth?.loggedIn === false) {
@@ -171,6 +249,18 @@ export function openQuery(sdk, prompt, controller, options) {
   let cli;
   let exited;
   let stderr = "";
+  const { settings: launchSettings, remainingArgs } = extractLaunchSettings(sdk.launchArgs, sdk.cwd);
+  const mergedSettings = mergeSettingsObjects(
+    launchSettings,
+    {
+      ...options.settings,
+      ...(sdk.autoCompactWindow ? {
+        autoCompactWindow: sdk.autoCompactWindow,
+        env: { ...options.settings?.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(sdk.autoCompactWindow) },
+      } : {}),
+      disableAllHooks: true,
+    },
+  );
   const runtime = sdk.api.query({
     prompt,
     options: {
@@ -183,20 +273,13 @@ export function openQuery(sdk, prompt, controller, options) {
       mcpServers: options.mcpServers ?? {},
       env: sdk.pinnedAliases?.includes(options.model)
         ? {...env, [`ANTHROPIC_DEFAULT_${options.model.toUpperCase()}_MODEL`]:options.model} : env,
-      settings: {
-        ...options.settings,
-        ...(sdk.autoCompactWindow ? {
-          autoCompactWindow: sdk.autoCompactWindow,
-          env: { ...options.settings?.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(sdk.autoCompactWindow) },
-        } : {}),
-        disableAllHooks: true,
-      },
+      settings: mergedSettings,
       stderr(data) {
         stderr = (stderr + data).slice(-8_192);
       },
       spawnClaudeCodeProcess({ command, args, cwd, env: childEnv, signal }) {
         const index = sdk.script ? Math.max(0, args.indexOf(sdk.cli) + 1) : 0;
-        const launch = [...args.slice(0, index), ...(sdk.launchArgs ?? []), ...args.slice(index)];
+        const launch = [...args.slice(0, index), ...remainingArgs, ...args.slice(index)];
         cli = spawn(sdk.script ? process.execPath : command, launch, {
           cwd, env: childEnv, signal, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
         });

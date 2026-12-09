@@ -19,6 +19,8 @@ pub(super) struct Transcript {
     pub(super) records: Vec<Record>,
     pub(super) tail: Vec<Record>,
     pub(super) oversized_lines: u64,
+    #[serde(default)]
+    pub(super) malformed_lines: u64,
 }
 
 impl Transcript {
@@ -59,12 +61,14 @@ impl Transcript {
                 if oversized {
                     self.oversized_lines += 1;
                 } else {
+                    let mut ignored_tail_malformed = 0u64;
                     parse(
                         provider,
                         &line,
                         &mut self.state.clone(),
                         &mut self.tail,
                         cutoff,
+                        &mut ignored_tail_malformed,
                     );
                 }
                 break;
@@ -73,7 +77,14 @@ impl Transcript {
             if oversized {
                 self.oversized_lines += 1;
             } else {
-                parse(provider, &line, &mut self.state, &mut self.records, cutoff);
+                parse(
+                    provider,
+                    &line,
+                    &mut self.state,
+                    &mut self.records,
+                    cutoff,
+                    &mut self.malformed_lines,
+                );
             }
         }
         Ok(())
@@ -133,7 +144,16 @@ fn parse(
     state: &mut State,
     records: &mut Vec<Record>,
     cutoff: i64,
+    malformed_lines: &mut u64,
 ) {
+    let trimmed = line.trim_ascii();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !trimmed.starts_with(b"{") {
+        *malformed_lines = malformed_lines.saturating_add(1);
+        return;
+    }
     let relevant = match provider {
         Provider::Codex => [
             b"\"token_count\"".as_slice(),
@@ -145,6 +165,9 @@ fn parse(
         .into_iter()
         .any(|marker| contains(line, marker)),
         Provider::Claude => contains(line, b"\"usage\"") && contains(line, b"\"assistant\""),
+        Provider::Antigravity => {
+            contains(line, b"\"input_tokens\"") || contains(line, b"\"output_tokens\"")
+        }
         Provider::Pi => contains(line, b"\"usage\"") || contains(line, b"\"session\""),
         _ => false,
     };
@@ -152,12 +175,14 @@ fn parse(
         return;
     }
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
+        *malformed_lines = malformed_lines.saturating_add(1);
         return;
     };
     let start = records.len();
     match provider {
         Provider::Codex => parse_codex(&value, state, records),
         Provider::Claude => parse_claude(&value, records),
+        Provider::Antigravity => parse_antigravity(&value, records),
         Provider::Pi => parse_pi(&value, state, records),
         _ => {}
     }
@@ -208,6 +233,32 @@ fn time(value: &Value) -> Option<i64> {
 
 fn key(parts: impl Serialize) -> Option<String> {
     serde_json::to_string(&parts).ok()
+}
+
+fn parse_antigravity(value: &Value, records: &mut Vec<Record>) {
+    let Some(at) = time(&value["created_at"]) else {
+        return;
+    };
+    let model = text(&value["model"]);
+    if model.is_empty() {
+        return;
+    }
+    let mut record = Record::new(Provider::Antigravity, at, model, "");
+    record.tokens = [
+        count(&value["input_tokens"]),
+        count(&value["cache_read_tokens"]),
+        0,
+        count(&value["output_tokens"]),
+    ];
+    for suffix in ["-xhigh", "-high", "-medium", "-low", "-minimal"] {
+        if let Some(base) = model.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            record.rate_model = Some(base.to_owned());
+            break;
+        }
+    }
+    records.push(record);
 }
 
 fn parse_claude(value: &Value, records: &mut Vec<Record>) {

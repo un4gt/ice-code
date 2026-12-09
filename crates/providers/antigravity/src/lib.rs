@@ -568,6 +568,37 @@ pub async fn probe(
     let launch = Launch::prepare(config, userdata, id, runtime).await?;
     probe_prepared(&launch, userdata, id, runtime).await
 }
+
+pub async fn refresh_quota(
+    config: &Config,
+    userdata: &Path,
+    id: &str,
+) -> io::Result<(Option<ice::provider::UsageLimits>, Option<String>)> {
+    let mut runtime = ProviderRuntime::default();
+    let launch = Launch::prepare(config, userdata, id, &mut runtime).await?;
+    if launch.settings.antigravity_auth == AntigravityAuth::GeminiApiKey {
+        return Ok((
+            None,
+            Some("Project usage and quota are unavailable with a Gemini API key".into()),
+        ));
+    }
+    if runtime
+        .version
+        .as_ref()
+        .and_then(|s| Version::parse(s).ok())
+        .is_some_and(|v| v >= Version::new(1, 5, 22))
+    {
+        match usage::read(&launch).await {
+            Ok(limits) => Ok((Some(limits), None)),
+            Err(error) => Ok((None, Some(error.to_string()))),
+        }
+    } else {
+        Ok((
+            None,
+            Some("Update to Antigravity 1.5.22 or later to read subscription quota".into()),
+        ))
+    }
+}
 async fn probe_prepared(
     launch: &Arc<Launch>,
     userdata: &Path,

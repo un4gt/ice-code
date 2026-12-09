@@ -1,16 +1,21 @@
 use std::{io, path::PathBuf, sync::Arc};
 
 use ice::{
-    orchestration::{InteractionMode, ModelSelection, PermissionMode, TurnOptions, timestamp},
+    environment::ThreadEnvironmentMode,
+    orchestration::{
+        InteractionMode, ModelSelection, PermissionMode, ThreadMutation, TurnOptions, timestamp,
+    },
     provider::ModelConfig,
     workspace,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{
     ServerState,
+    local::Session,
     orchestration::{NewThread, Prompt},
 };
 
@@ -95,7 +100,7 @@ struct Browse {
 pub(super) async fn project(state: &ServerState, payload: Value) -> io::Result<Value> {
     let input: ProjectCommand = decode(payload)?;
     let service = Arc::clone(&state.orchestration);
-    let (project, _) = match input {
+    match input {
         ProjectCommand::Create {
             project_id,
             title,
@@ -104,35 +109,171 @@ pub(super) async fn project(state: &ServerState, payload: Value) -> io::Result<V
             default_model_selection,
         } => {
             let cwd = state.cwd.clone();
-            let path = actix_web::web::block(move || {
-                workspace::open_directory(&workspace_root, &cwd, create_workspace_root_if_missing)
+            let (path, discovered) = actix_web::web::block(move || -> io::Result<_> {
+                let path = workspace::open_directory(
+                    &workspace_root,
+                    &cwd,
+                    create_workspace_root_if_missing,
+                )?;
+                let discovered = crate::local::project_folders::discover(&path);
+                Ok((path, discovered))
             })
             .await
             .map_err(io::Error::other)??;
-            service.edit(move |workspace| {
-                workspace.add_project(project_id, path, title, default_model_selection)
-            })?
+            let (project, _) = service.edit(move |workspace| {
+                let created =
+                    workspace.add_project(project_id, path, title, default_model_selection)?;
+                if let Some(entry) = workspace.projects.get_mut(&created.id) {
+                    entry.discovered_folders = discovered;
+                    return Ok(entry.clone());
+                }
+                Ok(created)
+            })?;
+            Ok(projection::project(&project))
         }
         ProjectCommand::Update {
             project_id,
             title,
+            workspace_root,
             default_model_selection,
-        } => service.edit(move |workspace| {
-            let project = workspace
-                .projects
-                .get_mut(&project_id)
-                .ok_or_else(|| missing("Project"))?;
-            if let Some(title) = title {
-                project.title = title;
+            auto_pull,
+            project_icon,
+            favicon_path,
+            default_thread_env_mode,
+            scripts,
+            pinned,
+            archived,
+        } => {
+            let scripts = scripts
+                .map(crate::mcp::projects::validate_scripts)
+                .transpose()?;
+            let resolved_root = if let Some(root) = workspace_root {
+                let cwd = state.cwd.clone();
+                Some(
+                    actix_web::web::block(move || -> io::Result<_> {
+                        let root = workspace::open_directory(&root, &cwd, false)?;
+                        let discovered = crate::local::project_folders::discover(&root);
+                        Ok((root, discovered))
+                    })
+                    .await
+                    .map_err(io::Error::other)??,
+                )
+            } else {
+                None
+            };
+            let (project, _) = service.edit(move |workspace| {
+                if let Some((root, _)) = &resolved_root {
+                    crate::mcp::projects::check_root_available(workspace, &project_id, root)?;
+                }
+                let project = workspace
+                    .projects
+                    .get_mut(&project_id)
+                    .ok_or_else(|| missing("Project"))?;
+                if let Some((root, discovered)) = resolved_root {
+                    crate::mcp::projects::check_tracked_folders(
+                        &root,
+                        &project.tracked_folder_names,
+                    )?;
+                    project.root = root;
+                    project.discovered_folders = discovered;
+                }
+                if let Some(title) = title {
+                    let trimmed = title.trim();
+                    if trimmed.is_empty() {
+                        return Err(invalid("Project title cannot be empty"));
+                    }
+                    project.title = trimmed.to_owned();
+                }
+                if let Some(selection) = default_model_selection {
+                    project.default_model = selection;
+                }
+                if let Some(auto_pull) = auto_pull {
+                    project.auto_pull = Some(auto_pull);
+                }
+                if let Some(icon) = project_icon {
+                    project.project_icon = icon;
+                }
+                if let Some(favicon) = favicon_path {
+                    project.favicon_path = favicon;
+                }
+                if let Some(mode) = default_thread_env_mode {
+                    project.default_thread_env_mode = mode;
+                }
+                if let Some(scripts) = scripts {
+                    project.scripts = scripts;
+                }
+                if let Some(pinned) = pinned {
+                    project.pinned_at = pinned.then(timestamp);
+                }
+                if let Some(archived) = archived {
+                    project.archived_at = archived.then(timestamp);
+                }
+                project.updated_at = timestamp();
+                Ok(project.clone())
+            })?;
+            Ok(projection::project(&project))
+        }
+        ProjectCommand::Delete { project_id, force } => {
+            let threads = service.read(|workspace| {
+                if !workspace.projects.contains_key(&project_id) {
+                    return Err(missing("Project"));
+                }
+                Ok(workspace
+                    .threads
+                    .values()
+                    .filter(|thread| thread.project_id == project_id && !thread.is_side_chat())
+                    .map(|thread| thread.id.clone())
+                    .collect::<Vec<_>>())
+            })??;
+            if !force && !threads.is_empty() {
+                return Err(invalid(
+                    "The project is not empty; force=true is required to delete it.",
+                ));
             }
-            if let Some(selection) = default_model_selection {
-                project.default_model = selection;
+            if force {
+                let session = Session(Arc::clone(&service));
+                for id in threads {
+                    session.delete_thread(&id).await?;
+                }
             }
-            project.updated_at = timestamp();
-            Ok(project.clone())
-        })?,
-    };
-    Ok(projection::project(&project))
+            let (deleted, _) = service.edit(move |workspace| {
+                let project = workspace
+                    .projects
+                    .get(&project_id)
+                    .ok_or_else(|| missing("Project"))?;
+                let mut deleted = projection::project(project);
+                let remaining: Vec<_> = workspace
+                    .threads
+                    .values()
+                    .filter(|thread| thread.project_id == project_id)
+                    .map(|thread| thread.id.clone())
+                    .collect();
+                if !force && !remaining.is_empty() {
+                    return Err(invalid(
+                        "The project is not empty; force=true is required to delete it.",
+                    ));
+                }
+                for thread in &remaining {
+                    if workspace.threads.contains_key(thread) {
+                        workspace.mutate_thread(
+                            thread,
+                            ThreadMutation::Delete,
+                            OffsetDateTime::now_utc(),
+                        )?;
+                    }
+                }
+                workspace.projects.remove(&project_id);
+                workspace
+                    .scheduled_tasks
+                    .retain(|_, task| task.project_id != project_id);
+                let at = timestamp();
+                deleted["updatedAt"] = json!(at);
+                deleted["deletedAt"] = json!(at);
+                Ok(deleted)
+            })?;
+            Ok(deleted)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -151,8 +292,25 @@ enum ProjectCommand {
     Update {
         project_id: String,
         title: Option<String>,
+        workspace_root: Option<PathBuf>,
         #[serde(default, deserialize_with = "present")]
         default_model_selection: Option<Option<ModelSelection>>,
+        auto_pull: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        project_icon: Option<Option<Value>>,
+        #[serde(default, deserialize_with = "present")]
+        favicon_path: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present")]
+        default_thread_env_mode: Option<Option<ThreadEnvironmentMode>>,
+        scripts: Option<Vec<Value>>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
+    #[serde(rename = "project.delete")]
+    Delete {
+        project_id: String,
+        #[serde(default)]
+        force: bool,
     },
 }
 
@@ -289,33 +447,240 @@ pub(super) async fn dispatch(
                 "Only latest-stable side chat forks are supported here",
             ));
         }
-        ThreadCommand::SideMode { thread_id } => service
-            .read(|ws| {
-                ws.threads
-                    .get(&thread_id)
-                    .filter(|t| t.is_side_chat())
-                    .map(|_| ws.sequence)
-            })?
-            .ok_or_else(|| unsupported("Side chat uses its fixed read-only mode"))?,
-        ThreadCommand::Discard {
+        ThreadCommand::RuntimeMode {
+            thread_id,
+            runtime_mode,
+        } => {
+            service
+                .edit(|workspace| {
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Ok(());
+                    }
+                    let Some(mode) = runtime_mode else {
+                        return Err(invalid("A runtimeMode is required"));
+                    };
+                    if !service.permission_supported(&thread.model.instance_id, mode) {
+                        return Err(invalid("Unsupported runtime mode for this provider"));
+                    }
+                    let mut options = thread
+                        .metadata
+                        .model_options
+                        .clone()
+                        .or_else(|| thread.local_runs().last().map(|run| run.options.clone()))
+                        .unwrap_or_default();
+                    options.permissions = Some(mode);
+                    service.validate_options(&thread.model, &options)?;
+                    thread.metadata.model_options = Some(options);
+                    thread.updated_at = timestamp();
+                    Ok(())
+                })?
+                .1
+        }
+        ThreadCommand::InteractionMode {
+            thread_id,
+            interaction_mode,
+        } => {
+            service
+                .edit(|workspace| {
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Err(missing("Thread"));
+                    }
+                    let mut options = thread
+                        .metadata
+                        .model_options
+                        .clone()
+                        .or_else(|| thread.local_runs().last().map(|run| run.options.clone()))
+                        .unwrap_or_default();
+                    options.interaction_mode = interaction_mode;
+                    service.validate_options(&thread.model, &options)?;
+                    thread.metadata.model_options = Some(options);
+                    thread.updated_at = timestamp();
+                    Ok(())
+                })?
+                .1
+        }
+        ThreadCommand::Archive { thread_id } => {
+            require_normal_thread(service, &thread_id)?;
+            Session(Arc::clone(service))
+                .mutate_thread(&thread_id, ThreadMutation::Archive(true))?;
+            service.read(|ws| ws.sequence)?
+        }
+        ThreadCommand::Unarchive { thread_id } => {
+            require_normal_thread(service, &thread_id)?;
+            Session(Arc::clone(service))
+                .mutate_thread(&thread_id, ThreadMutation::Archive(false))?;
+            service.read(|ws| ws.sequence)?
+        }
+        ThreadCommand::Delete {
             thread_id,
             only_if_unused: true,
         } => {
+            let (_, sequence) = service.delete_thread_if_unused(&thread_id)?;
+            sequence
+        }
+        ThreadCommand::Delete {
+            thread_id,
+            only_if_unused: false,
+        } => {
+            Session(Arc::clone(service))
+                .delete_thread(&thread_id)
+                .await?;
+            service.read(|ws| ws.sequence)?
+        }
+        ThreadCommand::Pin {
+            thread_id,
+            order_key,
+        } => {
+            let key = order_key
+                .map(|value| require_non_empty(&value, "orderKey"))
+                .transpose()?;
             service
-                .edit(|ws| {
-                    if let Some(thread) = ws.threads.get(&thread_id) {
-                        if !thread.is_side_chat() {
-                            return Err(unsupported("Expected an unused side chat"));
-                        }
-                        if thread.runs.is_empty() {
-                            ws.threads.remove(&thread_id);
-                        }
+                .edit(|workspace| {
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Err(missing("Thread"));
+                    }
+                    workspace.mutate_thread(
+                        &thread_id,
+                        ThreadMutation::Pin(true),
+                        OffsetDateTime::now_utc(),
+                    )?;
+                    if let Some(key) = key {
+                        workspace.thread_mut(&thread_id)?.metadata.pin_order_key = Some(key);
                     }
                     Ok(())
                 })?
                 .1
         }
-        ThreadCommand::Discard { .. } => return Err(unsupported("Expected an unused side chat")),
+        ThreadCommand::Unpin { thread_id } => {
+            require_normal_thread(service, &thread_id)?;
+            Session(Arc::clone(service)).mutate_thread(&thread_id, ThreadMutation::Pin(false))?;
+            service.read(|ws| ws.sequence)?
+        }
+        ThreadCommand::PinReorder {
+            thread_id,
+            order_key,
+        } => {
+            let key = require_non_empty(&order_key, "orderKey")?;
+            service
+                .edit(|workspace| {
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Err(missing("Thread"));
+                    }
+                    if thread.metadata.pinned_at.is_none() {
+                        return Err(invalid("Only pinned threads can be reordered"));
+                    }
+                    thread.metadata.pin_order_key = Some(key);
+                    Ok(())
+                })?
+                .1
+        }
+        ThreadCommand::ActiveReorder {
+            thread_id,
+            order_key,
+        } => {
+            let key = require_non_empty(&order_key, "orderKey")?;
+            service
+                .edit(|workspace| {
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Err(missing("Thread"));
+                    }
+                    thread.metadata.active_order_key = Some(key);
+                    Ok(())
+                })?
+                .1
+        }
+        ThreadCommand::Settle {
+            thread_id,
+            expected_latest_run_id,
+            settled_at,
+        } => {
+            let custom_settled_at = settled_at
+                .as_deref()
+                .map(|raw| parse_iso(raw, "settledAt").map(|_| raw.to_owned()))
+                .transpose()?;
+            let sequence = service
+                .edit(|workspace| {
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Err(missing("Thread"));
+                    }
+                    if let Some(expected) = expected_latest_run_id
+                        && thread.local_runs().last().map(|r| r.id) != Some(expected)
+                    {
+                        return Err(invalid("Thread latest run has changed"));
+                    }
+                    workspace.mutate_thread(
+                        &thread_id,
+                        ThreadMutation::Settle,
+                        OffsetDateTime::now_utc(),
+                    )?;
+                    if let Some(at) = custom_settled_at {
+                        workspace.thread_mut(&thread_id)?.metadata.settled_at = Some(at);
+                    }
+                    Ok(())
+                })?
+                .1;
+            if let Err(error) = service.terminals.settle(&thread_id) {
+                eprintln!("ice code: could not settle terminal for {thread_id}: {error}");
+            }
+            sequence
+        }
+        ThreadCommand::Unsettle {
+            thread_id,
+            restore_unsettled_at,
+        } => {
+            let restored = match restore_unsettled_at {
+                Some(Some(raw)) => {
+                    parse_iso(&raw, "restoreUnsettledAt")?;
+                    Some(Some(raw))
+                }
+                Some(None) => Some(None),
+                None => None,
+            };
+            service
+                .edit(|workspace| {
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Err(missing("Thread"));
+                    }
+                    workspace.mutate_thread(
+                        &thread_id,
+                        ThreadMutation::Activate,
+                        OffsetDateTime::now_utc(),
+                    )?;
+                    if let Some(restored) = restored {
+                        workspace.thread_mut(&thread_id)?.metadata.activated_at = restored;
+                    }
+                    Ok(())
+                })?
+                .1
+        }
+        ThreadCommand::Snooze {
+            thread_id,
+            snoozed_until,
+        } => {
+            require_normal_thread(service, &thread_id)?;
+            let until = parse_iso(&snoozed_until, "snoozedUntil")?;
+            Session(Arc::clone(service))
+                .mutate_thread(&thread_id, ThreadMutation::Snooze(until))?;
+            service.read(|ws| ws.sequence)?
+        }
+        ThreadCommand::Unsnooze { thread_id } => {
+            require_normal_thread(service, &thread_id)?;
+            Session(Arc::clone(service)).mutate_thread(&thread_id, ThreadMutation::Wake)?;
+            service.read(|ws| ws.sequence)?
+        }
+        ThreadCommand::MarkUnread { thread_id } => {
+            require_normal_thread(service, &thread_id)?;
+            Session(Arc::clone(service))
+                .mutate_thread(&thread_id, ThreadMutation::SetUnread(true))?;
+            service.read(|ws| ws.sequence)?
+        }
         ThreadCommand::Create {
             thread_id,
             project_id,
@@ -511,15 +876,40 @@ pub(super) async fn dispatch(
                 })?
                 .1
         }
-        ThreadCommand::Visit { thread_id } => service
-            .read(|workspace| {
-                workspace
-                    .threads
-                    .get(&thread_id)
-                    .filter(|thread| !thread.is_side_chat())
-                    .map(|_| workspace.sequence)
-            })?
-            .ok_or_else(|| missing("Thread"))?,
+        ThreadCommand::Visit {
+            thread_id,
+            visited_at,
+        } => {
+            let parsed_visit = visited_at
+                .as_deref()
+                .map(|raw| parse_iso(raw, "visitedAt").map(|dt| (raw.to_owned(), dt)))
+                .transpose()?;
+            service
+                .edit(|workspace| {
+                    let thread = workspace.thread_mut(&thread_id)?;
+                    if thread.is_side_chat() {
+                        return Err(missing("Thread"));
+                    }
+                    thread.metadata.unread = false;
+                    let next = match parsed_visit {
+                        Some((raw, next_dt)) => {
+                            let existing_newer = thread
+                                .metadata
+                                .last_visited_at
+                                .as_deref()
+                                .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+                                .is_some_and(|existing| existing > next_dt);
+                            if existing_newer { None } else { Some(raw) }
+                        }
+                        None => Some(timestamp()),
+                    };
+                    if let Some(at) = next {
+                        thread.metadata.last_visited_at = Some(at);
+                    }
+                    Ok(())
+                })?
+                .1
+        }
     };
     Ok(json!({"sequence": sequence}))
 }
@@ -544,13 +934,63 @@ enum ThreadCommand {
         source_point: Value,
     },
     #[serde(rename = "thread.runtime-mode.set")]
-    SideMode { thread_id: String },
+    RuntimeMode {
+        thread_id: String,
+        runtime_mode: Option<PermissionMode>,
+    },
+    #[serde(rename = "thread.interaction-mode.set")]
+    InteractionMode {
+        thread_id: String,
+        interaction_mode: InteractionMode,
+    },
+    #[serde(rename = "thread.archive")]
+    Archive { thread_id: String },
+    #[serde(rename = "thread.unarchive")]
+    Unarchive { thread_id: String },
     #[serde(rename = "thread.delete")]
-    Discard {
+    Delete {
         thread_id: String,
         #[serde(default)]
         only_if_unused: bool,
     },
+    #[serde(rename = "thread.pin")]
+    Pin {
+        thread_id: String,
+        order_key: Option<String>,
+    },
+    #[serde(rename = "thread.unpin")]
+    Unpin { thread_id: String },
+    #[serde(rename = "thread.pin.reorder")]
+    PinReorder {
+        thread_id: String,
+        order_key: String,
+    },
+    #[serde(rename = "thread.active.reorder")]
+    ActiveReorder {
+        thread_id: String,
+        order_key: String,
+    },
+    #[serde(rename = "thread.settle")]
+    Settle {
+        thread_id: String,
+        expected_latest_run_id: Option<Uuid>,
+        settled_at: Option<String>,
+    },
+    #[serde(rename = "thread.unsettle")]
+    Unsettle {
+        thread_id: String,
+        #[serde(default, deserialize_with = "present")]
+        restore_unsettled_at: Option<Option<String>>,
+    },
+    #[serde(rename = "thread.snooze")]
+    Snooze {
+        thread_id: String,
+        snoozed_until: String,
+    },
+    #[serde(rename = "thread.unsnooze")]
+    Unsnooze { thread_id: String },
+    #[serde(rename = "thread.mark-unread")]
+    MarkUnread { thread_id: String },
     #[serde(rename = "thread.create")]
     Create {
         thread_id: String,
@@ -592,7 +1032,42 @@ enum ThreadCommand {
         model_selection: ModelConfig,
     },
     #[serde(rename = "thread.visit")]
-    Visit { thread_id: String },
+    Visit {
+        thread_id: String,
+        visited_at: Option<String>,
+    },
+}
+
+fn require_normal_thread(
+    service: &crate::orchestration::Orchestration,
+    thread_id: &str,
+) -> io::Result<()> {
+    service
+        .read(|ws| {
+            ws.threads
+                .get(thread_id)
+                .filter(|t| !t.is_side_chat())
+                .map(|_| ())
+        })?
+        .ok_or_else(|| missing("Thread"))
+}
+
+fn require_non_empty(value: &str, field: &str) -> io::Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(invalid(format!("{field} cannot be empty")))
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn parse_iso(value: &str, field: &str) -> io::Result<OffsetDateTime> {
+    OffsetDateTime::parse(value.trim(), &Rfc3339)
+        .map_err(|_| invalid(format!("{field} must be a valid RFC 3339 timestamp")))
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 #[derive(Deserialize)]

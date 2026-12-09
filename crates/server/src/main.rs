@@ -1,7 +1,10 @@
 use std::{io, net::IpAddr, path::PathBuf};
 
 use clap::Parser;
-use ice_code_server::launch::{DEFAULT_PORT, LaunchOptions, run, standalone_web_dir};
+use ice_code_server::{
+    api_schema,
+    launch::{DEFAULT_PORT, LaunchOptions, run, standalone_web_dir},
+};
 use url::Url;
 
 #[derive(Parser)]
@@ -10,6 +13,10 @@ struct Options {
     /// Update ice-server using the updater installed by the release installer.
     #[arg(long, exclusive = true)]
     update: bool,
+
+    /// Export the server OpenAPI 3.1 schema JSON to a file path (or `-` for stdout).
+    #[arg(long, exclusive = true, value_name = "PATH")]
+    export_openapi: Option<PathBuf>,
 
     /// Shut down when the parent closes standard input.
     #[arg(long)]
@@ -43,6 +50,9 @@ fn main() -> io::Result<()> {
     let options = Options::parse();
     if options.update {
         return ice::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    }
+    if let Some(path) = options.export_openapi {
+        return api_schema::write_openapi(&path);
     }
     run(LaunchOptions {
         parent_stdin: options.parent_stdin,

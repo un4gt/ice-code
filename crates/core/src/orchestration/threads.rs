@@ -11,10 +11,18 @@ const AUTO_SETTLE_AFTER: Duration = Duration::days(7);
 #[serde(default)]
 pub struct ThreadMetadata {
     pub pinned_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_order_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_order_key: Option<String>,
     pub settled_at: Option<String>,
     pub snoozed_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_at: Option<String>,
     pub archived_at: Option<String>,
     pub unread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_visited_at: Option<String>,
     pub activated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_options: Option<TurnOptions>,
@@ -142,20 +150,29 @@ impl Workspace {
                 }
                 thread.metadata.settled_at = None;
                 thread.metadata.snoozed_until = None;
+                thread.metadata.snoozed_at = None;
             }
-            ThreadMutation::Pin(false) => thread.metadata.pinned_at = None,
+            ThreadMutation::Pin(false) => {
+                thread.metadata.pinned_at = None;
+                thread.metadata.pin_order_key = None;
+            }
             ThreadMutation::Settle => {
                 if thread.metadata.settled_at.is_none() {
                     thread.metadata.settled_at = Some(format_date(now)?);
                 }
                 thread.metadata.pinned_at = None;
+                thread.metadata.pin_order_key = None;
                 thread.metadata.snoozed_until = None;
+                thread.metadata.snoozed_at = None;
+                thread.metadata.activated_at = None;
             }
             ThreadMutation::Activate => {
                 thread.metadata.activated_at = Some(format_date(now)?);
                 thread.metadata.pinned_at = None;
+                thread.metadata.pin_order_key = None;
                 thread.metadata.settled_at = None;
                 thread.metadata.snoozed_until = None;
+                thread.metadata.snoozed_at = None;
                 thread.metadata.archived_at = None;
             }
             ThreadMutation::Snooze(until) => {
@@ -174,7 +191,9 @@ impl Workspace {
                     ));
                 }
                 thread.metadata.snoozed_until = Some(format_date(until)?);
+                thread.metadata.snoozed_at = Some(format_date(now)?);
                 thread.metadata.pinned_at = None;
+                thread.metadata.pin_order_key = None;
                 thread.metadata.settled_at = None;
             }
             ThreadMutation::Wake => {
@@ -192,7 +211,12 @@ impl Workspace {
                 thread.metadata.title_regeneration = None;
                 thread.updated_at = format_date(now)?;
             }
-            ThreadMutation::SetUnread(unread) => thread.metadata.unread = unread,
+            ThreadMutation::SetUnread(unread) => {
+                thread.metadata.unread = unread;
+                if unread {
+                    thread.metadata.last_visited_at = None;
+                }
+            }
             ThreadMutation::Archive(true) => {
                 if thread.metadata.archived_at.is_none() {
                     thread.metadata.archived_at = Some(format_date(now)?);
@@ -292,6 +316,7 @@ impl Thread {
 
     fn wake_at(&mut self, at: String) {
         self.metadata.snoozed_until = None;
+        self.metadata.snoozed_at = None;
         self.metadata.activated_at = Some(at);
     }
 

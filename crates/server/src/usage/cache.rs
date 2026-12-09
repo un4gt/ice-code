@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Provider, RETENTION_MS, Record, Snapshot,
+    Provider, RETENTION_MS, Record, Snapshot, SourceSnapshot,
     opencode::{self, Database},
     sources::{Format, Source},
     transcript::Transcript,
@@ -22,11 +22,22 @@ const FILE_SLACK_MS: i64 = 36 * 3_600_000;
 const LEGACY_SIZE_LIMIT: u64 = 8 * 1024 * 1024;
 const CACHE_FILE: &str = "usage-index-v1.sqlite3";
 type FileKey = (Provider, PathBuf);
+type SourceKey = (Provider, PathBuf);
+
+#[derive(Clone, Copy, Default)]
+struct SourceScanStats {
+    exists: bool,
+    scanned_files: usize,
+    skipped_files: usize,
+    partial: bool,
+}
 
 pub(super) struct Cache {
     connection: Connection,
     files: BTreeMap<FileKey, CachedFile>,
     sources: BTreeSet<Source>,
+    source_stats: BTreeMap<SourceKey, SourceScanStats>,
+    source_snapshots: Vec<SourceSnapshot>,
     records: BTreeMap<Provider, Arc<[Record]>>,
     scanned_at: Option<i64>,
     warnings: Vec<String>,
@@ -164,6 +175,15 @@ impl CachedFile {
             Usage::Legacy(record) => record.iter().for_each(emit),
         }
     }
+
+    fn malformed_records(&self) -> u64 {
+        match &self.usage {
+            Usage::Transcript(transcript) => transcript
+                .oversized_lines
+                .saturating_add(transcript.malformed_lines),
+            Usage::Database(_) | Usage::Legacy(_) => 0,
+        }
+    }
 }
 
 impl Cache {
@@ -206,6 +226,8 @@ impl Cache {
             connection,
             files,
             sources: BTreeSet::new(),
+            source_stats: BTreeMap::new(),
+            source_snapshots: Vec::new(),
             records: BTreeMap::new(),
             scanned_at,
             warnings: Vec::new(),
@@ -215,27 +237,37 @@ impl Cache {
     pub(super) fn snapshot(&self, environment: EnvironmentIdentity) -> Snapshot {
         Snapshot {
             environment,
+            providers: BTreeSet::new(),
             records: self.records.clone(),
+            sources: self.source_snapshots.clone(),
             scanned_at: self.scanned_at,
             warnings: self.warnings.clone(),
         }
     }
 
     pub(super) fn select_sources(&mut self, sources: BTreeSet<Source>, now: i64) {
-        if self.sources == sources {
+        if self.sources == sources && (!sources.is_empty() || self.source_snapshots.is_empty()) {
             return;
         }
         self.sources = sources;
         self.warnings.clear();
+        let cutoff = now - RETENTION_MS;
         self.records = Provider::READERS
             .into_iter()
+            .filter(|provider| {
+                self.sources
+                    .iter()
+                    .any(|source| source.provider == *provider)
+            })
             .map(|provider| {
                 (
                     provider,
-                    collect_records(&self.files, &self.sources, provider, now - RETENTION_MS),
+                    collect_records(&self.files, &self.sources, provider, cutoff),
                 )
             })
             .collect();
+        self.source_snapshots =
+            build_source_snapshots(&self.files, &self.sources, &self.source_stats, cutoff);
     }
 
     pub(super) fn refresh(&mut self, sources: BTreeSet<Source>, now: i64) -> io::Result<()> {
@@ -244,12 +276,18 @@ impl Cache {
         let mut updates = BTreeMap::new();
         let mut found = BTreeSet::new();
         let mut partial = BTreeSet::new();
+        let mut next_stats: BTreeMap<SourceKey, SourceScanStats> = BTreeMap::new();
         for source in &self.sources {
-            let (files, failed) = source.files();
-            if failed {
+            let group_key = (source.provider, source.logical_root());
+            let stats = next_stats.entry(group_key).or_default();
+            let listing = source.files();
+            stats.exists |= listing.root_exists;
+            stats.skipped_files = stats.skipped_files.saturating_add(listing.skipped);
+            if listing.partial {
+                stats.partial = true;
                 partial.insert(source.provider);
             }
-            for (path, metadata) in files {
+            for (path, metadata) in listing.files {
                 let id = (source.provider, path.clone());
                 let stamp = Stamp::of(&path, source.format, &metadata);
                 if source.format != Format::Database
@@ -266,13 +304,17 @@ impl Cache {
                 if previous.is_some_and(|previous| {
                     previous.stamp == stamp && previous.source.format == source.format
                 }) {
+                    stats.scanned_files = stats.scanned_files.saturating_add(1);
                     continue;
                 }
                 match CachedFile::read(source, &path, stamp, previous, cutoff) {
                     Ok(file) => {
                         updates.insert(id, file);
+                        stats.scanned_files = stats.scanned_files.saturating_add(1);
                     }
                     Err(_) => {
+                        stats.skipped_files = stats.skipped_files.saturating_add(1);
+                        stats.partial = true;
                         partial.insert(source.provider);
                     }
                 }
@@ -319,6 +361,9 @@ impl Cache {
                 collect_records(&self.files, &self.sources, provider, cutoff),
             );
         }
+        self.source_stats = next_stats;
+        self.source_snapshots =
+            build_source_snapshots(&self.files, &self.sources, &self.source_stats, cutoff);
         self.scanned_at = Some(now);
         self.warnings = partial
             .into_iter()
@@ -454,6 +499,61 @@ fn collect_records(
     }
     records.sort_by_key(|record| record.at);
     records.into()
+}
+
+fn build_source_snapshots(
+    files: &BTreeMap<FileKey, CachedFile>,
+    sources: &BTreeSet<Source>,
+    stats_map: &BTreeMap<SourceKey, SourceScanStats>,
+    cutoff: i64,
+) -> Vec<SourceSnapshot> {
+    let mut grouped: BTreeMap<SourceKey, BTreeSet<Source>> = BTreeMap::new();
+    for source in sources {
+        grouped
+            .entry((source.provider, source.logical_root()))
+            .or_default()
+            .insert(source.clone());
+    }
+    grouped
+        .into_iter()
+        .map(|((provider, root), group_sources)| {
+            let matching_files: Vec<&CachedFile> = files
+                .values()
+                .filter(|file| {
+                    file.source.provider == provider && contains_file(&group_sources, file)
+                })
+                .collect();
+            let malformed_records = matching_files.iter().fold(0u64, |acc, file| {
+                acc.saturating_add(file.malformed_records())
+            });
+            let records = collect_records(files, &group_sources, provider, cutoff);
+            let (exists, scanned_files, skipped_files, partial) =
+                match stats_map.get(&(provider, root.clone())) {
+                    Some(stats) => (
+                        stats.exists,
+                        stats.scanned_files,
+                        stats.skipped_files,
+                        stats.partial,
+                    ),
+                    None => (
+                        !matching_files.is_empty() || root.exists(),
+                        matching_files.len(),
+                        0,
+                        false,
+                    ),
+                };
+            SourceSnapshot {
+                provider,
+                root,
+                exists,
+                scanned_files,
+                skipped_files,
+                malformed_records,
+                partial,
+                records,
+            }
+        })
+        .collect()
 }
 
 fn contains_file(sources: &BTreeSet<Source>, file: &CachedFile) -> bool {

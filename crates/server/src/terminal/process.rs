@@ -103,9 +103,7 @@ impl Process {
             .to_string_lossy();
         let args: &[&str] =
             if name.eq_ignore_ascii_case("pwsh") || name.eq_ignore_ascii_case("powershell") {
-                let load_profile = env::var_os("ICE_TERMINAL_LOAD_PROFILE")
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                if load_profile {
+                if load_powershell_profile(variables) {
                     &["-NoLogo", "-NoExit"]
                 } else {
                     &["-NoLogo", "-NoProfile", "-NoExit"]
@@ -458,6 +456,22 @@ fn command(cwd: &Path, variables: &BTreeMap<String, String>) -> io::Result<Comma
 }
 
 #[cfg(windows)]
+fn load_powershell_profile(variables: &BTreeMap<String, String>) -> bool {
+    let no_profile = variables
+        .get("ICE_TERMINAL_NO_PROFILE")
+        .map(OsString::from)
+        .or_else(|| env::var_os("ICE_TERMINAL_NO_PROFILE"));
+    if no_profile.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")) {
+        return false;
+    }
+    let load_profile = variables
+        .get("ICE_TERMINAL_LOAD_PROFILE")
+        .map(OsString::from)
+        .or_else(|| env::var_os("ICE_TERMINAL_LOAD_PROFILE"));
+    !load_profile.is_some_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
+}
+
+#[cfg(windows)]
 fn default_shell() -> Option<OsString> {
     let path = env::var_os("PATH").unwrap_or_default();
     ["pwsh.exe", "powershell.exe"]
@@ -491,6 +505,21 @@ mod windows_tests {
     use ice::terminal::{EventKind, Key};
     use std::time::Instant;
 
+    #[test]
+    fn powershell_profile_loads_by_default_and_honors_opt_out() {
+        let mut vars = BTreeMap::new();
+        if env::var_os("ICE_TERMINAL_NO_PROFILE").is_none()
+            && env::var_os("ICE_TERMINAL_LOAD_PROFILE").is_none()
+        {
+            assert!(load_powershell_profile(&vars));
+        }
+        vars.insert("ICE_TERMINAL_NO_PROFILE".into(), "1".into());
+        assert!(!load_powershell_profile(&vars));
+        vars.clear();
+        vars.insert("ICE_TERMINAL_LOAD_PROFILE".into(), "false".into());
+        assert!(!load_powershell_profile(&vars));
+    }
+
     #[tokio::test]
     async fn windows_terminal_unblocks_conpty_and_stops_promptly() -> io::Result<()> {
         let work = tempfile::tempdir()?;
@@ -507,7 +536,8 @@ mod windows_tests {
             Arc::clone(&manager.notifications),
         ));
         let started = Instant::now();
-        let mut process = Process::start(Arc::clone(&shared), work.path(), size, &BTreeMap::new())?;
+        let vars = BTreeMap::from([("ICE_TERMINAL_NO_PROFILE".into(), "1".into())]);
+        let mut process = Process::start(Arc::clone(&shared), work.path(), size, &vars)?;
         let saw_ready = tokio::time::timeout(Duration::from_secs(5), async {
             let mut output = String::new();
             let mut sent_echo = false;

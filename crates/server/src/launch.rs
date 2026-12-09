@@ -130,6 +130,7 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
     }
     let startup_credential = Uuid::new_v4();
     let auth = auth::BrowserAuth::open(&state_dir, address.port(), Some(startup_credential))?;
+    auth.set_remote_reachable(!address.ip().is_loopback());
     let state = state_for(
         address,
         orchestration.clone(),
@@ -254,6 +255,7 @@ pub(crate) fn state_for(
         web_dir: None,
         dev_url: None,
         auth,
+        assets: Arc::new(rpc::assets::AssetRegistry::default()),
         environment,
         config,
         lifecycle,
@@ -280,6 +282,10 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
         )
         .route("/api/auth/browser-session", web::post().to(auth::exchange))
         .route("/api/auth/logout", web::post().to(auth::logout))
+        .route(
+            "/api/assets/{token}/{name}",
+            web::get().to(rpc::assets::serve),
+        )
         .route(
             "/api/orchestration/threads/{thread}/visualizations/{reply}",
             web::get().to(rpc::visualization_document),

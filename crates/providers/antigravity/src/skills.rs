@@ -179,6 +179,7 @@ pub fn discover(cwd: &Path, profile: &Path, home: Option<&Path>) -> io::Result<V
     };
     if let Some(home) = home {
         scan.directory(&home.join(".gemini/config/skills"), "user", false, &[])?;
+        scan.directory(&home.join(".gemini/skills"), "user", false, &[])?;
     }
     scan.directory(&cwd.join(".gemini/skills"), "project", false, &[])?;
     if let Some(home) = home {
@@ -188,6 +189,15 @@ pub fn discover(cwd: &Path, profile: &Path, home: Option<&Path>) -> io::Result<V
             false,
             &[],
         )?;
+        scan.directory(
+            &home.join(".gemini/antigravity-cli/builtin/skills"),
+            "builtin",
+            true,
+            &[],
+        )?;
+        for parent in [".agents", ".agent"] {
+            scan.directory(&home.join(parent).join("skills"), "user", true, &[])?;
+        }
     }
     for parent in [".agents", ".agent"] {
         scan.directory(&cwd.join(parent).join("skills"), "project", true, &[])?;
@@ -201,6 +211,15 @@ pub fn discover(cwd: &Path, profile: &Path, home: Option<&Path>) -> io::Result<V
             &[],
             &mut visited,
         )?;
+        if let Some(home) = home {
+            scan.manifest(
+                &home.join(parent).join("skills.json"),
+                home,
+                "user",
+                &[],
+                &mut visited,
+            )?;
+        }
     }
     for dir in [
         Some(profile.join("config")),
@@ -212,4 +231,37 @@ pub fn discover(cwd: &Path, profile: &Path, home: Option<&Path>) -> io::Result<V
         scan.manifest(&dir.join("skills.json"), &dir, "user", &[], &mut visited)?;
     }
     Ok(scan.skills)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_includes_user_agents_and_builtin_skills() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().join("workspace");
+        let profile = root.path().join("profile");
+        let home = root.path().join("home");
+        fs::create_dir_all(&cwd)?;
+        fs::create_dir_all(&profile)?;
+        let global_skill = home.join(".agents/skills/git-commit");
+        let builtin_skill = home.join(".gemini/antigravity-cli/builtin/skills/agy-guide");
+        fs::create_dir_all(&global_skill)?;
+        fs::create_dir_all(&builtin_skill)?;
+        fs::write(
+            global_skill.join("SKILL.md"),
+            "---\nname: git-commit\ndescription: Commit changes\n---\n",
+        )?;
+        fs::write(
+            builtin_skill.join("SKILL.md"),
+            "---\nname: agy-guide\ndescription: Builtin guide\n---\n",
+        )?;
+
+        let skills = discover(&cwd, &profile, Some(&home))?;
+        let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(names.contains(&"git-commit"), "found: {names:?}");
+        assert!(names.contains(&"agy-guide"), "found: {names:?}");
+        Ok(())
+    }
 }

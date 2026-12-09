@@ -73,31 +73,34 @@ impl std::fmt::Debug for Sharing {
 
 impl Sharing {
     pub fn start(session: &Session, directory: &Path) -> io::Result<Self> {
-        let settings = rusqlite::Connection::open(directory.join("sharing.sqlite3"))
-            .map_err(io::Error::other)?;
-        settings
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS listener (id INTEGER PRIMARY KEY, port INTEGER NOT NULL, lan INTEGER NOT NULL);
-                 INSERT OR IGNORE INTO listener VALUES(1,0,0);
-                 CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-            )
-            .map_err(io::Error::other)?;
-        let lan: bool = settings
-            .query_row("SELECT lan FROM listener WHERE id=1", [], |row| row.get(0))
-            .map_err(io::Error::other)?;
-        let primary_network = settings
-            .query_row(
-                "SELECT value FROM preferences WHERE key=?1",
-                [PRIMARY_NETWORK_IP_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(io::Error::other)?
-            .and_then(|value| value.parse::<Ipv4Addr>().ok());
-        // Always clear legacy persisted ephemeral ports so startups prefer DEFAULT_PORT again.
-        settings
-            .execute("UPDATE listener SET port=0 WHERE id=1", [])
-            .map_err(io::Error::other)?;
+        let (lan, primary_network) = {
+            let settings = rusqlite::Connection::open(directory.join("sharing.sqlite3"))
+                .map_err(io::Error::other)?;
+            settings
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS listener (id INTEGER PRIMARY KEY, port INTEGER NOT NULL, lan INTEGER NOT NULL);
+                     INSERT OR IGNORE INTO listener VALUES(1,0,0);
+                     CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+                )
+                .map_err(io::Error::other)?;
+            let lan: bool = settings
+                .query_row("SELECT lan FROM listener WHERE id=1", [], |row| row.get(0))
+                .map_err(io::Error::other)?;
+            let primary_network = settings
+                .query_row(
+                    "SELECT value FROM preferences WHERE key=?1",
+                    [PRIMARY_NETWORK_IP_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(io::Error::other)?
+                .and_then(|value| value.parse::<Ipv4Addr>().ok());
+            // Always clear legacy persisted ephemeral ports so startups prefer DEFAULT_PORT again.
+            settings
+                .execute("UPDATE listener SET port=0 WHERE id=1", [])
+                .map_err(io::Error::other)?;
+            (lan, primary_network)
+        };
         let socket = bind_local_listener()?;
         let address = socket.local_addr()?;
         let auth = BrowserAuth::open(directory, address.port(), None)?;
@@ -135,13 +138,22 @@ impl Sharing {
         self.network.len()
     }
     pub fn network_endpoints(&self) -> Vec<NetworkEndpoint> {
-        self.network
+        if self.network.is_empty() {
+            return Vec::new();
+        }
+        let mut endpoints: Vec<NetworkEndpoint> = self
+            .network
             .iter()
             .map(|listener| NetworkEndpoint {
                 label: listener.label.clone(),
                 address: listener.address,
             })
-            .collect()
+            .collect();
+        endpoints.push(NetworkEndpoint {
+            label: String::new(),
+            address: self.local.address,
+        });
+        endpoints
     }
     pub fn set_primary_network_address(&mut self, address: SocketAddr) -> io::Result<()> {
         let IpAddr::V4(ip) = address.ip() else {
@@ -150,11 +162,12 @@ impl Sharing {
                 "Default network address must be an IPv4 endpoint",
             ));
         };
-        if !self
-            .network
-            .iter()
-            .any(|listener| listener.address == address)
-        {
+        let active = (!self.network.is_empty() && address == self.local.address)
+            || self
+                .network
+                .iter()
+                .any(|listener| listener.address == address);
+        if !active {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "Selected network address is not active",
@@ -173,15 +186,22 @@ impl Sharing {
         self.local.address
     }
     pub fn address(&self) -> SocketAddr {
-        self.primary_network
-            .and_then(|preferred| {
-                self.network
-                    .iter()
-                    .find(|listener| listener.address.ip() == IpAddr::V4(preferred))
-            })
-            .or_else(|| self.network.first())
-            .unwrap_or(&self.local)
-            .address
+        if self.network.is_empty() {
+            return self.local.address;
+        }
+        if let Some(preferred) = self.primary_network {
+            if IpAddr::V4(preferred) == self.local.address.ip() {
+                return self.local.address;
+            }
+            if let Some(listener) = self
+                .network
+                .iter()
+                .find(|listener| listener.address.ip() == IpAddr::V4(preferred))
+            {
+                return listener.address;
+            }
+        }
+        self.network.first().unwrap_or(&self.local).address
     }
     pub fn set_network(&mut self, enabled: bool) -> io::Result<()> {
         if self.network() == enabled && self.restore_error.is_none() {
@@ -273,6 +293,7 @@ pub(crate) fn preferred_lan_ip() -> Option<Ipv4Addr> {
 fn ranked_lan_interfaces() -> io::Result<Vec<(String, Ipv4Addr)>> {
     let entries = if_addrs::get_if_addrs()?
         .into_iter()
+        .filter(|iface| iface.oper_status != if_addrs::IfOperStatus::Down)
         .filter_map(|iface| match iface.ip() {
             std::net::IpAddr::V4(ip) => Some((iface.name, ip)),
             _ => None,
@@ -465,6 +486,14 @@ mod tests {
     use super::*;
     use ice::http::{Client, Method, Options};
 
+    async fn read_text(mut response: ice::http::Response) -> io::Result<String> {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).map_err(io::Error::other)
+    }
+
     #[test]
     fn rank_lan_candidates_prefers_physical_private_lan_over_vpn_and_apipa() {
         let candidates = vec![
@@ -588,14 +617,6 @@ mod tests {
         state.web_dir = discovered;
         let _listener = listen(socket, String::new(), &state)?;
 
-        async fn read_text(mut response: ice::http::Response) -> io::Result<String> {
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                body.extend_from_slice(&chunk);
-            }
-            String::from_utf8(body).map_err(io::Error::other)
-        }
-
         let http = Client::new(Options {
             timeout: Some(Duration::from_secs(5)),
             ..Options::default()
@@ -656,6 +677,10 @@ mod tests {
                     label: "Tailscale".into(),
                     address: second,
                 },
+                NetworkEndpoint {
+                    label: String::new(),
+                    address: sharing.local_address(),
+                },
             ]
         );
 
@@ -668,6 +693,10 @@ mod tests {
                 |row| row.get(0),
             )?;
         assert_eq!(persisted, "100.88.12.5");
+
+        let local = sharing.local_address();
+        sharing.set_primary_network_address(local)?;
+        assert_eq!(sharing.address(), local);
         Ok(())
     }
 
@@ -710,6 +739,16 @@ mod tests {
                 .any(|client| client.id == link.id && !client.pending)
         );
 
+        let session_lan: serde_json::Value = serde_json::from_str(
+            &read_text(
+                http.get(format!("http://{lan}/api/auth/session"))
+                    .send()
+                    .await?,
+            )
+            .await?,
+        )?;
+        assert_eq!(session_lan["auth"]["policy"], "remote-reachable");
+
         sharing.set_network(false)?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while tokio::net::TcpStream::connect(lan).await.is_ok() {
@@ -717,6 +756,15 @@ mod tests {
             }
         })
         .await?;
+        let session_local: serde_json::Value = serde_json::from_str(
+            &read_text(
+                http.get(format!("http://{local}/api/auth/session"))
+                    .send()
+                    .await?,
+            )
+            .await?,
+        )?;
+        assert_eq!(session_local["auth"]["policy"], "loopback-browser");
         http.get(format!("http://{local}/health"))
             .send()
             .await?

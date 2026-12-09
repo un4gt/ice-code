@@ -170,6 +170,7 @@ pub enum WritingStyleMode {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ThemePreferences {
+    #[serde(default, deserialize_with = "deserialize_theme_id")]
     pub default_theme: String,
     pub default_theme_set_at: String,
     pub default_appearance: Option<Appearance>,
@@ -179,36 +180,57 @@ pub struct ThemePreferences {
 
 pub const DEFAULT_THEME_ID: &str = "ice-code";
 pub const LEGACY_DEFAULT_THEME_ID: &str = "t3-code";
+pub const LEGACY_BERRY_THEME_ID: &str = "t3-chat";
 
 pub const BUILT_IN_THEMES: &[(&str, &str)] = &[
     (DEFAULT_THEME_ID, "Ice Code"),
-    ("t3-chat", "T3 Chat"),
+    ("berry", "Berry"),
     ("grove", "Grove"),
     ("ocean", "Ocean"),
     ("ember", "Ember"),
     ("iris", "Iris"),
 ];
 
+pub fn migrate_theme_id(id: &str) -> &str {
+    match id {
+        LEGACY_DEFAULT_THEME_ID => DEFAULT_THEME_ID,
+        LEGACY_BERRY_THEME_ID => "berry",
+        _ => id,
+    }
+}
+
 pub fn normalize_theme_id(id: &str) -> &str {
-    if id.is_empty() || id == LEGACY_DEFAULT_THEME_ID {
+    let migrated = migrate_theme_id(id);
+    if migrated.is_empty() {
         DEFAULT_THEME_ID
     } else {
-        id
+        migrated
     }
 }
 
 pub fn is_built_in_theme(id: &str) -> bool {
-    id == LEGACY_DEFAULT_THEME_ID || BUILT_IN_THEMES.iter().any(|(built_in, _)| *built_in == id)
+    let id = normalize_theme_id(id);
+    BUILT_IN_THEMES.iter().any(|(built_in, _)| *built_in == id)
+}
+
+fn deserialize_theme_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(migrate_theme_id(&raw).to_owned())
 }
 
 impl ThemePreferences {
     pub fn selected_appearance(&self) -> Option<Appearance> {
         if self.default_theme_set_at > self.default_appearance_set_at {
+            let theme_id = normalize_theme_id(&self.default_theme);
             self.published
                 .get(&self.default_theme)
+                .or_else(|| self.published.get(theme_id))
                 .map(|theme| theme.appearance)
-                .or(match self.default_theme.as_str() {
-                    "grove" | "ocean" | "ember" | "iris" | "t3-chat" => Some(Appearance::Light),
+                .or(match theme_id {
+                    "grove" | "ocean" | "ember" | "iris" | "berry" => Some(Appearance::Light),
                     _ => None,
                 })
                 .or(self.default_appearance)
@@ -242,4 +264,33 @@ pub struct ThemeFile {
     pub variants: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub css: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_built_in_theme_ids_while_preserving_unset_empty_id()
+    -> Result<(), serde_json::Error> {
+        assert_eq!(normalize_theme_id(""), "ice-code");
+        assert_eq!(normalize_theme_id("t3-code"), "ice-code");
+        assert_eq!(normalize_theme_id("t3-chat"), "berry");
+        assert!(is_built_in_theme("t3-code"));
+        assert!(is_built_in_theme("t3-chat"));
+
+        let berry: ThemePreferences = serde_json::from_str(
+            r#"{"defaultTheme":"t3-chat","defaultThemeSetAt":"2026-01-01T00:00:00Z"}"#,
+        )?;
+        assert_eq!(berry.default_theme, "berry");
+        assert_eq!(berry.selected_appearance(), Some(Appearance::Light));
+
+        let default_theme: ThemePreferences =
+            serde_json::from_str(r#"{"defaultTheme":"t3-code"}"#)?;
+        assert_eq!(default_theme.default_theme, "ice-code");
+
+        let unset: ThemePreferences = serde_json::from_str(r#"{"defaultTheme":""}"#)?;
+        assert_eq!(unset.default_theme, "");
+        Ok(())
+    }
 }

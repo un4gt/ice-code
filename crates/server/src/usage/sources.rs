@@ -4,11 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ice::{config::ConfigFile, runtime::resolve_path};
+use ice::{config::ConfigFile, provider::instance::AntigravityAuth, runtime::resolve_path};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::{
-    opencode, pi,
+    antigravity, opencode, pi,
     registry::{self, ProviderDriver, ProviderInstanceConfig},
 };
 
@@ -21,6 +21,11 @@ pub(super) enum Format {
     LegacyMessage,
 }
 
+pub(super) struct Discovered {
+    pub(super) sources: BTreeSet<Source>,
+    pub(super) providers: BTreeSet<Provider>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) struct Source {
     pub(super) provider: Provider,
@@ -28,7 +33,26 @@ pub(super) struct Source {
     pub(super) format: Format,
 }
 
+pub(super) struct SourceFiles {
+    pub(super) files: Vec<(PathBuf, fs::Metadata)>,
+    pub(super) root_exists: bool,
+    pub(super) skipped: usize,
+    pub(super) partial: bool,
+}
+
 impl Source {
+    pub(super) fn logical_root(&self) -> PathBuf {
+        if self.format == Format::LegacyMessage
+            && self.root.file_name().and_then(|name| name.to_str()) == Some("message")
+            && let Some(storage) = self.root.parent()
+            && storage.file_name().and_then(|name| name.to_str()) == Some("storage")
+            && let Some(base) = storage.parent()
+        {
+            return base.to_path_buf();
+        }
+        self.root.clone()
+    }
+
     pub(super) fn covers(&self, source: &Source, path: &Path) -> bool {
         self.provider == source.provider
             && self.format == source.format
@@ -39,45 +63,78 @@ impl Source {
             }
     }
 
-    pub(super) fn files(&self) -> (Vec<(PathBuf, fs::Metadata)>, bool) {
+    pub(super) fn files(&self) -> SourceFiles {
         let mut files = Vec::new();
         let mut pending = vec![self.root.clone()];
+        let mut root_exists = false;
+        let mut skipped = 0usize;
         let mut partial = false;
         while let Some(directory) = pending.pop() {
+            let is_root = directory == self.root;
             let children = match fs::read_dir(&directory) {
-                Ok(children) => children,
+                Ok(children) => {
+                    if is_root {
+                        root_exists = true;
+                    }
+                    children
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => {
+                    if is_root {
+                        root_exists = self.root.exists();
+                    }
+                    skipped += 1;
                     partial = true;
                     continue;
                 }
             };
             for child in children {
                 let Ok(child) = child else {
+                    skipped += 1;
                     partial = true;
                     continue;
                 };
                 let Ok(kind) = child.file_type() else {
+                    skipped += 1;
                     partial = true;
                     continue;
                 };
                 if kind.is_dir() && self.format != Format::Database {
+                    if self.provider == Provider::Antigravity
+                        && child
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| matches!(name, "chunks" | "media" | "scratch"))
+                    {
+                        continue;
+                    }
                     pending.push(child.path());
                 } else if kind.is_file() && self.matches(&child.path()) {
                     match child.metadata() {
                         Ok(metadata) => files.push((child.path(), metadata)),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => partial = true,
+                        Err(_) => {
+                            skipped += 1;
+                            partial = true;
+                        }
                     }
                 }
             }
         }
         files.sort_by(|(a, _), (b, _)| a.cmp(b));
-        (files, partial)
+        SourceFiles {
+            files,
+            root_exists,
+            skipped,
+            partial,
+        }
     }
 
     fn matches(&self, path: &Path) -> bool {
         match self.format {
+            Format::Jsonl if self.provider == Provider::Antigravity => {
+                path.file_name().and_then(|name| name.to_str()) == Some("transcript.jsonl")
+            }
             Format::Jsonl => path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -100,12 +157,13 @@ pub(super) fn discover(
     config: &ConfigFile,
     used: &BTreeSet<String>,
     include_other: bool,
-) -> io::Result<BTreeSet<Source>> {
+) -> io::Result<Discovered> {
     let configured = registry::configured_instances(config)?;
     let declared: BTreeSet<_> = configured.keys().cloned().collect();
     let instances = registry::with_builtins(configured);
     let home = resolve_path(Path::new("~")).ok();
     let mut sources = BTreeSet::new();
+    let mut providers = BTreeSet::new();
     let mut denied = BTreeSet::new();
     for (id, instance) in instances {
         if instance.driver == ProviderDriver::Claude
@@ -131,9 +189,13 @@ pub(super) fn discover(
             ProviderDriver::Codex => Provider::Codex,
             ProviderDriver::Claude => Provider::Claude,
             ProviderDriver::OpenCode => Provider::OpenCode,
+            ProviderDriver::Antigravity => Provider::Antigravity,
             ProviderDriver::Pi => Provider::Pi,
-            ProviderDriver::Acp | ProviderDriver::Antigravity => continue,
+            ProviderDriver::Acp => continue,
         };
+        if in_scope {
+            providers.insert(provider);
+        }
         match provider {
             Provider::OpenCode => {
                 add_managed_opencode(&mut sources, opencode::data_directory(userdata, &id))
@@ -144,6 +206,17 @@ pub(super) fn discover(
                 pi::session_directory(userdata, &id),
                 Format::Jsonl,
             ),
+            Provider::Antigravity => {
+                let profile = antigravity::profile_path(userdata, &id);
+                add_antigravity_profile(&mut sources, &profile);
+                let uses_env_root = id == "antigravity"
+                    && instance.instance_settings().antigravity_auth
+                        == AntigravityAuth::GoogleAccount;
+                if uses_env_root {
+                    let root = antigravity::profile::active_root(userdata, &id, true);
+                    add_antigravity_profile(&mut sources, &root);
+                }
+            }
             _ => {}
         }
         if include_other || matches!(provider, Provider::Codex | Provider::Claude) {
@@ -162,6 +235,9 @@ pub(super) fn discover(
         }
         for directory in data_directories(&userdata.join("providers").join("pi"))? {
             push(&mut sources, Provider::Pi, directory, Format::Jsonl);
+        }
+        for directory in antigravity_profiles(&userdata.join("providers").join("antigravity"))? {
+            add_antigravity_profile(&mut sources, &directory);
         }
     }
     // Configured paths may be aliases or nested under another root.
@@ -182,7 +258,37 @@ pub(super) fn discover(
                     && source.root.starts_with(&other.root)
             })
     });
-    Ok(sources)
+    Ok(Discovered { sources, providers })
+}
+
+fn antigravity_profiles(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut directories = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            directories.push(entry.path());
+        }
+    }
+    Ok(directories)
+}
+
+fn add_antigravity_profile(sources: &mut BTreeSet<Source>, root: &Path) {
+    for app in [
+        antigravity::profile::app_data_name(true),
+        antigravity::profile::app_data_name(false),
+    ] {
+        push(
+            sources,
+            Provider::Antigravity,
+            root.join(app).join("brain"),
+            Format::Jsonl,
+        );
+    }
 }
 
 fn data_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
@@ -324,6 +430,21 @@ fn add_provider(
                 for directory in selected {
                     add_opencode(sources, directory);
                 }
+            }
+        }
+        Provider::Antigravity => {
+            let selected = from_env("GEMINI_HOME").or_else(|| {
+                provider_home
+                    .as_deref()
+                    .or(home)
+                    .map(|home| home.join(".gemini"))
+            });
+            let stock = instance
+                .is_none()
+                .then(|| home.map(|home| home.join(".gemini")))
+                .flatten();
+            for directory in [selected, stock].into_iter().flatten() {
+                add_antigravity_profile(sources, &directory);
             }
         }
         _ => {}

@@ -85,6 +85,16 @@ pub fn open_directory(path: &Path, cwd: &Path, create: bool) -> io::Result<PathB
 
 /// A trailing separator opens a directory. Otherwise complete the final segment.
 pub fn browse(partial_path: &str, cwd: &Path) -> io::Result<DirectoryListing> {
+    let bare_drive = cfg!(windows)
+        && partial_path.len() == 2
+        && partial_path.as_bytes()[0].is_ascii_alphabetic()
+        && partial_path.as_bytes()[1] == b':';
+    let normalized = if bare_drive {
+        std::borrow::Cow::Owned(format!("{partial_path}\\"))
+    } else {
+        std::borrow::Cow::Borrowed(partial_path)
+    };
+    let partial_path = normalized.as_ref();
     let path = resolve_from(Path::new(partial_path), cwd)?;
     let opens_directory = partial_path.ends_with('/')
         || (cfg!(windows) && partial_path.ends_with('\\'))
@@ -102,19 +112,21 @@ pub fn browse(partial_path: &str, cwd: &Path) -> io::Result<DirectoryListing> {
     };
     let mut directories = Vec::new();
     for entry in fs::read_dir(parent)? {
-        let entry = entry?;
+        let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if name.to_lowercase().starts_with(&prefix)
             && (opens_directory || prefix.starts_with('.') || !name.starts_with('.'))
         {
-            let file_type = entry.file_type()?;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             if file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir()) {
                 directories.push(entry.path());
             }
         }
     }
-    directories.sort_unstable();
+    directories.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
     Ok(DirectoryListing {
         parent: parent.to_owned(),
         directories,

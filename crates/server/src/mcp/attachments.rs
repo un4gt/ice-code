@@ -113,6 +113,21 @@ impl Uploads {
             .lock()
             .map_err(|_| io::Error::other("The upload registry is unavailable"))
     }
+
+    pub(crate) fn uploaded_attachment(
+        &self,
+        id: Uuid,
+        client_id: &str,
+    ) -> io::Result<Option<Attachment>> {
+        let mut entries = self.lock()?;
+        entries.retain(|_, entry| entry.created.elapsed() < UPLOAD_TTL);
+        Ok(entries
+            .get(&id)
+            .filter(|entry| {
+                entry.owner == Owner::Client(client_id.to_owned()) && entry.data.is_some()
+            })
+            .map(|entry| entry.attachment.clone()))
+    }
 }
 
 pub(super) struct PendingBundle {

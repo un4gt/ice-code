@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use ice::orchestration::{Activity, ActivityKind, ActivityStatus, TokenUsage};
+use ice::orchestration::{
+    Activity, ActivityKind, ActivityStatus, Subagent, SubagentStatus, TokenUsage,
+};
 use serde_json::Value;
 
 use ice_provider::{DETAIL_BYTES, ProviderEvent, Turn, TurnStatus};
@@ -14,6 +16,7 @@ pub(super) struct Projection {
     request_output: u64,
     text: BTreeMap<(String, u64), TextBlock>,
     tools: BTreeMap<String, Activity>,
+    active_subagents: BTreeMap<String, Subagent>,
     compactions: u64,
     active_compaction: Option<String>,
     settled_compaction: Option<String>,
@@ -34,7 +37,12 @@ impl Projection {
         message: Value,
         events: &mut VecDeque<ProviderEvent>,
     ) {
-        if !message["parent_tool_use_id"].is_null()
+        let is_task_system = message["type"] == "system"
+            && matches!(
+                message["subtype"].as_str(),
+                Some("task_started" | "task_notification")
+            );
+        if (!is_task_system && !message["parent_tool_use_id"].is_null())
             || message["uuid"]
                 .as_str()
                 .is_some_and(|id| !self.seen.insert(id.to_owned()))
@@ -102,7 +110,6 @@ impl Projection {
                     });
                 }
                 _ => {
-                    use ice::orchestration::{Subagent, SubagentStatus};
                     let Some(id) = message["task_id"].as_str() else {
                         return;
                     };
@@ -127,17 +134,23 @@ impl Projection {
                     } else {
                         return;
                     };
+                    let agent = Subagent {
+                        id: id.into(),
+                        title: message["description"].as_str().map(str::to_owned),
+                        path: None,
+                        model: None,
+                        parent: message["parent_task_id"].as_str().map(str::to_owned),
+                        status,
+                    };
+                    if started {
+                        self.active_subagents.insert(id.into(), agent.clone());
+                    } else {
+                        self.active_subagents.remove(id);
+                    }
                     events.push_back(ProviderEvent::Subagents {
                         parent: turn.thread_id.clone(),
                         discover: started,
-                        agents: vec![Subagent {
-                            id: id.into(),
-                            title: message["description"].as_str().map(str::to_owned),
-                            path: None,
-                            model: None,
-                            parent: message["parent_task_id"].as_str().map(str::to_owned),
-                            status,
-                        }],
+                        agents: vec![agent],
                     });
                 }
             },
@@ -417,6 +430,28 @@ impl Projection {
                 });
             }
         }
+        if !self.active_subagents.is_empty() {
+            let final_status = match status {
+                TurnStatus::Completed => SubagentStatus::Completed,
+                TurnStatus::Interrupted => SubagentStatus::Interrupted,
+                TurnStatus::Failed { .. }
+                | TurnStatus::UsageLimit { .. }
+                | TurnStatus::InvalidHistory { .. } => SubagentStatus::Failed,
+            };
+            let agents: Vec<_> = self
+                .active_subagents
+                .into_values()
+                .map(|mut agent| {
+                    agent.status = final_status;
+                    agent
+                })
+                .collect();
+            events.push_back(ProviderEvent::Subagents {
+                parent: turn.thread_id.clone(),
+                discover: false,
+                agents,
+            });
+        }
         if let Some(id) = self.active_compaction {
             let final_status = match status {
                 TurnStatus::Completed => ActivityStatus::Completed,
@@ -532,5 +567,40 @@ mod tests {
         assert_eq!(activities[1].status, ActivityStatus::Completed);
         assert_eq!(activities[2].id, activities[0].id);
         assert_eq!(activities[2].status, ActivityStatus::Completed);
+    }
+
+    #[test]
+    fn finish_converges_lingering_local_agent_subagents() {
+        let mut projection = Projection::default();
+        let mut events = VecDeque::new();
+        let turn = Turn {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-1".into(),
+        };
+
+        projection.message(
+            &turn,
+            json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "agent-1",
+                "task_type": "local_agent",
+                "description": "Codex Rescue Forwarder"
+            }),
+            &mut events,
+        );
+        events.clear();
+        projection.finish(&turn, &TurnStatus::Completed, &mut events);
+
+        let settled = events.into_iter().find_map(|event| match event {
+            ProviderEvent::Subagents { agents, .. } => Some(agents),
+            _ => None,
+        });
+        let Some(agents) = settled else {
+            panic!("expected final subagent convergence event");
+        };
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].id, "agent-1");
+        assert_eq!(agents[0].status, SubagentStatus::Completed);
     }
 }

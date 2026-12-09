@@ -167,7 +167,7 @@ pub(super) struct Model {
     supports_fast_mode: bool,
 }
 
-// Bundled fallback from T3's Claude model-manifest (43dc7ddc9). Runtime gateway
+// Bundled fallback Claude model-manifest. Runtime gateway
 // routes and explicitly configured custom models remain independently selectable.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,15 +232,32 @@ pub(super) fn catalog(
         }
         if known.contains_key(&model.value.to_lowercase()) {
             let resolved = model.resolved_model.take()?;
-            if resolved.is_empty() || known.contains_key(&resolved.to_lowercase()) {
+            let cleaned = strip_context_suffix(&resolved);
+            if cleaned.is_empty() || known.contains_key(&cleaned.to_lowercase()) {
                 return None;
             }
-            model.value = resolved;
+            model.value = cleaned.to_owned();
+        } else {
+            let cleaned = strip_context_suffix(&model.value);
+            if !cleaned.is_empty() && !known.contains_key(&cleaned.to_lowercase()) {
+                model.value = cleaned.to_owned();
+            }
         }
         Some(model)
     });
     catalog.extend(reported_models(models));
     Ok(catalog)
+}
+
+fn strip_context_suffix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if let Some(open) = trimmed.rfind('[')
+        && trimmed.ends_with(']')
+        && open > 0
+    {
+        return trimmed[..open].trim();
+    }
+    trimmed
 }
 
 fn reported_models(models: impl Iterator<Item = Model>) -> Vec<ProviderModel> {

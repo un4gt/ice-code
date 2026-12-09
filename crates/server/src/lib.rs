@@ -14,6 +14,7 @@ mod terminal;
 mod web_app;
 mod workflows;
 
+pub mod api_schema;
 pub mod launch;
 pub mod local;
 pub mod provider;
@@ -26,6 +27,7 @@ struct ServerState {
     web_dir: Option<PathBuf>,
     dev_url: Option<Url>,
     auth: Arc<auth::BrowserAuth>,
+    assets: Arc<rpc::assets::AssetRegistry>,
     environment: Value,
     config: Value,
     lifecycle: Vec<Value>,

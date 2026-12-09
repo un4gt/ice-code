@@ -1,7 +1,10 @@
 use std::{
     io,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use actix_web::{
@@ -117,6 +120,7 @@ impl Client {
 pub(super) struct BrowserAuth {
     cookie_name: String,
     db: Mutex<Connection>,
+    remote_reachable: AtomicBool,
     pub(crate) changes: watch::Sender<u64>,
 }
 
@@ -141,6 +145,7 @@ impl BrowserAuth {
         let auth = Arc::new(Self {
             cookie_name: format!("ice_session_{port}"),
             db: Mutex::new(db),
+            remote_reachable: AtomicBool::new(false),
             changes: watch::Sender::new(0),
         });
         if let Some(token) = startup {
@@ -196,14 +201,24 @@ impl BrowserAuth {
         )
         .map_err(io::Error::other)
     }
+    pub(crate) fn set_remote_reachable(&self, remote: bool) {
+        self.remote_reachable.store(remote, Ordering::Relaxed);
+    }
     pub(crate) fn descriptor(&self) -> Value {
-        json!({"policy":"loopback-browser","bootstrapMethods":["one-time-token"],"sessionMethods":[SESSION_METHOD],
+        let policy = if self.remote_reachable.load(Ordering::Relaxed) {
+            "remote-reachable"
+        } else {
+            "loopback-browser"
+        };
+        json!({"policy":policy,"bootstrapMethods":["one-time-token"],"sessionMethods":[SESSION_METHOD],
         "sessionCookieName":self.cookie_name,"serverUpdateScope":"environment:maintain"})
     }
     pub(crate) fn set_lan(&self, lan: bool) -> io::Result<()> {
         self.lock()?
             .execute("UPDATE listener SET lan=?1 WHERE id=1", [lan])
             .map_err(io::Error::other)?;
+        self.remote_reachable.store(lan, Ordering::Relaxed);
+        self.changed();
         Ok(())
     }
     pub(crate) fn set_preference(&self, key: &str, value: &str) -> io::Result<()> {

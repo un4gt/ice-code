@@ -107,7 +107,7 @@ impl Settings {
 }
 
 impl Settings {
-    /// Merge a T3 instance envelope; older clients may omit individual fields.
+    /// Merge a provider instance envelope; older clients may omit individual fields.
     pub fn read_instance(mut self, instance: &serde_json::Value) -> io::Result<Self> {
         self.accent_color = instance["accentColor"].as_str().map(str::to_owned);
         let config = &instance["config"];
@@ -168,7 +168,7 @@ impl Settings {
     }
 }
 
-// Match T3's tokenizeCliArgs, including unquoted Windows paths and empty quoted arguments.
+// Tokenize CLI launch arguments, including unquoted Windows paths and empty quoted arguments.
 pub fn launch_arguments(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut argument = String::new();

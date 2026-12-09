@@ -165,6 +165,14 @@ impl ModelPrices {
 pub struct PriceTable(BTreeMap<String, ModelPrices>);
 
 impl PriceTable {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn read(raw: &Value) -> Self {
         let mut rates = BTreeMap::new();
         for (name, value) in raw.as_object().into_iter().flatten() {

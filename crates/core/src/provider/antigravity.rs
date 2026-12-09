@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "operation", rename_all = "camelCase")]
 pub enum Action {
     Refresh,
+    RefreshQuota,
     Install,
     CancelInstall,
     RemoveRuntime,
@@ -18,6 +19,7 @@ impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Refresh => "Refresh",
+            Self::RefreshQuota => "RefreshQuota",
             Self::Install => "Install",
             Self::CancelInstall => "CancelInstall",
             Self::RemoveRuntime => "RemoveRuntime",

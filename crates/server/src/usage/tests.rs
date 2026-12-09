@@ -75,19 +75,23 @@ fn discover_uses_configured_or_used_providers_by_default() -> io::Result<()> {
     };
     let used = BTreeSet::from(["pi".to_owned()]);
     let scoped = super::sources::discover(directory.path(), &config, &used, false)?;
-    assert!(scoped.contains(&used_root));
-    assert!(!scoped.contains(&disabled_root));
-    assert!(!scoped.contains(&removed_root));
+    assert!(scoped.sources.contains(&used_root));
+    assert!(!scoped.sources.contains(&disabled_root));
+    assert!(!scoped.sources.contains(&removed_root));
     assert!(
         !scoped
+            .sources
             .iter()
             .any(|source| source.provider == Provider::Codex)
     );
+    assert!(scoped.providers.contains(&Provider::Pi));
+    assert!(!scoped.providers.contains(&Provider::Codex));
+    assert!(!scoped.providers.contains(&Provider::OpenCode));
 
     let broad = super::sources::discover(directory.path(), &config, &used, true)?;
-    assert!(broad.contains(&used_root));
+    assert!(broad.sources.contains(&used_root));
     assert!(
-        !broad.contains(&disabled_root),
+        !broad.sources.contains(&disabled_root),
         "a broad scan still requires Claude instance consent"
     );
     registry::update_instance(
@@ -111,9 +115,68 @@ fn discover_uses_configured_or_used_providers_by_default() -> io::Result<()> {
         },
     )?;
     assert!(
-        super::sources::discover(directory.path(), &config, &used, true)?.contains(&disabled_root)
+        super::sources::discover(directory.path(), &config, &used, true)?
+            .sources
+            .contains(&disabled_root)
     );
-    assert!(broad.contains(&removed_root));
+    assert!(broad.sources.contains(&removed_root));
+    Ok(())
+}
+
+#[test]
+fn antigravity_transcript_usage_is_discovered_and_deduplicated_against_full_log() -> io::Result<()>
+{
+    use crate::provider::registry::{self, ProviderDriver};
+
+    let directory = tempfile::tempdir()?;
+    let config = ConfigFile::new(directory.path().join("config.toml"));
+    registry::update_instance(
+        &config,
+        "antigravity-test",
+        registry::InstanceEdit {
+            driver: ProviderDriver::Antigravity,
+            display_name: "Antigravity Test".into(),
+            command: String::new(),
+            enabled: true,
+            create: true,
+            custom_models: None,
+            instance_settings: None,
+        },
+    )?;
+    let logs = crate::provider::antigravity::profile_path(directory.path(), "antigravity-test")
+        .join("antigravity-acp")
+        .join("brain")
+        .join("session-1")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs)?;
+    let now = Utc::now();
+    let entry = json!({
+        "type": "PLANNER_RESPONSE",
+        "source": "MODEL",
+        "created_at": now,
+        "model": "gemini-4-neon-xhigh",
+        "input_tokens": 2246,
+        "cache_read_tokens": 12017,
+        "output_tokens": 150,
+        "step_index": 3
+    });
+    fs::write(logs.join("transcript.jsonl"), format!("{entry}\n"))?;
+    fs::write(logs.join("transcript_full.jsonl"), format!("{entry}\n"))?;
+
+    let discovered = super::sources::discover(directory.path(), &config, &BTreeSet::new(), false)?;
+    assert!(discovered.providers.contains(&Provider::Antigravity));
+    assert!(!discovered.providers.contains(&Provider::OpenCode));
+    assert!(!discovered.providers.contains(&Provider::Pi));
+
+    let mut index = Cache::open(directory.path())?;
+    index.refresh(discovered.sources, now.timestamp_millis())?;
+    let report = snapshot(&index);
+    let ag = &report.records[&Provider::Antigravity];
+    assert_eq!(ag.len(), 1);
+    assert_eq!(ag[0].model, "gemini-4-neon-xhigh");
+    assert_eq!(ag[0].rate_model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(ag[0].tokens, [2246, 12017, 0, 150]);
     Ok(())
 }
 
@@ -346,6 +409,70 @@ fn opencode_refresh_detects_wal_and_deduplicates_forked_messages()
         next.records[&Provider::OpenCode][1].reported_cost,
         Some(0.25)
     );
+    Ok(())
+}
+
+#[test]
+fn refresh_records_per_source_file_and_malformed_diagnostics() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root_a = directory.path().join("pi-a");
+    let root_b = directory.path().join("pi-b");
+    fs::create_dir_all(&root_a)?;
+    fs::create_dir_all(&root_b)?;
+
+    let now = Utc::now();
+    // Two valid files in root_a (one with 0 usage records, one with 1 valid + 2 malformed lines).
+    fs::write(root_a.join("empty.jsonl"), "{\"type\":\"session\"}\n")?;
+    fs::write(
+        root_a.join("active.jsonl"),
+        format!(
+            "{}\nnot-json-line\n{{\"type\":\"message\",\"usage\":broken}}\n",
+            pi_message("m1", now, 12)
+        ),
+    )?;
+    // One valid file in root_b.
+    fs::write(
+        root_b.join("other.jsonl"),
+        format!("{}\n", pi_message("m2", now, 7)),
+    )?;
+
+    let all_sources = BTreeSet::from([
+        Source {
+            provider: Provider::Pi,
+            root: root_a.clone(),
+            format: Format::Jsonl,
+        },
+        Source {
+            provider: Provider::Pi,
+            root: root_b.clone(),
+            format: Format::Jsonl,
+        },
+    ]);
+    let mut index = Cache::open(directory.path())?;
+    index.refresh(all_sources, now.timestamp_millis() + 1)?;
+    let snap = snapshot(&index);
+    assert_eq!(snap.sources.len(), 2);
+
+    let src_a = snap
+        .sources
+        .iter()
+        .find(|s| s.root == root_a)
+        .ok_or_else(|| io::Error::other("missing source A"))?;
+    assert!(src_a.exists);
+    assert_eq!(src_a.scanned_files, 2);
+    assert_eq!(src_a.skipped_files, 0);
+    assert_eq!(src_a.malformed_records, 2);
+    assert_eq!(src_a.records.len(), 1);
+
+    let src_b = snap
+        .sources
+        .iter()
+        .find(|s| s.root == root_b)
+        .ok_or_else(|| io::Error::other("missing source B"))?;
+    assert!(src_b.exists);
+    assert_eq!(src_b.scanned_files, 1);
+    assert_eq!(src_b.malformed_records, 0);
+    assert_eq!(src_b.records.len(), 1);
     Ok(())
 }
 

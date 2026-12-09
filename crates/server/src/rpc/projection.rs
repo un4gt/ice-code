@@ -1,8 +1,8 @@
 //! Translate local workspace state to the pinned React client's V2 contract.
 
 use ice::orchestration::{
-    Activity, ActivityKind, ActivityStatus, Attachment, LinkRequestStatus, Project, SecretDelivery,
-    SecretStatus, Thread, TimelineEntry, Workspace,
+    Activity, ActivityKind, ActivityStatus, Attachment, LinkRequestStatus, Project, RunStatus,
+    SecretDelivery, SecretStatus, Thread, TimelineEntry, Workspace,
 };
 use serde_json::{Value, json};
 
@@ -100,6 +100,47 @@ pub(super) fn project(project: &Project) -> Value {
     crate::mcp::projects::projection(project)
 }
 
+fn is_provider_slug(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.as_bytes()[0].is_ascii_alphabetic()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn provider_instance_slug(instance_id: &str) -> &str {
+    if is_provider_slug(instance_id) {
+        instance_id
+    } else {
+        "codex"
+    }
+}
+
+fn driver_kind(instance_id: &str, catalogs: &ProviderCatalogs) -> String {
+    if let Some(catalog) = catalogs.get(instance_id) {
+        return catalog.driver.driver_kind().to_owned();
+    }
+    provider_instance_slug(instance_id).to_owned()
+}
+
+fn turn_item_status(status: Option<RunStatus>) -> &'static str {
+    match status {
+        None | Some(RunStatus::Starting) => "pending",
+        Some(RunStatus::Running) => "running",
+        Some(RunStatus::Completed) => "completed",
+        Some(RunStatus::Interrupted) => "interrupted",
+        Some(RunStatus::Failed) => "failed",
+    }
+}
+
+fn valid_link_access(access: &str) -> bool {
+    matches!(
+        access,
+        "read-only" | "approval-required" | "auto-accept-edits" | "auto" | "full-access"
+    )
+}
+
 fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
     let options = thread
         .metadata
@@ -124,24 +165,45 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
         .as_ref()
         .map(|s| s.parent_id.as_str())
         .or(thread.metadata.parent_thread.as_deref());
+    let settled_override = if thread.metadata.settled_at.is_some() {
+        Some("settled")
+    } else if thread.metadata.activated_at.is_some() {
+        Some("active")
+    } else {
+        None
+    };
+    let last_visited_at = if thread.metadata.unread {
+        None
+    } else {
+        thread.metadata.last_visited_at.as_deref()
+    };
     json!({
         "createdBy": if thread.metadata.created_by_agent { "agent" } else { "user" },
         "creationSource": if thread.metadata.created_by_agent { "mcp" } else { "web" },
         "id": thread.id, "projectId": thread.project_id, "title": thread.title,
-        "providerInstanceId": thread.model.instance_id, "modelSelection": ice::provider::catalog_model_config(catalogs, &thread.model, &model_options.cloned().unwrap_or_default()),
+        "providerInstanceId": provider_instance_slug(&thread.model.instance_id),
+        "modelSelection": ice::provider::catalog_model_config(catalogs, &thread.model, &model_options.cloned().unwrap_or_default()),
         "runtimeMode": runtime, "interactionMode": interaction,
         "branch": thread.branch, "worktreePath": thread.metadata.worktree_path,
         "lineage": { "parentThreadId": parent, "relationshipToParent": parent.map(|_| if thread.metadata.delegated_task.is_some() {"subagent"} else {"fork"}),
             "rootThreadId": parent.unwrap_or(&thread.id), "sideChat":thread.is_side_chat() },
         "activeProviderThreadId": thread.native_id, "forkedFrom": null, "createdAt": thread.created_at,
-        "updatedAt": thread.updated_at, "archivedAt": thread.metadata.archived_at, "settledOverride": null,
+        "updatedAt": thread.updated_at, "archivedAt": thread.metadata.archived_at,
+        "settledOverride": settled_override,
         "titleRegeneration":thread.metadata.title_regeneration,
         "lastTitleRegeneration":thread.metadata.last_title_regeneration,
-        "settledAt": thread.metadata.settled_at, "lastVisitedAt": null, "deletedAt": null,
+        "settledAt": thread.metadata.settled_at,
+        "unsettledAt": thread.metadata.activated_at,
+        "snoozedUntil": thread.metadata.snoozed_until,
+        "snoozedAt": thread.metadata.snoozed_at,
+        "pinnedAt": thread.metadata.pinned_at,
+        "pinOrderKey": thread.metadata.pin_order_key,
+        "activeOrderKey": thread.metadata.active_order_key,
+        "lastVisitedAt": last_visited_at, "deletedAt": null,
     })
 }
 
-fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
+pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
     let mut shell = thread_header(thread, catalogs);
     let run = thread.local_runs().last();
     let active = run.filter(|run| run.status.is_active());
@@ -189,7 +251,6 @@ fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
             "lastError": run.and_then(|run| run.error.as_ref()),
             "pendingRuntimeRequest": active.and_then(|run| run.pending_runtime_request()),
             "lastErrorClass": run.filter(|run| run.usage_limit_failure()).map(|_| "usage_limit"),
-            "snoozedUntil": thread.metadata.snoozed_until,
             "hasActionableProposedPlan": false,
             "latestVisibleMessage": latest, "latestUserMessageAt": latest_steer.map(|m| &m.created_at).or_else(||run.map(|r|&r.requested_at)),
             "itemCount": items, "visibleItemCount": items,
@@ -224,6 +285,8 @@ pub(super) fn thread_projection(
     let mut turns = Vec::new();
     let mut visible = Vec::new();
     let mut messages = Vec::new();
+    let mut subagents = Vec::new();
+    let mut seen_subagents = std::collections::HashSet::new();
     let history = thread.runs.iter().map(|run| (run, None));
     let queue = thread
         .queued
@@ -254,7 +317,7 @@ pub(super) fn thread_projection(
                     updated_at:&m.updated_at, role:"assistant", streaming:run.status.is_active() && run.items.last().is_some_and(|i| matches!(i,ice::orchestration::RunItem::Reply(id) if *id == m.id))}, "", &[][..]),
                 TimelineEntry::Activity(activity) => {
                     let item_id = format!("{}:{}",run.id,activity.id);
-                    let mut item = activity_item(activity);
+                    let mut item = activity_item(activity, &driver_kind(&run.model.instance_id, catalogs));
                     let ordinal = turns.len();
                     let base = json!({"id":item_id, "threadId":thread.id,"runId":run.id,"nodeId":null,"providerThreadId":run.provider_thread_id,
                         "providerTurnId":run.provider_turn_id,"nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,
@@ -267,16 +330,26 @@ pub(super) fn thread_projection(
                 }
                 TimelineEntry::Subagent(task_id) => {
                     let item_id = format!("{}:subagent:{task_id}", run.id);
+                    let subagent_id = task_id.to_string();
                     let ordinal = turns.len();
                     let task = workspace.and_then(|ws| ws.delegated_tasks.get(&task_id));
                     let child = task.and_then(|task| workspace?.threads.get(&task.child_thread));
                     let child_run = child.and_then(|child| child.runs.last());
+                    let model = child_run
+                        .map(|r| &r.model)
+                        .or_else(|| child.map(|c| &c.model))
+                        .unwrap_or(&run.model);
+                    let model_options = child_run
+                        .map(|r| &r.options)
+                        .or_else(|| child.and_then(|c| c.metadata.model_options.as_ref()))
+                        .cloned()
+                        .unwrap_or_default();
+                    let provider_instance_id = provider_instance_slug(&model.instance_id);
+                    let driver = driver_kind(&model.instance_id, catalogs);
                     let status = if task.is_some_and(|t| t.cancelled) {
-                        json!("interrupted")
-                    } else if let Some(child_run) = child_run {
-                        json!(child_run.status)
+                        "interrupted"
                     } else {
-                        json!("starting")
+                        turn_item_status(child_run.map(|r| r.status))
                     };
                     let started_at = child_run
                         .and_then(|r| r.started_at.as_ref())
@@ -285,18 +358,57 @@ pub(super) fn thread_projection(
                     let updated_at = completed_at
                         .or_else(|| child.map(|c| &c.updated_at))
                         .unwrap_or(&thread.updated_at);
+                    let prompt = child_run
+                        .or_else(|| child.and_then(|c| c.runs.first()))
+                        .map(|r| r.prompt.as_str())
+                        .unwrap_or_default();
+                    let result = child_run.and_then(|r| {
+                        r.replies
+                            .last()
+                            .map(|reply| reply.text.as_str())
+                            .filter(|text| !text.trim().is_empty())
+                            .or(r.error.as_deref())
+                    });
+                    let child_thread_id = child.map(|c| c.id.as_str());
+                    let title = child.map(|c| c.title.as_str());
                     let item = json!({
                         "id": item_id, "threadId": thread.id, "runId": run.id, "nodeId": null,
                         "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id,
                         "nativeItemRef": null, "parentItemId": null, "ordinal": ordinal,
-                        "type": "subagent", "taskId": task_id,
-                        "childThreadId": child.map(|c| c.id.as_str()),
+                        "type": "subagent", "subagentId": subagent_id, "taskId": task_id,
+                        "origin": "app_owned", "driver": driver, "providerInstanceId": provider_instance_id,
+                        "childThreadId": child_thread_id,
+                        "prompt": prompt, "result": result,
                         "status": status,
-                        "title": child.map(|c| c.title.as_str()),
+                        "title": title,
                         "error": child_run.and_then(|r| r.error.as_ref()),
                         "startedAt": started_at, "completedAt": completed_at,
                         "updatedAt": updated_at,
                     });
+                    if seen_subagents.insert(task_id) {
+                        subagents.push(json!({
+                            "id": task_id.to_string(),
+                            "threadId": thread.id,
+                            "runId": run.id,
+                            "parentNodeId": run.id.to_string(),
+                            "origin": "app_owned",
+                            "createdBy": "agent",
+                            "driver": driver,
+                            "providerInstanceId": provider_instance_id,
+                            "providerThreadId": child.and_then(|c| c.native_id.as_deref()),
+                            "childThreadId": child_thread_id,
+                            "nativeTaskRef": null,
+                            "prompt": prompt,
+                            "title": title,
+                            "model": model.model,
+                            "modelSelection": ice::provider::catalog_model_config(catalogs, model, &model_options),
+                            "status": status,
+                            "result": result,
+                            "startedAt": started_at,
+                            "completedAt": completed_at,
+                            "updatedAt": updated_at,
+                        }));
+                    }
                     visible.push(json!({"position":visible.len(),"visibility":"local","sourceThreadId":thread.id,"sourceItemId":item_id,"item":item}));
                     turns.push(item);
                     continue;
@@ -343,11 +455,12 @@ pub(super) fn thread_projection(
         }
         for request in &run.secret_requests {
             let ordinal = turns.len();
+            let label = request.label.trim();
             let mut item = json!({
                 "id":request.id,"threadId":thread.id,"runId":run.id,"nodeId":null,
                 "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,
                 "parentItemId":null,"ordinal":ordinal,"title":null,
-                "type":"secret_request","label":request.label,"reason":request.reason,
+                "type":"secret_request","label":if label.is_empty() { "Secret" } else { label },"reason":request.reason,
                 "secretStatus":request.status,
                 "status":if request.status == SecretStatus::Pending { "running" } else { "completed" },
                 "startedAt":request.created_at,"completedAt":run.completed_at,
@@ -377,32 +490,55 @@ pub(super) fn thread_projection(
                 "id": request.id, "threadId": thread.id, "runId": run.id, "nodeId": null,
                 "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null,
                 "parentItemId": null, "ordinal": ordinal, "title": null,
-                "type": "environment_link_request",
+                "type": "link_request",
                 "reason": request.reason,
                 "linkStatus": request.status,
                 "status": if request.status == LinkRequestStatus::Pending { "running" } else { "completed" },
                 "startedAt": request.created_at, "completedAt": run.completed_at,
                 "updatedAt": thread.updated_at,
             });
-            if let Some(url) = &request.url {
+            if let Some(url) = request
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 item["url"] = json!(url);
             }
-            if let Some(env_id) = &request.environment_id {
+            if let Some(env_id) = request
+                .environment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 item["environmentId"] = json!(env_id);
             }
             if let Some(hint) = &request.hint {
                 item["hint"] = json!(hint);
             }
-            if let Some(access) = &request.requested_access {
+            if let Some(access) = request
+                .requested_access
+                .as_deref()
+                .filter(|a| valid_link_access(a))
+            {
                 item["requestedAccess"] = json!(access);
             }
-            if let Some(linked_id) = &request.linked_environment_id {
+            if let Some(linked_id) = request
+                .linked_environment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 item["linkedEnvironmentId"] = json!(linked_id);
             }
             if let Some(linked_label) = &request.linked_label {
                 item["linkedLabel"] = json!(linked_label);
             }
-            if let Some(linked_access) = &request.linked_access {
+            if let Some(linked_access) = request
+                .linked_access
+                .as_deref()
+                .filter(|a| valid_link_access(a))
+            {
                 item["linkedAccess"] = json!(linked_access);
             }
             if let Some(failure) = &request.failure {
@@ -418,7 +554,7 @@ pub(super) fn thread_projection(
     json!({
         "thread": thread_header(thread, catalogs),
         "iceSubagents":thread.subagents, "runs": runs, "messages": messages, "turnItems": turns, "visibleTurnItems": visible,
-        "attempts": [], "nodes": [], "subagents": [], "providerSessions": [],
+        "attempts": [], "nodes": [], "subagents": subagents, "providerSessions": [],
         "providerThreads": [], "providerTurns": [], "runtimeRequests": [], "plans": [],
         "checkpointScopes": [], "checkpoints": [], "contextHandoffs": [], "contextTransfers": [],
         "updatedAt": thread.updated_at,
@@ -445,7 +581,7 @@ fn attachment(file: &Attachment) -> Value {
     })})
 }
 
-fn activity_item(activity: &Activity) -> Value {
+fn activity_item(activity: &Activity, driver: &str) -> Value {
     let mut item = match activity.kind {
         ActivityKind::Reasoning => {
             json!({"type":"reasoning","text":activity.detail.as_deref().unwrap_or(""),
@@ -453,7 +589,18 @@ fn activity_item(activity: &Activity) -> Value {
         }
         ActivityKind::Command => json!({"type":"command_execution","input":activity.title}),
         ActivityKind::Edit => {
-            json!({"type":"file_change","fileName":activity.detail.as_deref().and_then(|d| d.lines().next()).filter(|s| !s.is_empty()).unwrap_or(&activity.title)})
+            let file_name = activity
+                .detail
+                .as_deref()
+                .and_then(|d| d.lines().next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let title = activity.title.trim();
+                    (!title.is_empty()).then_some(title)
+                })
+                .unwrap_or("file");
+            json!({"type":"file_change","fileName":file_name})
         }
         ActivityKind::Search if activity.title == "Search the web" => {
             json!({"type":"web_search","patterns":activity.detail.iter().collect::<Vec<_>>()})
@@ -462,10 +609,15 @@ fn activity_item(activity: &Activity) -> Value {
             json!({"type":"file_search","pattern":activity.detail.as_ref().unwrap_or(&activity.title)})
         }
         ActivityKind::Compaction => {
-            json!({"type":"context_compaction","iceKind":"compaction","title":activity.title})
+            json!({"type":"compaction","driver":driver,"iceKind":"compaction","title":activity.title})
         }
         _ => {
-            json!({"type":"dynamic_tool","toolName":activity.title,"input":activity.read_paths.first().map(|p|json!({"path":p}))})
+            let tool_name = activity.title.trim();
+            json!({
+                "type":"dynamic_tool",
+                "toolName": (!tool_name.is_empty()).then_some(tool_name),
+                "input": activity.read_paths.first().map(|p|json!({"path":p})),
+            })
         }
     };
     if activity.is_read() {
@@ -478,7 +630,11 @@ fn activity_item(activity: &Activity) -> Value {
     if let Some(detail) = &activity.detail {
         match item["type"].as_str() {
             Some("command_execution" | "dynamic_tool") => item["output"] = json!(detail),
-            Some("file_change" | "context_compaction") => item["iceDetail"] = json!(detail),
+            Some("file_change") => item["iceDetail"] = json!(detail),
+            Some("compaction") => {
+                item["summary"] = json!(detail);
+                item["iceDetail"] = json!(detail);
+            }
             _ => {}
         }
     }
@@ -694,13 +850,34 @@ mod tests {
         let projection = thread_projection(parent, Some(&ws), &Default::default());
         let subagent = projection["visibleTurnItems"]
             .as_array()
-            .expect("items")
+            .ok_or_else(|| std::io::Error::other("missing visibleTurnItems"))?
             .iter()
             .find(|v| v["item"]["type"] == "subagent")
-            .expect("subagent item");
+            .ok_or_else(|| std::io::Error::other("missing subagent item"))?;
+        assert_eq!(subagent["item"]["subagentId"], task_id.to_string());
+        assert_eq!(subagent["item"]["origin"], "app_owned");
+        assert_eq!(subagent["item"]["driver"], "codex");
+        assert_eq!(subagent["item"]["providerInstanceId"], "codex");
+        assert_eq!(subagent["item"]["childThreadId"], "child");
+        assert_eq!(subagent["item"]["prompt"], "Do work");
+        assert_eq!(subagent["item"]["result"], "503 upstream failed");
         assert_eq!(subagent["item"]["status"], "failed");
         assert_eq!(subagent["item"]["title"], "Child task");
         assert_eq!(subagent["item"]["error"], "503 upstream failed");
+        assert_eq!(projection["subagents"][0]["id"], task_id.to_string());
+        assert_eq!(projection["subagents"][0]["status"], "failed");
+
+        // Starting child run maps to V2 TurnItemStatus "pending" rather than invalid "starting".
+        ws.thread_mut("child")?.runs[0].status = RunStatus::Starting;
+        let starting_projection =
+            thread_projection(&ws.threads["parent"], Some(&ws), &Default::default());
+        let starting_item = starting_projection["turnItems"]
+            .as_array()
+            .ok_or_else(|| std::io::Error::other("missing turnItems"))?
+            .iter()
+            .find(|v| v["type"] == "subagent")
+            .ok_or_else(|| std::io::Error::other("missing starting subagent"))?;
+        assert_eq!(starting_item["status"], "pending");
         Ok(())
     }
 }

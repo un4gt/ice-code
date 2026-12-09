@@ -26,7 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MCP_LIST_BYTES: u64 = 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 4_096;
-// Like T3, the 40-character editorial target is separate from the last-resort storage cap.
+// Keep the 40-character editorial target separate from the last-resort storage cap.
 const MAX_TITLE_UTF16: usize = 120;
 const TEXT_ONLY_CONFIG: &[&str] = &[
     "--config",

@@ -14,7 +14,13 @@ pub(crate) fn discover(root: &Path) -> BTreeMap<String, String> {
     let Ok(root) = workspace::open_directory(root, root, false) else {
         return BTreeMap::new();
     };
-    let settings = read_settings(&root.join("t3.json")).unwrap_or_default();
+    let ice_config = root.join("ice.json");
+    let settings = if ice_config.exists() {
+        read_settings(&ice_config)
+    } else {
+        read_settings(&root.join("t3.json"))
+    }
+    .unwrap_or_default();
     let ignored: Vec<_> = settings["ignoreRepositories"]
         .as_array()
         .into_iter()
@@ -149,7 +155,7 @@ mod tests {
             git2::Repository::init(root.join(folder)).map_err(std::io::Error::other)?;
         }
         fs::write(
-            root.join("t3.json"),
+            root.join("ice.json"),
             br#"{"ignoreRepositories":["ignored"]}"#,
         )?;
         fs::write(
@@ -160,6 +166,29 @@ mod tests {
         assert_eq!(folders.len(), 2);
         assert!(folders.values().any(|name| name == "direct"));
         assert!(folders.values().any(|name| name == "Named repository"));
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_to_legacy_t3_json_ignore_rules_when_ice_json_is_absent() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for folder in ["kept", "ignored"] {
+            fs::create_dir_all(root.join(folder))?;
+            git2::Repository::init(root.join(folder)).map_err(std::io::Error::other)?;
+        }
+        fs::write(
+            root.join("t3.json"),
+            br#"{"ignoreRepositories":["ignored"]}"#,
+        )?;
+        let folders = discover(root);
+        assert_eq!(folders.len(), 1);
+        assert!(folders.values().any(|name| name == "kept"));
+
+        fs::write(root.join("ice.json"), br#"{"ignoreRepositories":["kept"]}"#)?;
+        let folders = discover(root);
+        assert_eq!(folders.len(), 1);
+        assert!(folders.values().any(|name| name == "ignored"));
         Ok(())
     }
 }

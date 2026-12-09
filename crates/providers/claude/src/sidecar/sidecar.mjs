@@ -168,7 +168,16 @@ async function* prompt(run, start, content) {
 function sdkMessage(run, start, message) {
   if (message.type === "system") {
     if (message.subtype === "background_tasks_changed") {
-      run.tasks = new Map(message.tasks.map(task => [task.task_id, task.task_type]));
+      const previous = run.tasks;
+      const next = new Map(message.tasks.map(task => [task.task_id, task.task_type]));
+      run.tasks = next;
+      for (const [taskId, taskType] of previous.entries()) {
+        if (!next.has(taskId) && ["local_workflow", "local_agent"].includes(taskType)) {
+          event(run, "message", {
+            message: { type: "system", subtype: "task_notification", task_id: taskId, status: "completed" },
+          });
+        }
+      }
       for (const task of message.tasks) {
         if (["local_workflow", "local_agent"].includes(task.task_type)) {
           event(run, "message", {message:{type:"system", subtype:"task_started", ...task}});

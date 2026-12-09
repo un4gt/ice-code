@@ -133,7 +133,7 @@ function checkpoint(name, kind, options, work) {
     });
   });
 }
-const T3 = {
+const Ice = {
   store: {
     entry,
     transaction: (effect) => effect,
@@ -207,7 +207,7 @@ const T3 = {
       metadata.tags = values;
     }),
 };
-Object.assign(globalThis, { T3, Effect, Schema, Option, Duration, Schedule });
+Object.assign(globalThis, { Ice, T3: Ice, Effect, Schema, Option, Duration, Schedule });
 for (const file of (await readdir(directory)).sort()) {
   if (/^[\w-][\w.-]*\.(?:ts|mts|mjs)$/.test(file))
     await import(pathToFileURL(resolve(directory, file)));

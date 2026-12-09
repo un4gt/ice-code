@@ -17,10 +17,15 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 #[cfg(test)]
 mod antigravity_tests;
+pub(crate) mod assets;
 mod commands;
 mod projection;
 mod providers;
+mod queries;
 mod terminal;
+#[cfg(test)]
+mod tests;
+mod usage;
 
 #[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -342,6 +347,7 @@ enum Subscription {
 
 fn config(state: &ServerState) -> Value {
     let mut config = state.config.clone();
+    config["auth"] = state.auth.descriptor();
     config["providers"] = projection::providers(&state.orchestration.catalog.borrow());
     if let Ok((settings, themes)) = environment_config(state) {
         config["settings"] = settings;
@@ -367,7 +373,7 @@ fn environment_config(state: &ServerState) -> io::Result<(Value, Value)> {
         ));
         settings["providerInstances"] = instances;
         settings["reviewGuidesEnabled"] = json!(workspace.review_guides_enabled);
-        settings["defaultTheme"] = json!(theme.default_theme);
+        settings["defaultTheme"] = json!(ice::environment::migrate_theme_id(&theme.default_theme));
         settings["defaultThemeSetAt"] = json!(theme.default_theme_set_at);
         settings["defaultAppearance"] = theme
             .default_appearance
@@ -501,6 +507,7 @@ async fn reply(
                 return Some(defect(id, "Permission required: providers:manage"));
             }
             let required = match tag.as_str() {
+                "server.getUsageSummary" | "server.refreshUsageRates" => "diagnostics:read",
                 "server.probe"
                 | "server.reportClientActivity"
                 | "subscribeServerLifecycle"
@@ -527,7 +534,14 @@ async fn reply(
                 | "agentSessions.scan"
                 | "server.discoverSourceControl"
                 | "subscribeProjectClones"
+                | "assets.createUrl"
                 | "orchestration.searchMessages"
+                | "orchestration.searchThreads"
+                | "orchestration.getTurnDiff"
+                | "orchestration.getFullThreadDiff"
+                | "orchestration.getTurnItem"
+                | "orchestration.getThreadFamily"
+                | "orchestration.getOlderSettledThreads"
                 | "orchestration.getThreadProjection"
                 | "orchestration.getSubagentThread"
                 | "orchestration.getArchivedShellSnapshot"
@@ -563,17 +577,29 @@ async fn reply(
             }
             let result = match tag.as_str() {
                 "server.probe" => Ok(json!({})),
-                "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" =>
-                    crate::mcp::pull_requests::guide_for_client(state, payload, tag == "pullRequests.generateReviewGuide").await,
-                "server.getConfig" => Ok(config(state)),
-                "server.getSettings" => environment_config(state).map(|(settings,_)|settings),
-                "server.updateSettings" => providers::update(state, payload).await,
-                "server.antigravityAction" => providers::antigravity_action(state,payload,&client.id).await,
-                "server.refreshProviders" => {
-                    providers::refresh(state, &payload).await
+                "server.getUsageSummary" => usage::get_summary(state, payload).await,
+                "server.refreshUsageRates" => usage::refresh_rates(state).await,
+                "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" => {
+                    crate::mcp::pull_requests::guide_for_client(
+                        state,
+                        payload,
+                        tag == "pullRequests.generateReviewGuide",
+                    )
+                    .await
                 }
+                "server.getConfig" => Ok(config(state)),
+                "server.getSettings" => environment_config(state).map(|(settings, _)| settings),
+                "server.updateSettings" => providers::update(state, payload).await,
+                "server.antigravityAction" => {
+                    providers::antigravity_action(state, payload, &client.id).await
+                }
+                "server.refreshProviders" => providers::refresh(state, &payload).await,
                 "provider.uploadFeedback" => match payload["threadId"].as_str() {
-                    Some(id) => state.orchestration.upload_feedback(id, payload["reason"].as_str()).await.map(|id| json!({"feedbackId":id})),
+                    Some(id) => state
+                        .orchestration
+                        .upload_feedback(id, payload["reason"].as_str())
+                        .await
+                        .map(|id| json!({"feedbackId":id})),
                     None => Err(commands::missing("Thread ID")),
                 },
                 "server.reportClientActivity" => Ok(Value::Null),
@@ -582,18 +608,38 @@ async fn reply(
                     "versionControlSystems": [], "sourceControlProviders": [],
                 })),
                 "subscribeProjectClones" => return Some(chunk(id, [json!([])])),
-                "orchestration.searchMessages" => commands::search_messages(state,payload),
+                "assets.createUrl" => assets::create_url(state, client, payload).await,
+                "orchestration.searchMessages" => commands::search_messages(state, payload),
+                "orchestration.searchThreads" => queries::search_threads(state, payload),
+                "orchestration.getTurnDiff" => queries::get_turn_diff(state, payload),
+                "orchestration.getFullThreadDiff" => queries::get_full_thread_diff(state, payload),
+                "orchestration.getTurnItem" => queries::get_turn_item(state, payload),
+                "orchestration.getThreadFamily" => queries::get_thread_family(state, payload),
+                "orchestration.getOlderSettledThreads" => {
+                    queries::get_older_settled_threads(state, payload)
+                }
                 "workspace.referenceFiles" => commands::reference_files(state, payload).await,
                 "filesystem.browse" => commands::browse(state, payload).await,
                 "projects.mutate" => commands::project(state, payload).await,
                 "orchestration.launchThread" => commands::launch(state, payload, &client.id),
-                "orchestration.dispatchCommand" => commands::dispatch(state, payload, &client.id).await,
-                "secrets.answerRequest" => serde_json::from_value::<crate::mcp::secrets::Answer>(payload)
-                    .map_err(|_| commands::missing("Secret request answer"))
-                    .and_then(|answer| answer.apply(&state.orchestration))
-                    .map(|()| Value::Null),
-                "orchestration.getSubagentThread" => match (payload["threadId"].as_str(), serde_json::from_value::<Vec<String>>(payload["path"].clone())) {
-                    (Some(id), Ok(path)) => state.orchestration.subagent_thread(id, &path).await.and_then(|thread| serde_json::to_value(thread).map_err(io::Error::other)),
+                "orchestration.dispatchCommand" => {
+                    commands::dispatch(state, payload, &client.id).await
+                }
+                "secrets.answerRequest" => {
+                    serde_json::from_value::<crate::mcp::secrets::Answer>(payload)
+                        .map_err(|_| commands::missing("Secret request answer"))
+                        .and_then(|answer| answer.apply(&state.orchestration))
+                        .map(|()| Value::Null)
+                }
+                "orchestration.getSubagentThread" => match (
+                    payload["threadId"].as_str(),
+                    serde_json::from_value::<Vec<String>>(payload["path"].clone()),
+                ) {
+                    (Some(id), Ok(path)) => state
+                        .orchestration
+                        .subagent_thread(id, &path)
+                        .await
+                        .and_then(|thread| serde_json::to_value(thread).map_err(io::Error::other)),
                     _ => Err(commands::missing("Thread and subagent path")),
                 },
                 "orchestration.getThreadProjection" => payload["threadId"]
@@ -601,10 +647,7 @@ async fn reply(
                     .ok_or_else(|| commands::missing("Thread ID"))
                     .and_then(|id| thread_view(state, id))
                     .map(|mut view| view["projection"].take()),
-                "orchestration.getArchivedShellSnapshot" => state.orchestration.read(|workspace| {
-                    let projects: Vec<_> = workspace.projects.values().map(projection::project).collect();
-                    json!({ "schemaVersion": 1, "snapshotSequence": workspace.sequence, "projects": projects, "threads": [] })
-                }),
+                "orchestration.getArchivedShellSnapshot" => queries::archived_shell_snapshot(state),
                 "subscribeServerLifecycle" => return Some(chunk(id, &state.lifecycle)),
                 "subscribeDeviceState" => {
                     return Some(chunk(

@@ -209,6 +209,34 @@ async fn list(context: &Context<'_>, input: List) -> Result<Value> {
     .map_err(io::Error::other)?)
 }
 
+pub(crate) fn validate_scripts(raw: Vec<Value>) -> io::Result<Vec<Value>> {
+    let parsed: Vec<Script> = raw
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<serde_json::Result<_>>()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    scripts(parsed)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.into_message()))
+}
+
+pub(crate) fn check_root_available(
+    workspace: &Workspace,
+    project_id: &str,
+    root: &Path,
+) -> io::Result<()> {
+    if workspace
+        .projects
+        .values()
+        .any(|project| project.id != project_id && project.root == root)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "The workspace is already registered to a project.",
+        ));
+    }
+    Ok(())
+}
+
 fn scripts(input: Vec<Script>) -> Result<Vec<Value>> {
     let mut ids = std::collections::HashSet::new();
     input
@@ -407,16 +435,8 @@ async fn update(context: &Context<'_>, input: Update, arguments: Value) -> Resul
     };
     let (updated, _) = context.service.edit(|workspace| {
         context.authorize_caller(workspace)?;
-        if let Some((root, _)) = &root
-            && workspace
-                .projects
-                .values()
-                .any(|project| project.id != input.project_id && project.root == *root)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "The workspace is already registered to a project.",
-            ));
+        if let Some((root, _)) = &root {
+            check_root_available(workspace, &input.project_id, root)?;
         }
         let project = workspace
             .projects
@@ -619,7 +639,7 @@ fn tracked_folders(
     Ok(folders)
 }
 
-fn check_tracked_folders(
+pub(crate) fn check_tracked_folders(
     root: &Path,
     folders: &std::collections::BTreeMap<String, String>,
 ) -> io::Result<()> {

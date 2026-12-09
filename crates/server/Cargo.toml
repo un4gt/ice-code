@@ -22,6 +22,7 @@ actix-ws = "0.4.1"
 base64 = "0.22"
 clap = { workspace = true, features = ["derive", "env"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = "0.10"
 futures-util = "0.3"
 git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
 hostname = "0.4"

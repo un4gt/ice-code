@@ -33,23 +33,23 @@ async fn journal_survives_restart_and_deduplicates_start_and_signal() -> Result<
         directory.join("release.mjs"),
         r#"
 import {appendFileSync} from 'node:fs';
-export default T3.workflow("release",{version:1,payload:Schema.Struct({name:Schema.String})},Effect.fn(function*(p){
-  const notes=yield* T3.step("notes",{returns:Schema.String},Effect.gen(function* () {
-    yield* T3.store.entry("last-release", Schema.String).set(p.name);
+export default Ice.workflow("release",{version:1,payload:Schema.Struct({name:Schema.String})},Effect.fn(function*(p){
+  const notes=yield* Ice.step("notes",{returns:Schema.String},Effect.gen(function* () {
+    yield* Ice.store.entry("last-release", Schema.String).set(p.name);
     appendFileSync("calls","x");
     return p.name;
   }));
-  const answer=yield* T3.ask("ship",{title:notes,choices:["Ship","Hold"]});
+  const answer=yield* Ice.ask("ship",{title:notes,choices:["Ship","Hold"]});
   return Option.isSome(answer) && answer.value.choice==="Ship";
 }));"#,
     )?;
     fs::write(
         directory.join("incoming.mjs"),
         r#"
-export default T3.workflow("incoming", {
+export default Ice.workflow("incoming", {
   version: 1,
-  payload: T3.WebhookRequest,
-  triggers: [T3.webhook("change", {key: req => req.headers["x-change"]})],
+  payload: Ice.WebhookRequest,
+  triggers: [Ice.webhook("change", {key: req => req.headers["x-change"]})],
 }, req => Effect.succeed(req.body));"#,
     )?;
     let service = Orchestration::open(&userdata)?;

@@ -101,6 +101,21 @@ impl Orchestration {
         let shared_runtime = matches!(action, Action::Install | Action::RemoveRuntime);
         match action {
             Action::Refresh => {}
+            Action::RefreshQuota => {
+                let (limits, status) = crate::provider::antigravity::refresh_quota(
+                    &crate::provider::native::antigravity_config(config)?,
+                    self.userdata(),
+                    id,
+                )
+                .await?;
+                self.catalog.send_modify(|entries| {
+                    if let Some(catalog) = entries.get_mut(id) {
+                        catalog.runtime.usage_limits = limits;
+                        catalog.runtime.usage_status = status;
+                    }
+                });
+                return Ok(None);
+            }
             Action::Install => self.install_antigravity(config).await?,
             Action::CancelInstall => {
                 let slot = self.antigravity_install.lock().await;

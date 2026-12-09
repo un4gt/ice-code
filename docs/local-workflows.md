@@ -9,11 +9,11 @@ Ice 将运行记录、已完成的步骤、等待中的问题和键值数据保�
 3. 将以下内容保存为该目录下的 `review.mjs`。Ice 会加载顶层的 `.ts`、`.mts` 和 `.mjs` 定义。定义以服务进程的权限运行。
 
 ```js
-export default T3.workflow(
+export default Ice.workflow(
   "review",
   { version: 1, payload: Schema.Struct({ title: Schema.String }) },
   Effect.fn(function* ({ title }) {
-    const answer = yield* T3.ask("confirm", { title, choices: ["通过", "退回"] });
+    const answer = yield* Ice.ask("confirm", { title, choices: ["通过", "退回"] });
     return Option.isSome(answer) ? answer.value.choice : "已撤回";
   }),
 );
@@ -32,6 +32,6 @@ export default T3.workflow(
 
 ## 定时与 webhook
 
-在工作流选项的 `triggers` 中使用 `T3.every("5 minutes")` 或 `T3.daily("09:00")`，并使用 `T3.Tick` 接收 `scheduledAt`。每日时间使用服务所在机器的本地时区。使用 `T3.webhook("incoming")` 和 `T3.WebhookRequest` 接收 HTTP 请求，调用 `{"action":"hooks"}` 获取路径，向服务地址加该路径发送 POST。每个 hook 每分钟最多启动 60 个新运行，请求体上限为 1 MiB。
+在工作流选项的 `triggers` 中使用 `Ice.every("5 minutes")` 或 `Ice.daily("09:00")`，并使用 `Ice.Tick` 接收 `scheduledAt`。每日时间使用服务所在机器的本地时区。使用 `Ice.webhook("incoming")` 和 `Ice.WebhookRequest` 接收 HTTP 请求，调用 `{"action":"hooks"}` 获取路径，向服务地址加该路径发送 POST。每个 hook 每分钟最多启动 60 个新运行，请求体上限为 1 MiB。
 
 更新定义时保留仍有活动运行的旧版本。本地实现支持代码步骤、代理步骤、定时等待、信号、人工提问和步骤内的键值存储。当前版本尚未实现嵌套工作流、命名并发池以及 issue/PR 触发器。
