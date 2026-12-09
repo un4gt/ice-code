@@ -36,13 +36,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FORCE_RELEASE: ${{ inputs.force || false }}
 
-  web:
-    name: Build web bundle
+  linux:
+    name: Build & package Linux (web + CLI/Server + Velopack)
     needs: prepare
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      # The Ice patches apply to this exact web source revision.
+      # Build the pinned web frontend first inside this runner to avoid an extra web-only workflow artifact.
       - name: Fetch pinned web source
         run: |
           git init -q
@@ -52,7 +56,8 @@ jobs:
         with:
           path: ice-source
           persist-credentials: false
-      - run: |
+      - name: Patch and prepare web frontend
+        run: |
           git apply ice-source/scripts/patches/t3code-terminal-focus.patch
           git apply ice-source/scripts/patches/t3code-follow-up.patch
           git apply ice-source/scripts/patches/t3code-visualization.patch
@@ -61,39 +66,76 @@ jobs:
         with:
           # Web's license generator also reads Server and Desktop dependency metadata.
           install-args: --frozen-lockfile --filter @t3tools/monorepo --filter @t3tools/web... --filter t3... --filter @t3tools/desktop... --filter ./scripts...
-      - run: |
+      - name: Build web bundle
+        run: |
           vp run --filter @t3tools/web build
           node ice-source/scripts/sync-web-icons.mjs apps/web/dist
           test -s apps/web/dist/index.html
-          tar -C apps/web/dist -czf web.tar.gz .
+          tar -C apps/web/dist -czf "${{ runner.temp }}/web.tar.gz" .
+          find "${{ github.workspace }}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
           VITE_RELEASE_CHANNEL: nightly
           T3CODE_WEB_SOURCEMAP: '0'
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/rust
+      - uses: ./.github/actions/dist
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install Velopack CLI (vpk)
+        run: |
+          dotnet tool install -g vpk --version 1.2.161
+          python -c 'import os, pathlib; open(os.environ["GITHUB_PATH"], "a", encoding="utf8").write(str(pathlib.Path.home() / ".dotnet" / "tools") + "\n")'
+      - name: Prepare manifests and unpack web bundle
+        run: |
+          python scripts/ci/release.py --prepare "$VERSION"
+          mkdir -p apps/web/dist
+          tar -C apps/web/dist -xzf "${{ runner.temp }}/web.tar.gz"
+      - name: Build CLI and Server with cargo-dist
+        run: |
+          dist build --tag "$TAG" --artifacts=local --target "$TARGET" --output-format=json > local.json
+          mkdir -p upload
+          dist print-upload-files-from-manifest --manifest local.json > local-files.txt
+          while IFS= read -r path; do cp -- "${path%$'\r'}" upload/; done < local-files.txt
+          cp local.json "upload/$TARGET-dist-manifest.json"
+          python scripts/ci/smoke.py upload "$TARGET" "$VERSION"
+        env:
+          ICE_WEB_DIST: ${{ github.workspace }}/apps/web/dist
+          GH_TOKEN: ${{ github.token }}
+          ICE_RELEASE_REPOSITORY: ${{ github.repository }}
+      - name: Build Desktop executable, grammar library, and lean CLI
+        run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
+        env:
+          ICE_RELEASE_REPOSITORY: ${{ github.repository }}
+      - name: Package and verify Linux Desktop with Velopack
+        run: |
+          python scripts/ci/velopack_desktop.py upload upload/velopack "$TARGET" "$VERSION" \
+            --desktop-dir desktop-stage \
+            --web-dir apps/web/dist
+          mkdir -p upload/_internal
+          cp "${{ runner.temp }}/web.tar.gz" upload/_internal/web.tar.gz
       - uses: actions/upload-artifact@v4
         with:
-          name: web
-          path: web.tar.gz
+          name: release-linux
+          path: upload/
+          retention-days: 1
           if-no-files-found: error
+          compression-level: 0
 
-  native:
-    name: Build native (${{ matrix.target }})
-    needs: [prepare, web]
+  windows:
+    name: Build & package Windows (CLI/Server + Velopack)
+    needs: [prepare, linux]
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: windows-2022
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2022
     defaults:
       run:
         shell: bash
     env:
-      TARGET: ${{ matrix.target }}
+      TARGET: x86_64-pc-windows-msvc
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
@@ -103,17 +145,26 @@ jobs:
           python-version: '3.12'
       - uses: ./.github/actions/rust
       - uses: ./.github/actions/dist
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install Velopack CLI (vpk)
+        run: |
+          dotnet tool install -g vpk --version 1.2.161
+          python -c 'import os, pathlib; open(os.environ["GITHUB_PATH"], "a", encoding="utf8").write(str(pathlib.Path.home() / ".dotnet" / "tools") + "\n")'
       - uses: actions/download-artifact@v4
         with:
-          name: web
-      - run: |
+          name: release-linux
+          path: linux-artifacts
+      - name: Prepare manifests and unpack web bundle
+        run: |
           python scripts/ci/release.py --prepare "$VERSION"
           mkdir -p apps/web/dist
-          tar -C apps/web/dist -xzf web.tar.gz
-      - name: Build CLI, Server and Desktop with cargo-dist
+          tar -C apps/web/dist -xzf linux-artifacts/_internal/web.tar.gz
+      - name: Build CLI and Server with cargo-dist
         run: |
           dist build --tag "$TAG" --artifacts=local --target "$TARGET" --output-format=json > local.json
-          mkdir upload
+          mkdir -p upload
           dist print-upload-files-from-manifest --manifest local.json > local-files.txt
           while IFS= read -r path; do cp -- "${path%$'\r'}" upload/; done < local-files.txt
           cp local.json "upload/$TARGET-dist-manifest.json"
@@ -122,20 +173,32 @@ jobs:
           ICE_WEB_DIST: ${{ github.workspace }}/apps/web/dist
           GH_TOKEN: ${{ github.token }}
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
-      - name: Package Desktop portable and update archives
-        run: python scripts/ci/desktop_archives.py upload "$TARGET"
+      - name: Build Desktop executable, grammar library, lean CLI, and ice-setup
+        run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
+        env:
+          ICE_RELEASE_REPOSITORY: ${{ github.repository }}
+      - name: Package and verify Windows Desktop with Velopack
+        run: |
+          python scripts/ci/velopack_desktop.py upload upload/velopack "$TARGET" "$VERSION" \
+            --desktop-dir desktop-stage \
+            --web-dir apps/web/dist \
+            --wsl-server-archive linux-artifacts/ice-code-server-x86_64-unknown-linux-gnu.tar.xz
       - uses: actions/upload-artifact@v4
         with:
-          name: native-${{ matrix.target }}
+          name: release-windows
           path: upload/
+          retention-days: 1
           if-no-files-found: error
           compression-level: 0
 
-  installers:
-    name: Build installers and checksums
-    needs: [prepare, native]
+  publish:
+    name: Publish nightly release
+    needs: [prepare, linux, windows]
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -147,64 +210,29 @@ jobs:
       - uses: ./.github/actions/dist
       - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
-          path: target/distrib
+          pattern: release-*
+          path: downloaded
           merge-multiple: true
-      - name: Generate installers with both platforms' checksums
+      - name: Generate CLI/Server installers and release-wide SHA256SUMS
         run: |
+          set -euo pipefail
+          mkdir -p target/distrib velopack-out
+          mv downloaded/velopack/* velopack-out/
+          rm -rf downloaded/velopack downloaded/_internal
+          mv downloaded/* target/distrib/
           python scripts/ci/release.py --prepare "$VERSION"
-          python -c 'import glob,json,os; r=[r for f in glob.glob("target/distrib/*-dist-manifest.json") for r in json.load(open(f))["releases"]]; assert len(r)==6 and all(x["app_version"]==os.environ["VERSION"] and x["hosting"]["github"]["artifact_download_path"].endswith("/"+os.environ["TAG"]) for x in r)'
+          python -c 'import glob,json,os; r=[r for f in glob.glob("target/distrib/*-dist-manifest.json") for r in json.load(open(f))["releases"]]; assert len(r)==4 and all(x["app_version"]==os.environ["VERSION"] and x["hosting"]["github"]["artifact_download_path"].endswith("/"+os.environ["TAG"]) for x in r)'
           dist build --tag "$TAG" --artifacts=global --output-format=json > target/distrib/global-dist-manifest.json.tmp
           mv target/distrib/global-dist-manifest.json{.tmp,}
           dist manifest --tag "$TAG" --artifacts=all --no-local-paths --output-format=json > dist-manifest.json
-          mkdir release
-          python scripts/ci/collect.py dist-manifest.json target/distrib release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release
-          path: release/
-          if-no-files-found: error
-          compression-level: 0
-
-  install-smoke:
-    name: Verify Desktop installer (${{ matrix.os }})
-    needs: [prepare, installers]
-    if: ${{ needs.prepare.outputs.should_release == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: release
-          path: release
-      - run: python scripts/ci/install_desktop.py release "${{ needs.prepare.outputs.tag }}" "${{ needs.prepare.outputs.version }}"
-
-  publish:
-    name: Publish nightly release
-    needs: [prepare, install-smoke]
-    if: ${{ needs.prepare.outputs.should_release == 'true' }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: release
-          path: release
+          python scripts/ci/collect.py dist dist-manifest.json target/distrib release
+          cp -f velopack-out/* release/
+          python scripts/ci/collect.py checksums release
       - name: Publish nightly release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
           SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
           FORCE_RELEASE: ${{ inputs.force || false }}
         run: |
@@ -219,3 +247,16 @@ jobs:
           fi
           gh release upload "$TAG" release/* --clobber
           gh release edit "$TAG" --title "v$VERSION" --prerelease --draft=false --latest=false
+      - name: Remove temporary workflow artifacts
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[].id')
+          for id in $ids; do
+            gh api -X DELETE "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts/$id"
+          done

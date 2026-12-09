@@ -27,8 +27,9 @@ Windows 会先退出主程序，再由更新器完成替换。自动化脚本需
 
 ## Desktop
 
-首次安装可运行同一发布页中的 `ice-code-desktop-installer.ps1`（Windows）或 `ice-code-desktop-installer.sh`（Linux）。安装器将程序与对应平台的语法动态库一起安装。`ice-desktop --check-grammars` 可验证全部 15 种语法配置。手动安装可解压 `ice-desktop-x86_64-pc-windows-msvc.zip` 或 `ice-desktop-x86_64-unknown-linux-gnu.tar.gz`，保留程序旁的动态库。请选择当前用户有写权限的目录，以便应用替换自身。
+Desktop 使用 **Velopack** 打包并内置增量自更新，随包附带外部语法动态库（15 种内置语法）、无重复内嵌前端的同版本 `ice` CLI 以及外置浏览器 Web 前端资产（`web-dist/`）：
 
-Desktop 默认在 Nightly 频道检查更新（可在 **Settings → About** 手动检查与查看发行说明）。启动约 15 秒后自动检查，之后每 4 小时检查一次。发现新版本后可从侧栏下载，下载完成后确认重启。如果有正在执行的本地任务，确认框会提示重启会中断任务。
+- **Windows**：下载并双击 `IceCode-win-Setup.exe` 安装（默认安装至当前用户目录 `%LocalAppData%\IceCode` 或自动回填已有安装位置，安装向导支持直接编辑或浏览修改目录，无需提权即可保留桌面/开始菜单快捷方式、卸载入口与应用内增量自更新；命令行同样支持 `--silent` 与 `--installto <DIR>`；包内随附 Linux `wsl/ice-server` 供 WSL 后端使用）。更新元数据仅发布 `IceCode-<version>-full.nupkg` 与 `releases.win.json`（不冗余发布 Portable 压缩包与旧版 Squirrel `RELEASES`）。
+- **Linux**：下载 `IceCode.AppImage`，赋予执行权限后直接运行；更新元数据为 `IceCode-<version>-linux-full.nupkg` 与 `releases.linux.json`。
 
-Desktop 从公开 GitHub Release 下载当前平台的 `ice-desktop-update-<target>.tar.gz`，核对大小和 SHA-256，将语法库写入安装目录下的 `ice-resources/<version>/`，再替换可执行文件。安装或启动新文件失败时，更新助手会尝试恢复并重新打开旧版本。CI 使用 `GITHUB_REPOSITORY` 设置编译时的 `ICE_RELEASE_REPOSITORY`。
+可在 **Settings → About** 中一键安装/移除 `ice` 命令行工具，或在应用内检查与下载 Velopack 更新（启动约 15 秒后自动检查，之后每 4 小时检查一次；确认重启后由 Velopack 完成原子替换并自动重启）。`ice-desktop --check-grammars` 可验证全部 15 种语法配置。CI 使用 `GITHUB_REPOSITORY` 设置编译时的 `ICE_RELEASE_REPOSITORY`，并在发布成功后自动清理本次运行的临时 Actions Artifacts（仅保留 1 天用于失败排障）。

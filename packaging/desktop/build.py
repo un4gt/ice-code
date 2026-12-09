@@ -1,4 +1,5 @@
-"""Build the Desktop executable, external grammar library, and bundled web-dist payload."""
+"""Build the Desktop executable, external grammar library, lean CLI, and optional web-dist payload."""
+import argparse
 import os
 from pathlib import Path
 import shutil
@@ -50,32 +51,38 @@ def copy_web_dist(source: Path, dest: Path):
     shutil.copytree(source, dest)
 
 
-def build(target, out_dir, web_dist=None):
+def build(target, out_dir, web_dist=None, include_web=True):
     windows = "windows" in target
-    resolved_web = resolve_web_dist(web_dist)
+    resolved_web = resolve_web_dist(web_dist) if include_web else None
     env = os.environ.copy()
-    # Desktop discovers external web-dist/ at runtime instead of embedding web assets in the binary.
+    # Desktop and its bundled CLI discover external web-dist/ at runtime instead of
+    # embedding duplicate web assets inside every executable.
     env.pop("ICE_WEB_DIST", None)
     if windows:
         for compiler in ("CC", "CXX"):
             if env.get(compiler) in {"cl", "cl.exe"}:
                 env.pop(compiler)
-        # Keep the executable and grammar DLL free of an external MSVC redistributable dependency.
+        # Keep the executables and grammar DLL free of an external MSVC redistributable dependency.
         env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"] = "-Ctarget-feature=+crt-static"
+    cargo_command = [
+        "cargo",
+        "build",
+        "--locked",
+        "--profile",
+        "desktop-release",
+        "--target",
+        target,
+        "--target-dir",
+        ROOT / "target",
+        "-p",
+        "ice-desktop",
+        "-p",
+        "ice-code-cli",
+    ]
+    if windows:
+        cargo_command.extend(["-p", "ice-setup"])
     subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "--profile",
-            "desktop-release",
-            "--target",
-            target,
-            "--target-dir",
-            ROOT / "target",
-            "-p",
-            "ice-desktop",
-        ],
+        cargo_command,
         cwd=ROOT,
         env=env,
         check=True,
@@ -83,25 +90,42 @@ def build(target, out_dir, web_dist=None):
     built = ROOT / "target" / target / "desktop-release"
     out_dir.mkdir(parents=True, exist_ok=True)
     for name in (
-        ("ice-desktop.exe", "ice_grammars.dll")
+        ("ice-desktop.exe", "ice_grammars.dll", "ice.exe", "ice-setup.exe")
         if windows
-        else ("ice-desktop", "libice_grammars.so")
+        else ("ice-desktop", "libice_grammars.so", "ice")
     ):
         shutil.copy2(built / name, out_dir / name)
     web_target = out_dir / "web-dist"
-    if resolved_web is not None:
-        copy_web_dist(resolved_web, web_target)
-    else:
-        if web_target.exists():
-            shutil.rmtree(web_target)
-        print(
-            "warning: ICE_WEB_DIST / apps/web/dist not found; skipping web-dist/ copy",
-            file=sys.stderr,
-        )
+    if include_web:
+        if resolved_web is not None:
+            copy_web_dist(resolved_web, web_target)
+        else:
+            if web_target.exists():
+                shutil.rmtree(web_target)
+            print(
+                "warning: ICE_WEB_DIST / apps/web/dist not found; skipping web-dist/ copy",
+                file=sys.stderr,
+            )
+    elif web_target.exists():
+        shutil.rmtree(web_target)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description="Build Ice Code Desktop binaries.")
+    parser.add_argument("target", nargs="?", default=os.environ.get("CARGO_DIST_TARGET"))
+    parser.add_argument("out_dir", nargs="?", type=Path, default=ROOT / "target/desktop-dist")
+    parser.add_argument("web_dist", nargs="?", type=Path, default=None)
+    parser.add_argument(
+        "--no-web",
+        action="store_true",
+        help="Skip copying web-dist/ into out_dir when the caller stages web-dist separately.",
+    )
+    args = parser.parse_args(argv)
+    if not args.target:
+        parser.error("target is required (or set CARGO_DIST_TARGET)")
+    return args
 
 
 if __name__ == "__main__":
-    target = sys.argv[1] if len(sys.argv) > 1 else os.environ["CARGO_DIST_TARGET"]
-    out = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / "target/desktop-dist"
-    web = Path(sys.argv[3]) if len(sys.argv) > 3 else None
-    build(target, out, web)
+    args = parse_args(sys.argv[1:])
+    build(args.target, args.out_dir, args.web_dist, include_web=not args.no_web)

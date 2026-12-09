@@ -98,13 +98,6 @@ def prepare(version, repository):
             raise ValueError(f"Missing unique lockfile entry for {name}")
         contents = contents.replace(old, f'{prefix}{version}"')
     lock.write_text(contents, encoding="utf8")
-    desktop = BASE / "packaging/desktop/dist.toml"
-    source = desktop.read_text(encoding="utf8")
-    updated, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{version}"', source)
-    if count != 1:
-        raise ValueError("Expected one Desktop distribution version")
-    desktop.write_text(updated.replace(tomllib.loads(source)["package"]["repository"],
-                                       f"https://github.com/{repository}"), encoding="utf8")
 
 
 if __name__ == "__main__":

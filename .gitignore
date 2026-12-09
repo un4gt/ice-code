@@ -3,3 +3,5 @@
 /refrence/
 /.scratch/
 /.issues/
+__pycache__/
+*.pyc
