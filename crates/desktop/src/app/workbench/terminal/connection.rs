@@ -57,16 +57,29 @@ pub(in crate::app) enum Message {
 pub(super) fn start(session: Session) -> (mpsc::UnboundedSender<Command>, Task<Message>) {
     let (commands, mut incoming) = mpsc::unbounded_channel();
     let events = stream::channel(16, async move |mut out| {
+        let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
         let mut connection = Connection {
             session,
             view: 0,
             attachment: None,
+            closed: closed_tx,
         };
         loop {
             let message = tokio::select! {
                 command = incoming.recv() => {
                     let Some(command) = command else { break };
                     connection.command(command).await
+                }
+                closed = closed_rx.recv() => {
+                    if let Some(Message::Closed { key, result: Ok(()) }) = &closed
+                        && connection
+                            .attachment
+                            .as_ref()
+                            .is_some_and(|active| active.snapshot.key == *key)
+                    {
+                        connection.attachment = None;
+                    }
+                    closed
                 }
                 event = next_event(&mut connection.attachment) => {
                     if event.as_ref().is_none_or(|event| matches!(event.kind, EventKind::Closed)) {
@@ -89,6 +102,7 @@ struct Connection {
     session: Session,
     view: u64,
     attachment: Option<TerminalAttachment>,
+    closed: mpsc::UnboundedSender<Message>,
 }
 
 impl Connection {
@@ -143,18 +157,15 @@ impl Connection {
                 )
             }
             Command::Close(key) => {
+                // Run PTY teardown concurrently so stopping one tab never stalls attaching another.
                 let session = self.session.clone();
-                let closing = key.clone();
-                let result = backend::blocking(move || session.close_terminal(&closing)).await;
-                if result.is_ok()
-                    && self
-                        .attachment
-                        .as_ref()
-                        .is_some_and(|active| active.snapshot.key == key)
-                {
-                    self.attachment = None;
-                }
-                Some(Message::Closed { key, result })
+                let closed = self.closed.clone();
+                tokio::spawn(async move {
+                    let closing = key.clone();
+                    let result = backend::blocking(move || session.close_terminal(&closing)).await;
+                    let _ = closed.send(Message::Closed { key, result });
+                });
+                None
             }
         }
     }

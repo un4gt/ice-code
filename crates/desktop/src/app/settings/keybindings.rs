@@ -60,6 +60,30 @@ const COMMANDS: &[Command] = &[
         shortcut: Shortcut::OpenFolder,
     },
     Command {
+        id: "sidebar",
+        title: |l| l.settings().keybinding_sidebar,
+        default: "Ctrl+B",
+        shortcut: Shortcut::Sidebar,
+    },
+    Command {
+        id: "right-panel",
+        title: |l| l.settings().keybinding_right_panel,
+        default: "Ctrl+Alt+B",
+        shortcut: Shortcut::RightPanel,
+    },
+    Command {
+        id: "right-panel-expand",
+        title: |l| l.settings().keybinding_right_panel_expand,
+        default: "Ctrl+Alt+E",
+        shortcut: Shortcut::RightPanelExpand,
+    },
+    Command {
+        id: "diff",
+        title: |l| l.settings().keybinding_diff,
+        default: "Ctrl+D",
+        shortcut: Shortcut::Diff,
+    },
+    Command {
         id: "thread-details",
         title: |l| l.settings().keybinding_thread_details,
         default: "Ctrl+Shift+B",
@@ -101,6 +125,18 @@ const COMMANDS: &[Command] = &[
         default: "Alt+Right",
         shortcut: Shortcut::Forward,
     },
+    Command {
+        id: "previous-thread",
+        title: |l| l.settings().keybinding_previous_thread,
+        default: "Ctrl+Shift+[",
+        shortcut: Shortcut::PreviousThread,
+    },
+    Command {
+        id: "next-thread",
+        title: |l| l.settings().keybinding_next_thread,
+        default: "Ctrl+Shift+]",
+        shortcut: Shortcut::NextThread,
+    },
 ];
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -112,6 +148,13 @@ impl Keybindings {
         self.0
             .get(command.id)
             .map_or(command.default, String::as_str)
+    }
+
+    pub(in crate::app) fn chord_for(&self, id: &str) -> Option<&str> {
+        COMMANDS
+            .iter()
+            .find(|command| command.id == id)
+            .map(|command| self.label(command))
     }
 
     pub(in crate::app) fn shortcut(&self, key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
@@ -160,6 +203,8 @@ impl Keybindings {
 
 pub(super) fn chord(key: &Key, modifiers: Modifiers) -> Option<String> {
     let key = match key.as_ref() {
+        Key::Character("{") if modifiers.shift() => "[".into(),
+        Key::Character("}") if modifiers.shift() => "]".into(),
         Key::Character(key) if !key.trim().is_empty() => key.to_uppercase(),
         Key::Named(Named::ArrowLeft) => "Left".into(),
         Key::Named(Named::ArrowRight) => "Right".into(),

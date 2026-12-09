@@ -1,15 +1,15 @@
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::Arc,
 };
 
-use ice::orchestration::Workspace;
+use ice::{orchestration::Workspace, provider::inventory::Skill};
 use iced::{
-    Center, Element, Pixels, border,
-    widget::{column, container, markdown, rich_text, row, text, text::Wrapping},
+    Center, Color, Element, Font, Pixels, border,
+    widget::{column, container, markdown, rich_text, row, text, text::Wrapping, tooltip},
 };
 use shadcn_iced::{
     code_block::{Size, code_block},
@@ -20,7 +20,10 @@ use shadcn_iced::{
 };
 use uuid::Uuid;
 
-use super::super::gallery;
+use super::super::{
+    composer::{format_skill_display_name, skill_pill_palette},
+    gallery,
+};
 use super::{Message, media};
 use crate::app::{
     i18n,
@@ -29,7 +32,7 @@ use crate::app::{
 };
 
 pub(super) const LINE_HEIGHT: f32 = 1.625;
-// T3 uses a 0.65rem block margin with 0.875rem chat text.
+// Use a 0.65rem block margin relative to 0.875rem chat text.
 const BLOCK_SPACING_EM: f32 = 0.65 / 0.875;
 const TABLE_CELL_MAX_WIDTH: f32 = 384.0;
 
@@ -47,6 +50,31 @@ pub(super) struct Context<'a, 's> {
     pub(super) selection: &'s super::selection::Document,
     pub(super) workspace: &'a Workspace,
     pub(super) environment_id: Option<Uuid>,
+    pub(super) prompt_skills: Option<Rc<HashMap<&'a str, &'a Skill>>>,
+}
+
+fn merge_adjacent_spans(
+    spans: &[text::Span<'static, String>],
+) -> Arc<[text::Span<'static, String>]> {
+    let mut merged: Vec<text::Span<'static, String>> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(previous) = merged.last_mut()
+            && previous.link == span.link
+            && previous.font == span.font
+            && previous.color == span.color
+            && previous.size == span.size
+            && previous.line_height == span.line_height
+            && previous.padding == span.padding
+            && previous.highlight == span.highlight
+            && previous.underline == span.underline
+            && previous.strikethrough == span.strikethrough
+        {
+            previous.text.to_mut().push_str(&span.text);
+        } else {
+            merged.push(span.clone());
+        }
+    }
+    Arc::from(merged)
 }
 
 pub(super) fn view<'a>(
@@ -62,6 +90,7 @@ pub(super) fn view<'a>(
         selection,
         workspace,
         environment_id,
+        prompt_skills,
     } = ctx;
     let prose = markdown::Style {
         font: typography.chat_font.font(),
@@ -93,6 +122,7 @@ pub(super) fn view<'a>(
         &Viewer {
             message,
             colors,
+            chat_font: typography.chat_font.font(),
             workspace,
             environment_id,
             selection: selection.clone(),
@@ -100,6 +130,7 @@ pub(super) fn view<'a>(
             wrap_code: typography.wrap_code,
             images,
             gallery_items: gallery_items.clone(),
+            prompt_skills,
             in_table: false,
         },
     );
@@ -121,11 +152,13 @@ struct Viewer<'a> {
     gallery_items: Rc<RefCell<Vec<gallery::Item>>>,
     message: Uuid,
     colors: Colors,
+    chat_font: Font,
     workspace: &'a Workspace,
     environment_id: Option<Uuid>,
     wrap_overrides: &'a HashSet<CodeKey>,
     wrap_code: bool,
     images: &'a media::Images,
+    prompt_skills: Option<Rc<HashMap<&'a str, &'a Skill>>>,
     in_table: bool,
 }
 
@@ -206,6 +239,215 @@ impl<'a> Viewer<'a> {
             .on_press(Message::OpenLink(uri))
             .into()
     }
+
+    fn skill_chip(&self, skill: &'a Skill, size: f32) -> Element<'a, Message> {
+        let label = format_skill_display_name(skill);
+        let description = skill
+            .description
+            .as_deref()
+            .or(skill.short_description.as_deref())
+            .unwrap_or(skill.name.as_str());
+        let chat_font = self.chat_font;
+        let pill = container(
+            row![
+                lucide::BOX.sized(size * 0.84),
+                text(label).size(size).font(chat_font),
+            ]
+            .spacing(4)
+            .align_y(Center),
+        )
+        .padding([2.0, 6.0])
+        .style(|theme: &iced::Theme| {
+            let dark = theme.extended_palette().is_dark;
+            let shell = tokens(theme).palette.secondary;
+            let (background, ink) = skill_pill_palette(dark, shell);
+            container::Style {
+                background: Some(background.into()),
+                text_color: Some(ink),
+                border: border::rounded(6.0),
+                ..Default::default()
+            }
+        });
+        tooltip(
+            pill,
+            container(text(description).size(12))
+                .padding([5, 8])
+                .max_width(400)
+                .style(ice_ui::tooltip::style),
+            tooltip::Position::Top,
+        )
+        .gap(4)
+        .padding(8)
+        .snap_within_viewport(true)
+        .style(shadcn_iced::popover::style)
+        .into()
+    }
+}
+
+fn is_skill_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+fn is_skill_candidate_char(c: char) -> bool {
+    is_skill_ident_char(c) || matches!(c, ':' | '.')
+}
+
+fn is_plain_prompt_span(span: &text::Span<'static, String>, inline_code_font: Font) -> bool {
+    span.link.is_none() && span.highlight.is_none() && span.font != Some(inline_code_font)
+}
+
+fn find_next_skill_mention<'a>(
+    text: &str,
+    skills: &HashMap<&str, &'a Skill>,
+) -> Option<(usize, usize, &'a Skill)> {
+    let mut search = 0;
+    while let Some(offset) = text[search..].find('$') {
+        let dollar = search + offset;
+        let left_ok = text[..dollar]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_skill_ident_char(c));
+        if left_ok {
+            let after = &text[dollar + 1..];
+            let cand_len = after
+                .find(|c: char| !is_skill_candidate_char(c))
+                .unwrap_or(after.len());
+            let candidate = &after[..cand_len];
+            let matched = if !candidate.is_empty() {
+                skills
+                    .get(candidate)
+                    .map(|&skill| (skill, candidate.len()))
+                    .or_else(|| {
+                        let trimmed = candidate.trim_end_matches([':', '.']);
+                        (!trimmed.is_empty())
+                            .then(|| skills.get(trimmed).map(|&skill| (skill, trimmed.len())))
+                            .flatten()
+                    })
+            } else {
+                None
+            };
+            if let Some((skill, name_len)) = matched {
+                let end = dollar + 1 + name_len;
+                let right_ok = text[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_skill_ident_char(c));
+                if right_ok {
+                    return Some((dollar, end, skill));
+                }
+            }
+        }
+        search = dollar + 1;
+    }
+    None
+}
+
+pub(super) fn has_skill_mention(text: &str, skills: &HashMap<&str, &Skill>) -> bool {
+    find_next_skill_mention(text, skills).is_some()
+}
+
+fn extract_leading_skills<'a>(
+    spans: &[text::Span<'static, String>],
+    skills: &HashMap<&str, &'a Skill>,
+    inline_code_font: Font,
+) -> (Vec<&'a Skill>, Vec<text::Span<'static, String>>) {
+    let mut leading = Vec::new();
+    let mut remaining = Vec::new();
+    let mut stopped = false;
+
+    for span in spans {
+        if stopped {
+            remaining.push(span.clone());
+            continue;
+        }
+        if !is_plain_prompt_span(span, inline_code_font) {
+            stopped = true;
+            remaining.push(span.clone());
+            continue;
+        }
+        let text = span.text.as_ref();
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let ws_end = text[cursor..]
+                .find(|c: char| !c.is_whitespace())
+                .map_or(text.len(), |offset| cursor + offset);
+            if ws_end == text.len() {
+                break;
+            }
+            let word_end = text[ws_end..]
+                .find(char::is_whitespace)
+                .map_or(text.len(), |offset| ws_end + offset);
+            let word = &text[ws_end..word_end];
+            if let Some(skill) = word.strip_prefix('$').and_then(|name| skills.get(name)) {
+                leading.push(*skill);
+                cursor = word_end;
+            } else {
+                stopped = true;
+                let mut rest = span.clone();
+                rest.text = text[ws_end..].to_owned().into();
+                remaining.push(rest);
+                break;
+            }
+        }
+    }
+
+    if leading.is_empty() {
+        return (Vec::new(), spans.to_vec());
+    }
+    (leading, remaining)
+}
+
+fn decorate_inline_skills(
+    spans: Vec<text::Span<'static, String>>,
+    skills: &HashMap<&str, &Skill>,
+    style: &markdown::Style,
+    colors: Colors,
+) -> Arc<[text::Span<'static, String>]> {
+    let dark = colors.background.r + colors.background.g + colors.background.b < 1.5;
+    let (_, ink) = skill_pill_palette(dark, colors.surface);
+    let background: Color = ink.scale_alpha(if dark { 0.18 } else { 0.12 });
+    let mut decorated = Vec::with_capacity(spans.len());
+
+    for span in spans {
+        if !is_plain_prompt_span(&span, style.inline_code_font) || !span.text.contains('$') {
+            decorated.push(span);
+            continue;
+        }
+        let text = span.text.as_ref();
+        let mut plain_start = 0;
+        let mut matched_any = false;
+        while let Some((rel_start, rel_end, skill)) =
+            find_next_skill_mention(&text[plain_start..], skills)
+        {
+            matched_any = true;
+            let start = plain_start + rel_start;
+            let end = plain_start + rel_end;
+            if plain_start < start {
+                let mut prefix = span.clone();
+                prefix.text = text[plain_start..start].to_owned().into();
+                decorated.push(prefix);
+            }
+            let mut pill = iced::widget::span(format_skill_display_name(skill));
+            pill.font = span.font.or(Some(style.font));
+            pill.color = Some(ink);
+            pill.padding = [1.0, 4.0].into();
+            pill.highlight = Some(markdown::Highlight {
+                background: background.into(),
+                border: border::rounded(6.0),
+            });
+            decorated.push(pill);
+            plain_start = end;
+        }
+        if !matched_any {
+            decorated.push(span);
+        } else if plain_start < text.len() {
+            let mut suffix = span.clone();
+            suffix.text = text[plain_start..].to_owned().into();
+            decorated.push(suffix);
+        }
+    }
+
+    Arc::from(decorated)
 }
 
 impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
@@ -228,7 +470,23 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         settings: markdown::Settings,
         text: &markdown::Text,
     ) -> Element<'a, Message> {
-        let spans = text.spans(settings.style);
+        let raw_spans = merge_adjacent_spans(&text.spans(settings.style));
+        let (leading_skills, spans) = if !self.in_table
+            && let Some(skills) = self.prompt_skills.as_deref()
+        {
+            let (leading, rest) =
+                extract_leading_skills(&raw_spans, skills, settings.style.inline_code_font);
+            let decorated = decorate_inline_skills(rest, skills, &settings.style, self.colors);
+            (leading, decorated)
+        } else {
+            (Vec::new(), raw_spans)
+        };
+        if !leading_skills.is_empty() && spans.iter().all(|span| span.text.trim().is_empty()) {
+            let chips = leading_skills
+                .into_iter()
+                .map(|skill| self.skill_chip(skill, settings.text_size.0));
+            return row(chips).spacing(6).wrap().into();
+        }
         let mut thread_refs: Vec<(String, Option<String>, String, String)> = Vec::new();
         let mut has_non_thread_text = false;
         for span in spans.iter() {
@@ -252,7 +510,17 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             let chips = thread_refs.into_iter().map(|(uri, env_id, id, label)| {
                 self.thread_chip(uri, env_id.as_deref(), &id, &label, settings.text_size.0)
             });
-            return row(chips).spacing(6).wrap().into();
+            let threads: Element<'a, Message> = row(chips).spacing(6).wrap().into();
+            return if leading_skills.is_empty() {
+                threads
+            } else {
+                let skills = leading_skills
+                    .into_iter()
+                    .map(|skill| self.skill_chip(skill, settings.text_size.0));
+                column![row(skills).spacing(6).wrap(), threads]
+                    .spacing(6)
+                    .into()
+            };
         }
         let has_links = spans.iter().any(|span| span.link.is_some());
         let paragraph = rich_text(spans.clone())
@@ -267,7 +535,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             Wrapping::WordOrGlyph,
             self.links(paragraph.into(), has_links),
         );
-        if self.in_table {
+        let body: Element<'a, Message> = if self.in_table {
             container(paragraph).max_width(TABLE_CELL_MAX_WIDTH).into()
         } else if !thread_refs.is_empty() {
             let chips = thread_refs.into_iter().map(|(uri, env_id, id, label)| {
@@ -278,6 +546,16 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
                 .into()
         } else {
             paragraph
+        };
+        if leading_skills.is_empty() {
+            body
+        } else {
+            let skills = leading_skills
+                .into_iter()
+                .map(|skill| self.skill_chip(skill, settings.text_size.0));
+            column![row(skills).spacing(6).wrap(), body]
+                .spacing(6)
+                .into()
         }
     }
 
@@ -289,7 +567,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         index: usize,
     ) -> Element<'a, Message> {
         settings.style.font = font::weight(settings.style.font, iced::font::Weight::Semibold);
-        let spans = text.spans(settings.style);
+        let spans = merge_adjacent_spans(&text.spans(settings.style));
         let has_links = spans.iter().any(|span| span.link.is_some());
         let size = match level {
             markdown::HeadingLevel::H1 => settings.h1_size,
@@ -434,6 +712,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             in_table: true,
             selection: self.selection.clone(),
             gallery_items: self.gallery_items.clone(),
+            prompt_skills: None,
             ..*self
         };
         let cell_settings = markdown::Settings {
@@ -441,5 +720,92 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             ..settings
         };
         markdown::table(&cell_viewer, cell_settings, columns, rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::style::Appearance;
+
+    fn test_skill(name: &str, display_name: Option<&str>) -> Result<Skill, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "displayName": display_name,
+            "enabled": true,
+            "path": format!("skills/{name}"),
+            "scope": "system",
+            "description": format!("Instructions for {name}")
+        }))
+    }
+
+    fn prose_style() -> markdown::Style {
+        let colors = Appearance::Light.colors();
+        markdown::Style {
+            font: Font::DEFAULT,
+            inline_code_highlight: markdown::Highlight {
+                background: colors.text.scale_alpha(0.1).into(),
+                border: border::rounded(4),
+            },
+            inline_code_padding: [0, 2].into(),
+            inline_code_color: colors.text,
+            inline_code_font: font::mono(),
+            code_block_font: font::mono(),
+            link_color: colors.accent,
+        }
+    }
+
+    #[test]
+    fn leading_and_inline_skills_are_preserved_in_user_prompts_while_ignoring_amounts_and_code()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let s1 = test_skill("sys-doc", Some("System Documentation Extended"))?;
+        let s2 = test_skill("git-commit", None)?;
+        let skills: HashMap<&str, &Skill> = [("sys-doc", &s1), ("git-commit", &s2)]
+            .into_iter()
+            .collect();
+        let style = prose_style();
+
+        // Leading skill + prompt text.
+        let spans = vec![iced::widget::span("$sys-doc 帮我整理接口文档，预算 $20")];
+        let (leading, rest) = extract_leading_skills(&spans, &skills, style.inline_code_font);
+        assert_eq!(leading.len(), 1);
+        assert_eq!(leading[0].name, "sys-doc");
+        let decorated = decorate_inline_skills(rest, &skills, &style, Appearance::Light.colors());
+        assert_eq!(decorated.len(), 1);
+        assert_eq!(decorated[0].text.as_ref(), "帮我整理接口文档，预算 $20");
+        assert!(decorated[0].highlight.is_none());
+
+        // Mid-sentence skill with trailing Chinese punctuation + inline code ignored.
+        let mut code_span = iced::widget::span("$git-commit");
+        code_span.font = Some(style.inline_code_font);
+        code_span.highlight = Some(style.inline_code_highlight);
+        let spans = vec![
+            iced::widget::span("先用 $git-commit，再对比 "),
+            code_span,
+            iced::widget::span(" 和 $20"),
+        ];
+        let (leading, rest) = extract_leading_skills(&spans, &skills, style.inline_code_font);
+        assert!(leading.is_empty());
+        let decorated = decorate_inline_skills(rest, &skills, &style, Appearance::Light.colors());
+        assert_eq!(decorated[0].text.as_ref(), "先用 ");
+        assert_eq!(decorated[1].text.as_ref(), "Git Commit");
+        assert!(decorated[1].highlight.is_some());
+        assert_eq!(decorated[2].text.as_ref(), "，再对比 ");
+        assert_eq!(decorated[3].text.as_ref(), "$git-commit");
+        assert_eq!(decorated[3].font, Some(style.inline_code_font));
+        assert_eq!(decorated[4].text.as_ref(), " 和 $20");
+
+        // Adjacent identifier characters must not trigger partial skill matches.
+        let spans = vec![iced::widget::span(
+            "忽略 foo$git-commit 和 $git-commit-extra",
+        )];
+        let decorated = decorate_inline_skills(spans, &skills, &style, Appearance::Light.colors());
+        assert_eq!(decorated.len(), 1);
+        assert_eq!(
+            decorated[0].text.as_ref(),
+            "忽略 foo$git-commit 和 $git-commit-extra"
+        );
+        assert!(decorated[0].highlight.is_none());
+        Ok(())
     }
 }

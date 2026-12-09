@@ -202,11 +202,15 @@ impl Editor {
         self.held_groups.clear();
         self.custom_model = None;
         self.confirm_remove = None;
+        self.antigravity.dismiss();
     }
 
     pub(super) fn dismiss(&mut self) -> bool {
         if self.is_adding() {
             self.draft = None;
+            return true;
+        }
+        if self.antigravity.dismiss() {
             return true;
         }
         if self.confirm_remove.take().is_some() {
@@ -355,10 +359,13 @@ impl Editor {
         self.draft.as_ref().is_some_and(|draft| draft.create)
     }
 
-    pub(super) fn add_dialog<'a>(
+    pub(super) fn overlay<'a>(
         &self,
         base: Element<'a, SettingsMessage>,
     ) -> Element<'a, SettingsMessage> {
+        if self.antigravity.has_confirmation() {
+            return self.antigravity.confirmation_dialog(base);
+        }
         let Some(draft) = self.draft.as_ref().filter(|draft| draft.create) else {
             return base;
         };
@@ -695,6 +702,7 @@ impl Settings {
                 if editor.selected.as_deref() != Some(&id) {
                     editor.custom_model = None;
                     editor.confirm_remove = None;
+                    editor.antigravity.dismiss();
                     editor.held_groups.clear();
                     editor.accent_open = false;
                     editor.model_filter.clear();
@@ -973,15 +981,18 @@ pub(super) fn view<'a>(
     if !editor.use_remote {
         list = list.push(add_row);
     }
-    let detail = selected.map_or_else(
+    let (detail, changes) = selected.map_or_else(
         || {
-            container(
-                ui_text(t.waiting_provider_status)
-                    .size(text_sm())
-                    .color(cs.muted),
+            (
+                container(
+                    ui_text(t.waiting_provider_status)
+                        .size(text_sm())
+                        .color(cs.muted),
+                )
+                .padding(16)
+                .into(),
+                None,
             )
-            .padding(16)
-            .into()
         },
         |catalog| {
             detail(
@@ -1000,25 +1011,36 @@ pub(super) fn view<'a>(
     };
     let panes: Element<'_, SettingsMessage> = if content_width >= rem(48.0) {
         let height = (viewport_height - rem(11.0)).clamp(rem(32.0), rem(44.0));
+        let mut right_pane = column![scrolling::vertical(detail, |scroll| {
+            scroll.id(DETAIL).height(Fill).width(Fill)
+        })]
+        .width(Fill)
+        .height(Fill);
+        if let Some(changes) = changes {
+            right_pane = right_pane.push(separator()).push(changes);
+        }
         row![
             container(scrolling::vertical(list, |scroll| scroll.height(Fill)))
                 .style(list_background)
                 .height(Fill)
                 .width(rem(17.0) - 1.0),
             vertical_separator(),
-            scrolling::vertical(detail, |scroll| scroll.id(DETAIL).height(Fill).width(Fill)),
+            right_pane,
         ]
         .height(height - 2.0)
         .width(Fill)
         .into()
     } else {
-        column![
+        let mut stacked = column![
             container(list).style(list_background).width(Fill),
             separator(),
             detail,
         ]
-        .width(Fill)
-        .into()
+        .width(Fill);
+        if let Some(changes) = changes {
+            stacked = stacked.push(separator()).push(changes);
+        }
+        stacked.into()
     };
     container(column![toolbar, card(panes)].spacing(rem(0.625)))
         .id(navigation::row_id("Providers"))
@@ -1199,7 +1221,10 @@ fn detail<'a>(
     preferences: &'a ice::environment::Preferences,
     device_favorites: &'a [ModelSelection],
     cs: Colors,
-) -> Element<'a, SettingsMessage> {
+) -> (
+    Element<'a, SettingsMessage>,
+    Option<Element<'a, SettingsMessage>>,
+) {
     let locale = i18n::current();
     let t = locale.providers();
     let common = locale.common();
@@ -1261,8 +1286,8 @@ fn detail<'a>(
     } else {
         locale.provider_binary_desc(catalog.driver.label())
     };
-    let changes = draft.filter(|draft| **draft != saved).map(|_| {
-        container(
+    let changes: Option<Element<'a, SettingsMessage>> =
+        draft.filter(|draft| **draft != saved).map(|_| {
             container(
                 row![
                     ui_text(t.unsaved_changes).size(text_xs()).color(cs.muted),
@@ -1284,7 +1309,7 @@ fn detail<'a>(
                 .spacing(8)
                 .align_y(Center),
             )
-            .padding([8, 12])
+            .padding([10, 16])
             .width(Fill)
             .style(|theme| {
                 let dark = theme.extended_palette().is_dark;
@@ -1293,18 +1318,14 @@ fn detail<'a>(
                     background: Some(
                         palette
                             .card
-                            .scale_alpha(if dark { 0.8 } else { 1.0 })
+                            .scale_alpha(if dark { 0.92 } else { 1.0 })
                             .into(),
                     ),
-                    border: iced::border::rounded(rem(0.5))
-                        .width(1)
-                        .color(palette.border.scale_alpha(if dark { 0.55 } else { 0.85 })),
                     ..Default::default()
                 }
-            }),
-        )
-        .padding([6, 16])
-    });
+            })
+            .into()
+        });
     let can_remove = !ice::provider::is_builtin_instance_id(&catalog.instance_id)
         && catalog.driver != ProviderDriver::Antigravity;
     let confirming_remove =
@@ -1545,9 +1566,8 @@ fn detail<'a>(
             .instance_settings
             .as_ref()
             .map(|settings| launch::environment(values, settings, can_edit, cs)),
-        changes,
     ];
-    content
+    let body = content
         .push(detail_heading(t.models_heading))
         .push(models::view(
             catalog,
@@ -1559,7 +1579,8 @@ fn detail<'a>(
         ))
         .padding([rem(1.0), 0.0])
         .width(Fill)
-        .into()
+        .into();
+    (body, changes)
 }
 
 fn detail_heading(title: &'static str) -> Element<'static, SettingsMessage> {

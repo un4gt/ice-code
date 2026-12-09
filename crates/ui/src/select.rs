@@ -20,13 +20,19 @@ enum Entry<T> {
     Separator,
 }
 
+#[derive(Clone, Copy)]
+enum WidthMode {
+    Auto { min_rem: f32, max_rem: f32 },
+    Explicit(Length),
+}
+
 /// A compact dropdown select control with configurable font size.
 pub struct Select<'a, T, Message> {
     selected: Option<T>,
     entries: Vec<Entry<T>>,
     on_select: Box<dyn Fn(T) -> Message + 'a>,
     placeholder: String,
-    width: Length,
+    width: WidthMode,
     size: Size,
     text_size: f32,
     disabled: bool,
@@ -44,7 +50,10 @@ pub fn select<'a, T: PartialEq + 'a, Message: Clone + 'a>(
         entries: Vec::new(),
         on_select: Box::new(on_select),
         placeholder: String::new(),
-        width: (crate::rem(11.0) * crate::ui_scale().clamp(1.0, 1.35)).into(),
+        width: WidthMode::Auto {
+            min_rem: 6.5,
+            max_rem: 16.0,
+        },
         size: Size::Sm,
         text_size: crate::ui_text_size(),
         disabled: false,
@@ -98,18 +107,26 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> Select<'a, T, Message> {
 
     /// Sets the width of the trigger.
     pub fn width(mut self, width: impl Into<Length>) -> Self {
-        self.width = width.into();
+        self.width = WidthMode::Explicit(width.into());
         self
     }
 
-    /// Uses the wide preset width for settings controls.
-    pub fn wide(self) -> Self {
-        self.width(crate::rem(16.0) * crate::ui_scale().clamp(1.0, 1.35))
+    /// Uses the wide preset width bounds for settings controls while fitting option lengths.
+    pub fn wide(mut self) -> Self {
+        self.width = WidthMode::Auto {
+            min_rem: 8.0,
+            max_rem: 18.0,
+        };
+        self
     }
 
     /// Uses the compact preset width for short numeric or code options.
-    pub fn compact(self) -> Self {
-        self.width(crate::rem(5.5) * crate::ui_scale().clamp(1.0, 1.35))
+    pub fn compact(mut self) -> Self {
+        self.width = WidthMode::Auto {
+            min_rem: 4.5,
+            max_rem: 8.0,
+        };
+        self
     }
 
     /// Sets the height density of the trigger.
@@ -162,6 +179,51 @@ fn trigger_radius(size: Size, tokens: &shadcn_iced::Tokens) -> f32 {
     }
 }
 
+fn estimate_label_width(label: &str, text_size: f32) -> f32 {
+    let ems: f32 = label
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                match ch {
+                    ' ' | 'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.32,
+                    'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' => 0.42,
+                    'm' | 'w' | 'M' | 'W' => 0.82,
+                    c if c.is_ascii_uppercase() => 0.66,
+                    _ => 0.55,
+                }
+            } else {
+                1.02
+            }
+        })
+        .sum();
+    ems * text_size
+}
+
+fn fitted_width<T>(
+    entries: &[Entry<T>],
+    placeholder: &str,
+    text_size: f32,
+    icon_size: f32,
+    min_rem: f32,
+    max_rem: f32,
+) -> f32 {
+    let scale = crate::ui_scale().clamp(1.0, 1.35);
+    let min_width = crate::rem(min_rem) * scale;
+    let max_width = crate::rem(max_rem) * scale;
+    let longest = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Option(_, label, _) | Entry::Label(label) => Some(label.as_str()),
+            Entry::Separator => None,
+        })
+        .chain(std::iter::once(placeholder))
+        .map(|label| estimate_label_width(label, text_size))
+        .fold(0.0f32, f32::max);
+    // Horizontal chrome: trigger/menu paddings + gap + checkmark/chevron icon + small breathing room.
+    let chrome = 10.0 + 8.0 + 8.0 + icon_size + 18.0;
+    (longest + chrome).ceil().clamp(min_width, max_width)
+}
+
 impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
     for Element<'a, Message>
 {
@@ -180,12 +242,23 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
         let unit = text_size / 0.875;
         let line_height = crate::line_height_px(text_size);
         let icon_size = crate::icon_size(text_size);
+        let resolved_width = match select.width {
+            WidthMode::Auto { min_rem, max_rem } => Length::Fixed(fitted_width(
+                &select.entries,
+                &select.placeholder,
+                text_size,
+                icon_size,
+                min_rem,
+                max_rem,
+            )),
+            WidthMode::Explicit(length) => length,
+        };
         let opacity = if select.disabled {
             style::DISABLED_OPACITY
         } else {
             1.0
         };
-        let label_width = if select.width == Length::Shrink {
+        let label_width = if resolved_width == Length::Shrink {
             Length::Shrink
         } else {
             Length::Fill
@@ -206,7 +279,7 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
                 .align_y(Alignment::Center)
                 .height(Length::Fill),
         )
-        .width(select.width)
+        .width(resolved_width)
         .height(trigger_height(size, text_size))
         .padding(Padding {
             top: 0.0,
@@ -359,10 +432,14 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
 
         let content = menu::shadow(panel, false);
 
+        let min_popup_width = match resolved_width {
+            Length::Fixed(w) => w.min(unit * 9.0),
+            _ => unit * 9.0,
+        };
         let anchored = Anchored::new(trigger, content)
             .side(Side::Bottom)
             .align(Align::End)
-            .anchor_width(unit * 9.0)
+            .anchor_width(min_popup_width)
             .offset(4.0)
             .outset(1.0)
             .close_on_select(true)

@@ -42,6 +42,7 @@ async fn copy_drag_across_wrapped_markdown_and_code_in_both_directions()
                 selection: &document,
                 workspace: &workspace,
                 environment_id: None,
+                prompt_skills: None,
             },
         );
         let end = document.plain("end", 16.0, Font::MONOSPACE, None);

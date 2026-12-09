@@ -56,20 +56,34 @@ pub(super) fn antigravity_icon<M: 'static>(size: u32) -> Element<'static, M> {
         .into()
 }
 
-pub(super) fn titlebar_icon() -> Svg<'static> {
-    static MARK: LazyLock<Handle> = LazyLock::new(|| {
-        Handle::from_memory(include_bytes!("../../../../assets/brand/ice-code-mark.svg").as_slice())
+pub(super) fn mark(dark: bool, size: u32) -> Svg<'static> {
+    static DARK: LazyLock<Handle> = LazyLock::new(|| {
+        Handle::from_memory(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><path fill="#67e8f9" d="M83 26H168.37L194 51.63 62 87V47Z"/><path fill="#eaf4fa" d="M62 115 194 79.63V194L158 230H86L62 206Z"/></svg>"##
+                .as_slice(),
+        )
     });
-    Svg::new(MARK.clone()).width(18).height(18)
+    static LIGHT: LazyLock<Handle> = LazyLock::new(|| {
+        Handle::from_memory(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><path fill="#0ea5c6" d="M83 26H168.37L194 51.63 62 87V47Z"/><path fill="#0f2434" d="M62 115 194 79.63V194L158 230H86L62 206Z"/></svg>"##
+                .as_slice(),
+        )
+    });
+    let handle = if dark { DARK.clone() } else { LIGHT.clone() };
+    Svg::new(handle).width(size).height(size)
 }
+
+pub(super) fn titlebar_icon(dark: bool) -> Svg<'static> {
+    mark(dark, 17)
+}
+
+pub(super) const APP_ICON_PNG: &[u8] =
+    include_bytes!("../../../../assets/brand/public/icon-192x192.png");
 
 pub(super) fn window_icon() -> window::Icon {
     static ICON: LazyLock<window::Icon> = LazyLock::new(|| {
-        window::icon::from_file_data(
-            include_bytes!("../../../../assets/brand/public/icon-192x192.png"),
-            None,
-        )
-        .expect("the embedded ice code icon must be a valid PNG")
+        window::icon::from_file_data(APP_ICON_PNG, None)
+            .expect("the embedded ice code icon must be a valid PNG")
     });
     ICON.clone()
 }

@@ -36,6 +36,7 @@ pub(in crate::app) enum Message {
     CopyMention(PathBuf),
     AddToChat(PathBuf),
     Copy,
+    ClosePreview,
     OpenInEditor(&'static str),
     DirectoryLoaded(PathBuf, u64, Result<Vec<Entry>, String>),
     PreviewLoaded(u64, Result<PreparedPreview, String>),
@@ -285,6 +286,10 @@ impl Panel {
                 {
                     return clipboard::write(text.clone());
                 }
+            }
+            Message::ClosePreview => {
+                self.selection = None;
+                self.editor_error = None;
             }
             Message::OpenInEditor(id) => return self.launch_editor(session, project_id, id),
             Message::EditorsLoaded(request, result) => {
@@ -613,6 +618,12 @@ impl Panel {
                     Some(Message::Copy)
                 )),
                 matches!(selection.preview, Load::Done(Ok(_))).then(|| self.editor_menu(colors)),
+                style::icon_button(
+                    lucide::X,
+                    i18n::common().close,
+                    ButtonStyle::Quiet,
+                    Some(Message::ClosePreview),
+                ),
             ]
             .align_y(Center)
             .spacing(4),

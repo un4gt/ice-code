@@ -29,6 +29,16 @@ fn terminal_font_family(fonts: &FontSystem) -> Family<'static> {
         // on the UI thread (especially on Windows).
         #[cfg(windows)]
         const CANDIDATES: &[&str] = &[
+            "CaskaydiaCove Nerd Font Mono",
+            "CaskaydiaMono Nerd Font Mono",
+            "Cascadia Mono NF",
+            "Cascadia Code NF",
+            "JetBrainsMono Nerd Font Mono",
+            "JetBrainsMono NF",
+            "MesloLGM Nerd Font Mono",
+            "MesloLGS NF",
+            "Hack Nerd Font Mono",
+            "FiraCode Nerd Font Mono",
             "Cascadia Mono",
             "Cascadia Code",
             "Consolas",
@@ -36,7 +46,17 @@ fn terminal_font_family(fonts: &FontSystem) -> Family<'static> {
             "Lucida Console",
         ];
         #[cfg(not(windows))]
-        const CANDIDATES: &[&str] = &["Geist Mono", "JetBrains Mono", "DejaVu Sans Mono"];
+        const CANDIDATES: &[&str] = &[
+            "CaskaydiaCove Nerd Font Mono",
+            "JetBrainsMono Nerd Font Mono",
+            "MesloLGM Nerd Font Mono",
+            "MesloLGS NF",
+            "Hack Nerd Font Mono",
+            "FiraCode Nerd Font Mono",
+            "Geist Mono",
+            "JetBrains Mono",
+            "DejaVu Sans Mono",
+        ];
 
         let db = fonts.db();
         for candidate in CANDIDATES {

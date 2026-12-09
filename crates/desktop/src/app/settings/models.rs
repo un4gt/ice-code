@@ -13,10 +13,22 @@ pub(super) struct ModelOption {
 
 impl ModelOption {
     pub(super) fn available(catalogs: Option<&ProviderCatalogs>) -> Vec<Self> {
+        Self::available_for(catalogs, None, None)
+    }
+
+    pub(super) fn available_for(
+        catalogs: Option<&ProviderCatalogs>,
+        project_id: Option<&str>,
+        instance_filter: Option<&str>,
+    ) -> Vec<Self> {
         catalogs
             .into_iter()
             .flat_map(|catalogs| catalogs.values())
-            .filter(|catalog| catalog.available)
+            .filter(|catalog| {
+                catalog.available
+                    && catalog.enabled_for(project_id)
+                    && instance_filter.is_none_or(|id| catalog.instance_id == id)
+            })
             .flat_map(|catalog| {
                 catalog.models.iter().map(|model| Self {
                     selection: ModelSelection {

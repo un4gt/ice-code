@@ -78,6 +78,10 @@ pub(super) struct State {
     deleting: Option<Uuid>,
 }
 
+const MAX_TITLE_UTF16: usize = 512;
+const MAX_PROMPT_UTF16: usize = 120_000;
+const MAX_INTERVAL_MS: f64 = 365.0 * 86_400_000.0;
+
 struct Draft {
     id: Option<Uuid>,
     saving: Option<Uuid>,
@@ -93,15 +97,55 @@ struct Draft {
     value: String,
     weekdays: Vec<u8>,
     original_schedule: Option<Schedule>,
+    error: Option<String>,
+}
+
+fn valid_time_of_day(value: &str) -> bool {
+    let Some((hour, minute)) = value.split_once(':') else {
+        return false;
+    };
+    hour.len() == 2
+        && minute.len() == 2
+        && hour.bytes().all(|b| b.is_ascii_digit())
+        && minute.bytes().all(|b| b.is_ascii_digit())
+        && hour.parse::<u8>().is_ok_and(|h| h < 24)
+        && minute.parse::<u8>().is_ok_and(|m| m < 60)
 }
 
 impl Draft {
+    fn bound_instance<'a>(&self, backend: &'a Backend) -> Option<&'a str> {
+        if self.fresh_session {
+            return None;
+        }
+        let thread_id = self.thread.as_deref()?;
+        let thread = backend.workspace.threads.get(thread_id)?;
+        thread
+            .native_id
+            .is_some()
+            .then_some(thread.model.instance_id.as_str())
+    }
+
     fn settings(&self) -> Result<ScheduledTaskSettings, String> {
+        let t = i18n::settings();
+        let title = self.title.trim();
+        if title.is_empty() {
+            return Err(t.task_err_title_required.into());
+        }
+        if title.encode_utf16().count() > MAX_TITLE_UTF16 {
+            return Err(t.task_err_title_too_long.into());
+        }
+        let prompt = self.prompt.text();
+        if prompt.trim().is_empty() {
+            return Err(t.task_err_prompt_required.into());
+        }
+        if prompt.encode_utf16().count() > MAX_PROMPT_UTF16 {
+            return Err(t.task_err_prompt_too_long.into());
+        }
         let Some(project_id) = &self.project else {
-            return Err("Choose a project.".into());
+            return Err(t.task_err_project_required.into());
         };
         let Some(model) = &self.model else {
-            return Err("Choose a model.".into());
+            return Err(t.task_err_model_required.into());
         };
         let unchanged = self.original_schedule.as_ref().filter(|schedule| {
             let (trigger, value, weekdays) = schedule_fields(schedule);
@@ -111,37 +155,45 @@ impl Draft {
         let schedule = match (unchanged, self.trigger) {
             (Some(schedule), _) => schedule.clone(),
             (_, Trigger::Interval) => {
-                let minutes: f64 = value
-                    .parse()
-                    .map_err(|_| "Enter the interval in minutes.")?;
+                let minutes: f64 = value.parse().map_err(|_| t.task_err_interval_number)?;
                 let milliseconds = (minutes * 60_000.0).round();
-                if !milliseconds.is_finite() || !(60_000.0..i64::MAX as f64).contains(&milliseconds)
+                if !milliseconds.is_finite()
+                    || !(60_000.0..=MAX_INTERVAL_MS).contains(&milliseconds)
                 {
-                    return Err("Enter an interval of at least one minute.".into());
+                    return Err(t.task_err_interval_range.into());
                 }
                 Schedule::Interval {
                     every_ms: milliseconds as i64,
                 }
             }
-            (_, Trigger::Fixed) => Schedule::FixedTime {
-                time_of_day: value.to_owned(),
-                weekdays: (self.weekdays.len() != 7).then(|| self.weekdays.clone()),
-            },
+            (_, Trigger::Fixed) => {
+                if !valid_time_of_day(value) {
+                    return Err(t.task_err_fixed_time_format.into());
+                }
+                Schedule::FixedTime {
+                    time_of_day: value.to_owned(),
+                    weekdays: (self.weekdays.len() != 7).then(|| self.weekdays.clone()),
+                }
+            }
             (_, Trigger::Once) => {
                 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+                let now = OffsetDateTime::now_utc();
                 let at = OffsetDateTime::parse(value, &Rfc3339)
                     .ok()
-                    .or_else(|| snooze::custom(value, OffsetDateTime::now_utc()))
-                    .ok_or("Enter a future local time as YYYY-MM-DD HH:MM.")?;
+                    .or_else(|| snooze::custom(value, now))
+                    .ok_or(t.task_err_once_format)?;
+                if self.enabled && at <= now {
+                    return Err(t.task_err_once_future.into());
+                }
                 Schedule::Once {
                     run_at: at.format(&Rfc3339).map_err(|error| error.to_string())?,
                 }
             }
-            (_, Trigger::Webhook) => return Err("The saved webhook trigger was not found.".into()),
+            (_, Trigger::Webhook) => return Err(t.task_err_webhook_missing.into()),
         };
         Ok(ScheduledTaskSettings {
-            title: self.title.clone(),
-            prompt: self.prompt.text(),
+            title: title.to_owned(),
+            prompt,
             project_id: project_id.clone(),
             thread_id: self.thread.clone(),
             fresh_session: self.fresh_session,
@@ -150,6 +202,25 @@ impl Draft {
             model: model.clone(),
             options: self.options.clone(),
         })
+    }
+
+    fn validate(&self, backend: &Backend) -> Result<(), String> {
+        let t = i18n::settings();
+        let settings = self.settings()?;
+        if let Some(catalog) = backend
+            .providers
+            .as_ref()
+            .and_then(|providers| providers.get(&settings.model.instance_id))
+            && (!catalog.available || !catalog.enabled_for(Some(&settings.project_id)))
+        {
+            return Err(t.task_err_model_disabled_for_project.into());
+        }
+        if let Some(expected_instance) = self.bound_instance(backend)
+            && settings.model.instance_id != expected_instance
+        {
+            return Err(t.task_err_model_thread_provider.into());
+        }
+        Ok(())
     }
 }
 
@@ -198,6 +269,7 @@ impl State {
                     value: "09:00".to_owned(),
                     weekdays: (0..7).collect(),
                     original_schedule: None,
+                    error: None,
                 });
                 return Ok(Action::Task(navigation::scroll_to_top()));
             }
@@ -218,6 +290,7 @@ impl State {
                     value,
                     weekdays,
                     original_schedule: Some(task.schedule),
+                    error: None,
                 });
                 return Ok(Action::Task(navigation::scroll_to_top()));
             }
@@ -241,14 +314,19 @@ impl State {
                     && draft.saving == Some(request)
                 {
                     draft.saving = None;
-                    result?;
-                    self.draft = None;
+                    match result {
+                        Ok(()) => self.draft = None,
+                        Err(error) => draft.error = Some(error),
+                    }
                 }
             }
             message => {
                 let Some(draft) = self.draft.as_mut().filter(|draft| draft.saving.is_none()) else {
                     return Ok(Action::None);
                 };
+                if !matches!(message, Message::Save) {
+                    draft.error = None;
+                }
                 match message {
                     Message::Title(value) => draft.title = value,
                     Message::Prompt(action) => draft.prompt.perform(action),
@@ -293,12 +371,18 @@ impl State {
                             draft.weekdays.sort_unstable();
                         }
                     }
-                    Message::Save => {
-                        let settings = draft.settings()?;
-                        let request = Uuid::new_v4();
-                        draft.saving = Some(request);
-                        return Ok(Action::SaveTask(draft.id, request, Box::new(settings)));
-                    }
+                    Message::Save => match draft.settings() {
+                        Ok(settings) => {
+                            draft.error = None;
+                            let request = Uuid::new_v4();
+                            draft.saving = Some(request);
+                            return Ok(Action::SaveTask(draft.id, request, Box::new(settings)));
+                        }
+                        Err(error) => {
+                            draft.error = Some(error);
+                            return Ok(Action::None);
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -319,6 +403,7 @@ impl State {
             .iter()
             .find(|choice| choice.id == self.project)
             .cloned();
+        let can_create = backend.session.is_some() && !backend.workspace.projects.is_empty();
         let mut body = column![
             row![
                 select(project, |choice: Choice| message(Message::Filter(
@@ -337,10 +422,8 @@ impl State {
                     ButtonStyle::Quiet,
                 )
                 .size(ButtonSize::Sm)
-                .on_press_maybe(
-                    (backend.session.is_some() && !backend.workspace.projects.is_empty())
-                        .then(|| message(Message::New)),
-                ),
+                .disabled(!can_create)
+                .on_press_maybe(can_create.then(|| message(Message::New))),
             ]
             .align_y(Center)
             .padding([8, 10])
@@ -388,6 +471,10 @@ impl State {
                     .on_toggle(move |enabled| SettingsMessage::EnableTask(task.id, enabled)),
                 style::control(t.run_now, ButtonStyle::Quiet)
                     .size(ButtonSize::Sm)
+                    .disabled(
+                        backend.session.is_none()
+                            || task.last_run_status == ScheduledRunStatus::Running,
+                    )
                     .on_press_maybe(
                         (backend.session.is_some()
                             && task.last_run_status != ScheduledRunStatus::Running)
@@ -481,10 +568,8 @@ impl State {
             return base;
         };
         let enabled = draft.saving.is_none() && backend.session.is_some();
-        let submit = enabled
-            && draft.project.is_some()
-            && draft.model.is_some()
-            && !draft.title.trim().is_empty();
+        let validation = draft.validate(backend);
+        let submit = enabled && validation.is_ok();
         let form = container(scrolling::vertical(
             draft.view(backend, cs, enabled),
             |scroll| scroll,
@@ -502,6 +587,7 @@ impl State {
             .footer(
                 row![
                     style::control(common.cancel, ButtonStyle::Quiet)
+                        .disabled(draft.saving.is_some())
                         .on_press_maybe(draft.saving.is_none().then_some(close)),
                     style::control(
                         if draft.id.is_some() {
@@ -511,6 +597,7 @@ impl State {
                         },
                         ButtonStyle::Primary
                     )
+                    .disabled(!submit)
                     .on_press_maybe(submit.then(|| message(Message::Save))),
                 ]
                 .spacing(8),
@@ -590,16 +677,46 @@ impl Draft {
             .iter()
             .find(|choice| choice.id == self.thread)
             .cloned();
-        let models = ModelOption::available(backend.providers.as_ref());
+        let bound_instance = self.bound_instance(backend);
+        let models = ModelOption::available_for(
+            backend.providers.as_ref(),
+            self.project.as_deref(),
+            bound_instance,
+        );
         let model = self
             .model
             .as_ref()
+            .filter(|selection| {
+                models.is_empty()
+                    || models.iter().any(|option| option.selection == **selection)
+                    || bound_instance.is_none_or(|id| selection.instance_id == id)
+            })
             .map(|model| ModelOption::selected(&models, model));
         let catalog = self
             .model
             .as_ref()
             .and_then(|model| backend.providers.as_ref()?.get(&model.instance_id));
+        let schedule_invalid = matches!(
+            self.trigger,
+            Trigger::Fixed if !self.value.trim().is_empty() && !valid_time_of_day(self.value.trim())
+        );
         let mut body = column![
+            self.error.as_deref().map(|error| {
+                container(
+                    style::ui_text(error)
+                        .size(style::scaled(12.5))
+                        .color(cs.danger),
+                )
+                .padding([6, 10])
+                .width(Fill)
+                .style(move |_| container::Style {
+                    background: Some(cs.danger.scale_alpha(0.08).into()),
+                    border: iced::border::rounded(6)
+                        .width(1)
+                        .color(cs.danger.scale_alpha(0.35)),
+                    ..Default::default()
+                })
+            }),
             setting(
                 t.runs_on_title,
                 t.runs_on_desc,
@@ -620,10 +737,9 @@ impl Draft {
                 .on_input(|value| message(Message::Title(value)))
                 .width(Fill),
             style::ui_text(t.project_label).size(style::scaled(13.0)),
-            select(project, |choice: Choice| choice.id.map_or_else(
-                || message(Message::Close),
-                |id| message(Message::Project(id))
-            ))
+            select(project, |choice: Choice| {
+                message(Message::Project(choice.id.unwrap_or_default()))
+            })
             .placeholder(t.select_project_placeholder)
             .options(projects)
             .disabled(self.id.is_some() || !enabled)
@@ -758,6 +874,7 @@ impl Draft {
                 }
                 column![
                     input("HH:MM", &self.value)
+                        .invalid(schedule_invalid)
                         .on_input(|value| message(Message::ScheduleValue(value)))
                         .width(100),
                     days,

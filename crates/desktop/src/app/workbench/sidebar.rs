@@ -33,7 +33,7 @@ mod menu;
 pub(in crate::app) mod snooze;
 mod thread_row;
 
-pub(super) use list::{draft_heading, recent_project};
+pub(super) use list::{draft_heading, ordered_projects, recent_project};
 
 pub(in crate::app) const SEARCH: &str = "sidebar-search";
 
@@ -43,6 +43,7 @@ pub(in crate::app) enum Message {
     FocusSearch,
     Match(String, String),
     Toggle,
+    Home,
     ToggleProjects,
     ToggleActive,
     ToggleWorking,
@@ -69,6 +70,7 @@ pub(super) enum Action {
     History {
         forward: bool,
     },
+    Home,
     OpenFolder,
     NewThread,
     Project(String),
@@ -183,10 +185,16 @@ impl Sidebar {
         if workspace.threads.is_empty() {
             return hint.map_or_else(Subscription::none, |at| Subscription::run_with(at, wake_at));
         }
-        let running = workspace
-            .threads
-            .values()
-            .any(|thread| thread.runs.last().is_some_and(|run| run.status.is_active()));
+        let running = workspace.threads.values().any(|thread| {
+            thread.runs.last().is_some_and(|run| run.status.is_active())
+                || thread.subagents.iter().any(|agent| {
+                    matches!(
+                        agent.status,
+                        ice::orchestration::SubagentStatus::Running
+                            | ice::orchestration::SubagentStatus::Pending
+                    )
+                })
+        });
         let cadence = Duration::from_secs(if running { 1 } else { 30 });
         let wake = workspace
             .threads
@@ -215,6 +223,10 @@ impl Sidebar {
             Message::Toggle => {
                 self.dismiss();
                 self.collapsed = !self.collapsed;
+            }
+            Message::Home => {
+                self.dismiss();
+                return Action::Home;
             }
             Message::ToggleProjects => self.projects = !self.projects,
             Message::ToggleActive => self.active = !self.active,
@@ -392,33 +404,59 @@ impl Sidebar {
         &self,
         can_go_back: bool,
         can_go_forward: bool,
+        at_home: bool,
+        cs: Colors,
     ) -> Element<'static, Message> {
         let wt = i18n::workbench();
         let toggle =
             titlebar::brand_button(lucide::PANEL_LEFT, wt.toggle_sidebar, Some(Message::Toggle));
-        let mut header = row![toggle].spacing(6).align_y(Center).height(Fill);
         if self.collapsed {
-            return header.padding([0, 11]).into();
+            return container(toggle).center(Fill).into();
         }
-        header = header
-            .push(brand::titlebar_icon())
-            .push(
-                text("ice code")
-                    .size(14)
-                    .font(shadcn_iced::font::semibold())
-                    .color(titlebar::BRAND_TEXT),
+        let dark = style::is_dark(cs.sidebar);
+        let brand = tooltip(
+            style::control_with(
+                row![
+                    brand::titlebar_icon(dark),
+                    text("ice code")
+                        .size(13.5)
+                        .font(shadcn_iced::font::semibold())
+                        .color(cs.text),
+                ]
+                .spacing(7)
+                .align_y(Center),
+                if at_home {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Plain
+                },
             )
-            .push(titlebar::brand_button(
+            .size(Size::Xs)
+            .padding_x(6.0)
+            .on_press(Message::Home),
+            wt.home_title,
+        )
+        .side(shadcn_iced::primitive::Side::Bottom);
+        let history = row![
+            titlebar::brand_button(
                 lucide::ARROW_LEFT,
                 wt.back,
                 can_go_back.then_some(Message::Back),
-            ))
-            .push(titlebar::brand_button(
+            ),
+            titlebar::brand_button(
                 lucide::ARROW_RIGHT,
                 wt.forward,
                 can_go_forward.then_some(Message::Forward),
-            ));
-        header.padding([0, 14]).into()
+            ),
+        ]
+        .spacing(2)
+        .align_y(Center);
+        row![toggle, brand, Space::new().width(Fill), history]
+            .spacing(4)
+            .align_y(Center)
+            .height(Fill)
+            .padding([0, 8])
+            .into()
     }
 
     pub(super) fn view<'a>(
@@ -487,13 +525,43 @@ impl Sidebar {
             .spacing(4)
             .into()
         } else {
-            let search = input(wt.search_placeholder, &self.search)
-                .id(SEARCH)
-                .icon(lucide::SEARCH)
-                .on_input(Message::Search)
-                .chromeless(true)
-                .padding([6, 4])
-                .text_size(style::text_size());
+            let dark = style::is_dark(cs.sidebar);
+            let search_bg =
+                style::mix_color(cs.sidebar, cs.background, if dark { 0.42 } else { 0.55 });
+            let search_border = cs.line.scale_alpha(0.85);
+            let mut search_row = row![
+                lucide::SEARCH.sized(13).color(cs.muted),
+                input(wt.search_placeholder, &self.search)
+                    .id(SEARCH)
+                    .on_input(Message::Search)
+                    .chromeless(true)
+                    .padding([0, 0])
+                    .text_size(style::text_size())
+                    .width(Fill),
+            ]
+            .spacing(6)
+            .align_y(Center)
+            .width(Fill);
+            if !self.search.is_empty() {
+                search_row = search_row.push(
+                    style::icon_control(
+                        lucide::X,
+                        ButtonStyle::Quiet,
+                        Some(Message::Search(String::new())),
+                    )
+                    .size(Size::IconXs),
+                );
+            }
+            let search = container(search_row)
+                .height(28)
+                .align_y(Center)
+                .padding([0, 8])
+                .width(Fill)
+                .style(move |_| container::Style {
+                    background: Some(search_bg.into()),
+                    border: iced::border::rounded(6.0).width(1).color(search_border),
+                    ..Default::default()
+                });
             let projects = style::icon_button(
                 lucide::FOLDER,
                 if self.projects {
@@ -508,9 +576,9 @@ impl Sidebar {
                 },
                 Some(Message::ToggleProjects),
             );
-            let toolbar = row![search.width(Fill), projects, open, compose]
+            let toolbar = row![search, projects, open, compose]
                 .padding([4, 8])
-                .spacing(3)
+                .spacing(4)
                 .align_y(Center);
             let footer = row![settings, usage, update]
                 .align_y(Center)

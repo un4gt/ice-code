@@ -29,6 +29,7 @@ pub(in crate::app) enum Message {
 pub(super) struct Pane {
     thread: Option<String>,
     has_native_history: bool,
+    had_active_run: bool,
     selection: u64,
     open: bool,
     loading: bool,
@@ -50,19 +51,38 @@ impl Pane {
             self.loading = false;
             self.history = None;
             self.error = None;
+            self.had_active_run = false;
         }
         self.has_native_history = thread.is_some_and(|thread| thread.native_id.is_some());
-        if self.history.is_none() && self.error.is_none() && self.known(thread).is_empty() {
-            return self.load(session);
+        let active_run = thread
+            .is_some_and(|thread| thread.runs.last().is_some_and(|run| run.status.is_active()));
+        let run_settled = self.had_active_run && !active_run;
+        self.had_active_run = active_run;
+        let has_running_subagent = thread.is_some_and(|thread| {
+            thread.subagents.iter().any(|agent| {
+                matches!(
+                    agent.status,
+                    SubagentStatus::Running | SubagentStatus::Pending
+                )
+            })
+        });
+        if run_settled && has_running_subagent {
+            return self.load(session, true);
+        }
+        if self.history.is_none()
+            && self.error.is_none()
+            && (self.known(thread).is_empty() || (!active_run && has_running_subagent))
+        {
+            return self.load(session, false);
         }
         Task::none()
     }
 
-    fn load(&mut self, session: Option<&Session>) -> Task<Message> {
+    fn load(&mut self, session: Option<&Session>, force: bool) -> Task<Message> {
         let (Some(thread), Some(session)) = (self.thread.clone(), session.cloned()) else {
             return Task::none();
         };
-        if !self.has_native_history || self.history.is_some() || self.loading {
+        if !self.has_native_history || (!force && self.history.is_some()) || self.loading {
             return Task::none();
         }
         self.loading = true;
@@ -84,10 +104,10 @@ impl Pane {
             Message::Toggle => {
                 self.open = !self.open;
                 if self.open {
-                    return self.load(session);
+                    return self.load(session, true);
                 }
             }
-            Message::Load => return self.load(session),
+            Message::Load => return self.load(session, true),
             Message::Loaded { selection, result } if selection == self.selection => {
                 self.loading = false;
                 match result {
@@ -106,8 +126,8 @@ impl Pane {
         };
         let mut agents = match &self.history {
             Some(history) => {
-                let mut agents = history.clone();
-                record_subagents(&mut agents, thread.subagents.clone(), true);
+                let mut agents = thread.subagents.clone();
+                record_subagents(&mut agents, history.clone(), true);
                 Cow::Owned(agents)
             }
             None => Cow::Borrowed(thread.subagents.as_slice()),

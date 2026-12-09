@@ -76,6 +76,7 @@ struct Active {
     key: Key,
     grid: Option<Grid>,
     status: Status,
+    awaiting_output: bool,
     label: String,
     exit_code: Option<u32>,
     error: Option<String>,
@@ -219,6 +220,7 @@ impl Panel {
             key: target.key.clone(),
             grid: None,
             status: Status::Starting,
+            awaiting_output: true,
             label: "Shell".into(),
             exit_code: None,
             error: None,
@@ -351,8 +353,10 @@ impl Panel {
         };
         let mut grid = Grid::new(snapshot.size);
         grid.replay(&snapshot.history);
+        let has_content = grid.has_visible_content();
         active.grid = Some(grid);
         active.status = snapshot.status;
+        active.awaiting_output = snapshot.status == Status::Running && !has_content;
         active.label.clone_from(&snapshot.label);
         active.exit_code = snapshot.exit_code;
         active.error.clone_from(&snapshot.error);
@@ -377,6 +381,9 @@ impl Panel {
                 if let Some(grid) = &mut active.grid {
                     let replies =
                         grid.feed(text, Palette::new(appearance, colors), Metrics::measure());
+                    if active.awaiting_output && grid.has_visible_content() {
+                        active.awaiting_output = false;
+                    }
                     for bytes in replies {
                         self.command(Command::Write {
                             view: self.view,
@@ -393,17 +400,20 @@ impl Panel {
             }
             EventKind::Restarted(snapshot) => self.apply_snapshot(snapshot),
             EventKind::Cleared => {
+                active.awaiting_output = false;
                 if let Some(grid) = &mut active.grid {
                     grid.replay("\x1b[H\x1b[2J\x1b[3J");
                 }
             }
             EventKind::Exited(code) => {
                 active.status = Status::Exited;
+                active.awaiting_output = false;
                 active.exit_code = *code;
                 active.error = None;
             }
             EventKind::Error(error) => {
                 active.status = Status::Error;
+                active.awaiting_output = false;
                 active.error = Some(error.clone());
             }
             EventKind::Closed => {}
@@ -483,6 +493,7 @@ impl Panel {
         } else {
             match active.status {
                 Status::Starting => pt.terminal_starting.into(),
+                Status::Running if active.awaiting_output => pt.terminal_starting.into(),
                 Status::Running => active.label.clone(),
                 Status::Exited => active.exit_code.map_or_else(
                     || pt.terminal_exited.into(),

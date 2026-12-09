@@ -18,8 +18,12 @@ use iced::{
         tooltip,
     },
 };
-use shadcn_iced::font as ui_font;
 use std::{cell::RefCell, ops::Deref};
+
+// Reserve horizontal space in the shaped editor buffer so the overlaid skill
+// pill (icon + gap + horizontal padding + full display label) never clips.
+const SKILL_PREFIX: &str = "\u{2003}\u{2005}";
+const SKILL_SUFFIX: &str = "\u{2002}";
 
 #[derive(Default)]
 pub(super) struct DraftText {
@@ -36,8 +40,53 @@ struct Mark {
     kind: MarkKind,
 }
 
+pub(super) struct SkillMention {
+    name: String,
+    label: String,
+    description: String,
+}
+
+impl SkillMention {
+    pub(super) fn from_skill(skill: Skill) -> Self {
+        let display = format_skill_display_name(&skill)
+            .replace(char::is_control, " ")
+            .trim()
+            .to_owned();
+        let label = if display.is_empty() {
+            skill.name.replace(char::is_control, " ")
+        } else {
+            display
+        };
+        let description = skill
+            .description
+            .or(skill.short_description)
+            .unwrap_or_else(|| skill.name.clone());
+        Self {
+            name: skill.name,
+            label,
+            description,
+        }
+    }
+
+    pub(super) fn display_length(&self) -> usize {
+        SKILL_PREFIX.len() + self.label.len() + SKILL_SUFFIX.len()
+    }
+
+    fn display_text(&self) -> String {
+        format!("{SKILL_PREFIX}{}{SKILL_SUFFIX}", self.label)
+    }
+
+    fn editor_text(&self) -> String {
+        format!("{SKILL_PREFIX}{}{SKILL_SUFFIX} ", self.label)
+    }
+
+    fn source(&self) -> String {
+        format!("${}", self.name)
+    }
+}
+
 enum MarkKind {
-    Skill { label: String, description: String },
+    Skill(SkillMention),
     File(FileMention),
 }
 
@@ -68,17 +117,15 @@ fn key(p: Position) -> (usize, usize) {
 }
 
 impl DraftText {
-    pub(super) fn mark(&mut self, start: Position, skill: Skill) {
-        let length = 1 + skill.name.len();
-        let label = format_skill_display_name(&skill);
-        let description = skill
-            .description
-            .or(skill.short_description)
-            .unwrap_or(skill.name);
+    pub(super) fn insert_skill(&mut self, start: Position, skill: Skill) {
+        let mention = SkillMention::from_skill(skill);
+        self.perform_edit_or_motion(Action::Edit(Edit::Paste(std::sync::Arc::new(
+            mention.editor_text(),
+        ))));
         self.add_mark(Mark {
             start,
-            length,
-            kind: MarkKind::Skill { label, description },
+            length: mention.display_length(),
+            kind: MarkKind::Skill(mention),
         });
     }
 
@@ -112,7 +159,7 @@ impl DraftText {
     }
 
     pub(super) fn resolve(&mut self, skills: &[Skill]) {
-        let cursor = self.cursor();
+        let mut cursor = self.cursor();
         let mut additions = Vec::new();
         for (line, content) in self.lines().enumerate() {
             let mut column = 0;
@@ -129,17 +176,52 @@ impl DraftText {
                         .iter()
                         .find(|s| s.enabled && s.user_invocable != Some(false) && s.name == name)
                 {
-                    additions.push((start, skill.clone()));
+                    additions.push((start, word.len(), skill.clone()));
                 }
             }
         }
         if additions.is_empty() {
             return;
         }
-        for (start, skill) in additions {
-            self.mark(start, skill);
+        // Replace from right to left so earlier token positions remain valid while
+        // existing marks to the right shift automatically via perform_edit_or_motion.
+        for (start, raw_len, skill) in additions.into_iter().rev() {
+            let mention = SkillMention::from_skill(skill);
+            let display = mention.display_text();
+            let display_len = mention.display_length();
+            let end = Position {
+                line: start.line,
+                column: start.column + raw_len,
+            };
+            self.move_to(Cursor {
+                position: start,
+                selection: Some(end),
+            });
+            self.perform_edit_or_motion(Action::Edit(Edit::Paste(std::sync::Arc::new(display))));
+            self.add_mark(Mark {
+                start,
+                length: display_len,
+                kind: MarkKind::Skill(mention),
+            });
+            let adjust = |pos: &mut Position| {
+                if pos.line != start.line {
+                    return;
+                }
+                if pos.column >= end.column {
+                    pos.column = pos.column - raw_len + display_len;
+                } else if pos.column > start.column {
+                    if pos.column - start.column < end.column - pos.column {
+                        pos.column = start.column;
+                    } else {
+                        pos.column = start.column + display_len;
+                    }
+                }
+            };
+            adjust(&mut cursor.position);
+            if let Some(anchor) = &mut cursor.selection {
+                adjust(anchor);
+            }
         }
-        let mut cursor = cursor;
         if let Some(anchor) = cursor.selection {
             let (from, to) = if key(anchor) <= key(cursor.position) {
                 (Direction::Left, Direction::Right)
@@ -204,7 +286,7 @@ impl DraftText {
     }
 
     pub(super) fn prompt(&self) -> String {
-        self.expand_files(&self.content.text(), Position { line: 0, column: 0 })
+        self.expand_mentions(&self.content.text(), Position { line: 0, column: 0 })
     }
 
     pub(super) fn restore(&mut self, original: Self) {
@@ -266,7 +348,7 @@ impl DraftText {
         });
     }
 
-    pub(super) fn selected_file_source(&self) -> Option<String> {
+    pub(super) fn selected_source(&self) -> Option<String> {
         let cursor = self.cursor();
         let anchor = cursor.selection?;
         let (start, end) = if key(anchor) <= key(cursor.position) {
@@ -274,18 +356,18 @@ impl DraftText {
         } else {
             (cursor.position, anchor)
         };
-        if self.marks.iter().any(|m| {
-            matches!(m.kind, MarkKind::File(_))
-                && key(start) <= key(m.start)
-                && key(m.end()) <= key(end)
-        }) {
-            Some(self.expand_files(&self.content.selection()?, start))
+        if self
+            .marks
+            .iter()
+            .any(|m| key(start) <= key(m.start) && key(m.end()) <= key(end))
+        {
+            Some(self.expand_mentions(&self.content.selection()?, start))
         } else {
             None
         }
     }
 
-    fn expand_files(&self, visible: &str, start: Position) -> String {
+    fn expand_mentions(&self, visible: &str, start: Position) -> String {
         let mut result = String::with_capacity(visible.len());
         let mut marks = self.marks[self.marks.partition_point(|m| key(m.start) < key(start))..]
             .iter()
@@ -295,15 +377,17 @@ impl DraftText {
             let offset = if i == 0 { start.column } else { 0 };
             let mut copied = 0;
             while let Some(m) = marks.next_if(|m| m.start.line == start.line + i) {
-                if let MarkKind::File(file) = &m.kind {
-                    let end = m.end().column - offset;
-                    if end > line.len() {
-                        break;
-                    }
-                    result.push_str(&line[copied..m.start.column - offset]);
-                    result.push_str(&file.source());
-                    copied = end;
+                let source = match &m.kind {
+                    MarkKind::File(file) => file.source(),
+                    MarkKind::Skill(skill) => skill.source(),
+                };
+                let end = m.end().column - offset;
+                if end > line.len() {
+                    break;
                 }
+                result.push_str(&line[copied..m.start.column - offset]);
+                result.push_str(&source);
+                copied = end;
             }
             result.push_str(&line[copied..]);
             result.push_str(ending.as_str());
@@ -512,51 +596,55 @@ impl DraftText {
                         continue;
                     }
                     let (chip, description): (Element<'_, Message>, &str) = match &mark.kind {
-                        MarkKind::Skill { label, description } => {
-                            let label = label.clone();
-                            let pill = container(
-                                row![
-                                    shadcn_iced::icon::lucide::BOX.sized(size * 0.84),
-                                    text(label)
-                                        .size(size)
-                                        .font(ui_font::medium())
-                                        .wrapping(text::Wrapping::None),
-                                ]
-                                .spacing(3)
-                                .align_y(Center),
-                            )
-                            .width(width + 2.0)
-                            .height(bottom - y)
-                            .align_y(Center)
-                            .padding([0, 3])
-                            .clip(true)
-                            .style(|theme: &Theme| {
-                                let dark = theme.extended_palette().is_dark;
-                                let shell = if dark {
-                                    shadcn_iced::tokens(theme).palette.card
-                                } else {
-                                    Color::WHITE
-                                };
-                                let ink = if dark {
-                                    color!(0xc4b5fd)
-                                } else {
-                                    color!(0x7c3aed)
-                                };
-                                container::Style {
-                                    background: Some(
-                                        mix_color(shell, ink, if dark { 0.14 } else { 0.08 })
-                                            .into(),
-                                    ),
-                                    text_color: Some(ink),
-                                    border: Border {
-                                        radius: 6.0.into(),
-                                        color: Color::TRANSPARENT,
-                                        width: 0.0,
-                                    },
-                                    ..Default::default()
+                        MarkKind::Skill(skill) => {
+                            let label_start = mark.start.column + SKILL_PREFIX.len();
+                            let label_end = mark.end().column.saturating_sub(SKILL_SUFFIX.len());
+                            let mut seg_start = usize::MAX;
+                            let mut seg_end = 0usize;
+                            for glyph in run.glyphs {
+                                if glyph.start >= mark.start.column
+                                    && glyph.end <= mark.end().column
+                                {
+                                    seg_start = seg_start.min(glyph.start);
+                                    seg_end = seg_end.max(glyph.end);
                                 }
-                            });
-                            (pill.into(), description.as_str())
+                            }
+                            if seg_start < seg_end
+                                && (seg_end <= label_start || seg_start >= label_end)
+                            {
+                                continue;
+                            }
+                            let segment = if seg_start < seg_end {
+                                let slice_start = seg_start.max(label_start);
+                                let slice_end = seg_end.min(label_end);
+                                self.line(run.line_i)
+                                    .and_then(|line| {
+                                        line.text.get(slice_start..slice_end).map(str::to_owned)
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                skill.label.clone()
+                            };
+                            let show_icon = seg_start == usize::MAX || seg_start <= label_start;
+                            let mut content = row![].spacing(3).align_y(Center);
+                            if show_icon {
+                                content =
+                                    content.push(shadcn_iced::icon::lucide::BOX.sized(size * 0.84));
+                            }
+                            content = content.push(
+                                text(segment)
+                                    .size(size)
+                                    .font(font)
+                                    .wrapping(text::Wrapping::None),
+                            );
+                            let pill = container(content)
+                                .width(width + 2.0)
+                                .height(bottom - y)
+                                .align_y(Center)
+                                .padding([0, 3])
+                                .clip(true)
+                                .style(skill_pill_container_style);
+                            (pill.into(), skill.description.as_str())
                         }
                         MarkKind::File(file) => {
                             let chip = container(Space::new())
@@ -599,7 +687,37 @@ impl DraftText {
     }
 }
 
-fn format_skill_display_name(skill: &Skill) -> String {
+pub(in crate::app::workbench) fn skill_pill_palette(dark: bool, shell: Color) -> (Color, Color) {
+    let ink = if dark {
+        color!(0xc4b5fd)
+    } else {
+        color!(0x7c3aed)
+    };
+    let background = mix_color(shell, ink, if dark { 0.14 } else { 0.08 });
+    (background, ink)
+}
+
+fn skill_pill_container_style(theme: &Theme) -> container::Style {
+    let dark = theme.extended_palette().is_dark;
+    let shell = if dark {
+        shadcn_iced::tokens(theme).palette.card
+    } else {
+        Color::WHITE
+    };
+    let (background, ink) = skill_pill_palette(dark, shell);
+    container::Style {
+        background: Some(background.into()),
+        text_color: Some(ink),
+        border: Border {
+            radius: 6.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub(in crate::app::workbench) fn format_skill_display_name(skill: &Skill) -> String {
     if let Some(display) = skill
         .display_name
         .as_deref()

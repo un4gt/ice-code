@@ -1,11 +1,15 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    rc::Rc,
 };
 
-use ice::orchestration::{
-    Activity, ActivityStatus, AssistantMessage, Attachment, DelegatedTask, MessagePhase, Run,
-    SteeredMessage, Thread, TimelineEntry, Workspace,
+use ice::{
+    orchestration::{
+        Activity, ActivityStatus, AssistantMessage, Attachment, DelegatedTask, MessagePhase, Run,
+        SteeredMessage, Thread, TimelineEntry, Workspace,
+    },
+    provider::inventory::Skill,
 };
 use ice_code_server::local::{
     ProviderCatalogs, Session,
@@ -46,6 +50,7 @@ pub(super) struct Conversation<'a> {
     pub(super) providers: Option<&'a ProviderCatalogs>,
     pub(super) thread: Option<&'a Thread>,
     pub(super) pending: Option<&'a PendingMessage>,
+    pub(super) cached_skills: Vec<&'a Skill>,
 }
 
 #[derive(Clone, Copy)]
@@ -214,9 +219,11 @@ impl Transcript {
             self.charts = Default::default();
         }
         for run in &thread.runs {
-            self.prompts
-                .entry(run.message_id.clone())
-                .or_insert_with(|| (run.id, markdown::Content::parse(&run.prompt)));
+            if !run.is_system_delivery() {
+                self.prompts
+                    .entry(run.message_id.clone())
+                    .or_insert_with(|| (run.id, markdown::Content::parse(&run.prompt)));
+            }
             for steer in &run.steering {
                 self.prompts
                     .entry(steer.id.clone())
@@ -509,6 +516,7 @@ impl Transcript {
             providers,
             thread,
             pending,
+            cached_skills,
         } = conversation;
         let runs = thread.map_or(&[][..], |thread| thread.runs.as_slice());
         let pending =
@@ -535,6 +543,9 @@ impl Transcript {
             colors: cs,
         };
         let environment_id = session.map(|session| session.environment().id);
+        let preferred_instance = thread.map(|thread| thread.model.instance_id.as_str());
+        let prompt_skills = build_prompt_skills(providers, &cached_skills, preferred_instance);
+        let prompt_skills = (!prompt_skills.is_empty()).then(|| Rc::new(prompt_skills));
         let formatted = |id: &str| {
             let (key, document) = self.prompts.get(id)?;
             let items = document.items();
@@ -550,24 +561,30 @@ impl Transcript {
                         selection: &selection,
                         workspace,
                         environment_id,
+                        prompt_skills: prompt_skills.clone(),
                     },
                 )
             })
         };
         let mut previous_run: Option<&Run> = None;
         for run in runs {
-            let prompt = cards.prompt(
-                thread_id,
-                cards::UserMessage {
-                    id: &run.message_id,
-                    text: &run.prompt,
-                    time: &run.requested_at,
-                    attachments: &run.attachments,
-                    show_steer_marker: false,
-                },
-                formatted(&run.message_id),
-                session,
-            );
+            let prompt: Element<'_, Message> =
+                if let Some(task_id) = run.delegated_task_completion_id() {
+                    delegated_completion_notice(task_id, workspace, cs)
+                } else {
+                    cards.prompt(
+                        thread_id,
+                        cards::UserMessage {
+                            id: &run.message_id,
+                            text: &run.prompt,
+                            time: &run.requested_at,
+                            attachments: &run.attachments,
+                            show_steer_marker: false,
+                        },
+                        formatted(&run.message_id),
+                        session,
+                    )
+                };
             let gap = preferences.typography.chat_size() * 0.8;
             let mut content = column![].spacing(gap).width(Fill);
             if let Some(previous) = previous_run
@@ -763,7 +780,28 @@ impl Transcript {
             turns = turns.push(content);
         }
         if let Some(pending) = pending {
-            turns = turns.push(cards.pending(pending));
+            let items = pending.document.items();
+            let pending_formatted = (!items.is_empty()
+                && prompt_skills
+                    .as_deref()
+                    .is_some_and(|skills| prose::has_skill_mention(&pending.prompt, skills)))
+            .then(|| {
+                prose::view(
+                    items,
+                    pending.key,
+                    prose::Context {
+                        colors: cs,
+                        typography: preferences.typography,
+                        wrap_overrides: &self.wrap_overrides,
+                        images: &self.images,
+                        selection: &selection,
+                        workspace,
+                        environment_id,
+                        prompt_skills: prompt_skills.clone(),
+                    },
+                )
+            });
+            turns = turns.push(cards.pending(pending, pending_formatted));
         }
         let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
         let timeline = scroll_area(selection.area(thread_id, body.into()))
@@ -830,6 +868,7 @@ impl Transcript {
                                 selection,
                                 workspace,
                                 environment_id,
+                                prompt_skills: None,
                             },
                         ),
                         Block::Chart { path, selected } => self.charts.view(
@@ -1030,6 +1069,52 @@ fn build_run_items<'a>(run: &'a Run, workspace: &'a Workspace) -> Vec<RunItemVie
     entries
 }
 
+fn delegated_completion_notice<'a>(
+    task_id: &str,
+    workspace: &'a Workspace,
+    cs: Colors,
+) -> Element<'a, Message> {
+    use ice::orchestration::RunStatus;
+
+    let tr = i18n::transcript();
+    let task = Uuid::parse_str(task_id)
+        .ok()
+        .and_then(|id| workspace.delegated_tasks.get(&id));
+    let child = task.and_then(|task| workspace.threads.get(&task.child_thread));
+    let status = child
+        .and_then(|thread| thread.local_runs().last())
+        .map(|run| run.status);
+    let (icon, icon_color, label) =
+        if task.is_some_and(|t| t.cancelled) || matches!(status, Some(RunStatus::Interrupted)) {
+            (lucide::CIRCLE_SLASH, cs.muted, tr.delegated_task_stopped)
+        } else if matches!(status, Some(RunStatus::Failed)) {
+            (lucide::CIRCLE_ALERT, cs.danger, tr.delegated_task_failed)
+        } else {
+            (
+                lucide::CHECK_CIRCLE_2,
+                cs.accent,
+                tr.delegated_task_completed,
+            )
+        };
+    let mut header = row![
+        icon.sized(13).color(icon_color),
+        style::ui_text(label)
+            .size(style::scaled(12.0))
+            .color(cs.muted),
+    ]
+    .spacing(6)
+    .align_y(iced::Center);
+    if let Some(child) = child {
+        let target = child.id.clone();
+        header = header.push(
+            style::control(super::sidebar::short(&child.title, 48), ButtonStyle::Quiet)
+                .size(shadcn_iced::button::Size::Xs)
+                .on_press(Message::OpenThread(target)),
+        );
+    }
+    container(header).padding([4, 2]).width(Fill).into()
+}
+
 fn find_final_reply(entries: &[RunItemView<'_>]) -> Option<usize> {
     let is_final_position = |idx: usize| {
         !entries[idx + 1..].iter().any(|entry| {
@@ -1076,4 +1161,35 @@ fn find_final_reply(entries: &[RunItemView<'_>]) -> Option<usize> {
                 .then_some(idx)
             })
         })
+}
+
+fn build_prompt_skills<'a>(
+    providers: Option<&'a ProviderCatalogs>,
+    cached_skills: &[&'a Skill],
+    preferred_instance: Option<&str>,
+) -> HashMap<&'a str, &'a Skill> {
+    let mut map = HashMap::new();
+    let mut register = |skill: &'a Skill| {
+        if skill.enabled && skill.user_invocable != Some(false) {
+            map.entry(skill.name.as_str()).or_insert(skill);
+        }
+    };
+    for &skill in cached_skills {
+        register(skill);
+    }
+    if let Some(catalogs) = providers {
+        if let Some(instance) = preferred_instance
+            && let Some(catalog) = catalogs.get(instance)
+        {
+            for skill in &catalog.runtime.inventory.skills {
+                register(skill);
+            }
+        }
+        for catalog in catalogs.values() {
+            for skill in &catalog.runtime.inventory.skills {
+                register(skill);
+            }
+        }
+    }
+    map
 }

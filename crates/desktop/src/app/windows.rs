@@ -88,6 +88,10 @@ pub(super) enum Shortcut {
     FilePicker,
     NewThread,
     OpenFolder,
+    Sidebar,
+    RightPanel,
+    RightPanelExpand,
+    Diff,
     Details,
     Terminal,
     Surface(Surface),
@@ -100,7 +104,16 @@ pub(super) enum Shortcut {
     ModelPickerStep(bool),
     Back,
     Forward,
+    PreviousThread,
+    NextThread,
     Escape,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ShortcutContext {
+    pub(super) usage_open: bool,
+    pub(super) find_bar_open: bool,
+    pub(super) palette_open: bool,
 }
 
 pub(super) enum Action {
@@ -219,8 +232,7 @@ impl Windows {
         &mut self,
         message: Message,
         keybindings: &Keybindings,
-        usage_open: bool,
-        find_bar_open: bool,
+        context: ShortcutContext,
     ) -> Action {
         match message {
             Message::Focus(id, false) if id == self.main => Action::Modifiers(Modifiers::empty()),
@@ -284,7 +296,7 @@ impl Windows {
             }
             Message::Titlebar(message) => self.update_titlebar(message),
             Message::KeyPress(id, press) if id == self.main => press
-                .shortcut(keybindings, usage_open, find_bar_open)
+                .shortcut(keybindings, context)
                 .map_or_else(|| Action::Task(Task::none()), Action::Shortcut),
             Message::Modifiers(id, modifiers) if id == self.main => Action::Modifiers(modifiers),
             Message::Modifiers(..) | Message::KeyPress(..) => Action::Task(Task::none()),
@@ -341,15 +353,10 @@ fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Mess
 }
 
 impl KeyPress {
-    fn shortcut(
-        &self,
-        keybindings: &Keybindings,
-        usage_open: bool,
-        find_bar_open: bool,
-    ) -> Option<Shortcut> {
+    fn shortcut(&self, keybindings: &Keybindings, context: ShortcutContext) -> Option<Shortcut> {
         let shortcut = keybindings.shortcut(&self.key, self.modifiers);
         // The modal layer captures keyboard events. Its own shortcuts still need routing.
-        if usage_open
+        if context.usage_open
             && let Some(shortcut) = shortcut
                 .filter(|shortcut| matches!(shortcut, Shortcut::Usage))
                 .or_else(|| Shortcut::from_usage_key(&self.key, self.modifiers))
@@ -363,13 +370,19 @@ impl KeyPress {
             _ => None,
         })?;
         (!self.captured
-            || (find_bar_open && matches!(shortcut, Shortcut::Escape))
+            || (context.find_bar_open && matches!(shortcut, Shortcut::Escape | Shortcut::Find))
+            || (context.palette_open
+                && matches!(shortcut, Shortcut::Palette | Shortcut::FilePicker))
             || matches!(
                 shortcut,
                 Shortcut::ModelPickerStep(_)
                     | Shortcut::Terminal
-                    | Shortcut::Palette
-                    | Shortcut::Find
+                    | Shortcut::Sidebar
+                    | Shortcut::RightPanel
+                    | Shortcut::RightPanelExpand
+                    | Shortcut::Details
+                    | Shortcut::PreviousThread
+                    | Shortcut::NextThread
             ))
         .then_some(shortcut)
     }
@@ -401,6 +414,13 @@ impl Shortcut {
     }
 
     pub(in crate::app) fn from_key(key: &Key, modifiers: Modifiers) -> Option<Self> {
+        if modifiers.command() && modifiers.alt() && !modifiers.shift() {
+            return match key.as_ref() {
+                Key::Character("b" | "B") => Some(Self::RightPanel),
+                Key::Character("e" | "E") => Some(Self::RightPanelExpand),
+                _ => None,
+            };
+        }
         if modifiers.command() && !modifiers.alt() {
             return match (key.as_ref(), modifiers.shift()) {
                 (Key::Character("f"), false) => Some(Self::Find),
@@ -409,11 +429,17 @@ impl Shortcut {
                 (Key::Character("f" | "F"), true) => Some(Self::Search),
                 (Key::Character("n"), false) => Some(Self::NewThread),
                 (Key::Character("o"), false) => Some(Self::OpenFolder),
-                (Key::Character("j"), false) => Some(Self::Terminal),
+                (Key::Character("b" | "B"), false) => Some(Self::Sidebar),
                 (Key::Character("b" | "B"), true) => Some(Self::Details),
+                (Key::Character("d" | "D"), false) => Some(Self::Diff),
+                (Key::Character("j"), false) => Some(Self::Terminal),
                 (Key::Character(","), false) => Some(Self::Settings),
                 (Key::Character("u" | "U"), _) => Some(Self::Usage),
                 (Key::Character("m" | "M"), true) => Some(Self::ModelPicker),
+                (Key::Character("["), false) => Some(Self::Back),
+                (Key::Character("]"), false) => Some(Self::Forward),
+                (Key::Character("[" | "{"), true) => Some(Self::PreviousThread),
+                (Key::Character("]" | "}"), true) => Some(Self::NextThread),
                 (
                     Key::Character(digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")),
                     false,
@@ -499,7 +525,13 @@ mod tests {
         let id = window::Id::unique();
         let bindings = Keybindings::default();
         let shortcut = |event, status, usage_open| match key_event(event, status, id) {
-            Some(Message::KeyPress(_, event)) => event.shortcut(&bindings, usage_open, false),
+            Some(Message::KeyPress(_, event)) => event.shortcut(
+                &bindings,
+                ShortcutContext {
+                    usage_open,
+                    ..Default::default()
+                },
+            ),
             _ => None,
         };
         let tokens = press("t", Modifiers::empty(), false);
@@ -538,8 +570,7 @@ mod tests {
                 maximized: false,
             },
             &bindings,
-            false,
-            false,
+            ShortcutContext::default(),
         );
         // Maximizing must not overwrite normal size or position.
         let _ = windows.update(
@@ -549,8 +580,7 @@ mod tests {
                 maximized: true,
             },
             &bindings,
-            false,
-            false,
+            ShortcutContext::default(),
         );
         // Minimizing on Windows reports -32000 coordinates and 0x0 size; ignore them.
         let _ = windows.update(
@@ -560,8 +590,7 @@ mod tests {
                 maximized: false,
             },
             &bindings,
-            false,
-            false,
+            ShortcutContext::default(),
         );
         let saved = windows.saved_state();
         assert_eq!(saved.width, 1600.0);
@@ -569,5 +598,95 @@ mod tests {
         assert_eq!(saved.x, Some(120.0));
         assert_eq!(saved.y, Some(80.0));
         assert!(!saved.maximized);
+    }
+
+    #[test]
+    fn t3code_aligned_shortcuts_and_capture_guards_route_correctly() {
+        let id = window::Id::unique();
+        let bindings = Keybindings::default();
+        let resolve = |character, modifiers, status, context| match key_event(
+            press(character, modifiers, false),
+            status,
+            id,
+        ) {
+            Some(Message::KeyPress(_, event)) => event.shortcut(&bindings, context),
+            _ => None,
+        };
+        let idle = ShortcutContext::default();
+
+        assert!(matches!(
+            resolve("b", Modifiers::CTRL, event::Status::Ignored, idle),
+            Some(Shortcut::Sidebar)
+        ));
+        assert!(matches!(
+            resolve(
+                "b",
+                Modifiers::CTRL | Modifiers::ALT,
+                event::Status::Ignored,
+                idle
+            ),
+            Some(Shortcut::RightPanel)
+        ));
+        assert!(matches!(
+            resolve(
+                "e",
+                Modifiers::CTRL | Modifiers::ALT,
+                event::Status::Ignored,
+                idle
+            ),
+            Some(Shortcut::RightPanelExpand)
+        ));
+        assert!(matches!(
+            resolve("d", Modifiers::CTRL, event::Status::Ignored, idle),
+            Some(Shortcut::Diff)
+        ));
+        assert!(matches!(
+            resolve("[", Modifiers::CTRL, event::Status::Ignored, idle),
+            Some(Shortcut::Back)
+        ));
+        assert!(matches!(
+            resolve("]", Modifiers::CTRL, event::Status::Ignored, idle),
+            Some(Shortcut::Forward)
+        ));
+        assert!(matches!(
+            resolve(
+                "{",
+                Modifiers::CTRL | Modifiers::SHIFT,
+                event::Status::Ignored,
+                idle
+            ),
+            Some(Shortcut::PreviousThread)
+        ));
+        assert!(matches!(
+            resolve(
+                "}",
+                Modifiers::CTRL | Modifiers::SHIFT,
+                event::Status::Ignored,
+                idle
+            ),
+            Some(Shortcut::NextThread)
+        ));
+
+        // Captured Ctrl+D (e.g. terminal EOF) must stay captured; layout toggles pass through.
+        assert!(resolve("d", Modifiers::CTRL, event::Status::Captured, idle).is_none());
+        assert!(matches!(
+            resolve(
+                "b",
+                Modifiers::CTRL | Modifiers::ALT,
+                event::Status::Captured,
+                idle
+            ),
+            Some(Shortcut::RightPanel)
+        ));
+        // Captured Ctrl+P only routes while the command/file palette overlay is open.
+        assert!(resolve("p", Modifiers::CTRL, event::Status::Captured, idle).is_none());
+        let palette = ShortcutContext {
+            palette_open: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve("p", Modifiers::CTRL, event::Status::Captured, palette),
+            Some(Shortcut::FilePicker)
+        ));
     }
 }

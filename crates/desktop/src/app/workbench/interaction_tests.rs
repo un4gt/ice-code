@@ -162,6 +162,7 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
                     providers: None,
                     thread: Some(thread),
                     pending: None,
+                    cached_skills: Vec::new(),
                 },
                 None,
                 Appearance::Light.colors(),
@@ -258,6 +259,7 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
                         providers: None,
                         thread: Some(thread),
                         pending: None,
+                        cached_skills: Vec::new(),
                     },
                     None,
                     Appearance::Light.colors(),
@@ -365,6 +367,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
                 providers: None,
                 thread: Some(thread),
                 pending: None,
+                cached_skills: Vec::new(),
             },
             Some(&session),
             Appearance::Light.colors(),
@@ -1552,6 +1555,77 @@ async fn sharing_dialog_creates_copyable_links_and_dismisses_inside_settings()
 }
 
 #[tokio::test]
+async fn network_access_row_label_click_does_not_toggle_switch_and_confirm_dialog_guards_change()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::settings::{Message as SettingsMessage, Page, sharing::Message};
+    use ice_code_server::{local::Session, sharing::Sharing};
+
+    let directory = tempfile::tempdir()?;
+    let session = Session::open(directory.path())?;
+    let mut backend = Backend::default();
+    let sharing = Sharing::start(&session, directory.path())?;
+    let local_mcp_desc = format!(
+        "Give this URL to an agent running on this machine: http://{}/mcp",
+        sharing.local_address()
+    );
+    backend.sharing = Some(sharing);
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.show(None);
+    let _ = settings.update(SettingsMessage::Page(Page::Access));
+    let workbench = Workbench::default();
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer: <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+            .await
+            .ok_or("tiny-skia renderer")?,
+        viewport: Size::new(1040.0, 740.0),
+    };
+    let (labels, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(labels.at(&local_mcp_desc).is_some());
+    // Clicking the Network access title or description must not trigger the switch.
+    for target in ["Network access", "Limited to this machine."] {
+        let point = labels
+            .at(target)
+            .ok_or_else(|| format!("missing {target}"))?;
+        let mut emitted = Vec::new();
+        for event in [
+            mouse::Event::CursorMoved { position: point },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            let (_, messages) = ui.prepare(
+                workbench.view(&backend, &settings, ui.viewport, true),
+                Some((Event::Mouse(event), point)),
+            );
+            emitted.extend(messages);
+        }
+        assert!(
+            emitted.is_empty(),
+            "clicking `{target}` should not emit switch messages, got {emitted:?}"
+        );
+    }
+    // Toggling the switch opens the confirmation dialog and Escape dismisses it without changing LAN.
+    let _ = settings
+        .sharing
+        .update(Message::RequestNetwork(true), &mut backend);
+    let (dialog_labels, _) =
+        ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(dialog_labels.at("Enable network access?").is_some());
+    let _ = settings.dismiss();
+    assert!(settings.is_open());
+    let (after_dismiss, _) =
+        ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(after_dismiss.at("Enable network access?").is_none());
+    assert!(
+        backend
+            .sharing
+            .as_ref()
+            .is_some_and(|sharing| !sharing.network())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn each_completed_turn_has_one_footer_below_its_replies()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::orchestration::RunStatus;
@@ -1594,6 +1668,7 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
                 providers: None,
                 thread: Some(thread),
                 pending: None,
+                cached_skills: Vec::new(),
             },
             None,
             Appearance::Light.colors(),
@@ -1698,6 +1773,7 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
                 providers: None,
                 thread: Some(thread),
                 pending: None,
+                cached_skills: Vec::new(),
             },
             None,
             colors,
@@ -1942,6 +2018,7 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
                 providers: None,
                 thread: Some(thread),
                 pending: None,
+                cached_skills: Vec::new(),
             },
             None,
             Appearance::Light.colors(),
@@ -2349,7 +2426,7 @@ async fn draft_menu_and_settings_keep_their_layout_when_resized()
         "default thread list should be empty"
     );
     assert!(labels.at("What should we build in").is_some());
-    // T3 freezes the current draft's row until the user leaves the composer.
+    // Freeze the current draft's row until the user leaves the composer.
     let edit = iced::widget::text_editor::Edit::Paste(std::sync::Arc::new("Remember this".into()));
     let _ = workbench.composer.update(
         composer::Message::Edit(iced::widget::text_editor::Action::Edit(edit)),
@@ -2709,6 +2786,7 @@ async fn multiline_command_stays_single_line_until_expanded()
                     providers: None,
                     thread: Some(thread),
                     pending: None,
+                    cached_skills: Vec::new(),
                 },
                 None,
                 Appearance::Light.colors(),
@@ -2919,6 +2997,7 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
                     providers: None,
                     thread: Some(main_thread),
                     pending: None,
+                    cached_skills: Vec::new(),
                 },
                 None,
                 Appearance::Light.colors(),
@@ -3257,6 +3336,7 @@ async fn model_change_and_compaction_dividers_render_across_locales()
                     providers: Some(&providers),
                     thread: Some(thread),
                     pending: None,
+                    cached_skills: Vec::new(),
                 },
                 None,
                 Appearance::Light.colors(),
@@ -3298,5 +3378,255 @@ async fn model_change_and_compaction_dividers_render_across_locales()
     assert!(zh.at("6.2 Sol 最高 → 6.2 Astra 高").is_some());
     assert!(zh.at("上下文已压缩").is_some());
     assert!(zh.at("正在压缩上下文").is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_start_sync_restores_recent_thread_and_home_navigation_stays_stable()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::i18n::{Locale, LocaleGuard};
+
+    let _en = LocaleGuard::enter(Locale::En);
+    let directory = tempfile::tempdir()?;
+    let mut workspace = Workspace::default();
+    workspace.add_project(
+        "p1".into(),
+        std::env::current_dir()?,
+        "Glacier App".into(),
+        None,
+    )?;
+    workspace.open_thread(
+        "t1".into(),
+        "p1".into(),
+        "Polish home screen".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    workspace.add_project(
+        "p_removed".into(),
+        directory.path().to_path_buf(),
+        "Removed".into(),
+        None,
+    )?;
+    workspace.open_thread(
+        "orphan".into(),
+        "p_removed".into(),
+        "Orphaned thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    workspace.projects.remove("p_removed");
+
+    let mut state = Backend::default();
+    state.workspace = workspace;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut workbench = Workbench::default();
+
+    let _ = workbench.sync(&state);
+    assert_eq!(
+        workbench.project.as_ref().map(|p| p.id.as_str()),
+        Some("p1")
+    );
+    assert_eq!(workbench.thread.as_deref(), Some("t1"));
+
+    // Explicit navigation to Home renders recent workspace & thread cards and stays there across syncs.
+    let _ = workbench.update(
+        Message::Sidebar(sidebar::Message::Home),
+        &state,
+        &mut settings,
+    );
+    assert!(workbench.project.is_none());
+    assert!(workbench.thread.is_none());
+    let _ = workbench.sync(&state);
+    assert!(workbench.project.is_none());
+
+    let mut ui = Interface::new(Size::new(1200.0, 760.0)).await?;
+    let home = ui
+        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(home.at("Open a workspace").is_some());
+    assert!(home.at("Add project").is_some());
+    assert!(home.at("Recent workspaces").is_some());
+    assert!(home.at("Recent threads").is_some());
+    assert!(home.at("Glacier App").is_some());
+    assert!(home.at("Polish home screen").is_some());
+
+    // Back returns to the prior thread; Forward returns to Home.
+    let _ = workbench.update(
+        Message::Sidebar(sidebar::Message::Back),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(
+        workbench.project.as_ref().map(|p| p.id.as_str()),
+        Some("p1")
+    );
+    assert_eq!(workbench.thread.as_deref(), Some("t1"));
+
+    let _ = workbench.update(
+        Message::Sidebar(sidebar::Message::Forward),
+        &state,
+        &mut settings,
+    );
+    assert!(workbench.project.is_none());
+    assert!(workbench.thread.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn add_project_modal_flows_and_default_projects_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::i18n::{Locale, LocaleGuard};
+
+    let _en = LocaleGuard::enter(Locale::En);
+    let dir = tempfile::tempdir()?;
+    let custom_root = dir.path().join("projects");
+    let visible_dir = custom_root.join("alpha-app");
+    let hidden_dir = custom_root.join(".hidden-app");
+    std::fs::create_dir_all(&visible_dir)?;
+    std::fs::create_dir_all(&hidden_dir)?;
+
+    let mut settings = Settings::load_for_test(dir.path());
+    let state = Backend::default();
+    let mut workbench = Workbench::default();
+
+    // Persist and verify default projects directory setting.
+    let _ = settings.update(settings::Message::DefaultProjectsDirChosen(Ok(Some(
+        custom_root.clone(),
+    ))));
+    assert_eq!(
+        settings.default_projects_dir.as_deref(),
+        Some(custom_root.to_string_lossy().as_ref())
+    );
+    let reloaded = Settings::load_for_test(dir.path());
+    assert_eq!(reloaded.default_projects_dir, settings.default_projects_dir);
+
+    // Open Add project modal from sidebar -> shows Sources command palette overlay.
+    let _ = workbench.update(
+        Message::Sidebar(sidebar::Message::OpenFolder),
+        &state,
+        &mut settings,
+    );
+    assert!(workbench.picker.is_some());
+    assert!(
+        workbench
+            .shortcut(Shortcut::Terminal, &state, &settings)
+            .is_none(),
+        "global shortcuts should not leak while picker modal is open"
+    );
+    assert!(matches!(
+        workbench.shortcut(Shortcut::Escape, &state, &settings),
+        Some(Message::Picker(picker::Message::Cancel))
+    ));
+
+    let mut ui = Interface::new(Size::new(1200.0, 760.0)).await?;
+    let sources_view = ui
+        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(sources_view.at("Sources").is_some());
+    assert!(sources_view.at("New project").is_some());
+    assert!(sources_view.at("Local folder").is_some());
+    assert!(sources_view.at("Git URL").is_some());
+    assert!(sources_view.at("GitHub repository").is_some());
+
+    // Choose Local folder -> loads custom default projects directory and hides dotfiles by default.
+    let _ = workbench.update(
+        Message::Picker(picker::Message::ChooseSource(picker::Source::Local)),
+        &state,
+        &mut settings,
+    );
+    let expected_root = format!(
+        "{}{}",
+        custom_root.to_string_lossy(),
+        std::path::MAIN_SEPARATOR
+    );
+    let listing = ice::workspace::browse(&expected_root, dir.path())?;
+    let _ = workbench.update(
+        Message::Picker(picker::Message::Listed {
+            request: expected_root.clone(),
+            result: Ok(Some(listing)),
+        }),
+        &state,
+        &mut settings,
+    );
+    let local_view = ui
+        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(local_view.at("alpha-app").is_some());
+    assert!(local_view.at(".hidden-app").is_none());
+
+    // Typing a dot reveals hidden directories.
+    let _ = workbench.update(
+        Message::Picker(picker::Message::Edit(format!("{expected_root}."))),
+        &state,
+        &mut settings,
+    );
+    let dot_view = ui
+        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(dot_view.at(".hidden-app").is_some());
+
+    // Typing a non-existent folder switches the action to Create & Add and submits with create=true.
+    let fresh_path = format!("{expected_root}brand-new-folder");
+    let _ = workbench.update(
+        Message::Picker(picker::Message::Edit(fresh_path.clone())),
+        &state,
+        &mut settings,
+    );
+    let create_view = ui
+        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(create_view.at("Create & Add").is_some());
+    let _ = workbench.update(
+        Message::Picker(picker::Message::Submit),
+        &state,
+        &mut settings,
+    );
+    assert!(workbench.picker.is_none());
+    assert_eq!(
+        workbench.requested.as_deref(),
+        Some(std::path::Path::new(&fresh_path))
+    );
+    assert!(workbench.requested_create);
+
+    // GitHub flow normalizes owner/repo and advances to destination step.
+    let _ = workbench.update(
+        Message::Sidebar(sidebar::Message::OpenFolder),
+        &state,
+        &mut settings,
+    );
+    let _ = workbench.update(
+        Message::Picker(picker::Message::ChooseSource(picker::Source::Github)),
+        &state,
+        &mut settings,
+    );
+    let _ = workbench.update(
+        Message::Picker(picker::Message::Edit("openai/codex".into())),
+        &state,
+        &mut settings,
+    );
+    let _ = workbench.update(
+        Message::Picker(picker::Message::Submit),
+        &state,
+        &mut settings,
+    );
+    let clone_view = ui
+        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(clone_view.at("Repository").is_some());
+    assert!(
+        clone_view
+            .at("https://github.com/openai/codex.git")
+            .is_some()
+    );
+    assert!(clone_view.at("Clone").is_some());
+
+    // Resetting default projects directory returns to None (~/).
+    let _ = settings.update(settings::Message::ResetDefaultProjectsDir);
+    assert!(settings.default_projects_dir.is_none());
     Ok(())
 }

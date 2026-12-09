@@ -5,10 +5,11 @@ use crate::app::{
 };
 use ice::orchestration::{Project, Thread, Workspace};
 use iced::{
-    Element, Fill, Task,
-    widget::{Space, column, container, row, text, text_input},
+    Color, Element, Fill, Shadow, Task, Vector, border,
+    widget::{Space, column, container, row, text},
 };
 use shadcn_iced::{
+    button::Size as ButtonSize,
     command, dialog,
     icon::lucide,
     input::input,
@@ -243,46 +244,81 @@ impl Search {
         let current = hits.get(*index);
         let pt = i18n::panels();
         let change = |event| Message::Search(event);
+        let dark = style::is_dark(cs.surface_overlay);
+        let counter = format!(
+            "{} / {}",
+            if current.is_some() { index + 1 } else { 0 },
+            hits.len()
+        );
+        let divider = container(Space::new().width(1).height(14))
+            .style(move |_| container::Style::default().background(cs.line));
+        let step_button = |icon, label, event| {
+            ice_ui::tooltip::tooltip(
+                style::icon_control(icon, ButtonStyle::Quiet, event).size(ButtonSize::IconXs),
+                label,
+            )
+        };
         let bar = row![
-            text_input(pt.find_placeholder, query)
+            lucide::SEARCH.sized(13).color(cs.muted),
+            input(pt.find_placeholder, query)
                 .id("thread-find")
+                .chromeless(true)
+                .padding([0, 0])
+                .text_size(style::text_size())
                 .on_input(|q| Message::Search(Event::Query(q)))
                 .on_submit(change(Event::Step(true)))
-                .width(240),
-            text(format!(
-                "{} / {}",
-                if current.is_some() { index + 1 } else { 0 },
-                hits.len()
-            )),
-            style::icon_button(
-                lucide::CHEVRON_UP,
-                pt.find_previous,
-                ButtonStyle::Quiet,
-                current.map(|_| change(Event::Step(false)))
-            ),
-            style::icon_button(
-                lucide::CHEVRON_DOWN,
-                pt.find_next,
-                ButtonStyle::Quiet,
-                current.map(|_| change(Event::Step(true)))
-            ),
-            style::icon_button(
-                lucide::X,
-                pt.find_close,
-                ButtonStyle::Quiet,
-                Some(change(Event::Close))
-            ),
+                .width(210),
+            style::ui_text(counter)
+                .size(style::scaled(11.0))
+                .color(cs.muted)
+                .wrapping(text::Wrapping::None),
+            divider,
+            row![
+                step_button(
+                    lucide::CHEVRON_UP,
+                    pt.find_previous,
+                    current.map(|_| change(Event::Step(false))),
+                ),
+                step_button(
+                    lucide::CHEVRON_DOWN,
+                    pt.find_next,
+                    current.map(|_| change(Event::Step(true))),
+                ),
+                step_button(lucide::X, pt.find_close, Some(change(Event::Close))),
+            ]
+            .spacing(2)
+            .align_y(iced::Center),
         ]
         .align_y(iced::Center)
-        .spacing(5);
+        .spacing(8)
+        .height(28);
+        let mut body = column![bar].spacing(6);
+        if let Some(hit) = current {
+            body = body.push(
+                container(
+                    style::ui_text(hit.snippet.clone())
+                        .size(style::scaled(11.0))
+                        .color(cs.muted)
+                        .wrapping(text::Wrapping::None),
+                )
+                .max_width(340.0)
+                .clip(true),
+            );
+        }
         Some(
-            style::surface(
-                column![bar].push(current.map(|hit| text(hit.snippet.clone()).size(11))),
-                cs.surface,
-                6.0,
-            )
-            .padding(5)
-            .into(),
+            container(body)
+                .padding([6, 10])
+                .style(move |_| container::Style {
+                    background: Some(cs.surface_overlay.into()),
+                    border: border::rounded(9.0).width(1).color(cs.line),
+                    shadow: Shadow {
+                        color: Color::BLACK.scale_alpha(if dark { 0.36 } else { 0.12 }),
+                        offset: Vector::new(0.0, 4.0),
+                        blur_radius: 14.0,
+                    },
+                    ..Default::default()
+                })
+                .into(),
         )
     }
 }

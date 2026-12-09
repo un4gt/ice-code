@@ -4,7 +4,7 @@ use std::{
     sync::LazyLock,
 };
 
-use ice::environment::{Appearance as EnvironmentAppearance, ThemePreferences};
+use ice::environment::{Appearance as EnvironmentAppearance, ThemePreferences, normalize_theme_id};
 use ice_ui::{
     button::{self, Button, Size, Variant},
     tooltip::tooltip,
@@ -156,12 +156,14 @@ fn resolve_theme(
         return (local, local.colors(), local.theme());
     }
     let (appearance, colors) = local.environment(prefs, system);
+    let theme_id = normalize_theme_id(&prefs.default_theme);
     let base_name = prefs
         .published
         .get(&prefs.default_theme)
+        .or_else(|| prefs.published.get(theme_id))
         .map(|theme| theme.name.as_str())
         .filter(|name| !name.is_empty())
-        .or_else(|| (!prefs.default_theme.is_empty()).then_some(prefs.default_theme.as_str()))
+        .or_else(|| (!prefs.default_theme.is_empty()).then_some(theme_id))
         .unwrap_or("ice code");
     let theme = appearance.build_palette(colors, base_name);
     (appearance, colors, theme)
@@ -171,61 +173,61 @@ impl Appearance {
     pub(super) fn colors(self) -> Colors {
         match self {
             Self::Forest => Colors {
-                background: color!(0x192720),
-                sidebar: color!(0x20342a),
-                surface: color!(0x273a30),
-                surface_raised: color!(0x263a30),
-                surface_overlay: color!(0x2d4338),
-                selected: color!(0x335a46),
-                line: color!(0x3d594b),
-                text: color!(0xeff5ef),
-                muted: color!(0xa5b8ac),
-                accent: color!(0x87d5b0),
-                accent_foreground: color!(0x192720),
-                success: color!(0x83d1a4),
-                danger: color!(0xf2ac9f),
-                terminal_background: color!(0x192720),
-                terminal_foreground: color!(0xeff5ef),
-                terminal_cursor: color!(0x87d5b0),
-                terminal_selection: color!(0x335a46),
+                background: color!(0x16221c),
+                sidebar: color!(0x121c17),
+                surface: color!(0x1d2d25),
+                surface_raised: color!(0x1c2b23),
+                surface_overlay: color!(0x22342b),
+                selected: color!(0x274738),
+                line: color!(0x2d4539),
+                text: color!(0xedf5f0),
+                muted: color!(0x9cb3a5),
+                accent: color!(0x7cd4ab),
+                accent_foreground: color!(0x101c16),
+                success: color!(0x7ad0a0),
+                danger: color!(0xf29f95),
+                terminal_background: color!(0x16221c),
+                terminal_foreground: color!(0xedf5f0),
+                terminal_cursor: color!(0x7cd4ab),
+                terminal_selection: color!(0x274738),
             },
             Self::Graphite => Colors {
-                background: color!(0x202327),
-                sidebar: color!(0x25292e),
-                surface: color!(0x30353b),
-                surface_raised: color!(0x2b3036),
-                surface_overlay: color!(0x333941),
-                selected: color!(0x404b50),
-                line: color!(0x444d54),
-                text: color!(0xf1f3f5),
-                muted: color!(0xa9b3bc),
-                accent: color!(0x98d3c6),
-                accent_foreground: color!(0x1b2024),
-                success: color!(0x8ed0aa),
-                danger: color!(0xf2ac9f),
-                terminal_background: color!(0x202327),
-                terminal_foreground: color!(0xf1f3f5),
-                terminal_cursor: color!(0x98d3c6),
-                terminal_selection: color!(0x404b50),
+                background: color!(0x111921),
+                sidebar: color!(0x0c131a),
+                surface: color!(0x18232e),
+                surface_raised: color!(0x16212b),
+                surface_overlay: color!(0x1b2834),
+                selected: color!(0x193445),
+                line: color!(0x223342),
+                text: color!(0xeaf4fa),
+                muted: color!(0x849bad),
+                accent: color!(0x56d8ee),
+                accent_foreground: color!(0x081b24),
+                success: color!(0x4cd4a8),
+                danger: color!(0xf28482),
+                terminal_background: color!(0x111921),
+                terminal_foreground: color!(0xeaf4fa),
+                terminal_cursor: color!(0x56d8ee),
+                terminal_selection: color!(0x1c3c4f),
             },
             Self::Light => Colors {
-                background: color!(0xf9f7f5),
-                sidebar: color!(0xf1e9e5),
-                surface: color!(0xeeeceb),
+                background: color!(0xf7fafc),
+                sidebar: color!(0xedf4f8),
+                surface: color!(0xe2edf3),
                 surface_raised: color!(0xffffff),
                 surface_overlay: color!(0xffffff),
-                selected: color!(0xebdad1),
-                line: color!(0xe2d9d4),
-                text: color!(0x332831),
-                muted: color!(0x716670),
-                accent: color!(0x804330),
+                selected: color!(0xd6ebf5),
+                line: color!(0xd6e3ec),
+                text: color!(0x0f1d28),
+                muted: color!(0x52687a),
+                accent: color!(0x0e7490),
                 accent_foreground: color!(0xffffff),
-                success: color!(0x087762),
-                danger: color!(0xa13527),
-                terminal_background: color!(0xf9f7f5),
-                terminal_foreground: color!(0x332831),
-                terminal_cursor: color!(0x804330),
-                terminal_selection: color!(0xebdad1),
+                success: color!(0x0d7d6c),
+                danger: color!(0xc63637),
+                terminal_background: color!(0xf7fafc),
+                terminal_foreground: color!(0x0f1d28),
+                terminal_cursor: color!(0x0e7490),
+                terminal_selection: color!(0xcce7f3),
             },
         }
     }
@@ -252,7 +254,11 @@ impl Appearance {
         prefs: &ThemePreferences,
         system: iced::theme::Mode,
     ) -> (Self, Colors) {
-        let custom = prefs.published.get(&prefs.default_theme);
+        let theme_id = normalize_theme_id(&prefs.default_theme);
+        let custom = prefs
+            .published
+            .get(&prefs.default_theme)
+            .or_else(|| prefs.published.get(theme_id));
         let mode = match prefs.selected_appearance() {
             Some(EnvironmentAppearance::System) => match system {
                 iced::theme::Mode::Light => Some(EnvironmentAppearance::Light),
@@ -263,7 +269,7 @@ impl Appearance {
         };
         let base = match mode {
             Some(EnvironmentAppearance::Light) => Self::Light,
-            Some(EnvironmentAppearance::Dark) if prefs.default_theme == "grove" => Self::Forest,
+            Some(EnvironmentAppearance::Dark) if theme_id == "grove" => Self::Forest,
             Some(EnvironmentAppearance::Dark) => Self::Graphite,
             Some(EnvironmentAppearance::System) | None => self,
         };
@@ -284,7 +290,7 @@ impl Appearance {
                             _ => None,
                         })
                 })
-                .or_else(|| builtin_color(&prefs.default_theme, role, dark));
+                .or_else(|| builtin_color(theme_id, role, dark));
             value.and_then(parse_color)
         };
         colors.background = get("canvas").unwrap_or(colors.background);
@@ -413,6 +419,10 @@ pub(super) fn mix_color(a: Color, b: Color, weight: f32) -> Color {
     }
 }
 
+pub(super) fn is_dark(surface: Color) -> bool {
+    relative_luminance(surface) < 0.35
+}
+
 fn relative_luminance(color: Color) -> f32 {
     let linearize = |channel: f32| {
         let c = channel.clamp(0.0, 1.0);
@@ -508,63 +518,63 @@ fn parse_unit_or_percent(token: &str) -> Option<f32> {
 }
 
 fn builtin_color(theme: &str, role: &str, dark: bool) -> Option<&'static str> {
-    // Color roles used by the Iced workbench, from the pinned T3 Code palettes.
+    // Color roles used by the Iced workbench built-in palettes.
     let (light, night) = match (theme, role) {
-        ("t3-chat", "canvas") => (
+        ("berry", "canvas") => (
             "oklch(0.982446 0.010114 325.653)",
             "oklch(0.22813 0.020366 307.469)",
         ),
-        ("t3-chat", "sidebar") => (
+        ("berry", "sidebar") => (
             "oklch(0.928886 0.031178 322.592)",
             "oklch(0.185778 0.019368 322.159)",
         ),
-        ("t3-chat", "surface") => (
+        ("berry", "surface") => (
             "oklch(0.971835 0.012884 321.894)",
             "oklch(0.267101 0.02016 311.799)",
         ),
-        ("t3-chat", "surfaceRaised") => (
+        ("berry", "surfaceRaised") => (
             "oklch(0.988235 0.005049 325.615)",
             "oklch(0.279864 0.021572 309.532)",
         ),
-        ("t3-chat", "surfaceOverlay") => ("oklch(1 0 0)", "oklch(0.154761 0.01316 338.901)"),
-        ("t3-chat", "sidebarRowSelected") => (
+        ("berry", "surfaceOverlay") => ("oklch(1 0 0)", "oklch(0.154761 0.01316 338.901)"),
+        ("berry", "sidebarRowSelected") => (
             "oklch(0.978851 0.001321 106.424)",
             "oklch(0.23366 0.026081 338.196)",
         ),
-        ("t3-chat", "border") => (
+        ("berry", "border") => (
             "oklch(0.923531 0.021247 328.096)",
             "oklch(0.266943 0.015262 302.425)",
         ),
-        ("t3-chat", "text") => (
+        ("berry", "text") => (
             "oklch(0.325698 0.116116 325.037)",
             "oklch(0.980735 0.004092 301.426)",
         ),
-        ("t3-chat", "textMuted") => (
+        ("berry", "textMuted") => (
             "oklch(0.494754 0.190937 354.544)",
             "oklch(0.880303 0.03077 342.696)",
         ),
-        ("t3-chat", "accent") => (
+        ("berry", "accent") => (
             "oklch(0.591646 0.217985 0.584)",
             "oklch(0.460685 0.185347 4.099)",
         ),
-        ("t3-chat", "accentForeground") => ("oklch(1 0 0)", "oklch(0.901233 0.057189 343.694)"),
-        ("t3-chat", "error") => (
+        ("berry", "accentForeground") => ("oklch(1 0 0)", "oklch(0.901233 0.057189 343.694)"),
+        ("berry", "error") => (
             "oklch(0.627117 0.248974 7.734)",
             "oklch(0.458704 0.169677 3.815)",
         ),
-        ("t3-chat", "terminalBackground") => (
+        ("berry", "terminalBackground") => (
             "oklch(0.982446 0.010114 325.653)",
             "oklch(0.22813 0.020366 307.469)",
         ),
-        ("t3-chat", "terminalForeground") => (
+        ("berry", "terminalForeground") => (
             "oklch(0.325698 0.116116 325.037)",
             "oklch(0.980735 0.004092 301.426)",
         ),
-        ("t3-chat", "terminalCursor") => (
+        ("berry", "terminalCursor") => (
             "oklch(0.591646 0.217985 0.584)",
             "oklch(0.591646 0.217985 0.584)",
         ),
-        ("t3-chat", "terminalSelection") => (
+        ("berry", "terminalSelection") => (
             "oklch(0.869588 0.06751 334.899)",
             "oklch(0.313674 0.030572 310.061)",
         ),
@@ -1008,9 +1018,9 @@ mod tests {
     }
 
     #[test]
-    fn t3_chat_dark_primary_foreground_has_readable_contrast() {
+    fn berry_dark_primary_foreground_has_readable_contrast() {
         let prefs = ThemePreferences {
-            default_theme: "t3-chat".to_owned(),
+            default_theme: "berry".to_owned(),
             default_theme_set_at: "2026-01-01T00:00:00Z".to_owned(),
             default_appearance: Some(EnvironmentAppearance::Dark),
             default_appearance_set_at: "2026-01-02T00:00:00Z".to_owned(),
@@ -1018,5 +1028,24 @@ mod tests {
         };
         let (_, colors) = Appearance::Light.environment(&prefs, iced::theme::Mode::Dark);
         assert!(contrast_ratio(colors.accent, colors.accent_foreground) >= 4.5);
+
+        let legacy = ThemePreferences {
+            default_theme: "t3-chat".to_owned(),
+            ..prefs
+        };
+        let (_, legacy_colors) = Appearance::Light.environment(&legacy, iced::theme::Mode::Dark);
+        assert_eq!(legacy_colors.accent, colors.accent);
+        assert_eq!(legacy_colors.background, colors.background);
+    }
+
+    #[test]
+    fn default_ice_palettes_meet_contrast_thresholds() {
+        for appearance in [Appearance::Light, Appearance::Graphite, Appearance::Forest] {
+            let cs = appearance.colors();
+            assert!(contrast_ratio(cs.background, cs.text) >= 7.0);
+            assert!(contrast_ratio(cs.sidebar, cs.text) >= 7.0);
+            assert!(contrast_ratio(cs.background, cs.muted) >= 4.5);
+            assert!(contrast_ratio(cs.accent, cs.accent_foreground) >= 4.5);
+        }
     }
 }

@@ -10,7 +10,7 @@ use shadcn_iced::{
     sidebar::button_style,
     tokens,
 };
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 
 use super::{DraftRow, Message, View, short};
 use crate::app::{
@@ -39,16 +39,11 @@ pub(super) fn view<'a>(
     let thread = entry.thread;
     let project = entry.project;
     let active = thread.runs.last().filter(|run| run.status.is_active());
+    let working = super::list::working_started(context.workspace, thread, now);
     let regenerating = context.regenerating.contains(&thread.id);
-    let hint = match active {
+    let hint = match working {
         _ if regenerating => wt.regenerating_title.into(),
-        Some(run) => {
-            let started = run
-                .started_at
-                .as_deref()
-                .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
-                .or_else(|| OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok())
-                .unwrap_or(now);
+        Some(started) => {
             let duration = locale.relative_elapsed((now - started).whole_seconds(), true);
             locale.working_elapsed(&duration)
         }
@@ -61,7 +56,7 @@ pub(super) fn view<'a>(
         .and_then(|name| name.to_str())
         .unwrap_or(&project.title);
     let primary = row![
-        style::project_icon_subtle(&project.title, selected || active.is_some()),
+        style::project_icon_subtle(&project.title, selected || working.is_some()),
         title(&thread.title, cs.text),
         thread
             .metadata
@@ -72,7 +67,7 @@ pub(super) fn view<'a>(
             None => style::ui_text(hint)
                 .size(style::scaled(11.0))
                 .wrapping(text::Wrapping::None)
-                .color(if active.is_some() || regenerating {
+                .color(if working.is_some() || regenerating {
                     cs.accent
                 } else {
                     cs.muted

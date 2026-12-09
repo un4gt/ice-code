@@ -339,6 +339,7 @@ mod tests {
                 selection: &selection,
                 workspace: &workspace,
                 environment_id: None,
+                prompt_skills: None,
             },
         );
         let mut renderer =

@@ -1,8 +1,8 @@
 #[cfg(windows)]
 pub(in crate::app) mod wsl;
 use super::{
-    Message as SettingsMessage, group, rem, separator, setting, setting_keyed,
-    setting_with_description, text_sm, text_xs, ui_font_medium, ui_text,
+    Message as SettingsMessage, card, group, group_with_icon, navigation, rem, separator, setting,
+    setting_keyed, setting_with_description, text_sm, text_xs, ui_font_medium, ui_text,
 };
 use crate::app::{
     backend::Backend,
@@ -13,9 +13,11 @@ use ice_code_server::sharing::{NetworkEndpoint, SCOPES};
 use ice_ui::{input::input, select::select};
 use iced::{
     Center, Element, Fill, Length, Task, border,
-    widget::{Space, column, container, row, text},
+    widget::{Space, column, container, rich_text, row, span, text},
 };
-use shadcn_iced::{button::Size, checkbox::checkbox, dialog::dialog, font, switch::switch};
+use shadcn_iced::{
+    button::Size, checkbox::checkbox, dialog::dialog, font, icon::lucide, switch::switch,
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -28,7 +30,9 @@ pub(in crate::app) enum Message {
         wsl::Target,
         Result<super::providers::remote::Remote, String>,
     ),
-    Network(bool),
+    RequestNetwork(bool),
+    CancelNetwork,
+    ConfirmNetwork,
     ToggleEndpoints,
     SetDefaultEndpoint(std::net::SocketAddr),
     Permissions,
@@ -43,7 +47,6 @@ pub(in crate::app) enum Message {
     Revoke(Option<String>),
 }
 
-#[derive(Default)]
 pub(in crate::app) struct State {
     #[cfg(windows)]
     pub(super) target: wsl::Target,
@@ -57,6 +60,7 @@ pub(in crate::app) struct State {
     wsl_error: Option<String>,
     permissions: bool,
     endpoints_expanded: bool,
+    pending_network: Option<bool>,
     collapsed: bool,
     form: bool,
     mcp_dialog: bool,
@@ -68,12 +72,41 @@ pub(in crate::app) struct State {
     error: Option<String>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            #[cfg(windows)]
+            target: wsl::Target::default(),
+            #[cfg(windows)]
+            distributions: Vec::new(),
+            #[cfg(windows)]
+            desired: None,
+            #[cfg(windows)]
+            remote: None,
+            #[cfg(windows)]
+            wsl_error: None,
+            permissions: false,
+            endpoints_expanded: false,
+            pending_network: None,
+            collapsed: true,
+            form: false,
+            mcp_dialog: false,
+            confirm: false,
+            label: String::new(),
+            scopes: Vec::new(),
+            links: Vec::new(),
+            network_error: None,
+            error: None,
+        }
+    }
+}
+
 fn msg(message: Message) -> SettingsMessage {
     SettingsMessage::Sharing(message)
 }
 
-fn button(label: &str, message: Message) -> Element<'_, SettingsMessage> {
-    style::control(label, ButtonStyle::Quiet)
+fn outline_button(label: &str, message: Message) -> Element<'_, SettingsMessage> {
+    style::control(label, ButtonStyle::Outline)
         .size(Size::Sm)
         .on_press(msg(message))
         .into()
@@ -85,7 +118,9 @@ fn endpoint_row(
     cs: Colors,
 ) -> Element<'static, SettingsMessage> {
     let t = i18n::settings();
-    let label = if endpoint.label.is_empty() {
+    let label = if endpoint.address.ip().is_loopback() {
+        t.this_machine.to_owned()
+    } else if endpoint.label.is_empty() {
         t.local_network.to_owned()
     } else {
         endpoint.label
@@ -160,10 +195,11 @@ fn endpoint_row(
 
 impl State {
     pub(super) fn dismiss(&mut self) -> bool {
-        let open = self.form || self.confirm || self.mcp_dialog;
+        let open = self.form || self.confirm || self.mcp_dialog || self.pending_network.is_some();
         self.form = false;
         self.confirm = false;
         self.mcp_dialog = false;
+        self.pending_network = None;
         open
     }
     #[cfg(windows)]
@@ -187,12 +223,6 @@ impl State {
         let Some(sharing) = &mut backend.sharing else {
             return Task::none();
         };
-        self.links.retain(|link| {
-            backend
-                .clients
-                .iter()
-                .any(|client| client.id == link.id && client.pending)
-        });
         let result = match message {
             #[cfg(windows)]
             Message::WslList(list) => {
@@ -225,13 +255,24 @@ impl State {
                 }
                 Ok(())
             }
-            Message::Network(lan) => {
+            Message::RequestNetwork(lan) => {
                 self.network_error = None;
-                if !lan {
-                    self.endpoints_expanded = false;
-                }
-                if let Err(error) = sharing.set_network(lan) {
-                    self.network_error = Some(error.to_string());
+                self.pending_network = Some(lan);
+                Ok(())
+            }
+            Message::CancelNetwork => {
+                self.pending_network = None;
+                Ok(())
+            }
+            Message::ConfirmNetwork => {
+                self.network_error = None;
+                if let Some(lan) = self.pending_network.take() {
+                    if !lan {
+                        self.endpoints_expanded = false;
+                    }
+                    if let Err(error) = sharing.set_network(lan) {
+                        self.network_error = Some(error.to_string());
+                    }
                 }
                 Ok(())
             }
@@ -256,7 +297,9 @@ impl State {
             }
             Message::Form(open) => {
                 self.form = open;
-                self.collapsed = false;
+                if open {
+                    self.collapsed = false;
+                }
                 self.label.clear();
                 self.scopes = ice_code_server::sharing::standard_scopes();
                 Ok(())
@@ -278,19 +321,37 @@ impl State {
             }
             Message::Create => sharing.create(&self.label, &self.scopes).map(|link| {
                 self.form = false;
+                self.collapsed = false;
                 self.links.push(link);
+                if let Ok(clients) = sharing.clients() {
+                    backend.clients = clients;
+                }
             }),
             Message::Copy(value) => return iced::clipboard::write(value),
             Message::Confirm(on) => {
                 self.confirm = on;
-                self.collapsed = false;
+                if on {
+                    self.collapsed = false;
+                }
                 Ok(())
             }
             Message::Revoke(id) => {
                 self.confirm = false;
-                sharing.revoke(id.as_deref())
+                let res = sharing.revoke(id.as_deref());
+                if res.is_ok()
+                    && let Ok(clients) = sharing.clients()
+                {
+                    backend.clients = clients;
+                }
+                res
             }
         };
+        self.links.retain(|link| {
+            backend
+                .clients
+                .iter()
+                .any(|client| client.id == link.id && client.pending)
+        });
         self.error = result.err().map(|e| e.to_string());
         Task::none()
     }
@@ -317,7 +378,7 @@ impl State {
         };
         let endpoints = sharing.network_endpoints();
         let hidden_endpoint_count = endpoints.len().saturating_sub(1);
-        let url = format!("http://{}/mcp", sharing.address());
+        let local_mcp_url = format!("http://{}/mcp", sharing.local_address());
         let network_description: Element<'a, SettingsMessage> = if sharing.network() {
             if hidden_endpoint_count > 0 {
                 let primary_url = format!("http://{}/", sharing.address());
@@ -332,19 +393,16 @@ impl State {
                         .line_height(1.5)
                         .color(cs.muted),
                     style::control_with(
-                        row![
-                            ui_text(primary_url)
-                                .size(text_xs())
-                                .line_height(1.5)
-                                .color(cs.muted),
-                            ui_text(toggle_label)
-                                .size(text_xs())
+                        rich_text::<(), _, _, _>(vec![
+                            span(primary_url).color(cs.muted).underline(true),
+                            span("  ").underline(true),
+                            span(toggle_label)
+                                .color(cs.text)
                                 .font(ui_font_medium())
-                                .line_height(1.5)
-                                .color(cs.text),
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
+                                .underline(true),
+                        ])
+                        .size(text_xs())
+                        .line_height(1.5),
                         ButtonStyle::Plain,
                     )
                     .height(Length::Shrink)
@@ -383,7 +441,8 @@ impl State {
                 "Network access",
                 t.network_access_title,
                 network_description,
-                switch(sharing.network()).on_toggle(|enabled| msg(Message::Network(enabled))),
+                switch(sharing.network())
+                    .on_toggle(|enabled| msg(Message::RequestNetwork(enabled))),
             ),
         ];
         if self.endpoints_expanded && sharing.network() && endpoints.len() > 1 {
@@ -435,13 +494,36 @@ impl State {
                 );
             }
         }
+        let permissions_chevron = if self.permissions {
+            lucide::CHEVRON_DOWN
+        } else {
+            lucide::CHEVRON_RIGHT
+        };
+        let permissions_row = container(
+            style::control_with(
+                row![
+                    ui_text(t.permissions_title)
+                        .size(text_sm())
+                        .font(ui_font_medium()),
+                    permissions_chevron.sized(13).color(cs.muted),
+                ]
+                .spacing(6)
+                .align_y(Center),
+                ButtonStyle::Plain,
+            )
+            .size(Size::Sm)
+            .padding([rem(0.25), rem(0.25)])
+            .on_press(msg(Message::Permissions)),
+        )
+        .padding([rem(0.5), rem(0.75)])
+        .width(Fill);
         network = network
             .push(separator())
             .push(setting_keyed(
                 "MCP URL",
                 t.mcp_url_title,
-                url.clone(),
-                button(t.copy_url, Message::Copy(url)),
+                locale.mcp_url_desc(&local_mcp_url),
+                outline_button(t.copy_short, Message::Copy(local_mcp_url)),
             ))
             .push(separator())
             .push(setting(
@@ -450,18 +532,7 @@ impl State {
                 ui_text(t.coming_soon).size(text_sm()).color(cs.muted),
             ))
             .push(separator())
-            .push(setting(
-                t.permissions_title,
-                t.session_permissions_desc,
-                button(
-                    if self.permissions {
-                        t.hide_permissions
-                    } else {
-                        t.show_permissions
-                    },
-                    Message::Permissions,
-                ),
-            ));
+            .push(permissions_row);
         if self.permissions {
             for &(id, label) in SCOPES {
                 network = network.push(separator()).push(setting(
@@ -471,32 +542,76 @@ impl State {
                 ));
             }
         }
-        let count = 1 + backend.clients.iter().filter(|c| !c.pending).count();
-        let mut clients = column![setting_keyed(
-            "Authorized clients",
-            t.authorized_clients_title,
-            locale.clients_connected_count(count),
+        let paired_count = 1 + backend.clients.iter().filter(|c| !c.pending).count();
+        let pending_count = backend.clients.iter().filter(|c| c.pending).count();
+        let clients_chevron = if self.collapsed {
+            lucide::CHEVRON_RIGHT
+        } else {
+            lucide::CHEVRON_DOWN
+        };
+        let mut revoke_others = style::control(t.revoke_others, ButtonStyle::Outline)
+            .size(Size::Sm)
+            .disabled(paired_count <= 1)
+            .on_press_maybe((paired_count > 1).then(|| msg(Message::Confirm(true))));
+        if paired_count > 1 {
+            revoke_others =
+                revoke_others.text_color(|theme| shadcn_iced::tokens(theme).palette.destructive);
+        }
+        let clients_toggle = style::control_with(
             row![
-                button(
-                    if self.collapsed {
-                        common.show
-                    } else {
-                        common.hide
-                    },
-                    Message::ToggleClients
-                ),
-                style::control(t.use_in_another_app_mcp, ButtonStyle::Quiet)
-                    .size(Size::Sm)
-                    .on_press(msg(Message::McpDialog(true))),
-                style::control(t.revoke_others, ButtonStyle::Quiet)
-                    .size(Size::Sm)
-                    .on_press_maybe((count > 1).then(|| msg(Message::Confirm(true)))),
-                style::control(t.create_link, ButtonStyle::Primary)
-                    .size(Size::Sm)
-                    .on_press(msg(Message::Form(true)))
+                clients_chevron.sized(14).color(cs.muted),
+                ui_text(t.authorized_clients_title)
+                    .size(text_sm())
+                    .font(ui_font_medium()),
+                ui_text(locale.authorized_clients_summary(paired_count, pending_count))
+                    .size(text_xs())
+                    .color(cs.muted),
             ]
-            .spacing(6)
-        )];
+            .spacing(8)
+            .align_y(Center),
+            ButtonStyle::Plain,
+        )
+        .size(Size::Sm)
+        .padding([rem(0.25), rem(0.35)])
+        .on_press(msg(Message::ToggleClients));
+        let clients_actions = row![
+            style::control_with(
+                row![
+                    lucide::PLUG.sized(13).color(cs.muted),
+                    ui_text(t.use_in_another_app_mcp).size(text_xs()),
+                ]
+                .spacing(6)
+                .align_y(Center),
+                ButtonStyle::Outline,
+            )
+            .size(Size::Sm)
+            .on_press(msg(Message::McpDialog(true))),
+            revoke_others,
+            style::control_with(
+                row![
+                    lucide::PLUS.sized(13),
+                    ui_text(t.create_link)
+                        .size(text_xs())
+                        .font(ui_font_medium()),
+                ]
+                .spacing(5)
+                .align_y(Center),
+                ButtonStyle::Primary,
+            )
+            .size(Size::Sm)
+            .on_press(msg(Message::Form(true))),
+        ]
+        .spacing(6)
+        .align_y(Center);
+        let clients_header = container(
+            row![clients_toggle, Space::new().width(Fill), clients_actions]
+                .spacing(rem(0.75))
+                .align_y(Center),
+        )
+        .id(navigation::row_id("Authorized clients"))
+        .padding([rem(0.625), rem(0.875)])
+        .width(Fill);
+        let mut clients = column![clients_header];
         if !self.collapsed {
             clients = clients.push(separator()).push(setting(
                 t.ice_code_desktop,
@@ -504,8 +619,20 @@ impl State {
                 ui_text(t.this_device).size(text_xs()).color(cs.muted),
             ));
             for client in &backend.clients {
+                let matching_link = self
+                    .links
+                    .iter()
+                    .find(|link| client.pending && link.id == client.id);
                 let detail = if client.pending {
-                    t.pending_pairing_link.into()
+                    if let Some(link) = matching_link {
+                        format!(
+                            "{} · {}",
+                            t.pending_pairing_link,
+                            link.url(sharing.address())
+                        )
+                    } else {
+                        t.pending_pairing_link.into()
+                    }
                 } else {
                     locale.peer_client_detail(&client.peer, client.scopes.len())
                 };
@@ -517,22 +644,24 @@ impl State {
                     },
                     detail,
                     row![
-                        self.links
-                            .iter()
-                            .find(|link| client.pending && link.id == client.id)
-                            .map(|link| button(
-                                t.copy_link,
-                                Message::Copy(link.url(sharing.address()))
-                            )),
-                        button(t.revoke, Message::Revoke(Some(client.id.clone())))
+                        matching_link.map(|link| outline_button(
+                            t.copy_link,
+                            Message::Copy(link.url(sharing.address()))
+                        )),
+                        outline_button(t.revoke, Message::Revoke(Some(client.id.clone())))
                     ]
                     .spacing(6),
                 ));
             }
         }
         let mut body = column![
-            group(sharing.label(), network),
-            group(t.clients_group, clients),
+            group_with_icon(
+                sharing.label(),
+                lucide::MONITOR.sized(16).color(cs.text),
+                sharing.label(),
+                network,
+            ),
+            card(clients),
         ]
         .spacing(20);
         if let Some(error) = self.error.as_ref().or(backend.sharing_error.as_ref()) {
@@ -550,6 +679,38 @@ impl State {
         let locale = i18n::current();
         let t = locale.settings();
         let common = locale.common();
+        if let Some(enabling) = self.pending_network {
+            let (title, description, confirm_label, confirm_style) = if enabling {
+                (
+                    t.enable_network_title,
+                    t.enable_network_desc,
+                    t.enable_network_confirm,
+                    ButtonStyle::Primary,
+                )
+            } else {
+                (
+                    t.disable_network_title,
+                    t.disable_network_desc,
+                    t.disable_network_confirm,
+                    ButtonStyle::Destructive,
+                )
+            };
+            return dialog(base, true)
+                .title(title)
+                .description(description)
+                .width(440.0)
+                .on_close(msg(Message::CancelNetwork))
+                .footer(
+                    row![
+                        outline_button(common.cancel, Message::CancelNetwork),
+                        style::control(confirm_label, confirm_style)
+                            .size(Size::Sm)
+                            .on_press(msg(Message::ConfirmNetwork)),
+                    ]
+                    .spacing(8),
+                )
+                .into();
+        }
         if self.mcp_dialog {
             let mcp_url = backend
                 .sharing
@@ -593,8 +754,8 @@ impl State {
                 .content(content)
                 .footer(
                     row![
-                        button(common.close, Message::McpDialog(false)),
-                        button(t.copy_url, Message::Copy(mcp_url)),
+                        outline_button(common.close, Message::McpDialog(false)),
+                        outline_button(t.copy_url, Message::Copy(mcp_url)),
                         style::control(t.copy_config, ButtonStyle::Primary)
                             .size(Size::Sm)
                             .on_press(msg(Message::Copy(snippet))),
@@ -611,8 +772,10 @@ impl State {
                 .on_close(msg(Message::Confirm(false)))
                 .footer(
                     row![
-                        button(common.cancel, Message::Confirm(false)),
-                        button(t.revoke_others, Message::Revoke(None))
+                        outline_button(common.cancel, Message::Confirm(false)),
+                        style::control(t.revoke_others, ButtonStyle::Destructive)
+                            .size(Size::Sm)
+                            .on_press(msg(Message::Revoke(None))),
                     ]
                     .spacing(8),
                 )
@@ -640,6 +803,7 @@ impl State {
         if let Some(error) = &self.error {
             fields = fields.push(ui_text(error).size(text_xs()));
         }
+        let can_create = !self.scopes.is_empty() && self.label.chars().count() <= 160;
         dialog(base, true)
             .title(t.create_pairing_link_title)
             .description(t.create_pairing_link_desc)
@@ -650,11 +814,11 @@ impl State {
             }))
             .footer(
                 row![
-                    button(common.cancel, Message::Form(false)),
-                    style::control(t.create_link, ButtonStyle::Primary).on_press_maybe(
-                        (!self.scopes.is_empty() && self.label.chars().count() <= 160)
-                            .then(|| msg(Message::Create))
-                    )
+                    outline_button(common.cancel, Message::Form(false)),
+                    style::control(t.create_link, ButtonStyle::Primary)
+                        .size(Size::Sm)
+                        .disabled(!can_create)
+                        .on_press_maybe(can_create.then(|| msg(Message::Create))),
                 ]
                 .spacing(8),
             )

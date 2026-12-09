@@ -11,9 +11,9 @@ use iced::{
 };
 use shadcn_iced::{
     button::Size,
-    empty::empty,
     icon::lucide,
     resizable::{Axis, resizable},
+    separator::separator,
 };
 use time::OffsetDateTime;
 
@@ -36,6 +36,7 @@ mod details;
 use super::style::ellipsized;
 mod file_actions;
 pub(in crate::app) mod gallery;
+mod home;
 #[cfg(test)]
 mod interaction_tests;
 mod navigation;
@@ -59,6 +60,7 @@ const DETAILS_GAP: f32 = style::TEXT_SIZE as f32 * 1.8;
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     Sidebar(sidebar::Message),
+    Home(home::Message),
     Search(search::Event),
     RemoteSearch(
         String,
@@ -85,7 +87,6 @@ pub(super) enum Message {
     FileOpened(Result<(), String>),
     DismissNotification(u64),
     Dismiss,
-    Retry,
 }
 
 pub(super) enum Action {
@@ -113,8 +114,10 @@ pub(super) struct Workbench {
     notifications: notifications::Notifications,
     usage: Usage,
     requested: Option<PathBuf>,
+    requested_create: bool,
     project: Option<Project>,
     thread: Option<String>,
+    home: bool,
     error: Option<String>,
 }
 
@@ -174,14 +177,25 @@ impl Workbench {
     }
 
     pub(super) fn open(&mut self, path: PathBuf, backend: &Backend) -> Task<Message> {
+        self.open_with_create(path, false, backend)
+    }
+
+    fn open_with_create(
+        &mut self,
+        path: PathBuf,
+        create: bool,
+        backend: &Backend,
+    ) -> Task<Message> {
         self.sidebar.dismiss();
         if self.current_path() == Some(path.as_path()) && self.project.is_some() {
             self.picker = None;
             return Task::none();
         }
+        self.home = false;
         self.project = None;
         self.thread = None;
         self.requested = Some(path);
+        self.requested_create = create;
         self.picker = None;
         self.error = None;
         self.composer.select(None, None);
@@ -212,10 +226,15 @@ impl Workbench {
         };
         let cwd = std::env::current_dir().unwrap_or_default();
         let lookup = path.clone();
+        let create = self.requested_create;
         Task::batch([
             usage,
             Task::perform(
-                backend::blocking(move || session.open_project(&lookup, &cwd).map(Box::new)),
+                backend::blocking(move || {
+                    session
+                        .open_or_create_project(&lookup, &cwd, create)
+                        .map(Box::new)
+                }),
                 move |result| Message::ProjectOpened { path, result },
             ),
         ])
@@ -227,14 +246,15 @@ impl Workbench {
         {
             self.project = Some(updated.clone());
         }
-        if self.project.is_none() && self.requested.is_none() {
+        if self.project.is_none() && self.requested.is_none() && !self.home {
             let now = OffsetDateTime::now_utc();
             let active = state
                 .workspace
                 .threads
                 .values()
                 .filter(|thread| {
-                    !thread.is_side_chat()
+                    state.workspace.projects.contains_key(&thread.project_id)
+                        && !thread.is_side_chat()
                         && !thread.is_subagent()
                         && !matches!(
                             thread.section(now, false),
@@ -276,6 +296,7 @@ impl Workbench {
             .as_ref()
             .zip(self.composer.thread_id())
             .map(|(project, thread)| (project.id.as_str(), thread));
+        self.usage.sync_providers(state.providers.as_ref());
         Task::batch([
             self.usage
                 .sync_source_scope(
@@ -309,6 +330,10 @@ impl Workbench {
         matches!(self.search, search::Search::Find { .. })
     }
 
+    pub(super) fn palette_open(&self) -> bool {
+        self.search.is_palette()
+    }
+
     pub(super) fn usage_open(&self) -> bool {
         self.usage.is_open()
     }
@@ -321,6 +346,14 @@ impl Workbench {
     ) -> Option<Message> {
         if self.usage.is_open() {
             return self.usage.shortcut(shortcut).map(Message::Usage);
+        }
+        if let Some(picker) = &self.picker {
+            return match shortcut {
+                Shortcut::Escape if !picker.is_busy() => {
+                    Some(Message::Picker(picker::Message::Cancel))
+                }
+                _ => None,
+            };
         }
         let sidebar = match shortcut {
             Shortcut::Find
@@ -338,12 +371,43 @@ impl Workbench {
             Shortcut::FilePicker => return Some(Message::Search(search::Event::Files)),
             Shortcut::Palette => return Some(Message::Search(search::Event::Palette)),
             Shortcut::Search => sidebar::Message::FocusSearch,
+            Shortcut::Sidebar => sidebar::Message::Toggle,
             Shortcut::NewThread => sidebar::Message::NewThread,
             Shortcut::OpenFolder => sidebar::Message::OpenFolder,
             Shortcut::Settings => sidebar::Message::Settings,
             Shortcut::Usage => sidebar::Message::Usage,
             Shortcut::Back => sidebar::Message::Back,
             Shortcut::Forward => sidebar::Message::Forward,
+            Shortcut::PreviousThread => self
+                .sidebar
+                .step_thread(false, &self.sidebar_view(state, settings))?,
+            Shortcut::NextThread => self
+                .sidebar
+                .step_thread(true, &self.sidebar_view(state, settings))?,
+            Shortcut::RightPanel if self.picker.is_none() && self.project.is_some() => {
+                return Some(Message::RightPanel(right_panel::Message::Toggle));
+            }
+            Shortcut::RightPanel => return None,
+            Shortcut::RightPanelExpand
+                if self.picker.is_none()
+                    && self.project.is_some()
+                    && self.right_panel.layout() != right_panel::Layout::Closed =>
+            {
+                return Some(Message::RightPanel(right_panel::Message::Expand));
+            }
+            Shortcut::RightPanelExpand => return None,
+            Shortcut::Diff if self.picker.is_none() && self.project.is_some() => {
+                if self.right_panel.diff_visible() {
+                    return Some(Message::RightPanel(right_panel::Message::Toggle));
+                }
+                return self
+                    .right_panel_availability(state)
+                    .git
+                    .then_some(Message::RightPanel(right_panel::Message::Open(
+                        Surface::Diff,
+                    )));
+            }
+            Shortcut::Diff => return None,
             Shortcut::Details if self.picker.is_none() && self.project.is_some() => {
                 return Some(Message::Details(details::Message::Toggle));
             }
@@ -450,6 +514,30 @@ impl Workbench {
                     .as_ref()
                     .and_then(|id| state.workspace.threads.get(id)),
             ),
+            Message::Home(message) => match message {
+                home::Message::OpenPicker(source) => {
+                    self.open_picker(Some(source), state, settings)
+                }
+                home::Message::SelectProject(id) => match state.workspace.projects.get(&id) {
+                    Some(project) => self.select(project.clone(), None, state),
+                    None => Task::none(),
+                },
+                home::Message::SelectThread(id) => match state
+                    .workspace
+                    .threads
+                    .get(&id)
+                    .and_then(|thread| state.workspace.projects.get(&thread.project_id))
+                {
+                    Some(project) => self.select(project.clone(), Some(id), state),
+                    None => Task::none(),
+                },
+                home::Message::ConfigureProviders => {
+                    self.composer.close_picker();
+                    settings.show_providers();
+                    Task::none()
+                }
+                home::Message::Retry => return Action::Retry,
+            },
             Message::Sidebar(sidebar::Message::Match(id, message)) => {
                 let select = self.open_thread_from_settings(id, state);
                 select.chain(Task::done(Message::Transcript(transcript::Message::Jump(
@@ -474,37 +562,26 @@ impl Workbench {
                 }
                 sidebar::Action::Usage => {
                     self.composer.close_picker();
+                    self.usage.sync_providers(state.providers.as_ref());
                     self.usage.show(state.session.as_ref()).map(Message::Usage)
                 }
                 sidebar::Action::Task(task) => task.map(Message::Sidebar),
-                sidebar::Action::History { forward } => {
-                    let location = self.history.step(forward);
-                    match location {
-                        Some(location) => match state.workspace.projects.get(&location.project) {
+                sidebar::Action::History { forward } => match self.history.step(forward) {
+                    Some(navigation::Location::Home) => self.show_home(state),
+                    Some(navigation::Location::Workspace { project, thread }) => {
+                        match state.workspace.projects.get(&project) {
                             Some(project) => {
-                                let thread = location
-                                    .thread
-                                    .filter(|id| state.workspace.threads.contains_key(id));
+                                let thread =
+                                    thread.filter(|id| state.workspace.threads.contains_key(id));
                                 self.activate(project.clone(), thread, state)
                             }
                             None => Task::none(),
-                        },
-                        None => Task::none(),
-                    }
-                }
-                sidebar::Action::OpenFolder => {
-                    self.sidebar.dismiss();
-                    self.composer.close_picker();
-                    let cwd = std::env::current_dir().unwrap_or_default();
-                    let (picker, task) = match &state.remote {
-                        Some(remote) => picker::Picker::remote(remote.clone()),
-                        None => {
-                            picker::Picker::new(self.current_path().unwrap_or(&cwd), cwd.clone())
                         }
-                    };
-                    self.picker = Some(picker);
-                    task.map(Message::Picker)
-                }
+                    }
+                    None => Task::none(),
+                },
+                sidebar::Action::Home => self.go_home(state),
+                sidebar::Action::OpenFolder => self.open_picker(None, state, settings),
                 sidebar::Action::NewThread => match self.project.clone() {
                     Some(project) => self.select(project, None, state),
                     None => Task::none(),
@@ -571,7 +648,9 @@ impl Workbench {
                 match picker.update(message, state.session.as_ref()) {
                     picker::Action::None => Task::none(),
                     picker::Action::Task(task) => task.map(Message::Picker),
-                    picker::Action::Open(path) => self.open(path, state),
+                    picker::Action::Open { path, create } => {
+                        self.open_with_create(path, create, state)
+                    }
                     picker::Action::Prepared(project) => self.select(*project, None, state),
                     picker::Action::Cancel => {
                         self.picker = None;
@@ -648,13 +727,19 @@ impl Workbench {
                 }
                 task
             }
+            Message::Dismiss if self.picker.is_some() => {
+                if self.picker.as_ref().is_some_and(|picker| !picker.is_busy()) {
+                    self.picker = None;
+                }
+                Task::none()
+            }
             Message::Dismiss if !matches!(self.search, search::Search::Closed) => {
                 self.search = search::Search::Closed;
                 Task::none()
             }
             Message::Dismiss => {
-                if !self.sidebar.dismiss() && !self.agents.dismiss() && !self.transcript.dismiss() {
-                    self.picker = None;
+                if !self.sidebar.dismiss() && !self.agents.dismiss() {
+                    self.transcript.dismiss();
                 }
                 Task::none()
             }
@@ -859,7 +944,6 @@ impl Workbench {
                 }
             }
             Message::ProjectOpened { .. } => Task::none(),
-            Message::Retry => return Action::Retry,
         };
         if (old_layout != self.right_panel.layout() || resized)
             && self.right_panel.layout() != right_panel::Layout::Expanded
@@ -872,13 +956,65 @@ impl Workbench {
         Action::Task(task)
     }
 
+    fn open_picker(
+        &mut self,
+        source: Option<picker::Source>,
+        state: &Backend,
+        settings: &Settings,
+    ) -> Task<Message> {
+        self.sidebar.dismiss();
+        self.composer.close_picker();
+        self.search = search::Search::Closed;
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let base_dir = settings.default_projects_dir.as_deref();
+        let (picker, task) = match (&state.remote, source) {
+            (Some(remote), _) => picker::Picker::remote(remote.clone()),
+            (None, Some(source)) => picker::Picker::with_source(base_dir, cwd, source),
+            (None, None) => picker::Picker::sources(base_dir, cwd),
+        };
+        self.picker = Some(picker);
+        task.map(Message::Picker)
+    }
+
+    fn go_home(&mut self, state: &Backend) -> Task<Message> {
+        self.history.visit(navigation::Location::Home);
+        self.show_home(state)
+    }
+
+    fn show_home(&mut self, state: &Backend) -> Task<Message> {
+        self.sidebar.dismiss();
+        self.composer.close_picker();
+        self.home = true;
+        self.project = None;
+        self.thread = None;
+        self.requested = None;
+        self.requested_create = false;
+        self.picker = None;
+        self.error = None;
+        self.search = search::Search::Closed;
+        self.agents.reset();
+        self.composer.select(None, None);
+        self.transcript.reset();
+        Task::batch([
+            self.details
+                .sync(None, None, state.session.as_ref())
+                .map(Message::Details),
+            self.terminal
+                .sync(None, state.session.as_ref())
+                .map(Message::Terminal),
+            self.right_panel
+                .sync(None, state.session.as_ref(), &state.workspace)
+                .map(Message::RightPanel),
+        ])
+    }
+
     fn select(
         &mut self,
         project: Project,
         thread: Option<String>,
         state: &Backend,
     ) -> Task<Message> {
-        self.history.visit(navigation::Location {
+        self.history.visit(navigation::Location::Workspace {
             project: project.id.clone(),
             thread: thread.clone(),
         });
@@ -891,6 +1027,7 @@ impl Workbench {
         thread: Option<String>,
         state: &Backend,
     ) -> Task<Message> {
+        self.home = false;
         self.sidebar.dismiss();
         let mark_read = thread
             .as_ref()
@@ -905,6 +1042,7 @@ impl Workbench {
             })
             .unwrap_or_else(Task::none);
         self.requested = None;
+        self.requested_create = false;
         self.picker = None;
         self.error = None;
         let focus = if thread.is_none() {
@@ -934,8 +1072,10 @@ impl Workbench {
     }
 
     fn record_location(&mut self) {
-        if let Some(project) = &self.project {
-            self.history.visit(navigation::Location {
+        if self.home {
+            self.history.visit(navigation::Location::Home);
+        } else if let Some(project) = &self.project {
+            self.history.visit(navigation::Location::Workspace {
                 project: project.id.clone(),
                 thread: self.thread.clone(),
             });
@@ -1296,6 +1436,7 @@ impl Workbench {
                 search::Search::Closed | search::Search::Find { .. }
             )
             && !self.usage.is_open()
+            && self.picker.is_none()
             && self.gallery.is_none()
     }
 
@@ -1361,7 +1502,7 @@ impl Workbench {
             == right_panel::Layout::Expanded
         {
             (
-                self.right_header(maximized, surfaces),
+                self.right_header(maximized, surfaces, cs),
                 self.with_bottom_terminal(
                     self.right_surface(state, surfaces, preferences, cs),
                     appearance,
@@ -1378,14 +1519,11 @@ impl Workbench {
                 (&sidebar_view, sidebar_width),
                 thread,
                 show_details,
-                appearance,
                 cs,
                 maximized,
                 conversation_width,
             );
-            let body = if let Some(picker) = &self.picker {
-                picker.view(cs).map(Message::Picker)
-            } else if project.is_some() {
+            let body = if project.is_some() {
                 self.conversation(
                     state,
                     settings,
@@ -1396,13 +1534,13 @@ impl Workbench {
                     Viewport::new(conversation_width, viewport.height),
                 )
             } else {
-                self.empty(state, cs)
+                self.home_view(state, settings, cs)
             };
             let left = row![sidebar, body].width(Fill).height(Fill);
             if layout == right_panel::Layout::Split {
                 let header = row![
                     container(header).width(workspace_width),
-                    self.right_header(maximized, surfaces),
+                    self.right_header(maximized, surfaces, cs),
                 ]
                 .width(Fill);
                 let body = resizable(left, self.right_surface(state, surfaces, preferences, cs))
@@ -1416,13 +1554,7 @@ impl Workbench {
                 (header, left.into())
             }
         };
-        let content = column![
-            header,
-            column![].push(self.search.find_bar(thread, cs)),
-            body
-        ]
-        .width(Fill)
-        .height(Fill);
+        let content = column![header, body].width(Fill).height(Fill);
         let mut layers = Stack::new().push(content);
         if !maximized {
             layers = layers.push(titlebar::resize_border().map(Message::Titlebar));
@@ -1438,6 +1570,11 @@ impl Workbench {
             viewport,
             cs,
         );
+        let base = if let Some(picker) = &self.picker {
+            picker.overlay(base, viewport, cs)
+        } else {
+            base
+        };
         let base = settings.overlay(base, viewport, state, cs);
         let markdown = self
             .gallery
@@ -1467,19 +1604,22 @@ impl Workbench {
         (sidebar_view, sidebar_width): (&sidebar::View<'_>, f32),
         thread: Option<&'a Thread>,
         show_details: Option<bool>,
-        appearance: Appearance,
         cs: Colors,
         maximized: bool,
         width: f32,
     ) -> Element<'a, Message> {
+        let at_home = self.project.is_none() && self.requested.is_none();
         let brand = self
             .sidebar
-            .header(self.history.can_go_back(), self.history.can_go_forward())
+            .header(
+                self.history.can_go_back(),
+                self.history.can_go_forward(),
+                at_home,
+                cs,
+            )
             .map(Message::Sidebar);
-        let brand = titlebar::drag_region(
-            titlebar::brand(brand, sidebar_width, appearance),
-            Message::Titlebar,
-        );
+        let brand =
+            titlebar::drag_region(titlebar::brand(brand, sidebar_width, cs), Message::Titlebar);
 
         let project = self.project.as_ref();
         let folder = self
@@ -1591,16 +1731,24 @@ impl Workbench {
                 .push(self.terminal_toggle())
                 .push(self.right_panel_toggle());
         }
-        row![
-            brand,
+        let main_bar = row![
             trail,
-            panels.padding([0, 10]),
-            window_controls.then(|| titlebar::window_buttons(maximized).map(Message::Titlebar)),
+            panels.padding([0, 8]),
+            window_controls.then(|| titlebar::divider(cs)),
+            window_controls.then(|| titlebar::window_buttons(maximized, cs).map(Message::Titlebar)),
         ]
         .align_y(Center)
-        .height(titlebar::HEIGHT)
         .width(Fill)
-        .into()
+        .height(Fill);
+        let main = container(column![main_bar, separator()].width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style::default().background(cs.background));
+        row![brand, main]
+            .align_y(Center)
+            .height(titlebar::HEIGHT)
+            .width(Fill)
+            .into()
     }
 
     fn terminal_available(&self) -> bool {
@@ -1668,6 +1816,7 @@ impl Workbench {
         &self,
         maximized: bool,
         available: right_panel::Availability,
+        cs: Colors,
     ) -> Element<'static, Message> {
         let wt = i18n::workbench();
         let expanded = self.right_panel.layout() == right_panel::Layout::Expanded;
@@ -1688,19 +1837,24 @@ impl Workbench {
         ]
         .align_y(Center)
         .spacing(4)
-        .padding([0, 10]);
+        .padding([0, 8]);
         let filler =
             titlebar::drag_region(Space::new().width(Fill).height(Fill), Message::Titlebar);
-        row![
+        let bar = row![
             container(right_panel::add_button(available).map(Message::RightPanel)).padding([0, 4]),
             filler,
             panels,
-            titlebar::window_buttons(maximized).map(Message::Titlebar),
+            titlebar::divider(cs),
+            titlebar::window_buttons(maximized, cs).map(Message::Titlebar),
         ]
         .align_y(Center)
-        .height(titlebar::HEIGHT)
-        .width(Fill)
-        .into()
+        .height(Fill)
+        .width(Fill);
+        container(column![bar, separator()].width(Fill).height(Fill))
+            .height(titlebar::HEIGHT)
+            .width(Fill)
+            .style(move |_| container::Style::default().background(cs.background))
+            .into()
     }
 
     fn right_surface<'a>(
@@ -1837,6 +1991,10 @@ impl Workbench {
                             providers: state.providers.as_ref(),
                             thread: displayed,
                             pending,
+                            cached_skills: self.composer.cached_skills(
+                                displayed.map(|thread| thread.model.instance_id.as_str()),
+                                conversation_directory(self.project.as_ref(), displayed),
+                            ),
                         },
                         state.session.as_ref(),
                         cs,
@@ -1934,6 +2092,18 @@ impl Workbench {
                     .align_right(Fill),
             );
         }
+        if let Some(find) = self.search.find_bar(thread, cs) {
+            let right_inset = if show_details {
+                trailing
+            } else {
+                CONTENT_GUTTER + titlebar::RESIZE_BORDER
+            };
+            conversation = conversation.push(
+                container(find)
+                    .padding(Padding::ZERO.top(10.0).right(right_inset))
+                    .align_right(Fill),
+            );
+        }
         self.with_bottom_terminal(conversation.into(), appearance, cs)
     }
 
@@ -2011,30 +2181,25 @@ impl Workbench {
             .into()
     }
 
-    fn empty<'a>(&'a self, state: &'a Backend, cs: Colors) -> Element<'a, Message> {
-        let wt = i18n::workbench();
-        let mut info = empty(wt.open_workspace).icon(lucide::BOX);
-        if let Some(error) = self.error.as_deref().or(state.error.as_deref()) {
-            info = info.extra(
-                style::ui_text(error)
-                    .size(style::text_size())
-                    .color(cs.danger),
-            );
-            if state.error.is_some() {
-                info = info.content(
-                    style::control(i18n::common().retry, ButtonStyle::Primary)
-                        .on_press(Message::Retry),
-                );
-            }
-        } else if self.requested.is_some() {
-            info = info.description(wt.opening_workspace);
-        } else {
-            info = info.content(
-                style::control(wt.add_project, ButtonStyle::Primary)
-                    .on_press(Message::Sidebar(sidebar::Message::OpenFolder)),
-            );
-        }
-        container(info).center(Fill).into()
+    fn home_view<'a>(
+        &'a self,
+        state: &'a Backend,
+        settings: &'a Settings,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        home::view(home::Props {
+            workspace: &state.workspace,
+            providers: state.providers.as_ref(),
+            keybindings: &settings.keybindings,
+            project_order: settings.preferences.project_order,
+            connecting: state.is_connecting(),
+            requested: self.requested.as_deref(),
+            error: self.error.as_deref().or(state.error.as_deref()),
+            can_retry: state.error.is_some(),
+            remote: state.remote.is_some(),
+            cs,
+        })
+        .map(Message::Home)
     }
 }
 

@@ -14,7 +14,6 @@ pub(in crate::app) struct Text {
     pub(in crate::app) edit: &'static str,
     pub(in crate::app) add: &'static str,
     pub(in crate::app) open: &'static str,
-    pub(in crate::app) browse: &'static str,
     pub(in crate::app) clear: &'static str,
     pub(in crate::app) done: &'static str,
     pub(in crate::app) enabled: &'static str,
@@ -25,7 +24,6 @@ pub(in crate::app) struct Text {
     pub(in crate::app) settings: &'static str,
     pub(in crate::app) search: &'static str,
     pub(in crate::app) clear_search: &'static str,
-    pub(in crate::app) show: &'static str,
     pub(in crate::app) hide: &'static str,
     #[cfg(windows)]
     pub(in crate::app) off: &'static str,
@@ -46,7 +44,6 @@ const EN: Text = Text {
     edit: "Edit",
     add: "Add",
     open: "Open",
-    browse: "Browse",
     clear: "Clear",
     done: "Done",
     enabled: "Enabled",
@@ -57,7 +54,6 @@ const EN: Text = Text {
     settings: "Settings",
     search: "Search",
     clear_search: "Clear search",
-    show: "Show",
     hide: "Hide",
     #[cfg(windows)]
     off: "Off",
@@ -78,7 +74,6 @@ const ZH_CN: Text = Text {
     edit: "编辑",
     add: "添加",
     open: "打开",
-    browse: "浏览",
     clear: "清除",
     done: "完成",
     enabled: "已启用",
@@ -89,7 +84,6 @@ const ZH_CN: Text = Text {
     settings: "设置",
     search: "搜索",
     clear_search: "清除搜索",
-    show: "显示",
     hide: "隐藏",
     #[cfg(windows)]
     off: "关闭",

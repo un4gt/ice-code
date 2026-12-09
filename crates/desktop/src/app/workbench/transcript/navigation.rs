@@ -41,7 +41,9 @@ pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
             })
             .style(|_, _| widget::button::Style::default())
             .on_press(Message::Jump(run.message_id.clone()));
-        let summary = if run.prompt.trim().is_empty() {
+        let summary = if run.is_system_delivery() {
+            i18n::transcript().delegated_task_completed.to_owned()
+        } else if run.prompt.trim().is_empty() {
             run.attachments
                 .iter()
                 .map(|attachment| attachment.name.as_str())

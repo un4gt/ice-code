@@ -1,9 +1,9 @@
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
 };
 
-use ice::orchestration::{Project, Thread, ThreadSection, Workspace};
+use ice::orchestration::{Project, SubagentStatus, Thread, ThreadSection, Workspace};
 use ice_ui::{
     dropdown_menu,
     menu::{item, menu},
@@ -131,12 +131,12 @@ impl Sidebar {
                     && (hit.is_some() || matches(&thread.title) || project_matches(project))
             };
             if found {
+                let working = working_started(view.workspace, thread, now);
                 let section = thread.section(now, view.auto_settle);
                 let section = match section {
                     ThreadSection::Pinned => Section::Pinned,
-                    ThreadSection::Active
-                        if view.working_section
-                            && thread.runs.last().is_some_and(|run| run.status.is_active()) =>
+                    ThreadSection::Active | ThreadSection::Settled
+                        if view.working_section && working.is_some() =>
                     {
                         Section::Working
                     }
@@ -222,11 +222,7 @@ impl Sidebar {
             };
             if section == Section::Working {
                 entries.sort_by_cached_key(|entry| {
-                    Reverse(
-                        entry.thread.runs.last().and_then(|run| {
-                            OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok()
-                        }),
-                    )
+                    Reverse(working_started(view.workspace, entry.thread, now))
                 });
                 if !expanded {
                     rows.push(Row::WorkingSummary(
@@ -307,6 +303,35 @@ impl Sidebar {
             .iter()
             .filter_map(Row::target)
             .nth(usize::from(index))
+    }
+
+    pub(in crate::app::workbench) fn step_thread(
+        &self,
+        forward: bool,
+        view: &View<'_>,
+    ) -> Option<Message> {
+        let rows = self.rows(view, OffsetDateTime::now_utc());
+        let threads = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Thread(entry) => Some(entry.thread.id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if threads.is_empty() {
+            return None;
+        }
+        let target = match view
+            .thread
+            .and_then(|current| threads.iter().position(|id| *id == current))
+        {
+            Some(index) if threads.len() == 1 => threads[index],
+            Some(index) if forward => threads[(index + 1) % threads.len()],
+            Some(index) => threads[(index + threads.len() - 1) % threads.len()],
+            None if forward => threads[0],
+            None => threads[threads.len() - 1],
+        };
+        Some(Message::Thread(target.to_owned()))
     }
 
     pub(super) fn list<'a>(
@@ -502,7 +527,7 @@ pub(in crate::app::workbench) fn recent_project<'a>(
         .next()
 }
 
-fn ordered_projects<'a>(
+pub(in crate::app::workbench) fn ordered_projects<'a>(
     workspace: &'a Workspace,
     order: ProjectOrder,
     now: OffsetDateTime,
@@ -606,4 +631,71 @@ fn heading<'a>(
             })
             .into()
     }
+}
+
+pub(super) fn working_started(
+    workspace: &Workspace,
+    thread: &Thread,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    if let Some(run) = thread.runs.last().filter(|run| run.status.is_active()) {
+        return Some(
+            run.started_at
+                .as_deref()
+                .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
+                .or_else(|| OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok())
+                .unwrap_or(now),
+        );
+    }
+    let mut visited = HashSet::from([thread.id.as_str()]);
+    if let Some(child_started) = active_delegated_started(workspace, &thread.id, now, &mut visited)
+    {
+        return Some(child_started);
+    }
+    if thread.subagents.iter().any(|agent| {
+        matches!(
+            agent.status,
+            SubagentStatus::Running | SubagentStatus::Pending
+        )
+    }) {
+        return Some(thread.activity_at(now));
+    }
+    None
+}
+
+fn active_delegated_started<'a>(
+    workspace: &'a Workspace,
+    parent_id: &str,
+    now: OffsetDateTime,
+    visited: &mut HashSet<&'a str>,
+) -> Option<OffsetDateTime> {
+    let mut earliest: Option<OffsetDateTime> = None;
+    for task in workspace
+        .delegated_tasks
+        .values()
+        .filter(|task| task.parent_thread == parent_id && !task.cancelled && !task.delivered)
+    {
+        if !visited.insert(task.child_thread.as_str()) {
+            continue;
+        }
+        let Some(child) = workspace.threads.get(&task.child_thread) else {
+            continue;
+        };
+        let started = child
+            .local_runs()
+            .last()
+            .filter(|run| run.status.is_active())
+            .map(|run| {
+                run.started_at
+                    .as_deref()
+                    .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
+                    .or_else(|| OffsetDateTime::parse(&run.requested_at, &Rfc3339).ok())
+                    .unwrap_or(now)
+            })
+            .or_else(|| active_delegated_started(workspace, &child.id, now, visited));
+        if let Some(started) = started {
+            earliest = Some(earliest.map_or(started, |current| current.min(started)));
+        }
+    }
+    earliest
 }

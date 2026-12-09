@@ -100,7 +100,9 @@ impl Composer {
         .spacing(5);
         if let Some(thread) = thread {
             for (index, queued) in thread.queued.iter().enumerate() {
-                let prompt = if queued.run.prompt.is_empty() {
+                let prompt = if queued.run.is_system_delivery() {
+                    i18n::transcript().delegated_task_completed
+                } else if queued.run.prompt.is_empty() {
                     ct.attachment
                 } else {
                     &queued.run.prompt
@@ -351,7 +353,7 @@ fn editor<'a>(
             if matches!(
                 binding,
                 Some(text_editor::Binding::Cut | text_editor::Binding::Copy)
-            ) && draft.text.selected_file_source().is_some()
+            ) && draft.text.selected_source().is_some()
             {
                 return Some(text_editor::Binding::Custom(Message::CopyFileSelection {
                     cut: matches!(binding, Some(text_editor::Binding::Cut)),

@@ -45,7 +45,11 @@ pub(super) struct Cards<'a> {
 }
 
 impl Cards<'_> {
-    pub(super) fn pending<'a>(&self, pending: &'a super::PendingMessage) -> Element<'a, Message> {
+    pub(super) fn pending<'a>(
+        &self,
+        pending: &'a super::PendingMessage,
+        formatted: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
         let size = self.preferences.typography.chat_size();
         let mut content = column![].spacing(size * 0.8).width(Fill);
         for file in &pending.files {
@@ -65,7 +69,7 @@ impl Cards<'_> {
                 attachments: &[],
                 show_steer_marker: false,
             },
-            None,
+            formatted,
             None,
         );
         content

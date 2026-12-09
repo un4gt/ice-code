@@ -22,6 +22,7 @@ pub(in crate::app) enum Message {
     Confirm(String, Option<Operation>),
     Input(String, Response),
     Open(String),
+    CopyUrl(String),
     Finished(String, Uuid, Result<Option<SignIn>, String>),
 }
 
@@ -29,8 +30,10 @@ pub(in crate::app) enum Message {
 pub(super) struct Editor(BTreeMap<String, State>);
 #[derive(Default)]
 struct State {
-    pending: Option<Uuid>,
+    pending: Option<(Uuid, Operation)>,
+    pending_quota: Option<Uuid>,
     flow: Option<SignIn>,
+    copied: bool,
     response: Response,
     confirmation: Option<Operation>,
 }
@@ -62,7 +65,76 @@ impl Request {
     }
 }
 
+fn validated_sign_in_url(raw: &str) -> io::Result<url::Url> {
+    let url = url::Url::parse(raw).map_err(|_| io::Error::other("Invalid Google sign-in URL"))?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("accounts.google.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(io::Error::other("Invalid Google sign-in URL"));
+    }
+    Ok(url)
+}
+
 impl Editor {
+    pub(super) fn dismiss(&mut self) -> bool {
+        let mut dismissed = false;
+        for state in self.0.values_mut() {
+            if state.confirmation.take().is_some() {
+                dismissed = true;
+            }
+        }
+        dismissed
+    }
+
+    pub(super) fn has_confirmation(&self) -> bool {
+        self.0.values().any(|state| state.confirmation.is_some())
+    }
+
+    pub(super) fn confirmation_dialog<'a>(
+        &self,
+        base: Element<'a, SettingsMessage>,
+    ) -> Element<'a, SettingsMessage> {
+        let Some((id, state, operation)) = self
+            .0
+            .iter()
+            .find_map(|(id, state)| state.confirmation.as_ref().map(|op| (id, state, op)))
+        else {
+            return base;
+        };
+        let t = i18n::providers();
+        let common = i18n::common();
+        let title = match operation {
+            Operation::RemoveRuntime => t.uninstall,
+            Operation::Logout => t.sign_out,
+            _ if id == "antigravity" => t.reset_instance,
+            _ => t.remove_instance,
+        };
+        let description = match operation {
+            Operation::RemoveRuntime => t.confirm_uninstall_runtime,
+            Operation::Logout => t.confirm_sign_out_instance,
+            _ => t.confirm_remove_instance,
+        };
+        let cancel = event(Message::Confirm(id.clone(), None));
+        let busy = state.pending.is_some();
+        dialog(base, true)
+            .title(title)
+            .description(description)
+            .on_close(cancel.clone())
+            .footer(
+                row![
+                    style::control(common.cancel, ButtonStyle::Outline).on_press(cancel),
+                    style::control(t.confirm_action, ButtonStyle::Destructive).on_press_maybe(
+                        (!busy).then(|| event(Message::Run(id.clone(), operation.clone())))
+                    ),
+                ]
+                .spacing(8),
+            )
+            .into()
+    }
+
     pub(super) fn update(
         &mut self,
         event: Message,
@@ -73,21 +145,24 @@ impl Editor {
             Message::Input(id, value) => self.0.entry(id).or_default().response = value,
             Message::Open(id) => {
                 if let Some(flow) = self.0.get(&id).and_then(|s| s.flow.as_ref()) {
-                    let url = url::Url::parse(&flow.url)
-                        .map_err(|_| io::Error::other("Invalid Google sign-in URL"))?;
-                    if url.scheme() != "https"
-                        || url.host_str() != Some("accounts.google.com")
-                        || url.port().is_some()
-                        || !url.username().is_empty()
-                        || url.password().is_some()
-                    {
-                        return Err(io::Error::other("Invalid Google sign-in URL"));
-                    }
+                    let url = validated_sign_in_url(&flow.url)?;
                     open::that_detached(url.as_str())?;
                 }
             }
+            Message::CopyUrl(id) => {
+                if let Some(state) = self.0.get_mut(&id)
+                    && let Some(flow) = state.flow.as_ref()
+                {
+                    let url = validated_sign_in_url(&flow.url)?;
+                    state.copied = true;
+                    return Ok(Action::Task(iced::clipboard::write(url.to_string())));
+                }
+            }
             Message::Confirm(id, confirmation) => {
-                self.0.entry(id).or_default().confirmation = confirmation
+                if confirmation.is_some() {
+                    self.dismiss();
+                }
+                self.0.entry(id).or_default().confirmation = confirmation;
             }
             Message::Run(id, operation) => {
                 let remote = if remote_selected {
@@ -100,12 +175,26 @@ impl Editor {
                     None
                 };
                 let state = self.0.entry(id.clone()).or_default();
+                if matches!(operation, Operation::RefreshQuota) {
+                    if state.pending_quota.is_some() || state.pending.is_some() {
+                        return Ok(Action::None);
+                    }
+                    let ticket = Uuid::new_v4();
+                    state.pending_quota = Some(ticket);
+                    return Ok(Action::Antigravity(Request {
+                        id,
+                        ticket,
+                        remote,
+                        operation,
+                    }));
+                }
                 if state.pending.is_some() && !matches!(operation, Operation::CancelInstall) {
                     return Ok(Action::None);
                 }
                 let ticket = Uuid::new_v4();
-                state.pending = Some(ticket);
+                state.pending = Some((ticket, operation.clone()));
                 state.confirmation = None;
+                state.copied = false;
                 state.response = Response::default();
                 return Ok(Action::Antigravity(Request {
                     id,
@@ -115,11 +204,20 @@ impl Editor {
                 }));
             }
             Message::Finished(id, ticket, result) => {
-                let Some(state) = self.0.get_mut(&id).filter(|s| s.pending == Some(ticket)) else {
+                let Some(state) = self.0.get_mut(&id) else {
                     return Ok(Action::None);
                 };
+                if state.pending_quota == Some(ticket) {
+                    state.pending_quota = None;
+                    let _ = result.map_err(io::Error::other)?;
+                    return Ok(Action::None);
+                }
+                if !state.pending.as_ref().is_some_and(|(id, _)| *id == ticket) {
+                    return Ok(Action::None);
+                }
                 state.pending = None;
                 state.flow = None;
+                state.copied = false;
                 state.flow = result.map_err(io::Error::other)?;
             }
         }
@@ -221,12 +319,35 @@ pub(super) fn view(
         ));
     } else if let Some(flow) = state.and_then(|s| s.flow.as_ref()) {
         let value = state.map_or("", |s| s.response.0.as_str());
+        let copied = state.is_some_and(|s| s.copied);
         let instance = id.clone();
+        let copy_icon = if copied { lucide::CHECK } else { lucide::COPY };
+        let copy_label = if copied {
+            t.sign_in_link_copied
+        } else {
+            t.copy_sign_in_link
+        };
+        let open_btn = style::control(t.open_google_sign_in, ButtonStyle::Outline)
+            .on_press_maybe(active.then(|| event(Message::Open(id.clone()))));
+        let copy_btn = style::control_with(
+            row![
+                copy_icon.sized(13),
+                style::ui_text(copy_label).size(style::text_size()),
+            ]
+            .spacing(5)
+            .align_y(Center),
+            if copied {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Outline
+            },
+        )
+        .on_press_maybe(active.then(|| event(Message::CopyUrl(id.clone()))));
         content = content
             .push(detail_row(
                 t.google_sign_in,
                 None,
-                Some(button(t.open_google_sign_in, Message::Open(id.clone())).into()),
+                Some(row![open_btn, copy_btn].spacing(6).align_y(Center).into()),
                 cs,
             ))
             .push(detail_row(
@@ -241,27 +362,29 @@ pub(super) fn view(
                 cs,
             ))
             .push(
-                row![
-                    button(
-                        t.cancel_sign_in,
-                        Message::Run(
-                            id.clone(),
-                            Operation::Cancel {
-                                flow: flow.flow.clone()
-                            }
+                container(
+                    row![
+                        style::control(t.cancel_sign_in, ButtonStyle::Outline).on_press_maybe(
+                            active.then(|| event(Message::Run(
+                                id.clone(),
+                                Operation::Cancel {
+                                    flow: flow.flow.clone()
+                                }
+                            )))
+                        ),
+                        style::control(t.complete_sign_in, ButtonStyle::Primary).on_press_maybe(
+                            (active && !value.trim().is_empty()).then(|| event(Message::Run(
+                                id.clone(),
+                                Operation::Complete {
+                                    flow: flow.flow.clone(),
+                                    response: value.to_owned()
+                                }
+                            )))
                         )
-                    ),
-                    style::control(t.complete_sign_in, ButtonStyle::Primary).on_press_maybe(
-                        (active && !value.trim().is_empty()).then(|| event(Message::Run(
-                            id.clone(),
-                            Operation::Complete {
-                                flow: flow.flow.clone(),
-                                response: value.to_owned()
-                            }
-                        )))
-                    )
-                ]
-                .spacing(6),
+                    ]
+                    .spacing(6),
+                )
+                .padding([6, 16]),
             );
     } else if catalog.installed {
         let signed_in = catalog.runtime.auth == AuthStatus::Authenticated;
@@ -289,14 +412,15 @@ pub(super) fn view(
             cs,
         ));
     }
+    let quota_active = active && state.is_none_or(|s| s.pending_quota.is_none());
     let quota_refresh = ice_ui::tooltip::tooltip(
         style::icon_control(
             lucide::REFRESH_CW,
             ButtonStyle::Quiet,
-            active.then(|| event(Message::Run(id.clone(), Operation::Refresh))),
+            quota_active.then(|| event(Message::Run(id.clone(), Operation::RefreshQuota))),
         )
         .size(Size::IconXs),
-        t.refresh_instance,
+        t.refresh_quota,
     )
     .into();
     if let Some(quota_view) = quota::view(
@@ -351,55 +475,107 @@ pub(super) fn view(
     } else {
         t.remove_instance
     };
+    let refreshing = state.is_some_and(|s| {
+        matches!(
+            s.pending.as_ref().map(|(_, op)| op),
+            Some(Operation::Refresh)
+        )
+    });
     content = content.push(detail_row(
         t.instance_title,
         None,
         Some(
             row![
-                button(
-                    t.refresh_instance,
-                    Message::Run(id.clone(), Operation::Refresh)
-                ),
-                button(
-                    reset,
-                    Message::Confirm(id.clone(), Some(Operation::RemoveInstance)),
+                style::control(
+                    if refreshing {
+                        t.refreshing_instance
+                    } else {
+                        t.refresh_instance
+                    },
+                    ButtonStyle::Outline
                 )
+                .on_press_maybe(
+                    active.then(|| event(Message::Run(id.clone(), Operation::Refresh)))
+                ),
+                style::control(reset, ButtonStyle::Outline).on_press_maybe(active.then(|| {
+                    event(Message::Confirm(
+                        id.clone(),
+                        Some(Operation::RemoveInstance),
+                    ))
+                }))
             ]
             .spacing(6)
             .into(),
         ),
         cs,
     ));
-    if let Some(operation) = state.and_then(|s| s.confirmation.as_ref()) {
-        let label = match operation {
-            Operation::RemoveRuntime => t.confirm_uninstall_runtime,
-            Operation::Logout => t.confirm_sign_out_instance,
-            _ => t.confirm_remove_instance,
-        };
-        content = content.push(detail_row(
-            t.confirm_title,
-            Some(label.into()),
-            Some(
-                row![
-                    button(common.cancel, Message::Confirm(id.clone(), None)),
-                    button(
-                        t.confirm_action,
-                        Message::Run(id.clone(), operation.clone())
-                    )
-                ]
-                .spacing(6)
-                .into(),
-            ),
-            cs,
-        ));
-    }
-    if state.is_some_and(|s| s.pending.is_some()) {
-        content = content.push(detail_row(
-            t.operation_title,
-            Some(t.in_progress.into()),
-            None,
-            cs,
-        ));
-    }
     content.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_sign_in_url_validates_host_and_marks_copied() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut editor = Editor::default();
+        let ticket = Uuid::new_v4();
+        editor.0.insert(
+            "agy-1".into(),
+            State {
+                pending: Some((ticket, Operation::Login)),
+                ..Default::default()
+            },
+        );
+        let _ = editor.update(
+            Message::Finished(
+                "agy-1".into(),
+                ticket,
+                Ok(Some(SignIn {
+                    flow: "f1".into(),
+                    url: "https://accounts.google.com/o/oauth2/v2/auth?state=abc".into(),
+                })),
+            ),
+            false,
+            None,
+        )?;
+
+        let action = editor.update(Message::CopyUrl("agy-1".into()), false, None)?;
+        assert!(matches!(action, Action::Task(_)));
+        assert!(editor.0.get("agy-1").is_some_and(|s| s.copied));
+
+        editor.0.insert(
+            "bad".into(),
+            State {
+                flow: Some(SignIn {
+                    flow: "f2".into(),
+                    url: "https://evil.example.com/auth".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(
+            editor
+                .update(Message::CopyUrl("bad".into()), false, None)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remove_instance_confirmation_tracks_modal_and_dismisses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut editor = Editor::default();
+        assert!(!editor.has_confirmation());
+        let _ = editor.update(
+            Message::Confirm("agy-1".into(), Some(Operation::RemoveInstance)),
+            false,
+            None,
+        )?;
+        assert!(editor.has_confirmation());
+        assert!(editor.dismiss());
+        assert!(!editor.has_confirmation());
+        Ok(())
+    }
 }

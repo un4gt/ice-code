@@ -21,7 +21,7 @@ use shadcn_iced::{
     icon::lucide,
     kbd::kbd,
     primitive::{
-        Labelled, Layer, Pressable,
+        Layer, Pressable,
         layer::{Animation, auto_focus},
     },
     switch::switch,
@@ -440,6 +440,9 @@ pub(super) enum Message {
         request: Uuid,
         result: Result<String, String>,
     },
+    ChooseDefaultProjectsDir,
+    DefaultProjectsDirChosen(Result<Option<PathBuf>, String>),
+    ResetDefaultProjectsDir,
     Close,
     Dismiss,
 }
@@ -525,6 +528,7 @@ pub(super) struct Settings {
     system_locale: Locale,
     pub favorite_models: Vec<ModelSelection>,
     pub title_model: Option<String>,
+    pub default_projects_dir: Option<String>,
     pub keybindings: keybindings::Keybindings,
     state: SavedState,
     page: Page,
@@ -571,6 +575,8 @@ struct DeviceSettings {
     favorite_models: Vec<ModelSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_projects_dir: Option<String>,
     keybindings: keybindings::Keybindings,
 }
 
@@ -628,6 +634,11 @@ impl Settings {
         if self.project.is_some() {
             self.page = Page::Projects;
         }
+    }
+
+    pub(super) fn show_providers(&mut self) {
+        self.show(None);
+        self.page = Page::Providers;
     }
 
     fn select_project(&mut self, project: Option<&Project>) {
@@ -747,6 +758,7 @@ impl Settings {
             system_locale,
             favorite_models: saved.favorite_models,
             title_model: saved.title_model,
+            default_projects_dir: saved.default_projects_dir,
             keybindings: saved.keybindings,
             state: state.unwrap_or(legacy.state),
             page: Page::General,
@@ -1011,6 +1023,38 @@ impl Settings {
                 self.set_error(error);
                 Action::None
             }
+            Message::ChooseDefaultProjectsDir => {
+                let title = i18n::settings().default_projects_dir_title;
+                let initial = self
+                    .default_projects_dir
+                    .as_deref()
+                    .and_then(|value| ice::runtime::resolve_path(Path::new(value)).ok())
+                    .filter(|path| path.is_dir());
+                Action::Task(Task::perform(
+                    super::backend::blocking(move || {
+                        let mut dialog = rfd::FileDialog::new().set_title(title);
+                        if let Some(dir) = initial {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        Ok(dialog.pick_folder())
+                    }),
+                    Message::DefaultProjectsDirChosen,
+                ))
+            }
+            Message::DefaultProjectsDirChosen(Ok(Some(path))) => {
+                let next = path.to_string_lossy().into_owned();
+                self.change(move |device| {
+                    device.default_projects_dir = Some(next);
+                })
+            }
+            Message::DefaultProjectsDirChosen(Ok(None)) => Action::None,
+            Message::DefaultProjectsDirChosen(Err(error)) => {
+                self.set_error(error);
+                Action::None
+            }
+            Message::ResetDefaultProjectsDir => self.change(|device| {
+                device.default_projects_dir = None;
+            }),
             Message::Scheduled(message) => match self.scheduled.update(message) {
                 Ok(action) => action,
                 Err(error) => {
@@ -1175,6 +1219,7 @@ impl Settings {
                 device.preferences = Preferences::DEFAULTS;
                 device.title_model = None;
                 device.keybindings.0.clear();
+                device.default_projects_dir = None;
             }),
         }
     }
@@ -1193,6 +1238,7 @@ impl Settings {
             favorite_models: self.favorite_models.clone(),
             title_model: self.title_model.clone(),
             keybindings: self.keybindings.clone(),
+            default_projects_dir: self.default_projects_dir.clone(),
         };
         let (device, ()) = self.config.update_section("desktop", initial, |device| {
             edit(device);
@@ -1202,6 +1248,7 @@ impl Settings {
         self.favorite_models = device.favorite_models;
         self.title_model = device.title_model;
         self.keybindings = device.keybindings;
+        self.default_projects_dir = device.default_projects_dir;
         i18n::set_active_locale(self.locale());
         self.preferences.typography.apply_ui();
         Ok(())
@@ -1231,7 +1278,7 @@ impl Settings {
         backend: &'a Backend,
         cs: Colors,
     ) -> Element<'a, workbench::Message> {
-        // Match Usage modal and T3Code (80rem × 60rem at standard 16px rem = 1280×960 logical px).
+        // Match Usage modal proportions (80rem × 60rem at standard 16px rem = 1280×960 logical px).
         const MAX_WIDTH: f32 = 1280.0;
         const MAX_HEIGHT: f32 = 960.0;
         let inset = if viewport.width.min(viewport.height) >= 820.0 {
@@ -1305,7 +1352,7 @@ impl Settings {
         } else {
             rem(1.25)
         };
-        // Match T3Code's readable Settings column (max-w-4xl = 56rem at 16px = 896 logical px).
+        // Readable Settings column width (56rem at 16px = 896 logical px).
         const CONTENT_MAX_WIDTH: f32 = 896.0;
         let content_width =
             (content_area.min(CONTENT_MAX_WIDTH) - 2.0 * horizontal_padding).max(1.0);
@@ -1681,7 +1728,9 @@ impl Settings {
             }
             Page::Languages => body = body.push(self.languages.view(cs)),
             Page::Projects => {
-                body = body.push(panels::projects(backend, cs));
+                body = body
+                    .push(panels::default_projects_dir(self))
+                    .push(panels::projects(backend, cs));
                 if let Some(project) = &self.project {
                     let save = project.can_save().then_some(Message::SaveProjectName);
                     let name = input(t.project_name_placeholder, &project.name).width(Fill);
@@ -1784,7 +1833,7 @@ impl Settings {
         match self.page {
             Page::ScheduledTasks => self.scheduled.overlay(view, backend, cs, size.height),
             Page::Appearance => self.theme_editor.overlay(view, cs, size.height),
-            Page::Providers => self.provider_editor.add_dialog(view),
+            Page::Providers => self.provider_editor.overlay(view),
             Page::Access => self.sharing.overlay(view, backend, cs, size.height),
             _ => view,
         }
@@ -1824,6 +1873,31 @@ fn group_keyed<'a>(
         .into()
 }
 
+pub(super) fn group_with_icon<'a>(
+    key: &str,
+    icon: impl Into<Element<'a, Message>>,
+    title: &'a str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let heading = container(
+        row![
+            icon.into(),
+            ui_text(title)
+                .size(scaled(rem(1.0)))
+                .font(ui_font_semibold()),
+        ]
+        .spacing(rem(0.5))
+        .align_y(Center),
+    )
+    .padding([0.0, rem(1.0)])
+    .height(rem(1.75).max(scaled(rem(1.75))))
+    .align_y(Center);
+    container(column![heading, card(content)].spacing(rem(0.625)))
+        .id(navigation::row_id(key))
+        .width(Fill)
+        .into()
+}
+
 pub(super) fn separator<'a, M: 'a>() -> Element<'a, M> {
     container(Space::new().width(Fill).height(1))
         .style(|theme: &iced::Theme| {
@@ -1850,7 +1924,9 @@ pub(super) fn vertical_separator<'a, M: 'a>() -> Element<'a, M> {
         .into()
 }
 
-fn card<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Container<'a, Message> {
+pub(super) fn card<'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> iced::widget::Container<'a, Message> {
     container(content)
         .width(Fill)
         .padding(1)
@@ -1955,11 +2031,11 @@ fn setting_with_description<'a>(
     ]
     .width(Fill)
     .spacing(rem(0.25));
-    container(Labelled::new(
+    container(
         row![label, control.into()]
             .spacing(rem(1.0))
             .align_y(Center),
-    ))
+    )
     .id(navigation::row_id(key))
     .padding([rem(0.75), rem(1.0)])
     .width(Fill)

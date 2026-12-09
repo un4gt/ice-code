@@ -8,7 +8,10 @@ use ice::provider::DispatchMode;
 use ice_code_server::local::{
     MAX_ATTACHMENTS, MessageTarget, OutgoingMessage, ProviderCatalogs, Session,
 };
-use iced::{Task, widget::text_editor};
+use iced::{
+    Task,
+    widget::{markdown, text_editor},
+};
 use uuid::Uuid;
 
 use crate::app::{backend, i18n, settings::FollowUpBehavior, windows::Shortcut};
@@ -25,6 +28,7 @@ mod send_tests;
 mod skill_text;
 mod suggestions;
 pub(super) use model_picker::Defaults;
+pub(super) use skill_text::{format_skill_display_name, skill_pill_palette};
 mod questions;
 mod view;
 
@@ -167,7 +171,9 @@ struct Draft {
 pub(super) struct PendingMessage {
     pub(super) thread: String,
     pub(super) id: String,
+    pub(super) key: Uuid,
     pub(super) prompt: String,
+    pub(super) document: markdown::Content,
     pub(super) time: String,
     pub(super) files: Vec<DraftFile>,
     original: skill_text::DraftText,
@@ -359,6 +365,30 @@ impl Composer {
         self.current().pending.as_ref()
     }
 
+    pub(super) fn cached_skills<'a>(
+        &'a self,
+        preferred_instance: Option<&str>,
+        preferred_cwd: Option<&Path>,
+    ) -> Vec<&'a ice::provider::inventory::Skill> {
+        let mut prioritized = Vec::new();
+        let mut instance_matches = Vec::new();
+        let mut others = Vec::new();
+        for (key, skill) in self.inventory_cache.skills() {
+            let same_instance = preferred_instance == Some(key.instance_id());
+            let same_cwd = preferred_cwd == Some(key.cwd());
+            if same_instance && same_cwd {
+                prioritized.push(skill);
+            } else if same_instance {
+                instance_matches.push(skill);
+            } else {
+                others.push(skill);
+            }
+        }
+        prioritized.extend(instance_matches);
+        prioritized.extend(others);
+        prioritized
+    }
+
     pub(super) fn close_picker(&mut self) {
         self.model_picker.close();
     }
@@ -412,7 +442,7 @@ impl Composer {
                 let Some(draft) = self.edit() else {
                     return Action::None;
                 };
-                if let Some(source) = draft.text.selected_file_source() {
+                if let Some(source) = draft.text.selected_source() {
                     if cut {
                         draft
                             .text
@@ -826,6 +856,8 @@ impl Composer {
             draft.pending = Some(PendingMessage {
                 thread: thread.clone(),
                 id: message.id.to_string(),
+                key: message.id,
+                document: markdown::Content::parse(&prompt),
                 prompt: prompt.clone(),
                 time: timestamp(),
                 files: std::mem::take(&mut draft.files),

@@ -102,6 +102,39 @@ fn diffs(settings: &Settings) -> Element<'_, Message> {
     .into()
 }
 
+pub(super) fn default_projects_dir(settings: &Settings) -> Element<'_, Message> {
+    let t = i18n::settings();
+    let display = settings
+        .default_projects_dir
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or(t.default_projects_dir_home);
+    group(
+        t.default_projects_dir_group,
+        setting_keyed(
+            "Default projects directory",
+            t.default_projects_dir_title,
+            display,
+            row![
+                style::icon_button(
+                    lucide::ROTATE_CCW,
+                    t.reset_default_projects_dir_tooltip,
+                    ButtonStyle::Quiet,
+                    settings
+                        .default_projects_dir
+                        .is_some()
+                        .then_some(Message::ResetDefaultProjectsDir),
+                ),
+                style::control(t.browse_ellipsis, ButtonStyle::Quiet)
+                    .size(ButtonSize::Sm)
+                    .on_press(Message::ChooseDefaultProjectsDir),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        ),
+    )
+}
+
 pub(super) fn projects(backend: &Backend, cs: Colors) -> Element<'_, Message> {
     let t = i18n::settings();
     let mut projects: Vec<_> = backend.workspace.projects.values().collect();

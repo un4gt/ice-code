@@ -1,7 +1,10 @@
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Location {
-    pub(super) project: String,
-    pub(super) thread: Option<String>,
+pub(super) enum Location {
+    Home,
+    Workspace {
+        project: String,
+        thread: Option<String>,
+    },
 }
 
 #[derive(Default)]

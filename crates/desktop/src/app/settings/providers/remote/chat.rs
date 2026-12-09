@@ -205,7 +205,11 @@ fn read_activity(item: &Value) -> Option<Activity> {
         ),
         "web_search" => (ActivityKind::Search, &item["type"], &item["patterns"][0]),
         "file_search" => (ActivityKind::Search, &item["type"], &item["pattern"]),
-        "context_compaction" => (ActivityKind::Compaction, &item["title"], &item["iceDetail"]),
+        "context_compaction" | "compaction" => (
+            ActivityKind::Compaction,
+            &item["title"],
+            item.get("iceDetail").unwrap_or(&item["summary"]),
+        ),
         _ => return None,
     };
     Some(Activity {

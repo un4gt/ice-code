@@ -6,7 +6,7 @@ use std::{
 
 use ice::config::ConfigFile;
 use ice_code_server::{
-    local::Session,
+    local::{ProviderCatalogs, ProviderDriver, Session},
     usage::{PriceTable, Snapshot},
 };
 use ice_ui::{breadcrumb, menu};
@@ -156,6 +156,7 @@ pub(super) struct Usage {
     prices: prices::Prices,
     now: OffsetDateTime,
     include_other_providers: bool,
+    enabled_providers: BTreeSet<Provider>,
     source_revision: u64,
     refreshing: bool,
     report: Arc<Reports>,
@@ -181,6 +182,7 @@ impl Default for Usage {
             prices: prices::Prices::default(),
             now: local_now(),
             include_other_providers: false,
+            enabled_providers: BTreeSet::new(),
             source_revision: 0,
             refreshing: false,
             report: Arc::default(),
@@ -208,6 +210,52 @@ impl Usage {
 
     pub(super) fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub(super) fn sync_providers(&mut self, catalogs: Option<&ProviderCatalogs>) {
+        let Some(catalogs) = catalogs else {
+            return;
+        };
+        let mut enabled = BTreeSet::new();
+        for catalog in catalogs.values() {
+            if !catalog.enabled {
+                continue;
+            }
+            let provider = match catalog.driver {
+                ProviderDriver::Codex => Provider::Codex,
+                ProviderDriver::Claude => Provider::Claude,
+                ProviderDriver::OpenCode => Provider::OpenCode,
+                ProviderDriver::Antigravity => Provider::Antigravity,
+                ProviderDriver::Pi => Provider::Pi,
+                ProviderDriver::Acp => continue,
+            };
+            enabled.insert(provider);
+        }
+        self.enabled_providers = enabled;
+    }
+
+    fn selectable_providers(&self) -> Vec<Provider> {
+        let mut available = BTreeSet::new();
+        for snapshot in self.snapshots.values() {
+            available.extend(snapshot.providers.iter().copied());
+            for (&provider, records) in &snapshot.records {
+                if !records.is_empty() {
+                    available.insert(provider);
+                }
+            }
+        }
+        if available.is_empty() {
+            available.extend(self.enabled_providers.iter().copied());
+        }
+        let selected: Vec<_> = Provider::READERS
+            .into_iter()
+            .filter(|provider| available.contains(provider))
+            .collect();
+        if selected.is_empty() {
+            Provider::READERS.to_vec()
+        } else {
+            selected
+        }
     }
 
     pub(super) fn show(&mut self, session: Option<&Session>) -> Task<Message> {
@@ -374,18 +422,16 @@ impl Usage {
                 return self.recalculate();
             }
             Message::Provider(provider) => {
+                let selectable = self.selectable_providers();
                 let hidden = &mut self.preferences.hidden_providers;
                 if let Some(provider) = provider {
                     if !hidden.remove(&provider) {
                         hidden.insert(provider);
                     }
-                } else if Provider::READERS
-                    .iter()
-                    .all(|provider| !hidden.contains(provider))
-                {
-                    hidden.extend(Provider::READERS);
+                } else if selectable.iter().all(|provider| !hidden.contains(provider)) {
+                    hidden.extend(selectable);
                 } else {
-                    for provider in Provider::READERS {
+                    for provider in selectable {
                         hidden.remove(&provider);
                     }
                 }
@@ -746,14 +792,16 @@ impl Usage {
     fn provider_label(&self) -> String {
         let locale = i18n::current();
         let ut = locale.usage();
-        let visible: Vec<_> = Provider::READERS
-            .into_iter()
+        let selectable = self.selectable_providers();
+        let visible: Vec<_> = selectable
+            .iter()
+            .copied()
             .filter(|provider| !self.preferences.hidden_providers.contains(provider))
             .collect();
         match visible.as_slice() {
             [] => ut.no_providers.to_owned(),
             [provider] => provider.label().to_owned(),
-            providers if providers.len() == Provider::READERS.len() => ut.all_providers.to_owned(),
+            providers if providers.len() == selectable.len() => ut.all_providers.to_owned(),
             providers => locale.usage_providers_count(providers.len()),
         }
     }
@@ -761,22 +809,21 @@ impl Usage {
     fn provider_menu(&self, cs: Colors) -> Element<'static, Message> {
         let ut = i18n::usage();
         let hidden = &self.preferences.hidden_providers;
+        let selectable = self.selectable_providers();
         let mut options = listbox::Listbox::new(menu::highlight)
             .min_width(style::rem(11.5))
             .typeahead(true)
             .item(
                 controls::checked_row(
                     controls::filter_label(ut.all_providers),
-                    Provider::READERS
-                        .iter()
-                        .all(|provider| !hidden.contains(provider)),
+                    selectable.iter().all(|provider| !hidden.contains(provider)),
                     None,
                 ),
                 Some(Message::Provider(None)),
             )
             .text_value(ut.all_providers)
             .push(menu::separator());
-        for provider in Provider::READERS {
+        for provider in selectable {
             let content = row![
                 provider_mark(provider, 14, cs),
                 controls::filter_label(provider.label())

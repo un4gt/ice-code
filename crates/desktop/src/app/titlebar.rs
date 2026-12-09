@@ -1,27 +1,30 @@
+use std::sync::LazyLock;
+
 use ice_ui::tooltip::tooltip;
 use iced::{
-    Color, Element, Fill, Gradient, Length, Theme, color, gradient, mouse,
-    widget::{Space, button, column, container, mouse_area, row},
+    Color, Element, Fill, Length, Theme, color, mouse,
+    widget::{
+        Space, button, column, container, mouse_area, row,
+        svg::{Handle, Style as SvgStyle, Svg},
+    },
     window::Direction,
 };
 use shadcn_iced::{
     Icon,
     button::Size,
-    icon::lucide,
     primitive::{Pressable, Side},
-    theme::tokens,
+    separator::vertical_separator,
 };
 
 use super::{
     i18n,
-    style::{self, Appearance, ButtonStyle},
+    style::{self, ButtonStyle, Colors},
 };
 
 mod drag;
 
 pub(super) const HEIGHT: f32 = style::TEXT_SIZE as f32 * 4.2;
 pub(super) const RESIZE_BORDER: f32 = 5.0;
-pub(super) const BRAND_TEXT: Color = color!(0xf3f8f5);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Message {
@@ -43,26 +46,15 @@ pub(super) fn drag_region<'a, M: Clone + 'a>(
     )
 }
 
-pub(super) fn brand<'a, M: 'a>(
-    content: Element<'a, M>,
-    width: f32,
-    appearance: Appearance,
-) -> iced::widget::Container<'a, M> {
-    let (shade, glow, edge) = match appearance {
-        Appearance::Light => (color!(0x19362e), color!(0x284a3f), color!(0x36594c)),
-        Appearance::Forest => (color!(0x152720), color!(0x315c4a), color!(0x628a72)),
-        Appearance::Graphite => (color!(0x171c26), color!(0x34485e), color!(0x638199)),
-    };
-    let backdrop = Gradient::Linear(
-        gradient::Linear::new(2.18)
-            .add_stop(0.0, shade)
-            .add_stop(0.67, glow)
-            .add_stop(1.0, edge),
-    );
-    container(content)
+pub(super) fn brand<'a, M: 'a>(content: Element<'a, M>, width: f32, cs: Colors) -> Element<'a, M> {
+    let strip = container(content)
+        .width((width - 1.0).max(0.0))
+        .height(Fill)
+        .style(move |_| container::Style::default().background(cs.sidebar));
+    row![strip, vertical_separator()]
         .width(width)
         .height(Fill)
-        .style(move |_| container::Style::default().background(backdrop))
+        .into()
 }
 
 pub(super) fn brand_button<'a, M: Clone + 'a>(
@@ -71,9 +63,7 @@ pub(super) fn brand_button<'a, M: Clone + 'a>(
     on_press: Option<M>,
 ) -> Element<'a, M> {
     tooltip(
-        style::icon_control(icon, ButtonStyle::Plain, on_press)
-            .size(Size::IconXs)
-            .text_color(|_| BRAND_TEXT),
+        style::icon_control(icon, ButtonStyle::Quiet, on_press).size(Size::IconXs),
         label,
     )
     .side(Side::Bottom)
@@ -91,34 +81,127 @@ pub(super) fn panel_button<'a, M: Clone + 'a>(
         .into()
 }
 
-pub(super) fn window_buttons(maximized: bool) -> Element<'static, Message> {
+pub(super) fn divider<'a, M: 'a>(cs: Colors) -> Element<'a, M> {
+    container(Space::new().width(1).height(16))
+        .style(move |_| container::Style::default().background(cs.line))
+        .into()
+}
+
+pub(super) fn window_buttons(maximized: bool, cs: Colors) -> Element<'static, Message> {
     let t = i18n::updates();
-    let (icon, label) = if maximized {
-        (lucide::COPY, t.window_restore)
+    let (glyph, label) = if maximized {
+        (WindowGlyph::Restore, t.window_restore)
     } else {
-        (lucide::SQUARE, t.window_maximize)
+        (WindowGlyph::Maximize, t.window_maximize)
     };
     row![
-        window_button(lucide::MINUS, t.window_minimize, Message::Minimize),
-        window_button(icon, label, Message::ToggleMaximize),
-        window_button(lucide::X, t.window_close, Message::Close),
+        window_button(
+            WindowGlyph::Minimize,
+            t.window_minimize,
+            Message::Minimize,
+            cs
+        ),
+        window_button(glyph, label, Message::ToggleMaximize, cs),
+        window_button(WindowGlyph::Close, t.window_close, Message::Close, cs),
     ]
     .height(Fill)
     .into()
 }
 
-fn window_button(icon: Icon, label: &'static str, message: Message) -> Element<'static, Message> {
-    let control = Pressable::new(container(icon.sized(15)).center(Fill))
-        .width(HEIGHT)
+#[derive(Clone, Copy)]
+enum WindowGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+impl WindowGlyph {
+    fn handle(self) -> Handle {
+        match self {
+            Self::Minimize => {
+                static ICON: LazyLock<Handle> = LazyLock::new(|| {
+                    Handle::from_memory(
+                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 42"><rect x="18" y="20.5" width="10" height="1" rx="0.4" fill="#000"/></svg>"##
+                            .as_slice(),
+                    )
+                });
+                ICON.clone()
+            }
+            Self::Maximize => {
+                static ICON: LazyLock<Handle> = LazyLock::new(|| {
+                    Handle::from_memory(
+                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 42"><path fill-rule="evenodd" d="M18 16h10v10H18V16zm1 1v8h8v-8h-8z" fill="#000"/></svg>"##
+                            .as_slice(),
+                    )
+                });
+                ICON.clone()
+            }
+            Self::Restore => {
+                static ICON: LazyLock<Handle> = LazyLock::new(|| {
+                    Handle::from_memory(
+                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 42"><path fill-rule="evenodd" d="M20 16h8v8h-1v-7h-7v-1zM18 18h8v8h-8v-8zm1 1v6h6v-6h-6z" fill="#000"/></svg>"##
+                            .as_slice(),
+                    )
+                });
+                ICON.clone()
+            }
+            Self::Close => {
+                static ICON: LazyLock<Handle> = LazyLock::new(|| {
+                    Handle::from_memory(
+                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 42"><path d="M18.7 16 23 20.3 27.3 16l.7.7-4.3 4.3 4.3 4.3-.7.7-4.3-4.3-4.3 4.3-.7-.7 4.3-4.3-4.3-4.3z" fill="#000"/></svg>"##
+                            .as_slice(),
+                    )
+                });
+                ICON.clone()
+            }
+        }
+    }
+}
+
+fn window_button(
+    glyph: WindowGlyph,
+    label: &'static str,
+    message: Message,
+    cs: Colors,
+) -> Element<'static, Message> {
+    let dark = style::is_dark(cs.background);
+    let hover_bg = if dark {
+        Color::WHITE.scale_alpha(0.08)
+    } else {
+        cs.text.scale_alpha(0.07)
+    };
+    let press_bg = if dark {
+        Color::WHITE.scale_alpha(0.13)
+    } else {
+        cs.text.scale_alpha(0.12)
+    };
+    let idle_fg = style::mix_color(cs.text, cs.muted, 0.35);
+    let icon = Svg::new(glyph.handle())
+        .width(Fill)
+        .height(Fill)
+        .style(move |_: &Theme, status| {
+            let hovered = matches!(status, iced::widget::svg::Status::Hovered);
+            let fg = if hovered && matches!(message, Message::Close) {
+                Color::WHITE
+            } else if hovered {
+                cs.text
+            } else {
+                idle_fg
+            };
+            SvgStyle { color: Some(fg) }
+        });
+    let control = Pressable::new(icon)
+        .width(46.0)
         .height(Fill)
         .on_press(message)
-        .style(move |theme: &Theme, status| {
-            let palette = tokens(theme).palette;
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            let (background, text_color) = match (hovered, message) {
-                (true, Message::Close) => (Some(color!(0xc42b1c)), Color::WHITE),
-                (true, _) => (Some(palette.accent), palette.accent_foreground),
-                (false, _) => (None, palette.foreground),
+        .style(move |_: &Theme, status| {
+            let (background, text_color) = match (status, message) {
+                (button::Status::Pressed, Message::Close) => (Some(color!(0xb32619)), Color::WHITE),
+                (button::Status::Hovered, Message::Close) => (Some(color!(0xc42b1c)), Color::WHITE),
+                (button::Status::Pressed, _) => (Some(press_bg), cs.text),
+                (button::Status::Hovered, _) => (Some(hover_bg), cs.text),
+                _ => (None, idle_fg),
             };
             button::Style {
                 background: background.map(Into::into),

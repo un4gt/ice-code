@@ -79,6 +79,22 @@ impl InventoryCache {
     fn begin_fetch(&mut self, key: &CacheKey) -> bool {
         self.in_flight.insert(key.clone())
     }
+
+    pub(super) fn skills(&self) -> impl Iterator<Item = (&CacheKey, &Skill)> {
+        self.entries
+            .iter()
+            .flat_map(|(key, entry)| entry.inventory.skills.iter().map(move |skill| (key, skill)))
+    }
+}
+
+impl CacheKey {
+    pub(super) fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub(super) fn cwd(&self) -> &Path {
+        &self.cwd
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -534,6 +550,10 @@ impl Composer {
                     return Action::Task(self.focus());
                 }
                 if !immediate {
+                    if let Some(skill) = skill {
+                        draft.text.insert_skill(cursor.position, skill);
+                        return Action::Task(self.focus());
+                    }
                     let value = choice
                         .strip_prefix("/skill:")
                         .map(|name| ["$", name].concat())
@@ -543,9 +563,6 @@ impl Composer {
                         .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
                             Arc::new(format!("{value} ")),
                         )));
-                    if let Some(skill) = skill {
-                        draft.text.mark(cursor.position, skill);
-                    }
                     return Action::Task(self.focus());
                 }
                 draft
@@ -925,7 +942,7 @@ mod tests {
                 .position(|c| c.value.ends_with("review"))
             {
                 let _ = composer.update_suggestions(Event::Choose(index), None);
-                let output = composer.current().text.text();
+                let output = composer.current().text.prompt();
                 let expected = if enabled || input.contains('$') {
                     "$review "
                 } else {

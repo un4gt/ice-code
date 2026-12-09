@@ -146,6 +146,10 @@ pub(in crate::app) struct Text {
     pub(in crate::app) keybinding_file_picker: &'static str,
     pub(in crate::app) keybinding_new_thread: &'static str,
     pub(in crate::app) keybinding_open_project: &'static str,
+    pub(in crate::app) keybinding_sidebar: &'static str,
+    pub(in crate::app) keybinding_right_panel: &'static str,
+    pub(in crate::app) keybinding_right_panel_expand: &'static str,
+    pub(in crate::app) keybinding_diff: &'static str,
     pub(in crate::app) keybinding_thread_details: &'static str,
     pub(in crate::app) keybinding_terminal: &'static str,
     pub(in crate::app) keybinding_settings: &'static str,
@@ -153,6 +157,8 @@ pub(in crate::app) struct Text {
     pub(in crate::app) keybinding_model_picker: &'static str,
     pub(in crate::app) keybinding_back: &'static str,
     pub(in crate::app) keybinding_forward: &'static str,
+    pub(in crate::app) keybinding_previous_thread: &'static str,
+    pub(in crate::app) keybinding_next_thread: &'static str,
     pub(in crate::app) keybinding_press_shortcut: &'static str,
     pub(in crate::app) keybinding_unassigned: &'static str,
     pub(in crate::app) keybinding_record: &'static str,
@@ -193,6 +199,10 @@ pub(in crate::app) struct Text {
     pub(in crate::app) open_links_in_desc: &'static str,
     pub(in crate::app) default_browser: &'static str,
     pub(in crate::app) project_overview_group: &'static str,
+    pub(in crate::app) default_projects_dir_group: &'static str,
+    pub(in crate::app) default_projects_dir_title: &'static str,
+    pub(in crate::app) default_projects_dir_home: &'static str,
+    pub(in crate::app) reset_default_projects_dir_tooltip: &'static str,
     pub(in crate::app) no_projects: &'static str,
     pub(in crate::app) details_btn: &'static str,
     pub(in crate::app) project_details_group: &'static str,
@@ -326,6 +336,20 @@ pub(in crate::app) struct Text {
     pub(in crate::app) schedule_label: &'static str,
     pub(in crate::app) runs_on_webhook: &'static str,
     pub(in crate::app) minutes_unit: &'static str,
+    pub(in crate::app) task_err_title_required: &'static str,
+    pub(in crate::app) task_err_title_too_long: &'static str,
+    pub(in crate::app) task_err_prompt_required: &'static str,
+    pub(in crate::app) task_err_prompt_too_long: &'static str,
+    pub(in crate::app) task_err_project_required: &'static str,
+    pub(in crate::app) task_err_model_required: &'static str,
+    pub(in crate::app) task_err_model_disabled_for_project: &'static str,
+    pub(in crate::app) task_err_model_thread_provider: &'static str,
+    pub(in crate::app) task_err_interval_number: &'static str,
+    pub(in crate::app) task_err_interval_range: &'static str,
+    pub(in crate::app) task_err_fixed_time_format: &'static str,
+    pub(in crate::app) task_err_once_format: &'static str,
+    pub(in crate::app) task_err_once_future: &'static str,
+    pub(in crate::app) task_err_webhook_missing: &'static str,
     pub(in crate::app) disabled_tasks_stay_saved: &'static str,
     pub(in crate::app) weekday_mon: &'static str,
     pub(in crate::app) weekday_tue: &'static str,
@@ -341,6 +365,13 @@ pub(in crate::app) struct Text {
     pub(in crate::app) reachable_at_prefix: &'static str,
     pub(in crate::app) endpoint_default_badge: &'static str,
     pub(in crate::app) set_as_default: &'static str,
+    pub(in crate::app) this_machine: &'static str,
+    pub(in crate::app) enable_network_title: &'static str,
+    pub(in crate::app) enable_network_desc: &'static str,
+    pub(in crate::app) enable_network_confirm: &'static str,
+    pub(in crate::app) disable_network_title: &'static str,
+    pub(in crate::app) disable_network_desc: &'static str,
+    pub(in crate::app) disable_network_confirm: &'static str,
     pub(in crate::app) connecting_local_service: &'static str,
     pub(in crate::app) desktop_label: &'static str,
     pub(in crate::app) local_network: &'static str,
@@ -353,15 +384,12 @@ pub(in crate::app) struct Text {
     #[cfg(windows)]
     pub(in crate::app) open_wsl_environment: &'static str,
     pub(in crate::app) mcp_url_title: &'static str,
+    pub(in crate::app) copy_short: &'static str,
     pub(in crate::app) copy_url: &'static str,
     pub(in crate::app) preview_tunnel_title: &'static str,
     pub(in crate::app) preview_tunnel_desc: &'static str,
     pub(in crate::app) coming_soon: &'static str,
-    pub(in crate::app) session_permissions_desc: &'static str,
-    pub(in crate::app) hide_permissions: &'static str,
-    pub(in crate::app) show_permissions: &'static str,
     pub(in crate::app) granted: &'static str,
-    pub(in crate::app) clients_group: &'static str,
     pub(in crate::app) authorized_clients_title: &'static str,
     pub(in crate::app) use_in_another_app_mcp: &'static str,
     pub(in crate::app) revoke_others: &'static str,
@@ -522,6 +550,10 @@ const EN: Text = Text {
     keybinding_file_picker: "Go to file",
     keybinding_new_thread: "New thread",
     keybinding_open_project: "Open workspace",
+    keybinding_sidebar: "Toggle sidebar",
+    keybinding_right_panel: "Toggle right panel",
+    keybinding_right_panel_expand: "Expand right panel",
+    keybinding_diff: "Toggle diff",
     keybinding_thread_details: "Toggle thread details",
     keybinding_terminal: "Toggle terminal",
     keybinding_settings: "Settings",
@@ -529,6 +561,8 @@ const EN: Text = Text {
     keybinding_model_picker: "Model picker",
     keybinding_back: "Go back",
     keybinding_forward: "Go forward",
+    keybinding_previous_thread: "Previous thread",
+    keybinding_next_thread: "Next thread",
     keybinding_press_shortcut: "Press a shortcut",
     keybinding_unassigned: "Unassigned",
     keybinding_record: "Record",
@@ -567,6 +601,10 @@ const EN: Text = Text {
     open_links_in_desc: "Web links open with the operating system’s browser.",
     default_browser: "Default browser",
     project_overview_group: "Project overview",
+    default_projects_dir_group: "Defaults",
+    default_projects_dir_title: "Default projects directory",
+    default_projects_dir_home: "Home directory (~/)",
+    reset_default_projects_dir_tooltip: "Reset to home directory",
     no_projects: "No projects",
     details_btn: "Details",
     project_details_group: "Project details",
@@ -698,6 +736,20 @@ const EN: Text = Text {
     schedule_label: "Schedule",
     runs_on_webhook: "Runs on webhook delivery.",
     minutes_unit: "minutes",
+    task_err_title_required: "Enter a task name.",
+    task_err_title_too_long: "Task name must be 512 characters or fewer.",
+    task_err_prompt_required: "Enter a prompt.",
+    task_err_prompt_too_long: "Prompt must be 120,000 characters or fewer.",
+    task_err_project_required: "Choose a project.",
+    task_err_model_required: "Choose a model.",
+    task_err_model_disabled_for_project: "This model’s provider is disabled for the selected project.",
+    task_err_model_thread_provider: "Choose a model from the bound thread’s provider.",
+    task_err_interval_number: "Enter the interval in minutes.",
+    task_err_interval_range: "Enter an interval between 1 minute and 365 days.",
+    task_err_fixed_time_format: "Enter a valid 24-hour time as HH:MM.",
+    task_err_once_format: "Enter a time as YYYY-MM-DD HH:MM.",
+    task_err_once_future: "Choose a future time for an enabled one-time task.",
+    task_err_webhook_missing: "The saved webhook trigger was not found.",
     disabled_tasks_stay_saved: "Disabled tasks stay saved.",
     weekday_mon: "Mon",
     weekday_tue: "Tue",
@@ -712,6 +764,13 @@ const EN: Text = Text {
     reachable_at_prefix: "Reachable at",
     endpoint_default_badge: "Default",
     set_as_default: "Set as default",
+    this_machine: "This machine",
+    enable_network_title: "Enable network access?",
+    enable_network_desc: "Let your other devices connect to Ice Code over the network. Pair devices to give them access.",
+    enable_network_confirm: "Enable",
+    disable_network_title: "Disable network access?",
+    disable_network_desc: "Devices connected over your local network will disconnect.",
+    disable_network_confirm: "Disable",
     connecting_local_service: "Connecting to the local service…",
     desktop_label: "Desktop",
     local_network: "Local network",
@@ -724,15 +783,12 @@ const EN: Text = Text {
     #[cfg(windows)]
     open_wsl_environment: "Open WSL environment",
     mcp_url_title: "MCP URL",
+    copy_short: "Copy",
     copy_url: "Copy URL",
     preview_tunnel_title: "Preview tunnel",
     preview_tunnel_desc: "Share a preview outside your network.",
     coming_soon: "Coming soon",
-    session_permissions_desc: "Permissions available to this desktop session.",
-    hide_permissions: "Hide permissions",
-    show_permissions: "Show permissions",
     granted: "Granted",
-    clients_group: "Clients",
     authorized_clients_title: "Authorized clients",
     use_in_another_app_mcp: "Use in another app (MCP)",
     revoke_others: "Revoke others",
@@ -893,6 +949,10 @@ const ZH_CN: Text = Text {
     keybinding_file_picker: "转到文件",
     keybinding_new_thread: "新建会话",
     keybinding_open_project: "打开工作区",
+    keybinding_sidebar: "切换侧边栏",
+    keybinding_right_panel: "切换右侧面板",
+    keybinding_right_panel_expand: "展开/还原右侧面板",
+    keybinding_diff: "切换差异视图",
     keybinding_thread_details: "切换会话详情栏",
     keybinding_terminal: "切换终端",
     keybinding_settings: "打开设置",
@@ -900,6 +960,8 @@ const ZH_CN: Text = Text {
     keybinding_model_picker: "切换模型选择器",
     keybinding_back: "后退",
     keybinding_forward: "前进",
+    keybinding_previous_thread: "上一个会话",
+    keybinding_next_thread: "下一个会话",
     keybinding_press_shortcut: "请按下快捷键",
     keybinding_unassigned: "未设置",
     keybinding_record: "录制",
@@ -938,6 +1000,10 @@ const ZH_CN: Text = Text {
     open_links_in_desc: "网页链接将使用操作系统默认浏览器打开。",
     default_browser: "系统默认浏览器",
     project_overview_group: "项目总览",
+    default_projects_dir_group: "默认设置",
+    default_projects_dir_title: "默认项目目录",
+    default_projects_dir_home: "用户主目录 (~/)",
+    reset_default_projects_dir_tooltip: "恢复为用户主目录",
     no_projects: "暂无项目",
     details_btn: "详情",
     project_details_group: "项目详情",
@@ -1069,6 +1135,20 @@ const ZH_CN: Text = Text {
     schedule_label: "触发计划",
     runs_on_webhook: "收到 Webhook 回调时运行。",
     minutes_unit: "分钟",
+    task_err_title_required: "请输入任务名称。",
+    task_err_title_too_long: "任务名称不能超过 512 个字符。",
+    task_err_prompt_required: "请输入提示词。",
+    task_err_prompt_too_long: "提示词不能超过 120,000 个字符。",
+    task_err_project_required: "请选择项目。",
+    task_err_model_required: "请选择模型。",
+    task_err_model_disabled_for_project: "所选模型对应的提供方在当前项目已禁用。",
+    task_err_model_thread_provider: "复用已有会话时请选择与该会话相同提供方的模型。",
+    task_err_interval_number: "请输入有效的间隔分钟数。",
+    task_err_interval_range: "请输入 1 分钟至 365 天之间的间隔。",
+    task_err_fixed_time_format: "请按 HH:MM 格式输入有效的 24 小时制时间。",
+    task_err_once_format: "请按 YYYY-MM-DD HH:MM 格式输入时间。",
+    task_err_once_future: "启用的单次任务必须选择未来的时间。",
+    task_err_webhook_missing: "未找到已保存的 Webhook 触发器。",
     disabled_tasks_stay_saved: "停用的任务会继续保留配置。",
     weekday_mon: "周一",
     weekday_tue: "周二",
@@ -1083,6 +1163,13 @@ const ZH_CN: Text = Text {
     reachable_at_prefix: "访问地址：",
     endpoint_default_badge: "默认",
     set_as_default: "设为默认",
+    this_machine: "本机",
+    enable_network_title: "开启网络访问？",
+    enable_network_desc: "允许你的其他设备通过网络连接到 Ice Code。请创建配对链接为设备授予访问权限。",
+    enable_network_confirm: "开启",
+    disable_network_title: "关闭网络访问？",
+    disable_network_desc: "通过局域网连接的设备将立即断开连接。",
+    disable_network_confirm: "关闭",
     connecting_local_service: "正在连接本地服务…",
     desktop_label: "桌面端",
     local_network: "局域网",
@@ -1095,15 +1182,12 @@ const ZH_CN: Text = Text {
     #[cfg(windows)]
     open_wsl_environment: "打开 WSL 运行环境",
     mcp_url_title: "MCP 地址",
+    copy_short: "复制",
     copy_url: "复制地址",
     preview_tunnel_title: "预览隧道",
     preview_tunnel_desc: "向局域网外共享本地预览。",
     coming_soon: "即将推出",
-    session_permissions_desc: "当前桌面会话拥有的访问权限。",
-    hide_permissions: "隐藏权限",
-    show_permissions: "查看权限",
     granted: "已授予",
-    clients_group: "客户端",
     authorized_clients_title: "已授权客户端",
     use_in_another_app_mcp: "在其他应用中使用（MCP）",
     revoke_others: "撤销其他设备",
@@ -1209,10 +1293,40 @@ impl Locale {
         }
     }
 
-    pub(in crate::app) fn clients_connected_count(self, count: usize) -> String {
+    pub(in crate::app) fn mcp_url_desc(self, url: &str) -> String {
         match self {
-            Self::En => format!("{count} connected or paired"),
-            Self::ZhCn => format!("已连接或已配对 {count} 个客户端"),
+            Self::En => format!("Give this URL to an agent running on this machine: {url}"),
+            Self::ZhCn => format!("将该地址提供给运行在本机上的智能体：{url}"),
+        }
+    }
+
+    pub(in crate::app) fn authorized_clients_summary(
+        self,
+        clients: usize,
+        pending_links: usize,
+    ) -> String {
+        match self {
+            Self::En => {
+                let client_text = if clients == 1 {
+                    "1 client".to_owned()
+                } else {
+                    format!("{clients} clients")
+                };
+                if pending_links == 0 {
+                    client_text
+                } else if pending_links == 1 {
+                    format!("{client_text} · 1 pairing link")
+                } else {
+                    format!("{client_text} · {pending_links} pairing links")
+                }
+            }
+            Self::ZhCn => {
+                if pending_links == 0 {
+                    format!("{clients} 个客户端")
+                } else {
+                    format!("{clients} 个客户端 · {pending_links} 个配对链接")
+                }
+            }
         }
     }
 

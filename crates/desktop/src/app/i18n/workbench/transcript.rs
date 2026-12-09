@@ -24,6 +24,9 @@ pub(in crate::app) struct Text {
     pub(in crate::app) subagent_cancelled: &'static str,
     pub(in crate::app) subagent_running: &'static str,
     pub(in crate::app) subagent_starting: &'static str,
+    pub(in crate::app) delegated_task_completed: &'static str,
+    pub(in crate::app) delegated_task_failed: &'static str,
+    pub(in crate::app) delegated_task_stopped: &'static str,
 
     // Context compaction markers
     pub(in crate::app) compacting_context: &'static str,
@@ -81,6 +84,9 @@ const EN: Text = Text {
     subagent_cancelled: "Cancelled",
     subagent_running: "Running",
     subagent_starting: "Starting",
+    delegated_task_completed: "Delegated task completed",
+    delegated_task_failed: "Delegated task failed",
+    delegated_task_stopped: "Delegated task stopped",
 
     compacting_context: "Compacting context",
     context_compacted: "Context compacted",
@@ -135,6 +141,9 @@ const ZH_CN: Text = Text {
     subagent_cancelled: "已取消",
     subagent_running: "运行中",
     subagent_starting: "启动中",
+    delegated_task_completed: "委派任务已完成",
+    delegated_task_failed: "委派任务失败",
+    delegated_task_stopped: "委派任务已停止",
 
     compacting_context: "正在压缩上下文",
     context_compacted: "上下文已压缩",

@@ -170,10 +170,12 @@ fn snapshot(id: Environment, records: Vec<Record>) -> Snapshot {
             id,
             name: id.to_string(),
         },
+        providers: by_provider.keys().copied().collect(),
         records: by_provider
             .into_iter()
             .map(|(provider, records)| (provider, records.into()))
             .collect(),
+        sources: Vec::new(),
         scanned_at: None,
         warnings: Vec::new(),
     }

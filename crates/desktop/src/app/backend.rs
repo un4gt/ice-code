@@ -44,6 +44,10 @@ pub(super) struct Backend {
 }
 
 impl Backend {
+    pub(super) fn is_connecting(&self) -> bool {
+        self.connecting
+    }
+
     pub(super) fn connect(&mut self, userdata: PathBuf) -> Task<Message> {
         if self.session.is_some() || self.connecting {
             return Task::none();

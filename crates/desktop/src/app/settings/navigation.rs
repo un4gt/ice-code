@@ -229,6 +229,14 @@ const ROWS: &[(Page, &[Row])] = &[
         ],
     ),
     (
+        Page::Projects,
+        &[row_with_keywords(
+            "Default projects directory",
+            |l| l.settings().default_projects_dir_title,
+            "default project folder base directory home path 默认 项目 目录 路径",
+        )],
+    ),
+    (
         Page::Worktrees,
         &[
             row_entry("Start from remote", |l| {

@@ -275,7 +275,18 @@ impl Viewport<'_> {
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
-        if matches!(Shortcut::from_key(key, modifiers), Some(Shortcut::Terminal)) {
+        if matches!(
+            Shortcut::from_key(key, modifiers),
+            Some(
+                Shortcut::Terminal
+                    | Shortcut::Sidebar
+                    | Shortcut::RightPanel
+                    | Shortcut::RightPanelExpand
+                    | Shortcut::Details
+                    | Shortcut::PreviousThread
+                    | Shortcut::NextThread
+            )
+        ) {
             return;
         }
         if !state.preedit.content.is_empty() {

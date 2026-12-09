@@ -396,19 +396,29 @@ impl Desktop {
                     {
                         self.workbench.show_settings_error(error.to_owned());
                     }
+                    #[cfg(windows)]
+                    let pending_activation = self.pending_activation.take();
+                    #[cfg(windows)]
+                    let has_pending_activation = pending_activation.is_some();
+                    #[cfg(not(windows))]
+                    let has_pending_activation = false;
+                    let sync = if has_pending_activation {
+                        Task::none()
+                    } else {
+                        self.workbench.sync(&self.backend).map(Message::Workbench)
+                    };
                     Task::batch([
                         #[cfg(windows)]
-                        self.pending_activation
-                            .take()
-                            .map_or_else(Task::none, |open| {
-                                Task::done(Message::Activation(activation::Message::Open(open)))
-                            }),
+                        pending_activation.map_or_else(Task::none, |open| {
+                            Task::done(Message::Activation(activation::Message::Open(open)))
+                        }),
                         #[cfg(windows)]
                         self.settings
                             .start_wsl()
                             .map(|m| Message::Workbench(workbench::Message::Settings(m))),
                         notices.map(Message::Notification),
                         events.map(Message::Backend),
+                        sync,
                         self.workbench
                             .connect(&self.backend)
                             .map(Message::Workbench),
@@ -809,8 +819,11 @@ impl Desktop {
         match self.windows.update(
             message,
             &self.settings.keybindings,
-            active.usage_open(),
-            active.find_bar_open(),
+            windows::ShortcutContext {
+                usage_open: active.usage_open(),
+                find_bar_open: active.find_bar_open(),
+                palette_open: active.palette_open(),
+            },
         ) {
             windows::Action::Task(task) => task.map(Message::Window),
             windows::Action::Shortcut(shortcut)
