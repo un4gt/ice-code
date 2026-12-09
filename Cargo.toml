@@ -4,6 +4,7 @@ members = [
     "crates/cli",
     "crates/core",
     "crates/desktop",
+    "crates/installer",
     "crates/server",
     "crates/mcp",
     "crates/providers/acp",
