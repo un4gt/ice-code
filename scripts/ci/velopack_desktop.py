@@ -1,5 +1,6 @@
 """Package Ice Code Desktop with Velopack and run end-to-end smoke checks."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -70,13 +71,22 @@ def stage_cli(artifacts, desktop_dir, target, dest_dir):
     return dest
 
 
-def extract_wsl_server(artifacts, dest_dir, archive_override=None):
-    linux_server = archive_override or (artifacts / "ice-code-server-x86_64-unknown-linux-gnu.tar.xz")
-    if not linux_server.is_file():
-        raise FileNotFoundError(f"Missing Linux server archive for WSL: {linux_server}")
+def extract_wsl_server(artifacts, dest_dir, server_override=None, archive_override=None):
     wsl_dir = dest_dir / "wsl"
     wsl_dir.mkdir(parents=True, exist_ok=True)
     dest = wsl_dir / "ice-server"
+    if server_override is not None:
+        if not server_override.is_file():
+            raise FileNotFoundError(f"Missing lean Linux server for WSL: {server_override}")
+        if server_override.suffix == ".gz":
+            with gzip.open(server_override, "rb") as source, dest.open("wb") as out:
+                shutil.copyfileobj(source, out)
+        else:
+            shutil.copy2(server_override, dest)
+        return dest
+    linux_server = archive_override or (artifacts / "ice-code-server-x86_64-unknown-linux-gnu.tar.xz")
+    if not linux_server.is_file():
+        raise FileNotFoundError(f"Missing Linux server archive for WSL: {linux_server}")
     with tarfile.open(linux_server) as archive:
         member, = (m for m in archive if m.isfile() and Path(m.name).name == "ice-server")
         with archive.extractfile(member) as source, dest.open("wb") as out:
@@ -93,7 +103,16 @@ def extract_web_dist(web_tar, dest_dir):
     return web_dir
 
 
-def stage_pack_dir(artifacts, target, pack_dir, desktop_dir=None, web_tar=None, web_dir=None, wsl_server_archive=None):
+def stage_pack_dir(
+    artifacts,
+    target,
+    pack_dir,
+    desktop_dir=None,
+    web_tar=None,
+    web_dir=None,
+    wsl_server=None,
+    wsl_server_archive=None,
+):
     windows = "windows" in target
     desktop_dir = desktop_dir or (artifacts / f"desktop-{target}")
     desktop_files = (
@@ -124,7 +143,12 @@ def stage_pack_dir(artifacts, target, pack_dir, desktop_dir=None, web_tar=None, 
         extract_web_dist(web_tar, pack_dir)
         has_web = True
     if windows:
-        extract_wsl_server(artifacts, pack_dir, archive_override=wsl_server_archive)
+        extract_wsl_server(
+            artifacts,
+            pack_dir,
+            server_override=wsl_server,
+            archive_override=wsl_server_archive,
+        )
     return has_web
 
 
@@ -335,7 +359,17 @@ def smoke_linux(output_dir, version, expect_web):
     print(f"Verified Linux Velopack AppImage payload for {version}.")
 
 
-def package(artifacts, output_dir, target, version, desktop_dir=None, web_tar=None, web_dir=None, wsl_server_archive=None):
+def package(
+    artifacts,
+    output_dir,
+    target,
+    version,
+    desktop_dir=None,
+    web_tar=None,
+    web_dir=None,
+    wsl_server=None,
+    wsl_server_archive=None,
+):
     resolved_desktop = desktop_dir or (artifacts / f"desktop-{target}")
     with tempfile.TemporaryDirectory() as tmp:
         pack_dir = Path(tmp) / "pack"
@@ -347,6 +381,7 @@ def package(artifacts, output_dir, target, version, desktop_dir=None, web_tar=No
             desktop_dir=resolved_desktop,
             web_tar=web_tar,
             web_dir=web_dir,
+            wsl_server=wsl_server,
             wsl_server_archive=wsl_server_archive,
         )
         run_vpk(pack_dir, output_dir, target, version)
@@ -368,6 +403,12 @@ def parse_args(argv):
     parser.add_argument("--desktop-dir", type=Path, default=None, help="Directory with built Desktop binaries.")
     parser.add_argument("--web-dir", type=Path, default=None, help="Unpacked web-dist directory.")
     parser.add_argument(
+        "--wsl-server",
+        type=Path,
+        default=None,
+        help="Path to lean Linux ice-server binary (or .gz) for bundling wsl/ice-server on Windows.",
+    )
+    parser.add_argument(
         "--wsl-server-archive",
         type=Path,
         default=None,
@@ -386,5 +427,6 @@ if __name__ == "__main__":
         desktop_dir=args.desktop_dir,
         web_tar=args.web_tar,
         web_dir=args.web_dir,
+        wsl_server=args.wsl_server,
         wsl_server_archive=args.wsl_server_archive,
     )

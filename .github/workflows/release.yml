@@ -118,7 +118,7 @@ jobs:
           ICE_WEB_DIST: ${{ github.workspace }}/web-source/apps/web/dist
           GH_TOKEN: ${{ github.token }}
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
-      - name: Build Desktop executable, grammar library, and lean CLI
+      - name: Build Desktop executable, grammar library, lean CLI, and WSL server
         run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
@@ -127,6 +127,8 @@ jobs:
           python scripts/ci/velopack_desktop.py upload upload/velopack "$TARGET" "$VERSION" \
             --desktop-dir desktop-stage \
             --web-dir web-source/apps/web/dist
+          mkdir -p upload/_internal
+          gzip -c desktop-stage/ice-server > upload/_internal/wsl-ice-server.gz
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
@@ -148,11 +150,30 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $paths = @("${{ github.workspace }}", "${{ runner.temp }}", (Join-Path $env:USERPROFILE ".cargo"))
+            Add-MpPreference -ExclusionPath $paths -ErrorAction SilentlyContinue
+          } catch {
+            Write-Warning "Skipping Defender exclusion: $_"
+          }
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: ./.github/actions/rust
+      - name: Configure rust-lld linker
+        run: |
+          python - <<'PY'
+          import os, pathlib, subprocess
+          sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+          linker = pathlib.Path(sysroot) / "lib" / "rustlib" / os.environ["TARGET"] / "bin" / "rust-lld.exe"
+          if linker.is_file():
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf8") as out:
+                  print(f"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER={linker}", file=out)
+          PY
       - uses: ./.github/actions/dist
       - uses: actions/setup-dotnet@v4
         with:
@@ -191,7 +212,7 @@ jobs:
           python scripts/ci/velopack_desktop.py upload upload/velopack "$TARGET" "$VERSION" \
             --desktop-dir desktop-stage \
             --web-dir apps/web/dist \
-            --wsl-server-archive linux-artifacts/ice-code-server-x86_64-unknown-linux-gnu.tar.xz
+            --wsl-server linux-artifacts/_internal/wsl-ice-server.gz
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -267,5 +288,5 @@ jobs:
           set -euo pipefail
           ids=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[].id')
           for id in $ids; do
-            gh api -X DELETE "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts/$id"
+            gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id"
           done

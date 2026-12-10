@@ -51,12 +51,25 @@ def copy_web_dist(source: Path, dest: Path):
     shutil.copytree(source, dest)
 
 
+def find_rust_lld(target):
+    if "windows" not in target:
+        return None
+    try:
+        sysroot = subprocess.check_output(
+            ["rustc", "--print", "sysroot"], text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    candidate = Path(sysroot) / "lib" / "rustlib" / target / "bin" / "rust-lld.exe"
+    return candidate if candidate.is_file() else None
+
+
 def build(target, out_dir, web_dist=None, include_web=True):
     windows = "windows" in target
     resolved_web = resolve_web_dist(web_dist) if include_web else None
     env = os.environ.copy()
-    # Desktop and its bundled CLI discover external web-dist/ at runtime instead of
-    # embedding duplicate web assets inside every executable.
+    # Desktop and its bundled CLI/WSL server discover external web-dist/ at runtime instead
+    # of embedding duplicate web assets inside every executable.
     env.pop("ICE_WEB_DIST", None)
     if windows:
         for compiler in ("CC", "CXX"):
@@ -64,6 +77,10 @@ def build(target, out_dir, web_dist=None, include_web=True):
                 env.pop(compiler)
         # Keep the executables and grammar DLL free of an external MSVC redistributable dependency.
         env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"] = "-Ctarget-feature=+crt-static"
+        if not env.get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"):
+            rust_lld = find_rust_lld(target)
+            if rust_lld is not None:
+                env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"] = str(rust_lld)
     cargo_command = [
         "cargo",
         "build",
@@ -81,6 +98,9 @@ def build(target, out_dir, web_dist=None, include_web=True):
     ]
     if windows:
         cargo_command.extend(["-p", "ice-setup"])
+    else:
+        # Build a lean Linux ice-server (without duplicate embedded web-dist) for Windows WSL bundling.
+        cargo_command.extend(["-p", "ice-code-server"])
     subprocess.run(
         cargo_command,
         cwd=ROOT,
@@ -92,7 +112,7 @@ def build(target, out_dir, web_dist=None, include_web=True):
     for name in (
         ("ice-desktop.exe", "ice_grammars.dll", "ice.exe", "ice-setup.exe")
         if windows
-        else ("ice-desktop", "libice_grammars.so", "ice")
+        else ("ice-desktop", "libice_grammars.so", "ice", "ice-server")
     ):
         shutil.copy2(built / name, out_dir / name)
     web_target = out_dir / "web-dist"
