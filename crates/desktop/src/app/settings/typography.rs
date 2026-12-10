@@ -107,14 +107,6 @@ impl TextFont {
             ..Font::DEFAULT
         }
     }
-
-    #[allow(dead_code)]
-    pub(in crate::app) fn font_for(self, locale: i18n::Locale) -> Font {
-        match self {
-            Self::Default => crate::app::style::font_ui(locale),
-            other => other.font(),
-        }
-    }
 }
 
 impl fmt::Display for TextFont {

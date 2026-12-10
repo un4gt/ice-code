@@ -2114,13 +2114,19 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
         return Err("expected one scrollable transcript".into());
     };
     let timeline_right = timeline.bounds.x + timeline.bounds.width;
+    let paper_right = ui.viewport.width - INSET_MARGIN - 1.0;
     assert!(
-        timeline_right < details.x,
-        "docked inspector should sit to the right of the transcript ({timeline_right} vs {})",
-        details.x
+        (timeline_right - paper_right).abs() <= 2.0,
+        "transcript scrollbar should reach the right edge of the paper ({timeline_right} vs {paper_right})"
     );
 
     let thumb = Point::new(timeline_right - 5.0, timeline.bounds.y + 6.0);
+    assert!(
+        thumb.x > details.x,
+        "scrollbar thumb should stay clear to the right of the floating details card ({} vs {})",
+        thumb.x,
+        details.x
+    );
     let drag_to = Point::new(thumb.x, thumb.y + 100.0);
     for (event, point) in [
         (mouse::Event::ButtonPressed(mouse::Button::Left), thumb),
@@ -2147,18 +2153,7 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     let (labels, _) = frame(&mut ui, &settings, None);
     settings.preferences.show_details = false;
     let (without_details, _) = frame(&mut ui, &settings, None);
-    let [expanded] = without_details.vertical_scroll.as_slice() else {
-        return Err("missing transcript after closing details".into());
-    };
-    let [docked] = labels.vertical_scroll.as_slice() else {
-        return Err("missing transcript before closing details".into());
-    };
-    assert!(expanded.bounds.width > docked.bounds.width);
-    assert!(
-        ((expanded.bounds.x + expanded.bounds.width) - (ui.viewport.width - INSET_MARGIN - 1.0))
-            .abs()
-            <= 2.0
-    );
+    assert_eq!(without_details.vertical_scroll, labels.vertical_scroll);
     assert!(without_details.at("Local environment").is_none());
     Ok(())
 }
@@ -3413,7 +3408,7 @@ async fn model_change_and_compaction_dividers_render_across_locales()
 }
 
 #[tokio::test]
-async fn cold_start_sync_restores_recent_thread_and_home_navigation_stays_stable()
+async fn cold_start_sync_restores_recent_thread_and_empty_workspace_shows_minimal_prompt()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::app::i18n::{Locale, LocaleGuard};
 
@@ -3464,37 +3459,22 @@ async fn cold_start_sync_restores_recent_thread_and_home_navigation_stays_stable
     );
     assert_eq!(workbench.thread.as_deref(), Some("t1"));
 
-    // Explicit navigation to Home renders recent workspace & thread cards and stays there across syncs.
+    // Navigating to a new draft and stepping Back/Forward restores thread and draft.
     let _ = workbench.update(
-        Message::Sidebar(sidebar::Message::Home),
-        &state,
-        &mut settings,
-    );
-    assert!(workbench.project.is_none());
-    assert!(workbench.thread.is_none());
-    let _ = workbench.sync(&state);
-    assert!(workbench.project.is_none());
-
-    let mut ui = Interface::new(Size::new(1200.0, 760.0)).await?;
-    let home = ui
-        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
-        .0;
-    assert!(home.at("Open a workspace").is_some());
-    assert!(home.at("Add project").is_some());
-    assert!(home.at("Recent workspaces").is_some());
-    assert!(home.at("Recent threads").is_some());
-    assert!(home.at("Glacier App").is_some());
-    assert!(home.at("Polish home screen").is_some());
-
-    // Back returns to the prior thread; Forward returns to Home.
-    let _ = workbench.update(
-        Message::Sidebar(sidebar::Message::Back),
+        Message::Sidebar(sidebar::Message::NewThread),
         &state,
         &mut settings,
     );
     assert_eq!(
         workbench.project.as_ref().map(|p| p.id.as_str()),
         Some("p1")
+    );
+    assert!(workbench.thread.is_none());
+
+    let _ = workbench.update(
+        Message::Sidebar(sidebar::Message::Back),
+        &state,
+        &mut settings,
     );
     assert_eq!(workbench.thread.as_deref(), Some("t1"));
 
@@ -3503,8 +3483,21 @@ async fn cold_start_sync_restores_recent_thread_and_home_navigation_stays_stable
         &state,
         &mut settings,
     );
-    assert!(workbench.project.is_none());
     assert!(workbench.thread.is_none());
+
+    // An empty workspace shows only the minimal prompt with an Add project button.
+    let empty_state = Backend::default();
+    let empty_workbench = Workbench::default();
+    let mut ui = Interface::new(Size::new(1200.0, 760.0)).await?;
+    let empty_view = ui
+        .prepare(
+            empty_workbench.view(&empty_state, &settings, ui.viewport, false),
+            None,
+        )
+        .0;
+    assert!(empty_view.at("Open a workspace").is_some());
+    assert!(empty_view.at("Add project").is_some());
+    assert!(empty_view.at("Recent workspaces").is_none());
     Ok(())
 }
 

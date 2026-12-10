@@ -1,6 +1,6 @@
 use std::{path::Path, sync::OnceLock};
 
-use crate::grammar_api::{GrammarAsset, GrammarId};
+use crate::grammar_api::{GrammarAsset, GrammarId, QueryText};
 use libloading::Library;
 use tree_sitter_highlight::HighlightConfiguration;
 
@@ -73,15 +73,21 @@ impl Builtin {
                     super::configuration(
                         language.into(),
                         self.id,
-                        asset.highlights.read()?,
-                        asset.injections.read()?,
-                        asset.locals.read()?,
+                        read_query_text(&asset.highlights)?,
+                        read_query_text(&asset.injections)?,
+                        read_query_text(&asset.locals)?,
                     )
                     .ok()
                 }
             })
             .as_ref()
     }
+}
+
+/// # Safety
+/// The bytes must come from the matching ABI in a library that stays loaded.
+unsafe fn read_query_text<'a>(text: &QueryText) -> Option<&'a str> {
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(text.data, text.len) }).ok()
 }
 
 pub(super) static LANGUAGES: [Builtin; 14] = [

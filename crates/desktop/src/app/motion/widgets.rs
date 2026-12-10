@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{f32::consts::TAU, sync::LazyLock};
 
 use iced::{
@@ -1031,23 +1029,6 @@ pub(in crate::app) struct BreathingDot {
 }
 
 impl BreathingDot {
-    pub(in crate::app) fn min_alpha(mut self, alpha: f32) -> Self {
-        self.min_alpha = alpha.clamp(0.0, 1.0);
-        self
-    }
-
-    pub(in crate::app) fn max_alpha(mut self, alpha: f32) -> Self {
-        self.max_alpha = alpha.clamp(0.0, 1.0);
-        self
-    }
-
-    pub(in crate::app) fn period(mut self, period: Duration) -> Self {
-        if !period.is_zero() {
-            self.period = period;
-        }
-        self
-    }
-
     pub(in crate::app) fn halo(mut self, halo: bool) -> Self {
         self.halo = halo;
         self
@@ -1206,18 +1187,8 @@ impl<Message> TabIndicator<'_, Message> {
         self
     }
 
-    pub(in crate::app) fn thickness(mut self, thickness: f32) -> Self {
-        self.thickness = thickness.max(1.0);
-        self
-    }
-
     pub(in crate::app) fn radius(mut self, radius: f32) -> Self {
         self.radius = radius.max(0.0);
-        self
-    }
-
-    pub(in crate::app) fn inset(mut self, inset: f32) -> Self {
-        self.inset = inset.max(0.0);
         self
     }
 
@@ -1229,11 +1200,6 @@ impl<Message> TabIndicator<'_, Message> {
 
     pub(in crate::app) fn pill_border(mut self, color: Color, width: f32) -> Self {
         self.pill_border = Some((color, width.max(0.0)));
-        self
-    }
-
-    pub(in crate::app) fn width(mut self, width: impl Into<Length>) -> Self {
-        self.width = width.into();
         self
     }
 }
@@ -1618,8 +1584,8 @@ pub(in crate::app) struct DraftDockConfig {
     pub progress: f32,
     /// Logical target mode (`true` = draft, `false` = conversation).
     pub is_draft: bool,
-    /// Horizontal outer gutter matching the draft stage padding.
-    pub gutter: f32,
+    /// Left X offset of the draft column (`hero`, `starters`, and draft-state composer).
+    pub draft_left: f32,
     /// Width of the draft column (`hero`, `starters`, and draft-state composer).
     pub draft_width: f32,
     /// Width of the conversation dock.
@@ -1796,8 +1762,7 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
                 let top_space = free_y * (9.0 / 20.0);
                 let draft_composer_y = top_space + hero_h;
                 let starters_y = draft_composer_y + composer_size.height;
-                let inner_available_w = (stage_w - self.config.gutter * 2.0).max(0.0);
-                let draft_x = self.config.gutter + ((inner_available_w - draft_w).max(0.0)) * 0.5;
+                let draft_x = self.config.draft_left;
                 (
                     hero_node,
                     starters_node,

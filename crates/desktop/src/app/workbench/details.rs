@@ -8,7 +8,7 @@ use ice_code_server::local::Session;
 use ice_ui::tooltip;
 use iced::{
     Center, Element, Fill, Task, clipboard,
-    widget::{Space, column, container, mouse_area, row, text},
+    widget::{Space, column, container, mouse_area, row},
 };
 use shadcn_iced::{icon::lucide, primitive::Side};
 
@@ -16,7 +16,7 @@ use crate::app::{
     backend, i18n,
     motion::{self, Spring, SpringParams},
     scrolling,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
 };
 
 pub(super) mod agents;
@@ -25,7 +25,9 @@ mod repository;
 
 pub(super) fn width(conversation_width: f32) -> f32 {
     let scale = style::ui_scale().clamp(1.0, 1.35);
-    (conversation_width * 0.24).clamp(240.0 * scale, 276.0 * scale)
+    (conversation_width * 0.22)
+        .min(style::TEXT_SIZE as f32 * 25.0 * scale)
+        .max(208.0 * scale)
 }
 
 #[derive(Clone, Debug)]
@@ -264,7 +266,6 @@ impl Details {
     pub(super) fn view<'a>(
         &'a self,
         environment: Option<&'a EnvironmentIdentity>,
-        is_remote: bool,
         thread: Option<&'a Thread>,
         width: f32,
         cs: Colors,
@@ -273,19 +274,17 @@ impl Details {
             return Space::new().into();
         };
         let pt = i18n::panels();
-        let wt = i18n::workbench();
         let folder = style::icon_control(
             lucide::FOLDER,
             ButtonStyle::Quiet,
             Some(Message::OpenFolder),
         );
-        let path_display = path.to_string_lossy();
         let location = container(
-            style::ui_text(path_display.clone().into_owned())
+            style::ui_text(path.to_string_lossy().into_owned())
                 .size(style::scaled(TypeScale::CAPTION))
                 .wrapping(iced::widget::text::Wrapping::Glyph),
         )
-        .max_width(width - 24.0)
+        .max_width(width - 16.0)
         .max_height(330)
         .clip(true);
         let folder = tooltip::custom(
@@ -294,135 +293,52 @@ impl Details {
         )
         .side(Side::Left);
 
-        let folder_name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| pt.local_environment.to_owned());
-        let env_label = if is_remote {
-            environment.map_or(pt.local_environment, |identity| identity.name.as_str())
-        } else {
-            pt.local_environment
-        };
-
-        let top_bar = container(
-            row![
-                style::ui_text(env_label)
-                    .size(style::scaled(TypeScale::UI))
-                    .font(style::ui_font_semibold())
-                    .color(cs.text),
-                Space::new().width(Fill),
-                style::icon_button(
-                    lucide::X,
-                    wt.hide_thread_details,
-                    ButtonStyle::Quiet,
-                    Some(Message::Toggle),
-                ),
-            ]
-            .align_y(Center)
-            .spacing(6),
-        )
-        .height(42)
-        .align_y(Center)
-        .padding([0, 12])
-        .width(Fill);
-
-        let workspace_head = row![
-            style::project_icon(&folder_name),
-            container(
-                style::ui_text(super::sidebar::short(&folder_name, 22))
-                    .size(style::scaled(TypeScale::UI))
-                    .font(style::ui_font_semibold())
-                    .color(cs.text)
-                    .wrapping(iced::widget::text::Wrapping::None),
-            )
-            .width(Fill)
-            .clip(true),
+        let name = environment.map_or(pt.local_environment, |identity| identity.name.as_str());
+        let header = row![
+            lucide::MONITOR.sized(15).color(cs.muted),
+            label(name, 26),
             folder,
         ]
         .align_y(Center)
-        .spacing(7);
+        .spacing(8)
+        .padding([0, 8]);
 
-        let workspace_path = container(
-            text(super::sidebar::short(&path_display, 34))
-                .size(style::scaled(11.5))
-                .font(shadcn_iced::font::mono())
-                .color(cs.muted)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .width(Fill)
-        .clip(true);
+        let workspace = column![
+            header,
+            self.editors.view(cs).map(Message::Editors),
+            // TODO: "Add project script"（项目脚本配置）为待实现功能，待实现后在此处恢复入口。
+            self.folder_error
+                .as_deref()
+                .map(|error| error_text(error, cs)),
+        ]
+        .padding([4, 6]);
 
-        let workspace_card = style::bordered_surface(
-            column![
-                workspace_head,
-                workspace_path,
-                self.editors.view(cs).map(Message::Editors),
-                self.folder_error
-                    .as_deref()
-                    .map(|error| error_text(error, cs)),
-            ]
-            .spacing(7)
-            .width(Fill),
+        let mut body = column![workspace].width(Fill);
+        if let Some(repo) = self.repository.view(cs) {
+            body = body
+                .push(style::hairline_h(cs.border_subtle, 0.0))
+                .push(repo.map(|message| match message {
+                    repository::Message::OpenDiff => Message::OpenDiff,
+                    message => Message::Repository(message),
+                }));
+        }
+        if let Some(agents) = self.agents.view(thread, cs) {
+            body = body
+                .push(style::hairline_h(cs.border_subtle, 0.0))
+                .push(agents.map(Message::Agents));
+        }
+
+        style::elevated_surface_alpha(
+            scrolling::vertical(body, |scroll| scroll.width(Fill)),
             cs.surface,
             cs.border_subtle,
             Radius::LG,
+            ShadowLevel::Subtle,
+            cs.dark,
+            cs.opacity,
         )
-        .padding([10, 10])
-        .width(Fill);
-
-        let mut sections = column![workspace_card]
-            .spacing(12)
-            .padding([12, 12])
-            .width(Fill);
-
-        if let Some(repo) = self.repository.view(cs) {
-            let repo_card = style::bordered_surface(
-                repo.map(|message| match message {
-                    repository::Message::OpenDiff => Message::OpenDiff,
-                    message => Message::Repository(message),
-                }),
-                cs.surface,
-                cs.border_subtle,
-                Radius::LG,
-            )
-            .padding([6, 6])
-            .width(Fill);
-            sections = sections.push(repo_card);
-        }
-
-        if let Some(agents) = self.agents.view(thread, cs) {
-            let agents_card = style::bordered_surface(
-                agents.map(Message::Agents),
-                cs.surface,
-                cs.border_subtle,
-                Radius::LG,
-            )
-            .padding([6, 6])
-            .width(Fill);
-            sections = sections.push(agents_card);
-        }
-
-        let left_border = container(Space::new())
-            .width(1)
-            .height(Fill)
-            .style(move |_| container::Style::default().background(cs.border_subtle));
-
-        let panel = column![
-            top_bar,
-            style::hairline_h(cs.border_subtle, 0.0),
-            scrolling::vertical(sections, |scroll| scroll.width(Fill).height(Fill)),
-        ]
-        .width(Fill)
-        .height(Fill);
-
-        style::surface(
-            row![left_border, panel].width(Fill).height(Fill),
-            cs.surface_subtle,
-            0.0,
-        )
+        .padding([3, 1])
         .width(width)
-        .height(Fill)
         .into()
     }
 }

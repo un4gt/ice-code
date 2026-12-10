@@ -12,6 +12,7 @@ use iced::{
 use shadcn_iced::{
     Icon,
     button::Size,
+    empty::empty,
     icon::lucide,
     primitive::Pressable,
     resizable::{Axis, resizable},
@@ -20,7 +21,7 @@ use time::OffsetDateTime;
 
 use super::{
     backend::{self, Backend},
-    brand, i18n, motion,
+    i18n, motion,
     settings::{self, Settings},
     style::{self, Appearance, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
     titlebar,
@@ -37,7 +38,6 @@ mod details;
 use super::style::ellipsized;
 mod file_actions;
 pub(in crate::app) mod gallery;
-mod home;
 #[cfg(test)]
 mod interaction_tests;
 mod navigation;
@@ -55,6 +55,8 @@ pub(super) use right_panel::{SavedPanel, Surface};
 
 const CONTENT_GUTTER: f32 = 24.0;
 const INSET_MARGIN: f32 = 8.0;
+const DETAILS_INSET: f32 = 12.0;
+const DETAILS_RIGHT_INSET: f32 = 18.0;
 const DETAILS_GAP: f32 = 16.0;
 const RIGHT_HEADER_MIN_WIDTH: f32 = 280.0;
 const DOCK_TOP_PAD: f32 = 8.0;
@@ -195,7 +197,6 @@ impl DraftDock {
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     Sidebar(sidebar::Message),
-    Home(home::Message),
     Search(search::Event),
     RemoteSearch(
         String,
@@ -222,6 +223,7 @@ pub(super) enum Message {
     FileOpened(Result<(), String>),
     DismissNotification(u64),
     Dismiss,
+    Retry,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -254,7 +256,6 @@ pub(super) struct Workbench {
     requested_create: bool,
     project: Option<Project>,
     thread: Option<String>,
-    home: bool,
     error: Option<String>,
     draft_dock: DraftDock,
 }
@@ -422,7 +423,6 @@ impl Workbench {
             self.picker = None;
             return Task::none();
         }
-        self.home = false;
         self.project = None;
         self.thread = None;
         self.requested = Some(path);
@@ -486,7 +486,7 @@ impl Workbench {
         {
             self.project = Some(updated.clone());
         }
-        if self.project.is_none() && self.requested.is_none() && !self.home {
+        if self.project.is_none() && self.requested.is_none() {
             let now = OffsetDateTime::now_utc();
             let active = state
                 .workspace
@@ -809,30 +809,7 @@ impl Workbench {
                 );
                 task
             }
-            Message::Home(message) => match message {
-                home::Message::OpenPicker(source) => {
-                    self.open_picker(Some(source), state, settings)
-                }
-                home::Message::SelectProject(id) => match state.workspace.projects.get(&id) {
-                    Some(project) => self.select(project.clone(), None, state),
-                    None => Task::none(),
-                },
-                home::Message::SelectThread(id) => match state
-                    .workspace
-                    .threads
-                    .get(&id)
-                    .and_then(|thread| state.workspace.projects.get(&thread.project_id))
-                {
-                    Some(project) => self.select(project.clone(), Some(id), state),
-                    None => Task::none(),
-                },
-                home::Message::ConfigureProviders => {
-                    self.composer.close_picker();
-                    settings.show_providers();
-                    Task::none()
-                }
-                home::Message::Retry => return Action::Retry,
-            },
+            Message::Retry => return Action::Retry,
             Message::Sidebar(sidebar::Message::Match(id, message)) => {
                 let select = self.select_thread_by_id(id, state);
                 select.chain(Task::done(Message::Transcript(transcript::Message::Jump(
@@ -862,7 +839,6 @@ impl Workbench {
                 }
                 sidebar::Action::Task(task) => task.map(Message::Sidebar),
                 sidebar::Action::History { forward } => match self.history.step(forward) {
-                    Some(navigation::Location::Home) => self.show_home(state),
                     Some(navigation::Location::Workspace { project, thread }) => {
                         match state.workspace.projects.get(&project) {
                             Some(project) => {
@@ -875,8 +851,7 @@ impl Workbench {
                     }
                     None => Task::none(),
                 },
-                sidebar::Action::Home => self.go_home(state),
-                sidebar::Action::OpenFolder => self.open_picker(None, state, settings),
+                sidebar::Action::OpenFolder => self.open_picker(state, settings),
                 sidebar::Action::NewThread => match self.project.clone() {
                     Some(project) => self.select(project, None, state),
                     None => Task::none(),
@@ -1250,57 +1225,18 @@ impl Workbench {
         Action::Task(task)
     }
 
-    fn open_picker(
-        &mut self,
-        source: Option<picker::Source>,
-        state: &Backend,
-        settings: &Settings,
-    ) -> Task<Message> {
+    fn open_picker(&mut self, state: &Backend, settings: &Settings) -> Task<Message> {
         self.sidebar.dismiss();
         self.composer.close_picker();
         self.search = search::Search::Closed;
         let cwd = std::env::current_dir().unwrap_or_default();
         let base_dir = settings.default_projects_dir.as_deref();
-        let (picker, task) = match (&state.remote, source) {
-            (Some(remote), _) => picker::Picker::remote(remote.clone()),
-            (None, Some(source)) => picker::Picker::with_source(base_dir, cwd, source),
-            (None, None) => picker::Picker::sources(base_dir, cwd),
+        let (picker, task) = match &state.remote {
+            Some(remote) => picker::Picker::remote(remote.clone()),
+            None => picker::Picker::sources(base_dir, cwd),
         };
         self.picker = Some(picker);
         task.map(Message::Picker)
-    }
-
-    fn go_home(&mut self, state: &Backend) -> Task<Message> {
-        self.history.visit(navigation::Location::Home);
-        self.show_home(state)
-    }
-
-    fn show_home(&mut self, state: &Backend) -> Task<Message> {
-        self.sidebar.dismiss();
-        self.composer.close_picker();
-        self.home = true;
-        self.project = None;
-        self.thread = None;
-        self.requested = None;
-        self.requested_create = false;
-        self.picker = None;
-        self.error = None;
-        self.close_search();
-        self.draft_dock.sync(false, false, None, None);
-        self.agents.reset();
-        self.composer.select(None, None);
-        self.transcript.reset();
-        Task::batch([
-            self.details
-                .sync(None, None, state.session.as_ref(), false)
-                .map(Message::Details),
-            self.terminal
-                .sync(None, state.session.as_ref())
-                .map(Message::Terminal),
-            self.right_panel
-                .sync(None, state.session.as_ref(), &state.workspace)
-                .map(Message::RightPanel),
-        ])
     }
 
     fn select(
@@ -1322,7 +1258,6 @@ impl Workbench {
         thread: Option<String>,
         state: &Backend,
     ) -> Task<Message> {
-        self.home = false;
         self.sidebar.dismiss();
         let mark_read = thread
             .as_ref()
@@ -1378,9 +1313,7 @@ impl Workbench {
     }
 
     fn record_location(&mut self) {
-        if self.home {
-            self.history.visit(navigation::Location::Home);
-        } else if let Some(project) = &self.project {
+        if let Some(project) = &self.project {
             self.history.visit(navigation::Location::Workspace {
                 project: project.id.clone(),
                 thread: self.thread.clone(),
@@ -1821,8 +1754,12 @@ impl Workbench {
             typography.input_size()
         };
         let min_chat = (lane_font_size * 36.0).max(440.0);
-        let details_fit =
-            paper_width >= details_width + DETAILS_GAP + min_chat + transcript::RAIL_WIDTH;
+        let details_fit = paper_width
+            >= details_width
+                + DETAILS_RIGHT_INSET
+                + DETAILS_GAP
+                + min_chat
+                + transcript::RAIL_WIDTH;
         let details_default = self.details_default(preferences.show_details);
         let show_details = (details_fit && self.current_path().is_some())
             .then(|| self.details.visible(details_default));
@@ -1879,7 +1816,7 @@ impl Workbench {
                     Viewport::new(paper_width, viewport.height),
                 )
             } else {
-                self.home_view(state, settings, cs)
+                self.empty(state, cs)
             };
             let paper = inset_paper(
                 body,
@@ -2014,13 +1951,11 @@ impl Workbench {
         maximized: bool,
         width: f32,
     ) -> Element<'a, Message> {
-        let at_home = self.project.is_none() && self.requested.is_none();
         let brand = self
             .sidebar
             .header(
                 self.history.can_go_back(),
                 self.history.can_go_forward(),
-                at_home,
                 cs,
             )
             .map(Message::Sidebar);
@@ -2311,8 +2246,11 @@ impl Workbench {
         preferences.appearance = appearance;
         let paper_width = viewport.width;
         let details_width = details::width(paper_width);
-        let animated_details = (details_width * details_progress).max(0.0);
-        let stage_width = (paper_width - animated_details).max(1.0);
+        let trailing = motion::lerp(
+            CONTENT_GUTTER,
+            details_width + DETAILS_RIGHT_INSET + DETAILS_GAP,
+            details_progress,
+        );
         let viewing_agent = self.agents.active();
         let pending = self.composer.pending().filter(|_| !viewing_agent);
         let project_draft = self.thread.is_none() && pending.is_none() && !viewing_agent;
@@ -2347,8 +2285,9 @@ impl Workbench {
             settings::ChatWidth::Wide => 68.0 * draft_measure,
             settings::ChatWidth::Full => f32::INFINITY,
         };
-        let draft_lane_width = (stage_width - CONTENT_GUTTER * 2.0).max(1.0);
+        let draft_lane_width = (paper_width - CONTENT_GUTTER - trailing).max(1.0);
         let draft_chat_width = draft_lane_width.min(draft_max_width);
+        let draft_left = CONTENT_GUTTER + (draft_lane_width - draft_chat_width) / 2.0;
 
         let conv_measure = preferences.typography.chat_size();
         let conv_max_width = match preferences.chat_width {
@@ -2356,7 +2295,7 @@ impl Workbench {
             settings::ChatWidth::Wide => 68.0 * conv_measure,
             settings::ChatWidth::Full => f32::INFINITY,
         };
-        let conv_lane_width = (stage_width - CONTENT_GUTTER - leading).max(1.0);
+        let conv_lane_width = (paper_width - leading - trailing).max(1.0);
         let conv_chat_width = conv_lane_width.min(conv_max_width);
         let conv_left = leading + (conv_lane_width - conv_chat_width) / 2.0;
 
@@ -2475,7 +2414,6 @@ impl Workbench {
         let (hero, starters): (Element<'a, Message>, Element<'a, Message>) =
             if show_draft && let Some(project) = draft_project {
                 let hero_cs = cs.with_alpha(hero_alpha);
-                let emblem = brand::draft_emblem(hero_cs);
                 let heading = sidebar::draft_heading(
                     project,
                     &state.workspace,
@@ -2507,22 +2445,19 @@ impl Workbench {
                                 .color(hero_cs.muted),
                         );
                 }
-                meta = meta
-                    .push(text("·").size(TypeScale::CAPTION).color(hero_cs.faint))
-                    .push(
-                        text(if state.remote.is_some() {
-                            wt.remote_workspace_ready
-                        } else {
-                            wt.local_workspace_ready
-                        })
-                        .size(TypeScale::CAPTION)
-                        .font(style::ui_font())
-                        .color(hero_cs.muted),
-                    );
+                if state.remote.is_some() {
+                    meta = meta
+                        .push(text("·").size(TypeScale::CAPTION).color(hero_cs.faint))
+                        .push(
+                            text(wt.remote_workspace_ready)
+                                .size(TypeScale::CAPTION)
+                                .font(style::ui_font())
+                                .color(hero_cs.muted),
+                        );
+                }
 
                 let hero_view = column![
-                    emblem,
-                    container(heading).padding(Padding::ZERO.top(14.0)),
+                    container(heading),
                     container(meta).padding(Padding::ZERO.top(8.0).bottom(22.0)),
                 ]
                 .align_x(Center)
@@ -2601,7 +2536,7 @@ impl Workbench {
             motion::DraftDockConfig {
                 progress: dock_progress,
                 is_draft: project_draft,
-                gutter: CONTENT_GUTTER,
+                draft_left,
                 draft_width: draft_chat_width,
                 dock_width: conv_chat_width,
                 dock_left: conv_left,
@@ -2626,26 +2561,31 @@ impl Workbench {
         )
         .into();
 
-        let mut workspace_row = row![main_stage].width(Fill).height(Fill);
+        // Keep the Scrollable in the same widget tree when the floating details card appears or disappears.
+        let mut conversation = Stack::new().push(main_stage).width(Fill).height(Fill);
         if details_open || details_progress > 0.001 {
-            let details_cs = cs.with_alpha(details_progress);
+            let opacity = motion::popover_opacity(details_progress, details_open);
+            let details_cs = cs.with_alpha(opacity);
             let right = self
                 .details
                 .view(
                     state.session.as_ref().map(|session| session.environment()),
-                    state.remote.is_some(),
                     thread,
                     details_width,
                     details_cs,
                 )
                 .map(Message::Details);
-            workspace_row = workspace_row.push(
-                motion::clipped_width(animated_details, details_width, right)
-                    .height(Fill)
-                    .interactive(details_open),
+            conversation = conversation.push(
+                container(motion::popover_reveal(
+                    details_progress,
+                    details_open,
+                    right,
+                ))
+                .padding(Padding::new(DETAILS_INSET).right(DETAILS_RIGHT_INSET))
+                .align_right(Fill),
             );
         }
-        self.with_bottom_terminal(workspace_row.into(), appearance, cs)
+        self.with_bottom_terminal(conversation.into(), appearance, cs)
     }
 
     fn with_bottom_terminal<'a>(
@@ -2683,25 +2623,30 @@ impl Workbench {
         }
     }
 
-    fn home_view<'a>(
-        &'a self,
-        state: &'a Backend,
-        settings: &'a Settings,
-        cs: Colors,
-    ) -> Element<'a, Message> {
-        home::view(home::Props {
-            workspace: &state.workspace,
-            providers: state.providers.as_ref(),
-            keybindings: &settings.keybindings,
-            project_order: settings.preferences.project_order,
-            connecting: state.is_connecting(),
-            requested: self.requested.as_deref(),
-            error: self.error.as_deref().or(state.error.as_deref()),
-            can_retry: state.error.is_some(),
-            remote: state.remote.is_some(),
-            cs,
-        })
-        .map(Message::Home)
+    fn empty<'a>(&'a self, state: &'a Backend, cs: Colors) -> Element<'a, Message> {
+        let wt = i18n::workbench();
+        let mut info = empty(wt.open_workspace).icon(lucide::BOX);
+        if let Some(error) = self.error.as_deref().or(state.error.as_deref()) {
+            info = info.extra(
+                style::ui_text(error)
+                    .size(style::text_size())
+                    .color(cs.danger),
+            );
+            if state.error.is_some() {
+                info = info.content(
+                    style::control(i18n::common().retry, ButtonStyle::Primary)
+                        .on_press(Message::Retry),
+                );
+            }
+        } else if self.requested.is_some() || state.is_connecting() {
+            info = info.description(wt.opening_workspace);
+        } else {
+            info = info.content(
+                style::control(wt.add_project, ButtonStyle::Primary)
+                    .on_press(Message::Sidebar(sidebar::Message::OpenFolder)),
+            );
+        }
+        container(info).center(Fill).into()
     }
 }
 

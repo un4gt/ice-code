@@ -160,6 +160,11 @@ const ROWS: &[(Page, &[Row])] = &[
                 "language lang locale english chinese 中文 简体中文 语言",
             ),
             row_entry("Thread details", |l| l.settings().thread_details_title),
+            row_with_keywords(
+                "Animations",
+                |l| l.settings().animations_title,
+                "animation animations motion transition reduce 动画 动效 过渡",
+            ),
             row_entry("Chat width", |l| l.settings().chat_width_title),
             row_with_keywords(
                 "Interface font",

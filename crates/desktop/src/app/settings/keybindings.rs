@@ -150,13 +150,6 @@ impl Keybindings {
             .map_or(command.default, String::as_str)
     }
 
-    pub(in crate::app) fn chord_for(&self, id: &str) -> Option<&str> {
-        COMMANDS
-            .iter()
-            .find(|command| command.id == id)
-            .map(|command| self.label(command))
-    }
-
     pub(in crate::app) fn shortcut(&self, key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
         if let Some(label) = chord(key, modifiers)
             && let Some(command) = COMMANDS.iter().find(|command| self.label(command) == label)

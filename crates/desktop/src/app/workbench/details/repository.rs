@@ -357,7 +357,7 @@ impl Pane {
         if let Some(error) = error {
             body = body.push(error_text(error, cs));
         }
-        let base = container(body.width(Fill)).padding([2, 2]);
+        let base = container(body.width(Fill)).padding([4, 6]);
         Some(self.commit_dialog(base.into(), cs))
     }
 

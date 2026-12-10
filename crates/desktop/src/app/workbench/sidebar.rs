@@ -22,12 +22,11 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::composer::DraftRow;
 use crate::app::{
-    brand,
-    i18n::{self, Locale},
+    i18n,
     motion::{self, Spring, SpringParams},
     scrolling,
     settings::ProjectOrder,
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
     titlebar, updates,
 };
 
@@ -37,7 +36,7 @@ mod menu;
 pub(in crate::app) mod snooze;
 mod thread_row;
 
-pub(super) use list::{draft_heading, ordered_projects, recent_project};
+pub(super) use list::{draft_heading, recent_project};
 
 pub(in crate::app) const SEARCH: &str = "sidebar-search";
 
@@ -60,7 +59,6 @@ pub(in crate::app) enum Message {
     CloseSearch,
     Match(String, String),
     Toggle,
-    Home,
     ToggleProjects,
     ToggleActive,
     ToggleWorking,
@@ -87,7 +85,6 @@ pub(super) enum Action {
     History {
         forward: bool,
     },
-    Home,
     OpenFolder,
     NewThread,
     Project(String),
@@ -395,10 +392,6 @@ impl Sidebar {
                 self.archived = !self.archived;
                 self.sync_search_section_springs();
             }
-            Message::Home => {
-                self.dismiss();
-                return Action::Home;
-            }
             Message::Back => return Action::History { forward: false },
             Message::Forward => return Action::History { forward: true },
             Message::OpenFolder => return Action::OpenFolder,
@@ -570,7 +563,6 @@ impl Sidebar {
         &'a self,
         can_go_back: bool,
         can_go_forward: bool,
-        at_home: bool,
         cs: Colors,
     ) -> Element<'a, Message> {
         let wt = i18n::workbench();
@@ -581,9 +573,16 @@ impl Sidebar {
         let search_visible = search_open || search_progress > MOTION_EPSILON;
 
         let brand_layer: Element<'a, Message> = if brand_visible {
-            let mut controls = iced::widget::Row::new().spacing(2).align_y(Center);
+            let mut left_controls = iced::widget::Row::new()
+                .push(titlebar::brand_button(
+                    lucide::PANEL_LEFT,
+                    wt.toggle_sidebar,
+                    Some(Message::Toggle),
+                ))
+                .spacing(2)
+                .align_y(Center);
             if can_go_back || can_go_forward {
-                controls = controls
+                left_controls = left_controls
                     .push(titlebar::brand_button(
                         lucide::ARROW_LEFT,
                         wt.back,
@@ -595,33 +594,12 @@ impl Sidebar {
                         can_go_forward.then_some(Message::Forward),
                     ));
             }
-            controls = controls
-                .push(titlebar::brand_button(
-                    lucide::SEARCH,
-                    wt.search_placeholder,
-                    Some(Message::FocusSearch),
-                ))
-                .push(titlebar::brand_button(
-                    lucide::PANEL_LEFT,
-                    wt.toggle_sidebar,
-                    Some(Message::Toggle),
-                ));
-            let brand_home = tooltip(
-                style::control_with(
-                    brand::titlebar_logo(cs.dark),
-                    if at_home {
-                        ButtonStyle::Selected
-                    } else {
-                        ButtonStyle::Plain
-                    },
-                )
-                .size(Size::Xs)
-                .padding_x(4.0)
-                .on_press(Message::Home),
-                wt.home_title,
-            )
-            .side(shadcn_iced::primitive::Side::Bottom);
-            let brand_bar = row![brand_home, Space::new().width(Fill), controls]
+            let search_button = titlebar::brand_button(
+                lucide::SEARCH,
+                wt.search_placeholder,
+                Some(Message::FocusSearch),
+            );
+            let brand_bar = row![left_controls, Space::new().width(Fill), search_button]
                 .spacing(4)
                 .align_y(Center)
                 .width(Fill)
@@ -630,7 +608,7 @@ impl Sidebar {
                     top: 0.0,
                     right: 8.0,
                     bottom: 0.0,
-                    left: 12.0,
+                    left: 10.0,
                 });
             let opacity = (1.0 - search_progress * 1.5).clamp(0.0, 1.0);
             let offset = if search_progress <= MOTION_EPSILON {
@@ -753,143 +731,20 @@ impl Sidebar {
             tooltip(trigger, view.updates.description()).into()
         });
 
-        let status_color = if view.is_remote {
-            body_cs.accent
-        } else {
-            body_cs.success
-        };
-        let status_label = if view.is_remote {
-            view.environment
-                .map(|env| short(env.name.trim(), 10))
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| wt.remote_workspace_ready.to_owned())
-        } else if matches!(locale, Locale::ZhCn) {
-            wt.local_ready.to_owned()
-        } else {
-            wt.local.to_owned()
-        };
-        let status_tip = if view.is_remote {
-            wt.remote_workspace_ready
-        } else {
-            wt.local_workspace_ready
-        };
-        let status_badge = tooltip(
-            row![
-                style::surface(Space::new(), status_color, Radius::PILL)
-                    .width(6)
-                    .height(6),
-                style::ui_text(status_label)
-                    .size(style::scaled(TypeScale::MICRO))
-                    .color(body_cs.muted)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(5)
-            .align_y(Center),
-            status_tip,
-        )
-        .side(Side::Top);
-
-        let new_enabled = view.project.is_some();
-        let keycap = style::bordered_surface(
-            style::ui_text("Ctrl+N")
-                .size(style::scaled(TypeScale::MICRO))
-                .color(body_cs.faint)
-                .wrapping(text::Wrapping::None),
-            body_cs.surface_subtle,
-            body_cs.border_subtle,
-            Radius::XS,
-        )
-        .padding([2, 5]);
-        let new_conversation = tooltip(
-            Pressable::new(
-                row![
-                    lucide::PLUS.sized(14).color(if new_enabled {
-                        body_cs.accent
-                    } else {
-                        body_cs.faint
-                    }),
-                    style::ui_text(wt.new_conversation)
-                        .size(style::scaled(TypeScale::UI))
-                        .font(style::ui_font_medium())
-                        .color(if new_enabled {
-                            body_cs.text
-                        } else {
-                            body_cs.faint
-                        })
-                        .wrapping(text::Wrapping::None),
-                    Space::new().width(Fill),
-                    keycap,
-                ]
-                .spacing(7)
-                .align_y(Center)
-                .width(Fill)
-                .height(Fill),
-            )
-            .width(Fill)
-            .height(34)
-            .padding([0, 8])
-            .focusable(true)
-            .on_press_maybe(view.project.map(|_| Message::NewThread))
-            .style(move |_theme, status| {
-                let radius = Radius::MD + 1.0;
-                if !new_enabled {
-                    return iced_button::Style {
-                        background: Some(body_cs.surface_subtle.into()),
-                        text_color: body_cs.faint,
-                        border: border::rounded(radius)
-                            .width(1)
-                            .color(body_cs.border_subtle),
-                        ..Default::default()
-                    };
-                }
-                let (background, stroke) = match status {
-                    iced_button::Status::Hovered => (
-                        if body_cs.dark {
-                            body_cs.elevated
-                        } else {
-                            body_cs.surface
-                        },
-                        body_cs.border_strong,
-                    ),
-                    iced_button::Status::Pressed => (body_cs.surface_subtle, body_cs.border_strong),
-                    _ => (body_cs.surface, body_cs.border),
-                };
-                iced_button::Style {
-                    background: Some(background.into()),
-                    text_color: body_cs.text,
-                    border: border::rounded(radius).width(1).color(stroke),
-                    shadow: if body_cs.dark {
-                        iced::Shadow::default()
-                    } else {
-                        style::shadow_alpha(ShadowLevel::Subtle, false, opacity)
-                    },
-                    ..Default::default()
-                }
-            }),
-            wt.new_thread_shortcut,
-        )
-        .side(Side::Right);
         let projects = self.project_accordion(view, now, body_cs);
-        let actions = column![new_conversation, projects]
+        let actions = container(projects)
             .padding(Padding {
-                top: 6.0,
+                top: 4.0,
                 right: 8.0,
-                bottom: 8.0,
+                bottom: 4.0,
                 left: 8.0,
             })
-            .spacing(6)
             .width(Fill);
-        let footer = row![
-            settings,
-            usage,
-            Space::new().width(Fill),
-            update,
-            status_badge,
-        ]
-        .align_y(Center)
-        .spacing(2)
-        .padding([0, 10])
-        .height(44);
+        let footer = row![settings, usage, Space::new().width(Fill), update]
+            .align_y(Center)
+            .spacing(2)
+            .padding([0, 10])
+            .height(44);
         let expanded_body = column![
             actions,
             style::hairline_h(body_cs.border_subtle, 12.0),
@@ -934,12 +789,11 @@ impl Sidebar {
         };
         let trigger = style::control_with(
             row![
-                lucide::FOLDER.sized(13.5).color(cs.muted),
                 style::ui_text(wt.projects_title)
                     .size(style::scaled(TypeScale::CAPTION))
                     .font(style::ui_font_medium())
                     .color(cs.muted),
-                style::ui_text(format!("· {}", projects.len()))
+                style::ui_text(projects.len().to_string())
                     .size(style::scaled(TypeScale::MICRO))
                     .color(cs.faint),
                 chevron.sized(12).color(cs.faint),
@@ -948,36 +802,27 @@ impl Sidebar {
             .spacing(6)
             .align_y(Center)
             .width(Fill),
-            ButtonStyle::Plain,
+            ButtonStyle::Quiet,
         )
         .size(Size::Sm)
         .width(Fill)
         .padding_x(7.0)
         .on_press(Message::ToggleProjects);
 
-        let add_project_btn = tooltip(
-            Pressable::new(container(lucide::PLUS.sized(14)).center(Fill))
-                .width(24)
-                .height(24)
-                .on_press(Message::OpenFolder)
-                .style(move |_theme, status| {
-                    let (background, text_color) = match status {
-                        iced_button::Status::Hovered => (Some(cs.hover), cs.text),
-                        iced_button::Status::Pressed => (Some(cs.selected), cs.accent),
-                        _ => (None, cs.muted),
-                    };
-                    iced_button::Style {
-                        background: background.map(Into::into),
-                        text_color,
-                        border: border::rounded(Radius::SM),
-                        ..Default::default()
-                    }
-                }),
+        let add_project = section_action_button(
+            lucide::FOLDER_PLUS,
             wt.add_project,
-        )
-        .side(Side::Right);
+            Some(Message::OpenFolder),
+            cs,
+        );
+        let new_thread = section_action_button(
+            lucide::SQUARE_PEN,
+            wt.new_thread_shortcut,
+            view.project.map(|_| Message::NewThread),
+            cs,
+        );
 
-        let header_row = row![trigger, add_project_btn]
+        let header_row = row![trigger, add_project, new_thread]
             .align_y(Center)
             .spacing(2)
             .width(Fill);
@@ -1025,6 +870,45 @@ impl Sidebar {
         .width(Fill)
         .into()
     }
+}
+
+fn section_action_button<'a>(
+    icon: shadcn_iced::Icon,
+    label: &'a str,
+    on_press: Option<Message>,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let disabled = on_press.is_none();
+    tooltip(
+        Pressable::new(container(icon.sized(14)).center(Fill))
+            .width(24)
+            .height(24)
+            .on_press_maybe(on_press)
+            .style(move |_theme, status| {
+                if disabled {
+                    return iced_button::Style {
+                        background: None,
+                        text_color: cs.faint,
+                        border: border::rounded(Radius::SM),
+                        ..Default::default()
+                    };
+                }
+                let (background, text_color) = match status {
+                    iced_button::Status::Hovered => (Some(cs.hover), cs.text),
+                    iced_button::Status::Pressed => (Some(cs.selected), cs.accent),
+                    _ => (None, cs.muted),
+                };
+                iced_button::Style {
+                    background: background.map(Into::into),
+                    text_color,
+                    border: border::rounded(Radius::SM),
+                    ..Default::default()
+                }
+            }),
+        label,
+    )
+    .side(Side::Bottom)
+    .into()
 }
 
 fn fade_in(progress: f32, threshold: f32) -> f32 {

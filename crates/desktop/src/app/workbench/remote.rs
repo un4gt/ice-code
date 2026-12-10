@@ -191,9 +191,7 @@ impl Workspace {
             | Message::RightPanel(_)
             | Message::Details(_)
             | Message::Agents(_)
-            | Message::Home(
-                super::home::Message::Retry | super::home::Message::ConfigureProviders,
-            ) => {
+            | Message::Retry => {
                 self.workbench
                     .notifications
                     .show_warning_message(i18n::panels().requires_local_workspace);

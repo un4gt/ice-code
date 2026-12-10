@@ -106,7 +106,6 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
         paths.userdata_dir().display()
     );
     let boot = move || {
-        motion::sync_system_preference();
         let userdata = paths.userdata_dir();
         #[cfg(windows)]
         let (accessibility, listen) = accessibility::Bridge::new();

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -10,11 +8,9 @@ use iced::time::Instant;
 
 mod widgets;
 
-#[allow(unused_imports)]
 pub(in crate::app) use widgets::{
-    BreathingDot, ClippedWidth, Collapse, DraftDockConfig, DraftDockStage, Inert, Reveal,
-    TabIndicator, breathing_dot, clipped_width, collapse, draft_dock_stage, inert, modal_opacity,
-    modal_reveal, popover_opacity, popover_reveal, reveal, tab_indicator,
+    DraftDockConfig, breathing_dot, clipped_width, collapse, draft_dock_stage, inert,
+    modal_opacity, modal_reveal, popover_opacity, popover_reveal, reveal, tab_indicator,
 };
 
 /// Upper bound on a single frame delta so animations always advance on real wall-clock
@@ -24,7 +20,6 @@ pub(in crate::app) const MAX_FRAME_DT: f32 = 0.50;
 /// ease-in lag while preserving smooth multi-frame progression on 60Hz displays.
 pub(in crate::app) const FIRST_FRAME_DT: f32 = 1.0 / 120.0;
 const DEFAULT_REST_DELTA: f32 = 0.008;
-const EXIT_DURATION_SCALE: f32 = 0.68;
 const MOUNT_EPSILON: f32 = 0.008;
 const REMAINING_SNAP_SECS: f32 = 0.004;
 const LIGHT_BACKDROP_MAX_ALPHA: f32 = 0.26;
@@ -81,43 +76,6 @@ pub(in crate::app) fn set_enabled(enabled: bool) {
     shadcn_iced::animation::set_enabled(false);
 }
 
-/// Reads the OS reduced-motion setting and synchronizes desktop motion.
-///
-/// On Windows this queries `SPI_GETCLIENTAREAANIMATION`; when the user disables
-/// client-area animations in Windows Accessibility settings, motion snaps instantly.
-pub(in crate::app) fn sync_system_preference() -> bool {
-    #[cfg(all(windows, not(test)))]
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-        };
-
-        let mut client_area_animation: i32 = 1;
-        // SAFETY: `SystemParametersInfoW` writes a 4-byte `BOOL` into `client_area_animation`.
-        let ok = unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some((&raw mut client_area_animation).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        }
-        .is_ok();
-        if ok {
-            let enabled = client_area_animation != 0;
-            set_enabled(enabled);
-            return enabled;
-        }
-        set_enabled(is_enabled());
-        is_enabled()
-    }
-    #[cfg(not(all(windows, not(test))))]
-    {
-        shadcn_iced::animation::set_enabled(false);
-        is_enabled()
-    }
-}
-
 /// Computes the modal scrim opacity for a normalized visibility `progress` (`[0.0, 1.0]`).
 pub(in crate::app) fn backdrop_alpha(progress: f32, dark: bool) -> f32 {
     let max_alpha = if dark {
@@ -172,16 +130,6 @@ impl SpringParams {
     /// Clean, decisive modal overlay transitions (settings, usage, gallery): 130ms enter / 100ms exit.
     pub const GENTLE: Self = Self::with_exit_ms(130.0, 100.0);
 
-    /// Creates timing parameters from enter duration in milliseconds (exit defaults to ~68%).
-    pub const fn from_ms(duration_ms: f32) -> Self {
-        let secs = duration_ms / 1000.0;
-        Self {
-            duration_secs: secs,
-            exit_duration_secs: secs * EXIT_DURATION_SCALE,
-            rest_delta: DEFAULT_REST_DELTA,
-        }
-    }
-
     /// Creates timing parameters with explicit enter and exit durations in milliseconds.
     pub const fn with_exit_ms(enter_ms: f32, exit_ms: f32) -> Self {
         Self {
@@ -194,18 +142,6 @@ impl SpringParams {
     pub const fn with_precision(mut self, rest_delta: f32, _rest_velocity: f32) -> Self {
         self.rest_delta = rest_delta;
         self
-    }
-
-    /// Scales transition speed by `factor` (e.g. `1.5` makes the transition finish in 2/3 time).
-    pub fn scaled_speed(self, factor: f32) -> Self {
-        if !factor.is_finite() || factor <= 0.0 {
-            return self;
-        }
-        Self {
-            duration_secs: self.duration_secs / factor,
-            exit_duration_secs: self.exit_duration_secs / factor,
-            ..self
-        }
     }
 
     /// Returns the faster exit timing variant for dismiss transitions.
@@ -412,22 +348,6 @@ impl Presence {
         }
     }
 
-    /// Creates a presence settled in the open (`1.0`) state.
-    pub fn open(params: SpringParams) -> Self {
-        Self {
-            enter: params,
-            exit: params.exit(),
-            spring: Spring::settled(1.0, params),
-            open: true,
-        }
-    }
-
-    /// Overrides the timing parameters used while exiting.
-    pub const fn with_exit_params(mut self, exit: SpringParams) -> Self {
-        self.exit = exit;
-        self
-    }
-
     /// Transitions the logical visibility to `open`, animating enter or faster exit.
     pub fn set_open(&mut self, open: bool) {
         self.open = open;
@@ -509,10 +429,6 @@ impl<K> SpringMap<K> {
 
     pub fn is_animating(&self) -> bool {
         self.springs.values().any(Spring::is_active)
-    }
-
-    pub fn clear(&mut self) {
-        self.springs.clear();
     }
 }
 

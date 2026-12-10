@@ -67,6 +67,7 @@ pub(super) struct Preferences {
     pub in_app_notifications: bool,
     pub notification_mode: super::notifications::Mode,
     pub show_details: bool,
+    pub animations: bool,
     pub show_timestamps: bool,
     pub show_skills_in_slash_menu: bool,
     pub time_format: TimeFormat,
@@ -93,6 +94,7 @@ impl Preferences {
         in_app_notifications: false,
         notification_mode: super::notifications::Mode::Off,
         show_details: true,
+        animations: true,
         show_timestamps: false,
         show_skills_in_slash_menu: true,
         time_format: TimeFormat::TwentyFourHour,
@@ -403,6 +405,7 @@ pub(super) enum Message {
     DiffLayout(DiffLayout),
     PullRequestsInApp(bool),
     ShowDetails(bool),
+    Animations(bool),
     DisplayLanguage(Language),
     InAppNotifications(bool),
     NotificationMode(super::notifications::Mode),
@@ -585,19 +588,6 @@ struct DeviceSettings {
     keybindings: keybindings::Keybindings,
 }
 
-/// Resolves the initial display locale from persisted desktop config without side effects,
-/// so `iced::Settings::default_font` can select crisp Windows CJK fonts on boot.
-#[allow(dead_code)]
-pub(super) fn initial_locale(config: &ConfigFile) -> Locale {
-    let system = i18n::detect_system_locale();
-    let language = config
-        .read_section::<DeviceSettings>("desktop")
-        .ok()
-        .flatten()
-        .map_or(Language::System, |device| device.preferences.language);
-    language.resolve(system)
-}
-
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct SavedState {
@@ -665,11 +655,6 @@ impl Settings {
         if self.project.is_some() {
             self.page = Page::Projects;
         }
-    }
-
-    pub(super) fn show_providers(&mut self) {
-        self.show(None);
-        self.page = Page::Providers;
     }
 
     fn select_project(&mut self, project: Option<&Project>) {
@@ -833,6 +818,7 @@ impl Settings {
         };
         i18n::set_active_locale(settings.locale());
         settings.preferences.typography.apply_ui();
+        motion::set_enabled(settings.preferences.animations);
         settings
     }
 
@@ -1183,6 +1169,9 @@ impl Settings {
             Message::ShowDetails(show) => {
                 self.change(|device| device.preferences.show_details = show)
             }
+            Message::Animations(enabled) => {
+                self.change(|device| device.preferences.animations = enabled)
+            }
             Message::DisplayLanguage(language) => {
                 self.change(|device| device.preferences.language = language)
             }
@@ -1304,6 +1293,7 @@ impl Settings {
         self.default_projects_dir = device.default_projects_dir;
         i18n::set_active_locale(self.locale());
         self.preferences.typography.apply_ui();
+        motion::set_enabled(self.preferences.animations);
         Ok(())
     }
 
@@ -1608,6 +1598,13 @@ impl Settings {
                                 t.thread_details_desc,
                                 switch(self.preferences.show_details)
                                     .on_toggle(Message::ShowDetails),
+                            ),
+                            separator(),
+                            setting_keyed(
+                                "Animations",
+                                t.animations_title,
+                                t.animations_desc,
+                                switch(self.preferences.animations).on_toggle(Message::Animations),
                             ),
                         ],
                     ))
@@ -2232,6 +2229,23 @@ mod tests {
         assert_eq!(resettable.preferences.language, Language::System);
         assert_eq!(resettable.locale(), Locale::ZhCn);
         assert_eq!(i18n::current(), Locale::ZhCn);
+        Ok(())
+    }
+
+    #[test]
+    fn animations_preference_persists_and_resets() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut settings = Settings::load_for_test(directory.path());
+        assert!(settings.preferences.animations);
+
+        settings.update(Message::Animations(false));
+        assert!(!settings.preferences.animations);
+
+        let mut reloaded = Settings::load_for_test(directory.path());
+        assert!(!reloaded.preferences.animations);
+
+        reloaded.update(Message::RestoreDefaults);
+        assert!(reloaded.preferences.animations);
         Ok(())
     }
 }

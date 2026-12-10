@@ -46,7 +46,6 @@ pub(super) fn text_xs() -> f32 {
 /// Unified typography scale aligned with the Alpine Craft V2 desktop specification.
 pub(super) struct TypeScale;
 
-#[allow(dead_code)]
 impl TypeScale {
     pub(super) const MICRO: f32 = 11.0;
     pub(super) const CAPTION: f32 = 12.0;
@@ -54,16 +53,12 @@ impl TypeScale {
     pub(super) const BODY: f32 = 14.0;
     pub(super) const MONO: f32 = 13.0;
     pub(super) const SUBTITLE: f32 = 15.5;
-    pub(super) const TITLE: f32 = 20.0;
-    pub(super) const DISPLAY: f32 = 26.0;
-    pub(super) const KPI: f32 = 30.0;
 }
 
 /// Platform- and locale-aware UI regular font.
 /// On Windows with Simplified Chinese, selects `Microsoft YaHei UI` directly so
 /// CJK and Latin glyphs share crisp metrics and hinting instead of falling back
 /// from a Latin-only font.
-#[allow(dead_code)]
 pub(super) fn font_ui(locale: Locale) -> Font {
     if ice_ui::ui_font_family() != ice_ui::FontFamily::Default {
         return ui_font();
@@ -80,7 +75,6 @@ pub(super) fn font_ui(locale: Locale) -> Font {
 /// On Windows with Simplified Chinese, `Microsoft YaHei UI` ships 300/400/700 weights
 /// (no 500/600), so mapping to `Weight::Bold` hits crisp `msyhbd.ttc` bold glyphs
 /// instead of silently falling back to Regular 400.
-#[allow(dead_code)]
 pub(super) fn font_medium(locale: Locale) -> Font {
     if ice_ui::ui_font_family() != ice_ui::FontFamily::Default {
         return ui_font_medium();
@@ -97,7 +91,6 @@ pub(super) fn font_medium(locale: Locale) -> Font {
 }
 
 /// Platform- and locale-aware heading/display font (draft title, section headers, modals).
-#[allow(dead_code)]
 pub(super) fn font_heading(locale: Locale) -> Font {
     if ice_ui::ui_font_family() != ice_ui::FontFamily::Default {
         return ui_font_semibold();
@@ -114,7 +107,6 @@ pub(super) fn font_heading(locale: Locale) -> Font {
 }
 
 /// Default application font passed to `iced::Settings::default_font`.
-#[allow(dead_code)]
 pub(super) fn default_font(locale: Locale) -> Font {
     font_ui(locale)
 }
@@ -122,7 +114,6 @@ pub(super) fn default_font(locale: Locale) -> Font {
 /// Unified corner radius scale across chrome, cards, popovers, and modals.
 pub(super) struct Radius;
 
-#[allow(dead_code)]
 impl Radius {
     pub(super) const XS: f32 = 4.0;
     pub(super) const SM: f32 = 6.0;
@@ -132,17 +123,14 @@ impl Radius {
     pub(super) const PILL: f32 = 999.0;
 }
 
-/// Elevation shadow tiers. Static panels use `None`; floating chrome and modals step up cleanly.
+/// Elevation shadow tiers. Static panels use no shadow; floating chrome and modals step up cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum ShadowLevel {
-    None,
     Subtle,
     Floating,
     Modal,
 }
 
-#[allow(dead_code)]
 pub(super) fn shadow(level: ShadowLevel, dark: bool) -> Shadow {
     shadow_alpha(level, dark, 1.0)
 }
@@ -153,7 +141,6 @@ pub(super) fn shadow_alpha(level: ShadowLevel, dark: bool, alpha: f32) -> Shadow
         return Shadow::default();
     }
     match (level, dark) {
-        (ShadowLevel::None, _) => Shadow::default(),
         (ShadowLevel::Subtle, false) => Shadow {
             color: Color::from_rgba8(15, 23, 42, 0.05 * alpha),
             offset: Vector::new(0.0, 1.5),
@@ -188,7 +175,6 @@ pub(super) fn shadow_alpha(level: ShadowLevel, dark: bool, alpha: f32) -> Shadow
 }
 
 /// Blends `a` over `b` by factor `t` (`t = 0.0` yields `b`, `t = 1.0` yields `a`).
-#[allow(dead_code)]
 pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
     Color::from_rgba(
@@ -218,7 +204,6 @@ impl std::fmt::Display for Appearance {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(super) struct Colors {
     pub dark: bool,
     pub opacity: f32,
@@ -253,13 +238,11 @@ pub(super) struct Colors {
 
 impl Colors {
     /// Layer 0 unified outer frame & sidebar background (`chrome` role).
-    #[allow(dead_code)]
     pub(super) const fn chrome(self) -> Color {
         self.sidebar
     }
 
     /// Layer 1 inset paper workspace canvas background (`canvas` role).
-    #[allow(dead_code)]
     pub(super) const fn canvas(self) -> Color {
         self.background
     }
@@ -655,15 +638,6 @@ impl Appearance {
         colors.terminal_cursor = get("terminalCursor").unwrap_or(colors.accent);
         colors.terminal_selection = get("terminalSelection").unwrap_or(colors.selected);
         (base, colors)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn environment_theme(
-        self,
-        prefs: &ThemePreferences,
-        system: iced::theme::Mode,
-    ) -> Theme {
-        resolve_theme(self, prefs, system).2
     }
 
     fn build_palette(self, cs: Colors, name: &str) -> Theme {
@@ -1182,7 +1156,6 @@ pub(super) fn surface<'a, M: 'a>(
     })
 }
 
-#[allow(dead_code)]
 pub(super) fn bordered_surface<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     fill: Color,
@@ -1196,7 +1169,6 @@ pub(super) fn bordered_surface<'a, M: 'a>(
     })
 }
 
-#[allow(dead_code)]
 pub(super) fn elevated_surface<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     fill: Color,
@@ -1225,7 +1197,6 @@ pub(super) fn elevated_surface_alpha<'a, M: 'a>(
     })
 }
 
-#[allow(dead_code)]
 pub(super) fn hairline_h<'a, M: 'a>(color: Color, inset_x: f32) -> Element<'a, M> {
     container(
         container(Space::new())
@@ -1238,7 +1209,6 @@ pub(super) fn hairline_h<'a, M: 'a>(color: Color, inset_x: f32) -> Element<'a, M
     .into()
 }
 
-#[allow(dead_code)]
 pub(super) fn hairline_v<'a, M: 'a>(color: Color, height: f32) -> Element<'a, M> {
     container(Space::new())
         .width(1)
@@ -1371,25 +1341,11 @@ pub(super) fn soft_icon_button<'a, M: Clone + 'a>(
         .into()
 }
 
-#[allow(dead_code)]
 pub(super) fn project_icon<'a, M: 'a>(name: &str) -> Container<'a, M> {
-    project_icon_with_emphasis(name, 18.0, true)
-}
-
-#[allow(dead_code)]
-pub(super) fn project_icon_subtle<'a, M: 'a>(name: &str, active: bool) -> Container<'a, M> {
-    project_icon_with_emphasis(name, 18.0, active)
+    project_icon_sized(name, 18.0)
 }
 
 pub(super) fn project_icon_sized<'a, M: 'a>(name: &str, size: f32) -> Container<'a, M> {
-    project_icon_with_emphasis(name, size, true)
-}
-
-fn project_icon_with_emphasis<'a, M: 'a>(
-    name: &str,
-    size: f32,
-    emphasized: bool,
-) -> Container<'a, M> {
     let initials: String = name
         .chars()
         .filter(|ch| ch.is_alphanumeric())
@@ -1416,26 +1372,14 @@ fn project_icon_with_emphasis<'a, M: 'a>(
     .center(size)
     .clip(true)
     .style(move |theme| {
-        let palette = tokens(theme).palette;
-        if emphasized {
-            let accent = palette.sidebar_primary;
-            container::Style {
-                background: Some(accent.scale_alpha(0.13).into()),
-                text_color: Some(accent),
-                border: border::rounded(radius)
-                    .width(1)
-                    .color(accent.scale_alpha(0.22)),
-                ..Default::default()
-            }
-        } else {
-            container::Style {
-                background: Some(palette.muted_foreground.scale_alpha(0.10).into()),
-                text_color: Some(palette.muted_foreground),
-                border: border::rounded(radius)
-                    .width(1)
-                    .color(palette.muted_foreground.scale_alpha(0.16)),
-                ..Default::default()
-            }
+        let accent = tokens(theme).palette.sidebar_primary;
+        container::Style {
+            background: Some(accent.scale_alpha(0.13).into()),
+            text_color: Some(accent),
+            border: border::rounded(radius)
+                .width(1)
+                .color(accent.scale_alpha(0.22)),
+            ..Default::default()
         }
     })
 }
