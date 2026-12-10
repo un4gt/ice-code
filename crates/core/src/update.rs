@@ -1,30 +1,38 @@
-use std::{env, io, process::Command};
+use std::io;
 
-/// Run the updater installed beside the executable by cargo-dist.
+const REPOSITORY: Option<&str> = option_env!("ICE_RELEASE_REPOSITORY");
+
+/// Explain how to update the invoking Ice Code binary.
 pub fn run(package: &str, version: &str) -> io::Result<()> {
-    let helper =
-        env::current_exe()?.with_file_name(format!("{package}-update{}", env::consts::EXE_SUFFIX));
-    if !helper.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "Missing {}. Install this program with the shell or PowerShell installer from its release.",
-                helper.display()
+    let message = match package {
+        "ice-code-cli" => format!(
+            "CLI v{version} is bundled with Ice Code Desktop. Open Settings -> About in Ice Code Desktop to check for and install updates."
+        ),
+        _ => match repository() {
+            Some(repo) => format!(
+                "ice-server v{version} does not bundle a self-updater. Download a newer release or run ice-server-installer.sh from https://github.com/{repo}/releases (stop running instances before replacing the binary)."
             ),
-        ));
-    }
-    let mut command = Command::new(helper);
-    if version.contains("-nightly.") {
-        command.arg("--prerelease");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec())
-    }
-    #[cfg(not(unix))]
-    {
-        // Windows must release the running executable before it can be replaced.
-        command.spawn().map(|_| ())
-    }
+            None => format!(
+                "ice-server v{version} does not bundle a self-updater. Download a newer release or run ice-server-installer.sh from the GitHub Releases page (stop running instances before replacing the binary)."
+            ),
+        },
+    };
+    Err(io::Error::new(io::ErrorKind::Unsupported, message))
+}
+
+fn repository() -> Option<&'static str> {
+    REPOSITORY.filter(|repo| is_valid_repository(repo))
+}
+
+fn is_valid_repository(repo: &str) -> bool {
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    repo.split_once('/')
+        .is_some_and(|(owner, name)| valid(owner) && valid(name))
 }

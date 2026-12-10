@@ -1,5 +1,6 @@
 """Package Ice Code Desktop with Velopack and run end-to-end smoke checks."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -12,6 +13,11 @@ import tarfile
 import tempfile
 import zipfile
 
+try:
+    from scripts.ci.smoke import smoke as smoke_server
+except ModuleNotFoundError:
+    from smoke import smoke as smoke_server
+
 ROOT = Path(__file__).resolve().parents[2]
 PACK_ID = "IceCode"
 PACK_TITLE = "Ice Code"
@@ -21,6 +27,7 @@ SPLASH_PROGRESS_COLOR = "#6FEFD3"
 SETUP_MAGIC = b"ICESETUP"
 SETUP_FORMAT_VERSION = 1
 SETUP_TRAILER = struct.Struct("<8sIQQHH32s")
+ELF_MAGIC = b"\x7fELF"
 FORBIDDEN_WEB_SEGMENTS = frozenset({
     "node_modules",
     "@anthropic-ai",
@@ -43,44 +50,38 @@ def validate_web_dist(web_dir):
             raise ValueError(f"Unexpected runtime dependency in web-dist: {relative.as_posix()}")
 
 
-def stage_cli(artifacts, desktop_dir, target, dest_dir):
+def stage_cli(desktop_dir, target, dest_dir):
     windows = "windows" in target
     binary = "ice.exe" if windows else "ice"
+    src = desktop_dir / binary
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing lean CLI binary in Desktop staging directory: {src}")
     dest = dest_dir / binary
-    # Prefer the lean CLI built alongside Desktop (no duplicate embedded web-dist).
-    lean_cli = desktop_dir / binary
-    if lean_cli.is_file():
-        shutil.copy2(lean_cli, dest)
-        if not windows:
-            dest.chmod(0o755)
-        return dest
-    if windows:
-        archive_path = artifacts / f"ice-code-cli-{target}.zip"
-        with zipfile.ZipFile(archive_path) as archive:
-            member, = (name for name in archive.namelist() if Path(name).name == binary)
-            with archive.open(member) as source, dest.open("wb") as out:
-                shutil.copyfileobj(source, out)
-    else:
-        archive_path = artifacts / f"ice-code-cli-{target}.tar.xz"
-        with tarfile.open(archive_path) as archive:
-            member, = (m for m in archive if m.isfile() and Path(m.name).name == binary)
-            with archive.extractfile(member) as source, dest.open("wb") as out:
-                shutil.copyfileobj(source, out)
+    shutil.copy2(src, dest)
+    if not windows:
         dest.chmod(0o755)
     return dest
 
 
-def extract_wsl_server(artifacts, dest_dir, archive_override=None):
-    linux_server = archive_override or (artifacts / "ice-code-server-x86_64-unknown-linux-gnu.tar.xz")
-    if not linux_server.is_file():
-        raise FileNotFoundError(f"Missing Linux server archive for WSL: {linux_server}")
+def verify_elf_binary(path):
+    with path.open("rb") as handle:
+        header = handle.read(4)
+    if header != ELF_MAGIC:
+        raise ValueError(f"Expected Linux ELF binary for WSL server, got {header!r}: {path}")
+
+
+def stage_wsl_server(wsl_server, dest_dir):
+    if wsl_server is None or not wsl_server.is_file():
+        raise FileNotFoundError(f"Missing lean Linux server for WSL: {wsl_server}")
     wsl_dir = dest_dir / "wsl"
     wsl_dir.mkdir(parents=True, exist_ok=True)
     dest = wsl_dir / "ice-server"
-    with tarfile.open(linux_server) as archive:
-        member, = (m for m in archive if m.isfile() and Path(m.name).name == "ice-server")
-        with archive.extractfile(member) as source, dest.open("wb") as out:
+    if wsl_server.suffix == ".gz":
+        with gzip.open(wsl_server, "rb") as source, dest.open("wb") as out:
             shutil.copyfileobj(source, out)
+    else:
+        shutil.copy2(wsl_server, dest)
+    verify_elf_binary(dest)
     return dest
 
 
@@ -93,9 +94,15 @@ def extract_web_dist(web_tar, dest_dir):
     return web_dir
 
 
-def stage_pack_dir(artifacts, target, pack_dir, desktop_dir=None, web_tar=None, web_dir=None, wsl_server_archive=None):
+def stage_pack_dir(
+    desktop_dir,
+    target,
+    pack_dir,
+    web_tar=None,
+    web_dir=None,
+    wsl_server=None,
+):
     windows = "windows" in target
-    desktop_dir = desktop_dir or (artifacts / f"desktop-{target}")
     desktop_files = (
         ("ice-desktop.exe", "ice_grammars.dll")
         if windows
@@ -108,7 +115,7 @@ def stage_pack_dir(artifacts, target, pack_dir, desktop_dir=None, web_tar=None, 
         shutil.copy2(src, pack_dir / name)
 
     shutil.copy2(ROOT / "LICENSE.t3code", pack_dir / "LICENSE.t3code")
-    stage_cli(artifacts, desktop_dir, target, pack_dir)
+    stage_cli(desktop_dir, target, pack_dir)
 
     staged_web = desktop_dir / "web-dist"
     has_web = False
@@ -124,7 +131,7 @@ def stage_pack_dir(artifacts, target, pack_dir, desktop_dir=None, web_tar=None, 
         extract_web_dist(web_tar, pack_dir)
         has_web = True
     if windows:
-        extract_wsl_server(artifacts, pack_dir, archive_override=wsl_server_archive)
+        stage_wsl_server(wsl_server, pack_dir)
     return has_web
 
 
@@ -273,7 +280,8 @@ def smoke_windows(output_dir, version, expect_web):
         raise ValueError(f"Unexpected Windows setup payload verification output: {verified!r}")
 
     with tempfile.TemporaryDirectory() as tmp:
-        app_dir = extract_nupkg_app_dir(output_dir / nupkg, Path(tmp))
+        root = Path(tmp)
+        app_dir = extract_nupkg_app_dir(output_dir / nupkg, root / "app")
         exe = app_dir / "ice-desktop.exe"
         cli = app_dir / "ice.exe"
         library = app_dir / "ice_grammars.dll"
@@ -281,12 +289,15 @@ def smoke_windows(output_dir, version, expect_web):
         for required in (exe, cli, library, wsl_server):
             if not required.is_file():
                 raise ValueError(f"Windows package is missing {required.relative_to(app_dir)}")
+        verify_elf_binary(wsl_server)
         if expect_web and not (app_dir / "web-dist/index.html").is_file():
             raise ValueError("Windows package is missing web-dist/index.html")
         if subprocess.check_output([exe, "--version"], cwd=app_dir, text=True).strip() != f"ice-desktop {version}":
             raise ValueError("Incorrect packaged Desktop version")
         if subprocess.check_output([cli, "--version"], cwd=app_dir, text=True).strip() != f"ice {version}":
             raise ValueError("Incorrect packaged CLI version")
+        if expect_web:
+            smoke_server(cli, ["serve"], root / "cli-smoke", version)
         subprocess.run([exe, "--check-grammars"], cwd=app_dir, check=True)
         library.unlink()
         missing = subprocess.run([exe, "--check-grammars"], cwd=app_dir, capture_output=True)
@@ -328,6 +339,8 @@ def smoke_linux(output_dir, version, expect_web):
             raise ValueError("AppImage is missing usr/bin/web-dist/index.html")
         if subprocess.check_output([cli, "--version"], cwd=work, text=True).strip() != f"ice {version}":
             raise ValueError("Incorrect AppImage CLI version")
+        if expect_web:
+            smoke_server(cli, ["serve"], work / "cli-smoke", version)
         library.unlink()
         missing = subprocess.run([exe, "--check-grammars"], cwd=work, capture_output=True)
         if missing.returncode == 0 or b"grammar" not in missing.stderr:
@@ -335,23 +348,29 @@ def smoke_linux(output_dir, version, expect_web):
     print(f"Verified Linux Velopack AppImage payload for {version}.")
 
 
-def package(artifacts, output_dir, target, version, desktop_dir=None, web_tar=None, web_dir=None, wsl_server_archive=None):
-    resolved_desktop = desktop_dir or (artifacts / f"desktop-{target}")
+def package(
+    desktop_dir,
+    output_dir,
+    target,
+    version,
+    web_tar=None,
+    web_dir=None,
+    wsl_server=None,
+):
     with tempfile.TemporaryDirectory() as tmp:
         pack_dir = Path(tmp) / "pack"
         pack_dir.mkdir()
         has_web = stage_pack_dir(
-            artifacts,
+            desktop_dir,
             target,
             pack_dir,
-            desktop_dir=resolved_desktop,
             web_tar=web_tar,
             web_dir=web_dir,
-            wsl_server_archive=wsl_server_archive,
+            wsl_server=wsl_server,
         )
         run_vpk(pack_dir, output_dir, target, version)
     if "windows" in target:
-        bootstrapper = resolved_desktop / "ice-setup.exe"
+        bootstrapper = desktop_dir / "ice-setup.exe"
         wrap_windows_setup(output_dir / f"{PACK_ID}-win-Setup.exe", bootstrapper, version)
         smoke_windows(output_dir, version, expect_web=has_web)
     else:
@@ -360,18 +379,17 @@ def package(artifacts, output_dir, target, version, desktop_dir=None, web_tar=No
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Package Ice Code Desktop with Velopack.")
-    parser.add_argument("artifacts", type=Path, help="Directory holding cargo-dist archives.")
+    parser.add_argument("desktop_dir", type=Path, help="Directory with built Desktop binaries.")
     parser.add_argument("output_dir", type=Path, help="Destination directory for Velopack outputs.")
     parser.add_argument("target", help="Rust target triple.")
     parser.add_argument("version", help="Release version string.")
-    parser.add_argument("web_tar", nargs="?", type=Path, default=None, help="Optional web.tar.gz bundle.")
-    parser.add_argument("--desktop-dir", type=Path, default=None, help="Directory with built Desktop binaries.")
     parser.add_argument("--web-dir", type=Path, default=None, help="Unpacked web-dist directory.")
+    parser.add_argument("--web-tar", type=Path, default=None, help="Optional web.tar.gz bundle.")
     parser.add_argument(
-        "--wsl-server-archive",
+        "--wsl-server",
         type=Path,
         default=None,
-        help="Path to Linux ice-code-server .tar.xz archive for bundling wsl/ice-server on Windows.",
+        help="Path to lean Linux ice-server binary (or .gz) for bundling wsl/ice-server on Windows.",
     )
     return parser.parse_args(argv)
 
@@ -379,12 +397,11 @@ def parse_args(argv):
 if __name__ == "__main__":
     args = parse_args(sys.argv[1:])
     package(
-        args.artifacts,
+        args.desktop_dir,
         args.output_dir,
         args.target,
         args.version,
-        desktop_dir=args.desktop_dir,
         web_tar=args.web_tar,
         web_dir=args.web_dir,
-        wsl_server_archive=args.wsl_server_archive,
+        wsl_server=args.wsl_server,
     )

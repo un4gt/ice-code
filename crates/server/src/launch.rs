@@ -59,6 +59,9 @@ pub(crate) fn discover_web_dir_from(
     }
     if let Some(parent) = exe_dir {
         candidates.push(parent.join("web-dist"));
+        if let Some(grandparent) = parent.parent() {
+            candidates.push(grandparent.join("web-dist"));
+        }
         candidates.push(parent.join("apps/web/dist"));
     }
     if let Some(cwd) = cwd {

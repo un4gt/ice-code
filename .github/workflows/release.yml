@@ -37,7 +37,7 @@ jobs:
           FORCE_RELEASE: ${{ inputs.force || false }}
 
   linux:
-    name: Build & package Linux (web + CLI/Server + Velopack)
+    name: Build & package Linux (Web + Desktop + Server)
     needs: prepare
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
@@ -96,7 +96,6 @@ jobs:
           VITE_RELEASE_CHANNEL: nightly
           T3CODE_WEB_SOURCEMAP: 'false'
       - uses: ./.github/actions/rust
-      - uses: ./.github/actions/dist
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -106,27 +105,21 @@ jobs:
           python -c 'import os, pathlib; open(os.environ["GITHUB_PATH"], "a", encoding="utf8").write(str(pathlib.Path.home() / ".dotnet" / "tools") + "\n")'
       - name: Prepare manifests
         run: python scripts/ci/release.py --prepare "$VERSION"
-      - name: Build CLI and Server with cargo-dist
+      - name: Build Desktop, lean CLI/WSL server, and standalone Linux server
         run: |
-          dist build --tag "$TAG" --artifacts=local --target "$TARGET" --output-format=json > local.json
-          mkdir -p upload
-          dist print-upload-files-from-manifest --manifest local.json > local-files.txt
-          while IFS= read -r path; do cp -- "${path%$'\r'}" upload/; done < local-files.txt
-          cp local.json "upload/$TARGET-dist-manifest.json"
-          python scripts/ci/smoke.py upload "$TARGET" "$VERSION"
-        env:
-          ICE_WEB_DIST: ${{ github.workspace }}/web-source/apps/web/dist
-          GH_TOKEN: ${{ github.token }}
-          ICE_RELEASE_REPOSITORY: ${{ github.repository }}
-      - name: Build Desktop executable, grammar library, and lean CLI
-        run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
+          python packaging/desktop/build.py "$TARGET" desktop-stage \
+            --no-web \
+            --web-dist web-source/apps/web/dist \
+            --standalone-server "upload/ice-server-$TARGET.tar.gz"
+          python scripts/ci/smoke.py "upload/ice-server-$TARGET.tar.gz" "$VERSION"
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
       - name: Package and verify Linux Desktop with Velopack
         run: |
-          python scripts/ci/velopack_desktop.py upload upload/velopack "$TARGET" "$VERSION" \
-            --desktop-dir desktop-stage \
+          python scripts/ci/velopack_desktop.py desktop-stage upload/velopack "$TARGET" "$VERSION" \
             --web-dir web-source/apps/web/dist
+          mkdir -p upload/_internal
+          gzip -c desktop-stage/ice-server > upload/_internal/wsl-ice-server.gz
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
@@ -136,7 +129,7 @@ jobs:
           compression-level: 0
 
   windows:
-    name: Build & package Windows (CLI/Server + Velopack)
+    name: Build & package Windows (Desktop)
     needs: [prepare, linux]
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: windows-2022
@@ -148,12 +141,20 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $paths = @("${{ github.workspace }}", "${{ runner.temp }}", (Join-Path $env:USERPROFILE ".cargo"))
+            Add-MpPreference -ExclusionPath $paths -ErrorAction SilentlyContinue
+          } catch {
+            Write-Warning "Skipping Defender exclusion: $_"
+          }
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: ./.github/actions/rust
-      - uses: ./.github/actions/dist
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -170,28 +171,15 @@ jobs:
           python scripts/ci/release.py --prepare "$VERSION"
           mkdir -p apps/web/dist
           tar -C apps/web/dist -xzf linux-artifacts/_internal/web.tar.gz
-      - name: Build CLI and Server with cargo-dist
-        run: |
-          dist build --tag "$TAG" --artifacts=local --target "$TARGET" --output-format=json > local.json
-          mkdir -p upload
-          dist print-upload-files-from-manifest --manifest local.json > local-files.txt
-          while IFS= read -r path; do cp -- "${path%$'\r'}" upload/; done < local-files.txt
-          cp local.json "upload/$TARGET-dist-manifest.json"
-          python scripts/ci/smoke.py upload "$TARGET" "$VERSION"
-        env:
-          ICE_WEB_DIST: ${{ github.workspace }}/apps/web/dist
-          GH_TOKEN: ${{ github.token }}
-          ICE_RELEASE_REPOSITORY: ${{ github.repository }}
-      - name: Build Desktop executable, grammar library, lean CLI, and ice-setup
+      - name: Build Desktop, lean CLI, and ice-setup
         run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
       - name: Package and verify Windows Desktop with Velopack
         run: |
-          python scripts/ci/velopack_desktop.py upload upload/velopack "$TARGET" "$VERSION" \
-            --desktop-dir desktop-stage \
+          python scripts/ci/velopack_desktop.py desktop-stage upload/velopack "$TARGET" "$VERSION" \
             --web-dir apps/web/dist \
-            --wsl-server-archive linux-artifacts/ice-code-server-x86_64-unknown-linux-gnu.tar.xz
+            --wsl-server linux-artifacts/_internal/wsl-ice-server.gz
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -216,27 +204,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: ./.github/actions/dist
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: downloaded
           merge-multiple: true
-      - name: Generate CLI/Server installers and release-wide SHA256SUMS
+      - name: Assemble release assets, server installer, and SHA256SUMS
         run: |
           set -euo pipefail
-          mkdir -p target/distrib velopack-out
-          mv downloaded/velopack/* velopack-out/
-          rm -rf downloaded/velopack downloaded/_internal
-          mv downloaded/* target/distrib/
-          python scripts/ci/release.py --prepare "$VERSION"
-          python -c 'import glob,json,os; r=[r for f in glob.glob("target/distrib/*-dist-manifest.json") for r in json.load(open(f))["releases"]]; assert len(r)==4 and all(x["app_version"]==os.environ["VERSION"] and x["hosting"]["github"]["artifact_download_path"].endswith("/"+os.environ["TAG"]) for x in r)'
-          dist build --tag "$TAG" --artifacts=global --output-format=json > target/distrib/global-dist-manifest.json.tmp
-          mv target/distrib/global-dist-manifest.json{.tmp,}
-          dist manifest --tag "$TAG" --artifacts=all --no-local-paths --output-format=json > dist-manifest.json
-          python scripts/ci/collect.py dist dist-manifest.json target/distrib release
-          cp -f velopack-out/* release/
+          mkdir -p release
+          mv downloaded/velopack/* release/
+          mv downloaded/ice-server-x86_64-unknown-linux-gnu.tar.gz release/
+          rm -rf downloaded
+          python scripts/ci/collect.py installer release/ice-server-installer.sh \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --target x86_64-unknown-linux-gnu
+          sh -n release/ice-server-installer.sh
           python scripts/ci/collect.py checksums release
+          ls -lh release/
       - name: Publish nightly release
         shell: bash
         env:
@@ -267,5 +254,5 @@ jobs:
           set -euo pipefail
           ids=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[].id')
           for id in $ids; do
-            gh api -X DELETE "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts/$id"
+            gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id"
           done
