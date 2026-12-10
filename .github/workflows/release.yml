@@ -46,44 +46,57 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      # Build the pinned web frontend first inside this runner to avoid an extra web-only workflow artifact.
-      - name: Fetch pinned web source
-        run: |
-          git init -q
-          git fetch --no-tags --depth=1 https://github.com/pingdotgg/t3code.git 024dba275d9e5ade1b29a0a240c5f8661cdbdb51
-          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+      - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          path: ice-source
+          repository: un4gt/ice-code-web
+          ref: main
+          path: web-source
           persist-credentials: false
-      - name: Patch and prepare web frontend
-        run: |
-          git apply ice-source/scripts/patches/t3code-terminal-focus.patch
-          git apply ice-source/scripts/patches/t3code-follow-up.patch
-          git apply ice-source/scripts/patches/t3code-visualization.patch
-          git apply ice-source/scripts/patches/t3code-claude-runtime.patch
-      - uses: ./.github/actions/setup-ci-deps
-        with:
-          # Web's license generator also reads Server and Desktop dependency metadata.
-          install-args: --frozen-lockfile --filter @t3tools/monorepo --filter @t3tools/web... --filter t3... --filter @t3tools/desktop... --filter ./scripts...
-      - name: Build web bundle
-        run: |
-          vp run --filter @t3tools/web build
-          node ice-source/scripts/sync-web-icons.mjs apps/web/dist
-          test -s apps/web/dist/index.html
-          mkdir -p ice-source/upload/_internal
-          tar -C apps/web/dist -czf ice-source/upload/_internal/web.tar.gz .
-        env:
-          APP_VERSION: ${{ needs.prepare.outputs.version }}
-          VITE_RELEASE_CHANNEL: nightly
-          T3CODE_WEB_SOURCEMAP: '0'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: ./ice-source/.github/actions/rust
-      - uses: ./ice-source/.github/actions/dist
+      - name: Resolve web toolchain versions
+        id: web_toolchain
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          pkg = json.loads(pathlib.Path("web-source/package.json").read_text(encoding="utf8"))
+          node = pkg["engines"]["node"].strip()
+          pm = pkg["packageManager"].strip()
+          if not pm.startswith("pnpm@"):
+              raise ValueError(f"Unsupported packageManager in ice-code-web: {pm}")
+          pnpm = pm.removeprefix("pnpm@").split("+", 1)[0]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
+              print(f"node={node}", file=out)
+              print(f"pnpm={pnpm}", file=out)
+          PY
+      - uses: pnpm/action-setup@v4
         with:
-          workspace: ice-source
+          version: ${{ steps.web_toolchain.outputs.pnpm }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.web_toolchain.outputs.node }}
+          cache: pnpm
+          cache-dependency-path: web-source/pnpm-lock.yaml
+      - name: Sync brand icons and build web bundle
+        run: |
+          set -euo pipefail
+          node scripts/sync-web-icons.mjs web-source/apps/web/public
+          (
+            cd web-source
+            VP_GIT_HOOKS=0 pnpm install --frozen-lockfile
+            pnpm run build
+          )
+          test -s web-source/apps/web/dist/index.html
+          mkdir -p upload/_internal
+          tar -C web-source/apps/web/dist -czf upload/_internal/web.tar.gz .
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          VITE_RELEASE_CHANNEL: nightly
+          T3CODE_WEB_SOURCEMAP: 'false'
+      - uses: ./.github/actions/rust
+      - uses: ./.github/actions/dist
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -92,10 +105,8 @@ jobs:
           dotnet tool install -g vpk --version 1.2.161
           python -c 'import os, pathlib; open(os.environ["GITHUB_PATH"], "a", encoding="utf8").write(str(pathlib.Path.home() / ".dotnet" / "tools") + "\n")'
       - name: Prepare manifests
-        working-directory: ice-source
         run: python scripts/ci/release.py --prepare "$VERSION"
       - name: Build CLI and Server with cargo-dist
-        working-directory: ice-source
         run: |
           dist build --tag "$TAG" --artifacts=local --target "$TARGET" --output-format=json > local.json
           mkdir -p upload
@@ -104,24 +115,22 @@ jobs:
           cp local.json "upload/$TARGET-dist-manifest.json"
           python scripts/ci/smoke.py upload "$TARGET" "$VERSION"
         env:
-          ICE_WEB_DIST: ${{ github.workspace }}/apps/web/dist
+          ICE_WEB_DIST: ${{ github.workspace }}/web-source/apps/web/dist
           GH_TOKEN: ${{ github.token }}
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
       - name: Build Desktop executable, grammar library, and lean CLI
-        working-directory: ice-source
         run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
       - name: Package and verify Linux Desktop with Velopack
-        working-directory: ice-source
         run: |
           python scripts/ci/velopack_desktop.py upload upload/velopack "$TARGET" "$VERSION" \
             --desktop-dir desktop-stage \
-            --web-dir "${{ github.workspace }}/apps/web/dist"
+            --web-dir web-source/apps/web/dist
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
-          path: ice-source/upload/
+          path: upload/
           retention-days: 1
           if-no-files-found: error
           compression-level: 0
