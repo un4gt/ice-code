@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 
 use ice_ui::tooltip::tooltip;
 use iced::{
-    Color, Element, Fill, Length, Theme, color, mouse,
+    Center, Color, Element, Fill, Length, Theme, color, mouse,
     widget::{
         Space, button, column, container, mouse_area, row,
         svg::{Handle, Style as SvgStyle, Svg},
@@ -11,9 +11,7 @@ use iced::{
 };
 use shadcn_iced::{
     Icon,
-    button::Size,
     primitive::{Pressable, Side},
-    separator::vertical_separator,
 };
 
 use super::{
@@ -23,8 +21,9 @@ use super::{
 
 mod drag;
 
-pub(super) const HEIGHT: f32 = style::TEXT_SIZE as f32 * 4.2;
+pub(super) const HEIGHT: f32 = 42.0;
 pub(super) const RESIZE_BORDER: f32 = 5.0;
+const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Message {
@@ -46,14 +45,11 @@ pub(super) fn drag_region<'a, M: Clone + 'a>(
     )
 }
 
-pub(super) fn brand<'a, M: 'a>(content: Element<'a, M>, width: f32, cs: Colors) -> Element<'a, M> {
-    let strip = container(content)
-        .width((width - 1.0).max(0.0))
-        .height(Fill)
-        .style(move |_| container::Style::default().background(cs.sidebar));
-    row![strip, vertical_separator()]
+pub(super) fn brand<'a, M: 'a>(content: Element<'a, M>, width: f32) -> Element<'a, M> {
+    container(content)
         .width(width)
         .height(Fill)
+        .align_y(Center)
         .into()
 }
 
@@ -62,12 +58,9 @@ pub(super) fn brand_button<'a, M: Clone + 'a>(
     label: &'a str,
     on_press: Option<M>,
 ) -> Element<'a, M> {
-    tooltip(
-        style::icon_control(icon, ButtonStyle::Quiet, on_press).size(Size::IconXs),
-        label,
-    )
-    .side(Side::Bottom)
-    .into()
+    tooltip(style::soft_icon_button(icon, false, on_press), label)
+        .side(Side::Bottom)
+        .into()
 }
 
 pub(super) fn panel_button<'a, M: Clone + 'a>(
@@ -76,9 +69,14 @@ pub(super) fn panel_button<'a, M: Clone + 'a>(
     variant: ButtonStyle,
     on_press: Option<M>,
 ) -> Element<'a, M> {
-    tooltip(style::icon_control(icon, variant, on_press), label)
-        .side(Side::Bottom)
-        .into()
+    let control: Element<'a, M> = match variant {
+        ButtonStyle::Primary | ButtonStyle::Outline | ButtonStyle::Destructive => {
+            style::icon_control(icon, variant, on_press).into()
+        }
+        ButtonStyle::Selected => style::soft_icon_button(icon, true, on_press),
+        ButtonStyle::Quiet | ButtonStyle::Plain => style::soft_icon_button(icon, false, on_press),
+    };
+    tooltip(control, label).side(Side::Bottom).into()
 }
 
 pub(super) fn divider<'a, M: 'a>(cs: Colors) -> Element<'a, M> {
@@ -104,6 +102,7 @@ pub(super) fn window_buttons(maximized: bool, cs: Colors) -> Element<'static, Me
         window_button(glyph, label, Message::ToggleMaximize, cs),
         window_button(WindowGlyph::Close, t.window_close, Message::Close, cs),
     ]
+    .align_y(Center)
     .height(Fill)
     .into()
 }
@@ -192,7 +191,7 @@ fn window_button(
             SvgStyle { color: Some(fg) }
         });
     let control = Pressable::new(icon)
-        .width(46.0)
+        .width(WINDOW_BUTTON_WIDTH)
         .height(Fill)
         .on_press(message)
         .style(move |_: &Theme, status| {

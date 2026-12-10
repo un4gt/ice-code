@@ -11,7 +11,7 @@ use ice_code_server::{
 };
 use ice_ui::{breadcrumb, menu};
 use iced::{
-    Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector, border,
+    Center, Color, Element, Fill, Padding, Size, Task, border,
     widget::{Space, column, container, row, text},
 };
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,8 @@ use time::OffsetDateTime;
 
 use super::{
     backend, i18n,
-    style::{self, ButtonStyle, Colors},
+    motion::{self, Presence, SpringParams},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
     windows::Shortcut,
     workbench,
 };
@@ -144,7 +145,7 @@ pub(super) enum Message {
 }
 
 pub(super) struct Usage {
-    open: bool,
+    presence: Presence,
     preferences: Preferences,
     available: Environments,
     environments: BTreeSet<Environment>,
@@ -153,6 +154,7 @@ pub(super) struct Usage {
     filter: Option<Filter>,
     by_time: bool,
     model: Option<Model>,
+    model_presence: Presence,
     prices: prices::Prices,
     now: OffsetDateTime,
     include_other_providers: bool,
@@ -170,7 +172,7 @@ pub(super) struct Usage {
 impl Default for Usage {
     fn default() -> Self {
         Self {
-            open: false,
+            presence: Presence::closed(SpringParams::GENTLE),
             preferences: Preferences::default(),
             available: Environments::new(),
             environments: BTreeSet::new(),
@@ -179,6 +181,7 @@ impl Default for Usage {
             filter: None,
             by_time: false,
             model: None,
+            model_presence: Presence::closed(SpringParams::GENTLE),
             prices: prices::Prices::default(),
             now: local_now(),
             include_other_providers: false,
@@ -209,7 +212,22 @@ impl Usage {
     }
 
     pub(super) fn is_open(&self) -> bool {
-        self.open
+        self.presence.is_open()
+    }
+
+    pub(super) fn is_animating(&self) -> bool {
+        self.presence.is_animating()
+            || self.model_presence.is_animating()
+            || self.prices.is_animating()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.presence.step(dt);
+        self.model_presence.step(dt);
+        if self.model_presence.is_dismissed() {
+            self.model = None;
+        }
+        self.prices.advance_motion(dt);
     }
 
     pub(super) fn sync_providers(&mut self, catalogs: Option<&ProviderCatalogs>) {
@@ -259,10 +277,10 @@ impl Usage {
     }
 
     pub(super) fn show(&mut self, session: Option<&Session>) -> Task<Message> {
-        if self.open {
+        if self.presence.is_open() {
             return Task::none();
         }
-        self.open = true;
+        self.presence.show();
         self.environments = self.available.keys().copied().collect();
         self.by_time = false;
         self.now = local_now();
@@ -288,7 +306,8 @@ impl Usage {
         self.snapshots.clear();
         self.report = Arc::default();
         self.model = None;
-        if self.open {
+        self.model_presence.snap(false);
+        if self.presence.is_open() {
             self.refresh(session)
         } else {
             Task::none()
@@ -371,7 +390,7 @@ impl Usage {
     }
 
     pub(super) fn shortcut(&self, shortcut: Shortcut) -> Option<Message> {
-        if self.filter.is_some() || self.model.is_some() || self.prices.is_open() {
+        if self.filter.is_some() || self.model_presence.is_open() || self.prices.is_open() {
             return None;
         }
         match shortcut {
@@ -385,15 +404,17 @@ impl Usage {
     pub(super) fn update(&mut self, message: Message, session: Option<&Session>) -> Task<Message> {
         match message {
             Message::Close => {
-                self.open = false;
+                self.presence.hide();
                 self.filter = None;
                 self.model = None;
-                self.prices.close();
+                self.model_presence.snap(false);
+                self.prices.close_immediate();
             }
             Message::Metric(metric) => {
                 self.preferences.metric = metric;
                 self.filter = None;
                 self.model = None;
+                self.model_presence.snap(false);
             }
             Message::Period(period) => {
                 self.preferences.period = period;
@@ -438,13 +459,25 @@ impl Usage {
                 return self.recalculate();
             }
             Message::Model(model) => {
+                let already_ready = self.report.model.as_ref().map(|(m, _)| m) == Some(&model);
                 self.model = Some(model);
+                if already_ready {
+                    self.model_presence.restart_open();
+                } else {
+                    self.model_presence.snap(false);
+                }
                 return self.recalculate();
             }
-            Message::CloseModel => self.model = None,
+            Message::CloseModel => {
+                self.model_presence.hide();
+                if self.model_presence.is_dismissed() {
+                    self.model = None;
+                }
+            }
             Message::OpenPrices(model) => {
                 self.filter = None;
                 self.model = None;
+                self.model_presence.snap(false);
                 self.prices.open(
                     self.available.clone(),
                     self.environments.clone(),
@@ -499,8 +532,17 @@ impl Usage {
                 if revision != self.revision {
                     return self.calculate();
                 }
+                let had_model = self.model.is_some()
+                    && self.report.model.as_ref().map(|(m, _)| m) == self.model.as_ref();
                 match result {
-                    Ok(report) => self.report = report,
+                    Ok(report) => {
+                        self.report = report;
+                        let has_model = self.model.is_some()
+                            && self.report.model.as_ref().map(|(m, _)| m) == self.model.as_ref();
+                        if !had_model && has_model {
+                            self.model_presence.restart_open();
+                        }
+                    }
                     Err(error) => self.error = Some(i18n::current().usage_group_error(&error)),
                 }
             }
@@ -519,16 +561,28 @@ impl Usage {
             top: inset.max(34.0),
             ..Padding::new(inset)
         };
-        let panel = if self.open {
+        let progress = self.presence.progress();
+        let mounted = self.presence.is_mounted();
+        let open = self.presence.is_open();
+        let panel: Element<'a, Message> = if mounted {
             let width = (viewport.width - inset * 2.0).min(1280.0);
-            self.view(width, viewport.width >= 1024.0, cs)
+            let modal_cs = cs.with_alpha(motion::modal_opacity(progress, open));
+            motion::modal_reveal(
+                progress,
+                open,
+                self.view(width, viewport.width >= 1024.0, modal_cs),
+            )
+            .into()
         } else {
             Space::new().into()
         };
-        Layer::new(base, panel.map(workbench::Message::Usage), self.open)
+        let dark = cs.dark;
+        Layer::new(base, panel.map(workbench::Message::Usage), mounted)
             .animation(Animation::None)
             .padding(padding)
-            .backdrop_with(dialog::backdrop)
+            .backdrop_with(move |_| {
+                Color::BLACK.scale_alpha(motion::backdrop_alpha(progress, dark))
+            })
             .on_dismiss(workbench::Message::Usage(Message::Close))
             .into()
     }
@@ -537,6 +591,9 @@ impl Usage {
         let ut = i18n::usage();
         let metric = self.preferences.metric;
         let period = self.preferences.period;
+        let model_progress = self.model_presence.progress();
+        let model_open = self.model_presence.is_open();
+        let model_cs = cs.with_alpha(motion::modal_opacity(model_progress, model_open));
         let (body, model): (Element<'_, Message>, Option<Element<'_, Message>>) =
             if self.environments.is_empty() {
                 let message = if self.available.is_empty() {
@@ -559,7 +616,7 @@ impl Usage {
                         single,
                         metric,
                         period,
-                        cs,
+                        model_cs,
                     ))
                 });
                 let mut content = column![].spacing(14);
@@ -610,29 +667,31 @@ impl Usage {
         .max_width(1280)
         .max_height(960)
         .clip(true)
-        .style(move |theme| container::Style {
+        .style(move |_| container::Style {
             background: Some(cs.background.into()),
             text_color: Some(cs.text),
-            border: border::rounded(16)
-                .color(shadcn_iced::theme::tokens(theme).palette.border)
-                .width(1),
-            shadow: Shadow {
-                color: Color::BLACK.scale_alpha(0.24),
-                offset: Vector::new(0.0, 10.0),
-                blur_radius: 26.0,
-            },
+            border: border::rounded(Radius::XL).color(cs.border).width(1),
+            shadow: style::shadow_alpha(ShadowLevel::Modal, cs.dark, cs.opacity),
             ..Default::default()
         });
-        let model_open = model.is_some();
-        let content = Layer::new(
-            content,
-            model.unwrap_or_else(|| Space::new().into()),
-            model_open,
-        )
-        .animation(Animation::None)
-        .padding(dialog::LAYER_PADDING)
-        .backdrop_with(dialog::backdrop)
-        .on_dismiss(Message::CloseModel);
+        let model_mounted = self.model_presence.is_mounted() && model.is_some();
+        let model_open = model_open && model.is_some();
+        let model_panel: Element<'_, Message> = if model_mounted {
+            model.map_or_else(
+                || Space::new().into(),
+                |modal| motion::modal_reveal(model_progress, model_open, modal).into(),
+            )
+        } else {
+            Space::new().into()
+        };
+        let dark = cs.dark;
+        let content = Layer::new(content, model_panel, model_mounted)
+            .animation(Animation::None)
+            .padding(dialog::LAYER_PADDING)
+            .backdrop_with(move |_| {
+                Color::BLACK.scale_alpha(motion::backdrop_alpha(model_progress, dark))
+            })
+            .on_dismiss(Message::CloseModel);
         self.prices.overlay(content.into(), cs)
     }
 

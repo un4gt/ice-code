@@ -1,12 +1,16 @@
 use std::{error::Error, io, path::PathBuf, sync::mpsc};
 
-use ice::{config::ConfigFile, runtime::RuntimePaths};
+use ice::{config::ConfigFile, orchestration::ReviewGuideRecord, runtime::RuntimePaths};
 use iced::{
-    Element, Task, Theme,
-    widget::{Space, button, column, container, text},
+    Color, Element, Length, Task, Theme,
+    widget::{Space, button, column, container, row, scrollable, text},
     window,
 };
-use shadcn_iced::{ApplicationExt, primitive::tab_order};
+use shadcn_iced::{
+    ApplicationExt,
+    icon::lucide,
+    primitive::{Layer, layer::Animation, tab_order},
+};
 
 use crate::activation;
 
@@ -15,6 +19,7 @@ mod accessibility;
 mod backend;
 mod brand;
 mod i18n;
+mod motion;
 mod notifications;
 mod scrolling;
 mod settings;
@@ -51,6 +56,7 @@ enum Message {
     Remote(u64, workbench::remote::Event),
     Window(windows::Message),
     SystemTheme(iced::theme::Mode),
+    Frame(iced::time::Instant),
 }
 
 struct Desktop {
@@ -66,19 +72,41 @@ struct Desktop {
     theme: style::AppTheme,
     remote_theme: style::AppTheme,
     windows: Windows,
+    motion_clock: motion::Clock,
+    update_dialog_presence: motion::Presence,
+    guide_dialog_presence: motion::Presence,
+    closing_guide: Option<(String, ReviewGuideRecord)>,
     closing: bool,
     #[cfg(windows)]
     accessibility: accessibility::Bridge,
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct StartupLocale {
+    language: i18n::Language,
+}
+
+fn initial_locale(config: &ConfigFile) -> i18n::Locale {
+    let system = i18n::detect_system_locale();
+    let language = config
+        .read_section::<StartupLocale>("desktop")
+        .ok()
+        .flatten()
+        .map_or(i18n::Language::System, |device| device.language);
+    language.resolve(system)
+}
+
 pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
     let (activation_errors, errors) = mpsc::channel();
     let config = ConfigFile::user()?;
+    let startup_locale = initial_locale(&config);
     println!(
         "ice code desktop userdata {}",
         paths.userdata_dir().display()
     );
     let boot = move || {
+        motion::sync_system_preference();
         let userdata = paths.userdata_dir();
         #[cfg(windows)]
         let (accessibility, listen) = accessibility::Bridge::new();
@@ -125,6 +153,10 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
             workbench,
             remote,
             windows,
+            motion_clock: motion::Clock::default(),
+            update_dialog_presence: motion::Presence::closed(motion::SpringParams::GENTLE),
+            guide_dialog_presence: motion::Presence::closed(motion::SpringParams::GENTLE),
+            closing_guide: None,
             closing: false,
             #[cfg(windows)]
             accessibility,
@@ -188,9 +220,15 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
                     .workbench
                     .subscription(&desktop.backend, desktop.settings.preferences.show_details)
                     .map(Message::Workbench),
+                if desktop.is_animating() {
+                    window::frames().map(Message::Frame)
+                } else {
+                    iced::Subscription::none()
+                },
             ])
         })
         .shadcn_iced()
+        .default_font(style::default_font(startup_locale))
         .run()?;
     if let Ok(error) = errors.try_recv() {
         return Err(error.into());
@@ -233,8 +271,39 @@ impl Desktop {
 
     fn showing_remote_workspace(&self) -> bool {
         self.settings.remote_selected()
-            && !self.settings.is_open()
+            && !self.settings.is_mounted()
             && self.settings.paired_workspace().is_some()
+    }
+
+    fn is_animating(&self) -> bool {
+        let workspace_animating = if self.showing_remote_workspace() {
+            self.remote.workbench.is_animating()
+        } else if self.settings.remote_selected() && !self.settings.is_mounted() {
+            false
+        } else {
+            self.workbench.is_animating()
+        };
+        workspace_animating
+            || self.settings.is_animating()
+            || self.update_dialog_presence.is_animating()
+            || self.guide_dialog_presence.is_animating()
+    }
+
+    fn sync_top_modal_presences(&mut self) {
+        let confirming = self.settings.desktop_updates.confirming();
+        if self.update_dialog_presence.is_open() != confirming {
+            self.update_dialog_presence.set_open(confirming);
+        }
+        let guide_open = self.notifications.guide.is_some();
+        if let Some(guide) = self.notifications.guide.clone() {
+            self.closing_guide = Some(guide);
+        }
+        if self.guide_dialog_presence.is_open() != guide_open {
+            self.guide_dialog_presence.set_open(guide_open);
+        }
+        if !self.guide_dialog_presence.is_mounted() {
+            self.closing_guide = None;
+        }
     }
 
     fn sync_themes(&mut self) {
@@ -251,6 +320,22 @@ impl Desktop {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if let Message::Frame(now) = message {
+            let dt = self.motion_clock.tick(now);
+            self.workbench.advance_motion(dt);
+            self.remote.workbench.advance_motion(dt);
+            self.settings.advance_motion(dt);
+            self.update_dialog_presence.step(dt);
+            self.guide_dialog_presence.step(dt);
+            if !self.guide_dialog_presence.is_mounted() {
+                self.closing_guide = None;
+            }
+            if !self.is_animating() {
+                self.motion_clock.reset();
+            }
+            return Task::none();
+        }
+        let was_animating = self.is_animating();
         #[cfg(windows)]
         let refresh = self.accessibility.active
             && !matches!(&message, Message::Accessibility(_))
@@ -258,6 +343,12 @@ impl Desktop {
         let mode = self.settings.preferences.notification_mode;
         let task = self.dispatch(message);
         self.sync_themes();
+        self.sync_top_modal_presences();
+        if !was_animating && self.is_animating() {
+            self.motion_clock.arm(iced::time::Instant::now());
+        } else if !self.is_animating() {
+            self.motion_clock.reset();
+        }
         if mode != self.settings.preferences.notification_mode {
             self.notifications.clear();
         }
@@ -578,6 +669,7 @@ impl Desktop {
                 task
             }
             Message::Window(message) => self.update_window(message),
+            Message::Frame(_) => Task::none(),
         }
     }
 
@@ -990,51 +1082,116 @@ impl Desktop {
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         self.settings.preferences.typography.apply_ui();
         let base = self.workspace_view(id);
-        if let Some(dialog) = self
-            .settings
-            .desktop_updates
-            .confirmation(&self.backend.workspace)
+        if self.update_dialog_presence.is_mounted()
+            && let Some(dialog) = self
+                .settings
+                .desktop_updates
+                .confirmation(&self.backend.workspace)
         {
-            return iced::widget::stack![
-                base,
-                dialog.map(|confirmed| Message::Update(updates::Event::Confirmed(confirmed)))
-            ]
-            .into();
+            let progress = self.update_dialog_presence.progress();
+            let open = self.update_dialog_presence.is_open();
+            let modal = motion::modal_reveal(
+                progress,
+                open,
+                dialog.map(|confirmed| Message::Update(updates::Event::Confirmed(confirmed))),
+            );
+            return iced::widget::stack![base, modal].into();
         }
-        let Some((key, record)) = self.notifications.guide.as_ref() else {
+        if !self.guide_dialog_presence.is_mounted() {
+            return base;
+        }
+        let Some((key, record)) = self
+            .notifications
+            .guide
+            .as_ref()
+            .or(self.closing_guide.as_ref())
+        else {
             return base;
         };
-        let mut content = column![].spacing(10);
+        let progress = self.guide_dialog_presence.progress();
+        let open = self.guide_dialog_presence.is_open();
+        let opacity = motion::modal_opacity(progress, open);
+        let cs = if self.showing_remote_workspace() {
+            self.remote_theme.colors()
+        } else {
+            self.theme.colors()
+        };
+        let dialog_cs = cs.with_alpha(opacity);
         let t = i18n::updates();
+        let mut content = column![].spacing(10);
         if let Some(run) = record.run.as_ref().filter(|r| r["_tag"] == "Failed") {
-            content = content.push(text(run["detail"].as_str().unwrap_or(t.notif_guide_failed)));
+            content = content.push(
+                text(run["detail"].as_str().unwrap_or(t.notif_guide_failed))
+                    .size(style::TypeScale::UI)
+                    .font(style::ui_font())
+                    .color(dialog_cs.text),
+            );
         } else if let Some(stops) = record.guide.as_ref().and_then(|g| g["stops"].as_array()) {
             for stop in stops {
                 content = content
                     .push(
                         text(stop["title"].as_str().unwrap_or_default())
-                            .font(shadcn_iced::font::semibold()),
+                            .size(style::TypeScale::UI)
+                            .font(style::ui_font_semibold())
+                            .color(dialog_cs.text),
                     )
-                    .push(text(stop["summary"].as_str().unwrap_or_default()));
+                    .push(
+                        text(stop["summary"].as_str().unwrap_or_default())
+                            .size(style::TypeScale::UI)
+                            .font(style::ui_font())
+                            .color(dialog_cs.muted),
+                    );
             }
         }
-        let modal: Element<'_, notifications::Event> =
-            shadcn_iced::dialog::dialog(Space::new().width(iced::Fill).height(iced::Fill), true)
-                .title(t.review_guide_title)
-                .description(key.clone())
-                .width(640.0)
-                .content(iced::widget::scrollable(content).height(iced::Length::Shrink))
-                .on_close(notifications::Event::CloseGuide)
-                .into();
-        iced::widget::stack![base, modal.map(Message::Notification)].into()
+        let header = row![
+            column![
+                text(t.review_guide_title)
+                    .size(style::TypeScale::SUBTITLE)
+                    .font(style::ui_font_semibold())
+                    .color(dialog_cs.text),
+                text(key.clone())
+                    .size(style::TypeScale::CAPTION)
+                    .font(style::ui_font())
+                    .color(dialog_cs.muted),
+            ]
+            .spacing(2),
+            Space::new().width(iced::Fill),
+            style::icon_control(lucide::X, style::ButtonStyle::Quiet, open.then_some(())),
+        ]
+        .align_y(iced::Center);
+        let card = style::elevated_surface_alpha(
+            column![header, scrollable(content).height(Length::Shrink)].spacing(12),
+            dialog_cs.elevated,
+            dialog_cs.border,
+            style::Radius::LG,
+            style::ShadowLevel::Modal,
+            dialog_cs.dark,
+            opacity,
+        )
+        .width(640.0)
+        .padding(18);
+        let dark = cs.dark;
+        let overlay: Element<'_, ()> = Layer::new(
+            Space::new().width(iced::Fill).height(iced::Fill),
+            motion::modal_reveal(progress, open, card),
+            true,
+        )
+        .animation(Animation::None)
+        .backdrop_with(move |_| Color::BLACK.scale_alpha(motion::backdrop_alpha(progress, dark)))
+        .on_dismiss(())
+        .into();
+        iced::widget::stack![
+            base,
+            overlay.map(|()| Message::Notification(notifications::Event::CloseGuide))
+        ]
+        .into()
     }
 
     fn workspace_view(&self, id: window::Id) -> Element<'_, Message> {
         if !self.windows.is_main(id) {
             return Space::new().into();
         }
-        if self.settings.remote_selected()
-            && !self.settings.is_open()
+        if self.showing_remote_workspace()
             && let Some((generation, _, _)) = self.settings.paired_workspace()
         {
             return tab_order(
@@ -1054,7 +1211,7 @@ impl Desktop {
             )
             .into();
         }
-        if self.settings.remote_selected() && !self.settings.is_open() {
+        if self.settings.remote_selected() && !self.settings.is_mounted() {
             let t = i18n::updates();
             let view: Element<'_, workbench::Message> = container(
                 column![
@@ -1082,5 +1239,762 @@ impl Desktop {
                 .map(Message::Workbench),
         )
         .into()
+    }
+}
+
+#[cfg(test)]
+mod visual_snapshot_tests {
+    use std::{collections::VecDeque, fs, io, path::Path, process::Command};
+
+    use ice::{
+        config::ConfigFile,
+        orchestration::{
+            Activity, ActivityKind, ActivityStatus, ModelSelection, RunStatus, Workspace,
+        },
+    };
+    use ice_code_server::local::Session;
+    use iced::{
+        Event, Pixels, Point, Rectangle, Renderer, Size, Task, Theme, Vector,
+        advanced::{
+            Renderer as _, Shell, clipboard,
+            layout::{Layout, Limits},
+            mouse, overlay,
+            renderer::{self, Headless},
+            widget::{Id, Operation, Tree},
+        },
+        futures::StreamExt,
+    };
+
+    use super::{
+        backend::Backend,
+        i18n::{Language, Locale, LocaleGuard},
+        settings::{self, Settings},
+        style::{AppTheme, Appearance},
+        workbench::{self, SavedPanel, Workbench},
+    };
+
+    const SNAPSHOT_WIDTH: u32 = 1440;
+    const SNAPSHOT_HEIGHT: u32 = 900;
+
+    #[derive(Default)]
+    struct TextFinder {
+        entries: Vec<(String, Rectangle)>,
+    }
+
+    impl Operation for TextFinder {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.entries.push((text.to_owned(), bounds));
+        }
+    }
+
+    impl TextFinder {
+        fn center_containing(&self, needle: &str) -> Option<Point> {
+            self.entries
+                .iter()
+                .find(|(label, _)| label.contains(needle))
+                .map(|(_, bounds)| bounds.center())
+        }
+    }
+
+    fn load_desktop_fonts() -> Result<(), Box<dyn std::error::Error>> {
+        let mut fonts = iced::advanced::graphics::text::font_system()
+            .write()
+            .map_err(|_| "could not lock font system")?;
+        for font in shadcn_iced::font::all() {
+            fonts.load_font(font);
+        }
+        Ok(())
+    }
+
+    async fn drain_workbench_tasks(
+        workbench: &mut Workbench,
+        initial: Task<workbench::Message>,
+        backend: &Backend,
+        settings: &mut Settings,
+    ) {
+        let mut queue = VecDeque::from([initial]);
+        while let Some(task) = queue.pop_front() {
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action
+                        && let workbench::Action::Task(next) =
+                            workbench.update(message, backend, settings)
+                    {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn click_text_in_workbench(
+        renderer: &Renderer,
+        workbench: &mut Workbench,
+        backend: &Backend,
+        settings: &mut Settings,
+        viewport: Size,
+        needle: &str,
+    ) {
+        let bounds = Rectangle::with_size(viewport);
+        let mut messages = Vec::new();
+        {
+            settings.preferences.typography.apply_ui();
+            let mut element = workbench.view(backend, settings, viewport, false);
+            let mut tree = Tree::new(&element);
+            let widget = element.as_widget_mut();
+            let node = widget.layout(&mut tree, renderer, &Limits::new(viewport, viewport));
+            let layout = Layout::new(&node);
+            let mut finder = TextFinder::default();
+            widget.operate(&mut tree, layout, renderer, &mut finder);
+            let Some(point) = finder.center_containing(needle) else {
+                return;
+            };
+            let cursor = mouse::Cursor::Available(point);
+            for event in [
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ] {
+                let mut shell = Shell::new(&mut messages);
+                widget.update(
+                    &mut tree,
+                    &event,
+                    layout,
+                    cursor,
+                    renderer,
+                    &mut clipboard::Null,
+                    &mut shell,
+                    &bounds,
+                );
+            }
+        }
+        for message in messages {
+            if let workbench::Action::Task(task) = workbench.update(message, backend, settings) {
+                drain_workbench_tasks(workbench, task, backend, settings).await;
+            }
+        }
+    }
+
+    fn build_mock_backend() -> Result<Backend, Box<dyn std::error::Error>> {
+        let mut workspace = Workspace::default();
+        workspace.add_project(
+            "proj-icecode".into(),
+            std::path::PathBuf::from("D:/dev/icecode"),
+            "icecode".into(),
+            None,
+        )?;
+        workspace.add_project(
+            "proj-runtime".into(),
+            std::path::PathBuf::from("D:/dev/t3-runtime"),
+            "t3-runtime".into(),
+            None,
+        )?;
+        workspace.add_project(
+            "proj-docs".into(),
+            std::path::PathBuf::from("D:/dev/docs-site"),
+            "docs-site".into(),
+            None,
+        )?;
+
+        let model = ModelSelection {
+            instance_id: "claude".into(),
+            model: "claude-sonnet-4-5".into(),
+        };
+
+        workspace.open_thread(
+            "thread-ui".into(),
+            "proj-icecode".into(),
+            "Refine desktop surface hierarchy and motion engine".into(),
+            model.clone(),
+        )?;
+        {
+            let thread = workspace.thread_mut("thread-ui")?;
+            thread.branch = Some("feat/ui-ux".into());
+            thread.begin(
+                "msg-1".into(),
+                "Audit the five-tier neutral surface palette, inset paper canvas, and Windows CJK typography.".into(),
+                None,
+            )?;
+            let run = &mut thread.runs[0];
+            run.start();
+            run.record_activity(Activity {
+                id: "act-search".into(),
+                kind: ActivityKind::Search,
+                title: "Inspect style.rs and motion.rs tokens".into(),
+                status: ActivityStatus::Completed,
+                detail: Some("Matched 18 surface and spring definitions".into()),
+                read_paths: vec!["crates/desktop/src/app/style.rs".into()],
+            });
+            run.record_activity(Activity {
+                id: "act-edit".into(),
+                kind: ActivityKind::Edit,
+                title: "Update surface hierarchy & spring presence".into(),
+                status: ActivityStatus::Completed,
+                detail: Some("crates/desktop/src/app/motion.rs".into()),
+                read_paths: Vec::new(),
+            });
+            run.record_activity(Activity {
+                id: "act-cmd".into(),
+                kind: ActivityKind::Command,
+                title: "cargo test -p ice-desktop".into(),
+                status: ActivityStatus::Completed,
+                detail: Some("85 passed; 0 failed".into()),
+                read_paths: Vec::new(),
+            });
+            run.update_reply(
+                "reply-1".into(),
+                "Updated the desktop token architecture and inset paper canvas with zero breaking changes.\n\n### Summary of Changes\n\n- Established the **5-tier pure neutral surface hierarchy** (`Chrome -> Canvas -> SurfaceSubtle -> Surface -> Elevated`) with `1px` translucent hairline borders.\n- Docked the Workspace Details Inspector full-height while keeping the new-session draft page optically centered.\n\n| Surface Layer | Light | Graphite | Forest |\n| --- | --- | --- | --- |\n| Chrome (`sidebar`) | `#F2F3F5` | `#101216` | `#0E1713` |\n| Canvas (`background`) | `#FFFFFF` | `#16191F` | `#13201A` |\n| Card (`surface`) | `#FFFFFF` | `#1F242D` | `#1B2D25` |\n| Popover (`elevated`) | `#FFFFFF` | `#262C37` | `#22382E` |\n\n```rust\nlet font = style::ui_font_semibold();\nlet emblem = brand::draft_emblem(cs);\n```",
+                true,
+            );
+            run.diff = Some(
+                concat!(
+                    "diff --git a/crates/desktop/src/app/style.rs b/crates/desktop/src/app/style.rs\n",
+                    "--- a/crates/desktop/src/app/style.rs\n",
+                    "+++ b/crates/desktop/src/app/style.rs\n",
+                    "@@ -17,3 +17,4 @@\n",
+                    "-pub(super) const TEXT_SIZE: u32 = 10;\n",
+                    "+pub(super) const TEXT_SIZE: u32 = 13;\n",
+                    "+    pub(super) const DISPLAY: f32 = 26.0;\n",
+                )
+                .into(),
+            );
+            run.finish(RunStatus::Completed, None);
+        }
+
+        workspace.open_thread(
+            "thread-running".into(),
+            "proj-icecode".into(),
+            "Stream diff parser benchmarks".into(),
+            model.clone(),
+        )?;
+        {
+            let thread = workspace.thread_mut("thread-running")?;
+            thread.begin(
+                "msg-run".into(),
+                "Profile git diff rendering under large patches".into(),
+                None,
+            )?;
+            let run = &mut thread.runs[0];
+            run.start();
+            run.record_activity(Activity {
+                id: "act-bench".into(),
+                kind: ActivityKind::Command,
+                title: "Running patch layout benchmarks".into(),
+                status: ActivityStatus::Running,
+                detail: None,
+                read_paths: Vec::new(),
+            });
+        }
+
+        workspace.open_thread(
+            "thread-unread".into(),
+            "proj-runtime".into(),
+            "Fix MCP stdio reconnect backoff".into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "gpt-5".into(),
+            },
+        )?;
+        {
+            let thread = workspace.thread_mut("thread-unread")?;
+            thread.begin("msg-u".into(), "Audit reconnect jitter".into(), None)?;
+            let run = &mut thread.runs[0];
+            run.start();
+            run.update_reply("reply-u".into(), "Reconnect backoff stabilized.", true);
+            run.finish(RunStatus::Completed, None);
+            thread.metadata.unread = true;
+        }
+
+        workspace.open_thread(
+            "thread-docs".into(),
+            "proj-docs".into(),
+            "Update keyboard shortcut reference".into(),
+            model,
+        )?;
+
+        let mut backend = Backend::default();
+        backend.workspace = workspace;
+        Ok(backend)
+    }
+
+    fn build_live_diff_backend(
+        temp_root: &Path,
+    ) -> Result<(Backend, String, String), Box<dyn std::error::Error>> {
+        let repo = temp_root.join("icecode-repo");
+        fs::create_dir_all(repo.join("src"))?;
+        let run_git = |args: &[&str]| -> io::Result<()> {
+            let output = Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=IceCode",
+                    "-c",
+                    "user.email=dev@icecode.local",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ));
+            }
+            Ok(())
+        };
+        run_git(&["init", "-b", "feat/ui-ux"])?;
+        fs::write(
+            repo.join("src/motion.rs"),
+            "pub const EXIT_SPEED: f32 = 1.0;\npub fn backdrop_alpha(p: f32) -> f32 {\n    p * 0.4\n}\n",
+        )?;
+        fs::write(
+            repo.join("src/style.rs"),
+            "pub const PANEL_RADIUS: f32 = 9.0;\npub const STOP_BG: u32 = 0xf2ac9f;\n",
+        )?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-m", "baseline ui tokens"])?;
+
+        fs::write(
+            repo.join("src/motion.rs"),
+            "pub const EXIT_SPEED: f32 = 1.54;\npub fn backdrop_alpha(p: f32, dark: bool) -> f32 {\n    let max = if dark { 0.52 } else { 0.26 };\n    p.clamp(0.0, 1.0) * max\n}\n",
+        )?;
+        fs::write(
+            repo.join("src/style.rs"),
+            "pub const PANEL_RADIUS: f32 = 12.0;\npub const STOP_BG: u32 = 0xd64545;\npub const STOP_FG: u32 = 0xffffff;\n",
+        )?;
+
+        let config = ConfigFile::new(temp_root.join("live-settings.toml"));
+        let disabled = ["codex", "claude", "opencode", "pi"]
+            .map(|provider| {
+                format!("[providers.{provider}]\ndriver = \"{provider}\"\nenabled = false\n")
+            })
+            .concat();
+        fs::write(config.path(), disabled)?;
+        let session = Session::open_with_config(&temp_root.join("live-state"), config)?;
+        let project = session.open_project(&repo, temp_root)?;
+        let project_id = project.id.clone();
+
+        let mut workspace = Workspace::default();
+        workspace.projects.insert(project_id.clone(), project);
+
+        let model = ModelSelection {
+            instance_id: "claude".into(),
+            model: "claude-sonnet-4-5".into(),
+        };
+        workspace.open_thread(
+            "thread-live".into(),
+            project_id.clone(),
+            "Verify right-panel diff gutter and stop button contrast".into(),
+            model.clone(),
+        )?;
+        {
+            let thread = workspace.thread_mut("thread-live")?;
+            thread.branch = Some("feat/ui-ux".into());
+            thread.begin(
+                "msg-live".into(),
+                "Inspect the right-panel Diff view while streaming a live validation turn so we can verify the capsule tabs, line-number gutter, breathing indicator, and high-contrast stop button.".into(),
+                None,
+            )?;
+            let run = &mut thread.runs[0];
+            run.start();
+            run.record_activity(Activity {
+                id: "act-live-read".into(),
+                kind: ActivityKind::Search,
+                title: "Read right_panel/patch.rs and composer/primary_action.rs".into(),
+                status: ActivityStatus::Completed,
+                detail: None,
+                read_paths: vec!["crates/desktop/src/app/workbench/right_panel/patch.rs".into()],
+            });
+            run.update_reply(
+                "reply-live".into(),
+                "Checking the Diff line-number gutter alignment and confirming the `32×32` Stop button maintains > 4.8:1 contrast on Graphite and Forest themes…",
+                true,
+            );
+            run.record_activity(Activity {
+                id: "act-live-cmd".into(),
+                kind: ActivityKind::Command,
+                title: "cargo test -p ice-desktop --all-targets".into(),
+                status: ActivityStatus::Running,
+                detail: None,
+                read_paths: Vec::new(),
+            });
+        }
+
+        workspace.open_thread(
+            "thread-prev".into(),
+            project_id.clone(),
+            "Audit motion spring presets".into(),
+            model,
+        )?;
+
+        let mut backend = Backend::default();
+        backend.session = Some(session);
+        backend.workspace = workspace;
+        Ok((backend, project_id, "thread-live".into()))
+    }
+
+    fn render_and_save<M>(
+        renderer: &mut Renderer,
+        mut element: iced::Element<'_, M>,
+        theme: &Theme,
+        clear_color: iced::Color,
+        text_color: iced::Color,
+        output_path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let viewport = Size::new(SNAPSHOT_WIDTH as f32, SNAPSHOT_HEIGHT as f32);
+        let bounds = Rectangle::with_size(viewport);
+        let mut tree = Tree::new(&element);
+        let widget = element.as_widget_mut();
+        let node = widget.layout(&mut tree, renderer, &Limits::new(viewport, viewport));
+        let layout = Layout::new(&node);
+        let style = renderer::Style { text_color };
+
+        renderer.reset(bounds);
+        widget.draw(
+            &tree,
+            renderer,
+            theme,
+            &style,
+            layout,
+            mouse::Cursor::Unavailable,
+            &bounds,
+        );
+        if let Some(layer) = widget.overlay(&mut tree, layout, renderer, &bounds, Vector::ZERO) {
+            let mut nested = overlay::Nested::new(layer);
+            let overlay_node = nested.layout(renderer, viewport);
+            let overlay_layout = Layout::new(&overlay_node);
+            nested.draw(
+                renderer,
+                theme,
+                &style,
+                overlay_layout,
+                mouse::Cursor::Unavailable,
+            );
+        }
+
+        let pixels =
+            renderer.screenshot(Size::new(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT), 1.0, clear_color);
+        let image = image::RgbaImage::from_raw(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT, pixels)
+            .ok_or("failed to build RGBA image from headless renderer output")?;
+        image.save(output_path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "visual snapshot capture"]
+    async fn capture_multi_theme_visual_snapshots() -> Result<(), Box<dyn std::error::Error>> {
+        let _locale = LocaleGuard::enter(Locale::En);
+        load_desktop_fonts()?;
+        let out_dir = std::env::var_os("ICECODE_SCREENSHOT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("icecode-snapshots"));
+        std::fs::create_dir_all(&out_dir)?;
+
+        let mut renderer = <Renderer as Headless>::new(
+            shadcn_iced::font::sans(),
+            Pixels(super::style::TEXT_SIZE as f32),
+            Some("tiny-skia"),
+        )
+        .await
+        .ok_or("failed to create tiny-skia headless renderer")?;
+
+        let viewport = Size::new(SNAPSHOT_WIDTH as f32, SNAPSHOT_HEIGHT as f32);
+        let temp_userdata = tempfile::tempdir()?;
+        let backend = build_mock_backend()?;
+
+        let mut workbench = Workbench::default();
+        let mut init_settings = Settings::load_for_test(temp_userdata.path());
+        init_settings.preferences.show_details = true;
+        let sync_task = workbench.sync(&backend);
+        drain_workbench_tasks(&mut workbench, sync_task, &backend, &mut init_settings).await;
+        let open_task = workbench.open_thread_from_settings("thread-ui".into(), &backend);
+        drain_workbench_tasks(&mut workbench, open_task, &backend, &mut init_settings).await;
+        click_text_in_workbench(
+            &renderer,
+            &mut workbench,
+            &backend,
+            &mut init_settings,
+            viewport,
+            "Ran 1 command",
+        )
+        .await;
+
+        // 1-3: Full workbench snapshots across Light, Forest, and Graphite.
+        for (appearance, filename) in [
+            (Appearance::Light, "light_workbench.png"),
+            (Appearance::Forest, "forest_workbench.png"),
+            (Appearance::Graphite, "graphite_workbench.png"),
+        ] {
+            let mut settings = Settings::load_for_test(temp_userdata.path());
+            settings.preferences.appearance = appearance;
+            settings.preferences.show_details = true;
+            settings.preferences.typography.apply_ui();
+            let app_theme = AppTheme::new(
+                settings.preferences.appearance,
+                &backend.workspace.themes,
+                settings.system_theme,
+            );
+            let theme = app_theme.theme();
+            let cs = app_theme.colors();
+            let view = workbench.view_with_colors(
+                &backend,
+                &settings,
+                app_theme.appearance(),
+                cs,
+                viewport,
+                false,
+            );
+            render_and_save(
+                &mut renderer,
+                view,
+                &theme,
+                cs.sidebar,
+                cs.text,
+                &out_dir.join(filename),
+            )?;
+        }
+
+        // 4: Empty state snapshot in Light theme.
+        {
+            let empty_backend = Backend::default();
+            let empty_workbench = Workbench::default();
+            let mut settings = Settings::load_for_test(temp_userdata.path());
+            settings.preferences.appearance = Appearance::Light;
+            settings.preferences.typography.apply_ui();
+            let app_theme = AppTheme::new(
+                settings.preferences.appearance,
+                &empty_backend.workspace.themes,
+                settings.system_theme,
+            );
+            let theme = app_theme.theme();
+            let cs = app_theme.colors();
+            let view = empty_workbench.view_with_colors(
+                &empty_backend,
+                &settings,
+                app_theme.appearance(),
+                cs,
+                viewport,
+                false,
+            );
+            render_and_save(
+                &mut renderer,
+                view,
+                &theme,
+                cs.sidebar,
+                cs.text,
+                &out_dir.join("light_empty.png"),
+            )?;
+        }
+
+        // 5: Settings modal snapshot in Graphite theme.
+        {
+            let mut settings = Settings::load_for_test(temp_userdata.path());
+            settings.preferences.appearance = Appearance::Graphite;
+            settings.show(None);
+            let _ = settings.update(settings::Message::Page(settings::Page::Appearance));
+            settings.preferences.typography.apply_ui();
+            let app_theme = AppTheme::new(
+                settings.preferences.appearance,
+                &backend.workspace.themes,
+                settings.system_theme,
+            );
+            let theme = app_theme.theme();
+            let cs = app_theme.colors();
+            let view = workbench.view_with_colors(
+                &backend,
+                &settings,
+                app_theme.appearance(),
+                cs,
+                viewport,
+                false,
+            );
+            render_and_save(
+                &mut renderer,
+                view,
+                &theme,
+                cs.sidebar,
+                cs.text,
+                &out_dir.join("graphite_settings.png"),
+            )?;
+        }
+
+        // 6: Right panel (Files + Diff tabs + line-number gutter) + running turn (breathing_dot + Stop button).
+        {
+            let live_dir = tempfile::tempdir()?;
+            let (live_backend, project_id, live_thread_id) =
+                build_live_diff_backend(live_dir.path())?;
+            let env_id = live_backend
+                .session
+                .as_ref()
+                .ok_or("missing local session for live diff snapshot")?
+                .environment()
+                .id;
+            let mut live_settings = Settings::load_for_test(live_dir.path());
+            live_settings.preferences.appearance = Appearance::Graphite;
+            live_settings.preferences.show_details = false;
+            let saved_panel: SavedPanel = serde_json::from_value(serde_json::json!({
+                "scope": {
+                    "environment": env_id,
+                    "project": project_id,
+                    "thread": live_thread_id,
+                },
+                "tabs": {
+                    "layout": "split",
+                    "opened": ["files", "diff"],
+                    "active": "diff",
+                },
+            }))?;
+            live_settings.save_right_panel_tabs(vec![saved_panel])?;
+
+            let mut live_workbench = Workbench::default();
+            live_workbench.restore(&live_settings);
+            let sync_task = live_workbench.sync(&live_backend);
+            drain_workbench_tasks(
+                &mut live_workbench,
+                sync_task,
+                &live_backend,
+                &mut live_settings,
+            )
+            .await;
+            let open_task = live_workbench.open_thread_from_settings(live_thread_id, &live_backend);
+            drain_workbench_tasks(
+                &mut live_workbench,
+                open_task,
+                &live_backend,
+                &mut live_settings,
+            )
+            .await;
+            click_text_in_workbench(
+                &renderer,
+                &mut live_workbench,
+                &live_backend,
+                &mut live_settings,
+                viewport,
+                "src/motion.rs",
+            )
+            .await;
+
+            live_settings.preferences.typography.apply_ui();
+            let app_theme = AppTheme::new(
+                live_settings.preferences.appearance,
+                &live_backend.workspace.themes,
+                live_settings.system_theme,
+            );
+            let theme = app_theme.theme();
+            let cs = app_theme.colors();
+            let view = live_workbench.view_with_colors(
+                &live_backend,
+                &live_settings,
+                app_theme.appearance(),
+                cs,
+                viewport,
+                false,
+            );
+            render_and_save(
+                &mut renderer,
+                view,
+                &theme,
+                cs.sidebar,
+                cs.text,
+                &out_dir.join("graphite_right_panel_stop.png"),
+            )?;
+        }
+
+        // 7: Chinese Light mode project draft home (`light_draft_zh.png`, 1:1 mirror of Windows user view).
+        {
+            let zh_dir = tempfile::tempdir()?;
+            let videos_root = zh_dir.path().join("videos");
+            fs::create_dir_all(&videos_root)?;
+            let config = ConfigFile::new(zh_dir.path().join("zh-settings.toml"));
+            let disabled = ["codex", "claude", "opencode", "pi"]
+                .map(|provider| {
+                    format!("[providers.{provider}]\ndriver = \"{provider}\"\nenabled = false\n")
+                })
+                .concat();
+            fs::write(config.path(), disabled)?;
+            let session = Session::open_with_config(&zh_dir.path().join("zh-state"), config)?;
+            let project = session.open_project(&videos_root, zh_dir.path())?;
+            let project_id = project.id.clone();
+
+            let mut zh_workspace = Workspace::default();
+            zh_workspace.projects.insert(project_id.clone(), project);
+            let zh_model = ModelSelection {
+                instance_id: "codex".into(),
+                model: "gpt-5.4".into(),
+            };
+            zh_workspace.open_thread(
+                "thread-zh-hello".into(),
+                project_id.clone(),
+                "你好".into(),
+                zh_model.clone(),
+            )?;
+            zh_workspace.open_thread(
+                "thread-zh-batch".into(),
+                project_id,
+                "批量转码脚本增加 GPU 加速检测".into(),
+                zh_model,
+            )?;
+
+            let mut zh_backend = Backend::default();
+            zh_backend.session = Some(session);
+            zh_backend.workspace = zh_workspace;
+
+            let mut zh_settings = Settings::load_for_test(zh_dir.path());
+            let _zh_locale = LocaleGuard::enter(Locale::ZhCn);
+            zh_settings.preferences.appearance = Appearance::Light;
+            let _ = zh_settings.update(settings::Message::DisplayLanguage(Language::ZhCn));
+            zh_settings.preferences.typography.apply_ui();
+
+            let mut zh_renderer = <Renderer as Headless>::new(
+                super::style::default_font(Locale::ZhCn),
+                Pixels(super::style::TEXT_SIZE as f32),
+                Some("tiny-skia"),
+            )
+            .await
+            .ok_or("failed to create tiny-skia headless renderer for zh draft snapshot")?;
+
+            let mut zh_workbench = Workbench::default();
+            let sync_task = zh_workbench.sync(&zh_backend);
+            drain_workbench_tasks(&mut zh_workbench, sync_task, &zh_backend, &mut zh_settings)
+                .await;
+            click_text_in_workbench(
+                &zh_renderer,
+                &mut zh_workbench,
+                &zh_backend,
+                &mut zh_settings,
+                viewport,
+                "新会话",
+            )
+            .await;
+
+            let app_theme = AppTheme::new(
+                zh_settings.preferences.appearance,
+                &zh_backend.workspace.themes,
+                zh_settings.system_theme,
+            );
+            let theme = app_theme.theme();
+            let cs = app_theme.colors();
+            let view = zh_workbench.view_with_colors(
+                &zh_backend,
+                &zh_settings,
+                app_theme.appearance(),
+                cs,
+                viewport,
+                false,
+            );
+            render_and_save(
+                &mut zh_renderer,
+                view,
+                &theme,
+                cs.sidebar,
+                cs.text,
+                &out_dir.join("light_draft_zh.png"),
+            )?;
+        }
+
+        Ok(())
     }
 }

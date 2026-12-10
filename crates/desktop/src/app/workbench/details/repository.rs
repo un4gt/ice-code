@@ -23,7 +23,7 @@ use shadcn_iced::{
     primitive::Align,
 };
 
-use super::{control, error_text, label, placeholder};
+use super::{control, error_text, label};
 use crate::app::{
     backend, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
@@ -338,26 +338,27 @@ impl Pane {
         )
     }
 
-    pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
-        let mut body = column![];
+    pub(super) fn view(&self, cs: Colors) -> Option<Element<'_, Message>> {
+        let error = self
+            .action_error
+            .as_deref()
+            .or(self.read_error.as_deref())
+            .filter(|_| self.commit.is_none());
+        if self.snapshot.is_none() && error.is_none() && self.commit.is_none() {
+            return None;
+        }
+        let mut body = column![].spacing(2);
         if let Some(repo) = &self.snapshot {
             body = body
                 .push(branch_picker(repo, self.busy(), cs))
                 .push(self.commit_row(repo, cs))
                 .push(changes_row(&repo.comparison, cs));
         }
-        body = body.push(placeholder(
-            lucide::PLUS,
-            i18n::panels().other_repositories,
-            cs,
-        ));
-        if let Some(error) = self.action_error.as_deref().or(self.read_error.as_deref())
-            && self.commit.is_none()
-        {
+        if let Some(error) = error {
             body = body.push(error_text(error, cs));
         }
-        let base = container(body.width(Fill)).padding([4, 6]);
-        self.commit_dialog(base.into(), cs)
+        let base = container(body.width(Fill)).padding([2, 2]);
+        Some(self.commit_dialog(base.into(), cs))
     }
 
     fn commit_row(&self, repo: &Repository, cs: Colors) -> Element<'_, Message> {

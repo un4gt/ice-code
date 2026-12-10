@@ -1,15 +1,6 @@
 use super::*;
 use crate::app::i18n::workbench::transcript::{ActivityAction, ActivitySummary};
-use iced::{
-    Event, Length, Rectangle, Renderer, Theme,
-    advanced::{
-        Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer,
-        widget::{Operation, Tree, tree},
-    },
-    widget::column,
-    window,
-};
-use std::time::{Duration, Instant};
+use iced::widget::column;
 
 pub(super) fn thought_preview(item: &Activity) -> Option<String> {
     use pulldown_cmark::{Event, Parser};
@@ -182,7 +173,7 @@ pub(super) fn entry<'a>(
 ) -> Element<'a, Message> {
     let cs = cards.colors;
     let size = cards.preferences.typography.chat_size();
-    let gap = size * 0.45;
+    let gap = (size * 0.45).max(4.0);
     let mcp = super::mcp_presentation::entry_label(item);
     let color = match item.status {
         ActivityStatus::Failed => cs.danger,
@@ -249,6 +240,7 @@ pub(super) fn entry<'a>(
     }
     let key = Disclosure::Activity(run, item.id.clone());
     let open = expanded.contains(&key);
+    let progress = cards.disclosures.progress(&key, open);
     let arrow = if open {
         lucide::CHEVRON_DOWN
     } else {
@@ -256,7 +248,7 @@ pub(super) fn entry<'a>(
     };
     header = header.push(arrow.sized(size).color(color));
     let toggle = change_row(header, Message::Toggle(key), gap);
-    if !open {
+    if !open && progress <= 0.001 {
         return toggle;
     }
     let tt = i18n::transcript();
@@ -273,14 +265,18 @@ pub(super) fn entry<'a>(
                 sections = sections.push(
                     column![
                         row![
-                            text(tt.command).size(size).color(cs.muted),
+                            text(tt.command)
+                                .size(size)
+                                .font(shadcn_iced::font::medium())
+                                .color(cs.muted),
                             Space::new().width(Fill),
                             copy(command, tt.copy_command),
                         ]
                         .align_y(Center),
+                        style::hairline_h(cs.border_subtle, 0.0),
                         container(scroll).max_height(180.0),
                     ]
-                    .spacing(gap),
+                    .spacing(6),
                 );
             }
             if let Some(detail) = detail {
@@ -291,18 +287,22 @@ pub(super) fn entry<'a>(
                 sections = sections.push(
                     column![
                         row![
-                            text(tt.output).size(size).color(cs.muted),
+                            text(tt.output)
+                                .size(size)
+                                .font(shadcn_iced::font::medium())
+                                .color(cs.muted),
                             Space::new().width(Fill),
                             copy(detail, tt.copy_output),
                         ]
                         .align_y(Center),
+                        style::hairline_h(cs.border_subtle, 0.0),
                         container(scroll).max_height(240.0),
                     ]
-                    .spacing(gap),
+                    .spacing(6),
                 );
             }
-            style::surface(sections, cs.muted.scale_alpha(0.055), gap)
-                .padding(gap * 1.5)
+            style::bordered_surface(sections, cs.surface_subtle, cs.border_subtle, Radius::MD)
+                .padding([8, 10])
                 .into()
         }
         ActivityKind::Tool | ActivityKind::Edit => {
@@ -311,133 +311,66 @@ pub(super) fn entry<'a>(
                 .selection
                 .plain(detail, size, shadcn_iced::font::mono(), None);
             let scroll = crate::app::scrolling::vertical(output, |scroll| scroll.width(Fill));
-            style::surface(
+            style::bordered_surface(
                 column![
                     row![
-                        text(tt.details).size(size).color(cs.muted),
+                        text(tt.details)
+                            .size(size)
+                            .font(shadcn_iced::font::medium())
+                            .color(cs.muted),
                         Space::new().width(Fill),
                         copy(detail, tt.copy_output)
                     ]
                     .align_y(Center),
+                    style::hairline_h(cs.border_subtle, 0.0),
                     container(scroll).max_height(240.0),
                 ]
-                .spacing(gap),
-                cs.muted.scale_alpha(0.055),
-                gap,
+                .spacing(6),
+                cs.surface_subtle,
+                cs.border_subtle,
+                Radius::MD,
             )
-            .padding(gap * 1.5)
+            .padding([8, 10])
             .into()
         }
-        _ => cards.selection.plain(
-            detail.unwrap_or_default(),
-            size,
-            cards.preferences.typography.chat_font.font(),
-            Some(cs.muted),
-        ),
+        _ => style::bordered_surface(
+            cards.selection.plain(
+                detail.unwrap_or_default(),
+                size,
+                cards.preferences.typography.chat_font.font(),
+                Some(cs.muted),
+            ),
+            cs.surface,
+            cs.border_subtle,
+            Radius::MD,
+        )
+        .padding([8, 10])
+        .width(Fill)
+        .into(),
     };
     column![
         toggle,
-        container(body).padding(iced::Padding::ZERO.left(size + 2.0 * gap).bottom(gap))
+        motion::collapse(
+            progress,
+            open,
+            container(body).padding(iced::Padding::ZERO.left(size + 2.0 * gap).bottom(6.0)),
+        )
+        .fade(true)
     ]
     .into()
 }
 
 pub(super) fn animated(label: String, size: f32, colors: Colors) -> Element<'static, Message> {
-    Element::new(LiveLabel {
-        text: text(label).size(size).wrapping(text::Wrapping::None).into(),
-        colors,
-    })
-}
-
-struct LiveLabel {
-    text: Element<'static, Message>,
-    colors: Colors,
-}
-
-impl Widget<Message, Theme, Renderer> for LiveLabel {
-    fn tag(&self) -> tree::Tag {
-        self.text.as_widget().tag()
-    }
-    fn state(&self) -> tree::State {
-        self.text.as_widget().state()
-    }
-    fn size(&self) -> iced::Size<Length> {
-        self.text.as_widget().size()
-    }
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.text.as_widget_mut().layout(tree, renderer, limits)
-    }
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        op: &mut dyn Operation,
-    ) {
-        self.text
-            .as_widget_mut()
-            .operate(tree, layout, renderer, op);
-    }
-    fn update(
-        &mut self,
-        _: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        _: mouse::Cursor,
-        _: &Renderer,
-        _: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        if let Event::Window(window::Event::RedrawRequested(now)) = event
-            && viewport.intersects(&layout.bounds())
-        {
-            shell.request_redraw_at(*now + Duration::from_millis(40));
-        }
-    }
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        _: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        let Some(clip) = bounds.intersection(viewport) else {
-            return;
-        };
-        let draw = |renderer: &mut Renderer, color| {
-            self.text.as_widget().draw(
-                tree,
-                renderer,
-                theme,
-                &renderer::Style { text_color: color },
-                layout,
-                cursor,
-                viewport,
-            )
-        };
-        draw(renderer, self.colors.muted);
-        static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-        let phase = (START.elapsed().as_millis() % 1800) as f32 / 1800.0;
-        let width = 32.0;
-        let band = Rectangle {
-            x: bounds.x - width + (bounds.width + width) * phase,
-            width,
-            ..bounds
-        };
-        if let Some(region) = clip.intersection(&band) {
-            renderer.with_layer(region, |renderer| draw(renderer, self.colors.text));
-        }
-    }
+    row![
+        motion::breathing_dot(colors.accent, 7.0).halo(true),
+        text(label)
+            .size(size)
+            .color(colors.muted)
+            .wrapping(text::Wrapping::None),
+    ]
+    .align_y(Center)
+    .spacing(7)
+    .into()
 }
 
 #[cfg(test)]

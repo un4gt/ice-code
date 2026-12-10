@@ -12,13 +12,13 @@ use iced::{
     widget::{Space, column, container, row, text},
 };
 use serde_json::json;
-use shadcn_iced::{button::Size, font, tokens};
+use shadcn_iced::{button::Size, font};
 use uuid::Uuid;
 
 use super::Context;
 use crate::app::{
-    backend, i18n, scrolling,
-    style::{self, ButtonStyle, Colors},
+    backend, i18n, motion, scrolling,
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
 };
 
 #[derive(Clone, Debug)]
@@ -70,44 +70,121 @@ impl Request<'_> {
             ),
         }
     }
+
+    fn snapshot(&self) -> CachedRequest {
+        match self {
+            Self::Secret(request) => CachedRequest::Secret((*request).clone()),
+            Self::Question(request) => CachedRequest::Question((*request).clone()),
+            Self::Link(request) => CachedRequest::Link((*request).clone()),
+            Self::Handoff(handoff) => CachedRequest::Handoff((*handoff).clone()),
+        }
+    }
 }
 
-#[derive(Default)]
+enum CachedRequest {
+    Secret(SecretRequest),
+    Question(PendingQuestion),
+    Link(LinkRequest),
+    Handoff(ThreadHandoffState),
+}
+
+impl CachedRequest {
+    fn id(&self) -> Uuid {
+        self.as_ref().id()
+    }
+
+    fn as_ref(&self) -> Request<'_> {
+        match self {
+            Self::Secret(request) => Request::Secret(request),
+            Self::Question(request) => Request::Question(request),
+            Self::Link(request) => Request::Link(request),
+            Self::Handoff(handoff) => Request::Handoff(handoff),
+        }
+    }
+}
+
 pub(super) struct Panel {
     request: Option<Uuid>,
     answers: BTreeMap<String, String>,
     choices: BTreeMap<String, Vec<String>>,
     sending: bool,
     error: Option<String>,
+    cached: Option<CachedRequest>,
+    spring: motion::Spring,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            request: None,
+            answers: BTreeMap::new(),
+            choices: BTreeMap::new(),
+            sending: false,
+            error: None,
+            cached: None,
+            spring: motion::Spring::settled(0.0, motion::SpringParams::SNAPPY),
+        }
+    }
 }
 
 impl Panel {
+    pub(super) fn is_animating(&self) -> bool {
+        self.spring.is_active()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        if !self.spring.step(dt) && self.spring.target() == 0.0 {
+            self.cached = None;
+        }
+    }
+
     pub(super) fn sync(&mut self, thread: Option<&Thread>) {
-        let current = pending(thread);
-        let request = current.as_ref().map(Request::id);
-        if self.request != request {
-            let mut answers = BTreeMap::new();
-            match current {
-                Some(Request::Link(link)) => {
-                    if let Some(url) = &link.url {
-                        answers.insert("address".into(), url.clone());
+        if let Some(next) = pending(thread) {
+            let id = next.id();
+            let opening = self.request.is_none() || self.spring.target() < 0.5;
+            if self.request != Some(id) {
+                self.request = Some(id);
+                self.answers.clear();
+                match next {
+                    Request::Link(link) => {
+                        if let Some(url) = &link.url {
+                            self.answers.insert("address".into(), url.clone());
+                        }
                     }
+                    Request::Handoff(handoff) => {
+                        if let Some(env_id) = &handoff.environment_id {
+                            self.answers.insert("environmentId".into(), env_id.clone());
+                        }
+                        if let Some(project_id) = &handoff.project_id {
+                            self.answers.insert("projectId".into(), project_id.clone());
+                        }
+                    }
+                    _ => {}
                 }
-                Some(Request::Handoff(handoff)) => {
-                    if let Some(env_id) = &handoff.environment_id {
-                        answers.insert("environmentId".into(), env_id.clone());
-                    }
-                    if let Some(project_id) = &handoff.project_id {
-                        answers.insert("projectId".into(), project_id.clone());
-                    }
-                }
-                _ => {}
+                self.choices.clear();
+                self.sending = false;
+                self.error = None;
             }
-            *self = Self {
-                request,
-                answers,
-                ..Self::default()
-            };
+            if self.cached.as_ref().is_none_or(|cached| cached.id() != id) {
+                self.cached = Some(next.snapshot());
+            }
+            if opening {
+                self.spring.animate_to(1.0);
+            }
+        } else {
+            if self.request.is_some() {
+                self.request = None;
+                self.answers.clear();
+                self.choices.clear();
+                self.sending = false;
+                self.error = None;
+            }
+            if self.cached.is_some() {
+                self.spring.animate_to(0.0);
+                if !self.spring.is_active() {
+                    self.cached = None;
+                }
+            }
         }
     }
 
@@ -355,13 +432,32 @@ impl Panel {
         thread: Option<&'a Thread>,
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
-        let ct = i18n::composer();
-        let pending = match pending(thread)? {
-            Request::Secret(request) => return Some(self.secret_card(request, cs)),
-            Request::Link(request) => return Some(self.link_card(request, cs)),
-            Request::Handoff(handoff) => return Some(self.handoff_card(handoff, cs)),
-            Request::Question(request) => request,
+        let current = pending(thread);
+        let open = current.is_some();
+        let progress = if open && self.cached.is_none() {
+            1.0
+        } else {
+            self.spring.effective(if open { 1.0 } else { 0.0 })
         };
+        if !open && progress <= 0.001 {
+            return None;
+        }
+        let active = current.or_else(|| self.cached.as_ref().map(CachedRequest::as_ref))?;
+        let card = match active {
+            Request::Secret(request) => self.secret_card(request, cs),
+            Request::Link(request) => self.link_card(request, cs),
+            Request::Handoff(handoff) => self.handoff_card(handoff, cs),
+            Request::Question(request) => self.question_card(request, cs),
+        };
+        Some(motion::collapse(progress, open, card).fade(true).into())
+    }
+
+    fn question_card<'a>(
+        &'a self,
+        pending: &'a PendingQuestion,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let ct = i18n::composer();
         let mut body = column![].spacing(8);
         let mut valid = true;
         for question in &pending.questions {
@@ -465,7 +561,7 @@ impl Panel {
             container(scrolling::vertical(body, |scroll| scroll.width(Fill))).max_height(260),
             self.error
                 .as_deref()
-                .map(|error| text(error).size(12).color(cs.danger)),
+                .map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
             row![
                 Space::new().width(Fill),
                 pending.message_response.then(|| {
@@ -479,8 +575,10 @@ impl Panel {
             ]
             .spacing(6),
         ]
-        .spacing(8);
-        Some(question_card(content))
+        .spacing(8)
+        .padding([10, 12])
+        .width(Fill);
+        panel_card(content, cs.accent, cs)
     }
 
     fn secret_card<'a>(&'a self, request: &'a SecretRequest, cs: Colors) -> Element<'a, Message> {
@@ -543,7 +641,7 @@ impl Panel {
             container(scrolling::vertical(fields, |scroll| scroll.width(Fill))).max_height(250),
             self.error
                 .as_deref()
-                .map(|error| text(error).size(12).color(cs.danger)),
+                .map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
             row![
                 Space::new().width(Fill),
                 style::control(ct.decline, ButtonStyle::Plain)
@@ -553,10 +651,12 @@ impl Panel {
                     .size(Size::Sm)
                     .on_press_maybe((valid && !self.sending).then_some(Message::Send(id))),
             ]
-            .spacing(5)
+            .spacing(6)
         ]
-        .spacing(6);
-        question_card(content)
+        .spacing(8)
+        .padding([10, 12])
+        .width(Fill);
+        panel_card(content, cs.warning, cs)
     }
 
     fn link_card<'a>(&'a self, request: &'a LinkRequest, cs: Colors) -> Element<'a, Message> {
@@ -603,7 +703,7 @@ impl Panel {
             fields,
             self.error
                 .as_deref()
-                .map(|error| text(error).size(12).color(cs.danger)),
+                .map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
             row![
                 Space::new().width(Fill),
                 style::control(ct.decline, ButtonStyle::Plain)
@@ -613,10 +713,12 @@ impl Panel {
                     .size(Size::Sm)
                     .on_press_maybe((valid && !self.sending).then_some(Message::Send(id))),
             ]
-            .spacing(5),
+            .spacing(6),
         ]
-        .spacing(8);
-        question_card(content)
+        .spacing(8)
+        .padding([10, 12])
+        .width(Fill);
+        panel_card(content, cs.accent, cs)
     }
 
     fn handoff_card<'a>(
@@ -660,7 +762,7 @@ impl Panel {
         let error_text = self.error.as_deref().or(handoff.failure.as_deref());
         let content = column![
             fields,
-            error_text.map(|error| text(error).size(12).color(cs.danger)),
+            error_text.map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
             row![
                 Space::new().width(Fill),
                 style::control(ct.decline, ButtonStyle::Plain)
@@ -670,29 +772,30 @@ impl Panel {
                     .size(Size::Sm)
                     .on_press_maybe((!self.sending).then_some(Message::Send(id))),
             ]
-            .spacing(5),
+            .spacing(6),
         ]
-        .spacing(8);
-        question_card(content)
+        .spacing(8)
+        .padding([10, 12])
+        .width(Fill);
+        panel_card(content, cs.accent, cs)
     }
 }
 
-fn question_card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .padding([10, 12])
-        .width(Fill)
-        .style(|theme| {
-            let dark = theme.extended_palette().is_dark;
-            let palette = tokens(theme).palette;
-            container::Style {
-                background: Some(palette.card.into()),
-                border: iced::border::rounded(12.0)
-                    .width(1)
-                    .color(palette.border.scale_alpha(if dark { 0.55 } else { 0.85 })),
-                ..Default::default()
-            }
-        })
-        .into()
+fn panel_card<'a>(
+    content: impl Into<Element<'a, Message>>,
+    accent: iced::Color,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let accent_bar = style::surface(Space::new().width(3).height(Fill), accent, 1.5);
+    style::bordered_surface(
+        row![accent_bar, content.into()].width(Fill),
+        cs.surface,
+        cs.border,
+        Radius::LG,
+    )
+    .clip(true)
+    .width(Fill)
+    .into()
 }
 
 fn pending(thread: Option<&Thread>) -> Option<Request<'_>> {

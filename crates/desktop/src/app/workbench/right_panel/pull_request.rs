@@ -7,11 +7,12 @@ use ice_code_server::local::{
         Summary, Unavailable,
     },
 };
+use ice_ui::button::{self, Size, Variant};
 use iced::{
     Center, Element, Fill, Task, task,
     widget::{Space, column, container, row, scrollable},
 };
-use shadcn_iced::button::Size;
+use shadcn_iced::primitive::Pressable;
 
 use crate::app::{
     i18n,
@@ -554,18 +555,21 @@ impl Panel {
         }
         for candidate in &self.candidates.items {
             content = content.push(
-                style::control_with(
+                Pressable::new(
                     column![
                         style::ui_text(format!("#{} {}", candidate.number, candidate.title))
                             .size(style::scaled(13.0))
                             .color(colors.text),
                         note(locale.pr_into_base(&candidate.base_ref), colors),
                     ]
-                    .spacing(3),
-                    ButtonStyle::Plain,
+                    .spacing(3)
+                    .width(Fill),
                 )
                 .width(Fill)
+                .padding([7, 10])
+                .focusable(true)
                 .disabled(self.candidates.loading)
+                .style(|theme, status| button::style(theme, status, Variant::Ghost))
                 .on_press_maybe(
                     (!self.candidates.loading).then_some(Message::Candidate(candidate.number)),
                 ),
@@ -791,7 +795,7 @@ impl Panel {
                 None => file.path.clone(),
             };
             content = content.push(
-                style::control_with(
+                Pressable::new(
                     column![
                         style::ui_text(name)
                             .size(style::scaled(13.0))
@@ -801,10 +805,13 @@ impl Panel {
                             colors
                         ),
                     ]
-                    .spacing(3),
-                    ButtonStyle::Plain,
+                    .spacing(3)
+                    .width(Fill),
                 )
                 .width(Fill)
+                .padding([7, 10])
+                .focusable(true)
+                .style(|theme, status| button::style(theme, status, Variant::Ghost))
                 .on_press(Message::File(index)),
             );
         }

@@ -7,8 +7,8 @@ use shadcn_iced::{button::Size, icon::lucide, scroll_area::scroll_area};
 
 use super::Context;
 use crate::app::{
-    backend, i18n,
-    style::{self, ButtonStyle, Colors},
+    backend, i18n, motion,
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
 };
 
 #[derive(Clone, Debug)]
@@ -23,20 +23,62 @@ pub(in crate::app) enum Message {
     },
 }
 
-#[derive(Default)]
 pub(super) struct Panel {
     answering: Option<PendingApproval>,
     error: Option<String>,
+    cached: Option<PendingApproval>,
+    spring: motion::Spring,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            answering: None,
+            error: None,
+            cached: None,
+            spring: motion::Spring::settled(0.0, motion::SpringParams::SNAPPY),
+        }
+    }
 }
 
 impl Panel {
+    pub(super) fn is_animating(&self) -> bool {
+        self.spring.is_active()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        if !self.spring.step(dt) && self.spring.target() == 0.0 {
+            self.cached = None;
+        }
+    }
+
     pub(super) fn sync(&mut self, thread: Option<&Thread>) {
-        if pending(thread).is_none() {
-            *self = Self::default();
-        } else if let Some(answering) = &self.answering
-            && pending(thread).is_some_and(|(_, approval)| approval.id != answering.id)
-        {
+        if let Some((_, approval)) = pending(thread) {
+            let opening = self.cached.is_none() || self.spring.target() < 0.5;
+            if self
+                .cached
+                .as_ref()
+                .is_none_or(|cached| cached.id != approval.id)
+            {
+                self.cached = Some(approval.clone());
+            }
+            if let Some(answering) = &self.answering
+                && approval.id != answering.id
+            {
+                self.answering = None;
+            }
+            if opening {
+                self.spring.animate_to(1.0);
+            }
+        } else {
             self.answering = None;
+            self.error = None;
+            if self.cached.is_some() {
+                self.spring.animate_to(0.0);
+                if !self.spring.is_active() {
+                    self.cached = None;
+                }
+            }
         }
     }
 
@@ -50,17 +92,16 @@ impl Panel {
                 let Some(context) = context else {
                     return Task::none();
                 };
-                let Some((run, current)) = pending(context.thread) else {
+                let Some(thread) = context.thread else {
+                    return Task::none();
+                };
+                let Some((run, current)) = pending(Some(thread)) else {
                     return Task::none();
                 };
                 if self.answering.is_some() || current.id != approval.id {
                     return Task::none();
                 }
-                let thread = context
-                    .thread
-                    .expect("a pending run has a thread")
-                    .id
-                    .clone();
+                let thread = thread.id.clone();
                 let run = run.id;
                 let id = current.id;
                 self.answering = Some(approval.clone());
@@ -111,7 +152,17 @@ impl Panel {
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
         let ct = i18n::composer();
-        let (_, approval) = pending(thread)?;
+        let current = pending(thread).map(|(_, approval)| approval);
+        let open = current.is_some();
+        let progress = if open && self.cached.is_none() {
+            1.0
+        } else {
+            self.spring.effective(if open { 1.0 } else { 0.0 })
+        };
+        if !open && progress <= 0.001 {
+            return None;
+        }
+        let approval = current.or(self.cached.as_ref())?;
         let prompt = &approval.prompt;
         let title = match prompt.kind {
             ApprovalKind::Command => ct.approve_command,
@@ -119,20 +170,29 @@ impl Panel {
             ApprovalKind::McpElicitation => ct.approve_mcp_tool,
         };
         let request = column![
-            prompt
-                .detail
-                .as_deref()
-                .map(|detail| text(detail).size(13).font(shadcn_iced::font::mono())),
+            prompt.detail.as_deref().map(|detail| {
+                style::bordered_surface(
+                    text(detail)
+                        .size(TypeScale::MONO)
+                        .font(shadcn_iced::font::mono())
+                        .color(cs.text),
+                    cs.surface_subtle,
+                    cs.border_subtle,
+                    Radius::MD,
+                )
+                .padding([7, 10])
+                .width(Fill)
+            }),
             prompt
                 .directory
                 .as_deref()
-                .map(|directory| text(directory).size(12).color(cs.muted)),
+                .map(|directory| text(directory).size(TypeScale::CAPTION).color(cs.muted)),
             prompt
                 .reason
                 .as_deref()
-                .map(|reason| text(reason).size(12).color(cs.muted)),
+                .map(|reason| text(reason).size(TypeScale::CAPTION).color(cs.muted)),
         ]
-        .spacing(3);
+        .spacing(5);
         let available = self.answering.is_none();
         let decisions = row![
             Space::new().width(Fill),
@@ -151,24 +211,36 @@ impl Panel {
                 })),
         ]
         .spacing(6);
-        let header = row![lucide::SHIELD_CHECK.sized(15), text(title).size(14)]
-            .spacing(7)
-            .align_y(Center);
+        let header = row![
+            lucide::SHIELD_CHECK.sized(15).color(cs.warning),
+            text(title)
+                .size(TypeScale::UI)
+                .font(shadcn_iced::font::semibold())
+                .color(cs.text)
+        ]
+        .spacing(7)
+        .align_y(Center);
         let content = column![
             header,
-            container(scroll_area(request).width(Fill)).max_height(124),
+            container(scroll_area(request).width(Fill)).max_height(132),
             self.error
                 .as_deref()
-                .map(|error| text(error).size(12).color(cs.danger)),
+                .map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
             decisions,
         ]
-        .spacing(7);
-        Some(
-            style::surface(content, cs.sidebar, 9.0)
-                .padding(9)
-                .width(Fill)
-                .into(),
+        .spacing(8)
+        .padding([10, 12])
+        .width(Fill);
+        let accent_bar = style::surface(Space::new().width(3).height(Fill), cs.warning, 1.5);
+        let card = style::bordered_surface(
+            row![accent_bar, content].width(Fill),
+            cs.surface,
+            cs.border,
+            Radius::LG,
         )
+        .clip(true)
+        .width(Fill);
+        Some(motion::collapse(progress, open, card).fade(true).into())
     }
 }
 

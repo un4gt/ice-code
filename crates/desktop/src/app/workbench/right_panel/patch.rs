@@ -6,7 +6,7 @@ use iced::{
 use crate::app::{
     i18n,
     settings::DiffLayout,
-    style::{self, Colors},
+    style::{self, Colors, TypeScale},
 };
 
 const MAX_ROWS: usize = 5_000;
@@ -37,32 +37,48 @@ fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollab
                 numbers = hunk_start(line);
                 (None, None, colors.accent, true)
             }
-            Some(prefix @ (b'+' | b'-' | b' ')) if numbers.is_some() => {
-                let (old, new) = numbers.as_mut().expect("checked hunk");
-                let left = (*prefix != b'+').then_some(*old);
-                let right = (*prefix != b'-').then_some(*new);
-                *old = old.saturating_add(u64::from(left.is_some()));
-                *new = new.saturating_add(u64::from(right.is_some()));
-                let color = match prefix {
-                    b'+' => colors.success,
-                    b'-' => colors.danger,
-                    _ => colors.text,
-                };
-                (left, right, color, *prefix != b' ')
+            Some(prefix @ (b'+' | b'-' | b' ')) => {
+                if let Some((old, new)) = numbers.as_mut() {
+                    let left = (*prefix != b'+').then_some(*old);
+                    let right = (*prefix != b'-').then_some(*new);
+                    *old = old.saturating_add(u64::from(left.is_some()));
+                    *new = new.saturating_add(u64::from(right.is_some()));
+                    let color = match prefix {
+                        b'+' => colors.success,
+                        b'-' => colors.danger,
+                        _ => colors.text,
+                    };
+                    (left, right, color, *prefix != b' ')
+                } else {
+                    (None, None, colors.muted, false)
+                }
             }
             _ => (None, None, colors.muted, false),
         };
+        let row_height = line_height();
+        let gutter = container(
+            row![number(old, colors), number(new, colors)]
+                .spacing(6)
+                .padding([0, 6])
+                .align_y(iced::Center),
+        )
+        .height(row_height)
+        .align_y(iced::Center)
+        .style(move |_| container::Style {
+            background: Some(colors.surface_subtle.into()),
+            ..Default::default()
+        });
         rendered = rendered.push(
             container(
                 row![
-                    number(old, colors),
-                    number(new, colors),
-                    code(limited(line)).color(color)
+                    gutter,
+                    style::hairline_v(colors.border_subtle, row_height),
+                    container(code(limited(line)).color(color)).padding([0, 8]),
                 ]
-                .spacing(9),
+                .align_y(iced::Center),
             )
-            .padding([0, 8])
-            .height(line_height())
+            .height(row_height)
+            .align_y(iced::Center)
             .style(move |_| container::Style {
                 background: shaded.then(|| color.scale_alpha(0.11).into()),
                 ..Default::default()
@@ -185,16 +201,26 @@ fn split_cell<'a, M: 'a>(
     colors: Colors,
 ) -> Element<'a, M> {
     let (number_value, value) = line.map_or((None, ""), |(number, value)| (Some(number), value));
+    let row_height = line_height();
+    let gutter = container(number(number_value, colors))
+        .padding([0, 6])
+        .height(row_height)
+        .align_y(iced::Center)
+        .style(move |_| container::Style {
+            background: Some(colors.surface_subtle.into()),
+            ..Default::default()
+        });
     container(
         row![
-            number(number_value, colors),
-            code(limited(value)).color(ink)
+            gutter,
+            style::hairline_v(colors.border_subtle, row_height),
+            container(code(limited(value)).color(ink)).padding([0, 6]),
         ]
-        .spacing(8),
+        .align_y(iced::Center),
     )
-    .height(line_height())
+    .height(row_height)
+    .align_y(iced::Center)
     .width(Fill)
-    .padding([0, 5])
     .clip(true)
     .style(move |_| container::Style {
         background: (shaded && line.is_some()).then(|| ink.scale_alpha(0.11).into()),
@@ -224,14 +250,14 @@ fn hunk_start(line: &str) -> Option<(u64, u64)> {
 fn number<'a>(value: Option<u64>, colors: Colors) -> iced::widget::Text<'a> {
     code(value.map_or_else(String::new, |value| value.to_string()))
         .align_x(Right)
-        .width(style::scaled(52.0))
-        .color(colors.muted)
+        .width(style::scaled(40.0))
+        .color(colors.faint)
 }
 
 fn code<'a>(value: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
     text(value)
         .font(Font::MONOSPACE)
-        .size(style::scaled(12.0))
+        .size(style::scaled(TypeScale::MONO))
         .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
             line_height(),
         )))

@@ -8,15 +8,20 @@ use std::{
 
 use ice::{orchestration::Workspace, provider::inventory::Skill};
 use iced::{
-    Center, Color, Element, Font, Pixels, border,
-    widget::{column, container, markdown, rich_text, row, text, text::Wrapping, tooltip},
+    Center, Color, Element, Event, Fill, Font, Length, Padding, Pixels, Rectangle, Renderer, Theme,
+    advanced::{
+        Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer,
+        widget::{Operation, Tree},
+    },
+    border,
+    widget::{Space, column, container, markdown, rich_text, row, text, text::Wrapping, tooltip},
 };
 use shadcn_iced::{
     code_block::{Size, code_block},
     font,
     icon::lucide,
     primitive::Pressable,
-    theme::tokens,
+    tokens,
 };
 use uuid::Uuid;
 
@@ -27,8 +32,8 @@ use super::super::{
 use super::{Message, media};
 use crate::app::{
     i18n,
-    settings::typography::Typography,
-    style::{self, ButtonStyle, Colors},
+    settings::typography::{TextFont, Typography},
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
 };
 
 pub(super) const LINE_HEIGHT: f32 = 1.625;
@@ -92,13 +97,20 @@ pub(super) fn view<'a>(
         environment_id,
         prompt_skills,
     } = ctx;
+    let chat_font = if typography.chat_font == TextFont::Default {
+        style::ui_font()
+    } else {
+        typography.chat_font.font()
+    };
     let prose = markdown::Style {
-        font: typography.chat_font.font(),
+        font: chat_font,
         inline_code_highlight: markdown::Highlight {
-            background: colors.text.scale_alpha(0.1).into(),
-            border: border::rounded(4),
+            background: colors.surface_subtle.into(),
+            border: border::rounded(Radius::XS)
+                .width(1.0)
+                .color(colors.border_subtle),
         },
-        inline_code_padding: [0, 2].into(),
+        inline_code_padding: [1, 5].into(),
         inline_code_color: colors.text,
         inline_code_font: font::mono(),
         code_block_font: font::mono(),
@@ -566,7 +578,12 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         text: &'a markdown::Text,
         index: usize,
     ) -> Element<'a, Message> {
-        settings.style.font = font::weight(settings.style.font, iced::font::Weight::Semibold);
+        let weight = if cfg!(windows) && i18n::current() == i18n::Locale::ZhCn {
+            iced::font::Weight::Bold
+        } else {
+            iced::font::Weight::Semibold
+        };
+        settings.style.font = font::weight(settings.style.font, weight);
         let spans = merge_adjacent_spans(&text.spans(settings.style));
         let has_links = spans.iter().any(|span| span.link.is_some());
         let size = match level {
@@ -618,17 +635,25 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             .filter(|label| !label.is_empty())
             .unwrap_or(if syntax.is_empty() { "text" } else { syntax });
         let block = code_block(code)
-            .title(super::super::sidebar::short(label, 52))
             .language(syntax)
             .size(Size::Sm)
             .wrap(wrap)
-            .max_height(420.0)
-            .action(style::icon_button(
+            .max_height(420.0);
+        let copy_text = code.strip_suffix('\n').unwrap_or(code).to_owned();
+        let tt = i18n::transcript();
+        let header = row![
+            lucide::CODE_2.sized(13).color(self.colors.faint),
+            text(super::super::sidebar::short(label, 52))
+                .size(TypeScale::CAPTION)
+                .font(font::mono())
+                .color(self.colors.muted),
+            Space::new().width(Fill),
+            style::icon_button(
                 lucide::WRAP_TEXT,
                 if wrap {
-                    i18n::transcript().disable_line_wrap
+                    tt.disable_line_wrap
                 } else {
-                    i18n::transcript().wrap_lines
+                    tt.wrap_lines
                 },
                 if wrap {
                     ButtonStyle::Selected
@@ -636,23 +661,43 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
                     ButtonStyle::Quiet
                 },
                 Some(Message::WrapCode(key)),
-            ))
-            .copy_button(
-                Message::Copy(code.strip_suffix('\n').unwrap_or(code).to_owned()),
-                false,
-            );
-        container(
+            ),
+            style::icon_button(
+                lucide::COPY,
+                tt.copy_output,
+                ButtonStyle::Quiet,
+                Some(Message::Copy(copy_text)),
+            ),
+        ]
+        .align_y(Center)
+        .spacing(6)
+        .padding([5, 10]);
+        let body = container(
             self.selection
                 .code(code, shadcn_iced::style::text::XS, block.into()),
         )
-        .style(|theme| {
-            let tokens = tokens(theme);
-            container::Style {
-                background: (!tokens.is_dark()).then(|| tokens.palette.card.into()),
-                border: border::rounded(tokens.radius_lg()),
+        .padding(Padding::new(6.0).top(6.0))
+        .width(Fill)
+        .style({
+            let fill = self.colors.surface_subtle;
+            move |_| container::Style {
+                background: Some(fill.into()),
                 ..Default::default()
             }
-        })
+        });
+        style::bordered_surface(
+            column![
+                header,
+                style::hairline_h(self.colors.border_subtle, 0.0),
+                body,
+            ]
+            .width(Fill),
+            self.colors.surface,
+            self.colors.border_subtle,
+            Radius::LG,
+        )
+        .clip(true)
+        .width(Fill)
         .into()
     }
 
@@ -715,11 +760,205 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             prompt_skills: None,
             ..*self
         };
+        let cell_spacing = (settings.text_size.0 * 1.15).max(14.0);
+        let cell_size = (settings.text_size.0 - 0.5).max(10.0);
         let cell_settings = markdown::Settings {
-            text_size: Pixels(settings.text_size.0 - 1.0),
+            text_size: Pixels(cell_size),
+            spacing: Pixels(cell_spacing),
             ..settings
         };
-        markdown::table(&cell_viewer, cell_settings, columns, rows)
+        let header_height = (cell_size * LINE_HEIGHT + cell_spacing).round();
+        let table = Element::new(TableHeaderBackdrop {
+            content: markdown::table(&cell_viewer, cell_settings, columns, rows),
+            header_height,
+            fill: self.colors.surface_subtle,
+            divider: self.colors.border_subtle,
+        });
+        style::bordered_surface(
+            table,
+            self.colors.surface,
+            self.colors.border_subtle,
+            Radius::LG,
+        )
+        .clip(true)
+        .width(Fill)
+        .into()
+    }
+}
+
+struct TableHeaderBackdrop<'a> {
+    content: Element<'a, Message>,
+    header_height: f32,
+    fill: Color,
+    divider: Color,
+}
+
+impl Widget<Message, Theme, Renderer> for TableHeaderBackdrop<'_> {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Fill, self.content.as_widget().size().height)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let child_node = if let Some(child_tree) = tree.children.first_mut() {
+            self.content
+                .as_widget_mut()
+                .layout(child_tree, renderer, limits)
+        } else {
+            layout::Node::new(limits.min())
+        };
+        let size = limits.resolve(Fill, Length::Shrink, child_node.size());
+        layout::Node::with_children(size, vec![child_node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some((child_tree, child_layout)) =
+            tree.children.first_mut().zip(layout.children().next())
+        {
+            self.content
+                .as_widget_mut()
+                .operate(child_tree, child_layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some((child_tree, child_layout)) =
+            tree.children.first_mut().zip(layout.children().next())
+        {
+            self.content.as_widget_mut().update(
+                child_tree,
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        tree.children.first().zip(layout.children().next()).map_or(
+            mouse::Interaction::None,
+            |(child_tree, child_layout)| {
+                self.content.as_widget().mouse_interaction(
+                    child_tree,
+                    child_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            },
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let (child_tree, child_layout) = tree.children.first_mut().zip(layout.children().next())?;
+        self.content.as_widget_mut().overlay(
+            child_tree,
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.intersects(viewport) {
+            let header_h = self.header_height.min(bounds.height);
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: bounds.x,
+                        y: bounds.y,
+                        width: bounds.width,
+                        height: header_h,
+                    },
+                    ..renderer::Quad::default()
+                },
+                self.fill,
+            );
+            if bounds.height > header_h {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x,
+                            y: bounds.y + header_h,
+                            width: bounds.width,
+                            height: 1.0,
+                        },
+                        ..renderer::Quad::default()
+                    },
+                    self.divider,
+                );
+            }
+        }
+        if let Some((child_tree, child_layout)) =
+            tree.children.first().zip(layout.children().next())
+        {
+            self.content.as_widget().draw(
+                child_tree,
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
     }
 }
 

@@ -20,13 +20,16 @@ thread_local! {
 }
 
 pub(in crate::app) fn set_active_locale(locale: Locale) {
+    let is_cjk = matches!(locale, Locale::ZhCn);
     #[cfg(test)]
     {
         TEST_LOCALE.with(|cell| cell.set(Some(locale)));
+        ice_ui::typography::set_thread_ui_cjk_mode(Some(is_cjk));
     }
     #[cfg(not(test))]
     {
         ACTIVE_LOCALE.store(locale.to_u8(), Ordering::Relaxed);
+        ice_ui::typography::set_ui_cjk_mode(is_cjk);
     }
 }
 
@@ -80,13 +83,19 @@ pub(in crate::app) fn transcript() -> &'static workbench::transcript::Text {
 #[cfg(test)]
 pub(in crate::app) struct LocaleGuard {
     previous: Option<Locale>,
+    previous_cjk: bool,
 }
 
 #[cfg(test)]
 impl LocaleGuard {
     pub(in crate::app) fn enter(locale: Locale) -> Self {
         let previous = TEST_LOCALE.with(|cell| cell.replace(Some(locale)));
-        Self { previous }
+        let previous_cjk = ice_ui::typography::ui_cjk_mode();
+        ice_ui::typography::set_thread_ui_cjk_mode(Some(matches!(locale, Locale::ZhCn)));
+        Self {
+            previous,
+            previous_cjk,
+        }
     }
 }
 
@@ -94,6 +103,7 @@ impl LocaleGuard {
 impl Drop for LocaleGuard {
     fn drop(&mut self) {
         TEST_LOCALE.with(|cell| cell.set(self.previous));
+        ice_ui::typography::set_thread_ui_cjk_mode(Some(self.previous_cjk));
     }
 }
 

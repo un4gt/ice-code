@@ -10,22 +10,22 @@ use ice_ui::{
     tooltip::tooltip,
 };
 use iced::{
-    Center, Element, Fill,
-    widget::{Column, Space, column, container, row, text},
+    Center, Element, Fill, Padding, border,
+    widget::{Column, Space, button as iced_button, column, container, row, text},
 };
 use shadcn_iced::{
     avatar::{Size as AvatarSize, avatar, avatar_group},
     button::Size,
     icon::lucide,
-    primitive::Align,
+    primitive::{Align, Pressable},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{Message, Sidebar, View, menu, short, thread_row};
 use crate::app::{
-    i18n,
+    i18n, motion,
     settings::ProjectOrder,
-    style::{self, ButtonStyle, Colors},
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,24 +38,45 @@ enum Section {
     Archived,
 }
 
+impl Section {
+    fn spring_index(self) -> Option<usize> {
+        match self {
+            Self::Pinned => None,
+            Self::Active => Some(super::SECTION_ACTIVE),
+            Self::Working => Some(super::SECTION_WORKING),
+            Self::Settled => Some(super::SECTION_SETTLED),
+            Self::Snoozed => Some(super::SECTION_SNOOZED),
+            Self::Archived => Some(super::SECTION_ARCHIVED),
+        }
+    }
+}
+
+enum SectionRow<'a> {
+    Project(&'a Project),
+    Thread(Entry<'a>),
+}
+
 enum Row<'a, 'v> {
     Filter(&'a Project),
     Project(&'a Project),
     Heading(&'static str, usize, bool, Option<Message>),
-    WorkingSummary(usize, Vec<&'a Project>),
+    Section {
+        section: Section,
+        label: &'static str,
+        count: usize,
+        expanded: bool,
+        toggle: Option<Message>,
+        rows: Vec<SectionRow<'a>>,
+    },
+    WorkingSection {
+        label: &'static str,
+        count: usize,
+        expanded: bool,
+        summary_projects: Vec<&'a Project>,
+        rows: Vec<SectionRow<'a>>,
+    },
     Draft(&'a Project, &'v super::DraftRow<'a>),
-    Thread(Entry<'a>),
     Empty(&'static str),
-}
-
-impl Row<'_, '_> {
-    fn target(&self) -> Option<Message> {
-        match self {
-            Self::Draft(project, _) => Some(Message::Project(project.id.clone())),
-            Self::Thread(entry) => Some(entry.target()),
-            _ => None,
-        }
-    }
 }
 
 pub(super) struct Entry<'a> {
@@ -75,6 +96,19 @@ impl Entry<'_> {
 }
 
 impl Sidebar {
+    fn section_progress_for(&self, section: Section, expanded: bool) -> f32 {
+        match section.spring_index() {
+            Some(index) => self.section_progress(index, expanded),
+            None => {
+                if expanded {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
     pub(in crate::app::workbench) fn message_hit(
         &self,
         thread: &Thread,
@@ -173,7 +207,7 @@ impl Sidebar {
             .chain(drafts.iter().map(|(project, _)| project.id.as_str()))
             .collect();
         let has_threads = !projects_with_threads.is_empty();
-        let show_projects = self.projects || (!has_threads && !query.is_empty() && !reference);
+        let show_projects = !has_threads && !query.is_empty() && !reference;
         let projects = ordered_projects(view.workspace, view.project_order, now, None);
         let mut rows = Vec::new();
         if let Some(project) = filter {
@@ -220,65 +254,80 @@ impl Sidebar {
                     Some(Message::ToggleArchived),
                 ),
             };
+            let progress = self.section_progress_for(section, expanded);
+            let include_rows = expanded || progress > super::MOTION_EPSILON;
             if section == Section::Working {
                 entries.sort_by_cached_key(|entry| {
                     Reverse(working_started(view.workspace, entry.thread, now))
                 });
-                if !expanded {
-                    rows.push(Row::WorkingSummary(
-                        entries.len(),
-                        entries.iter().take(3).map(|entry| entry.project).collect(),
-                    ));
-                    continue;
-                }
-            }
-            rows.push(Row::Heading(label, entries.len(), expanded, toggle));
-            if !expanded {
+                let count = entries.len();
+                let summary_projects = entries.iter().take(3).map(|entry| entry.project).collect();
+                let section_rows = if include_rows {
+                    entries.into_iter().map(SectionRow::Thread).collect()
+                } else {
+                    Vec::new()
+                };
+                rows.push(Row::WorkingSection {
+                    label,
+                    count,
+                    expanded,
+                    summary_projects,
+                    rows: section_rows,
+                });
                 continue;
             }
-            if section == Section::Pinned {
-                entries.sort_by_cached_key(|entry| {
-                    let pinned = entry
-                        .thread
-                        .metadata
-                        .pinned_at
-                        .as_deref()
-                        .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok());
-                    (Reverse(pinned), Reverse(entry.activity))
-                });
-            } else if section != Section::Working {
-                entries.sort_by_key(|entry| Reverse(entry.activity));
-            }
-            if view.group_threads && section == Section::Active && !reference {
-                // Project headings follow consecutive rows so Active stays sorted by activity.
-                let mut previous = None;
-                for entry in entries {
-                    if previous != Some(&entry.project.id) {
-                        rows.push(Row::Project(entry.project));
-                        previous = Some(&entry.project.id);
+            let count = entries.len();
+            let mut section_rows = Vec::new();
+            if include_rows {
+                if section == Section::Pinned {
+                    entries.sort_by_cached_key(|entry| {
+                        let pinned = entry
+                            .thread
+                            .metadata
+                            .pinned_at
+                            .as_deref()
+                            .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok());
+                        (Reverse(pinned), Reverse(entry.activity))
+                    });
+                } else {
+                    entries.sort_by_key(|entry| Reverse(entry.activity));
+                }
+                if view.group_threads && section == Section::Active && !reference {
+                    // Project headings follow consecutive rows so Active stays sorted by activity.
+                    let mut previous = None;
+                    for entry in entries {
+                        if previous != Some(&entry.project.id) {
+                            section_rows.push(SectionRow::Project(entry.project));
+                            previous = Some(&entry.project.id);
+                        }
+                        section_rows.push(SectionRow::Thread(entry));
                     }
-                    rows.push(Row::Thread(entry));
-                }
-            } else if view.group_threads
-                && !matches!(section, Section::Pinned | Section::Working)
-                && !reference
-            {
-                let mut grouped = BTreeMap::<&str, Vec<Entry<'a>>>::new();
-                for entry in entries {
-                    grouped
-                        .entry(entry.project.id.as_str())
-                        .or_default()
-                        .push(entry);
-                }
-                for &project in &projects {
-                    if let Some(group) = grouped.remove(project.id.as_str()) {
-                        rows.push(Row::Project(project));
-                        rows.extend(group.into_iter().map(Row::Thread));
+                } else if view.group_threads && section != Section::Pinned && !reference {
+                    let mut grouped = BTreeMap::<&str, Vec<Entry<'a>>>::new();
+                    for entry in entries {
+                        grouped
+                            .entry(entry.project.id.as_str())
+                            .or_default()
+                            .push(entry);
                     }
+                    for &project in &projects {
+                        if let Some(group) = grouped.remove(project.id.as_str()) {
+                            section_rows.push(SectionRow::Project(project));
+                            section_rows.extend(group.into_iter().map(SectionRow::Thread));
+                        }
+                    }
+                } else {
+                    section_rows.extend(entries.into_iter().map(SectionRow::Thread));
                 }
-            } else {
-                rows.extend(entries.into_iter().map(Row::Thread));
             }
+            rows.push(Row::Section {
+                section,
+                label,
+                count,
+                expanded,
+                toggle,
+                rows: section_rows,
+            });
         }
         let empty = if view.workspace.projects.is_empty() {
             Some(wt.empty_add_project)
@@ -299,10 +348,38 @@ impl Sidebar {
     }
 
     pub(in crate::app::workbench) fn jump(&self, index: u8, view: &View<'_>) -> Option<Message> {
-        self.rows(view, OffsetDateTime::now_utc())
-            .iter()
-            .filter_map(Row::target)
-            .nth(usize::from(index))
+        let mut remaining = usize::from(index);
+        for row in self.rows(view, OffsetDateTime::now_utc()) {
+            match row {
+                Row::Draft(project, _) => {
+                    if remaining == 0 {
+                        return Some(Message::Project(project.id.clone()));
+                    }
+                    remaining -= 1;
+                }
+                Row::Section {
+                    expanded: true,
+                    rows,
+                    ..
+                }
+                | Row::WorkingSection {
+                    expanded: true,
+                    rows,
+                    ..
+                } => {
+                    for item in rows {
+                        if let SectionRow::Thread(entry) = item {
+                            if remaining == 0 {
+                                return Some(entry.target());
+                            }
+                            remaining -= 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     pub(in crate::app::workbench) fn step_thread(
@@ -311,13 +388,28 @@ impl Sidebar {
         view: &View<'_>,
     ) -> Option<Message> {
         let rows = self.rows(view, OffsetDateTime::now_utc());
-        let threads = rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Thread(entry) => Some(entry.thread.id.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut threads = Vec::new();
+        for row in &rows {
+            match row {
+                Row::Section {
+                    expanded: true,
+                    rows,
+                    ..
+                }
+                | Row::WorkingSection {
+                    expanded: true,
+                    rows,
+                    ..
+                } => {
+                    for item in rows {
+                        if let SectionRow::Thread(entry) = item {
+                            threads.push(entry.thread.id.as_str());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if threads.is_empty() {
             return None;
         }
@@ -340,6 +432,7 @@ impl Sidebar {
         now: OffsetDateTime,
         cs: Colors,
     ) -> Column<'a, Message> {
+        let locale = i18n::current();
         let show_hints = view.jump_enabled && self.jump_hint_at.is_some_and(|at| now >= at);
         let mut slot = 0;
         let mut next_hint = || {
@@ -348,62 +441,131 @@ impl Sidebar {
                 .then(|| view.keybindings.jump_label(slot))
                 .flatten()
         };
-        let locale = i18n::current();
-        let mut list = Column::new().width(Fill).spacing(2);
+        let mut list = Column::new().width(Fill).spacing(3);
         for row in self.rows(view, now) {
-            let element: Element<_> = match row {
-                Row::Filter(project) => style::control_with(
-                    row![
-                        style::ui_text(locale.filtered_by(&short(&project.title, 20)))
-                            .size(style::scaled(12.0)),
-                        Space::new().width(Fill),
-                        lucide::X.sized(13)
-                    ]
-                    .align_y(Center)
-                    .spacing(5),
-                    ButtonStyle::Selected,
-                )
-                .size(Size::Sm)
-                .width(Fill)
-                .on_press(Message::ClearProjectFilter)
-                .into(),
-                Row::Heading(label, count, expanded, toggle) => {
-                    heading(label, count, expanded, toggle, cs)
-                }
-                Row::WorkingSummary(count, projects) => {
-                    let avatars = avatar_group(projects.into_iter().map(|project| {
-                        avatar(
-                            project
-                                .title
-                                .chars()
-                                .find(|c| c.is_alphanumeric())
-                                .unwrap_or('•')
-                                .to_uppercase()
-                                .to_string(),
+            match row {
+                Row::Filter(project) => {
+                    list = list.push(
+                        style::control_with(
+                            row![
+                                style::ui_text(locale.filtered_by(&short(&project.title, 20)))
+                                    .size(style::scaled(12.0)),
+                                Space::new().width(Fill),
+                                lucide::X.sized(13)
+                            ]
+                            .align_y(Center)
+                            .spacing(5),
+                            ButtonStyle::Selected,
                         )
-                        .size(AvatarSize::Sm)
-                        .diameter(20.0)
-                    }));
-                    style::control_with(
-                        row![
-                            avatars,
-                            style::ui_text(locale.working_count(count))
-                                .size(style::scaled(12.0))
-                                .color(cs.muted),
-                            Space::new().width(Fill),
-                            lucide::CHEVRON_RIGHT.sized(12).color(cs.muted)
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
-                        ButtonStyle::Quiet,
-                    )
-                    .width(Fill)
-                    .size(Size::Sm)
-                    .padding_x(8.0)
-                    .on_press(Message::ToggleWorking)
-                    .into()
+                        .size(Size::Sm)
+                        .width(Fill)
+                        .on_press(Message::ClearProjectFilter),
+                    );
                 }
-                Row::Project(project) => project_row(project, view),
+                Row::Heading(label, count, expanded, toggle) => {
+                    list = list.push(heading(label, count, expanded, toggle, cs));
+                }
+                Row::Section {
+                    section,
+                    label,
+                    count,
+                    expanded,
+                    toggle,
+                    rows,
+                } => {
+                    let header = heading(label, count, expanded, toggle, cs);
+                    if section == Section::Pinned {
+                        list = list.push(header);
+                        for item in rows {
+                            list = list.push(match item {
+                                SectionRow::Project(project) => project_row(project, view),
+                                SectionRow::Thread(entry) => {
+                                    self.thread(&entry, view, now, next_hint(), cs)
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                    let progress = self.section_progress_for(section, expanded);
+                    if (!expanded && progress <= super::MOTION_EPSILON) || rows.is_empty() {
+                        list = list.push(header);
+                        continue;
+                    }
+                    let mut body = Column::new().width(Fill).spacing(3);
+                    for item in rows {
+                        let element = match item {
+                            SectionRow::Project(project) => project_row(project, view),
+                            SectionRow::Thread(entry) => {
+                                let hint = if expanded { next_hint() } else { None };
+                                self.thread(&entry, view, now, hint, cs)
+                            }
+                        };
+                        body = body.push(element);
+                    }
+                    list = list.push(
+                        column![
+                            header,
+                            motion::collapse(
+                                progress,
+                                expanded,
+                                container(body).padding(Padding::ZERO.top(3)).width(Fill),
+                            )
+                            .fade(true),
+                        ]
+                        .width(Fill),
+                    );
+                }
+                Row::WorkingSection {
+                    label,
+                    count,
+                    expanded,
+                    summary_projects,
+                    rows,
+                } => {
+                    let progress = self.section_progress_for(Section::Working, expanded);
+                    let show_summary = !expanded || progress < 1.0 - super::MOTION_EPSILON;
+                    let show_expanded = expanded || progress > super::MOTION_EPSILON;
+                    let mut block = Column::new().width(Fill);
+                    if show_summary {
+                        let summary = working_summary(count, summary_projects, cs);
+                        if show_expanded {
+                            block = block.push(
+                                motion::collapse(1.0 - progress, !expanded, summary).fade(true),
+                            );
+                        } else {
+                            block = block.push(summary);
+                        }
+                    }
+                    if show_expanded {
+                        let mut body = Column::new().width(Fill).spacing(3);
+                        for item in rows {
+                            let element = match item {
+                                SectionRow::Project(project) => project_row(project, view),
+                                SectionRow::Thread(entry) => {
+                                    let hint = if expanded { next_hint() } else { None };
+                                    self.thread(&entry, view, now, hint, cs)
+                                }
+                            };
+                            body = body.push(element);
+                        }
+                        let expanded_group = column![
+                            heading(label, count, expanded, Some(Message::ToggleWorking), cs),
+                            container(body).padding(Padding::ZERO.top(3)).width(Fill),
+                        ]
+                        .width(Fill);
+                        if show_summary {
+                            block = block.push(
+                                motion::collapse(progress, expanded, expanded_group).fade(true),
+                            );
+                        } else {
+                            block = block.push(expanded_group);
+                        }
+                    }
+                    list = list.push(block);
+                }
+                Row::Project(project) => {
+                    list = list.push(project_row(project, view));
+                }
                 Row::Draft(project, draft) => {
                     let open = self.menu_is_open(draft.id, menu::Origin::Sidebar);
                     let actions = open.then(|| {
@@ -411,18 +573,33 @@ impl Sidebar {
                         menu::draft_actions(draft, project, branch)
                     });
                     let row = thread_row::draft(draft, project, open, next_hint(), cs);
-                    menu::anchor(row, draft.id, &project.id, actions)
+                    list = list.push(menu::anchor(row, draft.id, &project.id, actions));
                 }
-                Row::Thread(entry) => self.thread(&entry, view, now, next_hint(), cs),
-                Row::Empty(label) => container(
-                    style::ui_text(label)
-                        .size(style::scaled(13.0))
-                        .color(cs.muted),
-                )
-                .padding(7)
-                .into(),
-            };
-            list = list.push(element);
+                Row::Empty(label) => {
+                    let badge = style::bordered_surface(
+                        lucide::MESSAGE_SQUARE_DASHED.sized(16).color(cs.faint),
+                        cs.surface_subtle,
+                        cs.border_subtle,
+                        Radius::PILL,
+                    )
+                    .center(34);
+                    list = list.push(
+                        container(
+                            column![
+                                badge,
+                                style::ui_text(label)
+                                    .size(style::scaled(TypeScale::CAPTION))
+                                    .color(cs.muted)
+                                    .align_x(Center),
+                            ]
+                            .spacing(10)
+                            .align_x(Center),
+                        )
+                        .center_x(Fill)
+                        .padding([28, 16]),
+                    );
+                }
+            }
         }
         list
     }
@@ -455,31 +632,54 @@ pub(in crate::app::workbench) fn draft_heading(
     cs: Colors,
 ) -> Element<'static, Message> {
     let wt = i18n::workbench();
-    let heading_size = (input_size * 1.5).clamp(17.0, 30.0);
-    let inline = width >= heading_size * 23.0;
-    let name_width = width - if inline { heading_size * 11.5 } else { 28.0 };
-    let title = short(&project.title, if inline { 28 } else { 36 });
-    let label = if inline && wt.draft_heading_suffix.is_empty() {
-        format!("{title}?")
-    } else {
-        title
-    };
+    let heading_size = (input_size * 1.85).clamp(22.0, 30.0);
+    let inline = width >= heading_size * 18.0;
+    let name_width = (width - if inline { heading_size * 10.5 } else { 56.0 }).max(96.0);
+    let title = short(&project.title, if inline { 24 } else { 32 });
+    let heading_font = style::ui_font_semibold();
     let name = container(
-        style::ui_text(label)
-            .size(if inline { heading_size } else { input_size })
-            .font(style::ui_font_medium())
+        text(title)
+            .size(if inline {
+                (heading_size - 2.0).max(18.0)
+            } else {
+                (input_size + 2.0).clamp(14.0, 20.0)
+            })
+            .font(heading_font)
+            .color(cs.text)
             .wrapping(text::Wrapping::None),
     )
     .max_width(name_width)
     .clip(true);
-    let trigger = style::control_with(
-        row![name, lucide::CHEVRON_DOWN.sized(13).color(cs.muted)]
-            .align_y(Center)
-            .spacing(5),
-        ButtonStyle::Quiet,
+    let pill = Pressable::new(
+        row![
+            style::project_icon_sized(&project.title, if inline { 22.0 } else { 18.0 }),
+            name,
+            lucide::CHEVRON_DOWN.sized(14).color(cs.muted),
+        ]
+        .align_y(Center)
+        .spacing(7),
     )
-    .size(if inline { Size::Default } else { Size::Sm })
-    .padding_x(5.0);
+    .padding(Padding {
+        top: 4.0,
+        right: 10.0,
+        bottom: 4.0,
+        left: 8.0,
+    })
+    .style(move |_theme, status| {
+        let (background, stroke) = match status {
+            iced_button::Status::Hovered => {
+                (if cs.dark { cs.elevated } else { cs.surface }, cs.border)
+            }
+            iced_button::Status::Pressed => (cs.selected, cs.accent.scale_alpha(0.35)),
+            _ => (cs.surface_subtle, cs.border_subtle),
+        };
+        iced_button::Style {
+            background: Some(background.into()),
+            text_color: cs.text,
+            border: border::rounded(Radius::MD).width(1).color(stroke),
+            ..Default::default()
+        }
+    });
     let mut choices = menu().width(style::scaled(252.0).min(340.0));
     for candidate in ordered_projects(workspace, order, OffsetDateTime::now_utc(), None) {
         choices = choices.radio(
@@ -493,25 +693,37 @@ pub(in crate::app::workbench) fn draft_heading(
             .icon(lucide::FOLDER_PLUS)
             .on_select(Message::OpenFolder),
     );
-    let picker =
-        dropdown_menu(tooltip(trigger, project.title.clone()), choices).align(Align::Center);
+    let picker = dropdown_menu(tooltip(pill, project.title.clone()), choices).align(Align::Center);
     if inline {
-        let mut line = row![
-            style::ui_text(wt.draft_heading_prefix).size(heading_size),
-            picker
+        let suffix = if wt.draft_heading_suffix.is_empty() {
+            "?"
+        } else {
+            wt.draft_heading_suffix
+        };
+        row![
+            text(wt.draft_heading_prefix)
+                .size(heading_size)
+                .font(heading_font)
+                .color(cs.text),
+            picker,
+            text(suffix)
+                .size(heading_size)
+                .font(heading_font)
+                .color(cs.text),
         ]
-        .align_y(Center);
-        if !wt.draft_heading_suffix.is_empty() {
-            line = line.push(style::ui_text(wt.draft_heading_suffix).size(heading_size));
-        }
-        line.into()
+        .spacing(8)
+        .align_y(Center)
+        .into()
     } else {
         column![
-            style::ui_text(wt.draft_heading_stacked)
+            text(wt.draft_heading_stacked)
                 .size(heading_size)
+                .font(heading_font)
+                .color(cs.text)
                 .align_x(Center),
             picker,
         ]
+        .spacing(8)
         .align_x(Center)
         .into()
     }
@@ -561,18 +773,22 @@ pub(in crate::app::workbench) fn ordered_projects<'a>(
     projects
 }
 
-fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<'a, Message> {
+pub(super) fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<'a, Message> {
     let selected = view.project == Some(project.id.as_str())
         && view.thread.is_none()
         && !view.drafts.iter().any(|draft| draft.active);
+    let name = style::ui_text(short(&project.title, 26))
+        .size(style::scaled(TypeScale::UI))
+        .font(if selected {
+            style::ui_font_medium()
+        } else {
+            style::ui_font()
+        });
     style::control_with(
-        row![
-            style::project_icon(&project.title),
-            style::ui_text(short(&project.title, 26)).size(style::scaled(13.0))
-        ]
-        .align_y(Center)
-        .spacing(6)
-        .width(Fill),
+        row![style::project_icon_sized(&project.title, 18.0), name]
+            .align_y(Center)
+            .spacing(7)
+            .width(Fill),
         if selected {
             ButtonStyle::Selected
         } else {
@@ -583,6 +799,41 @@ fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<'a, Message
     .size(Size::Sm)
     .padding_x(7.0)
     .on_press(Message::Project(project.id.clone()))
+    .into()
+}
+
+fn working_summary(count: usize, projects: Vec<&Project>, cs: Colors) -> Element<'static, Message> {
+    let locale = i18n::current();
+    let avatars = avatar_group(projects.into_iter().map(|project| {
+        avatar(
+            project
+                .title
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .unwrap_or('•')
+                .to_uppercase()
+                .to_string(),
+        )
+        .size(AvatarSize::Sm)
+        .diameter(20.0)
+    }));
+    style::control_with(
+        row![
+            avatars,
+            style::ui_text(locale.working_count(count))
+                .size(style::scaled(12.0))
+                .color(cs.muted),
+            Space::new().width(Fill),
+            lucide::CHEVRON_RIGHT.sized(12).color(cs.muted)
+        ]
+        .spacing(6)
+        .align_y(Center),
+        ButtonStyle::Quiet,
+    )
+    .width(Fill)
+    .size(Size::Sm)
+    .padding_x(7.0)
+    .on_press(Message::ToggleWorking)
     .into()
 }
 
@@ -600,37 +851,31 @@ fn heading<'a>(
     };
     let content = row![
         style::ui_text(label)
-            .size(style::scaled(12.0))
+            .size(style::scaled(TypeScale::CAPTION))
+            .font(style::ui_font_medium())
             .color(cs.muted),
         Space::new().width(Fill),
         style::ui_text(count.to_string())
-            .size(style::scaled(12.0))
-            .color(cs.muted),
-        toggle.as_ref().map(|_| chevron.sized(12).color(cs.muted)),
+            .size(style::scaled(TypeScale::MICRO))
+            .color(cs.faint),
+        toggle.as_ref().map(|_| chevron.sized(12).color(cs.faint)),
     ]
     .align_y(Center)
     .spacing(6);
-    if let Some(toggle) = toggle {
-        container(
-            style::control_with(content, ButtonStyle::Quiet)
-                .width(Fill)
-                .size(Size::Sm)
-                .padding_x(8.0)
-                .on_press(toggle),
-        )
-        .padding(iced::Padding::ZERO.top(6.0))
-        .into()
-    } else {
-        container(content)
+    let inner: Element<'a, Message> = if let Some(toggle) = toggle {
+        style::control_with(content, ButtonStyle::Quiet)
             .width(Fill)
-            .padding(iced::Padding {
-                top: 8.0,
-                right: 8.0,
-                bottom: 4.0,
-                left: 8.0,
-            })
+            .size(Size::Sm)
+            .padding_x(7.0)
+            .on_press(toggle)
             .into()
-    }
+    } else {
+        container(content).width(Fill).padding([4, 8]).into()
+    };
+    container(inner)
+        .padding(Padding::ZERO.top(6).bottom(1))
+        .width(Fill)
+        .into()
 }
 
 pub(super) fn working_started(

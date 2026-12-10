@@ -16,6 +16,7 @@ use shadcn_iced::{
 
 use super::data::{Environment, Environments, Provider};
 use super::{ButtonStyle, Colors, i18n, style};
+use crate::app::style::{Radius, ShadowLevel};
 
 pub(super) fn text_medium<'a>(
     value: impl iced::widget::text::IntoFragment<'a>,
@@ -32,7 +33,7 @@ pub(super) fn divider<M: 'static>(opacity: f32) -> Element<'static, M> {
         .height(1)
         .style(move |theme| {
             container::Style::default()
-                .background(tokens(theme).palette.border.scale_alpha(opacity))
+                .background(tokens(theme).palette.sidebar_border.scale_alpha(opacity))
         })
         .into()
 }
@@ -54,18 +55,21 @@ pub(super) fn segmented<M: Clone + 'static, T: Copy + Eq, const N: usize>(
                     .padding_x(10.0)
                     .on_press(message(value));
             if active {
-                row.push(style::surface(button, cs.background, 6.0))
+                row.push(style::elevated_surface_alpha(
+                    button,
+                    cs.surface,
+                    cs.border,
+                    Radius::SM,
+                    ShadowLevel::Subtle,
+                    cs.dark,
+                    cs.opacity,
+                ))
             } else {
                 row.push(button)
             }
         });
-    container(row)
+    style::bordered_surface(row, cs.surface_subtle, cs.border_subtle, Radius::MD)
         .padding(2)
-        .style(|theme| {
-            container::Style::default()
-                .background(tokens(theme).palette.input.scale_alpha(0.4))
-                .border(iced::border::rounded(8))
-        })
         .into()
 }
 
@@ -235,13 +239,15 @@ pub(super) fn provider_mark<M: 'static>(
         OpenCode => mark!("opencode"),
         Pi => mark!("pi"),
         Muse => mark!("muse"),
-        Antigravity => return crate::app::brand::antigravity_icon(size),
+        Antigravity => return crate::app::brand::antigravity_icon(size, cs.opacity),
     };
-    svg::Svg::new(mark)
+    let mut icon = svg::Svg::new(mark)
         .width(size)
         .height(size)
-        .style(move |_, _| svg::Style {
-            color: (!matches!(provider, Claude | Muse)).then_some(cs.text),
-        })
-        .into()
+        .opacity(cs.opacity);
+    if !matches!(provider, Claude | Muse) {
+        let rgb = Color { a: 1.0, ..cs.text };
+        icon = icon.style(move |_, _| svg::Style { color: Some(rgb) });
+    }
+    icon.into()
 }

@@ -8,12 +8,18 @@ use iced::{
 };
 
 use super::{Event as Suggestion, Message};
+use crate::app::motion;
 
 pub(in crate::app::workbench::composer) fn view(
     menu: Element<'_, Message>,
     inset: f32,
+    progress: f32,
+    open: bool,
 ) -> Element<'_, Message> {
-    Element::new(Anchor { menu, inset })
+    Element::new(Anchor {
+        menu: motion::popover_reveal(progress, open, menu).into(),
+        inset,
+    })
 }
 
 // The top edge of the composer anchors the menu without participating in its height.
@@ -212,7 +218,7 @@ mod tests {
         let short = "This skill has a long summary that cannot fit into the remaining row width.";
         let full = "Complete skill description from the provider.";
         menu.extend(serde_json::from_value(serde_json::json!({"skills":[{"name":"git-commit","enabled":true,"path":"skills/git-commit","scope":"user","shortDescription":short,"description":full}]}))?, false);
-        let mut anchor = view(menu.view(Appearance::Light.colors()), 4.);
+        let mut anchor = view(menu.view(Appearance::Light.colors()), 4., 1.0, true);
         let mut tree = Tree::new(&anchor);
         let size = Size::new(300., 280.);
         let viewport = Rectangle::with_size(size);

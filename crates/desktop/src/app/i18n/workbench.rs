@@ -15,9 +15,14 @@ pub(in crate::app) struct Text {
     pub(in crate::app) restore_split_view: &'static str,
     pub(in crate::app) expand_right_panel: &'static str,
     pub(in crate::app) back_to_thread: &'static str,
+    #[allow(dead_code)]
     pub(in crate::app) remote_checkout: &'static str,
+    #[allow(dead_code)]
     pub(in crate::app) current_checkout: &'static str,
     pub(in crate::app) local: &'static str,
+    pub(in crate::app) local_ready: &'static str,
+    pub(in crate::app) local_workspace_ready: &'static str,
+    pub(in crate::app) remote_workspace_ready: &'static str,
     pub(in crate::app) open_workspace: &'static str,
     pub(in crate::app) opening_workspace: &'static str,
     pub(in crate::app) add_project: &'static str,
@@ -52,11 +57,15 @@ pub(in crate::app) struct Text {
     pub(in crate::app) toggle_sidebar: &'static str,
     pub(in crate::app) back: &'static str,
     pub(in crate::app) forward: &'static str,
+    pub(in crate::app) new_conversation: &'static str,
     pub(in crate::app) new_thread_shortcut: &'static str,
     pub(in crate::app) usage_title: &'static str,
     pub(in crate::app) search_placeholder: &'static str,
+    #[allow(dead_code)]
     pub(in crate::app) hide_projects: &'static str,
+    #[allow(dead_code)]
     pub(in crate::app) show_projects: &'static str,
+    pub(in crate::app) projects_title: &'static str,
     pub(in crate::app) regenerating: &'static str,
     pub(in crate::app) regenerating_title: &'static str,
 
@@ -76,6 +85,12 @@ pub(in crate::app) struct Text {
     pub(in crate::app) draft_heading_prefix: &'static str,
     pub(in crate::app) draft_heading_suffix: &'static str,
     pub(in crate::app) draft_terminal: &'static str,
+    pub(in crate::app) draft_starter_explore_title: &'static str,
+    pub(in crate::app) draft_starter_explore_desc: &'static str,
+    pub(in crate::app) draft_starter_review_title: &'static str,
+    pub(in crate::app) draft_starter_review_desc: &'static str,
+    pub(in crate::app) draft_starter_build_title: &'static str,
+    pub(in crate::app) draft_starter_build_desc: &'static str,
 
     // Sidebar context menu
     pub(in crate::app) menu_path: &'static str,
@@ -135,6 +150,9 @@ const EN: Text = Text {
     remote_checkout: "Remote checkout",
     current_checkout: "Current checkout",
     local: "Local",
+    local_ready: "Local ready",
+    local_workspace_ready: "Local workspace ready",
+    remote_workspace_ready: "Remote workspace",
     open_workspace: "Open a workspace",
     opening_workspace: "Opening workspace…",
     add_project: "Add project",
@@ -168,11 +186,13 @@ const EN: Text = Text {
     toggle_sidebar: "Toggle sidebar (Ctrl+B)",
     back: "Back",
     forward: "Forward",
+    new_conversation: "New conversation",
     new_thread_shortcut: "New thread (Ctrl+N)",
     usage_title: "Usage",
     search_placeholder: "Search",
     hide_projects: "Hide projects",
     show_projects: "Show projects",
+    projects_title: "Projects",
     regenerating: "Regenerating…",
     regenerating_title: "Regenerating title…",
 
@@ -191,6 +211,12 @@ const EN: Text = Text {
     draft_heading_prefix: "What should we build in",
     draft_heading_suffix: "",
     draft_terminal: "Terminal",
+    draft_starter_explore_title: "Explore codebase",
+    draft_starter_explore_desc: "Summarize modules and main entry points",
+    draft_starter_review_title: "Review & debug",
+    draft_starter_review_desc: "Audit edge cases and recent regressions",
+    draft_starter_build_title: "Build a feature",
+    draft_starter_build_desc: "Plan architecture first, then implement",
 
     menu_path: "Path",
     menu_branch: "Branch",
@@ -249,6 +275,9 @@ const ZH_CN: Text = Text {
     remote_checkout: "远端目录",
     current_checkout: "当前目录",
     local: "本地",
+    local_ready: "本地就绪",
+    local_workspace_ready: "本地工作区就绪",
+    remote_workspace_ready: "远端工作区",
     open_workspace: "打开工作区",
     opening_workspace: "正在打开工作区…",
     add_project: "添加项目",
@@ -282,11 +311,13 @@ const ZH_CN: Text = Text {
     toggle_sidebar: "切换侧边栏 (Ctrl+B)",
     back: "后退",
     forward: "前进",
+    new_conversation: "新会话",
     new_thread_shortcut: "新建会话 (Ctrl+N)",
     usage_title: "用量",
     search_placeholder: "搜索",
     hide_projects: "隐藏项目列表",
     show_projects: "显示项目列表",
+    projects_title: "项目",
     regenerating: "正在重新生成…",
     regenerating_title: "正在重新生成标题…",
 
@@ -305,6 +336,12 @@ const ZH_CN: Text = Text {
     draft_heading_prefix: "想在",
     draft_heading_suffix: "中构建什么？",
     draft_terminal: "终端",
+    draft_starter_explore_title: "梳理代码架构",
+    draft_starter_explore_desc: "快速了解核心模块与入口流程",
+    draft_starter_review_title: "审查代码与问题",
+    draft_starter_review_desc: "检查近期改动中的边界与隐患",
+    draft_starter_build_title: "构建新功能模块",
+    draft_starter_build_desc: "先拟定实现方案再逐步编码验证",
 
     menu_path: "路径",
     menu_branch: "分支",
@@ -490,6 +527,55 @@ impl Locale {
         match self {
             Self::En => format!("{ready}/{total} ready"),
             Self::ZhCn => format!("{ready}/{total} 已就绪"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::app) fn draft_starter_prompts(
+        self,
+        project: &str,
+    ) -> [(&'static str, &'static str, String); 3] {
+        let wt = self.workbench();
+        match self {
+            Self::En => [
+                (
+                    wt.draft_starter_explore_title,
+                    wt.draft_starter_explore_desc,
+                    format!(
+                        "Walk me through the directory structure and main entry points of the {project} project."
+                    ),
+                ),
+                (
+                    wt.draft_starter_review_title,
+                    wt.draft_starter_review_desc,
+                    "Review the latest changes in this workspace and flag any edge cases or error handling gaps."
+                        .into(),
+                ),
+                (
+                    wt.draft_starter_build_title,
+                    wt.draft_starter_build_desc,
+                    format!(
+                        "Help me design a clean, minimal implementation plan for a new feature in {project}."
+                    ),
+                ),
+            ],
+            Self::ZhCn => [
+                (
+                    wt.draft_starter_explore_title,
+                    wt.draft_starter_explore_desc,
+                    format!("请帮我梳理当前 {project} 项目的目录结构、核心模块与主要运行入口。"),
+                ),
+                (
+                    wt.draft_starter_review_title,
+                    wt.draft_starter_review_desc,
+                    "请检查当前工作区最近的改动，重点排查潜在边界条件、错误处理和性能隐患。".into(),
+                ),
+                (
+                    wt.draft_starter_build_title,
+                    wt.draft_starter_build_desc,
+                    format!("我想在 {project} 项目中新增一个功能模块，请先帮我拟定最小可行方案。"),
+                ),
+            ],
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ice::orchestration::Thread;
 use iced::{
@@ -10,25 +10,45 @@ use iced::{
     },
     border,
     widget::{self, column, container, tooltip},
+    window,
 };
 use shadcn_iced::{primitive::Pressable, tokens};
 
 use super::Message;
-use crate::app::{i18n, scrolling, style::Colors};
+use crate::app::{
+    i18n, motion, scrolling,
+    style::{self, Colors, Radius, ShadowLevel, TypeScale},
+};
 
 pub(super) const WIDTH: f32 = 30.0;
 const HIT_HEIGHT: f32 = 10.0;
 const NORMAL_WIDTH: f32 = 5.0;
+const ACTIVE_WIDTH: f32 = 11.0;
 const HOVERED_WIDTH: f32 = 20.0;
-const GROW: Duration = Duration::from_millis(150);
 
-pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
+pub(super) fn rail<'a>(
+    thread: &'a Thread,
+    active: Option<&str>,
+    cs: Colors,
+) -> Element<'a, Message> {
     let total = thread.runs.len();
     let rows = column(thread.runs.iter().enumerate().map(|(index, run)| {
         let age = index as f32 / total.saturating_sub(1).max(1) as f32;
+        let is_active = active == Some(run.message_id.as_str());
         let marker = Element::new(Marker {
-            ink: cs.muted,
-            opacity: if total == 1 { 0.94 } else { 0.24 + 0.70 * age },
+            ink: if is_active { cs.accent } else { cs.muted },
+            opacity: if is_active {
+                0.96
+            } else if total == 1 {
+                0.94
+            } else {
+                0.24 + 0.62 * age
+            },
+            resting_width: if is_active {
+                ACTIVE_WIDTH
+            } else {
+                NORMAL_WIDTH
+            },
         });
         let control = Pressable::new(marker)
             .focusable(true)
@@ -59,17 +79,19 @@ pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
         };
         tooltip(
             control,
-            container(
-                widget::text(title)
-                    .size(ice_ui::DEFAULT_TEXT_SIZE)
-                    .color(cs.text),
+            style::elevated_surface(
+                widget::text(title).size(TypeScale::CAPTION).color(cs.text),
+                cs.elevated,
+                cs.border,
+                Radius::MD,
+                ShadowLevel::Floating,
+                cs.dark,
             )
-            .padding([5, 8])
-            .max_width(280)
-            .style(ice_ui::tooltip::style),
+            .padding([6, 10])
+            .max_width(280),
             tooltip::Position::Right,
         )
-        .gap(3.0)
+        .gap(4.0)
         .into()
     }));
     container(scrolling::vertical(rows, |scroll| {
@@ -84,26 +106,55 @@ pub(super) fn rail(thread: &Thread, cs: Colors) -> Element<'_, Message> {
 struct Marker {
     ink: Color,
     opacity: f32,
+    resting_width: f32,
 }
 
-#[derive(Default)]
 struct MarkerState {
     hovered: bool,
-    transition: Option<(f32, Instant)>,
+    spring: motion::Spring,
+    last_step: Option<Instant>,
+}
+
+impl Default for MarkerState {
+    fn default() -> Self {
+        Self {
+            hovered: false,
+            spring: motion::Spring::settled(0.0, motion::SpringParams::MICRO),
+            last_step: None,
+        }
+    }
 }
 
 impl MarkerState {
-    fn width(&self, now: Instant) -> f32 {
-        let target = if self.hovered {
-            HOVERED_WIDTH
-        } else {
-            NORMAL_WIDTH
-        };
-        self.transition.map_or(target, |(from, start)| {
-            let progress =
-                (now.saturating_duration_since(start).as_secs_f32() / GROW.as_secs_f32()).min(1.0);
-            from + (target - from) * (1.0 - (1.0 - progress).powi(3))
-        })
+    fn advance(&mut self, now: Instant) -> bool {
+        if !self.spring.is_active() {
+            self.last_step = None;
+            return false;
+        }
+        let dt = self.last_step.map_or(motion::FIRST_FRAME_DT, |previous| {
+            now.saturating_duration_since(previous)
+                .as_secs_f32()
+                .min(motion::MAX_FRAME_DT)
+        });
+        if dt > 0.0 {
+            self.last_step = Some(now);
+            self.spring.step(dt);
+        } else if self.last_step.is_none() {
+            self.last_step = Some(now);
+        }
+        if !self.spring.is_active() {
+            self.last_step = None;
+            return false;
+        }
+        true
+    }
+
+    fn progress(&self) -> f32 {
+        self.spring.effective(if self.hovered { 1.0 } else { 0.0 })
+    }
+
+    fn width(&self, resting_width: f32) -> f32 {
+        motion::lerp(resting_width, HOVERED_WIDTH, self.progress()).max(1.0)
     }
 }
 
@@ -127,7 +178,7 @@ impl Widget<Message, Theme, Renderer> for Marker {
     fn update(
         &mut self,
         tree: &mut Tree,
-        _: &Event,
+        event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _: &Renderer,
@@ -136,23 +187,27 @@ impl Widget<Message, Theme, Renderer> for Marker {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<MarkerState>();
+        let now = match event {
+            Event::Window(window::Event::RedrawRequested(now)) => *now,
+            _ => Instant::now(),
+        };
         let hovered = layout
             .bounds()
             .intersection(viewport)
             .is_some_and(|hit| cursor.is_over(hit));
-        let now = Instant::now();
         if hovered != state.hovered {
-            let from = state.width(now);
+            state.advance(now);
             state.hovered = hovered;
-            state.transition = Some((from, now));
+            state.spring.animate_to(if hovered { 1.0 } else { 0.0 });
+            state.last_step = state.spring.is_active().then_some(now);
             shell.request_redraw();
+            return;
         }
-        if let Some((_, started)) = state.transition {
-            if now.duration_since(started) < GROW {
-                shell.request_redraw_at(now + Duration::from_millis(16));
-            } else {
-                state.transition = None;
-            }
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+            && state.spring.is_active()
+            && state.advance(now)
+        {
+            shell.request_redraw();
         }
     }
 
@@ -172,7 +227,8 @@ impl Widget<Message, Theme, Renderer> for Marker {
         }
         let state = tree.state.downcast_ref::<MarkerState>();
         let inset = (bounds.width * 0.3).min(9.0);
-        let width = state.width(Instant::now()).min(bounds.width - inset);
+        let width = state.width(self.resting_width).min(bounds.width - inset);
+        let alpha = motion::lerp(self.opacity, 1.0, state.progress().clamp(0.0, 1.0));
         renderer.fill_quad(
             renderer::Quad {
                 bounds: Rectangle {
@@ -184,8 +240,7 @@ impl Widget<Message, Theme, Renderer> for Marker {
                 border: border::rounded(1.0),
                 ..renderer::Quad::default()
             },
-            self.ink
-                .scale_alpha(if state.hovered { 1.0 } else { self.opacity }),
+            self.ink.scale_alpha(alpha),
         );
     }
 }

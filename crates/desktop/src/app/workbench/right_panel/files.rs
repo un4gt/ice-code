@@ -16,7 +16,7 @@ use ice_ui::{
 };
 use iced::{
     Center, Color, Element, Fill, Font, Length, Task, clipboard,
-    widget::{Column, Space, column, container, row, rule, scrollable, text, text_editor},
+    widget::{Column, Space, column, container, row, scrollable, text, text_editor},
 };
 use shadcn_iced::{button::Size, icon::lucide, popover::popover_with_width, primitive::Align};
 use uuid::Uuid;
@@ -472,8 +472,11 @@ impl Panel {
                 .width(Fill)
                 .height(tree_height),
             self.selection.as_ref().map(|selection| {
-                column![rule::horizontal(1), self.preview(selection, colors)]
-                    .height(Length::FillPortion(3))
+                column![
+                    style::hairline_h(colors.border_subtle, 0.0),
+                    self.preview(selection, colors),
+                ]
+                .height(Length::FillPortion(3))
             }),
         ]
         .spacing(4)

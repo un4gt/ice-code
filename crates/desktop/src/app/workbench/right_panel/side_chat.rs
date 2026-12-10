@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::super::composer::primary_action::PrimaryAction;
 use crate::app::{
     backend, i18n,
-    style::{self, Colors},
+    style::{self, Colors, Radius, TypeScale},
 };
 
 #[derive(Clone, Debug)]
@@ -359,17 +359,23 @@ impl Panel {
             row![
                 lucide::LOCK.sized(13).color(colors.muted),
                 style::ui_text(pt.side_chat_read_only)
-                    .size(style::scaled(13.0))
+                    .size(style::scaled(TypeScale::UI))
+                    .font(style::ui_font_medium())
                     .color(colors.text),
             ]
             .spacing(6)
             .align_y(Center),
             style::ui_text(context)
-                .size(style::scaled(12.0))
+                .size(style::scaled(TypeScale::CAPTION))
                 .color(colors.muted),
         ]
         .spacing(3);
-        let mut body = column![header, timeline(parent_id, child, colors)].spacing(10);
+        let mut body = column![
+            header,
+            style::hairline_h(colors.border_subtle, 0.0),
+            timeline(parent_id, child, colors),
+        ]
+        .spacing(10);
         if let Some(chat) = chat {
             if let Some(error) = &chat.error {
                 body = body.push(
@@ -420,21 +426,22 @@ fn timeline<'a>(parent: &str, thread: Option<&'a Thread>, colors: Colors) -> Ele
     };
     let mut messages = column![].spacing(13).width(Fill);
     for run in &thread.runs {
-        let prompt = style::surface(
+        let prompt = style::bordered_surface(
             container(
                 style::ui_text(&run.prompt)
-                    .size(style::scaled(14.0))
+                    .size(style::scaled(TypeScale::BODY))
                     .color(colors.text),
             )
-            .padding(9),
-            colors.selected,
-            9.0,
+            .padding([8, 12]),
+            colors.surface_subtle,
+            colors.border_subtle,
+            Radius::LG,
         );
         messages = messages.push(container(prompt).align_right(Fill));
         for reply in &run.replies {
             messages = messages.push(
                 style::ui_text(&reply.text)
-                    .size(style::scaled(14.0))
+                    .size(style::scaled(TypeScale::BODY))
                     .color(colors.text),
             );
         }

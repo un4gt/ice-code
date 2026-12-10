@@ -11,13 +11,12 @@ use ice::{
 };
 use ice_ui::{breadcrumb::breadcrumb, input::input, select::select};
 use iced::{
-    Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector,
+    Center, Color, Element, Fill, Padding, Size, Task,
     widget::{Space, column, container, row, text, text_editor},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     button::Size as ButtonSize,
-    dialog,
     icon::lucide,
     kbd::kbd,
     primitive::{
@@ -31,8 +30,9 @@ use uuid::Uuid;
 use super::{
     backend::Backend,
     i18n::{self, Language, Locale},
+    motion::{self, Presence, SpringParams},
     scrolling,
-    style::{self, Appearance, ButtonStyle, Colors},
+    style::{self, Appearance, ButtonStyle, Colors, Radius, ShadowLevel},
     updater::Channel,
     updates, usage,
     windows::KeyPress,
@@ -543,7 +543,7 @@ pub(super) struct Settings {
     theme_editor: appearance::Editor,
     thread_scope: Option<String>,
     writing_draft: Option<text_editor::Content>,
-    open: bool,
+    presence: Presence,
     project: Option<ProjectSettings>,
     config: ConfigFile,
     state_file: PathBuf,
@@ -566,11 +566,15 @@ impl ProjectSettings {
     }
 }
 
+const TYPOGRAPHY_SCALE_VERSION: u8 = 2;
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct DeviceSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     update_channel: Option<Channel>,
+    #[serde(default)]
+    typography_scale_version: u8,
     #[serde(flatten)]
     preferences: Preferences,
     favorite_models: Vec<ModelSelection>,
@@ -579,6 +583,19 @@ struct DeviceSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     default_projects_dir: Option<String>,
     keybindings: keybindings::Keybindings,
+}
+
+/// Resolves the initial display locale from persisted desktop config without side effects,
+/// so `iced::Settings::default_font` can select crisp Windows CJK fonts on boot.
+#[allow(dead_code)]
+pub(super) fn initial_locale(config: &ConfigFile) -> Locale {
+    let system = i18n::detect_system_locale();
+    let language = config
+        .read_section::<DeviceSettings>("desktop")
+        .ok()
+        .flatten()
+        .map_or(Language::System, |device| device.preferences.language);
+    language.resolve(system)
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -623,11 +640,24 @@ impl Settings {
         self.cli_command.refresh()
     }
     pub(super) fn is_open(&self) -> bool {
-        self.open
+        self.presence.is_open()
+    }
+
+    pub(super) fn is_mounted(&self) -> bool {
+        self.presence.is_mounted()
+    }
+
+    pub(super) fn is_animating(&self) -> bool {
+        self.presence.is_animating() || self.sharing.is_animating()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.presence.step(dt);
+        self.sharing.advance_motion(dt);
     }
 
     pub(super) fn show(&mut self, project: Option<&Project>) {
-        self.open = true;
+        self.presence.show();
         self.query.clear();
         self.delete_thread = None;
         self.recording_binding = None;
@@ -740,8 +770,10 @@ impl Settings {
             LegacySettings::default()
         };
         if device.is_none() && error.is_none() {
+            let mut initial = legacy.device.clone();
+            initial.typography_scale_version = TYPOGRAPHY_SCALE_VERSION;
             device = config
-                .update_section("desktop", legacy.device.clone(), |_| Ok(()))
+                .update_section("desktop", initial, |_| Ok(()))
                 .map(|(device, ())| Some(device))
                 .unwrap_or_else(|cause| {
                     error = Some(format!(
@@ -751,7 +783,25 @@ impl Settings {
                     None
                 });
         }
-        let saved = device.unwrap_or(legacy.device);
+        let mut saved = device.unwrap_or(legacy.device);
+        // Migrate untouched legacy V1 typography defaults (10px/11px) once to V2 (14px/14px)
+        // while preserving any explicit user-chosen font sizes.
+        if saved.typography_scale_version < TYPOGRAPHY_SCALE_VERSION {
+            if saved.preferences.typography.chat_size == 10
+                && saved.preferences.typography.input_size == 11
+            {
+                saved.preferences.typography.chat_size = typography::Typography::DEFAULTS.chat_size;
+                saved.preferences.typography.input_size =
+                    typography::Typography::DEFAULTS.input_size;
+            }
+            saved.typography_scale_version = TYPOGRAPHY_SCALE_VERSION;
+            if error.is_none() {
+                let _ = config.update_section("desktop", saved.clone(), |stored| {
+                    *stored = saved.clone();
+                    Ok(())
+                });
+            }
+        }
         let settings = Self {
             desktop_updates: updates::State::new(saved.update_channel),
             preferences: saved.preferences,
@@ -775,7 +825,7 @@ impl Settings {
             theme_editor: appearance::Editor::default(),
             thread_scope: None,
             writing_draft: None,
-            open: false,
+            presence: Presence::closed(SpringParams::GENTLE),
             project: None,
             config,
             state_file,
@@ -899,7 +949,7 @@ impl Settings {
             }
             Message::Dismiss => self.dismiss(),
             Message::Close => {
-                self.open = false;
+                self.presence.hide();
                 self.delete_thread = None;
                 self.recording_binding = None;
                 self.provider_editor.clear_held_models();
@@ -979,7 +1029,7 @@ impl Settings {
                 Action::None
             }
             Message::OpenThread(thread) => {
-                self.open = false;
+                self.presence.hide();
                 Action::OpenThread(thread)
             }
             Message::OpenPath(path) => Action::OpenPath(path),
@@ -1235,6 +1285,7 @@ impl Settings {
     fn edit_device(&mut self, edit: impl FnOnce(&mut DeviceSettings)) -> io::Result<()> {
         let initial = DeviceSettings {
             update_channel: Some(self.desktop_updates.channel()),
+            typography_scale_version: TYPOGRAPHY_SCALE_VERSION,
             preferences: self.preferences,
             favorite_models: self.favorite_models.clone(),
             title_model: self.title_model.clone(),
@@ -1242,6 +1293,7 @@ impl Settings {
             default_projects_dir: self.default_projects_dir.clone(),
         };
         let (device, ()) = self.config.update_section("desktop", initial, |device| {
+            device.typography_scale_version = TYPOGRAPHY_SCALE_VERSION;
             edit(device);
             Ok(())
         })?;
@@ -1287,49 +1339,43 @@ impl Settings {
         } else {
             rem(1.5)
         };
-        let panel: Element<'a, Message> = if self.open {
+        let progress = self.presence.progress();
+        let mounted = self.presence.is_mounted();
+        let open = self.presence.is_open();
+        let panel: Element<'a, Message> = if mounted {
             let size = Size::new(
                 (viewport.width - 2.0 * inset).clamp(1.0, MAX_WIDTH),
                 (viewport.height - 2.0 * inset).clamp(1.0, MAX_HEIGHT),
             );
-            container(self.view(backend, cs, size, viewport.height))
+            let modal_cs = cs.with_alpha(motion::modal_opacity(progress, open));
+            let card = container(self.view(backend, modal_cs, size, viewport.height))
                 .id("settings-dialog")
                 .width(size.width)
                 .height(size.height)
-                .padding(1)
                 .clip(true)
-                .style(move |theme| {
-                    let dark = theme.extended_palette().is_dark;
-                    let palette = shadcn_iced::tokens(theme).palette;
-                    iced::widget::container::Style {
-                        background: Some(cs.background.into()),
-                        border: iced::border::rounded(rem(1.0))
-                            .color(palette.border.scale_alpha(if dark { 0.55 } else { 0.85 }))
-                            .width(1),
-                        shadow: if dark {
-                            Shadow {
-                                color: Color::BLACK.scale_alpha(0.45),
-                                offset: Vector::new(0.0, 14.0),
-                                blur_radius: 32.0,
-                            }
-                        } else {
-                            Shadow {
-                                color: Color::BLACK.scale_alpha(0.12),
-                                offset: Vector::new(0.0, 10.0),
-                                blur_radius: 28.0,
-                            }
-                        },
-                        ..Default::default()
-                    }
-                })
-                .into()
+                .style(move |_| iced::widget::container::Style {
+                    background: Some(modal_cs.background.into()),
+                    border: iced::border::rounded(Radius::XL)
+                        .color(modal_cs.border)
+                        .width(1),
+                    shadow: style::shadow_alpha(
+                        ShadowLevel::Modal,
+                        modal_cs.dark,
+                        modal_cs.opacity,
+                    ),
+                    ..Default::default()
+                });
+            motion::modal_reveal(progress, open, card).into()
         } else {
             Space::new().into()
         };
-        Layer::new(base, panel.map(workbench::Message::Settings), self.open)
+        let dark = cs.dark;
+        Layer::new(base, panel.map(workbench::Message::Settings), mounted)
             .animation(Animation::None)
             .padding(inset)
-            .backdrop_with(dialog::backdrop)
+            .backdrop_with(move |_| {
+                Color::BLACK.scale_alpha(motion::backdrop_alpha(progress, dark))
+            })
             .on_dismiss(workbench::Message::Settings(Message::Dismiss))
             .into()
     }
@@ -1404,7 +1450,7 @@ impl Settings {
         .align_y(Center)
         .height(rem(3.0) - 1.0)
         .padding(Padding::ZERO.left(rem(1.25)).right(rem(0.5)));
-        let mut body = column![].spacing(rem(2.0)).width(Fill);
+        let mut body = column![].spacing(rem(1.625)).width(Fill);
         match self.page {
             Page::General => {
                 body = body
@@ -1811,19 +1857,23 @@ impl Settings {
             container(body)
                 .max_width(content_width + 2.0 * horizontal_padding)
                 .padding(Padding {
-                    top: rem(1.5),
+                    top: rem(1.25),
                     bottom: rem(3.0),
                     left: horizontal_padding,
                     right: horizontal_padding,
                 }),
         )
         .center_x(Fill);
+        let nav_divider = container(Space::new())
+            .width(1)
+            .height(Fill)
+            .style(move |_| container::Style::default().background(cs.border_subtle));
         let view = row![
             nav,
-            vertical_separator(),
+            nav_divider,
             column![
                 header,
-                separator(),
+                style::hairline_h(cs.border_subtle, 0.0),
                 scrolling::vertical(content, |scroll| scroll
                     .id(navigation::CONTENT)
                     .height(Fill))
@@ -1942,9 +1992,9 @@ pub(super) fn card<'a>(
             };
             container::Style {
                 background: Some(fill.into()),
-                border: iced::border::rounded(rem(0.75))
+                border: iced::border::rounded(Radius::LG)
                     .width(1)
-                    .color(palette.border.scale_alpha(if dark { 0.48 } else { 0.85 })),
+                    .color(palette.sidebar_border),
                 ..Default::default()
             }
         })
@@ -2038,7 +2088,7 @@ fn setting_with_description<'a>(
             .align_y(Center),
     )
     .id(navigation::row_id(key))
-    .padding([rem(0.75), rem(1.0)])
+    .padding([rem(0.6875), rem(1.0)])
     .width(Fill)
     .into()
 }

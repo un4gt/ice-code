@@ -7,6 +7,7 @@ use super::{
 use crate::app::{
     backend::Backend,
     i18n,
+    motion::{self, Spring, SpringParams},
     style::{self, ButtonStyle, Colors},
 };
 use ice_code_server::sharing::{NetworkEndpoint, SCOPES};
@@ -63,7 +64,9 @@ pub(in crate::app) struct State {
     permissions: bool,
     endpoints_expanded: bool,
     pending_network: Option<bool>,
+    permissions_spring: Spring,
     collapsed: bool,
+    clients_spring: Spring,
     form: bool,
     mcp_dialog: bool,
     confirm: bool,
@@ -90,7 +93,9 @@ impl Default for State {
             permissions: false,
             endpoints_expanded: false,
             pending_network: None,
+            permissions_spring: Spring::settled(0.0, SpringParams::SNAPPY),
             collapsed: true,
+            clients_spring: Spring::settled(0.0, SpringParams::SNAPPY),
             form: false,
             mcp_dialog: false,
             confirm: false,
@@ -196,6 +201,15 @@ fn endpoint_row(
 }
 
 impl State {
+    pub(super) fn is_animating(&self) -> bool {
+        self.permissions_spring.is_active() || self.clients_spring.is_active()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.permissions_spring.step(dt);
+        self.clients_spring.step(dt);
+    }
+
     pub(super) fn dismiss(&mut self) -> bool {
         let open = self.form || self.confirm || self.mcp_dialog || self.pending_network.is_some();
         self.form = false;
@@ -291,16 +305,21 @@ impl State {
             }
             Message::ToggleClients => {
                 self.collapsed = !self.collapsed;
+                self.clients_spring
+                    .animate_to(if self.collapsed { 0.0 } else { 1.0 });
                 Ok(())
             }
             Message::Permissions => {
                 self.permissions = !self.permissions;
+                self.permissions_spring
+                    .animate_to(if self.permissions { 1.0 } else { 0.0 });
                 Ok(())
             }
             Message::Form(open) => {
                 self.form = open;
                 if open {
                     self.collapsed = false;
+                    self.clients_spring.animate_to(1.0);
                 }
                 self.label.clear();
                 self.scopes = ice_code_server::sharing::standard_scopes();
@@ -334,6 +353,7 @@ impl State {
                 self.confirm = on;
                 if on {
                     self.collapsed = false;
+                    self.clients_spring.animate_to(1.0);
                 }
                 Ok(())
             }
@@ -535,14 +555,22 @@ impl State {
             ))
             .push(separator())
             .push(permissions_row);
-        if self.permissions {
+        let permissions_progress = self
+            .permissions_spring
+            .effective(if self.permissions { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        if self.permissions || permissions_progress > 0.001 {
+            let mut scope_rows = column![];
             for &(id, label) in SCOPES {
-                network = network.push(separator()).push(setting(
+                scope_rows = scope_rows.push(separator()).push(setting(
                     locale.sharing_scope_label(id, label),
                     id,
                     ui_text(t.granted).size(text_xs()).color(cs.muted),
                 ));
             }
+            network = network.push(
+                motion::collapse(permissions_progress, self.permissions, scope_rows).fade(true),
+            );
         }
         let paired_count = 1 + backend.clients.iter().filter(|c| !c.pending).count();
         let pending_count = backend.clients.iter().filter(|c| c.pending).count();
@@ -614,12 +642,20 @@ impl State {
         .padding([rem(0.625), rem(0.875)])
         .width(Fill);
         let mut clients = column![clients_header];
-        if !self.collapsed {
-            clients = clients.push(separator()).push(setting(
-                t.ice_code_desktop,
-                locale.desktop_client_detail(SCOPES.len()),
-                ui_text(t.this_device).size(text_xs()).color(cs.muted),
-            ));
+        let clients_open = !self.collapsed;
+        let clients_progress = self
+            .clients_spring
+            .effective(if clients_open { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        if clients_open || clients_progress > 0.001 {
+            let mut client_rows = column![
+                separator(),
+                setting(
+                    t.ice_code_desktop,
+                    locale.desktop_client_detail(SCOPES.len()),
+                    ui_text(t.this_device).size(text_xs()).color(cs.muted),
+                )
+            ];
             for client in &backend.clients {
                 let matching_link = self
                     .links
@@ -638,7 +674,7 @@ impl State {
                 } else {
                     locale.peer_client_detail(&client.peer, client.scopes.len())
                 };
-                clients = clients.push(separator()).push(setting(
+                client_rows = client_rows.push(separator()).push(setting(
                     if client.label.is_empty() {
                         t.unnamed_client
                     } else {
@@ -655,6 +691,8 @@ impl State {
                     .spacing(6),
                 ));
             }
+            clients = clients
+                .push(motion::collapse(clients_progress, clients_open, client_rows).fade(true));
         }
         let mut body = column![
             group_with_icon(

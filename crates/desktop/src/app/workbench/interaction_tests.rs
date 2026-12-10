@@ -1980,7 +1980,8 @@ async fn previous_agents_excludes_the_main_agent_and_leaves_its_breadcrumb_alone
         assert!(labels.at("Previous agents").is_none());
         assert!(labels.at("Lineage · 1 running").is_none());
         assert!(labels.at("reviewer").is_none());
-        assert!(labels.at("Add project script").is_some());
+        assert!(labels.at("Local environment").is_some());
+        assert!(labels.at("Add project script").is_none());
     }
     Ok(())
 }
@@ -2112,11 +2113,14 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     let [timeline] = labels.vertical_scroll.as_slice() else {
         return Err("expected one scrollable transcript".into());
     };
-    let right = ui.viewport.width - titlebar::RESIZE_BORDER;
-    assert_eq!(timeline.bounds.x + timeline.bounds.width, right);
+    let timeline_right = timeline.bounds.x + timeline.bounds.width;
+    assert!(
+        timeline_right < details.x,
+        "docked inspector should sit to the right of the transcript ({timeline_right} vs {})",
+        details.x
+    );
 
-    let thumb = Point::new(right - 5.0, timeline.bounds.y + 6.0);
-    assert!(thumb.x > details.x);
+    let thumb = Point::new(timeline_right - 5.0, timeline.bounds.y + 6.0);
     let drag_to = Point::new(thumb.x, thumb.y + 100.0);
     for (event, point) in [
         (mouse::Event::ButtonPressed(mouse::Button::Left), thumb),
@@ -2143,7 +2147,18 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     let (labels, _) = frame(&mut ui, &settings, None);
     settings.preferences.show_details = false;
     let (without_details, _) = frame(&mut ui, &settings, None);
-    assert_eq!(without_details.vertical_scroll, labels.vertical_scroll);
+    let [expanded] = without_details.vertical_scroll.as_slice() else {
+        return Err("missing transcript after closing details".into());
+    };
+    let [docked] = labels.vertical_scroll.as_slice() else {
+        return Err("missing transcript before closing details".into());
+    };
+    assert!(expanded.bounds.width > docked.bounds.width);
+    assert!(
+        ((expanded.bounds.x + expanded.bounds.width) - (ui.viewport.width - INSET_MARGIN - 1.0))
+            .abs()
+            <= 2.0
+    );
     assert!(without_details.at("Local environment").is_none());
     Ok(())
 }
@@ -2421,8 +2436,12 @@ async fn draft_menu_and_settings_keep_their_layout_when_resized()
     let (labels, _) = frame(&mut ui, &workbench, &settings, None);
     assert!(labels.at("Unsent draft").is_none());
     assert!(labels.at("Drafts").is_none());
+    let sidebar_width = workbench.sidebar.width(ui.viewport.width);
     assert!(
-        labels.at("Work").is_none(),
+        !labels
+            .text
+            .iter()
+            .any(|(label, bounds)| label == "Work" && bounds.x < sidebar_width),
         "default thread list should be empty"
     );
     assert!(labels.at("What should we build in").is_some());
@@ -2526,13 +2545,15 @@ async fn composer_adapts_to_type_size_available_space_and_multiline_input()
     };
     let wide = frame(&mut ui, &workbench, &settings);
     let compact = wide.composer_editor.ok_or("missing input")?;
-    assert!(compact.height < 55.0);
-    assert!(wide.at("Local environment").is_some());
+    assert!((40.0..=85.0).contains(&compact.height), "{compact:?}");
+    // Draft page defaults Details closed so the hero and composer stay optically centered.
+    assert!(wide.at("Local environment").is_none());
     let shell = wide
         .containers
         .get(&Id::from("composer-shell"))
         .ok_or("missing shell")?;
-    assert!((shell.width - 622.0).abs() < 1.0, "{shell:?}");
+    let expected_width = 48.0 * settings.preferences.typography.input_size();
+    assert!((shell.width - expected_width).abs() < 2.0, "{shell:?}");
     let cursor = compact.center();
     for event in [
         mouse::Event::CursorMoved { position: cursor },
@@ -2611,6 +2632,15 @@ async fn composer_adapts_to_type_size_available_space_and_multiline_input()
         .composer_editor
         .ok_or("missing input")?;
     assert!(large.height > compact.height && large.width > compact.width);
+    // Explicitly opening Details on a wide draft reveals the docked Inspector,
+    // which still collapses cleanly when the window narrows.
+    let _ = workbench.update(
+        Message::Details(details::Message::Toggle),
+        &state,
+        &mut settings,
+    );
+    let with_details = frame(&mut ui, &workbench, &settings);
+    assert!(with_details.at("Local environment").is_some());
     ui.viewport = Size::new(850.0, 545.0);
     let narrow = frame(&mut ui, &workbench, &settings);
     let field = narrow.composer_editor.ok_or("missing input")?;
@@ -2969,6 +2999,7 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
         confirm_archive: false,
         confirm_delete: false,
         environment: None,
+        is_remote: false,
         auto_settle: false,
         branches: &empty_branches,
         regenerating: &empty_regen,
@@ -3628,5 +3659,497 @@ async fn add_project_modal_flows_and_default_projects_directory()
     // Resetting default projects directory returns to None (~/).
     let _ = settings.update(settings::Message::ResetDefaultProjectsDir);
     assert!(settings.default_projects_dir.is_none());
+    Ok(())
+}
+
+fn render_workbench_frame(
+    ui: &mut Interface,
+    workbench: &Workbench,
+    state: &Backend,
+    settings: &Settings,
+) -> Result<image::RgbaImage, Box<dyn std::error::Error>> {
+    use iced::advanced::Renderer as _;
+
+    let (appearance, cs) = settings
+        .preferences
+        .appearance
+        .environment(&state.workspace.themes, settings.system_theme);
+    let theme = appearance.theme();
+    let mut element = workbench.view(state, settings, ui.viewport, false);
+    ui.tree.diff(element.as_widget());
+    let widget = element.as_widget_mut();
+    let viewport = Rectangle::with_size(ui.viewport);
+    let node = widget.layout(
+        &mut ui.tree,
+        &ui.renderer,
+        &Limits::new(Size::ZERO, ui.viewport),
+    );
+    let layout = Layout::new(&node);
+    ui.renderer.reset(viewport);
+    widget.draw(
+        &ui.tree,
+        &mut ui.renderer,
+        &theme,
+        &renderer::Style {
+            text_color: cs.text,
+        },
+        layout,
+        mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let width = ui.viewport.width.round() as u32;
+    let height = ui.viewport.height.round() as u32;
+    let pixels = ui
+        .renderer
+        .screenshot(Size::new(width, height), 1.0, cs.chrome());
+    image::RgbaImage::from_raw(width, height, pixels).ok_or_else(|| "invalid screenshot".into())
+}
+
+#[test]
+fn draft_dock_transition_triggers_and_guards_correctly() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.show_details = true;
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "videos".into(),
+        None,
+    )?;
+    for (id, title) in [("t1", "Thread 1"), ("t2", "Thread 2")] {
+        state.workspace.open_thread(
+            id.into(),
+            "project".into(),
+            title.into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "test".into(),
+            },
+        )?;
+    }
+
+    // 1. Default test mode (motion disabled): all transitions snap immediately.
+    let mut wb_static = Workbench::default();
+    wb_static.restore(&settings);
+    let _ = wb_static.sync(&state);
+    assert!(!wb_static.is_animating());
+    assert_eq!(wb_static.draft_dock.progress(false), 1.0);
+    let _ = wb_static.update(
+        Message::Sidebar(sidebar::Message::NewThread),
+        &state,
+        &mut settings,
+    );
+    assert!(!wb_static.is_animating());
+    assert_eq!(wb_static.draft_dock.progress(true), 0.0);
+
+    // 2. Motion enabled: verify startup snap, draft <-> conversation transitions,
+    // thread A -> thread B guard, Details lockstep, and mid-flight reversal.
+    motion::with_enabled_for_test(true, || -> Result<(), Box<dyn std::error::Error>> {
+        // Startup into existing thread snaps cleanly without animation.
+        let mut wb = Workbench::default();
+        wb.restore(&settings);
+        let _ = wb.sync(&state);
+        assert!(wb.thread.is_some());
+        assert!(!wb.draft_dock.is_animating());
+        assert_eq!(wb.draft_dock.progress(false), 1.0);
+
+        // Switching between two existing threads (thread A -> thread B) must NOT animate.
+        let other = if wb.thread.as_deref() == Some("t1") {
+            "t2"
+        } else {
+            "t1"
+        };
+        let _ = wb.update(
+            Message::Sidebar(sidebar::Message::Thread(other.into())),
+            &state,
+            &mut settings,
+        );
+        assert!(!wb.draft_dock.is_animating());
+        assert_eq!(wb.draft_dock.progress(false), 1.0);
+
+        // Conversation -> Draft (+ New thread): smoothly animates 1.0 -> 0.0 in ~200ms
+        // while keeping exiting_thread populated until settled.
+        let expected_exiting_thread = wb.thread.clone();
+        let _ = wb.update(
+            Message::Sidebar(sidebar::Message::NewThread),
+            &state,
+            &mut settings,
+        );
+        assert!(wb.is_project_draft());
+        assert!(wb.draft_dock.is_animating());
+        assert!(wb.is_animating());
+        assert_eq!(wb.draft_dock.progress(true), 1.0);
+        assert_eq!(wb.draft_dock.exiting_thread, expected_exiting_thread);
+        // Details also animates out in lockstep from 1.0 -> 0.0.
+        assert!(wb.details.is_animating());
+
+        let mut prev = wb.draft_dock.progress(true);
+        let dt = 1.0 / 60.0;
+        let mut elapsed = 0.0_f32;
+        while wb.draft_dock.is_animating() && elapsed < 0.5 {
+            wb.advance_motion(dt);
+            elapsed += dt;
+            let cur = wb.draft_dock.progress(true);
+            assert!(
+                cur <= prev + 1e-5,
+                "reverse progress must decrease: {prev} -> {cur}"
+            );
+            prev = cur;
+        }
+        assert!(!wb.draft_dock.is_animating());
+        assert_eq!(wb.draft_dock.progress(true), 0.0);
+        assert!(wb.draft_dock.exiting_thread.is_none());
+        assert!(elapsed <= 0.25, "reverse transition took {elapsed:.3}s");
+
+        // Draft -> Conversation: smoothly animates 0.0 -> 1.0 in ~220ms.
+        let _ = wb.update(
+            Message::Sidebar(sidebar::Message::Thread("t1".into())),
+            &state,
+            &mut settings,
+        );
+        assert!(!wb.is_project_draft());
+        assert!(wb.draft_dock.is_animating());
+        assert_eq!(wb.draft_dock.progress(false), 0.0);
+        assert!(wb.details.is_animating());
+
+        // Mid-flight reversal: advance 60ms then immediately click + New thread.
+        wb.advance_motion(0.060);
+        let mid = wb.draft_dock.progress(false);
+        assert!(mid > 0.35 && mid < 0.85, "mid progress={mid}");
+        let _ = wb.update(
+            Message::Sidebar(sidebar::Message::NewThread),
+            &state,
+            &mut settings,
+        );
+        assert!(wb.is_project_draft());
+        assert!(wb.draft_dock.is_animating());
+        assert!(
+            (wb.draft_dock.progress(true) - mid).abs() < 1e-4,
+            "mid-flight reversal must preserve position without jump"
+        );
+        wb.advance_motion(0.30);
+        assert!(!wb.draft_dock.is_animating());
+        assert_eq!(wb.draft_dock.progress(true), 0.0);
+
+        // Full forward run settles cleanly at 1.0 and clears exiting_project.
+        let _ = wb.update(
+            Message::Sidebar(sidebar::Message::Thread("t1".into())),
+            &state,
+            &mut settings,
+        );
+        let mut prev = wb.draft_dock.progress(false);
+        let mut elapsed = 0.0_f32;
+        while wb.draft_dock.is_animating() && elapsed < 0.5 {
+            wb.advance_motion(dt);
+            elapsed += dt;
+            let cur = wb.draft_dock.progress(false);
+            assert!(
+                cur >= prev - 1e-5,
+                "forward progress must increase: {prev} -> {cur}"
+            );
+            prev = cur;
+        }
+        assert!(!wb.draft_dock.is_animating());
+        assert_eq!(wb.draft_dock.progress(false), 1.0);
+        assert!(wb.draft_dock.exiting_project.is_none());
+        assert!(elapsed <= 0.27, "forward transition took {elapsed:.3}s");
+
+        // Startup directly into a draft project (no threads) must also snap without animation.
+        let mut empty_threads = Backend::default();
+        empty_threads.workspace.add_project(
+            "fresh".into(),
+            directory.path().into(),
+            "Fresh".into(),
+            None,
+        )?;
+        let mut wb_fresh = Workbench::default();
+        let _ = wb_fresh.sync(&empty_threads);
+        assert!(wb_fresh.is_project_draft());
+        assert!(!wb_fresh.draft_dock.is_animating());
+        assert_eq!(wb_fresh.draft_dock.progress(true), 0.0);
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn draft_dock_endpoints_align_pixel_for_pixel_without_jump()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.show_details = false;
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "videos".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "t1".into(),
+        "project".into(),
+        "Greeting".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = state.workspace.thread_mut("t1")?;
+    thread.begin("m1".into(), "Hello".into(), None)?;
+    let run = thread.runs.last_mut().ok_or("missing run")?;
+    run.update_reply("r1".into(), "Hi there!", true);
+    run.finish(ice::orchestration::RunStatus::Completed, None);
+
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer: <Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(style::TEXT_SIZE as f32),
+            Some("tiny-skia"),
+        )
+        .await
+        .ok_or("tiny-skia renderer")?,
+        viewport: Size::new(1280.0, 800.0),
+    };
+
+    let mut wb = Workbench::default();
+    wb.restore(&settings);
+    let _ = wb.sync(&state);
+    let _ = wb.update(
+        Message::Sidebar(sidebar::Message::NewThread),
+        &state,
+        &mut settings,
+    );
+    let settled_draft = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+
+    let project = wb.project.clone();
+    let (forward_t0, forward_t50, forward_t100) =
+        motion::with_enabled_for_test(true, || -> Result<_, Box<dyn std::error::Error>> {
+            let _ = wb.update(
+                Message::Sidebar(sidebar::Message::Thread("t1".into())),
+                &state,
+                &mut settings,
+            );
+            wb.draft_dock
+                .set_progress_for_test(false, 0.0, project.clone(), None);
+            let f0 = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+            wb.draft_dock
+                .set_progress_for_test(false, 0.50, project.clone(), None);
+            let f50 = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+            wb.draft_dock.set_progress_for_test(false, 1.0, None, None);
+            let f100 = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+            Ok((f0, f50, f100))
+        })?;
+
+    // Compare the main paper stage area (below titlebar y>=50, right of sidebar x>=280):
+    // at t=0.0, the forward transition frame must match settled draft pixel-for-pixel!
+    let mut mismatch_t0 = 0usize;
+    let mut diff_t50 = 0usize;
+    for y in 50..790u32 {
+        for x in 280..1270u32 {
+            if settled_draft.get_pixel(x, y) != forward_t0.get_pixel(x, y) {
+                mismatch_t0 += 1;
+            }
+            if forward_t0.get_pixel(x, y) != forward_t50.get_pixel(x, y) {
+                diff_t50 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        mismatch_t0, 0,
+        "t=0.0 first frame must match settled draft with zero jump"
+    );
+    assert!(
+        diff_t50 > 5000,
+        "t=0.50 mid-flight frame must visibly animate across the stage (diff={diff_t50})"
+    );
+
+    let settled_conv = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+    let mut mismatch_t100 = 0usize;
+    for y in 50..790u32 {
+        for x in 280..1270u32 {
+            if settled_conv.get_pixel(x, y) != forward_t100.get_pixel(x, y) {
+                mismatch_t100 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        mismatch_t100, 0,
+        "t=1.0 final frame must match settled conversation pixel-for-pixel"
+    );
+
+    // Reverse (+ New thread): t=1.0 first frame must match settled conversation
+    // pixel-for-pixel (exiting timeline preserved without evaporating), and t=0.0
+    // final frame must match settled draft pixel-for-pixel.
+    let (reverse_t100, reverse_t0) =
+        motion::with_enabled_for_test(true, || -> Result<_, Box<dyn std::error::Error>> {
+            let _ = wb.update(
+                Message::Sidebar(sidebar::Message::NewThread),
+                &state,
+                &mut settings,
+            );
+            assert_eq!(wb.draft_dock.exiting_thread.as_deref(), Some("t1"));
+            let r100 = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+            wb.draft_dock.set_progress_for_test(true, 0.0, None, None);
+            let r0 = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+            Ok((r100, r0))
+        })?;
+    let mut mismatch_rev_t100 = 0usize;
+    let mut mismatch_rev_t0 = 0usize;
+    for y in 50..790u32 {
+        for x in 280..1270u32 {
+            if settled_conv.get_pixel(x, y) != reverse_t100.get_pixel(x, y) {
+                mismatch_rev_t100 += 1;
+            }
+            if settled_draft.get_pixel(x, y) != reverse_t0.get_pixel(x, y) {
+                mismatch_rev_t0 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        mismatch_rev_t100, 0,
+        "reverse t=1.0 first frame must match settled conversation with zero jump"
+    );
+    assert_eq!(
+        mismatch_rev_t0, 0,
+        "reverse t=0.0 final frame must match settled draft with zero jump"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "writes draft-to-dock transition frames to ICE_CAPTURE_DIR for visual inspection"]
+async fn capture_draft_dock_transition() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::i18n::{Language, Locale, LocaleGuard};
+
+    {
+        let mut fonts = iced::advanced::graphics::text::font_system()
+            .write()
+            .map_err(|_| "could not lock font system")?;
+        for font in shadcn_iced::font::all() {
+            fonts.load_font(font);
+        }
+    }
+
+    let out_dir = std::env::var("ICE_CAPTURE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("icecode-draft-dock-frames"));
+    std::fs::create_dir_all(&out_dir)?;
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let _zh = LocaleGuard::enter(Locale::ZhCn);
+    let _ = settings.update(settings::Message::DisplayLanguage(Language::ZhCn));
+    settings.preferences.show_details = false;
+
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().join("videos"),
+        "videos".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "t1".into(),
+        "project".into(),
+        "打个招呼开启对话".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = state.workspace.thread_mut("t1")?;
+    thread.begin("m1".into(), "你好".into(), None)?;
+    let run = thread.runs.last_mut().ok_or("missing run")?;
+    run.update_reply("r1".into(), "你好呀，今天想聊什么？", true);
+    run.finish(ice::orchestration::RunStatus::Completed, None);
+
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer: <Renderer as Headless>::new(
+            style::default_font(Locale::ZhCn),
+            Pixels(style::TEXT_SIZE as f32),
+            Some("tiny-skia"),
+        )
+        .await
+        .ok_or("tiny-skia renderer")?,
+        viewport: Size::new(1440.0, 900.0),
+    };
+
+    let mut wb = Workbench::default();
+    wb.restore(&settings);
+    let _ = wb.sync(&state);
+    let _ = wb.update(
+        Message::Sidebar(sidebar::Message::NewThread),
+        &state,
+        &mut settings,
+    );
+    let settled_draft = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+    let settled_draft_path = out_dir.join("settled_draft.png");
+    settled_draft.save(&settled_draft_path)?;
+    println!("captured {}", settled_draft_path.display());
+    let project = wb.project.clone();
+
+    let steps: [(f32, &str); 5] = [
+        (0.00, "t000"),
+        (0.20, "t020"),
+        (0.45, "t045"),
+        (0.70, "t070"),
+        (1.00, "t100"),
+    ];
+
+    motion::with_enabled_for_test(true, || -> Result<(), Box<dyn std::error::Error>> {
+        // Forward: Draft -> Conversation (t = 0.00 -> 0.20 -> 0.45 -> 0.70 -> 1.00, 1440x900)
+        let _ = wb.update(
+            Message::Sidebar(sidebar::Message::Thread("t1".into())),
+            &state,
+            &mut settings,
+        );
+        for (progress, tag) in steps {
+            wb.draft_dock
+                .set_progress_for_test(false, progress, project.clone(), None);
+            let img = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+            let path = out_dir.join(format!("forward_{tag}.png"));
+            img.save(&path)?;
+            println!("captured {}", path.display());
+        }
+
+        // Reverse: Conversation -> Draft (+ 新会话, t = 1.00 -> 0.70 -> 0.45 -> 0.20 -> 0.00)
+        let _ = wb.update(
+            Message::Sidebar(sidebar::Message::NewThread),
+            &state,
+            &mut settings,
+        );
+        let exiting_thread = wb.draft_dock.exiting_thread.clone();
+        for (progress, tag) in steps.into_iter().rev() {
+            wb.draft_dock
+                .set_progress_for_test(true, progress, None, exiting_thread.clone());
+            let img = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+            let path = out_dir.join(format!("reverse_{tag}.png"));
+            img.save(&path)?;
+            println!("captured {}", path.display());
+        }
+
+        // Forward with Details panel expanding in lockstep (1440x900)
+        settings.preferences.show_details = true;
+        ui.viewport = Size::new(1440.0, 900.0);
+        let _ = wb.update(
+            Message::Sidebar(sidebar::Message::Thread("t1".into())),
+            &state,
+            &mut settings,
+        );
+        for (progress, tag) in [(0.00, "t000"), (0.45, "t045"), (1.00, "t100")] {
+            wb.draft_dock
+                .set_progress_for_test(false, progress, project.clone(), None);
+            wb.details.set_progress_for_test(true, progress);
+            let img = render_workbench_frame(&mut ui, &wb, &state, &settings)?;
+            let path = out_dir.join(format!("details_{tag}.png"));
+            img.save(&path)?;
+            println!("captured {}", path.display());
+        }
+        Ok(())
+    })?;
+
+    println!("all frames saved to {}", out_dir.display());
     Ok(())
 }

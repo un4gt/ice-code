@@ -14,7 +14,7 @@ use iced::{
 };
 use uuid::Uuid;
 
-use crate::app::{backend, i18n, settings::FollowUpBehavior, windows::Shortcut};
+use crate::app::{backend, i18n, motion, settings::FollowUpBehavior, windows::Shortcut};
 
 mod approval;
 #[cfg(windows)]
@@ -41,6 +41,7 @@ pub(in crate::app) struct Target {
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Edit(text_editor::Action),
+    ApplyStarter(String),
     CopyFileSelection {
         cut: bool,
     },
@@ -222,7 +223,6 @@ pub(super) struct DraftRow<'a> {
     pub(super) can_discard: bool,
 }
 
-#[derive(Default)]
 pub(super) struct Composer {
     pub(super) command_modifier: bool,
     active: Option<Target>,
@@ -232,9 +232,30 @@ pub(super) struct Composer {
     empty: Draft,
     model_picker: model_picker::ModelPicker,
     suggestions: Option<suggestions::Menu>,
+    closing_suggestions: Option<suggestions::Menu>,
+    suggestions_presence: motion::Presence,
     inventory_cache: suggestions::InventoryCache,
     approvals: approval::Panel,
     questions: questions::Panel,
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        Self {
+            command_modifier: false,
+            active: None,
+            active_draft_preview: None,
+            drafts: HashMap::new(),
+            empty: Draft::default(),
+            model_picker: model_picker::ModelPicker::default(),
+            suggestions: None,
+            closing_suggestions: None,
+            suggestions_presence: motion::Presence::closed(motion::SpringParams::SNAPPY),
+            inventory_cache: suggestions::InventoryCache::default(),
+            approvals: approval::Panel::default(),
+            questions: questions::Panel::default(),
+        }
+    }
 }
 
 pub(super) fn file_mention(path: String) -> String {
@@ -242,12 +263,50 @@ pub(super) fn file_mention(path: String) -> String {
 }
 
 impl Composer {
+    pub(super) fn is_animating(&self) -> bool {
+        self.approvals.is_animating()
+            || self.questions.is_animating()
+            || self.suggestions_presence.is_animating()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.approvals.advance_motion(dt);
+        self.questions.advance_motion(dt);
+        self.suggestions_presence.step(dt);
+        if self.suggestions_presence.is_dismissed() {
+            self.closing_suggestions = None;
+        }
+    }
+
+    fn sync_suggestions_motion(&mut self, previous: Option<suggestions::Menu>) {
+        match (previous, self.suggestions.is_some()) {
+            (None, true) => {
+                self.closing_suggestions = None;
+                self.suggestions_presence.restart_open();
+            }
+            (Some(menu), false) => {
+                if motion::is_enabled() {
+                    self.closing_suggestions = Some(menu);
+                    self.suggestions_presence.hide();
+                } else {
+                    self.closing_suggestions = None;
+                    self.suggestions_presence.snap(false);
+                }
+            }
+            (Some(_), true) => {
+                self.closing_suggestions = None;
+            }
+            (None, false) => {}
+        }
+    }
+
     pub(super) fn append_file(&mut self, path: String) -> Task<Message> {
         let Some(draft) = self.edit() else {
             return Task::none();
         };
         draft.text.append_file(path);
-        self.suggestions = None;
+        let previous = self.suggestions.take();
+        self.sync_suggestions_motion(previous);
         self.focus()
     }
 
@@ -287,6 +346,8 @@ impl Composer {
                 self.active_draft_preview = draft.preview();
             }
             self.suggestions = None;
+            self.closing_suggestions = None;
+            self.suggestions_presence.snap(false);
             self.model_picker.close();
             self.approvals = approval::Panel::default();
             self.questions = questions::Panel::default();
@@ -424,6 +485,13 @@ impl Composer {
     }
 
     pub(super) fn update(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
+        let previous = self.suggestions.clone();
+        let action = self.update_message(message, context);
+        self.sync_suggestions_motion(previous);
+        action
+    }
+
+    fn update_message(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
         match message {
             #[cfg(windows)]
             Message::SetText(value) => {
@@ -437,6 +505,19 @@ impl Composer {
                         )));
                 }
                 return self.after_text_edit(context.as_ref(), resolve);
+            }
+            Message::ApplyStarter(value) => {
+                if let Some(draft) = self.edit() {
+                    draft.error = None;
+                    draft.text.perform(text_editor::Action::SelectAll);
+                    draft
+                        .text
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            std::sync::Arc::new(value),
+                        )));
+                }
+                self.suggestions = None;
+                return Action::Task(self.focus());
             }
             Message::CopyFileSelection { cut } => {
                 let Some(draft) = self.edit() else {
@@ -1037,6 +1118,7 @@ mod attachment_tests {
             &settings,
             Defaults::new(&backend.workspace, None),
             size,
+            1.0,
             Appearance::Light.colors(),
         );
         let mut renderer =

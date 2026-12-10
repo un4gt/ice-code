@@ -14,7 +14,7 @@ use shadcn_iced::{
 use super::view::popover_style;
 use crate::app::{
     i18n,
-    style::{self, ButtonStyle, Colors},
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
 };
 
 #[derive(Clone, Debug)]
@@ -71,15 +71,16 @@ impl Permissions {
         options: &[PermissionMode],
         cs: Colors,
     ) -> Element<'static, Message> {
-        let ct = i18n::composer();
+        let locale = i18n::current();
+        let ct = locale.composer();
         let (label, description, icon) = option(mode);
         let open = self.open == Some(placement);
-        let chevron = if open {
-            lucide::CHEVRON_DOWN
-        } else {
-            lucide::CHEVRON_UP
-        };
         let composer = placement == Placement::Composer;
+        let chevron = if open {
+            lucide::CHEVRON_UP
+        } else {
+            lucide::CHEVRON_DOWN
+        };
         let trigger_label = if composer && mode == PermissionMode::AutoAcceptEdits {
             ct.workspace_access
         } else {
@@ -88,8 +89,10 @@ impl Permissions {
         let trigger = style::control_with(
             row![
                 icon.sized(13),
-                text(trigger_label).size(12),
-                chevron.sized(12)
+                text(trigger_label)
+                    .size(TypeScale::CAPTION)
+                    .font(style::font_ui(locale)),
+                chevron.sized(11).color(cs.faint)
             ]
             .align_y(Center)
             .spacing(5),
@@ -99,10 +102,15 @@ impl Permissions {
                 ButtonStyle::Selected
             },
         )
-        .size(if composer { Size::Xs } else { Size::Sm })
+        .size(Size::Sm)
         .expanded(open)
-        .padding_x(8.0)
+        .padding_x(9.0)
         .on_press(Message::Toggle(placement));
+        let trigger: Element<'static, Message> = if composer {
+            style::bordered_surface(trigger, cs.surface_subtle, cs.border_subtle, Radius::MD).into()
+        } else {
+            trigger.into()
+        };
 
         let segments = options
             .iter()
@@ -123,26 +131,41 @@ impl Permissions {
             });
         let content = container(
             column![
-                text(ct.permissions_title).size(12).color(cs.muted),
-                style::surface(segments.width(Fill), cs.sidebar, 7.0).padding(2),
+                text(ct.permissions_title)
+                    .size(TypeScale::CAPTION)
+                    .font(style::font_heading(locale))
+                    .color(cs.muted),
+                style::bordered_surface(
+                    segments.width(Fill),
+                    cs.surface_subtle,
+                    cs.border_subtle,
+                    Radius::MD,
+                )
+                .padding(2),
                 column![
-                    text(label).size(14).font(shadcn_iced::font::medium()),
-                    text(description).size(12).color(cs.muted),
+                    text(label)
+                        .size(TypeScale::UI)
+                        .font(style::font_heading(locale)),
+                    text(description)
+                        .size(TypeScale::CAPTION)
+                        .font(style::font_ui(locale))
+                        .color(cs.muted),
                 ]
                 .spacing(3),
             ]
             .spacing(8),
         )
         .width(304)
-        .padding([11, 12])
+        .padding([12, 14])
         .style(popover_style);
 
         Anchored::new(trigger, content)
             .open(open)
             .on_dismiss(Message::Close(placement))
             .side(Side::Top)
-            .align(Align::End)
+            .align(if composer { Align::Start } else { Align::End })
             .offset(6.0)
+            .animate(false)
             .into()
     }
 }

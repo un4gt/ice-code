@@ -17,7 +17,8 @@ use super::{
     ButtonStyle, Colors, Message, Metric, Period,
     controls::{divider, dot, provider_mark, segmented, text_medium},
     data::{MetricValue, Model, Provider, Report, Totals, mix, provider_color},
-    i18n, style,
+    i18n,
+    style::{self, Radius, TypeScale},
 };
 
 pub(super) fn view(
@@ -136,13 +137,23 @@ fn headline(total: Totals, metric: Metric, cs: Colors) -> Element<'static, Messa
             locale.usage_unpriced_tooltip(&pct),
         )
     });
-    column![
-        big_number(format_value(total.value(metric), metric), 36),
-        row![text(detail).size(12).color(cs.muted), unpriced]
+    style::bordered_surface(
+        column![
+            big_number(format_value(total.value(metric), metric), 30),
+            row![
+                text(detail).size(TypeScale::CAPTION).color(cs.muted),
+                unpriced
+            ]
             .spacing(4)
             .align_y(Center),
-    ]
-    .spacing(4)
+        ]
+        .spacing(4),
+        cs.surface,
+        cs.border_subtle,
+        Radius::LG,
+    )
+    .padding([14, 16])
+    .width(Fill)
     .into()
 }
 
@@ -296,19 +307,26 @@ fn metrics_grid(
     size: u32,
     cs: Colors,
 ) -> Column<'static, Message> {
-    let mut rows = column![].spacing(16);
-    let mut line = row![].spacing(24).width(Fill);
+    let mut rows = column![].spacing(12);
+    let mut line = row![].spacing(12).width(Fill);
     for (index, (label, value)) in metrics.enumerate() {
         if index != 0 && index % columns == 0 {
             rows = rows.push(line);
-            line = row![].spacing(24).width(Fill);
+            line = row![].spacing(12).width(Fill);
         }
         line = line.push(
-            column![
-                text(label).size(12).color(cs.muted),
-                big_number(value, size),
-            ]
-            .spacing(2)
+            style::bordered_surface(
+                column![
+                    text(label).size(TypeScale::CAPTION).color(cs.muted),
+                    big_number(value, size.max(18)),
+                ]
+                .spacing(4)
+                .width(Fill),
+                cs.surface,
+                cs.border_subtle,
+                Radius::MD,
+            )
+            .padding([12, 14])
             .width(Fill),
         );
     }
@@ -449,11 +467,21 @@ fn model_breakdown(report: &Report, metric: Metric, cs: Colors) -> Element<'stat
         .spacing(5)
         .width(Fill);
         if value > 0.0 {
-            model_label = model_label.push(
-                style::surface(Space::new(), provider_color(model.provider, cs), 1.0)
-                    .height(2)
-                    .width((192.0 * share(value, peak) as f32).max(8.0)),
-            );
+            let fill_width = (192.0 * share(value, peak) as f32).clamp(8.0, 192.0);
+            let bar = style::surface(
+                style::surface(
+                    Space::new(),
+                    provider_color(model.provider, cs),
+                    Radius::PILL,
+                )
+                .height(4)
+                .width(fill_width),
+                cs.surface_subtle,
+                Radius::PILL,
+            )
+            .height(4)
+            .width(192);
+            model_label = model_label.push(bar);
         }
         let cost = if amount.is_unpriced() {
             ut.unpriced.to_owned()
@@ -744,8 +772,9 @@ fn tokens(value: u64) -> String {
     if amount
         .split_once('.')
         .is_some_and(|(_, fraction)| fraction.bytes().all(|byte| byte == b'0'))
+        && let Some(dot) = amount.find('.')
     {
-        amount.truncate(amount.find('.').expect("decimal separator"));
+        amount.truncate(dot);
     }
     format!("{amount}{}", ["K", "M", "B", "T"][unit])
 }
