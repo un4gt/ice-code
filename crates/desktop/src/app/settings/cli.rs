@@ -126,6 +126,7 @@ fn uninstall(paths: &Paths) -> Result<Snapshot, String> {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub(super) fn uninstall_for_userdata(userdata: &Path) {
     let paths = Paths::from_userdata(userdata);
     let _ = uninstall(&paths);

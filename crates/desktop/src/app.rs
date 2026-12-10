@@ -22,6 +22,7 @@ mod style;
 mod syntax;
 pub(crate) use syntax::check_grammars;
 
+#[cfg(target_os = "windows")]
 pub(crate) fn cleanup_cli_on_uninstall() {
     if let Ok(paths) = RuntimePaths::resolve(None) {
         settings::cleanup_cli_on_uninstall(&paths.userdata_dir());

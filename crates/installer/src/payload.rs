@@ -1,5 +1,7 @@
+#[cfg(any(windows, test))]
+use std::fs;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
@@ -20,6 +22,7 @@ pub(crate) struct PayloadMeta {
     pub(crate) sha256: [u8; 32],
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn read_metadata(bundle_path: &Path) -> io::Result<PayloadMeta> {
     let mut file = File::open(bundle_path)?;
     read_metadata_from_file(&mut file)
@@ -39,6 +42,7 @@ pub(crate) fn verify_payload(bundle_path: &Path) -> io::Result<PayloadMeta> {
     Ok(meta)
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn extract_payload(bundle_path: &Path, destination: &Path) -> io::Result<PayloadMeta> {
     let mut source = File::open(bundle_path)?;
     let meta = read_metadata_from_file(&mut source)?;

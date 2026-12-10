@@ -43,6 +43,7 @@ pub(super) mod appearance;
 mod cli;
 pub(super) mod keybindings;
 
+#[cfg(target_os = "windows")]
 pub(super) fn cleanup_cli_on_uninstall(userdata: &Path) {
     cli::uninstall_for_userdata(userdata);
 }

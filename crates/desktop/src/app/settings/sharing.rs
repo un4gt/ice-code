@@ -10,7 +10,9 @@ use crate::app::{
     style::{self, ButtonStyle, Colors},
 };
 use ice_code_server::sharing::{NetworkEndpoint, SCOPES};
-use ice_ui::{input::input, select::select};
+use ice_ui::input::input;
+#[cfg(windows)]
+use ice_ui::select::select;
 use iced::{
     Center, Element, Fill, Length, Task, border,
     widget::{Space, column, container, rich_text, row, span, text},

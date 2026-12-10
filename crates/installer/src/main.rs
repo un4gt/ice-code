@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cli;
+#[cfg(any(windows, test))]
 mod path;
 mod payload;
 #[cfg(windows)]
