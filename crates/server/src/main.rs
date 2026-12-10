@@ -10,7 +10,7 @@ use url::Url;
 #[derive(Parser)]
 #[command(name = "ice-server", version, about = "Run the local ice code server.")]
 struct Options {
-    /// Update ice-server using the updater installed by the release installer.
+    /// Show how to update ice-server.
     #[arg(long, exclusive = true)]
     update: bool,
 
