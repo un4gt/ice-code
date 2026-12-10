@@ -71,18 +71,19 @@ jobs:
           vp run --filter @t3tools/web build
           node ice-source/scripts/sync-web-icons.mjs apps/web/dist
           test -s apps/web/dist/index.html
-          tar -C apps/web/dist -czf "${{ runner.temp }}/web.tar.gz" .
-          find "${{ github.workspace }}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          mkdir -p ice-source/upload/_internal
+          tar -C apps/web/dist -czf ice-source/upload/_internal/web.tar.gz .
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
           VITE_RELEASE_CHANNEL: nightly
           T3CODE_WEB_SOURCEMAP: '0'
-      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: ./.github/actions/rust
-      - uses: ./.github/actions/dist
+      - uses: ./ice-source/.github/actions/rust
+      - uses: ./ice-source/.github/actions/dist
+        with:
+          workspace: ice-source
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -90,12 +91,11 @@ jobs:
         run: |
           dotnet tool install -g vpk --version 1.2.161
           python -c 'import os, pathlib; open(os.environ["GITHUB_PATH"], "a", encoding="utf8").write(str(pathlib.Path.home() / ".dotnet" / "tools") + "\n")'
-      - name: Prepare manifests and unpack web bundle
-        run: |
-          python scripts/ci/release.py --prepare "$VERSION"
-          mkdir -p apps/web/dist
-          tar -C apps/web/dist -xzf "${{ runner.temp }}/web.tar.gz"
+      - name: Prepare manifests
+        working-directory: ice-source
+        run: python scripts/ci/release.py --prepare "$VERSION"
       - name: Build CLI and Server with cargo-dist
+        working-directory: ice-source
         run: |
           dist build --tag "$TAG" --artifacts=local --target "$TARGET" --output-format=json > local.json
           mkdir -p upload
@@ -108,20 +108,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
       - name: Build Desktop executable, grammar library, and lean CLI
+        working-directory: ice-source
         run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
       - name: Package and verify Linux Desktop with Velopack
+        working-directory: ice-source
         run: |
           python scripts/ci/velopack_desktop.py upload upload/velopack "$TARGET" "$VERSION" \
             --desktop-dir desktop-stage \
-            --web-dir apps/web/dist
-          mkdir -p upload/_internal
-          cp "${{ runner.temp }}/web.tar.gz" upload/_internal/web.tar.gz
+            --web-dir "${{ github.workspace }}/apps/web/dist"
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
-          path: upload/
+          path: ice-source/upload/
           retention-days: 1
           if-no-files-found: error
           compression-level: 0

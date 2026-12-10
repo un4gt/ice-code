@@ -173,11 +173,16 @@ def run_vpk(pack_dir, output_dir, target, version):
             "Development;IDE",
         ])
     subprocess.run(command, cwd=ROOT, check=True)
-    # Remove vpk internal manifests and legacy Squirrel RELEASES index so only
+    # Remove vpk internal manifests and legacy Squirrel RELEASES indexes so only
     # the minimal files needed for install and Velopack self-update are published.
-    for unnecessary in ("assets.win.json", "assets.linux.json", "RELEASES"):
-        path = output_dir / unnecessary
-        if path.exists():
+    for path in list(output_dir.iterdir()):
+        if not path.is_file():
+            continue
+        if (
+            path.name == "RELEASES"
+            or path.name.startswith("RELEASES-")
+            or (path.name.startswith("assets.") and path.name.endswith(".json"))
+        ):
             path.unlink()
 
 
