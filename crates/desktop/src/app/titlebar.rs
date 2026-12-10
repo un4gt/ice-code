@@ -4,14 +4,16 @@ use ice_ui::tooltip::tooltip;
 use iced::{
     Center, Color, Element, Fill, Length, Theme, color, mouse,
     widget::{
-        Space, button, column, container, mouse_area, row,
+        Space, Stack, button, column, container, mouse_area, row,
         svg::{Handle, Style as SvgStyle, Svg},
     },
     window::Direction,
 };
 use shadcn_iced::{
     Icon,
+    button::Size,
     primitive::{Pressable, Side},
+    separator::{separator, vertical_separator},
 };
 
 use super::{
@@ -45,12 +47,53 @@ pub(super) fn drag_region<'a, M: Clone + 'a>(
     )
 }
 
-pub(super) fn brand<'a, M: 'a>(content: Element<'a, M>, width: f32) -> Element<'a, M> {
-    container(content)
+pub(super) fn brand<'a, M: 'a>(
+    content: Element<'a, M>,
+    width: f32,
+    sidebar_width: f32,
+    cs: Colors,
+) -> Element<'a, M> {
+    let strip_w = sidebar_width.clamp(0.0, width);
+    let bg: Element<'a, M> = if strip_w > 1.0 {
+        let sidebar_bg = container(Space::new())
+            .width((strip_w - 1.0).max(0.0))
+            .height(Fill)
+            .style(move |_| container::Style::default().background(cs.sidebar));
+        let rest = container(Space::new())
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style::default().background(cs.background));
+        row![sidebar_bg, vertical_separator(), rest]
+            .width(width)
+            .height(Fill)
+            .into()
+    } else {
+        container(Space::new())
+            .width(width)
+            .height(Fill)
+            .style(move |_| container::Style::default().background(cs.background))
+            .into()
+    };
+    let foreground = container(content).width(width).height(Fill).align_y(Center);
+    let body = Stack::new()
+        .push(bg)
+        .push(foreground)
+        .width(width)
+        .height(Fill);
+    if strip_w >= width - 0.5 {
+        body.into()
+    } else {
+        column![
+            body,
+            row![
+                Space::new().width(strip_w),
+                container(separator()).width(Fill),
+            ]
+        ]
         .width(width)
         .height(Fill)
-        .align_y(Center)
         .into()
+    }
 }
 
 pub(super) fn brand_button<'a, M: Clone + 'a>(
@@ -58,9 +101,12 @@ pub(super) fn brand_button<'a, M: Clone + 'a>(
     label: &'a str,
     on_press: Option<M>,
 ) -> Element<'a, M> {
-    tooltip(style::soft_icon_button(icon, false, on_press), label)
-        .side(Side::Bottom)
-        .into()
+    tooltip(
+        style::icon_control(icon, ButtonStyle::Quiet, on_press).size(Size::IconXs),
+        label,
+    )
+    .side(Side::Bottom)
+    .into()
 }
 
 pub(super) fn panel_button<'a, M: Clone + 'a>(
@@ -69,14 +115,9 @@ pub(super) fn panel_button<'a, M: Clone + 'a>(
     variant: ButtonStyle,
     on_press: Option<M>,
 ) -> Element<'a, M> {
-    let control: Element<'a, M> = match variant {
-        ButtonStyle::Primary | ButtonStyle::Outline | ButtonStyle::Destructive => {
-            style::icon_control(icon, variant, on_press).into()
-        }
-        ButtonStyle::Selected => style::soft_icon_button(icon, true, on_press),
-        ButtonStyle::Quiet | ButtonStyle::Plain => style::soft_icon_button(icon, false, on_press),
-    };
-    tooltip(control, label).side(Side::Bottom).into()
+    tooltip(style::icon_control(icon, variant, on_press), label)
+        .side(Side::Bottom)
+        .into()
 }
 
 pub(super) fn divider<'a, M: 'a>(cs: Colors) -> Element<'a, M> {

@@ -623,7 +623,7 @@ impl Transcript {
         };
         let width = message_column.width;
         let mut turns = column![]
-            .spacing((preferences.typography.chat_size() * 1.65).max(20.0))
+            .spacing(preferences.typography.chat_size() * 2.4)
             .width(Fill);
         let selection = selection::Document::default();
         let cards = cards::Cards {
@@ -874,32 +874,13 @@ impl Transcript {
                 assistant_has_items = true;
             }
             if let Some(error) = &run.error {
-                let accent_bar = style::surface(Space::new().width(3).height(Fill), cs.danger, 1.5);
-                let error_row = row![
-                    accent_bar,
-                    row![
-                        lucide::CIRCLE_ALERT.sized(15).color(cs.danger),
-                        selection.plain(
-                            error,
-                            preferences.typography.chat_size(),
-                            iced::Font::DEFAULT,
-                            Some(cs.danger),
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Center)
-                    .padding([9, 12])
-                    .width(Fill),
-                ]
-                .width(Fill);
                 assistant = assistant.push(
-                    style::bordered_surface(
-                        error_row,
-                        cs.danger.scale_alpha(0.08),
-                        cs.danger.scale_alpha(0.22),
-                        Radius::LG,
+                    style::surface(
+                        selection.plain(error, 13.0, iced::Font::DEFAULT, Some(cs.danger)),
+                        cs.danger.scale_alpha(0.10),
+                        8.0,
                     )
-                    .clip(true)
+                    .padding([8, 11])
                     .width(Fill),
                 );
                 assistant_has_items = true;

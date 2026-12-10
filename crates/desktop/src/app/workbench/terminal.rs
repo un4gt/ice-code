@@ -657,16 +657,12 @@ impl Panel {
         let tabs = scrollable(tab_strip).direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new().width(0).scroller_width(0),
         ));
-        let header_bar = style::surface(
+        let mut panel = column![
             row![terminal_icon, tabs, Space::new().width(Fill), tools]
-                .padding([4, 10])
-                .spacing(8)
-                .align_y(Center),
-            cs.surface_subtle,
-            0.0,
-        )
-        .width(Fill);
-        let mut panel = column![header_bar, style::hairline_h(cs.border_subtle, 0.0)];
+                .padding([2, 8])
+                .spacing(7)
+                .align_y(Center)
+        ];
         if let Some(error) = active.error.as_deref() {
             panel = panel.push(container(text(error).size(12).color(cs.danger)).padding([2, 8]));
         }

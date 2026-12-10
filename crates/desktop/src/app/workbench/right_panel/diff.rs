@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 use super::patch;
 use crate::app::{
     backend, i18n, scrolling,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors},
 };
 
 #[derive(Clone, Debug)]
@@ -328,19 +328,9 @@ impl Panel {
     ) -> Element<'_, Message> {
         let locale = i18n::current();
         let pt = locale.panels();
-        let scope_strip = style::bordered_surface(
-            row![
-                scope_button(Scope::Changes, pt.changes, self.scope),
-                scope_button(Scope::Uncommitted, pt.uncommitted, self.scope),
-            ]
-            .spacing(2),
-            colors.surface_subtle,
-            colors.border_subtle,
-            Radius::MD,
-        )
-        .padding(2);
         let toolbar = row![
-            scope_strip,
+            scope_button(Scope::Changes, pt.changes, self.scope),
+            scope_button(Scope::Uncommitted, pt.uncommitted, self.scope),
             iced::widget::Space::new().width(Fill),
             style::icon_button(
                 lucide::REFRESH_CW,
@@ -350,7 +340,7 @@ impl Panel {
             ),
         ]
         .align_y(Center)
-        .spacing(6);
+        .spacing(4);
         let mut body = column![toolbar].spacing(8);
         match &self.files {
             Load::Idle | Load::Loading => {
@@ -381,28 +371,16 @@ impl Panel {
                     let files = column(list.files().iter().enumerate().map(|(index, file)| {
                         file_row(index, file, self.selected == Some(index), colors)
                     }));
-                    body = body
-                        .push(
-                            style::bordered_surface(
-                                scrolling::vertical(files.padding(4), |scroll| {
-                                    scroll
-                                        .id(self.list_scroll.id.clone())
-                                        .on_scroll(|view| {
-                                            Message::Scrolled(false, view.absolute_offset())
-                                        })
-                                        .width(Fill)
-                                        .height(
-                                            (list.files().len() as f32 * style::scaled(32.0))
-                                                .min(style::scaled(192.0)),
-                                        )
-                                }),
-                                colors.surface,
-                                colors.border_subtle,
-                                Radius::MD,
+                    body = body.push(scrolling::vertical(files, |scroll| {
+                        scroll
+                            .id(self.list_scroll.id.clone())
+                            .on_scroll(|view| Message::Scrolled(false, view.absolute_offset()))
+                            .width(Fill)
+                            .height(
+                                (list.files().len() as f32 * style::scaled(32.0))
+                                    .min(style::scaled(192.0)),
                             )
-                            .width(Fill),
-                        )
-                        .push(style::hairline_h(colors.border_subtle, 0.0));
+                    }));
                     if let Some(file) = self.selected.and_then(|index| list.files().get(index)) {
                         body = body.push(self.patch_view(file, colors, layout));
                     } else {
@@ -490,17 +468,9 @@ impl Panel {
                 }
                 if !data.contents.is_empty() {
                     body = body.push(
-                        style::bordered_surface(
-                            patch::with_layout(&data.contents, layout, colors)
-                                .id(self.patch_scroll.id.clone())
-                                .on_scroll(|view| Message::Scrolled(true, view.absolute_offset())),
-                            colors.surface,
-                            colors.border_subtle,
-                            Radius::MD,
-                        )
-                        .clip(true)
-                        .height(Fill)
-                        .width(Fill),
+                        patch::with_layout(&data.contents, layout, colors)
+                            .id(self.patch_scroll.id.clone())
+                            .on_scroll(|view| Message::Scrolled(true, view.absolute_offset())),
                     );
                 }
             }
@@ -547,7 +517,7 @@ fn scope_button(scope: Scope, label: &'static str, active: Scope) -> Element<'st
     };
     style::control(label, style)
         .size(Size::Sm)
-        .text_size(style::scaled(TypeScale::CAPTION))
+        .text_size(style::scaled(12.0))
         .on_press(Message::SetScope(scope))
         .into()
 }
@@ -619,14 +589,14 @@ fn file_name(file: &FileChange) -> String {
 
 fn notice<'a>(label: impl text::IntoFragment<'a>, colors: Colors) -> Element<'a, Message> {
     style::ui_text(label)
-        .size(style::scaled(TypeScale::CAPTION))
+        .size(style::scaled(12.0))
         .color(colors.muted)
         .into()
 }
 
 fn error_notice(error: &str, colors: Colors) -> Element<'_, Message> {
     style::ui_text(error)
-        .size(style::scaled(TypeScale::CAPTION))
+        .size(style::scaled(12.0))
         .color(colors.danger)
         .wrapping(text::Wrapping::Glyph)
         .into()

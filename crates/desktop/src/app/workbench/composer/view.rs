@@ -1,7 +1,7 @@
-use ice::orchestration::Thread;
-use ice_code_server::local::MAX_ATTACHMENTS;
+use ice::orchestration::{ModelSelection, Thread};
+use ice_code_server::local::{MAX_ATTACHMENTS, ProviderCatalogs};
 use iced::{
-    Border, Center, Color, Element, Fill, Pixels, Size, Theme, border,
+    Border, Center, Color, Element, Fill, Pixels, Shadow, Size, Theme, Vector, border,
     keyboard::{Key, key::Named},
     widget::{Space, column, container, row, text, text_editor},
 };
@@ -14,20 +14,32 @@ use shadcn_iced::{
 use super::{Composer, Defaults, Draft, Message, active_run, model_picker};
 use crate::app::{
     i18n,
-    settings::{
-        SendShortcut, Settings,
-        keybindings::Keybindings,
-        typography::{TextFont, Typography},
-    },
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    settings::{SendShortcut, Settings, keybindings::Keybindings, typography::Typography},
+    style::{self, ButtonStyle, Colors},
     windows::Shortcut,
 };
 
 pub(super) const EDITOR: &str = "composer-editor";
-const SHELL_RADIUS: f32 = Radius::XL;
+const SHELL_RADIUS: f32 = 16.0;
 
 impl Composer {
-    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app::workbench) fn workspace_access(
+        &self,
+        catalogs: Option<&ProviderCatalogs>,
+        thread: Option<&Thread>,
+        favorites: &[ModelSelection],
+        defaults: Defaults<'_>,
+        cs: Colors,
+    ) -> Element<'static, Message> {
+        self.model_picker
+            .workspace_access(
+                &self.current().selection,
+                model_picker::Context::available(catalogs, thread, favorites, defaults),
+                cs,
+            )
+            .map(Message::ModelPicker)
+    }
+
     pub(in crate::app::workbench) fn view<'a>(
         &'a self,
         backend: &'a crate::app::backend::Backend,
@@ -35,7 +47,6 @@ impl Composer {
         settings: &'a Settings,
         defaults: Defaults<'a>,
         viewport: Size,
-        draft_factor: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
         let locale = i18n::current();
@@ -52,12 +63,6 @@ impl Composer {
         let permission_error =
             picker_context.and_then(|context| draft.selection.permission_error(context));
         let active = active_run(thread);
-        let show_permissions = viewport.width >= 360.0;
-        let permissions = show_permissions.then(|| {
-            self.model_picker
-                .workspace_access(&draft.selection, picker_context, cs)
-                .map(Message::ModelPicker)
-        });
         let controls = row![
             container(style::icon_button(
                 lucide::PAPERCLIP,
@@ -70,7 +75,6 @@ impl Composer {
                     .then_some(Message::Attach),
             ))
             .id("composer-attach"),
-            permissions,
             Space::new().width(Fill),
             self.model_picker
                 .view(&draft.selection, picker_context, viewport, input_size, cs)
@@ -83,7 +87,7 @@ impl Composer {
             ),
         ]
         .align_y(Center)
-        .spacing((input_size * 0.35).clamp(4.0, 6.0));
+        .spacing((input_size * 0.35).clamp(3.0, 7.0));
 
         let mut body = column![
             self.approvals
@@ -103,35 +107,12 @@ impl Composer {
                 } else {
                     &queued.run.prompt
                 };
-                let badge = style::bordered_surface(
-                    text(format!("#{}", index + 1))
-                        .size(TypeScale::MICRO)
-                        .font(shadcn_iced::font::mono())
-                        .color(cs.accent),
-                    cs.accent.scale_alpha(0.12),
-                    cs.accent.scale_alpha(0.24),
-                    Radius::PILL,
-                )
-                .padding([1, 6]);
-                let queued_row = row![
-                    badge,
+                body = body.push(
                     text(
                         locale.queued_message(index + 1, &super::super::sidebar::short(prompt, 72)),
                     )
-                    .size(TypeScale::CAPTION)
+                    .size(input_size)
                     .color(cs.muted),
-                ]
-                .align_y(Center)
-                .spacing(7);
-                body = body.push(
-                    style::bordered_surface(
-                        queued_row,
-                        cs.surface_subtle,
-                        cs.border_subtle,
-                        Radius::MD,
-                    )
-                    .padding([5, 9])
-                    .width(Fill),
                 );
             }
         }
@@ -152,11 +133,9 @@ impl Composer {
                         .padding(3)
                         .focusable(true)
                         .style(|_, _| iced::widget::button::Style {
-                            background: Some(Color::BLACK.scale_alpha(0.74).into()),
+                            background: Some(Color::BLACK.scale_alpha(0.72).into()),
                             text_color: Color::WHITE,
-                            border: border::rounded(12)
-                                .width(1.0)
-                                .color(Color::WHITE.scale_alpha(0.18)),
+                            border: border::rounded(12),
                             ..Default::default()
                         })
                         .on_press_maybe(
@@ -182,7 +161,7 @@ impl Composer {
                 let label = super::super::sidebar::short(&name, 30);
                 let chip = row![
                     lucide::FILE.sized(13).color(cs.muted),
-                    text(label).size(TypeScale::CAPTION).color(cs.text),
+                    text(label).size(12),
                     style::icon_button(
                         lucide::X,
                         ct.remove_attachment,
@@ -192,10 +171,7 @@ impl Composer {
                 ]
                 .align_y(Center)
                 .spacing(5);
-                files = files.push(
-                    style::bordered_surface(chip, cs.surface_subtle, cs.border_subtle, Radius::MD)
-                        .padding([1, 6]),
-                );
+                files = files.push(style::surface(chip, cs.selected, 8.0).padding([0, 5]));
             }
             body = body.push(container(files.wrap().vertical_spacing(5)).padding([2, 7]));
         }
@@ -216,11 +192,9 @@ impl Composer {
                 .map(super::suggestions::Menu::has_choices),
             send_shortcut,
             active.is_some(),
-            draft_factor,
             &settings.keybindings,
             settings.preferences.typography,
             viewport.height,
-            cs,
         ));
         let error = draft.error.as_deref().or(permission_error).or_else(|| {
             let catalogs = backend.providers.as_ref()?;
@@ -236,10 +210,8 @@ impl Composer {
             body = body.push(container(text(error).size(12).color(cs.danger)).padding([0, 8]));
         }
 
-        let pad_y = (input_size * 0.55).clamp(8.0, 12.0);
-        let pad_x = (input_size * 0.85).clamp(10.0, 14.0);
         let shell = focus::FocusWithin::new(body.push(controls), shell_style)
-            .padding([pad_y, pad_x])
+            .padding([input_size * 0.45, input_size * 0.65])
             .width(Fill);
         let mut layers =
             iced::widget::stack![container(shell).id("composer-shell").style(shell_surface)];
@@ -254,7 +226,7 @@ impl Composer {
             let popup_cs = cs.with_alpha(crate::app::motion::popover_opacity(progress, open));
             layers = layers.push(super::suggestions::popup::view(
                 menu.view(popup_cs),
-                pad_x,
+                input_size * 0.65,
                 progress,
                 open,
             ));
@@ -265,76 +237,83 @@ impl Composer {
 
 fn shell_surface(theme: &Theme) -> container::Style {
     let dark = theme.extended_palette().is_dark;
+    let fill = if dark {
+        tokens(theme).palette.card
+    } else {
+        Color::WHITE
+    };
+    let shadow = if dark {
+        Shadow {
+            color: Color::BLACK.scale_alpha(0.38),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 22.0,
+        }
+    } else {
+        Shadow {
+            color: Color::BLACK.scale_alpha(0.08),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 16.0,
+        }
+    };
     container::Style {
-        background: Some(tokens(theme).palette.card.into()),
+        background: Some(fill.into()),
         border: border::rounded(SHELL_RADIUS),
-        shadow: style::shadow(ShadowLevel::Subtle, dark),
+        shadow,
         ..Default::default()
     }
 }
 
 fn shell_style(theme: &Theme, status: focus::Status) -> focus::Style {
+    let dark = theme.extended_palette().is_dark;
     let palette = tokens(theme).palette;
+    let border_color = if status.focused {
+        palette.ring.scale_alpha(if dark { 0.55 } else { 0.45 })
+    } else if dark {
+        palette.border.scale_alpha(0.45)
+    } else {
+        Color::BLACK.scale_alpha(0.09)
+    };
     focus::Style {
         border: Border {
-            color: if status.focused {
-                palette.ring
-            } else {
-                palette.border
-            },
-            width: if status.focused { 1.5 } else { 1.0 },
+            color: border_color,
+            width: 1.0,
             radius: border::radius(SHELL_RADIUS),
         },
         ..focus::Style::default()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn editor<'a>(
     draft: &'a Draft,
     suggesting: Option<bool>,
     send_shortcut: SendShortcut,
     running: bool,
-    draft_factor: f32,
     keybindings: &'a Keybindings,
     typography: Typography,
     window_height: f32,
-    cs: Colors,
 ) -> Element<'a, Message> {
-    let locale = i18n::current();
     let size = typography.input_size();
-    let line_height = (size * 1.6).round();
-    let font = if typography.input_font == TextFont::Default {
-        style::font_ui(locale)
-    } else {
-        typography.input_font.font()
-    };
-    let padding = [
-        (size * 0.45).clamp(4.0, 10.0),
-        (size * 0.55).clamp(5.0, 12.0),
-    ];
-    let min_lines = crate::app::motion::lerp(2.0, 2.6, draft_factor.clamp(0.0, 1.0));
-    let min_height = line_height * min_lines + padding[0] * 2.0;
-    let max_height = (window_height * 0.26).clamp(min_height, line_height * 10.0);
+    let line_height = (size * 1.625).round();
+    let font = typography.input_font.font();
+    let padding = [size * 0.4, size * 0.55];
+    let max_height = (window_height * 0.24).clamp(line_height * 2.0, line_height * 10.0);
     let editor = text_editor(&draft.text)
         .id(EDITOR)
-        .placeholder(locale.composer().placeholder)
-        .min_height(min_height)
+        .placeholder(i18n::composer().placeholder)
+        .min_height(line_height * 2.0 + padding[0] * 2.0)
         .max_height(max_height)
         .font(font)
         .size(size)
         .line_height(Pixels(line_height))
         .padding(padding)
         .on_action(Message::Edit)
-        .style(move |theme, status| {
+        .style(|theme, status| {
             let mut style = textarea::style(theme, status, false);
             style.background = Color::TRANSPARENT.into();
             style.border = Border::default();
-            style.placeholder = if is_composing() {
-                Color::TRANSPARENT
-            } else {
-                cs.faint
-            };
+            if is_composing() {
+                style.placeholder = Color::TRANSPARENT;
+            }
             style
         })
         .key_binding(move |key| {

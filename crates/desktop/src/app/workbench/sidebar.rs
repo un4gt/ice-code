@@ -17,12 +17,13 @@ use shadcn_iced::{
     button::Size,
     icon::lucide,
     primitive::{Pressable, Side},
+    separator::vertical_separator,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::composer::DraftRow;
 use crate::app::{
-    i18n,
+    brand, i18n,
     motion::{self, Spring, SpringParams},
     scrolling,
     settings::ProjectOrder,
@@ -573,16 +574,26 @@ impl Sidebar {
         let search_visible = search_open || search_progress > MOTION_EPSILON;
 
         let brand_layer: Element<'a, Message> = if brand_visible {
-            let mut left_controls = iced::widget::Row::new()
-                .push(titlebar::brand_button(
-                    lucide::PANEL_LEFT,
-                    wt.toggle_sidebar,
-                    Some(Message::Toggle),
-                ))
-                .spacing(2)
-                .align_y(Center);
+            let dark = style::is_dark(cs.sidebar);
+            let opacity = (1.0 - search_progress * 1.5).clamp(0.0, 1.0);
+            let toggle = titlebar::brand_button(
+                lucide::PANEL_LEFT,
+                wt.toggle_sidebar,
+                Some(Message::Toggle),
+            );
+            let brand = row![
+                brand::titlebar_icon(dark).opacity(opacity),
+                text("ice code")
+                    .size(13.5)
+                    .font(shadcn_iced::font::semibold())
+                    .color(cs.text.scale_alpha(opacity))
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(7)
+            .align_y(Center);
+            let mut right_controls = iced::widget::Row::new().spacing(2).align_y(Center);
             if can_go_back || can_go_forward {
-                left_controls = left_controls
+                right_controls = right_controls
                     .push(titlebar::brand_button(
                         lucide::ARROW_LEFT,
                         wt.back,
@@ -594,13 +605,13 @@ impl Sidebar {
                         can_go_forward.then_some(Message::Forward),
                     ));
             }
-            let search_button = titlebar::brand_button(
+            right_controls = right_controls.push(titlebar::brand_button(
                 lucide::SEARCH,
                 wt.search_placeholder,
                 Some(Message::FocusSearch),
-            );
-            let brand_bar = row![left_controls, Space::new().width(Fill), search_button]
-                .spacing(4)
+            ));
+            let brand_bar = row![toggle, brand, Space::new().width(Fill), right_controls]
+                .spacing(6)
                 .align_y(Center)
                 .width(Fill)
                 .height(Fill)
@@ -608,9 +619,8 @@ impl Sidebar {
                     top: 0.0,
                     right: 8.0,
                     bottom: 0.0,
-                    left: 10.0,
+                    left: 8.0,
                 });
-            let opacity = (1.0 - search_progress * 1.5).clamp(0.0, 1.0);
             let offset = if search_progress <= MOTION_EPSILON {
                 Vector::ZERO
             } else {
@@ -760,17 +770,23 @@ impl Sidebar {
         } else {
             self.last_expanded_width.get().max(width)
         };
+        let content_width = (width - 1.0).max(0.0);
         let body = motion::clipped_width(
-            width,
+            content_width,
             layout_width,
             motion::reveal(Vector::ZERO, 1.0, opacity, expanded_body).interactive(!self.collapsed),
         )
         .interactive(!self.collapsed);
 
-        let base = style::surface(body, cs.sidebar, 0.0)
-            .width(width)
-            .height(Fill)
-            .into();
+        let base = row![
+            style::surface(body, cs.sidebar, 0.0)
+                .width(content_width)
+                .height(Fill),
+            vertical_separator(),
+        ]
+        .width(width)
+        .height(Fill)
+        .into();
         dialog::view(base, self.dialog.as_ref(), now, cs)
     }
 

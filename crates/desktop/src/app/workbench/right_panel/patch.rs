@@ -6,7 +6,7 @@ use iced::{
 use crate::app::{
     i18n,
     settings::DiffLayout,
-    style::{self, Colors, TypeScale},
+    style::{self, Colors},
 };
 
 const MAX_ROWS: usize = 5_000;
@@ -55,30 +55,17 @@ fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollab
             }
             _ => (None, None, colors.muted, false),
         };
-        let row_height = line_height();
-        let gutter = container(
-            row![number(old, colors), number(new, colors)]
-                .spacing(6)
-                .padding([0, 6])
-                .align_y(iced::Center),
-        )
-        .height(row_height)
-        .align_y(iced::Center)
-        .style(move |_| container::Style {
-            background: Some(colors.surface_subtle.into()),
-            ..Default::default()
-        });
         rendered = rendered.push(
             container(
                 row![
-                    gutter,
-                    style::hairline_v(colors.border_subtle, row_height),
-                    container(code(limited(line)).color(color)).padding([0, 8]),
+                    number(old, colors),
+                    number(new, colors),
+                    code(limited(line)).color(color)
                 ]
-                .align_y(iced::Center),
+                .spacing(9),
             )
-            .height(row_height)
-            .align_y(iced::Center)
+            .padding([0, 8])
+            .height(line_height())
             .style(move |_| container::Style {
                 background: shaded.then(|| color.scale_alpha(0.11).into()),
                 ..Default::default()
@@ -201,26 +188,16 @@ fn split_cell<'a, M: 'a>(
     colors: Colors,
 ) -> Element<'a, M> {
     let (number_value, value) = line.map_or((None, ""), |(number, value)| (Some(number), value));
-    let row_height = line_height();
-    let gutter = container(number(number_value, colors))
-        .padding([0, 6])
-        .height(row_height)
-        .align_y(iced::Center)
-        .style(move |_| container::Style {
-            background: Some(colors.surface_subtle.into()),
-            ..Default::default()
-        });
     container(
         row![
-            gutter,
-            style::hairline_v(colors.border_subtle, row_height),
-            container(code(limited(value)).color(ink)).padding([0, 6]),
+            number(number_value, colors),
+            code(limited(value)).color(ink)
         ]
-        .align_y(iced::Center),
+        .spacing(8),
     )
-    .height(row_height)
-    .align_y(iced::Center)
+    .height(line_height())
     .width(Fill)
+    .padding([0, 5])
     .clip(true)
     .style(move |_| container::Style {
         background: (shaded && line.is_some()).then(|| ink.scale_alpha(0.11).into()),
@@ -250,14 +227,14 @@ fn hunk_start(line: &str) -> Option<(u64, u64)> {
 fn number<'a>(value: Option<u64>, colors: Colors) -> iced::widget::Text<'a> {
     code(value.map_or_else(String::new, |value| value.to_string()))
         .align_x(Right)
-        .width(style::scaled(40.0))
-        .color(colors.faint)
+        .width(style::scaled(52.0))
+        .color(colors.muted)
 }
 
 fn code<'a>(value: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
     text(value)
         .font(Font::MONOSPACE)
-        .size(style::scaled(TypeScale::MONO))
+        .size(style::scaled(12.0))
         .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
             line_height(),
         )))

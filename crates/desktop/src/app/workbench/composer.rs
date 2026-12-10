@@ -41,7 +41,6 @@ pub(in crate::app) struct Target {
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Edit(text_editor::Action),
-    ApplyStarter(String),
     CopyFileSelection {
         cut: bool,
     },
@@ -505,19 +504,6 @@ impl Composer {
                         )));
                 }
                 return self.after_text_edit(context.as_ref(), resolve);
-            }
-            Message::ApplyStarter(value) => {
-                if let Some(draft) = self.edit() {
-                    draft.error = None;
-                    draft.text.perform(text_editor::Action::SelectAll);
-                    draft
-                        .text
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                            std::sync::Arc::new(value),
-                        )));
-                }
-                self.suggestions = None;
-                return Action::Task(self.focus());
             }
             Message::CopyFileSelection { cut } => {
                 let Some(draft) = self.edit() else {
@@ -1118,7 +1104,6 @@ mod attachment_tests {
             &settings,
             Defaults::new(&backend.workspace, None),
             size,
-            1.0,
             Appearance::Light.colors(),
         );
         let mut renderer =

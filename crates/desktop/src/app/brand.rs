@@ -59,6 +59,23 @@ pub(super) fn antigravity_icon<M: 'static>(size: u32, opacity: f32) -> Element<'
         .into()
 }
 
+pub(super) fn titlebar_icon(dark: bool) -> Svg<'static> {
+    static DARK: LazyLock<Handle> = LazyLock::new(|| {
+        Handle::from_memory(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><path fill="#67e8f9" d="M83 26H168.37L194 51.63 62 87V47Z"/><path fill="#eaf4fa" d="M62 115 194 79.63V194L158 230H86L62 206Z"/></svg>"##
+                .as_slice(),
+        )
+    });
+    static LIGHT: LazyLock<Handle> = LazyLock::new(|| {
+        Handle::from_memory(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><path fill="#0ea5c6" d="M83 26H168.37L194 51.63 62 87V47Z"/><path fill="#0f2434" d="M62 115 194 79.63V194L158 230H86L62 206Z"/></svg>"##
+                .as_slice(),
+        )
+    });
+    let handle = if dark { DARK.clone() } else { LIGHT.clone() };
+    Svg::new(handle).width(17).height(17)
+}
+
 pub(super) const APP_ICON_PNG: &[u8] =
     include_bytes!("../../../../assets/brand/public/icon-192x192.png");
 

@@ -4,7 +4,7 @@ use std::{
 };
 
 use iced::{
-    Center, Color, ContentFit, Element, Fill, Size, Task, Vector, border,
+    Center, Color, ContentFit, Element, Fill, Size, Task, border,
     widget::{Space, Stack, button, column, container, image, mouse_area, opaque, row, text},
     window,
 };
@@ -18,11 +18,7 @@ use uuid::Uuid;
 mod zoom_cursor;
 
 use super::{composer::DraftFile, transcript::media::ImageState};
-use crate::app::{
-    i18n,
-    motion::{self, Presence, SpringParams},
-    style::{Radius, TypeScale},
-};
+use crate::app::i18n;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Source {
@@ -81,36 +77,9 @@ pub(super) struct Gallery {
     pub(super) request: Uuid,
     capturing: bool,
     background: Option<image::Handle>,
-    presence: Presence,
 }
 
 impl Gallery {
-    pub(super) fn is_open(&self) -> bool {
-        self.capturing || self.presence.is_open()
-    }
-
-    pub(super) fn is_dismissed(&self) -> bool {
-        !self.capturing && self.presence.is_dismissed()
-    }
-
-    pub(super) fn is_animating(&self) -> bool {
-        self.presence.is_animating()
-    }
-
-    pub(super) fn advance_motion(&mut self, dt: f32) {
-        self.presence.step(dt);
-    }
-
-    pub(super) fn close(&mut self) -> bool {
-        if self.capturing || !motion::is_enabled() {
-            self.capturing = false;
-            self.presence.snap(false);
-            return false;
-        }
-        self.presence.hide();
-        self.presence.is_mounted()
-    }
-
     pub(super) fn open(selection: Selection, agent: bool) -> (Self, Task<Event>) {
         let request = Uuid::new_v4();
         // Capture the main window before painting the viewer. Only the blurred
@@ -136,7 +105,6 @@ impl Gallery {
                 request,
                 capturing: true,
                 background: None,
-                presence: Presence::closed(SpringParams::GENTLE),
             },
             capture,
         )
@@ -146,7 +114,6 @@ impl Gallery {
         if request == self.request {
             self.background = image;
             self.capturing = false;
-            self.presence.restart_open();
         }
     }
 
@@ -157,7 +124,7 @@ impl Gallery {
         viewport: Size,
     ) -> Element<'a, super::Message> {
         let content = gallery
-            .filter(|g| !g.capturing && g.presence.is_mounted())
+            .filter(|g| !g.capturing)
             .and_then(|g| g.view(markdown, viewport));
         let open = content.is_some();
         Layer::new(
@@ -189,30 +156,23 @@ impl Gallery {
                 .filter(|path| path.is_file())
                 .map(image::Handle::from_path)
         };
-        let progress = self.presence.progress().clamp(0.0, 1.0);
-        let interactive = self.presence.is_open();
         let media: Element<'_, Event> = if let Some(handle) = handle {
             image(handle)
                 .content_fit(ContentFit::ScaleDown)
-                .opacity(progress)
                 .border_radius(8)
                 .into()
         } else if let Some(ImageState::Failed(error)) = markdown {
             column![
-                text(error).color(Color::WHITE.scale_alpha(progress)),
-                control(text(i18n::common().retry), Event::Retry, progress)
+                text(error).color(Color::WHITE),
+                control(text(i18n::common().retry), Event::Retry)
             ]
             .align_x(Center)
             .spacing(8)
             .into()
         } else if matches!(item.source, Source::Markdown(_)) {
-            text(pt.gallery_loading)
-                .color(Color::WHITE.scale_alpha(progress))
-                .into()
+            text(pt.gallery_loading).color(Color::WHITE).into()
         } else {
-            text(pt.gallery_unavailable)
-                .color(Color::WHITE.scale_alpha(progress))
-                .into()
+            text(pt.gallery_unavailable).color(Color::WHITE).into()
         };
         let label = if multiple {
             format!(
@@ -227,47 +187,32 @@ impl Gallery {
         let inset = (viewport.width * 0.04).clamp(10.0, 52.0);
         let media_width =
             (viewport.width - 2.0 * inset - if multiple { 88.0 } else { 0.0 }).max(1.0);
-        let caption_pill = container(
-            row![
-                text(label)
-                    .size(TypeScale::CAPTION)
-                    .color(Color::WHITE.scale_alpha(0.92 * progress)),
-                matches!(item.source, Source::Attachment(_)).then(|| {
-                    ice_ui::tooltip::tooltip(
-                        control(lucide::FOLDER_OPEN.sized(13), Event::Reveal, progress)
-                            .id("gallery-folder")
-                            .padding(3),
-                        pt.gallery_show_in_folder,
-                    )
-                })
-            ]
-            .spacing(6)
-            .align_y(Center),
-        )
-        .padding([5, 12])
-        .style(move |_| container::Style {
-            background: Some(Color::from_rgba8(12, 16, 22, 0.74 * progress).into()),
-            border: border::rounded(Radius::PILL)
-                .width(1.0)
-                .color(Color::WHITE.scale_alpha(0.14 * progress)),
-            ..Default::default()
-        });
         let picture = column![
             opaque(
                 container(media)
                     .max_width(media_width)
                     .max_height((viewport.height * 0.86).min((viewport.height - 100.0).max(1.0)))
             ),
-            caption_pill,
+            row![
+                text(label).size(12).color(Color::WHITE.scale_alpha(0.84)),
+                matches!(item.source, Source::Attachment(_)).then(|| ice_ui::tooltip::tooltip(
+                    control(lucide::FOLDER_OPEN.sized(13), Event::Reveal)
+                        .id("gallery-folder")
+                        .padding(3),
+                    pt.gallery_show_in_folder
+                ))
+            ]
+            .spacing(5)
+            .align_y(Center),
         ]
         .max_width(media_width)
-        .spacing(10)
+        .spacing(8)
         .align_x(Center);
         let scrim = mouse_area(
             container(Space::new())
                 .width(Fill)
                 .height(Fill)
-                .style(move |_| container::background(Color::BLACK.scale_alpha(0.68 * progress))),
+                .style(|_| container::background(Color::BLACK.scale_alpha(0.68))),
         )
         .on_press(Event::Close);
         let mut layers = Stack::new().width(Fill).height(Fill);
@@ -276,104 +221,64 @@ impl Gallery {
                 image(background.clone())
                     .width(Fill)
                     .height(Fill)
-                    .opacity(progress)
                     .content_fit(ContentFit::Cover),
             );
         }
-        let picture = motion::reveal(
-            Vector::new(
-                0.0,
-                if interactive {
-                    (1.0 - progress) * 4.0
-                } else {
-                    0.0
-                },
-            ),
-            if interactive {
-                motion::lerp(0.985, 1.0, progress)
-            } else {
-                1.0
-            },
-            progress,
-            picture,
-        )
-        .interactive(interactive);
-        let back = motion::reveal(
-            Vector::ZERO,
-            1.0,
-            progress,
-            container(
-                control(
-                    row![
-                        lucide::ARROW_LEFT.sized(16),
-                        text(i18n::common().back).size(TypeScale::UI)
-                    ]
-                    .spacing(5)
-                    .align_y(Center),
-                    Event::Close,
-                    progress,
-                )
-                .id("gallery-back"),
-            )
-            .padding(inset),
-        )
-        .interactive(interactive);
         layers = layers
             .push(scrim)
             .push(container(picture).center(Fill))
-            .push(back);
+            .push(
+                container(
+                    control(
+                        row![
+                            lucide::ARROW_LEFT.sized(16),
+                            text(i18n::common().back).size(13)
+                        ]
+                        .spacing(5)
+                        .align_y(Center),
+                        Event::Close,
+                    )
+                    .id("gallery-back"),
+                )
+                .padding(inset),
+            );
         if multiple {
             layers = layers.push(
-                motion::reveal(
-                    Vector::ZERO,
-                    1.0,
-                    progress,
-                    container(
-                        row![
-                            control(lucide::CHEVRON_LEFT.sized(20), Event::Step(false), progress)
-                                .id("gallery-previous"),
-                            Space::new().width(Fill),
-                            control(lucide::CHEVRON_RIGHT.sized(20), Event::Step(true), progress)
-                                .id("gallery-next"),
-                        ]
-                        .align_y(Center),
-                    )
-                    .padding([0.0, inset])
-                    .center_y(Fill),
+                container(
+                    row![
+                        control(lucide::CHEVRON_LEFT.sized(20), Event::Step(false))
+                            .id("gallery-previous"),
+                        Space::new().width(Fill),
+                        control(lucide::CHEVRON_RIGHT.sized(20), Event::Step(true))
+                            .id("gallery-next"),
+                    ]
+                    .align_y(Center),
                 )
-                .interactive(interactive),
+                .padding([0.0, inset])
+                .center_y(Fill),
             );
         }
         Some(layers.into())
     }
 }
 
-fn control<'a>(
-    content: impl Into<Element<'a, Event>>,
-    event: Event,
-    opacity: f32,
-) -> Pressable<'a, Event> {
-    let opacity = opacity.clamp(0.0, 1.0);
+fn control<'a>(content: impl Into<Element<'a, Event>>, event: Event) -> Pressable<'a, Event> {
     Pressable::new(content)
         .focusable(true)
         .padding([7, 10])
         .on_press(event)
-        .style(move |_, status| button::Style {
+        .style(|_, status| button::Style {
             background: Some(
-                Color::from_rgba8(12, 16, 22, 1.0)
-                    .scale_alpha(
-                        if status == button::Status::Hovered {
-                            0.84
-                        } else {
-                            0.66
-                        } * opacity,
-                    )
+                Color::BLACK
+                    .scale_alpha(if status == button::Status::Hovered {
+                        0.80
+                    } else {
+                        0.56
+                    })
                     .into(),
             ),
-            text_color: Color::WHITE.scale_alpha(opacity),
-            border: border::rounded(Radius::PILL)
-                .width(1.0)
-                .color(Color::WHITE.scale_alpha(0.16 * opacity)),
+            text_color: Color::WHITE,
+            border: border::rounded(20),
             ..Default::default()
         })
 }

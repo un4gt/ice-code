@@ -8,7 +8,7 @@ use shadcn_iced::{button::Size, icon::lucide, scroll_area::scroll_area};
 use super::Context;
 use crate::app::{
     backend, i18n, motion,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors},
 };
 
 #[derive(Clone, Debug)]
@@ -170,29 +170,20 @@ impl Panel {
             ApprovalKind::McpElicitation => ct.approve_mcp_tool,
         };
         let request = column![
-            prompt.detail.as_deref().map(|detail| {
-                style::bordered_surface(
-                    text(detail)
-                        .size(TypeScale::MONO)
-                        .font(shadcn_iced::font::mono())
-                        .color(cs.text),
-                    cs.surface_subtle,
-                    cs.border_subtle,
-                    Radius::MD,
-                )
-                .padding([7, 10])
-                .width(Fill)
-            }),
+            prompt
+                .detail
+                .as_deref()
+                .map(|detail| text(detail).size(13).font(shadcn_iced::font::mono())),
             prompt
                 .directory
                 .as_deref()
-                .map(|directory| text(directory).size(TypeScale::CAPTION).color(cs.muted)),
+                .map(|directory| text(directory).size(12).color(cs.muted)),
             prompt
                 .reason
                 .as_deref()
-                .map(|reason| text(reason).size(TypeScale::CAPTION).color(cs.muted)),
+                .map(|reason| text(reason).size(12).color(cs.muted)),
         ]
-        .spacing(5);
+        .spacing(3);
         let available = self.answering.is_none();
         let decisions = row![
             Space::new().width(Fill),
@@ -211,35 +202,21 @@ impl Panel {
                 })),
         ]
         .spacing(6);
-        let header = row![
-            lucide::SHIELD_CHECK.sized(15).color(cs.warning),
-            text(title)
-                .size(TypeScale::UI)
-                .font(shadcn_iced::font::semibold())
-                .color(cs.text)
-        ]
-        .spacing(7)
-        .align_y(Center);
+        let header = row![lucide::SHIELD_CHECK.sized(15), text(title).size(14)]
+            .spacing(7)
+            .align_y(Center);
         let content = column![
             header,
-            container(scroll_area(request).width(Fill)).max_height(132),
+            container(scroll_area(request).width(Fill)).max_height(124),
             self.error
                 .as_deref()
-                .map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
+                .map(|error| text(error).size(12).color(cs.danger)),
             decisions,
         ]
-        .spacing(8)
-        .padding([10, 12])
-        .width(Fill);
-        let accent_bar = style::surface(Space::new().width(3).height(Fill), cs.warning, 1.5);
-        let card = style::bordered_surface(
-            row![accent_bar, content].width(Fill),
-            cs.surface,
-            cs.border,
-            Radius::LG,
-        )
-        .clip(true)
-        .width(Fill);
+        .spacing(7);
+        let card = style::surface(content, cs.sidebar, 9.0)
+            .padding(9)
+            .width(Fill);
         Some(motion::collapse(progress, open, card).fade(true).into())
     }
 }

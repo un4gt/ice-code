@@ -1,16 +1,12 @@
 use std::{error::Error, io, path::PathBuf, sync::mpsc};
 
-use ice::{config::ConfigFile, orchestration::ReviewGuideRecord, runtime::RuntimePaths};
+use ice::{config::ConfigFile, runtime::RuntimePaths};
 use iced::{
-    Color, Element, Length, Task, Theme,
-    widget::{Space, button, column, container, row, scrollable, text},
+    Element, Task, Theme,
+    widget::{Space, button, column, container, text},
     window,
 };
-use shadcn_iced::{
-    ApplicationExt,
-    icon::lucide,
-    primitive::{Layer, layer::Animation, tab_order},
-};
+use shadcn_iced::{ApplicationExt, primitive::tab_order};
 
 use crate::activation;
 
@@ -74,8 +70,6 @@ struct Desktop {
     windows: Windows,
     motion_clock: motion::Clock,
     update_dialog_presence: motion::Presence,
-    guide_dialog_presence: motion::Presence,
-    closing_guide: Option<(String, ReviewGuideRecord)>,
     closing: bool,
     #[cfg(windows)]
     accessibility: accessibility::Bridge,
@@ -154,8 +148,6 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
             windows,
             motion_clock: motion::Clock::default(),
             update_dialog_presence: motion::Presence::closed(motion::SpringParams::GENTLE),
-            guide_dialog_presence: motion::Presence::closed(motion::SpringParams::GENTLE),
-            closing_guide: None,
             closing: false,
             #[cfg(windows)]
             accessibility,
@@ -285,23 +277,12 @@ impl Desktop {
         workspace_animating
             || self.settings.is_animating()
             || self.update_dialog_presence.is_animating()
-            || self.guide_dialog_presence.is_animating()
     }
 
     fn sync_top_modal_presences(&mut self) {
         let confirming = self.settings.desktop_updates.confirming();
         if self.update_dialog_presence.is_open() != confirming {
             self.update_dialog_presence.set_open(confirming);
-        }
-        let guide_open = self.notifications.guide.is_some();
-        if let Some(guide) = self.notifications.guide.clone() {
-            self.closing_guide = Some(guide);
-        }
-        if self.guide_dialog_presence.is_open() != guide_open {
-            self.guide_dialog_presence.set_open(guide_open);
-        }
-        if !self.guide_dialog_presence.is_mounted() {
-            self.closing_guide = None;
         }
     }
 
@@ -325,10 +306,6 @@ impl Desktop {
             self.remote.workbench.advance_motion(dt);
             self.settings.advance_motion(dt);
             self.update_dialog_presence.step(dt);
-            self.guide_dialog_presence.step(dt);
-            if !self.guide_dialog_presence.is_mounted() {
-                self.closing_guide = None;
-            }
             if !self.is_animating() {
                 self.motion_clock.reset();
             }
@@ -1096,94 +1073,32 @@ impl Desktop {
             );
             return iced::widget::stack![base, modal].into();
         }
-        if !self.guide_dialog_presence.is_mounted() {
-            return base;
-        }
-        let Some((key, record)) = self
-            .notifications
-            .guide
-            .as_ref()
-            .or(self.closing_guide.as_ref())
-        else {
+        let Some((key, record)) = self.notifications.guide.as_ref() else {
             return base;
         };
-        let progress = self.guide_dialog_presence.progress();
-        let open = self.guide_dialog_presence.is_open();
-        let opacity = motion::modal_opacity(progress, open);
-        let cs = if self.showing_remote_workspace() {
-            self.remote_theme.colors()
-        } else {
-            self.theme.colors()
-        };
-        let dialog_cs = cs.with_alpha(opacity);
-        let t = i18n::updates();
         let mut content = column![].spacing(10);
+        let t = i18n::updates();
         if let Some(run) = record.run.as_ref().filter(|r| r["_tag"] == "Failed") {
-            content = content.push(
-                text(run["detail"].as_str().unwrap_or(t.notif_guide_failed))
-                    .size(style::TypeScale::UI)
-                    .font(style::ui_font())
-                    .color(dialog_cs.text),
-            );
+            content = content.push(text(run["detail"].as_str().unwrap_or(t.notif_guide_failed)));
         } else if let Some(stops) = record.guide.as_ref().and_then(|g| g["stops"].as_array()) {
             for stop in stops {
                 content = content
                     .push(
                         text(stop["title"].as_str().unwrap_or_default())
-                            .size(style::TypeScale::UI)
-                            .font(style::ui_font_semibold())
-                            .color(dialog_cs.text),
+                            .font(shadcn_iced::font::semibold()),
                     )
-                    .push(
-                        text(stop["summary"].as_str().unwrap_or_default())
-                            .size(style::TypeScale::UI)
-                            .font(style::ui_font())
-                            .color(dialog_cs.muted),
-                    );
+                    .push(text(stop["summary"].as_str().unwrap_or_default()));
             }
         }
-        let header = row![
-            column![
-                text(t.review_guide_title)
-                    .size(style::TypeScale::SUBTITLE)
-                    .font(style::ui_font_semibold())
-                    .color(dialog_cs.text),
-                text(key.clone())
-                    .size(style::TypeScale::CAPTION)
-                    .font(style::ui_font())
-                    .color(dialog_cs.muted),
-            ]
-            .spacing(2),
-            Space::new().width(iced::Fill),
-            style::icon_control(lucide::X, style::ButtonStyle::Quiet, open.then_some(())),
-        ]
-        .align_y(iced::Center);
-        let card = style::elevated_surface_alpha(
-            column![header, scrollable(content).height(Length::Shrink)].spacing(12),
-            dialog_cs.elevated,
-            dialog_cs.border,
-            style::Radius::LG,
-            style::ShadowLevel::Modal,
-            dialog_cs.dark,
-            opacity,
-        )
-        .width(640.0)
-        .padding(18);
-        let dark = cs.dark;
-        let overlay: Element<'_, ()> = Layer::new(
-            Space::new().width(iced::Fill).height(iced::Fill),
-            motion::modal_reveal(progress, open, card),
-            true,
-        )
-        .animation(Animation::None)
-        .backdrop_with(move |_| Color::BLACK.scale_alpha(motion::backdrop_alpha(progress, dark)))
-        .on_dismiss(())
-        .into();
-        iced::widget::stack![
-            base,
-            overlay.map(|()| Message::Notification(notifications::Event::CloseGuide))
-        ]
-        .into()
+        let modal: Element<'_, notifications::Event> =
+            shadcn_iced::dialog::dialog(Space::new().width(iced::Fill).height(iced::Fill), true)
+                .title(t.review_guide_title)
+                .description(key.clone())
+                .width(640.0)
+                .content(iced::widget::scrollable(content).height(iced::Length::Shrink))
+                .on_close(notifications::Event::CloseGuide)
+                .into();
+        iced::widget::stack![base, modal.map(Message::Notification)].into()
     }
 
     fn workspace_view(&self, id: window::Id) -> Element<'_, Message> {

@@ -11,7 +11,9 @@ use iced::{
     widget::{Space, column, container, row, scrollable},
 };
 use serde::{Deserialize, Serialize};
-use shadcn_iced::{Icon, button::Size, icon::lucide, kbd::kbd, primitive::Align};
+use shadcn_iced::{
+    Icon, button::Size, icon::lucide, kbd::kbd, primitive::Align, separator::separator,
+};
 use uuid::Uuid;
 
 use crate::app::{
@@ -19,7 +21,7 @@ use crate::app::{
     motion::{self, Spring, SpringParams},
     scrolling,
     settings::DiffLayout,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors},
 };
 
 mod diff;
@@ -780,33 +782,28 @@ impl Panel {
                 let surface = *surface;
                 let (name, icon) = surface.presentation();
                 let selected = view.tabs.active == Some(surface);
-                let tone = if selected { colors.text } else { colors.muted };
+                let variant = if selected {
+                    ButtonStyle::Plain
+                } else {
+                    ButtonStyle::Quiet
+                };
                 let title = style::control_with(
                     row![
-                        icon.sized(13)
-                            .color(if selected { colors.accent } else { tone }),
-                        style::ui_text(name)
-                            .size(style::scaled(TypeScale::UI))
-                            .font(if selected {
-                                style::ui_font_medium()
-                            } else {
-                                style::ui_font()
-                            })
-                            .color(tone)
+                        icon.sized(13),
+                        style::ui_text(name).size(style::scaled(12.0))
                     ]
-                    .spacing(6)
+                    .spacing(5)
                     .align_y(Center),
-                    ButtonStyle::Plain,
+                    variant,
                 )
-                .size(Size::Xs)
-                .padding_x(6.0)
+                .size(Size::Sm)
+                .padding_x(7.0)
                 .on_press(Message::Select(surface));
-                let close = style::control_with(
-                    lucide::X.sized(11).color(colors.faint),
+                let close = style::icon_control(
+                    lucide::X,
                     ButtonStyle::Quiet,
-                )
-                .size(Size::IconXs)
-                .on_press(Message::Close(surface));
+                    Some(Message::Close(surface)),
+                );
                 row![
                     title,
                     container(ice_ui::tooltip::tooltip(
@@ -816,36 +813,30 @@ impl Panel {
                     .id(format!("close-{}", surface.id())),
                 ]
                 .align_y(Center)
-                .spacing(1)
-                .padding([2, 3])
                 .into()
             })
             .collect();
-        let indicator = motion::tab_indicator(tab_items, active_index, colors.surface)
+        let indicator = motion::tab_indicator(tab_items, active_index, colors.selected)
             .pill(true)
-            .pill_border(colors.border, 1.0)
-            .spacing(4.0)
-            .padding([5.0, 8.0])
-            .radius(Radius::SM);
+            .spacing(5.0)
+            .padding([3.0, 7.0])
+            .radius(6.0);
         let strip = scrollable(indicator)
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new()
                     .width(4)
                     .scroller_width(3)
-                    .spacing(2),
+                    .spacing(3),
             ))
             .style(scrolling::style)
             .width(Fill);
         Some(
             column![
-                container(strip)
-                    .height(style::scaled(38.0).max(38.0))
-                    .align_y(Center)
-                    .style(move |_| container::Style {
-                        background: Some(colors.surface_subtle.into()),
-                        ..Default::default()
-                    }),
-                style::hairline_h(colors.border_subtle, 0.0),
+                container(strip).style(move |_| container::Style {
+                    background: Some(colors.background.into()),
+                    ..Default::default()
+                }),
+                separator()
             ]
             .into(),
         )
@@ -923,45 +914,30 @@ fn launcher(
     colors: Colors,
 ) -> Element<'_, Message> {
     let locale = i18n::current();
-    let entries = surfaces(available)
-        .into_iter()
-        .filter(|(_, _, _, surface)| surface.is_some());
     let body = column![
         style::ui_text(locale.panels().open_a_surface)
-            .size(style::scaled(TypeScale::SUBTITLE))
+            .size(style::scaled(14.0))
             .font(style::ui_font_semibold())
             .color(colors.text),
-        style::bordered_surface(
-            column(entries.map(|(label, icon, key, surface)| {
-                surface_row(label, icon, key, surface, colors)
-            }))
-            .spacing(3)
-            .padding(6)
-            .width(Fill),
-            colors.surface,
-            colors.border_subtle,
-            Radius::LG,
+        column(
+            surfaces(available)
+                .into_iter()
+                .map(|(label, icon, key, surface)| {
+                    surface_row(label, icon, key, surface, colors)
+                })
         )
+        .spacing(3)
         .width(Fill),
-        git_error.map(|error| {
-            style::bordered_surface(
-                style::ui_text(locale.git_checkout_error(error))
-                    .size(style::scaled(TypeScale::CAPTION))
-                    .color(colors.danger),
-                colors.danger.scale_alpha(0.08),
-                colors.danger.scale_alpha(0.22),
-                Radius::MD,
-            )
-            .padding([7, 10])
-            .width(Fill)
-        }),
+        git_error.map(|error| style::ui_text(locale.git_checkout_error(error))
+            .size(style::scaled(12.0))
+            .color(colors.danger)),
     ]
     .align_x(Center)
-    .spacing(12);
+    .spacing(13);
     container(
         container(body)
             .max_width(style::scaled(LAUNCHER_WIDTH).min(420.0))
-            .padding([0, 14])
+            .padding([0, 12])
             .width(Fill),
     )
     .center(Fill)
@@ -971,7 +947,7 @@ fn launcher(
 pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
     let trigger =
         style::control_with(lucide::PLUS.sized(15), ButtonStyle::Quiet).size(Size::IconSm);
-    let mut options = menu().width(style::scaled(248.0).min(340.0));
+    let mut options = menu().width(style::scaled(260.0).min(340.0));
     for (label, icon, key, surface) in surfaces(available) {
         let mut option = item(label).icon(icon).shortcut(key);
         if let Some(surface) = surface {
@@ -979,7 +955,10 @@ pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
         }
         options = options.item(option);
     }
-    dropdown_menu(trigger, options).align(Align::Start).into()
+    dropdown_menu(trigger, options)
+        .align(Align::Start)
+        .animate(false)
+        .into()
 }
 
 type SurfaceEntry = (&'static str, Icon, &'static str, Option<Surface>);
@@ -996,14 +975,14 @@ fn surfaces(available: Availability) -> [SurfaceEntry; 8] {
         )
     };
     [
+        (pt.surface_browser, lucide::EARTH, "B", None),
         entry(Surface::Terminal, "T"),
         entry(Surface::Files, "F"),
         entry(Surface::Diff, "D"),
         entry(Surface::PullRequest, "P"),
-        entry(Surface::SideChat, "S"),
-        (pt.surface_browser, lucide::EARTH, "B", None),
         (pt.surface_linked_items, lucide::LINK_2, "L", None),
         (pt.surface_device, lucide::SMARTPHONE, "M", None),
+        entry(Surface::SideChat, "S"),
     ]
 }
 
@@ -1017,26 +996,20 @@ fn surface_row(
     let tone = if surface.is_some() {
         colors.text
     } else {
-        colors.faint
-    };
-    let icon_tone = if surface.is_some() {
-        colors.muted
-    } else {
-        colors.faint
+        colors.muted.scale_alpha(0.68)
     };
     let content = row![
-        icon.sized(15).color(icon_tone),
-        style::ui_text(label)
-            .size(style::scaled(TypeScale::UI))
-            .color(tone),
+        icon.sized(15).color(tone),
+        style::ui_text(label).size(style::scaled(14.0)).color(tone),
         Space::new().width(Fill),
+        (key == "B").then(|| lucide::CHEVRON_DOWN.sized(12).color(tone)),
         kbd(key),
     ]
     .align_y(Center)
     .spacing(9);
     style::control_with(content, ButtonStyle::Plain)
         .size(Size::Sm)
-        .padding_x(10.0)
+        .padding_x(9.0)
         .width(Fill)
         .disabled(surface.is_none())
         .on_press_maybe(surface.map(Message::Open))

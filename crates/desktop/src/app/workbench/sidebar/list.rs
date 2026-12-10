@@ -10,14 +10,14 @@ use ice_ui::{
     tooltip::tooltip,
 };
 use iced::{
-    Center, Element, Fill, Padding, border,
-    widget::{Column, Space, button as iced_button, column, container, row, text},
+    Center, Element, Fill, Padding,
+    widget::{Column, Space, column, container, row, text},
 };
 use shadcn_iced::{
     avatar::{Size as AvatarSize, avatar, avatar_group},
     button::Size,
     icon::lucide,
-    primitive::{Align, Pressable},
+    primitive::Align,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -25,7 +25,7 @@ use super::{Message, Sidebar, View, menu, short, thread_row};
 use crate::app::{
     i18n, motion,
     settings::ProjectOrder,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors, TypeScale},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -580,7 +580,7 @@ impl Sidebar {
                         lucide::MESSAGE_SQUARE_DASHED.sized(16).color(cs.faint),
                         cs.surface_subtle,
                         cs.border_subtle,
-                        Radius::PILL,
+                        style::Radius::PILL,
                     )
                     .center(34);
                     list = list.push(
@@ -632,54 +632,32 @@ pub(in crate::app::workbench) fn draft_heading(
     cs: Colors,
 ) -> Element<'static, Message> {
     let wt = i18n::workbench();
-    let heading_size = (input_size * 1.85).clamp(22.0, 30.0);
-    let inline = width >= heading_size * 18.0;
-    let name_width = (width - if inline { heading_size * 10.5 } else { 56.0 }).max(96.0);
-    let title = short(&project.title, if inline { 24 } else { 32 });
-    let heading_font = style::ui_font_semibold();
+    let heading_size = (input_size * 1.5).clamp(17.0, 30.0);
+    let inline = width >= heading_size * 23.0;
+    let name_width = width - if inline { heading_size * 11.5 } else { 28.0 };
+    let title = short(&project.title, if inline { 28 } else { 36 });
+    let label = if inline && wt.draft_heading_suffix.is_empty() {
+        format!("{title}?")
+    } else {
+        title
+    };
     let name = container(
-        text(title)
-            .size(if inline {
-                (heading_size - 2.0).max(18.0)
-            } else {
-                (input_size + 2.0).clamp(14.0, 20.0)
-            })
-            .font(heading_font)
+        style::ui_text(label)
+            .size(if inline { heading_size } else { input_size })
+            .font(style::ui_font_medium())
             .color(cs.text)
             .wrapping(text::Wrapping::None),
     )
     .max_width(name_width)
     .clip(true);
-    let pill = Pressable::new(
-        row![
-            style::project_icon_sized(&project.title, if inline { 22.0 } else { 18.0 }),
-            name,
-            lucide::CHEVRON_DOWN.sized(14).color(cs.muted),
-        ]
-        .align_y(Center)
-        .spacing(7),
+    let trigger = style::control_with(
+        row![name, lucide::CHEVRON_DOWN.sized(13).color(cs.muted)]
+            .align_y(Center)
+            .spacing(5),
+        ButtonStyle::Quiet,
     )
-    .padding(Padding {
-        top: 4.0,
-        right: 10.0,
-        bottom: 4.0,
-        left: 8.0,
-    })
-    .style(move |_theme, status| {
-        let (background, stroke) = match status {
-            iced_button::Status::Hovered => {
-                (if cs.dark { cs.elevated } else { cs.surface }, cs.border)
-            }
-            iced_button::Status::Pressed => (cs.selected, cs.accent.scale_alpha(0.35)),
-            _ => (cs.surface_subtle, cs.border_subtle),
-        };
-        iced_button::Style {
-            background: Some(background.into()),
-            text_color: cs.text,
-            border: border::rounded(Radius::MD).width(1).color(stroke),
-            ..Default::default()
-        }
-    });
+    .size(if inline { Size::Default } else { Size::Sm })
+    .padding_x(5.0);
     let mut choices = menu().width(style::scaled(252.0).min(340.0));
     for candidate in ordered_projects(workspace, order, OffsetDateTime::now_utc(), None) {
         choices = choices.radio(
@@ -693,37 +671,32 @@ pub(in crate::app::workbench) fn draft_heading(
             .icon(lucide::FOLDER_PLUS)
             .on_select(Message::OpenFolder),
     );
-    let picker = dropdown_menu(tooltip(pill, project.title.clone()), choices).align(Align::Center);
+    let picker =
+        dropdown_menu(tooltip(trigger, project.title.clone()), choices).align(Align::Center);
     if inline {
-        let suffix = if wt.draft_heading_suffix.is_empty() {
-            "?"
-        } else {
-            wt.draft_heading_suffix
-        };
-        row![
-            text(wt.draft_heading_prefix)
+        let mut line = row![
+            style::ui_text(wt.draft_heading_prefix)
                 .size(heading_size)
-                .font(heading_font)
                 .color(cs.text),
-            picker,
-            text(suffix)
-                .size(heading_size)
-                .font(heading_font)
-                .color(cs.text),
+            picker
         ]
-        .spacing(8)
-        .align_y(Center)
-        .into()
+        .align_y(Center);
+        if !wt.draft_heading_suffix.is_empty() {
+            line = line.push(
+                style::ui_text(wt.draft_heading_suffix)
+                    .size(heading_size)
+                    .color(cs.text),
+            );
+        }
+        line.into()
     } else {
         column![
-            text(wt.draft_heading_stacked)
+            style::ui_text(wt.draft_heading_stacked)
                 .size(heading_size)
-                .font(heading_font)
                 .color(cs.text)
                 .align_x(Center),
             picker,
         ]
-        .spacing(8)
         .align_x(Center)
         .into()
     }
@@ -785,7 +758,7 @@ pub(super) fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<
             style::ui_font()
         });
     style::control_with(
-        row![style::project_icon_sized(&project.title, 18.0), name]
+        row![style::project_icon(&project.title), name]
             .align_y(Center)
             .spacing(7)
             .width(Fill),

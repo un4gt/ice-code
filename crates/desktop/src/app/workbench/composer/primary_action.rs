@@ -48,39 +48,33 @@ impl PrimaryAction {
             .style(move |theme, status| {
                 let palette = tokens(theme).palette;
                 let disabled = status == button::Status::Disabled;
-                let (background, text_color, stroke) = if self == Self::Stop {
+                let (background, text_color) = if self == Self::Stop {
                     let opacity = match status {
                         button::Status::Disabled => 0.64,
-                        button::Status::Hovered => 1.0,
-                        button::Status::Pressed => 0.86,
-                        button::Status::Active => 0.96,
+                        button::Status::Active => 0.90,
+                        _ => 1.0,
                     };
-                    (palette.destructive.scale_alpha(opacity), Color::WHITE, None)
+                    (palette.destructive.scale_alpha(opacity), Color::WHITE)
                 } else if disabled {
                     (
-                        palette.muted,
+                        palette.foreground.scale_alpha(0.12),
                         palette.muted_foreground,
-                        Some(palette.border),
                     )
                 } else {
-                    let opacity = match status {
-                        button::Status::Hovered => 0.90,
-                        button::Status::Pressed => 0.82,
-                        _ => 1.0,
+                    let opacity = if status == button::Status::Hovered {
+                        0.90
+                    } else {
+                        1.0
                     };
                     (
                         palette.primary.scale_alpha(opacity),
                         palette.primary_foreground,
-                        None,
                     )
                 };
                 button::Style {
                     background: Some(background.into()),
                     text_color,
-                    border: match stroke {
-                        Some(color) => border::rounded(16).width(1.0).color(color),
-                        None => border::rounded(16),
-                    },
+                    border: border::rounded(16),
                     ..Default::default()
                 }
             });

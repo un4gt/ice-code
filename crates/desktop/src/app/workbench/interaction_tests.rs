@@ -2114,10 +2114,10 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
         return Err("expected one scrollable transcript".into());
     };
     let timeline_right = timeline.bounds.x + timeline.bounds.width;
-    let paper_right = ui.viewport.width - INSET_MARGIN - 1.0;
+    let window_right = ui.viewport.width - titlebar::RESIZE_BORDER;
     assert!(
-        (timeline_right - paper_right).abs() <= 2.0,
-        "transcript scrollbar should reach the right edge of the paper ({timeline_right} vs {paper_right})"
+        (timeline_right - window_right).abs() <= 2.0,
+        "transcript scrollbar should reach the right edge of the window ({timeline_right} vs {window_right})"
     );
 
     let thumb = Point::new(timeline_right - 5.0, timeline.bounds.y + 6.0);
@@ -3694,7 +3694,7 @@ fn render_workbench_frame(
     let height = ui.viewport.height.round() as u32;
     let pixels = ui
         .renderer
-        .screenshot(Size::new(width, height), 1.0, cs.chrome());
+        .screenshot(Size::new(width, height), 1.0, cs.background);
     image::RgbaImage::from_raw(width, height, pixels).ok_or_else(|| "invalid screenshot".into())
 }
 

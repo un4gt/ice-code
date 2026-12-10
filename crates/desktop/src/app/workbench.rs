@@ -6,16 +6,15 @@ use ice::orchestration::{
 use ice_code_server::local::Session;
 use ice_ui::breadcrumb::breadcrumb;
 use iced::{
-    Center, Element, Fill, Padding, Size as Viewport, Subscription, Task, border,
-    widget::{Space, Stack, button, column, container, row, text},
+    Center, Element, Fill, Padding, Size as Viewport, Subscription, Task,
+    widget::{Space, Stack, column, container, row, text},
 };
 use shadcn_iced::{
-    Icon,
     button::Size,
     empty::empty,
     icon::lucide,
-    primitive::Pressable,
     resizable::{Axis, resizable},
+    separator::separator,
 };
 use time::OffsetDateTime;
 
@@ -23,7 +22,7 @@ use super::{
     backend::{self, Backend},
     i18n, motion,
     settings::{self, Settings},
-    style::{self, Appearance, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, Appearance, ButtonStyle, Colors},
     titlebar,
     usage::{self, Usage},
     windows::Shortcut,
@@ -54,7 +53,6 @@ mod transcript;
 pub(super) use right_panel::{SavedPanel, Surface};
 
 const CONTENT_GUTTER: f32 = 24.0;
-const INSET_MARGIN: f32 = 8.0;
 const DETAILS_INSET: f32 = 12.0;
 const DETAILS_RIGHT_INSET: f32 = 18.0;
 const DETAILS_GAP: f32 = 16.0;
@@ -239,7 +237,6 @@ pub(super) enum Action {
 pub(super) struct Workbench {
     sidebar: sidebar::Sidebar,
     search: search::Search,
-    search_motion: search::Motion,
     picker: Option<picker::Picker>,
     composer: composer::Composer,
     gallery: Option<gallery::Gallery>,
@@ -280,12 +277,7 @@ impl Workbench {
 
     pub(super) fn is_animating(&self) -> bool {
         self.sidebar.is_animating()
-            || self.search_motion.is_animating()
             || self.composer.is_animating()
-            || self
-                .gallery
-                .as_ref()
-                .is_some_and(gallery::Gallery::is_animating)
             || self.transcript.is_animating()
             || self.agents.is_animating()
             || self.details.is_animating()
@@ -297,14 +289,7 @@ impl Workbench {
 
     pub(super) fn advance_motion(&mut self, dt: f32) {
         self.sidebar.advance_motion(dt);
-        self.search_motion.advance_motion(dt);
         self.composer.advance_motion(dt);
-        if let Some(gallery) = &mut self.gallery {
-            gallery.advance_motion(dt);
-            if gallery.is_dismissed() {
-                self.gallery = None;
-            }
-        }
         self.transcript.advance_motion(dt);
         self.agents.advance_motion(dt);
         self.details.advance_motion(dt);
@@ -316,22 +301,6 @@ impl Workbench {
         if had_exiting_thread && self.draft_dock.exiting_thread.is_none() && self.thread.is_none() {
             self.transcript.reset();
         }
-    }
-
-    fn search_snapshot(&self) -> (Option<(String, usize)>, Option<search::Search>) {
-        let find = match &self.search {
-            search::Search::Find { query, index } => Some((query.clone(), *index)),
-            _ => None,
-        };
-        let palette = self.search.is_palette().then(|| self.search.clone());
-        (find, palette)
-    }
-
-    fn close_search(&mut self) {
-        let (was_find, was_palette) = self.search_snapshot();
-        self.search = search::Search::Closed;
-        self.search_motion
-            .transition(was_find, was_palette, false, &self.search);
     }
 
     pub(super) fn subscription(
@@ -775,14 +744,14 @@ impl Workbench {
             }
             Message::RemoteSearch(..) => Task::none(),
             Message::Search(search::Event::Choose(action)) => {
-                self.close_search();
+                self.search = search::Search::Closed;
                 return Action::Task(Task::done(Message::Sidebar(action)));
             }
             Message::Search(search::Event::OpenFile(path)) => {
                 if matches!(self.search, search::Search::Files(_))
                     && let Some(session) = &state.session
                 {
-                    self.close_search();
+                    self.search = search::Search::Closed;
                     self.right_panel
                         .show_project_file(session, path.into())
                         .map(Message::RightPanel)
@@ -790,25 +759,14 @@ impl Workbench {
                     Task::none()
                 }
             }
-            Message::Search(event) => {
-                let (was_find, was_palette) = self.search_snapshot();
-                let animate_palette_close = matches!(event, search::Event::Close);
-                let task = self.search.update(
-                    event,
-                    self.project.as_ref(),
-                    state.remote.is_some(),
-                    self.thread
-                        .as_ref()
-                        .and_then(|id| state.workspace.threads.get(id)),
-                );
-                self.search_motion.transition(
-                    was_find,
-                    was_palette,
-                    animate_palette_close,
-                    &self.search,
-                );
-                task
-            }
+            Message::Search(event) => self.search.update(
+                event,
+                self.project.as_ref(),
+                state.remote.is_some(),
+                self.thread
+                    .as_ref()
+                    .and_then(|id| state.workspace.threads.get(id)),
+            ),
             Message::Retry => return Action::Retry,
             Message::Sidebar(sidebar::Message::Match(id, message)) => {
                 let select = self.select_thread_by_id(id, state);
@@ -1004,7 +962,7 @@ impl Workbench {
                 Task::none()
             }
             Message::Dismiss if !matches!(self.search, search::Search::Closed) => {
-                self.close_search();
+                self.search = search::Search::Closed;
                 Task::none()
             }
             Message::Dismiss => {
@@ -1299,7 +1257,6 @@ impl Workbench {
             && self.thread.is_some()
             && thread.is_none();
         self.search = search::Search::Closed;
-        self.search_motion.snap_closed();
         self.project = Some(project);
         self.thread = thread;
         if !keep_exiting_transcript {
@@ -1514,7 +1471,7 @@ impl Workbench {
     }
 
     pub(super) fn gallery_open(&self) -> bool {
-        self.gallery.as_ref().is_some_and(gallery::Gallery::is_open)
+        self.gallery.is_some()
     }
 
     fn open_gallery(&mut self, selection: gallery::Selection, agent: bool) -> Task<Message> {
@@ -1531,11 +1488,7 @@ impl Workbench {
             return Task::none();
         };
         match event {
-            gallery::Event::Close => {
-                if !gallery.close() {
-                    self.gallery = None;
-                }
-            }
+            gallery::Event::Close => self.gallery = None,
             gallery::Event::Backdrop(request, handle) => gallery.backdrop(request, handle),
             gallery::Event::Step(forward) => {
                 gallery.selection.step(forward);
@@ -1738,15 +1691,7 @@ impl Workbench {
             width
         };
         let conversation_width = (workspace_width - sidebar_width).max(0.0);
-        let sidebar_visible = sidebar_width > 1.0;
-        let left_inset = if sidebar_visible { 0.0 } else { INSET_MARGIN };
-        let right_inset = if show_split && layout != right_panel::Layout::Closed {
-            4.0
-        } else {
-            INSET_MARGIN
-        };
-        let paper_width = (conversation_width - left_inset - right_inset).max(0.0);
-        let details_width = details::width(paper_width);
+        let details_width = details::width(conversation_width);
         let typography = preferences.typography;
         let lane_font_size = if thread.is_some() || self.agents.active() {
             typography.input_size().max(typography.chat_size())
@@ -1754,7 +1699,7 @@ impl Workbench {
             typography.input_size()
         };
         let min_chat = (lane_font_size * 36.0).max(440.0);
-        let details_fit = paper_width
+        let details_fit = conversation_width
             >= details_width
                 + DETAILS_RIGHT_INSET
                 + DETAILS_GAP
@@ -1775,17 +1720,10 @@ impl Workbench {
         {
             (
                 self.right_header(maximized, surfaces, cs),
-                inset_paper(
-                    self.with_bottom_terminal(
-                        self.right_surface(state, surfaces, preferences, cs),
-                        appearance,
-                        cs,
-                    ),
+                self.with_bottom_terminal(
+                    self.right_surface(state, surfaces, preferences, cs),
+                    appearance,
                     cs,
-                    Padding::ZERO
-                        .left(INSET_MARGIN)
-                        .right(INSET_MARGIN)
-                        .bottom(INSET_MARGIN),
                 ),
             )
         } else {
@@ -1802,7 +1740,7 @@ impl Workbench {
                 header_window_controls,
                 cs,
                 maximized,
-                paper_width,
+                conversation_width,
             );
             let body = if project.is_some() {
                 self.conversation(
@@ -1813,20 +1751,12 @@ impl Workbench {
                     thread,
                     details_open,
                     details_progress,
-                    Viewport::new(paper_width, viewport.height),
+                    Viewport::new(conversation_width, viewport.height),
                 )
             } else {
                 self.empty(state, cs)
             };
-            let paper = inset_paper(
-                body,
-                cs,
-                Padding::ZERO
-                    .left(left_inset)
-                    .right(right_inset)
-                    .bottom(INSET_MARGIN),
-            );
-            let left = row![sidebar, paper].width(Fill).height(Fill);
+            let left = row![sidebar, body].width(Fill).height(Fill);
             if show_split {
                 let header = if layout == right_panel::Layout::Closed {
                     header
@@ -1855,14 +1785,7 @@ impl Workbench {
                 } else {
                     (lower, upper)
                 };
-                let right = inset_paper(
-                    self.right_surface(state, surfaces, preferences, cs),
-                    cs,
-                    Padding::ZERO
-                        .left(4.0)
-                        .right(INSET_MARGIN)
-                        .bottom(INSET_MARGIN),
-                );
+                let right = self.right_surface(state, surfaces, preferences, cs);
                 let right = if layout == right_panel::Layout::Closed {
                     motion::inert(false, right).into()
                 } else {
@@ -1884,19 +1807,10 @@ impl Workbench {
                 (header, left.into())
             }
         };
-        let content = style::surface(
-            column![
-                header,
-                column![].push(self.search.find_bar(&self.search_motion, thread, cs)),
-                body
-            ]
+        let content = container(column![header, body].width(Fill).height(Fill))
             .width(Fill)
-            .height(Fill),
-            cs.chrome(),
-            0.0,
-        )
-        .width(Fill)
-        .height(Fill);
+            .height(Fill)
+            .style(move |_| container::Style::default().background(cs.background));
         let mut layers = Stack::new().push(content);
         if !maximized {
             layers = layers.push(titlebar::resize_border().map(Message::Titlebar));
@@ -1943,7 +1857,7 @@ impl Workbench {
     #[allow(clippy::too_many_arguments)]
     fn header<'a>(
         &'a self,
-        (sidebar_view, brand_width, _sidebar_width): (&sidebar::View<'_>, f32, f32),
+        (sidebar_view, brand_width, sidebar_width): (&sidebar::View<'_>, f32, f32),
         thread: Option<&'a Thread>,
         show_details: Option<bool>,
         window_controls: bool,
@@ -1959,7 +1873,10 @@ impl Workbench {
                 cs,
             )
             .map(Message::Sidebar);
-        let brand = titlebar::drag_region(titlebar::brand(brand, brand_width), Message::Titlebar);
+        let brand = titlebar::drag_region(
+            titlebar::brand(brand, brand_width, sidebar_width, cs),
+            Message::Titlebar,
+        );
 
         let project = self.project.as_ref();
         let folder = self
@@ -1975,13 +1892,11 @@ impl Workbench {
             let label = row![
                 style::project_icon(name),
                 container(
-                    style::ui_text(sidebar::short(name, if compact { 9 } else { 30 }))
-                        .size(style::scaled(TypeScale::UI))
-                        .font(style::ui_font_medium())
-                        .color(if thread.is_some() { cs.muted } else { cs.text })
+                    style::ui_text(sidebar::short(name, if compact { 7 } else { 30 }))
+                        .size(style::text_size())
                         .wrapping(text::Wrapping::None)
                 )
-                .max_width(if compact { 72.0 } else { 250.0 })
+                .max_width(if compact { 54.0 } else { 250.0 })
                 .clip(true),
             ]
             .spacing(6)
@@ -1989,7 +1904,7 @@ impl Workbench {
             trail = trail.item(
                 style::control_with(label, ButtonStyle::Quiet)
                     .size(Size::Xs)
-                    .padding_x(5.0)
+                    .padding_x(4.0)
                     .on_press_maybe(project.map(|_| Message::Sidebar(sidebar::Message::NewThread))),
             );
         }
@@ -2044,9 +1959,9 @@ impl Workbench {
             trail = self.agents.breadcrumbs(trail, compact, cs);
         }
         let trail = titlebar::drag_region(
-            container(container(trail).align_y(Center).height(30).clip(true))
+            container(container(trail).height(28).clip(true))
                 .align_y(Center)
-                .padding([0, 8])
+                .padding([0, 16])
                 .width(Fill)
                 .height(Fill),
             Message::Titlebar,
@@ -2060,7 +1975,7 @@ impl Workbench {
                 (wt.show_thread_details, ButtonStyle::Quiet)
             };
             panels = panels.push(titlebar::panel_button(
-                lucide::PANEL_RIGHT,
+                lucide::SQUARE_MENU,
                 label,
                 variant,
                 Some(Message::Details(details::Message::Toggle)),
@@ -2071,24 +1986,24 @@ impl Workbench {
                 .push(self.terminal_toggle())
                 .push(self.right_panel_toggle());
         }
-        style::surface(
-            row![
-                brand,
-                trail,
-                panels.padding([0, 10]),
-                window_controls.then(|| titlebar::divider(cs)),
-                window_controls
-                    .then(|| titlebar::window_buttons(maximized, cs).map(Message::Titlebar)),
-            ]
-            .align_y(Center)
-            .height(Fill)
-            .width(Fill),
-            cs.chrome(),
-            0.0,
-        )
-        .height(titlebar::HEIGHT)
+        let main_bar = row![
+            trail,
+            panels.padding([0, 8]),
+            window_controls.then(|| titlebar::divider(cs)),
+            window_controls.then(|| titlebar::window_buttons(maximized, cs).map(Message::Titlebar)),
+        ]
+        .align_y(Center)
         .width(Fill)
-        .into()
+        .height(Fill);
+        let main = container(column![main_bar, separator()].width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style::default().background(cs.background));
+        row![brand, main]
+            .align_y(Center)
+            .height(titlebar::HEIGHT)
+            .width(Fill)
+            .into()
     }
 
     fn terminal_available(&self) -> bool {
@@ -2127,7 +2042,7 @@ impl Workbench {
             (wt.show_bottom_terminal, ButtonStyle::Quiet)
         };
         titlebar::panel_button(
-            lucide::SQUARE_TERMINAL,
+            lucide::PANEL_BOTTOM,
             label,
             style,
             self.terminal_available()
@@ -2143,7 +2058,7 @@ impl Workbench {
             (wt.hide_right_panel, ButtonStyle::Selected)
         };
         container(titlebar::panel_button(
-            lucide::COLUMNS_2,
+            lucide::PANEL_RIGHT,
             label,
             style,
             Some(Message::RightPanel(right_panel::Message::Toggle)),
@@ -2180,24 +2095,21 @@ impl Workbench {
         .padding([0, 8]);
         let filler =
             titlebar::drag_region(Space::new().width(Fill).height(Fill), Message::Titlebar);
-        style::surface(
-            row![
-                container(right_panel::add_button(available).map(Message::RightPanel))
-                    .padding([0, 6]),
-                filler,
-                panels,
-                titlebar::divider(cs),
-                titlebar::window_buttons(maximized, cs).map(Message::Titlebar),
-            ]
-            .align_y(Center)
-            .height(Fill)
-            .width(Fill),
-            cs.chrome(),
-            0.0,
-        )
-        .height(titlebar::HEIGHT)
-        .width(Fill)
-        .into()
+        let bar = row![
+            container(right_panel::add_button(available).map(Message::RightPanel)).padding([0, 4]),
+            filler,
+            panels,
+            titlebar::divider(cs),
+            titlebar::window_buttons(maximized, cs).map(Message::Titlebar),
+        ]
+        .align_y(Center)
+        .height(Fill)
+        .width(Fill);
+        container(column![bar, separator()].width(Fill).height(Fill))
+            .height(titlebar::HEIGHT)
+            .width(Fill)
+            .style(move |_| container::Style::default().background(cs.background))
+            .into()
     }
 
     fn right_surface<'a>(
@@ -2300,7 +2212,6 @@ impl Workbench {
         let conv_left = leading + (conv_lane_width - conv_chat_width) / 2.0;
 
         let composer_width = motion::lerp(draft_chat_width, conv_chat_width, dock_progress);
-        let draft_factor = 1.0 - dock_progress;
         let message_column = transcript::MessageColumn {
             left: conv_left,
             width: conv_chat_width,
@@ -2367,7 +2278,6 @@ impl Workbench {
                     self.project.as_ref().map(|project| project.id.as_str()),
                 ),
                 Viewport::new(composer_width, viewport.height),
-                draft_factor,
                 cs,
             )
             .map(Message::Composer);
@@ -2424,57 +2334,24 @@ impl Workbench {
                 )
                 .map(Message::Sidebar);
 
-                let path_text = project.root.to_string_lossy();
-                let mut meta = row![
-                    lucide::FOLDER.sized(13).color(hero_cs.muted),
-                    text(sidebar::short(&path_text, 40))
-                        .size(TypeScale::CAPTION)
-                        .font(shadcn_iced::font::mono())
-                        .color(hero_cs.muted),
-                ]
-                .spacing(6)
-                .align_y(Center);
-                if let Some(branch) = self.details.branch() {
-                    meta = meta
-                        .push(text("·").size(TypeScale::CAPTION).color(hero_cs.faint))
-                        .push(lucide::GIT_BRANCH.sized(13).color(hero_cs.muted))
-                        .push(
-                            text(sidebar::short(branch, 22))
-                                .size(TypeScale::CAPTION)
-                                .font(shadcn_iced::font::mono())
-                                .color(hero_cs.muted),
-                        );
-                }
-                if state.remote.is_some() {
-                    meta = meta
-                        .push(text("·").size(TypeScale::CAPTION).color(hero_cs.faint))
-                        .push(
-                            text(wt.remote_workspace_ready)
-                                .size(TypeScale::CAPTION)
-                                .font(style::ui_font())
-                                .color(hero_cs.muted),
-                        );
-                }
+                let hero_view = container(heading)
+                    .center_x(Fill)
+                    .padding(Padding::ZERO.bottom(draft_measure * 0.45))
+                    .into();
 
-                let hero_view = column![
-                    container(heading),
-                    container(meta).padding(Padding::ZERO.top(8.0).bottom(22.0)),
-                ]
-                .align_x(Center)
-                .width(Fill)
-                .into();
-
-                let show_starters = draft_chat_width >= 440.0 && viewport.height >= 500.0;
-                let starters_view = if show_starters {
-                    let starters_cs = cs.with_alpha(starters_alpha);
-                    container(draft_starters(&project.title, starters_cs))
-                        .padding(Padding::ZERO.top(14.0))
-                        .width(Fill)
-                        .into()
-                } else {
-                    Space::new().into()
-                };
-                (hero_view, starters_view)
+                let starters_cs = cs.with_alpha(starters_alpha);
+                let context = self.execution_context(
+                    draft_chat_width,
+                    state,
+                    None,
+                    &settings.favorite_models,
+                    starters_cs,
+                );
+                let below = container(context)
+                    .padding(Padding::ZERO.top(6.0))
+                    .width(Fill)
+                    .into();
+                (hero_view, below)
             } else {
                 (Space::new().into(), Space::new().into())
             };
@@ -2527,7 +2404,11 @@ impl Workbench {
                         .map(map_transcript),
                 );
             }
-            container(timeline).width(Fill).height(Fill).into()
+            container(timeline)
+                .padding(Padding::ZERO.right(titlebar::RESIZE_BORDER))
+                .width(Fill)
+                .height(Fill)
+                .into()
         } else {
             Space::new().into()
         };
@@ -2585,7 +2466,67 @@ impl Workbench {
                 .align_right(Fill),
             );
         }
+        if let Some(find) = self.search.find_bar(thread, cs) {
+            let right_inset = trailing.max(CONTENT_GUTTER + titlebar::RESIZE_BORDER);
+            conversation = conversation.push(
+                container(find)
+                    .padding(Padding::ZERO.top(10.0).right(right_inset))
+                    .align_right(Fill),
+            );
+        }
         self.with_bottom_terminal(conversation.into(), appearance, cs)
+    }
+
+    fn execution_context(
+        &self,
+        width: f32,
+        backend: &Backend,
+        thread: Option<&Thread>,
+        favorites: &[ice::orchestration::ModelSelection],
+        cs: Colors,
+    ) -> Element<'_, Message> {
+        let wt = i18n::workbench();
+        let mut context = row![
+            lucide::MONITOR.sized(13).color(cs.muted),
+            style::ui_text(if backend.remote.is_some() {
+                wt.remote_checkout
+            } else if width >= 420.0 {
+                wt.current_checkout
+            } else {
+                wt.local
+            })
+            .size(style::scaled(11.0))
+            .color(cs.muted),
+        ]
+        .spacing(6)
+        .align_y(Center);
+        if let Some(branch) = self.details.branch() {
+            context = context
+                .push(lucide::GIT_BRANCH.sized(13).color(cs.muted))
+                .push(
+                    style::ui_text(sidebar::short(branch, 18))
+                        .size(style::scaled(11.0))
+                        .color(cs.muted),
+                );
+        }
+        context
+            .push(Space::new().width(Fill))
+            .push(
+                self.composer
+                    .workspace_access(
+                        backend.providers.as_ref(),
+                        thread,
+                        favorites,
+                        composer::Defaults::new(
+                            &backend.workspace,
+                            self.project.as_ref().map(|project| project.id.as_str()),
+                        ),
+                        cs,
+                    )
+                    .map(Message::Composer),
+            )
+            .padding([0, 5])
+            .into()
     }
 
     fn with_bottom_terminal<'a>(
@@ -2648,83 +2589,6 @@ impl Workbench {
         }
         container(info).center(Fill).into()
     }
-}
-
-fn inset_paper<'a, M: 'a>(
-    content: impl Into<Element<'a, M>>,
-    cs: Colors,
-    padding: Padding,
-) -> Element<'a, M> {
-    container(
-        style::bordered_surface(content, cs.canvas(), cs.border_subtle, Radius::LG)
-            .width(Fill)
-            .height(Fill)
-            .clip(true),
-    )
-    .padding(padding)
-    .width(Fill)
-    .height(Fill)
-    .into()
-}
-
-fn draft_starters(project_title: &str, cs: Colors) -> Element<'static, Message> {
-    let prompts = i18n::current().draft_starter_prompts(project_title);
-    let specs: [(Icon, iced::Color); 3] = [
-        (lucide::COMPASS, cs.accent),
-        (lucide::SEARCH, cs.warning),
-        (lucide::PLUS, cs.success),
-    ];
-    let mut cards = row![].spacing(8).width(Fill);
-    for ((title, desc, prompt), (icon, tone)) in prompts.into_iter().zip(specs) {
-        let body = column![
-            row![
-                icon.sized(14).color(tone),
-                text(title)
-                    .size(TypeScale::UI)
-                    .font(style::ui_font_medium())
-                    .color(cs.text)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(6)
-            .align_y(Center),
-            container(
-                text(desc)
-                    .size(TypeScale::CAPTION)
-                    .font(style::ui_font())
-                    .color(cs.muted)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(Fill)
-            .clip(true),
-        ]
-        .spacing(4)
-        .width(Fill);
-        let card = Pressable::new(body)
-            .width(Fill)
-            .padding([10, 12])
-            .focusable(true)
-            .on_press(Message::Composer(composer::Message::ApplyStarter(prompt)))
-            .style(move |_, status| {
-                let (background, stroke, shadow) = match status {
-                    button::Status::Hovered => (
-                        cs.surface,
-                        cs.border,
-                        style::shadow(ShadowLevel::Subtle, cs.dark),
-                    ),
-                    button::Status::Pressed => (cs.hover, cs.border_strong, Default::default()),
-                    _ => (cs.surface_subtle, cs.border_subtle, Default::default()),
-                };
-                button::Style {
-                    background: Some(background.into()),
-                    text_color: cs.text,
-                    border: border::rounded(10.0).width(1.0).color(stroke),
-                    shadow,
-                    snap: true,
-                }
-            });
-        cards = cards.push(card);
-    }
-    cards.into()
 }
 
 fn conversation_directory<'a>(

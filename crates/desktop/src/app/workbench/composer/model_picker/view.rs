@@ -2,7 +2,7 @@ use ice::orchestration::{ModelSpeed, ProviderModel, TurnOptions};
 use ice::provider::ProviderDriver;
 use ice_ui::{input::input, tooltip::tooltip};
 use iced::{
-    Center, Color, Element, Fill, Size as Viewport, Theme, border,
+    Center, Color, Element, Fill, Shadow, Size as Viewport, Theme, Vector, border,
     widget::{Column, Space, column, container, row, text},
 };
 use shadcn_iced::{
@@ -18,7 +18,7 @@ use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Sele
 use crate::app::{
     brand::provider_icon,
     i18n, scrolling,
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
     windows::Shortcut,
 };
 
@@ -67,59 +67,43 @@ impl ModelPicker {
             .as_ref()
             .and_then(|(_, _, options)| options.reasoning_effort.as_deref())
             .map(|effort| locale.effort_label(effort));
-        let label_size = (input_size * 0.9).clamp(11.5, 15.0);
-        let show_effort = width >= 380.0 && effort.is_some();
-        let model_width = (width - if show_effort { 220.0 } else { 155.0 }).clamp(80.0, 230.0);
-        let icon_color = if selected.is_some() {
-            cs.accent
-        } else {
-            cs.muted
-        };
-        let trigger = style::bordered_surface(
-            style::control_with(
-                row![provider_icon(
-                    selected.as_ref().map(|(_, model, _)| model.catalog.driver),
-                    icon_color,
-                    14
-                )]
-                .push((width >= 300.0).then(|| {
-                    clipped_label(
-                        short_label.as_deref().unwrap_or(label),
-                        label_size,
-                        model_width,
-                        style::font_ui(locale),
-                    )
-                }))
-                .push(effort.as_ref().filter(|_| show_effort).map(|label| {
-                    row![
-                        style::hairline_v(cs.border, 11.0),
-                        text(label.clone())
-                            .size((label_size - 0.5).max(11.0))
-                            .font(style::font_ui(locale))
-                            .color(cs.muted),
-                    ]
-                    .spacing(5)
-                    .align_y(Center)
-                }))
-                .push(
-                    selected
-                        .as_ref()
-                        .filter(|(_, _, opts)| opts.speed == Some(ModelSpeed::Fast))
-                        .map(|_| lucide::ZAP.sized(label_size).color(cs.accent)),
+        let label_size = (input_size * 0.92).clamp(9.0, 16.0);
+        let show_effort = width >= 370.0 && effort.is_some();
+        let model_width = (width - if show_effort { 250.0 } else { 180.0 }).min(166.0);
+        let trigger = style::control_with(
+            row![provider_icon(
+                selected.as_ref().map(|(_, model, _)| model.catalog.driver),
+                cs.muted,
+                16
+            )]
+            .push((width >= 300.0).then(|| {
+                clipped_label(
+                    short_label.as_deref().unwrap_or(label),
+                    label_size,
+                    model_width,
+                    style::font_ui(locale),
                 )
-                .push(lucide::CHEVRON_DOWN.sized(11).color(cs.faint))
-                .align_y(Center)
-                .spacing(6),
-                ButtonStyle::Plain,
+            }))
+            .push(
+                effort
+                    .as_ref()
+                    .filter(|_| show_effort)
+                    .map(|label| text(label.clone()).size(label_size).color(cs.muted)),
             )
-            .size(Size::Sm)
-            .padding_x(9.0)
-            .disabled(selected.is_none())
-            .on_press_maybe(selected.is_some().then_some(Message::Toggle)),
-            cs.surface_subtle,
-            cs.border_subtle,
-            Radius::MD,
-        );
+            .push(
+                selected
+                    .as_ref()
+                    .filter(|(_, _, opts)| opts.speed == Some(ModelSpeed::Fast))
+                    .map(|_| lucide::ZAP.sized(label_size).color(cs.muted)),
+            )
+            .align_y(Center)
+            .spacing(5),
+            ButtonStyle::Plain,
+        )
+        .size(Size::Sm)
+        .padding_x(4.0)
+        .disabled(selected.is_none())
+        .on_press_maybe(selected.is_some().then_some(Message::Toggle));
 
         let trigger = container(trigger).id("composer-model");
         let Some((context, model, options)) = selected else {
@@ -494,12 +478,15 @@ fn clipped_label<Message>(
 
 pub(super) fn popover_style(theme: &Theme) -> container::Style {
     let palette = tokens(theme).palette;
-    let dark = theme.extended_palette().is_dark;
     container::Style {
-        background: Some(palette.popover.into()),
-        text_color: Some(palette.popover_foreground),
-        border: border::rounded(Radius::LG).width(1.0).color(palette.border),
-        shadow: style::shadow(ShadowLevel::Floating, dark),
+        background: Some(palette.card.into()),
+        text_color: Some(palette.card_foreground),
+        border: border::rounded(9.0).width(1.0).color(palette.border),
+        shadow: Shadow {
+            color: Color::BLACK.scale_alpha(0.26),
+            offset: Vector::new(0.0, 7.0),
+            blur_radius: 22.0,
+        },
         ..Default::default()
     }
 }

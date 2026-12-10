@@ -23,7 +23,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{DraftRow, Message, View, short};
 use crate::app::{
     brand, i18n, motion,
-    style::{self, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, Colors, Radius, TypeScale},
 };
 
 type Shaped = <Renderer as TextRenderer>::Paragraph;
@@ -147,19 +147,14 @@ fn ellipsized_label(value: &str, size: f32, font: Font, color: Color) -> Element
     })
 }
 
-fn thread_title(value: &str, selected: bool, color: Color) -> Element<'static, Message> {
+fn thread_title(value: &str, color: Color) -> Element<'static, Message> {
     let clean = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    let weight = if selected {
-        style::ui_font_medium()
-    } else {
-        style::ui_font()
-    };
     tooltip(
         Element::new(EllipsizedText {
             value: clean.clone(),
             color,
             size: style::scaled(TypeScale::UI),
-            font: weight,
+            font: style::ui_font(),
             width: Fill,
         }),
         clean,
@@ -201,7 +196,7 @@ pub(super) fn view<'a>(
         None => locale.relative_elapsed((now - thread.activity_at(now)).whole_seconds(), false),
     };
 
-    // Line 1: pixel-exact ellipsized title + status indicator
+    // Line 1: project badge + pixel-exact ellipsized title + status indicator
     let trailing: Element<'static, Message> = match shortcut {
         Some(label) => shortcut_badge(label),
         None => {
@@ -213,18 +208,22 @@ pub(super) fn view<'a>(
                 None
             };
             let stamp = style::ui_text(hint)
-                .size(style::scaled(TypeScale::MICRO))
+                .size(style::scaled(11.0))
                 .wrapping(text::Wrapping::None)
-                .color(if is_busy { cs.accent } else { cs.faint });
+                .color(if is_busy { cs.accent } else { cs.muted });
             row![dot, stamp].align_y(Center).spacing(5).into()
         }
     };
-    let primary_line = row![thread_title(&thread.title, selected, cs.text), trailing]
-        .align_y(Center)
-        .spacing(6)
-        .width(Fill);
+    let primary_line = row![
+        style::project_icon_subtle(&project.title, selected || working.is_some()),
+        thread_title(&thread.title, cs.text),
+        trailing,
+    ]
+    .align_y(Center)
+    .spacing(6)
+    .width(Fill);
 
-    // Line 2: compact rounded project badge + directory name + optional remote env pill + provider icon
+    // Line 2: aligned under title — directory name + optional remote env pill + provider icon
     let directory = project
         .root
         .file_name()
@@ -255,31 +254,29 @@ pub(super) fn view<'a>(
     });
     let provider = active.map_or(&thread.model, |run| &run.model);
     let secondary_line = row![
-        style::project_icon_sized(&project.title, 16.0),
-        ellipsized_label(
-            directory,
-            style::scaled(TypeScale::CAPTION),
-            style::ui_font(),
-            cs.muted
-        ),
+        ellipsized_label(directory, style::scaled(11.0), style::ui_font(), cs.muted),
         env_pill,
         provider_icon(&provider.instance_id, cs),
     ]
     .align_y(Center)
     .spacing(6)
+    .padding(Padding::ZERO.left(24.0))
     .width(Fill);
 
     let body = column![
         primary_line,
+        entry.hit.as_ref().map(|h| {
+            container(ellipsized_label(
+                &h.snippet,
+                style::scaled(11.0),
+                style::ui_font(),
+                cs.muted,
+            ))
+            .padding(Padding::ZERO.left(24.0))
+        }),
         secondary_line,
-        entry.hit.as_ref().map(|h| ellipsized_label(
-            &h.snippet,
-            style::scaled(TypeScale::CAPTION),
-            style::ui_font(),
-            cs.muted
-        )),
     ]
-    .spacing(4)
+    .spacing(3)
     .width(Fill);
 
     container(pressable(body, selected, menu_open, cs, entry.target()))
@@ -296,36 +293,32 @@ pub(super) fn draft<'a>(
     cs: Colors,
 ) -> Element<'a, Message> {
     let wt = i18n::workbench();
-    let trailing: Element<'static, Message> = match shortcut {
-        Some(label) => shortcut_badge(label),
-        None => style::ui_text(wt.unsent_draft)
-            .size(style::scaled(TypeScale::MICRO))
-            .color(cs.faint)
-            .wrapping(text::Wrapping::None)
-            .into(),
-    };
     let primary_line = row![
-        lucide::SQUARE_PEN.sized(12).color(cs.accent),
-        thread_title(&draft.preview, draft.active, cs.text),
-        trailing,
+        lucide::SQUARE_PEN.sized(13).color(cs.muted),
+        thread_title(&draft.preview, cs.text),
+        shortcut.map(shortcut_badge),
     ]
     .align_y(Center)
     .spacing(6)
     .width(Fill);
     let secondary_line = row![
-        style::project_icon_sized(&project.title, 16.0),
         ellipsized_label(
             &project.title,
-            style::scaled(TypeScale::CAPTION),
+            style::scaled(11.0),
             style::ui_font(),
             cs.muted
         ),
+        style::ui_text(wt.unsent_draft)
+            .size(style::scaled(11.0))
+            .color(cs.muted)
+            .wrapping(text::Wrapping::None),
     ]
     .align_y(Center)
     .spacing(6)
+    .padding(Padding::ZERO.left(19.0))
     .width(Fill);
     pressable(
-        column![primary_line, secondary_line].spacing(4).width(Fill),
+        column![primary_line, secondary_line].spacing(3).width(Fill),
         draft.active,
         menu_open,
         cs,
@@ -336,7 +329,7 @@ pub(super) fn draft<'a>(
 fn shortcut_badge(label: String) -> Element<'static, Message> {
     container(
         style::ui_text(label)
-            .size(style::scaled(TypeScale::MICRO))
+            .size(style::scaled(11.0))
             .wrapping(text::Wrapping::None),
     )
     .center_y(style::scaled(16.0))
@@ -352,26 +345,9 @@ fn pressable<'a>(
     cs: Colors,
     message: Message,
 ) -> Element<'a, Message> {
-    let indicator = selected.then(|| {
-        style::surface(Space::new(), cs.accent, Radius::PILL)
-            .width(2.5)
-            .height(26)
-    });
-    // 16px single-edge grid: list outer padding is 8px, so content inset inside each row is 8px.
-    // Selected: left 2.0 + bar 2.5 + gap 3.5 = 8.0px. Unselected: left 8.0px.
-    let inner = row![indicator, container(content).width(Fill)]
-        .align_y(Center)
-        .spacing(if selected { 3.5 } else { 0.0 })
-        .width(Fill);
-
-    Pressable::new(inner)
+    Pressable::new(content)
         .width(Fill)
-        .padding(Padding {
-            top: 7.0,
-            right: 8.0,
-            bottom: 7.0,
-            left: if selected { 2.0 } else { 8.0 },
-        })
+        .padding([6, 8])
         .focusable(true)
         .style(move |_theme, status| {
             let mut base = button::Style {
@@ -380,26 +356,18 @@ fn pressable<'a>(
                 ..Default::default()
             };
             if selected {
-                if cs.dark {
-                    base.background = Some(cs.selected.into());
-                    base.border = border::rounded(Radius::MD)
-                        .width(1)
-                        .color(cs.accent.scale_alpha(0.24));
-                } else {
-                    base.background = Some(cs.surface.into());
-                    base.border = border::rounded(Radius::MD).width(1).color(cs.border_subtle);
-                    base.shadow = style::shadow(ShadowLevel::Subtle, false);
-                }
+                base.background = Some(cs.selected.into());
             } else if matches!(status, Status::Hovered) {
                 base.background = Some(cs.hover.into());
             } else if matches!(status, Status::Pressed) {
                 base.background = Some(cs.selected.into());
             }
             if menu_open || status == Status::Pressed {
+                base.background = Some(cs.selected.into());
                 let opacity = if status == Status::Pressed {
-                    0.65
+                    0.75
                 } else {
-                    0.45
+                    0.48
                 };
                 base.border = border::rounded(Radius::MD)
                     .width(1)
@@ -428,5 +396,5 @@ fn provider_icon(instance_id: &str, cs: Colors) -> Element<'static, Message> {
         "antigravity" => Some(ProviderDriver::Antigravity),
         _ => None,
     };
-    brand::provider_icon(driver, cs.faint, 13)
+    brand::provider_icon(driver, cs.muted, 13)
 }

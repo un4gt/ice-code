@@ -11,7 +11,7 @@ use ice_code_server::{
 };
 use ice_ui::{breadcrumb, menu};
 use iced::{
-    Center, Color, Element, Fill, Padding, Size, Task, border,
+    Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector, border,
     widget::{Space, column, container, row, text},
 };
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use time::OffsetDateTime;
 use super::{
     backend, i18n,
     motion::{self, Presence, SpringParams},
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
+    style::{self, ButtonStyle, Colors},
     windows::Shortcut,
     workbench,
 };
@@ -667,11 +667,22 @@ impl Usage {
         .max_width(1280)
         .max_height(960)
         .clip(true)
-        .style(move |_| container::Style {
+        .style(move |theme| container::Style {
             background: Some(cs.background.into()),
             text_color: Some(cs.text),
-            border: border::rounded(Radius::XL).color(cs.border).width(1),
-            shadow: style::shadow_alpha(ShadowLevel::Modal, cs.dark, cs.opacity),
+            border: border::rounded(16)
+                .color(
+                    shadcn_iced::theme::tokens(theme)
+                        .palette
+                        .border
+                        .scale_alpha(cs.opacity),
+                )
+                .width(1),
+            shadow: Shadow {
+                color: Color::BLACK.scale_alpha(0.24 * cs.opacity),
+                offset: Vector::new(0.0, 10.0),
+                blur_radius: 26.0,
+            },
             ..Default::default()
         });
         let model_mounted = self.model_presence.is_mounted() && model.is_some();

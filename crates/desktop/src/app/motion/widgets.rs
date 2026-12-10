@@ -1157,7 +1157,6 @@ pub(in crate::app) fn tab_indicator<'a, Message>(
         radius: 1.0,
         inset: 4.0,
         pill: false,
-        pill_border: None,
         width: Length::Shrink,
     }
 }
@@ -1172,7 +1171,6 @@ pub(in crate::app) struct TabIndicator<'a, Message> {
     radius: f32,
     inset: f32,
     pill: bool,
-    pill_border: Option<(Color, f32)>,
     width: Length,
 }
 
@@ -1195,11 +1193,6 @@ impl<Message> TabIndicator<'_, Message> {
     /// Renders a rounded sliding pill behind the active tab instead of a bottom bar.
     pub(in crate::app) fn pill(mut self, pill: bool) -> Self {
         self.pill = pill;
-        self
-    }
-
-    pub(in crate::app) fn pill_border(mut self, color: Color, width: f32) -> Self {
-        self.pill_border = Some((color, width.max(0.0)));
         self
     }
 }
@@ -1479,14 +1472,10 @@ impl<Message> Widget<Message, Theme, Renderer> for TabIndicator<'_, Message> {
         if self.pill
             && let Some(rect) = indicator_rect
         {
-            let mut quad_border = border::rounded(self.radius);
-            if let Some((color, width)) = self.pill_border {
-                quad_border = quad_border.color(color).width(width);
-            }
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: rect,
-                    border: quad_border,
+                    border: border::rounded(self.radius),
                     ..renderer::Quad::default()
                 },
                 self.indicator_color,
@@ -1639,7 +1628,6 @@ pub(in crate::app) struct DraftDockStage<'a, Message> {
 
 #[derive(Default)]
 struct DraftDockStageState {
-    composer_offset: Vector,
     starters_offset_y: f32,
 }
 
@@ -1817,17 +1805,6 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
             dock_composer_y
         };
 
-        let (rest_x, rest_y) = if self.config.is_draft {
-            (draft_x, draft_composer_y)
-        } else {
-            (self.config.dock_left, dock_composer_y)
-        };
-        let raw_offset = Vector::new(visual_x - rest_x, visual_y - rest_y);
-        let composer_offset = if raw_offset.x.abs() < 0.05 && raw_offset.y.abs() < 0.05 {
-            Vector::ZERO
-        } else {
-            raw_offset
-        };
         // Keep starter cards strictly below the moving composer's bottom edge (preserving
         // at least the full natural 14px gap) so they never get crushed or peek awkwardly
         // beneath the composer at any t in [0.0, 1.0].
@@ -1838,13 +1815,12 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
         };
         let starters_offset_y = composer_drop + self.config.starters_offset_y;
         let state = tree.state.downcast_mut::<DraftDockStageState>();
-        state.composer_offset = composer_offset;
         state.starters_offset_y = starters_offset_y;
 
         layout::Node::with_children(
             stage_size,
             vec![
-                composer_node.move_to(Point::new(rest_x, rest_y)),
+                composer_node.move_to(Point::new(visual_x, visual_y)),
                 timeline_node.move_to(Point::ORIGIN),
                 hero_node.move_to(Point::new(draft_x, hero_y)),
                 starters_node.move_to(Point::new(draft_x, starters_y)),
@@ -1935,7 +1911,6 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<DraftDockStageState>();
-        let composer_offset = state.composer_offset;
         let starters_offset_y = state.starters_offset_y;
         let mut child_layouts = layout.children();
         let composer_layout = child_layouts.next();
@@ -1950,7 +1925,7 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
                 child_tree,
                 event,
                 child_layout,
-                shift_cursor(cursor, composer_offset),
+                cursor,
                 renderer,
                 clipboard,
                 shell,
@@ -2018,7 +1993,6 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<DraftDockStageState>();
-        let composer_offset = state.composer_offset;
         let starters_offset_y = state.starters_offset_y;
         let mut child_layouts = layout.children();
         let composer_layout = child_layouts.next();
@@ -2113,28 +2087,15 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
         if let (Some(child_tree), Some(child_layout)) =
             (tree.children.get(SLOT_COMPOSER), composer_layout)
         {
-            let draw_composer = |renderer: &mut Renderer| {
-                draw_with_appearance(
-                    &self.children[SLOT_COMPOSER],
-                    child_tree,
-                    renderer,
-                    theme,
-                    style,
-                    child_layout,
-                    shift_cursor(cursor, composer_offset),
-                    viewport,
-                    Appearance {
-                        opacity: 1.0,
-                        scale: 1.0,
-                        offset: composer_offset,
-                    },
-                );
-            };
-            if composer_offset != Vector::ZERO {
-                renderer.with_layer(*viewport, draw_composer);
-            } else {
-                draw_composer(renderer);
-            }
+            self.children[SLOT_COMPOSER].as_widget().draw(
+                child_tree,
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
         }
     }
 
@@ -2147,7 +2108,6 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<DraftDockStageState>();
-        let composer_offset = state.composer_offset;
         let starters_offset_y = state.starters_offset_y;
         let mut child_layouts = layout.children();
         let composer_layout = child_layouts.next();
@@ -2163,7 +2123,7 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
                 interaction.max(self.children[SLOT_COMPOSER].as_widget().mouse_interaction(
                     child_tree,
                     child_layout,
-                    shift_cursor(cursor, composer_offset),
+                    cursor,
                     viewport,
                     renderer,
                 ));
@@ -2221,7 +2181,6 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let state = tree.state.downcast_ref::<DraftDockStageState>();
-        let composer_offset = state.composer_offset;
         let starters_offset_y = state.starters_offset_y;
         let [composer, timeline, hero, starters] = &mut self.children;
         let mut child_trees = tree.children.iter_mut();
@@ -2281,7 +2240,7 @@ impl<Message> Widget<Message, Theme, Renderer> for DraftDockStage<'_, Message> {
                 child_layout,
                 renderer,
                 viewport,
-                translation + composer_offset,
+                translation,
             )
         {
             overlays.push(overlay);

@@ -11,12 +11,11 @@ use ice_ui::{
 };
 use iced::{
     Color, Element, Fill, Font, Padding, Shadow, Theme, Vector, border, color,
-    widget::{Container, Space, button as iced_button, container, text},
+    widget::{Container, Space, container, text},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     Icon, Mode, font,
-    primitive::Pressable,
     theme::{self, tokens},
 };
 
@@ -50,8 +49,6 @@ impl TypeScale {
     pub(super) const MICRO: f32 = 11.0;
     pub(super) const CAPTION: f32 = 12.0;
     pub(super) const UI: f32 = 13.0;
-    pub(super) const BODY: f32 = 14.0;
-    pub(super) const MONO: f32 = 13.0;
     pub(super) const SUBTITLE: f32 = 15.5;
 }
 
@@ -129,10 +126,6 @@ pub(super) enum ShadowLevel {
     Subtle,
     Floating,
     Modal,
-}
-
-pub(super) fn shadow(level: ShadowLevel, dark: bool) -> Shadow {
-    shadow_alpha(level, dark, 1.0)
 }
 
 pub(super) fn shadow_alpha(level: ShadowLevel, dark: bool, alpha: f32) -> Shadow {
@@ -237,16 +230,6 @@ pub(super) struct Colors {
 }
 
 impl Colors {
-    /// Layer 0 unified outer frame & sidebar background (`chrome` role).
-    pub(super) const fn chrome(self) -> Color {
-        self.sidebar
-    }
-
-    /// Layer 1 inset paper workspace canvas background (`canvas` role).
-    pub(super) const fn canvas(self) -> Color {
-        self.background
-    }
-
     /// Scales every explicit color token and the tracked opacity uniformly so
     /// containers/text styled via `Colors` fade in lockstep with `theme.faded`.
     pub(super) fn with_alpha(self, alpha: f32) -> Self {
@@ -384,95 +367,95 @@ impl Appearance {
             Self::Forest => Colors {
                 dark: true,
                 opacity: 1.0,
-                sidebar: color!(0x0e1713),
-                background: color!(0x13201a),
-                surface_subtle: color!(0x182720),
-                surface: color!(0x1b2d25),
-                surface_raised: color!(0x1b2d25),
-                surface_overlay: color!(0x22382e),
-                elevated: color!(0x22382e),
+                sidebar: color!(0x121c17),
+                background: color!(0x16221c),
+                surface_subtle: color!(0x1a2821),
+                surface: color!(0x1d2d25),
+                surface_raised: color!(0x1c2b23),
+                surface_overlay: color!(0x22342b),
+                elevated: color!(0x22342b),
                 hover: Color::from_rgba8(232, 248, 240, 0.06),
-                selected: Color::from_rgba8(94, 212, 178, 0.14),
-                line: Color::from_rgba8(220, 245, 232, 0.15),
+                selected: color!(0x274738),
+                line: color!(0x2d4539),
                 border_subtle: Color::from_rgba8(220, 245, 232, 0.085),
-                border: Color::from_rgba8(220, 245, 232, 0.15),
+                border: color!(0x2d4539),
                 border_strong: Color::from_rgba8(220, 245, 232, 0.24),
-                text: color!(0xebf4ef),
-                muted: color!(0x96b0a2),
+                text: color!(0xedf5f0),
+                muted: color!(0x9cb3a5),
                 faint: color!(0x6c8779),
-                accent: color!(0x5ed4b2),
-                accent_foreground: color!(0x0b1d16),
-                success: color!(0x68dda6),
+                accent: color!(0x7cd4ab),
+                accent_foreground: color!(0x101c16),
+                success: color!(0x7ad0a0),
                 warning: color!(0xecc268),
-                danger: color!(0xf28880),
-                danger_solid: color!(0xcf4646),
-                danger_foreground: Color::WHITE,
-                terminal_background: color!(0x13201a),
-                terminal_foreground: color!(0xebf4ef),
-                terminal_cursor: color!(0x5ed4b2),
-                terminal_selection: Color::from_rgba8(94, 212, 178, 0.24),
+                danger: color!(0xf29f95),
+                danger_solid: color!(0xf29f95),
+                danger_foreground: color!(0x101c16),
+                terminal_background: color!(0x16221c),
+                terminal_foreground: color!(0xedf5f0),
+                terminal_cursor: color!(0x7cd4ab),
+                terminal_selection: color!(0x274738),
             },
             Self::Graphite => Colors {
                 dark: true,
                 opacity: 1.0,
-                sidebar: color!(0x101216),
-                background: color!(0x16191f),
-                surface_subtle: color!(0x1c2028),
-                surface: color!(0x1f242d),
-                surface_raised: color!(0x1f242d),
-                surface_overlay: color!(0x262c37),
-                elevated: color!(0x262c37),
+                sidebar: color!(0x0c131a),
+                background: color!(0x111921),
+                surface_subtle: color!(0x151e28),
+                surface: color!(0x18232e),
+                surface_raised: color!(0x16212b),
+                surface_overlay: color!(0x1b2834),
+                elevated: color!(0x1b2834),
                 hover: Color::from_rgba8(255, 255, 255, 0.055),
-                selected: Color::from_rgba8(86, 194, 236, 0.14),
-                line: Color::from_rgba8(255, 255, 255, 0.13),
+                selected: color!(0x193445),
+                line: color!(0x223342),
                 border_subtle: Color::from_rgba8(255, 255, 255, 0.075),
-                border: Color::from_rgba8(255, 255, 255, 0.13),
+                border: color!(0x223342),
                 border_strong: Color::from_rgba8(255, 255, 255, 0.21),
-                text: color!(0xeef1f5),
-                muted: color!(0x98a2b3),
+                text: color!(0xeaf4fa),
+                muted: color!(0x849bad),
                 faint: color!(0x6f7a8c),
-                accent: color!(0x56c2ec),
-                accent_foreground: color!(0x0a1822),
-                success: color!(0x4fd198),
+                accent: color!(0x56d8ee),
+                accent_foreground: color!(0x081b24),
+                success: color!(0x4cd4a8),
                 warning: color!(0xf0b95b),
-                danger: color!(0xf27b74),
-                danger_solid: color!(0xd64545),
-                danger_foreground: Color::WHITE,
-                terminal_background: color!(0x16191f),
-                terminal_foreground: color!(0xeef1f5),
-                terminal_cursor: color!(0x56c2ec),
-                terminal_selection: Color::from_rgba8(86, 194, 236, 0.24),
+                danger: color!(0xf28482),
+                danger_solid: color!(0xf28482),
+                danger_foreground: color!(0x081b24),
+                terminal_background: color!(0x111921),
+                terminal_foreground: color!(0xeaf4fa),
+                terminal_cursor: color!(0x56d8ee),
+                terminal_selection: color!(0x1c3c4f),
             },
             Self::Light => Colors {
                 dark: false,
                 opacity: 1.0,
-                sidebar: color!(0xf2f3f5),
-                background: color!(0xffffff),
-                surface_subtle: color!(0xf5f6f8),
-                surface: color!(0xffffff),
+                sidebar: color!(0xedf4f8),
+                background: color!(0xf7fafc),
+                surface_subtle: color!(0xe5eff5),
+                surface: color!(0xe2edf3),
                 surface_raised: color!(0xffffff),
                 surface_overlay: color!(0xffffff),
                 elevated: color!(0xffffff),
-                hover: Color::from_rgba8(22, 24, 29, 0.045),
-                selected: Color::from_rgba8(11, 132, 184, 0.095),
-                line: Color::from_rgba8(22, 24, 29, 0.12),
-                border_subtle: Color::from_rgba8(22, 24, 29, 0.075),
-                border: Color::from_rgba8(22, 24, 29, 0.12),
-                border_strong: Color::from_rgba8(22, 24, 29, 0.19),
-                text: color!(0x16181d),
-                muted: color!(0x4b525e),
-                faint: color!(0x6e7685),
-                accent: color!(0x0978a8),
+                hover: Color::from_rgba8(15, 29, 40, 0.045),
+                selected: color!(0xd6ebf5),
+                line: color!(0xd6e3ec),
+                border_subtle: Color::from_rgba8(15, 29, 40, 0.08),
+                border: color!(0xd6e3ec),
+                border_strong: Color::from_rgba8(15, 29, 40, 0.20),
+                text: color!(0x0f1d28),
+                muted: color!(0x52687a),
+                faint: color!(0x6e8293),
+                accent: color!(0x0e7490),
                 accent_foreground: Color::WHITE,
-                success: color!(0x108a5e),
+                success: color!(0x0d7d6c),
                 warning: color!(0xc67a0d),
-                danger: color!(0xc82e3d),
-                danger_solid: color!(0xd93644),
+                danger: color!(0xc63637),
+                danger_solid: color!(0xc63637),
                 danger_foreground: Color::WHITE,
-                terminal_background: color!(0xffffff),
-                terminal_foreground: color!(0x16181d),
-                terminal_cursor: color!(0x0978a8),
-                terminal_selection: Color::from_rgba8(11, 132, 184, 0.18),
+                terminal_background: color!(0xf7fafc),
+                terminal_foreground: color!(0x0f1d28),
+                terminal_cursor: color!(0x0e7490),
+                terminal_selection: color!(0xcce7f3),
             },
         }
     }
@@ -646,15 +629,15 @@ impl Appearance {
             Self::Forest | Self::Graphite => Mode::Dark,
         };
         let dark = self != Self::Light;
-        let muted_surface = if cs.surface_subtle == cs.background {
+        let muted_surface = if cs.surface == cs.background {
             mix_color(cs.background, cs.text, if dark { 0.06 } else { 0.04 })
         } else {
-            cs.surface_subtle
+            cs.surface
         };
         let unique_name = unique_theme_name(name, self, cs);
         theme::zinc(mode)
             .name(unique_name)
-            .radius(Radius::MD)
+            .radius(9.0)
             .palette(|palette| {
                 palette.background = cs.background;
                 palette.foreground = cs.text;
@@ -668,21 +651,21 @@ impl Appearance {
                 palette.secondary_foreground = cs.text;
                 palette.muted = muted_surface;
                 palette.muted_foreground = cs.muted;
-                palette.accent = cs.hover;
+                palette.accent = cs.selected;
                 palette.accent_foreground = cs.text;
-                palette.destructive = cs.danger_solid;
-                palette.border = cs.border;
-                palette.input = cs.border;
+                palette.destructive = cs.danger;
+                palette.border = cs.line;
+                palette.input = cs.line;
                 palette.ring = cs.accent;
                 palette.sidebar = cs.sidebar;
                 palette.sidebar_foreground = cs.text;
                 palette.sidebar_primary = cs.accent;
                 palette.sidebar_primary_foreground = cs.accent_foreground;
-                palette.sidebar_accent = cs.hover;
+                palette.sidebar_accent = cs.selected;
                 palette.sidebar_accent_foreground = cs.text;
-                palette.sidebar_border = cs.border_subtle;
+                palette.sidebar_border = cs.line;
                 palette.sidebar_ring = cs.accent;
-                palette.chart = [cs.accent, cs.success, cs.warning, cs.text, cs.danger];
+                palette.chart = [cs.accent, cs.success, cs.muted, cs.text, cs.danger];
             })
             .build()
     }
@@ -1209,14 +1192,6 @@ pub(super) fn hairline_h<'a, M: 'a>(color: Color, inset_x: f32) -> Element<'a, M
     .into()
 }
 
-pub(super) fn hairline_v<'a, M: 'a>(color: Color, height: f32) -> Element<'a, M> {
-    container(Space::new())
-        .width(1)
-        .height(height)
-        .style(move |_| container::Style::default().background(color))
-        .into()
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum ButtonStyle {
     Quiet,
@@ -1279,73 +1254,15 @@ pub(super) fn icon_control<'a, M: Clone + 'a>(
         .on_press_maybe(on_press)
 }
 
-/// Soft V2 chrome/toolbar icon button (28×28, 7px radius).
-/// Selected state uses a light `accent@12%` tint + `1px accent@24%` hairline border
-/// and crisp `accent` foreground icon instead of a heavy opaque block.
-pub(super) fn soft_icon_button<'a, M: Clone + 'a>(
-    icon: Icon,
-    selected: bool,
-    on_press: Option<M>,
-) -> Element<'a, M> {
-    let disabled = on_press.is_none();
-    Pressable::new(container(icon.sized(15)).center(Fill))
-        .width(28)
-        .height(28)
-        .on_press_maybe(on_press)
-        .style(move |theme: &Theme, status| {
-            let palette = tokens(theme).palette;
-            let accent = palette.primary;
-            let radius = Radius::SM + 1.0;
-            if disabled {
-                return iced_button::Style {
-                    background: None,
-                    text_color: palette.muted_foreground.scale_alpha(0.42),
-                    border: border::rounded(radius),
-                    ..Default::default()
-                };
-            }
-            if selected {
-                let bg_alpha = match status {
-                    iced_button::Status::Hovered => 0.17,
-                    iced_button::Status::Pressed => 0.22,
-                    _ => 0.12,
-                };
-                return iced_button::Style {
-                    background: Some(accent.scale_alpha(bg_alpha).into()),
-                    text_color: accent,
-                    border: border::rounded(radius)
-                        .width(1)
-                        .color(accent.scale_alpha(0.26)),
-                    ..Default::default()
-                };
-            }
-            let (background, text_color) = match status {
-                iced_button::Status::Hovered => (Some(palette.accent), palette.foreground),
-                iced_button::Status::Pressed => (
-                    Some(
-                        palette
-                            .accent
-                            .scale_alpha((palette.accent.a * 1.6).min(0.2)),
-                    ),
-                    palette.foreground,
-                ),
-                _ => (None, palette.muted_foreground),
-            };
-            iced_button::Style {
-                background: background.map(Into::into),
-                text_color,
-                border: border::rounded(radius),
-                ..Default::default()
-            }
-        })
-        .into()
-}
-
 pub(super) fn project_icon<'a, M: 'a>(name: &str) -> Container<'a, M> {
-    project_icon_sized(name, 18.0)
+    project_icon_with(name, 18.0, true)
 }
 
-pub(super) fn project_icon_sized<'a, M: 'a>(name: &str, size: f32) -> Container<'a, M> {
+pub(super) fn project_icon_subtle<'a, M: 'a>(name: &str, active: bool) -> Container<'a, M> {
+    project_icon_with(name, 18.0, active)
+}
+
+fn project_icon_with<'a, M: 'a>(name: &str, size: f32, emphasized: bool) -> Container<'a, M> {
     let initials: String = name
         .chars()
         .filter(|ch| ch.is_alphanumeric())
@@ -1358,11 +1275,11 @@ pub(super) fn project_icon_sized<'a, M: 'a>(name: &str, size: f32) -> Container<
         initials
     };
     let label_size = if initials.is_ascii() {
-        (size * 0.56).round().max(8.5)
+        (size * 0.5).round().max(8.5)
     } else {
-        (size * 0.46).round().max(7.5)
+        (size * 0.44).round().max(7.5)
     };
-    let radius = (size * 0.28).clamp(4.0, Radius::SM);
+    let radius = (size * 0.22).clamp(4.0, Radius::SM);
     container(
         text(initials)
             .size(label_size)
@@ -1372,13 +1289,22 @@ pub(super) fn project_icon_sized<'a, M: 'a>(name: &str, size: f32) -> Container<
     .center(size)
     .clip(true)
     .style(move |theme| {
-        let accent = tokens(theme).palette.sidebar_primary;
+        let palette = tokens(theme).palette;
+        let (bg, fg) = if emphasized {
+            (
+                palette.sidebar_primary.scale_alpha(0.14),
+                palette.sidebar_primary,
+            )
+        } else {
+            (
+                palette.muted_foreground.scale_alpha(0.12),
+                palette.muted_foreground,
+            )
+        };
         container::Style {
-            background: Some(accent.scale_alpha(0.13).into()),
-            text_color: Some(accent),
-            border: border::rounded(radius)
-                .width(1)
-                .color(accent.scale_alpha(0.22)),
+            background: Some(bg.into()),
+            text_color: Some(fg),
+            border: border::rounded(radius),
             ..Default::default()
         }
     })
