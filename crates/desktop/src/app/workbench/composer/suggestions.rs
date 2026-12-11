@@ -2,7 +2,7 @@ use super::super::ellipsized;
 use super::{Action, Composer, Context, Message, Service, model_picker};
 use crate::app::{
     backend, i18n,
-    style::{self, ButtonStyle, Colors},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
 };
 use ice::provider::inventory::{Inventory, Skill};
 use iced::widget::{container, row};
@@ -115,6 +115,7 @@ pub(in crate::app) enum Event {
     ),
 }
 
+#[derive(Clone)]
 struct Choice {
     value: String,
     label: String,
@@ -123,6 +124,7 @@ struct Choice {
     score: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct Menu {
     token: String,
     request: Uuid,
@@ -820,15 +822,18 @@ impl Menu {
                     container(
                         row![
                             icon.sized(12).color(cs.muted),
-                            text(source).size(11).color(cs.muted)
+                            text(source).size(TypeScale::MICRO).color(cs.muted)
                         ]
                         .spacing(3)
                         .align_y(iced::Center),
                     )
                     .padding([1, 4])
                     .style(move |_| container::Style {
-                        background: Some(cs.background.scale_alpha(0.72).into()),
-                        border: iced::Border::default().rounded(4),
+                        background: Some(cs.surface_subtle.into()),
+                        border: iced::Border::default()
+                            .rounded(Radius::XS)
+                            .width(1.0)
+                            .color(cs.border_subtle),
                         ..Default::default()
                     }),
                 );
@@ -856,13 +861,17 @@ impl Menu {
             };
             list = list.push(item);
         }
-        style::surface(
+        style::elevated_surface_alpha(
             iced::widget::container(iced::widget::scrollable(list).id("composer-suggestions"))
                 .max_height(196),
-            cs.surface,
-            6.0,
+            cs.elevated,
+            cs.border,
+            Radius::LG,
+            ShadowLevel::Floating,
+            cs.dark,
+            cs.opacity,
         )
-        .padding(4)
+        .padding(5)
         .into()
     }
 }

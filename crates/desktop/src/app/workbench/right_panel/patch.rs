@@ -37,18 +37,21 @@ fn unified<'a, M: 'a>(contents: &'a str, colors: Colors) -> scrollable::Scrollab
                 numbers = hunk_start(line);
                 (None, None, colors.accent, true)
             }
-            Some(prefix @ (b'+' | b'-' | b' ')) if numbers.is_some() => {
-                let (old, new) = numbers.as_mut().expect("checked hunk");
-                let left = (*prefix != b'+').then_some(*old);
-                let right = (*prefix != b'-').then_some(*new);
-                *old = old.saturating_add(u64::from(left.is_some()));
-                *new = new.saturating_add(u64::from(right.is_some()));
-                let color = match prefix {
-                    b'+' => colors.success,
-                    b'-' => colors.danger,
-                    _ => colors.text,
-                };
-                (left, right, color, *prefix != b' ')
+            Some(prefix @ (b'+' | b'-' | b' ')) => {
+                if let Some((old, new)) = numbers.as_mut() {
+                    let left = (*prefix != b'+').then_some(*old);
+                    let right = (*prefix != b'-').then_some(*new);
+                    *old = old.saturating_add(u64::from(left.is_some()));
+                    *new = new.saturating_add(u64::from(right.is_some()));
+                    let color = match prefix {
+                        b'+' => colors.success,
+                        b'-' => colors.danger,
+                        _ => colors.text,
+                    };
+                    (left, right, color, *prefix != b' ')
+                } else {
+                    (None, None, colors.muted, false)
+                }
             }
             _ => (None, None, colors.muted, false),
         };

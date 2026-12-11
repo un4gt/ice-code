@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use ice_ui::input::input;
 use iced::{
     Border, Color, Element, Fill, Length, Task, border,
@@ -5,11 +7,13 @@ use iced::{
 };
 use shadcn_iced::{button::Size as ButtonSize, icon::lucide, kbd::kbd};
 
-use super::{Message, Page, rem, scaled, text_sm, text_xs, ui_text};
+use super::{
+    Message, Page, rem, scaled, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text,
+};
 use crate::app::{
     i18n::{self, Locale},
     scrolling,
-    style::{self, ButtonStyle, Colors},
+    style::{self, ButtonStyle, Colors, Radius},
 };
 
 pub(super) const CONTENT: Id = Id::new("settings-content");
@@ -156,6 +160,11 @@ const ROWS: &[(Page, &[Row])] = &[
                 "language lang locale english chinese 中文 简体中文 语言",
             ),
             row_entry("Thread details", |l| l.settings().thread_details_title),
+            row_with_keywords(
+                "Animations",
+                |l| l.settings().animations_title,
+                "animation animations motion transition reduce 动画 动效 过渡",
+            ),
             row_entry("Chat width", |l| l.settings().chat_width_title),
             row_with_keywords(
                 "Interface font",
@@ -370,7 +379,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
     let t = locale.settings();
     let common = locale.common();
     let search_box = row![
-        lucide::SEARCH.sized(rem(1.0)).color(cs.muted),
+        lucide::SEARCH.sized(13.5).color(cs.faint),
         input(common.search, query)
             .id(SEARCH)
             .text_size(text_sm())
@@ -392,38 +401,46 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
     ]
     .align_y(iced::Center)
     .spacing(8);
-    let search_box = container(search_box)
-        .height(rem(2.25).max(scaled(rem(2.25))))
-        .align_y(iced::Center)
-        .padding([0, 8]);
+    let search_stroke = if query.is_empty() {
+        cs.border_subtle
+    } else {
+        cs.accent.scale_alpha(0.6)
+    };
+    let search_box =
+        style::bordered_surface(search_box, cs.surface_subtle, search_stroke, Radius::SM)
+            .height(rem(2.25).max(scaled(rem(2.25))))
+            .align_y(iced::Center)
+            .padding([0, 8]);
     let body = if query.trim().is_empty() {
         column(SECTIONS.iter().map(|(heading, pages)| {
-            let mut group = column![].spacing(rem(0.25));
+            let mut group = column![].spacing(rem(0.2));
             if let Some(heading) = heading {
                 group = group.push(
                     container(
                         ui_text(heading.label(locale))
                             .size(text_xs())
-                            .color(cs.muted),
+                            .font(ui_font_semibold())
+                            .color(cs.faint),
                     )
-                    .padding([0.0, rem(0.5)]),
+                    .padding([0.0, rem(0.625)]),
                 );
             }
             for target in *pages {
                 let selected =
                     *target == page || (*target == Page::About && page == Page::Licenses);
                 let ink = if selected { cs.text } else { cs.muted };
+                let mut label = ui_text(target.name())
+                    .size(text_sm())
+                    .color(ink)
+                    .width(Fill);
+                if selected {
+                    label = label.font(ui_font_medium());
+                }
                 group = group.push(
                     style::control_with(
-                        row![
-                            icon(*target, ink),
-                            ui_text(target.name())
-                                .size(text_sm())
-                                .color(ink)
-                                .width(Fill),
-                        ]
-                        .spacing(rem(0.5))
-                        .align_y(iced::Center),
+                        row![icon(*target, if selected { cs.accent } else { ink }), label]
+                            .spacing(rem(0.5))
+                            .align_y(iced::Center),
                         if selected {
                             ButtonStyle::Selected
                         } else {
@@ -438,7 +455,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
             }
             group.into()
         }))
-        .spacing(rem(1.0))
+        .spacing(rem(0.85))
     } else {
         let mut results = search(query).peekable();
         if results.peek().is_none() {
@@ -528,13 +545,18 @@ fn icon(page: Page, color: Color) -> Element<'static, Message> {
         Page::About | Page::Licenses => lucide::INFO,
         Page::Archive => lucide::ARCHIVE,
         Page::Snapshots => {
-            return svg(svg::Handle::from_memory(
-                include_bytes!("../../../../../assets/settings/snapshot.svg").as_slice(),
-            ))
-            .width(rem(1.0))
-            .height(rem(1.0))
-            .style(move |_, _| svg::Style { color: Some(color) })
-            .into();
+            static SNAPSHOT_ICON: LazyLock<svg::Handle> = LazyLock::new(|| {
+                svg::Handle::from_memory(
+                    include_bytes!("../../../../../assets/settings/snapshot.svg").as_slice(),
+                )
+            });
+            let rgb = Color { a: 1.0, ..color };
+            return svg(SNAPSHOT_ICON.clone())
+                .width(rem(1.0))
+                .height(rem(1.0))
+                .opacity(color.a)
+                .style(move |_, _| svg::Style { color: Some(rgb) })
+                .into();
         }
     };
     icon.sized(rem(1.0)).color(color).into()

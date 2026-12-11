@@ -2,7 +2,7 @@
 
 use std::{
     cell::Cell,
-    sync::atomic::{AtomicU8, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
 };
 
 use iced::{Font, font, widget::text};
@@ -39,12 +39,29 @@ impl FontFamily {
     /// Resolves this family with a specific font weight.
     pub fn with_weight(self, weight: font::Weight) -> Font {
         match self {
-            Self::Default => match weight {
-                font::Weight::Medium => shadcn_iced::font::medium(),
-                font::Weight::Semibold => shadcn_iced::font::semibold(),
-                font::Weight::Bold => shadcn_iced::font::bold(),
-                _ => shadcn_iced::font::sans(),
-            },
+            Self::Default => {
+                #[cfg(windows)]
+                if ui_cjk_mode() {
+                    // On Windows with Simplified Chinese, `Microsoft YaHei UI` ships 300/400/700
+                    // weights (no 500/600), so map Medium/Semibold/Bold to Weight::Bold (700) to
+                    // hit crisp `msyhbd.ttc` glyphs instead of silently falling back to Regular.
+                    return match weight {
+                        font::Weight::Medium | font::Weight::Semibold | font::Weight::Bold => {
+                            Font {
+                                weight: font::Weight::Bold,
+                                ..Font::with_name("Microsoft YaHei UI")
+                            }
+                        }
+                        _ => Font::with_name("Microsoft YaHei UI"),
+                    };
+                }
+                match weight {
+                    font::Weight::Medium => shadcn_iced::font::medium(),
+                    font::Weight::Semibold => shadcn_iced::font::semibold(),
+                    font::Weight::Bold => shadcn_iced::font::bold(),
+                    _ => shadcn_iced::font::sans(),
+                }
+            }
             Self::SansSerif => Font {
                 family: font::Family::SansSerif,
                 weight,
@@ -72,9 +89,11 @@ struct State {
 
 static ACTIVE_FAMILY: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static ACTIVE_CJK_MODE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static THREAD_OVERRIDE: Cell<Option<State>> = const { Cell::new(None) };
+    static THREAD_CJK_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 fn sanitize_scale(scale: f32) -> f32 {
@@ -106,6 +125,24 @@ pub fn set_ui_typography(family: FontFamily, scale: f32) {
 pub fn set_thread_ui_typography(family: FontFamily, scale: f32) {
     let scale = sanitize_scale(scale);
     THREAD_OVERRIDE.with(|cell| cell.set(Some(State { family, scale })));
+}
+
+/// Updates the process-wide CJK UI font hint (selects crisp `Microsoft YaHei UI` on Windows).
+pub fn set_ui_cjk_mode(enabled: bool) {
+    ACTIVE_CJK_MODE.store(enabled, Ordering::Relaxed);
+}
+
+/// Updates the current thread's CJK UI font hint without affecting sibling test threads.
+pub fn set_thread_ui_cjk_mode(enabled: Option<bool>) {
+    THREAD_CJK_OVERRIDE.with(|cell| cell.set(enabled));
+}
+
+/// Returns whether the CJK UI font hint is active.
+pub fn ui_cjk_mode() -> bool {
+    if let Some(enabled) = THREAD_CJK_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    ACTIVE_CJK_MODE.load(Ordering::Relaxed)
 }
 
 /// Active interface scale factor (`1.0` at the default UI font size).

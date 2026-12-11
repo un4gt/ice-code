@@ -5,3 +5,4 @@
 /.issues/
 __pycache__/
 *.pyc
+/example/

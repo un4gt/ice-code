@@ -215,10 +215,20 @@ impl Composer {
             .width(Fill);
         let mut layers =
             iced::widget::stack![container(shell).id("composer-shell").style(shell_surface)];
-        if let Some(menu) = &self.suggestions {
+        if self.suggestions_presence.is_mounted()
+            && let Some(menu) = self
+                .suggestions
+                .as_ref()
+                .or(self.closing_suggestions.as_ref())
+        {
+            let open = self.suggestions.is_some();
+            let progress = self.suggestions_presence.progress();
+            let popup_cs = cs.with_alpha(crate::app::motion::popover_opacity(progress, open));
             layers = layers.push(super::suggestions::popup::view(
-                menu.view(cs),
+                menu.view(popup_cs),
                 input_size * 0.65,
+                progress,
+                open,
             ));
         }
         layers.into()

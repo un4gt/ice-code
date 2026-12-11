@@ -3,6 +3,7 @@ use crate::app::i18n::Locale;
 pub(in crate::app) struct Text {
     // Details pane
     pub(in crate::app) local_environment: &'static str,
+    #[expect(dead_code, reason = "待实现：Thread Details 的项目脚本入口")]
     pub(in crate::app) add_project_script: &'static str,
     pub(in crate::app) lineage: &'static str,
     pub(in crate::app) previous_agents: &'static str,
@@ -19,6 +20,7 @@ pub(in crate::app) struct Text {
     pub(in crate::app) finding_local_editors: &'static str,
     pub(in crate::app) finding_local_editors_ellipsis: &'static str,
     pub(in crate::app) no_supported_local_editors: &'static str,
+    #[expect(dead_code, reason = "待实现：多仓库工作区扩展入口")]
     pub(in crate::app) other_repositories: &'static str,
     pub(in crate::app) git_operation: &'static str,
     pub(in crate::app) commit: &'static str,

@@ -29,8 +29,8 @@ pub struct GrammarAsset {
 
 #[repr(C)]
 pub struct QueryText {
-    data: *const u8,
-    len: usize,
+    pub data: *const u8,
+    pub len: usize,
 }
 
 impl From<&'static str> for QueryText {
@@ -39,14 +39,5 @@ impl From<&'static str> for QueryText {
             data: value.as_ptr(),
             len: value.len(),
         }
-    }
-}
-
-impl QueryText {
-    /// # Safety
-    /// The bytes must come from the matching ABI in a library that stays loaded.
-    #[allow(dead_code)]
-    pub unsafe fn read(&self) -> Option<&str> {
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(self.data, self.len) }).ok()
     }
 }

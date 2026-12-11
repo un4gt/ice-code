@@ -19,21 +19,22 @@ pub(super) type PriceOverrides = BTreeMap<Environment, BTreeMap<String, PriceOve
 pub(super) fn provider_color(provider: Provider, cs: Colors) -> Color {
     match provider {
         Provider::Codex => cs.text,
-        Provider::Claude => color!(0xd97757),
+        Provider::Claude => color!(0xd97757).scale_alpha(cs.opacity),
         Provider::Grok => mix(cs.text, cs.background, 0.72),
-        Provider::Cursor => color!(0x8b8b8b),
-        Provider::OpenCode => color!(0x5b9bbd),
-        Provider::Antigravity => color!(0x8c7bd1),
-        Provider::Pi => color!(0x4d9f8a),
-        Provider::Muse => color!(0x0866ff),
+        Provider::Cursor => color!(0x8b8b8b).scale_alpha(cs.opacity),
+        Provider::OpenCode => color!(0x5b9bbd).scale_alpha(cs.opacity),
+        Provider::Antigravity => color!(0x8c7bd1).scale_alpha(cs.opacity),
+        Provider::Pi => color!(0x4d9f8a).scale_alpha(cs.opacity),
+        Provider::Muse => color!(0x0866ff).scale_alpha(cs.opacity),
     }
 }
 
 pub(super) fn mix(ink: Color, background: Color, amount: f32) -> Color {
-    Color::from_rgb(
+    Color::from_rgba(
         background.r + (ink.r - background.r) * amount,
         background.g + (ink.g - background.g) * amount,
         background.b + (ink.b - background.b) * amount,
+        background.a + (ink.a - background.a) * amount,
     )
 }
 

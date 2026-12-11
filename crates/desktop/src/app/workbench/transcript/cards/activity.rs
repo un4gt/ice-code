@@ -249,6 +249,7 @@ pub(super) fn entry<'a>(
     }
     let key = Disclosure::Activity(run, item.id.clone());
     let open = expanded.contains(&key);
+    let progress = cards.disclosures.progress(&key, open);
     let arrow = if open {
         lucide::CHEVRON_DOWN
     } else {
@@ -256,7 +257,7 @@ pub(super) fn entry<'a>(
     };
     header = header.push(arrow.sized(size).color(color));
     let toggle = change_row(header, Message::Toggle(key), gap);
-    if !open {
+    if !open && progress <= 0.001 {
         return toggle;
     }
     let tt = i18n::transcript();
@@ -337,7 +338,12 @@ pub(super) fn entry<'a>(
     };
     column![
         toggle,
-        container(body).padding(iced::Padding::ZERO.left(size + 2.0 * gap).bottom(gap))
+        motion::collapse(
+            progress,
+            open,
+            container(body).padding(iced::Padding::ZERO.left(size + 2.0 * gap).bottom(gap)),
+        )
+        .fade(true)
     ]
     .into()
 }

@@ -24,7 +24,7 @@ mod activity;
 pub(super) mod mcp_presentation;
 pub(super) mod subagent;
 use crate::app::{
-    i18n,
+    i18n, motion,
     settings::{Preferences, TimeFormat},
     style::{self, ButtonStyle, Colors},
 };
@@ -39,6 +39,7 @@ pub(super) struct UserMessage<'a> {
 
 pub(super) struct Cards<'a> {
     pub(super) selection: &'a super::selection::Document,
+    pub(super) disclosures: &'a motion::SpringMap<Disclosure>,
     pub(super) preferences: Preferences,
     pub(super) width: f32,
     pub(super) colors: Colors,
@@ -208,6 +209,7 @@ impl Cards<'_> {
         let font_size = self.preferences.typography.chat_size();
         let key = Disclosure::Work(run.id, group);
         let opened = expanded.contains(&key);
+        let progress = self.disclosures.progress(&key, opened);
         let label: Element<'_, Message> = if let Some(item) = live {
             activity::animated(activity::current(item), font_size, cs)
         } else if items.is_empty() && run.status.is_active() {
@@ -247,15 +249,14 @@ impl Cards<'_> {
             .into()
         };
         let mut card = column![main].spacing(font_size * 0.3).width(Fill);
-        if opened {
+        if !items.is_empty() && (opened || progress > 0.001) {
             let entries = items
                 .into_iter()
                 .map(|item| activity::entry(self, item, run.id, expanded));
-            card = card.push(
-                iced::widget::Column::with_children(entries)
-                    .padding([0, 4])
-                    .width(Fill),
-            );
+            let body = iced::widget::Column::with_children(entries)
+                .padding([0, 4])
+                .width(Fill);
+            card = card.push(motion::collapse(progress, opened, body).fade(true));
         }
         card.into()
     }
@@ -330,6 +331,7 @@ impl Cards<'_> {
         };
         let key = Disclosure::Activity(run_id, item.id.clone());
         let open = expanded.contains(&key);
+        let progress = self.disclosures.progress(&key, open);
         let arrow = if open {
             lucide::CHEVRON_DOWN
         } else {
@@ -344,7 +346,7 @@ impl Cards<'_> {
             })
             .on_press(Message::Toggle(key));
         let divider = timeline_divider(toggle, cs);
-        if !open {
+        if !open && progress <= 0.001 {
             return divider;
         }
         let body = style::surface(
@@ -363,7 +365,10 @@ impl Cards<'_> {
         )
         .padding([8, 11])
         .width(Fill);
-        column![divider, body].spacing(6).width(Fill).into()
+        column![divider, motion::collapse(progress, open, body).fade(true)]
+            .spacing(6)
+            .width(Fill)
+            .into()
     }
 
     pub(super) fn subagent_card<'a>(
@@ -578,6 +583,7 @@ pub(super) fn changed_files<'a>(
     run: Uuid,
     files: &'a [TurnFile],
     expanded: &HashSet<Disclosure>,
+    disclosures: &motion::SpringMap<Disclosure>,
     chat_size: f32,
     cs: Colors,
 ) -> Element<'a, Message> {
@@ -608,7 +614,7 @@ pub(super) fn changed_files<'a>(
             .on_press(Message::InspectDiff(run, None)),
         ]
         .align_y(Center)
-        .spacing(gap * 1.5)
+        .spacing(gap * 1.5),
     ]
     .spacing(1);
     let mut groups = BTreeMap::<&str, Vec<(usize, &TurnFile)>>::new();
@@ -620,6 +626,11 @@ pub(super) fn changed_files<'a>(
         let key = Disclosure::Folder(run, group.to_owned());
         let grouped = !group.is_empty() && rows.len() > 1;
         let open = !grouped || expanded.contains(&key);
+        let progress = if grouped {
+            disclosures.progress(&key, open)
+        } else {
+            1.0
+        };
         if grouped {
             let (added, removed) = rows
                 .iter()
@@ -649,7 +660,8 @@ pub(super) fn changed_files<'a>(
             .width(Fill);
             body = body.push(change_row(label, Message::Toggle(key), gap));
         }
-        if open {
+        if open || progress > 0.001 {
+            let mut entries = Vec::with_capacity(rows.len());
             for (index, file) in rows {
                 let name = file.path.rsplit('/').next().unwrap_or(&file.path);
                 let (added, removed) = lines(file);
@@ -677,10 +689,27 @@ pub(super) fn changed_files<'a>(
                 .spacing(gap)
                 .align_y(Center)
                 .width(Fill);
-                body = body.push(tooltip(
-                    change_row(label, Message::InspectDiff(run, Some(index)), gap),
-                    file.path.as_str(),
-                ));
+                entries.push(
+                    tooltip(
+                        change_row(label, Message::InspectDiff(run, Some(index)), gap),
+                        file.path.as_str(),
+                    )
+                    .into(),
+                );
+            }
+            if grouped {
+                body = body.push(
+                    motion::collapse(
+                        progress,
+                        open,
+                        iced::widget::Column::with_children(entries)
+                            .spacing(1)
+                            .width(Fill),
+                    )
+                    .fade(true),
+                );
+            } else {
+                body = body.extend(entries);
             }
         }
     }

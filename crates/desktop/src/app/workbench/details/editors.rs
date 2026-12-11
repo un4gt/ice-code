@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 use ice_code_server::local::{Editor, installed_editors};
 use iced::{
@@ -154,6 +157,7 @@ impl Pane {
             )
             .align(Align::End)
             .close_on_select(true)
+            .animate(false)
             .into()
         };
         column![
@@ -166,16 +170,22 @@ impl Pane {
 
 fn editor_icon<'a>(id: &str, cs: Colors) -> Element<'a, Message> {
     macro_rules! icon {
-        ($name:literal) => {
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../assets/editors/",
-                $name,
-                ".svg"
-            ))
-        };
+        ($name:literal) => {{
+            static HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| {
+                svg::Handle::from_memory(
+                    include_bytes!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../assets/editors/",
+                        $name,
+                        ".svg"
+                    ))
+                    .as_slice(),
+                )
+            });
+            HANDLE.clone()
+        }};
     }
-    let (bytes, monochrome): (&'static [u8], bool) = match id {
+    let (handle, monochrome): (svg::Handle, bool) = match id {
         "vscode" => (icon!("vscode"), false),
         "vscode-insiders" => (icon!("vscode-insiders"), false),
         "cursor" => (icon!("cursor"), true),
@@ -198,11 +208,13 @@ fn editor_icon<'a>(id: &str, cs: Colors) -> Element<'a, Message> {
         "webstorm" => (icon!("webstorm"), false),
         _ => return lucide::CODE.sized(15).color(cs.muted).into(),
     };
-    svg(svg::Handle::from_memory(bytes))
+    let rgb = iced::Color { a: 1.0, ..cs.text };
+    svg(handle)
         .width(15)
         .height(15)
+        .opacity(cs.opacity)
         .style(move |_, _| svg::Style {
-            color: monochrome.then_some(cs.text),
+            color: monochrome.then_some(rgb),
         })
         .into()
 }

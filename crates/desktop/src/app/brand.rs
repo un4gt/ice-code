@@ -32,19 +32,21 @@ pub(super) fn provider_icon<M: 'static>(
         Some(ProviderDriver::Claude) => provider_mark!("claude"),
         Some(ProviderDriver::OpenCode) => provider_mark!("opencode"),
         Some(ProviderDriver::Pi) => provider_mark!("pi"),
-        Some(ProviderDriver::Antigravity) => return antigravity_icon(size),
+        Some(ProviderDriver::Antigravity) => return antigravity_icon(size, color.a),
         Some(ProviderDriver::Acp) | None => {
             return lucide::BOT.sized(size).color(color).into();
         }
     };
+    let rgb = Color { a: 1.0, ..color };
     Svg::new(handle)
         .width(size)
         .height(size)
-        .style(move |_, _| Style { color: Some(color) })
+        .opacity(color.a)
+        .style(move |_, _| Style { color: Some(rgb) })
         .into()
 }
 
-pub(super) fn antigravity_icon<M: 'static>(size: u32) -> Element<'static, M> {
+pub(super) fn antigravity_icon<M: 'static>(size: u32, opacity: f32) -> Element<'static, M> {
     static ICON: LazyLock<image::Handle> = LazyLock::new(|| {
         image::Handle::from_bytes(
             include_bytes!("../../../../assets/providers/antigravity.png").as_slice(),
@@ -53,10 +55,11 @@ pub(super) fn antigravity_icon<M: 'static>(size: u32) -> Element<'static, M> {
     image::Image::new(ICON.clone())
         .width(size)
         .height(size)
+        .opacity(opacity.clamp(0.0, 1.0))
         .into()
 }
 
-pub(super) fn mark(dark: bool, size: u32) -> Svg<'static> {
+pub(super) fn titlebar_icon(dark: bool) -> Svg<'static> {
     static DARK: LazyLock<Handle> = LazyLock::new(|| {
         Handle::from_memory(
             br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><path fill="#67e8f9" d="M83 26H168.37L194 51.63 62 87V47Z"/><path fill="#eaf4fa" d="M62 115 194 79.63V194L158 230H86L62 206Z"/></svg>"##
@@ -70,11 +73,7 @@ pub(super) fn mark(dark: bool, size: u32) -> Svg<'static> {
         )
     });
     let handle = if dark { DARK.clone() } else { LIGHT.clone() };
-    Svg::new(handle).width(size).height(size)
-}
-
-pub(super) fn titlebar_icon(dark: bool) -> Svg<'static> {
-    mark(dark, 17)
+    Svg::new(handle).width(17).height(17)
 }
 
 pub(super) const APP_ICON_PNG: &[u8] =

@@ -5,8 +5,7 @@ use iced::widget::{Row, container, text};
 use iced::{Alignment, Color, Length, Theme};
 use shadcn_iced::icon::{Icon, lucide};
 use shadcn_iced::menu::{
-    self, GAP, INSET, ITEM_PADDING, destructive_highlight, menu_tokens, panel, shadow,
-    shortcut_color, sub_panel,
+    self, GAP, INSET, ITEM_PADDING, destructive_highlight, menu_tokens, shortcut_color,
 };
 pub use shadcn_iced::menu::{Kind, highlight, panel_with, separator};
 use shadcn_iced::primitive::anchored::{self, TouchOpen};
@@ -298,9 +297,10 @@ pub fn dropdown_menu<'a, Message: Clone + 'a>(
         .close_on_select(true)
         .modal(true)
         .menu_keys(true)
+        .animate(false)
         .focus_ring(|theme| {
             let t = tokens(theme);
-            style::focus_visible(&t, t.radius_lg())
+            style::focus_visible(&t, crate::ITEM_RADIUS)
         });
 
     match anchor_width {
@@ -318,6 +318,7 @@ pub fn context_menu<'a, Message: Clone + 'a>(
         .context_menu()
         .offset(4.0)
         .outset(1.0)
+        .animate(false)
 }
 
 fn opacity(disabled: bool) -> f32 {
@@ -422,12 +423,8 @@ fn group_label<'a, Message: 'a>(
     .into()
 }
 
-fn context_sub_panel(theme: &Theme) -> container::Style {
-    let t = menu_tokens(theme);
-    container::Style {
-        border: style::border(t.palette.border, t.radius_lg()),
-        ..sub_panel(theme)
-    }
+fn menu_panel_style(theme: &Theme) -> container::Style {
+    crate::floating_panel(theme)
 }
 
 impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
@@ -591,6 +588,7 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
                         .align_offset(align_offset)
                         .close_on_select(true)
                         .outset(1.0)
+                        .animate(false)
                         .open_highlight(|theme| {
                             let style = highlight(theme);
                             (style.background, style.border)
@@ -605,21 +603,15 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
             }
         }
 
-        let style = match (menu.sub, kind) {
-            (false, _) => panel,
-            (true, Kind::Context) => context_sub_panel,
-            (true, _) => sub_panel,
-        };
-
-        let list = list.padding(4).min_width((min_width - 8.0).max(0.0));
+        let list = list.padding(5).min_width((min_width - 10.0).max(0.0));
 
         let panel = match width {
             Some(width) => container(list.width(Length::Fill)).width(width + 2.0),
             None => container(list),
         }
         .padding(1)
-        .style(style);
+        .style(menu_panel_style);
 
-        shadow(panel, menu.sub)
+        panel.into()
     }
 }

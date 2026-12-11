@@ -61,9 +61,9 @@ pub(super) fn segmented<M: Clone + 'static, T: Copy + Eq, const N: usize>(
         });
     container(row)
         .padding(2)
-        .style(|theme| {
+        .style(move |theme| {
             container::Style::default()
-                .background(tokens(theme).palette.input.scale_alpha(0.4))
+                .background(tokens(theme).palette.input.scale_alpha(0.4 * cs.opacity))
                 .border(iced::border::rounded(8))
         })
         .into()
@@ -235,13 +235,15 @@ pub(super) fn provider_mark<M: 'static>(
         OpenCode => mark!("opencode"),
         Pi => mark!("pi"),
         Muse => mark!("muse"),
-        Antigravity => return crate::app::brand::antigravity_icon(size),
+        Antigravity => return crate::app::brand::antigravity_icon(size, cs.opacity),
     };
-    svg::Svg::new(mark)
+    let mut icon = svg::Svg::new(mark)
         .width(size)
         .height(size)
-        .style(move |_, _| svg::Style {
-            color: (!matches!(provider, Claude | Muse)).then_some(cs.text),
-        })
-        .into()
+        .opacity(cs.opacity);
+    if !matches!(provider, Claude | Muse) {
+        let rgb = Color { a: 1.0, ..cs.text };
+        icon = icon.style(move |_, _| svg::Style { color: Some(rgb) });
+    }
+    icon.into()
 }

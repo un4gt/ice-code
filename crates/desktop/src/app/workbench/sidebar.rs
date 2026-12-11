@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
@@ -9,21 +10,24 @@ use ice::{
 };
 use ice_ui::{input::input, tooltip::tooltip};
 use iced::{
-    Center, Element, Fill, Subscription, Task,
-    widget::{Space, column, container, row, text},
+    Center, Element, Fill, Padding, Subscription, Task, Vector, border,
+    widget::{Column, Space, Stack, button as iced_button, column, container, row, text},
 };
 use shadcn_iced::{
     button::Size,
     icon::lucide,
-    separator::{separator, vertical_separator},
+    primitive::{Pressable, Side},
+    separator::vertical_separator,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::composer::DraftRow;
 use crate::app::{
-    brand, i18n, scrolling,
+    brand, i18n,
+    motion::{self, Spring, SpringParams},
+    scrolling,
     settings::ProjectOrder,
-    style::{self, ButtonStyle, Colors},
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
     titlebar, updates,
 };
 
@@ -33,17 +37,29 @@ mod menu;
 pub(in crate::app) mod snooze;
 mod thread_row;
 
-pub(super) use list::{draft_heading, ordered_projects, recent_project};
+pub(super) use list::{draft_heading, recent_project};
 
 pub(in crate::app) const SEARCH: &str = "sidebar-search";
+
+const COLLAPSED_WIDTH: f32 = 0.0;
+const MIN_EXPANDED_WIDTH: f32 = 224.0;
+const MAX_EXPANDED_WIDTH: f32 = 268.0;
+const COLLAPSE_FADE_THRESHOLD: f32 = 0.22;
+pub(super) const MOTION_EPSILON: f32 = 0.001;
+
+pub(super) const SECTION_ACTIVE: usize = 0;
+pub(super) const SECTION_WORKING: usize = 1;
+pub(super) const SECTION_SETTLED: usize = 2;
+pub(super) const SECTION_SNOOZED: usize = 3;
+pub(super) const SECTION_ARCHIVED: usize = 4;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     Search(String),
     FocusSearch,
+    CloseSearch,
     Match(String, String),
     Toggle,
-    Home,
     ToggleProjects,
     ToggleActive,
     ToggleWorking,
@@ -70,7 +86,6 @@ pub(super) enum Action {
     History {
         forward: bool,
     },
-    Home,
     OpenFolder,
     NewThread,
     Project(String),
@@ -107,6 +122,7 @@ pub(super) struct View<'a> {
     pub(super) confirm_archive: bool,
     pub(super) confirm_delete: bool,
     pub(super) environment: Option<&'a EnvironmentIdentity>,
+    pub(super) is_remote: bool,
     pub(super) auto_settle: bool,
     pub(super) branches: &'a BTreeMap<String, Option<String>>,
     pub(super) regenerating: &'a BTreeSet<String>,
@@ -115,6 +131,7 @@ pub(super) struct View<'a> {
 pub(super) struct Sidebar {
     pub(in crate::app) search: String,
     pub(super) remote_hits: BTreeMap<String, super::search::Hit>,
+    search_open: bool,
     jump_hint_at: Option<OffsetDateTime>,
     collapsed: bool,
     projects: bool,
@@ -126,6 +143,11 @@ pub(super) struct Sidebar {
     filter: Option<String>,
     menu: Option<(String, menu::Origin)>,
     dialog: Option<dialog::Dialog>,
+    last_expanded_width: Cell<f32>,
+    collapse_spring: Spring,
+    search_spring: Spring,
+    projects_spring: Spring,
+    section_springs: [Spring; 5],
 }
 
 impl Default for Sidebar {
@@ -133,6 +155,7 @@ impl Default for Sidebar {
         Self {
             search: String::new(),
             remote_hits: BTreeMap::new(),
+            search_open: false,
             jump_hint_at: None,
             collapsed: false,
             projects: false,
@@ -144,20 +167,88 @@ impl Default for Sidebar {
             filter: None,
             menu: None,
             dialog: None,
+            last_expanded_width: Cell::new(252.0),
+            collapse_spring: Spring::settled(1.0, SpringParams::SMOOTH),
+            search_spring: Spring::settled(0.0, SpringParams::SNAPPY),
+            projects_spring: Spring::settled(0.0, SpringParams::SNAPPY),
+            section_springs: [
+                Spring::settled(1.0, SpringParams::SNAPPY),
+                Spring::settled(1.0, SpringParams::SNAPPY),
+                Spring::settled(0.0, SpringParams::SNAPPY),
+                Spring::settled(0.0, SpringParams::SNAPPY),
+                Spring::settled(0.0, SpringParams::SNAPPY),
+            ],
         }
     }
 }
 
 impl Sidebar {
-    pub(super) fn width(&self, window_width: f32) -> f32 {
-        if self.collapsed {
-            46.0
-        } else {
-            let scale = style::ui_scale().clamp(1.0, 1.35);
-            (window_width * 0.16)
-                .min(style::TEXT_SIZE as f32 * 22.0 * scale)
-                .max(200.0 * scale)
+    pub(super) fn is_animating(&self) -> bool {
+        self.collapse_spring.is_active()
+            || self.search_spring.is_active()
+            || self.projects_spring.is_active()
+            || self.section_springs.iter().any(Spring::is_active)
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.collapse_spring.step(dt);
+        self.search_spring.step(dt);
+        self.projects_spring.step(dt);
+        for spring in &mut self.section_springs {
+            spring.step(dt);
         }
+    }
+
+    fn expand_progress(&self) -> f32 {
+        let target = if self.collapsed { 0.0 } else { 1.0 };
+        self.collapse_spring.effective(target).clamp(0.0, 1.0)
+    }
+
+    fn search_active(&self) -> bool {
+        self.search_open || !self.search.is_empty()
+    }
+
+    fn search_progress(&self) -> f32 {
+        let target = if self.search_active() { 1.0 } else { 0.0 };
+        self.search_spring.effective(target).clamp(0.0, 1.0)
+    }
+
+    pub(super) fn section_progress(&self, index: usize, expanded: bool) -> f32 {
+        let target = if expanded { 1.0 } else { 0.0 };
+        self.section_springs
+            .get(index)
+            .map_or(target, |spring| spring.effective(target))
+            .clamp(0.0, 1.0)
+    }
+
+    fn sync_search_section_springs(&mut self) {
+        let searching = !self.search.trim().is_empty();
+        self.section_springs[SECTION_SETTLED].animate_to(if self.settled || searching {
+            1.0
+        } else {
+            0.0
+        });
+        self.section_springs[SECTION_SNOOZED].animate_to(if self.snoozed || searching {
+            1.0
+        } else {
+            0.0
+        });
+        self.section_springs[SECTION_ARCHIVED].animate_to(if self.archived || searching {
+            1.0
+        } else {
+            0.0
+        });
+    }
+
+    pub(super) fn expanded_width(&self, window_width: f32) -> f32 {
+        let scale = style::ui_scale().clamp(1.0, 1.35);
+        (window_width * 0.178).clamp(MIN_EXPANDED_WIDTH * scale, MAX_EXPANDED_WIDTH * scale)
+    }
+
+    pub(super) fn width(&self, window_width: f32) -> f32 {
+        let expanded = self.expanded_width(window_width);
+        self.last_expanded_width.set(expanded);
+        motion::lerp(COLLAPSED_WIDTH, expanded, self.expand_progress())
     }
 
     pub(super) fn hold_jump_modifier(&mut self, held: bool) {
@@ -174,9 +265,25 @@ impl Sidebar {
         !self.collapsed && self.dialog.is_none() && self.menu.is_none()
     }
 
-    pub(super) fn dismiss(&mut self) -> bool {
+    fn dismiss_popups(&mut self) -> bool {
         let dialog_open = self.dialog.take().is_some();
         self.menu.take().is_some() || dialog_open
+    }
+
+    pub(super) fn dismiss(&mut self) -> bool {
+        if self.dismiss_popups() {
+            return true;
+        }
+        if self.search_open || !self.search.is_empty() {
+            self.search_open = false;
+            self.search.clear();
+            self.remote_hits.clear();
+            self.search_spring
+                .animate_to_with(0.0, SpringParams::SNAPPY.exit());
+            self.sync_search_section_springs();
+            return true;
+        }
+        false
     }
 
     pub(super) fn subscription(&self, workspace: &Workspace) -> Subscription<Message> {
@@ -214,38 +321,89 @@ impl Sidebar {
 
     pub(super) fn update(&mut self, message: Message) -> Action {
         match message {
-            Message::Search(value) => self.search = value,
+            Message::Search(value) => {
+                self.search = value;
+                if !self.search.is_empty() && !self.search_open {
+                    self.search_open = true;
+                    self.search_spring
+                        .animate_to_with(1.0, SpringParams::SNAPPY);
+                }
+                self.sync_search_section_springs();
+            }
             Message::FocusSearch => {
-                self.dismiss();
+                self.dismiss_popups();
                 self.collapsed = false;
+                self.collapse_spring
+                    .animate_to_with(1.0, SpringParams::SMOOTH);
+                self.search_open = true;
+                self.search_spring
+                    .animate_to_with(1.0, SpringParams::SNAPPY);
                 return Action::Task(iced::widget::operation::focus(SEARCH));
             }
+            Message::CloseSearch => {
+                self.search_open = false;
+                self.search.clear();
+                self.remote_hits.clear();
+                self.search_spring
+                    .animate_to_with(0.0, SpringParams::SNAPPY.exit());
+                self.sync_search_section_springs();
+            }
+            Message::Match(id, _) | Message::Thread(id) => return Action::Thread(id),
             Message::Toggle => {
-                self.dismiss();
+                self.dismiss_popups();
                 self.collapsed = !self.collapsed;
+                if self.collapsed {
+                    self.collapse_spring
+                        .animate_to_with(0.0, SpringParams::SMOOTH.exit());
+                } else {
+                    self.collapse_spring
+                        .animate_to_with(1.0, SpringParams::SMOOTH);
+                }
             }
-            Message::Home => {
-                self.dismiss();
-                return Action::Home;
+            Message::ToggleProjects => {
+                self.projects = !self.projects;
+                self.projects_spring
+                    .animate_to(if self.projects { 1.0 } else { 0.0 });
             }
-            Message::ToggleProjects => self.projects = !self.projects,
-            Message::ToggleActive => self.active = !self.active,
-            Message::ToggleWorking => self.working = !self.working,
-            Message::ToggleSettled => self.settled = !self.settled,
-            Message::ToggleSnoozed => self.snoozed = !self.snoozed,
-            Message::ToggleArchived => self.archived = !self.archived,
+            Message::ToggleActive => {
+                self.active = !self.active;
+                self.section_springs[SECTION_ACTIVE].animate_to(if self.active {
+                    1.0
+                } else {
+                    0.0
+                });
+            }
+            Message::ToggleWorking => {
+                self.working = !self.working;
+                self.section_springs[SECTION_WORKING].animate_to(if self.working {
+                    1.0
+                } else {
+                    0.0
+                });
+            }
+            Message::ToggleSettled => {
+                self.settled = !self.settled;
+                self.sync_search_section_springs();
+            }
+            Message::ToggleSnoozed => {
+                self.snoozed = !self.snoozed;
+                self.sync_search_section_springs();
+            }
+            Message::ToggleArchived => {
+                self.archived = !self.archived;
+                self.sync_search_section_springs();
+            }
             Message::Back => return Action::History { forward: false },
             Message::Forward => return Action::History { forward: true },
             Message::OpenFolder => return Action::OpenFolder,
             Message::NewThread => return Action::NewThread,
             Message::Project(id) => return Action::Project(id),
-            Message::Match(id, _) | Message::Thread(id) => return Action::Thread(id),
             Message::Settings => {
-                self.dismiss();
+                self.dismiss_popups();
                 return Action::Settings;
             }
             Message::Usage => {
-                self.dismiss();
+                self.dismiss_popups();
                 return Action::Usage;
             }
             Message::Update(command) => return Action::Update(command),
@@ -301,23 +459,25 @@ impl Sidebar {
                 OffsetDateTime::now_utc(),
             )
         });
+        let wt = i18n::workbench();
         let anchor = style::control_with(
             row![
                 container(
                     style::ui_text(if regenerating {
-                        i18n::workbench().regenerating.to_owned()
+                        wt.regenerating.to_owned()
                     } else {
                         short(&thread.title, max_chars)
                     })
-                    .size(style::text_size())
+                    .size(style::scaled(TypeScale::UI))
+                    .font(style::ui_font_medium())
                     .wrapping(text::Wrapping::None)
                 )
                 .max_width(if max_chars <= 10 {
-                    84.0
+                    92.0
                 } else if max_chars <= 24 {
-                    168.0
+                    184.0
                 } else {
-                    425.0
+                    440.0
                 })
                 .clip(true),
                 if regenerating {
@@ -347,7 +507,7 @@ impl Sidebar {
             &message,
             menu::Message::Open { .. } | menu::Message::Close { .. }
         ) {
-            self.dismiss();
+            self.dismiss_popups();
         }
         match message {
             menu::Message::Open {
@@ -400,63 +560,120 @@ impl Sidebar {
         Action::Task(Task::none())
     }
 
-    pub(super) fn header(
-        &self,
+    pub(super) fn header<'a>(
+        &'a self,
         can_go_back: bool,
         can_go_forward: bool,
-        at_home: bool,
         cs: Colors,
-    ) -> Element<'static, Message> {
+    ) -> Element<'a, Message> {
         let wt = i18n::workbench();
-        let toggle =
-            titlebar::brand_button(lucide::PANEL_LEFT, wt.toggle_sidebar, Some(Message::Toggle));
-        if self.collapsed {
-            return container(toggle).center(Fill).into();
-        }
-        let dark = style::is_dark(cs.sidebar);
-        let brand = tooltip(
-            style::control_with(
-                row![
-                    brand::titlebar_icon(dark),
-                    text("ice code")
-                        .size(13.5)
-                        .font(shadcn_iced::font::semibold())
-                        .color(cs.text),
-                ]
-                .spacing(7)
-                .align_y(Center),
-                if at_home {
-                    ButtonStyle::Selected
-                } else {
-                    ButtonStyle::Plain
-                },
+        let ct = i18n::common();
+        let search_open = self.search_active();
+        let search_progress = self.search_progress();
+        let brand_visible = !search_open || search_progress < 1.0 - MOTION_EPSILON;
+        let search_visible = search_open || search_progress > MOTION_EPSILON;
+
+        let brand_layer: Element<'a, Message> = if brand_visible {
+            let dark = style::is_dark(cs.sidebar);
+            let opacity = (1.0 - search_progress * 1.5).clamp(0.0, 1.0);
+            let toggle = titlebar::brand_button(
+                lucide::PANEL_LEFT,
+                wt.toggle_sidebar,
+                Some(Message::Toggle),
+            );
+            let brand = row![
+                brand::titlebar_icon(dark).opacity(opacity),
+                text("ice code")
+                    .size(13.5)
+                    .font(shadcn_iced::font::semibold())
+                    .color(cs.text.scale_alpha(opacity))
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(7)
+            .align_y(Center);
+            let mut right_controls = iced::widget::Row::new().spacing(2).align_y(Center);
+            if can_go_back || can_go_forward {
+                right_controls = right_controls
+                    .push(titlebar::brand_button(
+                        lucide::ARROW_LEFT,
+                        wt.back,
+                        can_go_back.then_some(Message::Back),
+                    ))
+                    .push(titlebar::brand_button(
+                        lucide::ARROW_RIGHT,
+                        wt.forward,
+                        can_go_forward.then_some(Message::Forward),
+                    ));
+            }
+            right_controls = right_controls.push(titlebar::brand_button(
+                lucide::SEARCH,
+                wt.search_placeholder,
+                Some(Message::FocusSearch),
+            ));
+            let brand_bar = row![toggle, brand, Space::new().width(Fill), right_controls]
+                .spacing(6)
+                .align_y(Center)
+                .width(Fill)
+                .height(Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 8.0,
+                    bottom: 0.0,
+                    left: 8.0,
+                });
+            let offset = if search_progress <= MOTION_EPSILON {
+                Vector::ZERO
+            } else {
+                Vector::new(-4.0 * search_progress, 0.0)
+            };
+            motion::reveal(offset, 1.0, opacity, brand_bar)
+                .interactive(!search_open)
+                .into()
+        } else {
+            Space::new().width(Fill).height(Fill).into()
+        };
+
+        let mut header = Stack::new().width(Fill).height(Fill).push(brand_layer);
+        if search_visible {
+            let search_cs = cs.with_alpha(search_progress);
+            let stroke = if search_open {
+                search_cs.accent.scale_alpha(0.65)
+            } else {
+                search_cs.border_subtle
+            };
+            let field = style::bordered_surface(
+                input(wt.search_placeholder, &self.search)
+                    .id(SEARCH)
+                    .icon(lucide::SEARCH)
+                    .on_input(Message::Search)
+                    .chromeless(true)
+                    .padding([4, 4])
+                    .text_size(style::scaled(TypeScale::UI)),
+                search_cs.surface_subtle,
+                stroke,
+                Radius::SM,
             )
-            .size(Size::Xs)
-            .padding_x(6.0)
-            .on_press(Message::Home),
-            wt.home_title,
-        )
-        .side(shadcn_iced::primitive::Side::Bottom);
-        let history = row![
-            titlebar::brand_button(
-                lucide::ARROW_LEFT,
-                wt.back,
-                can_go_back.then_some(Message::Back),
-            ),
-            titlebar::brand_button(
-                lucide::ARROW_RIGHT,
-                wt.forward,
-                can_go_forward.then_some(Message::Forward),
-            ),
-        ]
-        .spacing(2)
-        .align_y(Center);
-        row![toggle, brand, Space::new().width(Fill), history]
-            .spacing(4)
-            .align_y(Center)
-            .height(Fill)
-            .padding([0, 8])
-            .into()
+            .padding([0, 6])
+            .height(30)
+            .width(Fill)
+            .align_y(Center);
+            let close =
+                titlebar::brand_button(lucide::X, ct.clear_search, Some(Message::CloseSearch));
+            let search_bar = row![field, close]
+                .spacing(4)
+                .align_y(Center)
+                .height(Fill)
+                .padding([0, 10]);
+            let offset = if search_progress >= 1.0 - MOTION_EPSILON {
+                Vector::ZERO
+            } else {
+                Vector::new(6.0 * (1.0 - search_progress), 0.0)
+            };
+            header = header.push(
+                motion::reveal(offset, 1.0, search_progress, search_bar).interactive(search_open),
+            );
+        }
+        header.into()
     }
 
     pub(super) fn view<'a>(
@@ -465,38 +682,49 @@ impl Sidebar {
         width: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let wt = i18n::workbench();
+        let expand_progress = self.expand_progress();
+        if (self.collapsed && expand_progress <= MOTION_EPSILON) || width <= MOTION_EPSILON {
+            return Space::new().width(0).height(Fill).into();
+        }
+        let locale = i18n::current();
+        let wt = locale.workbench();
         let now = OffsetDateTime::now_utc();
         let quiet = ButtonStyle::Quiet;
-        let open = style::icon_button(
-            lucide::FOLDER_PLUS,
-            wt.add_project,
+        let opacity = fade_in(expand_progress, COLLAPSE_FADE_THRESHOLD);
+        let body_cs = cs.with_alpha(opacity);
+        let settings = style::control_with(
+            row![
+                lucide::SETTINGS.sized(13.5).color(body_cs.muted),
+                style::ui_text(wt.settings_title)
+                    .size(style::scaled(TypeScale::CAPTION))
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Center),
             quiet,
-            Some(Message::OpenFolder),
-        );
-        let compose = style::icon_button(
-            lucide::SQUARE_PEN,
-            wt.new_thread_shortcut,
+        )
+        .size(Size::Sm)
+        .padding_x(6.0)
+        .on_press(Message::Settings);
+        let usage = style::control_with(
+            row![
+                lucide::CHART_NO_AXES_COLUMN
+                    .sized(13.5)
+                    .color(body_cs.muted),
+                style::ui_text(wt.usage_title)
+                    .size(style::scaled(TypeScale::CAPTION))
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Center),
             quiet,
-            view.project.map(|_| Message::NewThread),
-        );
-        let settings = style::icon_button(
-            lucide::SETTINGS,
-            wt.settings_title,
-            quiet,
-            Some(Message::Settings),
-        );
-        let usage = style::icon_button(
-            lucide::CHART_NO_AXES_COLUMN,
-            wt.usage_title,
-            quiet,
-            Some(Message::Usage),
-        );
+        )
+        .size(Size::Sm)
+        .padding_x(6.0)
+        .on_press(Message::Usage);
         let update: Option<Element<'a, Message>> = view.updates.enabled().then(|| {
             let action = view.updates.action().map(Message::Update);
-            let trigger: Element<_> = if !self.collapsed
-                && let Some(label) = view.updates.sidebar_label()
-            {
+            let trigger: Element<_> = if let Some(label) = view.updates.sidebar_label() {
                 style::control(label, quiet)
                     .size(Size::Sm)
                     .disabled(action.is_none())
@@ -512,100 +740,198 @@ impl Sidebar {
             };
             tooltip(trigger, view.updates.description()).into()
         });
-        let body: Element<_> = if self.collapsed {
-            column![
-                open,
-                compose,
-                Space::new().height(Fill),
-                settings,
-                usage,
-                update
-            ]
-            .padding([7, 8])
-            .spacing(4)
-            .into()
-        } else {
-            let dark = style::is_dark(cs.sidebar);
-            let search_bg =
-                style::mix_color(cs.sidebar, cs.background, if dark { 0.42 } else { 0.55 });
-            let search_border = cs.line.scale_alpha(0.85);
-            let mut search_row = row![
-                lucide::SEARCH.sized(13).color(cs.muted),
-                input(wt.search_placeholder, &self.search)
-                    .id(SEARCH)
-                    .on_input(Message::Search)
-                    .chromeless(true)
-                    .padding([0, 0])
-                    .text_size(style::text_size())
-                    .width(Fill),
-            ]
-            .spacing(6)
-            .align_y(Center)
+
+        let projects = self.project_accordion(view, now, body_cs);
+        let actions = container(projects)
+            .padding(Padding {
+                top: 4.0,
+                right: 8.0,
+                bottom: 4.0,
+                left: 8.0,
+            })
             .width(Fill);
-            if !self.search.is_empty() {
-                search_row = search_row.push(
-                    style::icon_control(
-                        lucide::X,
-                        ButtonStyle::Quiet,
-                        Some(Message::Search(String::new())),
-                    )
-                    .size(Size::IconXs),
-                );
-            }
-            let search = container(search_row)
-                .height(28)
-                .align_y(Center)
-                .padding([0, 8])
-                .width(Fill)
-                .style(move |_| container::Style {
-                    background: Some(search_bg.into()),
-                    border: iced::border::rounded(6.0).width(1).color(search_border),
-                    ..Default::default()
-                });
-            let projects = style::icon_button(
-                lucide::FOLDER,
-                if self.projects {
-                    wt.hide_projects
-                } else {
-                    wt.show_projects
-                },
-                if self.projects {
-                    ButtonStyle::Selected
-                } else {
-                    quiet
-                },
-                Some(Message::ToggleProjects),
-            );
-            let toolbar = row![search, projects, open, compose]
-                .padding([4, 8])
-                .spacing(4)
-                .align_y(Center);
-            let footer = row![settings, usage, update]
-                .align_y(Center)
-                .spacing(4)
-                .padding([3, 6]);
-            column![
-                toolbar,
-                scrolling::vertical(self.list(view, now, cs).padding([5, 6]), |scroll| scroll
-                    .id("thread-list")
-                    .width(Fill)
-                    .height(Fill)),
-                separator(),
-                footer,
-            ]
-            .spacing(3)
-            .padding(iced::Padding::ZERO.top(3))
-            .into()
+        let footer = row![settings, usage, Space::new().width(Fill), update]
+            .align_y(Center)
+            .spacing(2)
+            .padding([0, 10])
+            .height(44);
+        let expanded_body = column![
+            actions,
+            style::hairline_h(body_cs.border_subtle, 12.0),
+            scrolling::vertical(self.list(view, now, body_cs).padding([6, 8]), |scroll| {
+                scroll.id("thread-list").width(Fill).height(Fill)
+            }),
+            style::hairline_h(body_cs.border_subtle, 12.0),
+            footer,
+        ]
+        .spacing(0);
+        let layout_width = if expand_progress >= 1.0 - MOTION_EPSILON {
+            width
+        } else {
+            self.last_expanded_width.get().max(width)
         };
+        let content_width = (width - 1.0).max(0.0);
+        let body = motion::clipped_width(
+            content_width,
+            layout_width,
+            motion::reveal(Vector::ZERO, 1.0, opacity, expanded_body).interactive(!self.collapsed),
+        )
+        .interactive(!self.collapsed);
+
         let base = row![
             style::surface(body, cs.sidebar, 0.0)
-                .width(width - 1.0)
+                .width(content_width)
                 .height(Fill),
             vertical_separator(),
         ]
+        .width(width)
         .height(Fill)
         .into();
         dialog::view(base, self.dialog.as_ref(), now, cs)
+    }
+
+    fn project_accordion<'a>(
+        &self,
+        view: &View<'a>,
+        now: OffsetDateTime,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let wt = i18n::workbench();
+        let projects = list::ordered_projects(view.workspace, view.project_order, now, None);
+        let chevron = if self.projects {
+            lucide::CHEVRON_DOWN
+        } else {
+            lucide::CHEVRON_RIGHT
+        };
+        let trigger = style::control_with(
+            row![
+                style::ui_text(wt.projects_title)
+                    .size(style::scaled(TypeScale::CAPTION))
+                    .font(style::ui_font_medium())
+                    .color(cs.muted),
+                style::ui_text(projects.len().to_string())
+                    .size(style::scaled(TypeScale::MICRO))
+                    .color(cs.faint),
+                chevron.sized(12).color(cs.faint),
+                Space::new().width(Fill),
+            ]
+            .spacing(6)
+            .align_y(Center)
+            .width(Fill),
+            ButtonStyle::Quiet,
+        )
+        .size(Size::Sm)
+        .width(Fill)
+        .padding_x(7.0)
+        .on_press(Message::ToggleProjects);
+
+        let add_project = section_action_button(
+            lucide::FOLDER_PLUS,
+            wt.add_project,
+            Some(Message::OpenFolder),
+            cs,
+        );
+        let new_thread = section_action_button(
+            lucide::SQUARE_PEN,
+            wt.new_thread_shortcut,
+            view.project.map(|_| Message::NewThread),
+            cs,
+        );
+
+        let header_row = row![trigger, add_project, new_thread]
+            .align_y(Center)
+            .spacing(2)
+            .width(Fill);
+
+        let progress = self
+            .projects_spring
+            .effective(if self.projects { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        if !self.projects && progress <= MOTION_EPSILON {
+            return header_row.into();
+        }
+
+        let content: Element<'a, Message> = if projects.is_empty() {
+            container(
+                style::ui_text(wt.empty_add_project)
+                    .size(style::scaled(TypeScale::CAPTION))
+                    .color(cs.muted),
+            )
+            .padding(Padding::ZERO.left(8).top(4).bottom(4))
+            .into()
+        } else {
+            let count = projects.len();
+            let mut items = Column::new().width(Fill).spacing(2);
+            for project in projects {
+                items = items.push(list::project_row(project, view));
+            }
+            let padded = items.padding(Padding::ZERO.top(2).bottom(2));
+            let body: Element<'a, Message> = if count > 6 {
+                container(scrolling::vertical(padded, |scroll| scroll.width(Fill)))
+                    .max_height(180.0)
+                    .into()
+            } else {
+                padded.into()
+            };
+            container(body)
+                .padding(Padding::ZERO.top(2))
+                .width(Fill)
+                .into()
+        };
+
+        column![
+            header_row,
+            motion::collapse(progress, self.projects, content).fade(true)
+        ]
+        .width(Fill)
+        .into()
+    }
+}
+
+fn section_action_button<'a>(
+    icon: shadcn_iced::Icon,
+    label: &'a str,
+    on_press: Option<Message>,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let disabled = on_press.is_none();
+    tooltip(
+        Pressable::new(container(icon.sized(14)).center(Fill))
+            .width(24)
+            .height(24)
+            .on_press_maybe(on_press)
+            .style(move |_theme, status| {
+                if disabled {
+                    return iced_button::Style {
+                        background: None,
+                        text_color: cs.faint,
+                        border: border::rounded(Radius::SM),
+                        ..Default::default()
+                    };
+                }
+                let (background, text_color) = match status {
+                    iced_button::Status::Hovered => (Some(cs.hover), cs.text),
+                    iced_button::Status::Pressed => (Some(cs.selected), cs.accent),
+                    _ => (None, cs.muted),
+                };
+                iced_button::Style {
+                    background: background.map(Into::into),
+                    text_color,
+                    border: border::rounded(Radius::SM),
+                    ..Default::default()
+                }
+            }),
+        label,
+    )
+    .side(Side::Bottom)
+    .into()
+}
+
+fn fade_in(progress: f32, threshold: f32) -> f32 {
+    if progress >= threshold {
+        1.0
+    } else {
+        (progress / threshold).clamp(0.0, 1.0)
     }
 }
 

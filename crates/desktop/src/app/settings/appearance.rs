@@ -10,10 +10,12 @@ use ice::{
 use ice_ui::{input::input, select::select};
 use iced::{
     Center, Element, Fill, Length, Task, border,
-    widget::{Space, column, container, row},
+    widget::{Space, button as iced_button, column, container, row},
 };
 use serde::{Deserialize, Serialize};
-use shadcn_iced::{button::Size as ButtonSize, dialog::dialog, icon::lucide, switch::switch};
+use shadcn_iced::{
+    button::Size as ButtonSize, dialog::dialog, icon::lucide, primitive::Pressable, switch::switch,
+};
 use uuid::Uuid;
 
 use super::{Action, Message as SettingsMessage, Settings, group_keyed, setting};
@@ -289,7 +291,7 @@ impl Editor {
             return base;
         };
         let mode = self.mode.unwrap_or(draft.theme.appearance);
-        let preview = preview(&draft.id, Some(&draft.theme), mode);
+        let preview = preview(&draft.id, Some(&draft.theme), mode, cs.opacity);
         let mut content = column![
             preview,
             input(t.theme_name_placeholder, &draft.theme.name)
@@ -403,14 +405,20 @@ pub(super) fn view<'a>(
         (Appearance::Dark, lucide::MOON, t.mode_dark),
         (Appearance::System, lucide::MONITOR, t.mode_system),
     ] {
+        let active = current == mode;
+        let mut caption = style::ui_text(label).size(style::scaled(13.0));
+        if active {
+            caption = caption.font(style::ui_font_medium());
+        }
         let control = style::control_with(
             row![
-                icon.sized(15),
-                style::ui_text(label).size(style::scaled(13.0))
+                icon.sized(15)
+                    .color(if active { cs.accent } else { cs.muted }),
+                caption,
             ]
             .spacing(7)
             .align_y(Center),
-            if current == mode {
+            if active {
                 ButtonStyle::Selected
             } else {
                 ButtonStyle::Quiet
@@ -422,33 +430,54 @@ pub(super) fn view<'a>(
     }
     let mut library = column![].spacing(10);
     for chunk in BUILT_IN_THEMES.chunks(3) {
-        let mut cards = row![].spacing(8);
+        let mut cards = row![].spacing(10);
         for &(id, name) in chunk {
             let selected = normalize_theme_id(&themes.default_theme) == id;
+            let mut label = style::ui_text(name)
+                .size(style::scaled(12.0))
+                .color(if selected { cs.text } else { cs.muted });
+            if selected {
+                label = label.font(style::ui_font_medium());
+            }
+            let badge = selected.then(|| lucide::CHECK.sized(12).color(cs.accent));
+            let card_body = column![
+                row![
+                    preview(id, None, Appearance::Light, cs.opacity),
+                    preview(id, None, Appearance::Dark, cs.opacity)
+                ]
+                .spacing(4),
+                row![label, Space::new().width(Fill), badge].align_y(Center),
+            ]
+            .spacing(6)
+            .width(Fill);
             cards = cards.push(
-                style::control_with(
-                    column![
-                        row![
-                            preview(id, None, Appearance::Light),
-                            preview(id, None, Appearance::Dark)
-                        ]
-                        .spacing(4),
-                        style::ui_text(name).size(style::scaled(12.0)),
-                    ]
-                    .spacing(6)
-                    .width(Fill),
-                    if selected {
-                        ButtonStyle::Selected
-                    } else {
-                        ButtonStyle::Outline
-                    },
-                )
-                .width(Fill)
-                .height(Length::Shrink)
-                .padding([8, 8])
-                .on_press_maybe(
-                    enabled.then(|| message(Message::Change(Change::Select(id.to_owned())))),
-                ),
+                Pressable::new(card_body)
+                    .width(Fill)
+                    .padding([8, 8])
+                    .on_press_maybe(
+                        enabled.then(|| message(Message::Change(Change::Select(id.to_owned())))),
+                    )
+                    .style(move |_theme, status| {
+                        let hovered = matches!(
+                            status,
+                            iced_button::Status::Hovered | iced_button::Status::Pressed
+                        );
+                        let (bg, stroke, width) = if selected {
+                            (cs.selected, cs.accent.scale_alpha(0.65), 1.5)
+                        } else if hovered {
+                            (cs.hover, cs.border, 1.0)
+                        } else {
+                            (cs.surface_subtle, cs.border_subtle, 1.0)
+                        };
+                        iced_button::Style {
+                            background: Some(bg.into()),
+                            text_color: cs.text,
+                            border: border::rounded(style::Radius::MD)
+                                .color(stroke)
+                                .width(width),
+                            ..Default::default()
+                        }
+                    }),
             );
         }
         library = library.push(cards);
@@ -501,14 +530,52 @@ pub(super) fn view<'a>(
             actions,
         ));
     }
+    let action_pill =
+        |icon: shadcn_iced::Icon, label: &'static str, on_press: Option<SettingsMessage>| {
+            let active = on_press.is_some();
+            let ink = if active { cs.text } else { cs.muted };
+            Pressable::new(
+                row![
+                    icon.sized(13)
+                        .color(if active { cs.muted } else { cs.faint }),
+                    style::ui_text(label)
+                        .size(style::scaled(12.0))
+                        .font(style::ui_font_medium())
+                        .color(ink),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .padding([6, 12])
+            .on_press_maybe(on_press)
+            .style(move |_theme, status| {
+                let hovered = active
+                    && matches!(
+                        status,
+                        iced_button::Status::Hovered | iced_button::Status::Pressed
+                    );
+                let bg = if hovered { cs.hover } else { cs.surface_subtle };
+                let stroke = if hovered { cs.border_strong } else { cs.border };
+                iced_button::Style {
+                    background: Some(bg.into()),
+                    text_color: ink,
+                    border: border::rounded(style::Radius::SM).color(stroke).width(1),
+                    ..Default::default()
+                }
+            })
+        };
     library = library.push(
         row![
-            style::control(t.theme_create, ButtonStyle::Quiet)
-                .size(ButtonSize::Sm)
-                .on_press_maybe(enabled.then(|| message(Message::New))),
-            style::control(t.theme_add, ButtonStyle::Quiet)
-                .size(ButtonSize::Sm)
-                .on_press_maybe(enabled.then(|| message(Message::Import))),
+            action_pill(
+                lucide::PLUS,
+                t.theme_create,
+                enabled.then(|| message(Message::New)),
+            ),
+            action_pill(
+                lucide::UPLOAD,
+                t.theme_add,
+                enabled.then(|| message(Message::Import)),
+            ),
         ]
         .spacing(8),
     );
@@ -533,6 +600,7 @@ fn preview(
     id: &str,
     theme: Option<&ThemeFile>,
     mode: Appearance,
+    opacity: f32,
 ) -> Element<'static, SettingsMessage> {
     let prefs = ThemePreferences {
         default_theme: id.to_owned(),
@@ -543,27 +611,84 @@ fn preview(
         ..Default::default()
     };
     let (_, colors) = style::Appearance::Light.environment(&prefs, iced::theme::Mode::None);
-    container(
-        row![
-            style::surface(Space::new().width(Fill).height(42), colors.sidebar, 4.0).width(Fill),
-            column![
-                style::surface(Space::new().width(Fill).height(5), colors.muted, 2.0).width(Fill),
-                style::surface(Space::new().width(18).height(5), colors.accent, 2.0),
-            ]
-            .spacing(5)
-            .width(Fill),
+    let colors = colors.with_alpha(opacity);
+    let dots = row![
+        style::surface(
+            Space::new().width(4).height(4),
+            colors.danger.scale_alpha(0.75),
+            99.0
+        ),
+        style::surface(
+            Space::new().width(4).height(4),
+            colors.warning.scale_alpha(0.75),
+            99.0
+        ),
+        style::surface(
+            Space::new().width(4).height(4),
+            colors.success.scale_alpha(0.75),
+            99.0
+        ),
+    ]
+    .spacing(3);
+    let sidebar = style::surface(
+        column![
+            dots,
+            style::surface(Space::new().width(Fill).height(4), colors.selected, 2.0),
+            style::surface(
+                Space::new().width(Fill).height(3),
+                colors.muted.scale_alpha(0.35),
+                2.0
+            ),
         ]
-        .spacing(6)
-        .padding(6)
-        .align_y(Center),
+        .spacing(4)
+        .padding(5),
+        colors.sidebar,
+        4.0,
     )
-    .width(Fill)
-    .style(move |_| container::Style {
-        background: Some(colors.background.into()),
-        border: border::rounded(6.0).color(colors.selected).width(1),
-        ..Default::default()
-    })
-    .into()
+    .width(Length::FillPortion(2))
+    .height(40);
+    let canvas = column![
+        style::surface(
+            Space::new().width(Fill).height(5),
+            colors.surface_subtle,
+            3.0
+        ),
+        style::surface(
+            Space::new().width(Fill).height(4),
+            colors.muted.scale_alpha(0.45),
+            2.0
+        ),
+        Space::new().height(Fill),
+        style::bordered_surface(
+            row![
+                style::surface(
+                    Space::new().width(Fill).height(3),
+                    colors.faint.scale_alpha(0.5),
+                    2.0
+                ),
+                style::surface(Space::new().width(10).height(5), colors.accent, 99.0),
+            ]
+            .spacing(4)
+            .align_y(Center)
+            .padding([3, 4]),
+            colors.surface,
+            colors.border_subtle,
+            4.0,
+        ),
+    ]
+    .spacing(3)
+    .width(Length::FillPortion(3))
+    .height(40);
+    container(row![sidebar, canvas].spacing(5).padding(5).align_y(Center))
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(colors.background.into()),
+            border: border::rounded(style::Radius::SM)
+                .color(colors.border)
+                .width(1),
+            ..Default::default()
+        })
+        .into()
 }
 
 fn validate(id: &str, theme: &ThemeFile) -> io::Result<()> {

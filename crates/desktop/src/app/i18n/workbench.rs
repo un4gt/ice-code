@@ -21,21 +21,6 @@ pub(in crate::app) struct Text {
     pub(in crate::app) open_workspace: &'static str,
     pub(in crate::app) opening_workspace: &'static str,
     pub(in crate::app) add_project: &'static str,
-    pub(in crate::app) home_title: &'static str,
-    pub(in crate::app) home_subtitle: &'static str,
-    pub(in crate::app) home_connecting: &'static str,
-    pub(in crate::app) home_action_local_desc: &'static str,
-    pub(in crate::app) home_action_new_desc: &'static str,
-    pub(in crate::app) home_action_clone_desc: &'static str,
-    pub(in crate::app) home_recent_projects: &'static str,
-    pub(in crate::app) home_recent_threads: &'static str,
-    pub(in crate::app) home_agents_title: &'static str,
-    pub(in crate::app) home_agents_configure: &'static str,
-    pub(in crate::app) home_agents_empty: &'static str,
-    pub(in crate::app) home_shortcuts_title: &'static str,
-    pub(in crate::app) home_shortcut_palette: &'static str,
-    pub(in crate::app) home_shortcut_open: &'static str,
-    pub(in crate::app) home_shortcut_terminal: &'static str,
     pub(in crate::app) archived_thread_unavailable: &'static str,
     pub(in crate::app) could_not_open_file: &'static str,
     pub(in crate::app) no_supported_editor: &'static str,
@@ -55,8 +40,7 @@ pub(in crate::app) struct Text {
     pub(in crate::app) new_thread_shortcut: &'static str,
     pub(in crate::app) usage_title: &'static str,
     pub(in crate::app) search_placeholder: &'static str,
-    pub(in crate::app) hide_projects: &'static str,
-    pub(in crate::app) show_projects: &'static str,
+    pub(in crate::app) projects_title: &'static str,
     pub(in crate::app) regenerating: &'static str,
     pub(in crate::app) regenerating_title: &'static str,
 
@@ -138,21 +122,6 @@ const EN: Text = Text {
     open_workspace: "Open a workspace",
     opening_workspace: "Opening workspace…",
     add_project: "Add project",
-    home_title: "Home",
-    home_subtitle: "Open a local repository, start a fresh folder, or clone from Git to begin.",
-    home_connecting: "Connecting to local workspace…",
-    home_action_local_desc: "Open an existing repository on this machine",
-    home_action_new_desc: "Initialize a fresh project folder",
-    home_action_clone_desc: "Clone a Git repository from URL",
-    home_recent_projects: "Recent workspaces",
-    home_recent_threads: "Recent threads",
-    home_agents_title: "Agents",
-    home_agents_configure: "Configure",
-    home_agents_empty: "No coding agents detected yet",
-    home_shortcuts_title: "Shortcuts",
-    home_shortcut_palette: "Command palette",
-    home_shortcut_open: "Open project",
-    home_shortcut_terminal: "Toggle terminal",
     archived_thread_unavailable: "The archived thread is unavailable",
     could_not_open_file: "Could not open file",
     no_supported_editor: "No supported local editor detected",
@@ -171,8 +140,7 @@ const EN: Text = Text {
     new_thread_shortcut: "New thread (Ctrl+N)",
     usage_title: "Usage",
     search_placeholder: "Search",
-    hide_projects: "Hide projects",
-    show_projects: "Show projects",
+    projects_title: "Projects",
     regenerating: "Regenerating…",
     regenerating_title: "Regenerating title…",
 
@@ -252,21 +220,6 @@ const ZH_CN: Text = Text {
     open_workspace: "打开工作区",
     opening_workspace: "正在打开工作区…",
     add_project: "添加项目",
-    home_title: "首页",
-    home_subtitle: "选择一个本地代码仓库、新建项目目录或克隆 Git 仓库即可开始协作。",
-    home_connecting: "正在连接本地工作区…",
-    home_action_local_desc: "打开本机已有的代码目录",
-    home_action_new_desc: "初始化一个全新的项目目录",
-    home_action_clone_desc: "从远端地址克隆 Git 仓库",
-    home_recent_projects: "最近工作区",
-    home_recent_threads: "最近会话",
-    home_agents_title: "可用代理",
-    home_agents_configure: "配置",
-    home_agents_empty: "暂未检测到已就绪的代理",
-    home_shortcuts_title: "快捷键",
-    home_shortcut_palette: "命令面板",
-    home_shortcut_open: "打开项目",
-    home_shortcut_terminal: "切换终端",
     archived_thread_unavailable: "该已归档会话不可用",
     could_not_open_file: "无法打开文件",
     no_supported_editor: "未检测到受支持的本地编辑器",
@@ -285,8 +238,7 @@ const ZH_CN: Text = Text {
     new_thread_shortcut: "新建会话 (Ctrl+N)",
     usage_title: "用量",
     search_placeholder: "搜索",
-    hide_projects: "隐藏项目列表",
-    show_projects: "显示项目列表",
+    projects_title: "项目",
     regenerating: "正在重新生成…",
     regenerating_title: "正在重新生成标题…",
 
@@ -470,26 +422,6 @@ impl Locale {
                 }
             }
             Self::ZhCn => format!("{count} 个附件"),
-        }
-    }
-
-    pub(in crate::app) fn home_project_threads(self, count: usize) -> String {
-        match self {
-            Self::En => {
-                if count == 1 {
-                    "1 thread".into()
-                } else {
-                    format!("{count} threads")
-                }
-            }
-            Self::ZhCn => format!("{count} 个会话"),
-        }
-    }
-
-    pub(in crate::app) fn home_agents_ready(self, ready: usize, total: usize) -> String {
-        match self {
-            Self::En => format!("{ready}/{total} ready"),
-            Self::ZhCn => format!("{ready}/{total} 已就绪"),
         }
     }
 }

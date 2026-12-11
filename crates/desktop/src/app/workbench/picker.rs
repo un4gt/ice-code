@@ -124,25 +124,6 @@ impl Picker {
         (state, focus_input())
     }
 
-    pub(super) fn with_source(
-        base_dir: Option<&str>,
-        cwd: PathBuf,
-        source: Source,
-    ) -> (Self, Task<Message>) {
-        let base_dir = paths::initial_query(base_dir, false);
-        let mut state = Self::new_state(
-            Step::Sources {
-                query: String::new(),
-            },
-            false,
-            base_dir,
-            cwd,
-            None,
-        );
-        let task = state.enter_source(source, false);
-        (state, task)
-    }
-
     pub(super) fn remote(
         server: crate::app::settings::providers::remote::Remote,
     ) -> (Self, Task<Message>) {

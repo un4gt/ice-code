@@ -143,6 +143,7 @@ impl Permissions {
             .side(Side::Top)
             .align(Align::End)
             .offset(6.0)
+            .animate(false)
             .into()
     }
 }

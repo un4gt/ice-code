@@ -744,8 +744,9 @@ fn tokens(value: u64) -> String {
     if amount
         .split_once('.')
         .is_some_and(|(_, fraction)| fraction.bytes().all(|byte| byte == b'0'))
+        && let Some(dot) = amount.find('.')
     {
-        amount.truncate(amount.find('.').expect("decimal separator"));
+        amount.truncate(dot);
     }
     format!("{amount}{}", ["K", "M", "B", "T"][unit])
 }

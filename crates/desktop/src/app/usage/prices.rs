@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ice::config::ConfigFile;
 use ice_code_server::usage::PriceOverride;
 use iced::{
-    Center, Element, Fill, Length, border,
+    Center, Color, Element, Fill, Length, border,
     widget::{Space, column, container, row, text},
 };
 use shadcn_iced::{
@@ -16,6 +16,8 @@ use shadcn_iced::{
     scroll_area::scroll_area,
     theme::tokens,
 };
+
+use crate::app::motion::{self, Presence, SpringParams};
 
 use super::{
     ButtonStyle, Colors, Message as UsageMessage,
@@ -49,12 +51,24 @@ pub(in crate::app) enum Message {
     Save,
 }
 
-#[derive(Default)]
 pub(super) struct Prices {
     entries: Entries,
     editor: Option<Editor>,
+    presence: Presence,
     config: Option<ConfigFile>,
     load_error: Option<String>,
+}
+
+impl Default for Prices {
+    fn default() -> Self {
+        Self {
+            entries: Entries::new(),
+            editor: None,
+            presence: Presence::closed(SpringParams::GENTLE),
+            config: None,
+            load_error: None,
+        }
+    }
 }
 
 struct Editor {
@@ -83,6 +97,17 @@ impl PriceRow {
 }
 
 impl Prices {
+    pub(super) fn is_animating(&self) -> bool {
+        self.presence.is_animating()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.presence.step(dt);
+        if self.presence.is_dismissed() {
+            self.editor = None;
+        }
+    }
+
     pub(super) fn restore(&mut self, config: ConfigFile) {
         match config.read_section("usage_prices") {
             Ok(entries) => self.entries = entries.unwrap_or_default(),
@@ -120,11 +145,19 @@ impl Prices {
     }
 
     pub(super) fn close(&mut self) {
+        self.presence.hide();
+        if self.presence.is_dismissed() {
+            self.editor = None;
+        }
+    }
+
+    pub(super) fn close_immediate(&mut self) {
         self.editor = None;
+        self.presence.snap(false);
     }
 
     pub(super) fn is_open(&self) -> bool {
-        self.editor.is_some()
+        self.presence.is_open()
     }
 
     pub(super) fn open(
@@ -148,6 +181,7 @@ impl Prices {
             error: self.load_error.clone(),
             saved: false,
         });
+        self.presence.restart_open();
     }
 
     pub(super) fn update(&mut self, message: Message) {
@@ -225,15 +259,26 @@ impl Prices {
         base: Element<'a, UsageMessage>,
         cs: Colors,
     ) -> Element<'a, UsageMessage> {
-        let content = self.editor.as_ref().map(|editor| self.view(editor, cs));
+        let mounted = self.presence.is_mounted() && self.editor.is_some();
+        let open = self.presence.is_open() && self.editor.is_some();
+        let progress = self.presence.progress();
+        let content: Option<Element<'a, UsageMessage>> = if mounted {
+            let modal_cs = cs.with_alpha(motion::modal_opacity(progress, open));
+            self.editor.as_ref().map(|editor| {
+                motion::modal_reveal(progress, open, self.view(editor, modal_cs)).into()
+            })
+        } else {
+            None
+        };
+        let dark = cs.dark;
         Layer::new(
             base,
             content.unwrap_or_else(|| Space::new().into()),
-            self.editor.is_some(),
+            mounted,
         )
         .animation(Animation::None)
         .padding(dialog::LAYER_PADDING)
-        .backdrop_with(dialog::backdrop)
+        .backdrop_with(move |_| Color::BLACK.scale_alpha(motion::backdrop_alpha(progress, dark)))
         .on_dismiss(UsageMessage::Prices(Message::Close))
         .into()
     }

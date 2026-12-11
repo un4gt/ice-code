@@ -1,6 +1,5 @@
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Location {
-    Home,
     Workspace {
         project: String,
         thread: Option<String>,

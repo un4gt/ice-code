@@ -2,15 +2,18 @@ use std::borrow::Cow;
 
 use ice::orchestration::{Subagent, SubagentStatus, Thread, record_subagents};
 use ice_code_server::local::Session;
+use ice_ui::button::{self, Variant};
 use iced::{
     Center, Element, Fill, Task,
     widget::{column, container, row},
 };
-use shadcn_iced::icon::lucide;
+use shadcn_iced::{icon::lucide, primitive::Pressable};
 
 use super::{control, error_text, label};
 use crate::app::{
-    i18n, scrolling,
+    i18n,
+    motion::{self, Spring, SpringParams},
+    scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -25,19 +28,43 @@ pub(in crate::app) enum Message {
     },
 }
 
-#[derive(Default)]
 pub(super) struct Pane {
     thread: Option<String>,
     has_native_history: bool,
     had_active_run: bool,
     selection: u64,
     open: bool,
+    open_spring: Spring,
     loading: bool,
     history: Option<Vec<Subagent>>,
     error: Option<String>,
 }
 
+impl Default for Pane {
+    fn default() -> Self {
+        Self {
+            thread: None,
+            has_native_history: false,
+            had_active_run: false,
+            selection: 0,
+            open: false,
+            open_spring: Spring::settled(0.0, SpringParams::SNAPPY),
+            loading: false,
+            history: None,
+            error: None,
+        }
+    }
+}
+
 impl Pane {
+    pub(super) fn is_animating(&self) -> bool {
+        self.open_spring.is_active()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.open_spring.step(dt);
+    }
+
     pub(super) fn sync(
         &mut self,
         thread: Option<&Thread>,
@@ -48,6 +75,7 @@ impl Pane {
             self.thread = id.map(ToOwned::to_owned);
             self.selection += 1;
             self.open = false;
+            self.open_spring.snap_to(0.0);
             self.loading = false;
             self.history = None;
             self.error = None;
@@ -103,6 +131,8 @@ impl Pane {
         match message {
             Message::Toggle => {
                 self.open = !self.open;
+                self.open_spring
+                    .animate_to(if self.open { 1.0 } else { 0.0 });
                 if self.open {
                     return self.load(session, true);
                 }
@@ -211,9 +241,14 @@ impl Pane {
             )
             .on_press(Message::Toggle),
         );
-        if self.open {
+        let progress = self
+            .open_spring
+            .effective(if self.open { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        if self.open || progress > 0.001 {
+            let mut section = column![];
             if self.loading {
-                body = body.push(
+                section = section.push(
                     container(
                         style::ui_text(pt.reading_agent_history)
                             .size(style::scaled(12.0))
@@ -223,11 +258,12 @@ impl Pane {
                 );
             }
             if let Some(error) = &self.error {
-                body = body.push(error_text(error, cs)).push(
+                section = section.push(error_text(error, cs)).push(
                     style::control(pt.retry_history, ButtonStyle::Quiet).on_press(Message::Load),
                 );
             }
-            body = body.push(agent_list(&previous, cs));
+            section = section.push(agent_list(&previous, cs));
+            body = body.push(motion::collapse(progress, self.open, section).fade(true));
         }
         Some(body.padding([4, 6]).into())
     }
@@ -259,7 +295,7 @@ fn agent_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
         .model
         .as_deref()
         .map_or_else(|| status.to_owned(), |model| format!("{status} · {model}"));
-    control(
+    Pressable::new(
         row![
             lucide::BOT.sized(14).color(cs.muted),
             column![
@@ -271,11 +307,16 @@ fn agent_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
             .width(Fill)
             .spacing(2)
         ]
-        .height(style::scaled(42.0))
-        .padding([2, 8])
+        .width(Fill)
+        .height(Fill)
         .spacing(8)
         .align_y(Center),
     )
+    .width(Fill)
+    .height(style::scaled(42.0))
+    .padding([2, 8])
+    .focusable(true)
+    .style(|theme, status| button::style(theme, status, Variant::Ghost))
     .on_press(Message::Select(agent.id.clone()))
     .into()
 }

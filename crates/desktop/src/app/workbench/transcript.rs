@@ -21,7 +21,6 @@ use iced::{
 };
 use shadcn_iced::{
     dialog,
-    empty::empty,
     icon::lucide,
     primitive::{Layer, layer::Animation},
     scroll_area::scroll_area,
@@ -30,8 +29,8 @@ use uuid::Uuid;
 
 use super::{composer::PendingMessage, gallery, right_panel::patch};
 use crate::app::{
-    i18n,
-    style::{self, ButtonStyle, Colors},
+    i18n, motion,
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
 };
 
 mod cards;
@@ -155,8 +154,12 @@ pub(super) struct Transcript {
     pub(super) images: media::Images,
     changes: HashMap<Uuid, Changes>,
     expanded: HashSet<Disclosure>,
+    disclosure_springs: motion::SpringMap<Disclosure>,
+    jump_latest: motion::Presence,
     wrap_overrides: HashSet<prose::CodeKey>,
     preview: Option<Preview>,
+    closing_preview: Option<Preview>,
+    preview_presence: motion::Presence,
 }
 
 impl Default for Transcript {
@@ -173,19 +176,53 @@ impl Default for Transcript {
             images: media::Images::default(),
             changes: HashMap::new(),
             expanded: HashSet::new(),
+            disclosure_springs: motion::SpringMap::new(motion::SpringParams::SNAPPY),
+            jump_latest: motion::Presence::closed(motion::SpringParams::MICRO),
             wrap_overrides: HashSet::new(),
             preview: None,
+            closing_preview: None,
+            preview_presence: motion::Presence::closed(motion::SpringParams::SNAPPY),
         }
     }
 }
 
 impl Transcript {
+    pub(super) fn is_animating(&self) -> bool {
+        self.disclosure_springs.is_animating()
+            || self.jump_latest.is_animating()
+            || self.preview_presence.is_animating()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.disclosure_springs.advance(dt, true);
+        self.jump_latest.step(dt);
+        self.preview_presence.step(dt);
+        if self.preview_presence.is_dismissed() {
+            self.closing_preview = None;
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
 
     pub(super) fn dismiss(&mut self) -> bool {
-        self.preview.take().is_some()
+        let Some(previous) = self.preview.take() else {
+            return false;
+        };
+        if motion::is_enabled() {
+            self.closing_preview = Some(previous);
+            self.preview_presence.hide();
+        } else {
+            self.closing_preview = None;
+            self.preview_presence.snap(false);
+        }
+        true
+    }
+
+    fn set_follow(&mut self, follow: bool) {
+        self.follow = follow;
+        self.jump_latest.set_open(!follow);
     }
 
     pub(super) fn sync(
@@ -311,7 +348,7 @@ impl Transcript {
 
     pub(super) fn follow_latest(&mut self, thread: &str) -> Task<Message> {
         self.pending_jump = None;
-        self.follow = true;
+        self.set_follow(true);
         latest(thread)
     }
 
@@ -328,7 +365,7 @@ impl Transcript {
                 position,
             } => {
                 if self.thread.as_ref() == Some(&id) && self.pending_jump.is_none() {
-                    self.follow = remaining <= 28.0;
+                    self.set_follow(remaining <= 28.0);
                     self.position = position;
                     if !self.follow
                         && let Some(thread) = thread
@@ -386,9 +423,10 @@ impl Transcript {
                     {
                         self.expanded.insert(Disclosure::TurnWork(run.id));
                     }
-                    self.follow = false;
-                    self.pending_jump = Some(message.clone());
-                    return navigation::jump(thread_id, &message);
+                    let task = navigation::jump(thread_id, &message);
+                    self.set_follow(false);
+                    self.pending_jump = Some(message);
+                    return task;
                 }
             }
             Message::Located {
@@ -408,7 +446,7 @@ impl Transcript {
             Message::Located { .. } => {}
             Message::Latest => {
                 self.pending_jump = None;
-                self.follow = true;
+                self.set_follow(true);
                 if let Some(thread) = &self.thread {
                     return latest(thread);
                 }
@@ -440,8 +478,11 @@ impl Transcript {
             | Message::OpenThread(_)
             | Message::Fork { .. } => {}
             Message::Toggle(key) => {
-                if !self.expanded.remove(&key) {
-                    self.expanded.insert(key);
+                if self.expanded.remove(&key) {
+                    self.disclosure_springs.animate_to(key, 1.0, 0.0);
+                } else {
+                    self.expanded.insert(key.clone());
+                    self.disclosure_springs.animate_to(key, 0.0, 1.0);
                 }
             }
             Message::WrapCode(key) => {
@@ -491,14 +532,47 @@ impl Transcript {
                     let _ = open::that_detached(folder);
                 }
             }
-            Message::InspectDiff(id, file) => self.preview = Some(Preview::Diff(id, file)),
-            Message::ClosePreview => self.preview = None,
+            Message::InspectDiff(id, file) => {
+                let opening = self.preview.is_none();
+                self.preview = Some(Preview::Diff(id, file));
+                self.closing_preview = None;
+                if opening {
+                    self.preview_presence.restart_open();
+                } else {
+                    self.preview_presence.show();
+                }
+            }
+            Message::ClosePreview => {
+                let _ = self.dismiss();
+            }
         }
         Task::none()
     }
 
     pub(super) fn rail<'a>(&self, thread: &'a Thread, cs: Colors) -> Element<'a, Message> {
-        navigation::rail(thread, cs)
+        let active = self.active_run_message_id(thread);
+        navigation::rail(thread, active, cs)
+    }
+
+    fn active_run_message_id<'a>(&self, thread: &'a Thread) -> Option<&'a str> {
+        if self.follow {
+            return thread.runs.last().map(|run| run.message_id.as_str());
+        }
+        let (anchor_id, _) = self.anchor.as_ref()?;
+        thread
+            .runs
+            .iter()
+            .find(|run| {
+                navigation::message_id(&thread.id, &run.message_id) == *anchor_id
+                    || run.replies.iter().any(|reply| {
+                        navigation::message_id(&thread.id, &reply.id.to_string()) == *anchor_id
+                    })
+                    || run
+                        .steering
+                        .iter()
+                        .any(|steer| navigation::message_id(&thread.id, &steer.id) == *anchor_id)
+            })
+            .map(|run| run.message_id.as_str())
     }
 
     pub(super) fn view<'a>(
@@ -526,8 +600,24 @@ impl Transcript {
             .map(|thread| thread.id.as_str())
             .or_else(|| pending.map(|message| message.thread.as_str()));
         let Some(thread_id) = thread_id else {
+            let badge = style::bordered_surface(
+                lucide::SQUARE_PEN.sized(18).color(cs.muted),
+                cs.surface_subtle,
+                cs.border_subtle,
+                Radius::PILL,
+            )
+            .center(46);
+            let empty_state = column![
+                badge,
+                text(tt.new_thread)
+                    .size(TypeScale::SUBTITLE)
+                    .font(style::ui_font_semibold())
+                    .color(cs.text),
+            ]
+            .spacing(10)
+            .align_x(iced::Center);
             return message_column
-                .place(container(empty(tt.new_thread).icon(lucide::SQUARE_PEN)).center(Fill))
+                .place(container(empty_state).center(Fill))
                 .height(Fill)
                 .into();
         };
@@ -538,6 +628,7 @@ impl Transcript {
         let selection = selection::Document::default();
         let cards = cards::Cards {
             selection: &selection,
+            disclosures: &self.disclosure_springs,
             preferences,
             width,
             colors: cs,
@@ -684,7 +775,9 @@ impl Transcript {
             };
 
             if can_collapse_turn && let Some(split) = final_reply_index {
-                let opened = self.expanded.contains(&Disclosure::TurnWork(run.id));
+                let turn_key = Disclosure::TurnWork(run.id);
+                let opened = self.expanded.contains(&turn_key);
+                let turn_progress = self.disclosure_springs.progress(&turn_key, opened);
                 assistant = assistant.push(cards.turn_work_header(run, opened));
                 assistant_has_items = true;
                 let mut iter = entries.into_iter().enumerate();
@@ -694,9 +787,40 @@ impl Transcript {
                         before.push(pair);
                     }
                 }
-                if opened {
+                if opened || turn_progress > 0.001 {
+                    let mut collapsed_segment = Vec::new();
                     for (idx, entry) in before {
-                        assistant = assistant.push(render_entry(idx, entry));
+                        if matches!(entry, RunItemView::Compaction(_)) {
+                            if !collapsed_segment.is_empty() {
+                                assistant = assistant.push(
+                                    motion::collapse(
+                                        turn_progress,
+                                        opened,
+                                        iced::widget::Column::with_children(std::mem::take(
+                                            &mut collapsed_segment,
+                                        ))
+                                        .spacing(gap)
+                                        .width(Fill),
+                                    )
+                                    .fade(true),
+                                );
+                            }
+                            assistant = assistant.push(render_entry(idx, entry));
+                        } else {
+                            collapsed_segment.push(render_entry(idx, entry));
+                        }
+                    }
+                    if !collapsed_segment.is_empty() {
+                        assistant = assistant.push(
+                            motion::collapse(
+                                turn_progress,
+                                opened,
+                                iced::widget::Column::with_children(collapsed_segment)
+                                    .spacing(gap)
+                                    .width(Fill),
+                            )
+                            .fade(true),
+                        );
                     }
                 } else {
                     for (idx, entry) in before {
@@ -743,6 +867,7 @@ impl Transcript {
                     run.id,
                     &changes.files,
                     &self.expanded,
+                    &self.disclosure_springs,
                     preferences.typography.chat_size(),
                     cs,
                 ));
@@ -816,23 +941,46 @@ impl Transcript {
             .height(Fill)
             .width(Fill);
         let mut base = Stack::new().push(timeline);
-        if !self.follow {
-            let latest = style::control_with(
-                row![
-                    lucide::ARROW_DOWN.sized(13).color(cs.text),
-                    text(tt.jump_to_latest).size(style::TEXT_SIZE)
-                ]
-                .align_y(iced::Center)
-                .spacing(5),
-                ButtonStyle::Selected,
+        let jump_visible = !self.follow;
+        let jump_progress = self.jump_latest.progress();
+        if self.jump_latest.is_mounted() {
+            let pill_cs = cs.with_alpha(jump_progress);
+            let latest = style::elevated_surface_alpha(
+                style::control_with(
+                    row![
+                        lucide::ARROW_DOWN.sized(13).color(pill_cs.text),
+                        text(tt.jump_to_latest)
+                            .size(TypeScale::CAPTION)
+                            .font(style::ui_font_medium())
+                            .color(pill_cs.text),
+                    ]
+                    .align_y(iced::Center)
+                    .spacing(5),
+                    ButtonStyle::Plain,
+                )
+                .size(shadcn_iced::button::Size::Xs)
+                .padding_x(10.0)
+                .on_press(Message::Latest),
+                pill_cs.elevated,
+                pill_cs.border,
+                Radius::PILL,
+                ShadowLevel::Subtle,
+                pill_cs.dark,
+                pill_cs.opacity,
+            );
+            let pill = motion::reveal(
+                iced::Vector::new(0.0, motion::lerp(5.0, 0.0, jump_progress)),
+                1.0,
+                jump_progress,
+                container(latest).id("jump-to-latest"),
             )
-            .on_press(Message::Latest);
+            .interactive(jump_visible);
             base = base.push(
                 message_column.place(
-                    container(container(latest).id("jump-to-latest"))
+                    container(pill)
                         .center_x(Fill)
                         .align_bottom(Fill)
-                        .padding(7),
+                        .padding(10),
                 ),
             );
         }
@@ -899,7 +1047,11 @@ impl Transcript {
 
     fn with_preview<'a>(&'a self, base: Element<'a, Message>, cs: Colors) -> Element<'a, Message> {
         let tt = i18n::transcript();
-        let content = match &self.preview {
+        let active_preview = self.preview.as_ref().or(self.closing_preview.as_ref());
+        let progress = self.preview_presence.progress();
+        let open = self.preview.is_some();
+        let modal_cs = cs.with_alpha(motion::modal_opacity(progress, open));
+        let content = match active_preview {
             Some(Preview::Diff(id, file)) => self.changes.get(id).map(|changes| {
                 let selection = file.and_then(|index| changes.files.get(index));
                 let (title, contents) = selection
@@ -907,9 +1059,9 @@ impl Transcript {
                         (file.path.as_str(), file.patch.contents.as_str())
                     });
                 let body = if contents.is_empty() {
-                    text(tt.no_text_patch).color(cs.muted).into()
+                    text(tt.no_text_patch).color(modal_cs.muted).into()
                 } else {
-                    patch::view(contents, cs)
+                    patch::view(contents, modal_cs)
                 };
                 preview_panel(
                     title,
@@ -919,17 +1071,26 @@ impl Transcript {
                         .width(Fill)
                         .into(),
                     1040.0,
+                    modal_cs,
                 )
             }),
             None => None,
         };
-        let open = content.is_some();
-        Layer::new(base, content.unwrap_or_else(|| Space::new().into()), open)
-            .animation(Animation::None)
-            .padding(dialog::LAYER_PADDING)
-            .backdrop_with(dialog::backdrop)
-            .on_dismiss(Message::ClosePreview)
-            .into()
+        let open = open && content.is_some();
+        let mounted = self.preview_presence.is_mounted() && content.is_some();
+        let backdrop_alpha = motion::backdrop_alpha(progress, cs.dark);
+        let content: Option<Element<'a, Message>> =
+            content.map(|panel| motion::modal_reveal(progress, open, panel).into());
+        Layer::new(
+            base,
+            content.unwrap_or_else(|| Space::new().into()),
+            mounted,
+        )
+        .animation(Animation::None)
+        .padding(dialog::LAYER_PADDING)
+        .backdrop_with(move |_| iced::Color::BLACK.scale_alpha(backdrop_alpha))
+        .on_dismiss(Message::ClosePreview)
+        .into()
     }
 }
 
@@ -937,17 +1098,33 @@ fn preview_panel<'a>(
     title: &str,
     content: Element<'a, Message>,
     width: f32,
+    cs: Colors,
 ) -> Element<'a, Message> {
     let header = row![
-        dialog::title_text(title.to_owned()).width(Fill),
+        text(title.to_owned())
+            .size(TypeScale::SUBTITLE)
+            .font(style::ui_font_semibold())
+            .color(cs.text)
+            .width(Fill),
         dialog::close_button(Some(Message::ClosePreview)),
     ]
     .spacing(8)
     .align_y(iced::Center);
-    dialog::surface(
-        column![header, content].padding(14).spacing(8).width(Fill),
-        width,
+    style::elevated_surface_alpha(
+        column![header, style::hairline_h(cs.border_subtle, 0.0), content]
+            .padding(16)
+            .spacing(10)
+            .width(Fill),
+        cs.elevated,
+        cs.border,
+        Radius::XL,
+        ShadowLevel::Modal,
+        cs.dark,
+        cs.opacity,
     )
+    .max_width(width)
+    .width(Fill)
+    .into()
 }
 
 fn latest(thread: &str) -> Task<Message> {

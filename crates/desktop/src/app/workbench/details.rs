@@ -10,11 +10,13 @@ use iced::{
     Center, Element, Fill, Task, clipboard,
     widget::{Space, column, container, mouse_area, row},
 };
-use shadcn_iced::{card, icon::lucide, primitive::Side, separator::separator};
+use shadcn_iced::{icon::lucide, primitive::Side};
 
 use crate::app::{
-    backend, i18n, scrolling,
-    style::{self, ButtonStyle, Colors},
+    backend, i18n,
+    motion::{self, Spring, SpringParams},
+    scrolling,
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
 };
 
 pub(super) mod agents;
@@ -40,7 +42,6 @@ pub(in crate::app) enum Message {
     Agents(agents::Message),
 }
 
-#[derive(Default)]
 pub(super) struct Details {
     visibility: HashMap<String, bool>,
     target: Option<String>,
@@ -49,9 +50,63 @@ pub(super) struct Details {
     editors: editors::Pane,
     repository: repository::Pane,
     agents: agents::Pane,
+    open_spring: Spring,
+}
+
+impl Default for Details {
+    fn default() -> Self {
+        Self {
+            visibility: HashMap::new(),
+            target: None,
+            path: None,
+            folder_error: None,
+            editors: editors::Pane::default(),
+            repository: repository::Pane::default(),
+            agents: agents::Pane::default(),
+            open_spring: Spring::settled(0.0, SpringParams::SMOOTH),
+        }
+    }
 }
 
 impl Details {
+    pub(super) fn is_animating(&self) -> bool {
+        self.open_spring.is_active() || self.agents.is_animating()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.open_spring.step(dt);
+        self.agents.advance_motion(dt);
+    }
+
+    pub(super) fn restore(&mut self, show_details: bool) {
+        self.open_spring
+            .snap_to(if show_details { 1.0 } else { 0.0 });
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_progress_for_test(&mut self, visible: bool, progress: f32) {
+        let clamped = progress.clamp(0.0, 1.0);
+        self.open_spring.snap_to(clamped);
+        let target = if visible { 1.0 } else { 0.0 };
+        if (clamped - target).abs() > 0.002 {
+            self.open_spring
+                .animate_to_with(target, SpringParams::SMOOTH);
+        }
+    }
+
+    pub(super) fn progress(&self, default_visibility: bool) -> f32 {
+        let logical = if self.visible(default_visibility) {
+            1.0
+        } else {
+            0.0
+        };
+        if !motion::is_enabled() || self.open_spring.is_settled() {
+            logical
+        } else {
+            self.open_spring.clamped()
+        }
+    }
+
     pub(super) fn preferred_editor(&self) -> Option<&ice_code_server::local::Editor> {
         self.editors.preferred()
     }
@@ -64,8 +119,32 @@ impl Details {
             .unwrap_or(default)
     }
 
-    pub(super) fn use_preference(&mut self) {
+    pub(super) fn use_preference(&mut self, previous_default: bool, next_default: bool) {
+        let was_visible = self.visible(previous_default);
         self.visibility.clear();
+        if self.open_spring.is_settled() {
+            self.open_spring
+                .snap_to(if was_visible { 1.0 } else { 0.0 });
+        }
+        self.open_spring
+            .animate_to(if next_default { 1.0 } else { 0.0 });
+    }
+
+    pub(super) fn transition_to(
+        &mut self,
+        from_progress: f32,
+        visible: bool,
+        params: SpringParams,
+    ) {
+        let target = if visible { 1.0 } else { 0.0 };
+        if !motion::is_enabled() {
+            self.open_spring.snap_to(target);
+            return;
+        }
+        if self.open_spring.is_settled() {
+            self.open_spring.snap_to(from_progress.clamp(0.0, 1.0));
+        }
+        self.open_spring.animate_to_with(target, params);
     }
 
     pub(super) fn refresh(&mut self) -> Task<Message> {
@@ -81,11 +160,18 @@ impl Details {
         project: Option<&Project>,
         thread: Option<&Thread>,
         session: Option<&Session>,
+        preserve_motion: bool,
     ) -> Task<Message> {
         let next = super::conversation_directory(project, thread);
-        self.target = thread
+        let next_target = thread
             .map(|t| format!("thread/{}", t.id))
             .or_else(|| project.map(|p| format!("draft/{}", p.id)));
+        if self.target != next_target {
+            self.target = next_target;
+            if !preserve_motion {
+                self.open_spring.snap_to_target();
+            }
+        }
         if self.path.as_deref() != next {
             self.path = next.map(ToOwned::to_owned);
             self.folder_error = None;
@@ -113,9 +199,20 @@ impl Details {
         match message {
             Message::OpenDiff => {}
             Message::Toggle => {
-                let visible = !self.visible(default_visibility);
+                let was_visible = self.visible(default_visibility);
+                let visible = !was_visible;
                 if let Some(id) = &self.target {
                     self.visibility.insert(id.clone(), visible);
+                    if self.open_spring.is_settled() {
+                        self.open_spring
+                            .snap_to(if was_visible { 1.0 } else { 0.0 });
+                    }
+                    if visible {
+                        self.open_spring.animate_to_with(1.0, SpringParams::SMOOTH);
+                    } else {
+                        self.open_spring
+                            .animate_to_with(0.0, SpringParams::SMOOTH.exit());
+                    }
                 }
                 if visible {
                     return self.repository.refresh().map(Message::Repository);
@@ -176,6 +273,7 @@ impl Details {
         let Some(path) = self.path.as_deref() else {
             return Space::new().into();
         };
+        let pt = i18n::panels();
         let folder = style::icon_control(
             lucide::FOLDER,
             ButtonStyle::Quiet,
@@ -183,7 +281,7 @@ impl Details {
         );
         let location = container(
             style::ui_text(path.to_string_lossy().into_owned())
-                .size(style::scaled(12.0))
+                .size(style::scaled(TypeScale::CAPTION))
                 .wrapping(iced::widget::text::Wrapping::Glyph),
         )
         .max_width(width - 16.0)
@@ -194,7 +292,7 @@ impl Details {
             location,
         )
         .side(Side::Left);
-        let pt = i18n::panels();
+
         let name = environment.map_or(pt.local_environment, |identity| identity.name.as_str());
         let header = row![
             lucide::MONITOR.sized(15).color(cs.muted),
@@ -204,41 +302,51 @@ impl Details {
         .align_y(Center)
         .spacing(8)
         .padding([0, 8]);
+
         let workspace = column![
             header,
             self.editors.view(cs).map(Message::Editors),
-            placeholder(lucide::PLUS, pt.add_project_script, cs),
+            // TODO: "Add project script"（项目脚本配置）为待实现功能，待实现后在此处恢复入口。
             self.folder_error
                 .as_deref()
                 .map(|error| error_text(error, cs)),
         ]
         .padding([4, 6]);
-        let body = column![
-            workspace,
-            separator(),
-            self.repository.view(cs).map(|message| match message {
-                repository::Message::OpenDiff => Message::OpenDiff,
-                message => Message::Repository(message),
-            }),
-        ]
-        .push(
-            self.agents
-                .view(thread, cs)
-                .map(|agents| column![separator(), agents.map(Message::Agents)]),
+
+        let mut body = column![workspace].width(Fill);
+        if let Some(repo) = self.repository.view(cs) {
+            body = body
+                .push(style::hairline_h(cs.border_subtle, 0.0))
+                .push(repo.map(|message| match message {
+                    repository::Message::OpenDiff => Message::OpenDiff,
+                    message => Message::Repository(message),
+                }));
+        }
+        if let Some(agents) = self.agents.view(thread, cs) {
+            body = body
+                .push(style::hairline_h(cs.border_subtle, 0.0))
+                .push(agents.map(Message::Agents));
+        }
+
+        style::elevated_surface_alpha(
+            scrolling::vertical(body, |scroll| scroll.width(Fill)),
+            cs.surface,
+            cs.border_subtle,
+            Radius::LG,
+            ShadowLevel::Subtle,
+            cs.dark,
+            cs.opacity,
         )
-        .width(Fill);
-        container(scrolling::vertical(body, |scroll| scroll.width(Fill)))
-            .style(card::style)
-            .padding([3, 1])
-            .width(width)
-            .into()
+        .padding([3, 1])
+        .width(width)
+        .into()
     }
 }
 
 fn label<'a, M: 'a>(value: &str, chars: usize) -> Element<'a, M> {
     container(
         style::ui_text(super::sidebar::short(value, chars))
-            .size(style::text_size())
+            .size(style::scaled(TypeScale::UI))
             .wrapping(iced::widget::text::Wrapping::None),
     )
     .width(Fill)
@@ -253,33 +361,14 @@ fn control<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> ice_ui::but
         .padding_x(8.0)
 }
 
-fn placeholder<'a, M: Clone + 'a>(
-    icon: shadcn_iced::Icon,
-    title: &'static str,
-    cs: Colors,
-) -> Element<'a, M> {
-    row![
-        icon.sized(15).color(cs.muted),
-        style::ui_text(title)
-            .size(style::text_size())
-            .color(cs.muted)
-    ]
-    .align_y(Center)
-    .spacing(8)
-    .height(style::text_size() * 2.4)
-    .padding([0, 8])
-    .width(Fill)
-    .into()
-}
-
 fn error_text<'a, M: 'a>(error: &str, cs: Colors) -> Element<'a, M> {
     container(
         style::ui_text(super::sidebar::short(error, 240))
-            .size(style::scaled(12.0))
+            .size(style::scaled(TypeScale::CAPTION))
             .color(cs.danger)
             .wrapping(iced::widget::text::Wrapping::Glyph),
     )
-    .padding([3, 8])
+    .padding([4, 8])
     .width(Fill)
     .clip(true)
     .into()

@@ -19,7 +19,7 @@ use shadcn_iced::{
 use super::{sidebar, transcript};
 use crate::app::{
     i18n,
-    style::{self, ButtonStyle, Colors},
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
 };
 
 #[derive(Clone, Debug)]
@@ -45,6 +45,14 @@ pub(super) struct Agents {
 }
 
 impl Agents {
+    pub(super) fn is_animating(&self) -> bool {
+        self.transcript.is_animating()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.transcript.advance_motion(dt);
+    }
+
     pub(super) fn active(&self) -> bool {
         !self.path.is_empty()
     }
@@ -149,13 +157,24 @@ impl Agents {
     }
 
     pub(super) fn view_loading<'a>(&self, cs: Colors) -> Element<'a, Message> {
-        let mut body = column![].spacing(9).align_x(Center);
+        let mut body = column![].spacing(10).align_x(Center);
         if let Some(error) = &self.error {
             body = body
                 .push(
-                    style::ui_text(error.clone())
-                        .size(style::scaled(14.0))
-                        .color(cs.danger),
+                    style::bordered_surface(
+                        row![
+                            lucide::CIRCLE_ALERT.sized(14).color(cs.danger),
+                            style::ui_text(error.clone())
+                                .size(style::scaled(TypeScale::UI))
+                                .color(cs.danger),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                        cs.danger.scale_alpha(0.08),
+                        cs.danger.scale_alpha(0.22),
+                        Radius::MD,
+                    )
+                    .padding([8, 12]),
                 )
                 .push(
                     style::control(i18n::common().retry, ButtonStyle::Quiet)
@@ -164,7 +183,7 @@ impl Agents {
         } else {
             body = body.push(
                 style::ui_text(i18n::panels().subagent_loading)
-                    .size(style::scaled(14.0))
+                    .size(style::scaled(TypeScale::UI))
                     .color(cs.muted),
             );
         }
@@ -205,19 +224,20 @@ impl Agents {
             row![
                 container(
                     style::ui_text(title)
-                        .size(style::scaled(14.0))
+                        .size(style::scaled(TypeScale::UI))
+                        .font(shadcn_iced::font::medium())
                         .wrapping(text::Wrapping::None)
                 )
-                .max_width(if compact { 56.0 } else { 210.0 })
+                .max_width(if compact { 64.0 } else { 210.0 })
                 .clip(true),
                 lucide::CHEVRON_DOWN.sized(12).color(cs.muted)
             ]
             .align_y(Center)
-            .spacing(3),
+            .spacing(4),
             ButtonStyle::Plain,
         )
         .size(Size::Xs)
-        .padding_x(4.0)
+        .padding_x(5.0)
         .on_press(Message::Toggle);
         let element: Element<'_, Message> = if self.open {
             let pt = i18n::panels();
@@ -259,6 +279,7 @@ impl Agents {
                 .modal(true)
                 .close_on_select(true)
                 .menu_keys(true)
+                .animate(false)
                 .into()
         } else {
             trigger.into()

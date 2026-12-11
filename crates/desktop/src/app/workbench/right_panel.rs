@@ -17,7 +17,9 @@ use shadcn_iced::{
 use uuid::Uuid;
 
 use crate::app::{
-    backend, i18n, scrolling,
+    backend, i18n,
+    motion::{self, Spring, SpringParams},
+    scrolling,
     settings::DiffLayout,
     style::{self, ButtonStyle, Colors},
 };
@@ -197,15 +199,67 @@ struct Checkout {
     result: Option<Result<bool, String>>,
 }
 
-#[derive(Default)]
 pub(super) struct Panel {
     scope: Option<Scope>,
     surfaces: BTreeMap<Scope, Surfaces>,
     checkout: Option<Checkout>,
     checkout_request: u64,
+    open_spring: Spring,
+    expand_spring: Spring,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            surfaces: BTreeMap::new(),
+            checkout: None,
+            checkout_request: 0,
+            open_spring: Spring::settled(0.0, SpringParams::SMOOTH),
+            expand_spring: Spring::settled(0.0, SpringParams::SMOOTH),
+        }
+    }
 }
 
 impl Panel {
+    pub(super) fn is_animating(&self) -> bool {
+        self.open_spring.is_active() || self.expand_spring.is_active()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.open_spring.step(dt);
+        self.expand_spring.step(dt);
+    }
+
+    fn animate_layout(&mut self) {
+        let (open, expand) = layout_targets(self.layout());
+        let open_params = if open > 0.5 {
+            SpringParams::SMOOTH
+        } else {
+            SpringParams::SMOOTH.exit()
+        };
+        let expand_params = if expand > 0.5 {
+            SpringParams::SMOOTH
+        } else {
+            SpringParams::SMOOTH.exit()
+        };
+        self.open_spring.animate_to_with(open, open_params);
+        self.expand_spring.animate_to_with(expand, expand_params);
+    }
+
+    fn snap_layout(&mut self) {
+        let (open, expand) = layout_targets(self.layout());
+        self.open_spring.snap_to(open);
+        self.expand_spring.snap_to(expand);
+    }
+
+    pub(super) fn animated_ratio(&self, split_ratio: f32) -> f32 {
+        let (logical_open, logical_expand) = layout_targets(self.layout());
+        let open = self.open_spring.effective(logical_open).clamp(0.0, 1.0);
+        let expand = self.expand_spring.effective(logical_expand).clamp(0.0, 1.0);
+        motion::lerp(1.0, motion::lerp(split_ratio, 0.0, expand), open).clamp(0.0, 1.0)
+    }
+
     pub(super) fn restore(&mut self, saved: Vec<SavedPanel>) {
         for SavedPanel { scope, tabs } in saved {
             let mut restored = Tabs {
@@ -223,6 +277,7 @@ impl Panel {
                 .or_else(|| restored.opened.first().copied());
             self.surfaces.entry(scope).or_default().tabs = restored;
         }
+        self.snap_layout();
     }
 
     pub(super) fn saved(&self, workspace: &Workspace) -> Vec<SavedPanel> {
@@ -340,6 +395,7 @@ impl Panel {
         self.scope = next;
         let Some(scope) = &self.scope else {
             self.checkout = None;
+            self.snap_layout();
             return Task::none();
         };
         let view = self.surfaces.entry(scope.clone()).or_default();
@@ -373,6 +429,9 @@ impl Panel {
         } else {
             Task::none()
         };
+        if switched {
+            self.snap_layout();
+        }
         Task::batch([side_chat, restore, self.probe(session, false)])
     }
 
@@ -422,6 +481,7 @@ impl Panel {
                     return (Task::none(), None);
                 };
                 view.tabs.layout = Layout::Split;
+                self.animate_layout();
                 let (task, terminal) = self.load_active(session, workspace);
                 return (Task::batch([task, self.probe(session, true)]), terminal);
             }
@@ -431,6 +491,7 @@ impl Panel {
                     if view.tabs.opened.contains(&Surface::PullRequest) {
                         view.pull_request.close();
                     }
+                    self.animate_layout();
                 }
             }
             Message::Expand => {
@@ -442,18 +503,33 @@ impl Panel {
                     Layout::Split => Layout::Expanded,
                     Layout::Expanded => Layout::Split,
                 };
+                self.animate_layout();
             }
             Message::Resize(ratio) => {
-                if let Some(view) = self.current_mut() {
+                let updated = if let Some(view) = self.current_mut()
+                    && view.tabs.layout == Layout::Split
+                {
                     view.ratio = Some(ratio);
+                    true
+                } else {
+                    false
+                };
+                if updated {
+                    self.snap_layout();
                 }
             }
             Message::Open(surface) => {
-                if let Some(view) = self.current_mut() {
+                let opened = if let Some(view) = self.current_mut() {
                     view.tabs.activate(surface);
                     if view.tabs.layout == Layout::Closed {
                         view.tabs.layout = Layout::Split;
                     }
+                    true
+                } else {
+                    false
+                };
+                if opened {
+                    self.animate_layout();
                     return self.load_active(session, workspace);
                 }
             }
@@ -625,7 +701,9 @@ impl Panel {
         if view.tabs.layout == Layout::Closed {
             view.tabs.layout = Layout::Split;
         }
-        show_file(view, scope, path, session)
+        let task = show_file(view, scope, path, session);
+        self.animate_layout();
+        task
     }
 
     pub(super) fn show_pull_request_link(
@@ -640,6 +718,7 @@ impl Panel {
         if view.tabs.layout == Layout::Closed {
             view.tabs.layout = Layout::Split;
         }
+        self.animate_layout();
         Some(task.map(move |message| {
             Message::Surface(scope.clone(), SurfaceMessage::PullRequest(message))
         }))
@@ -691,43 +770,58 @@ impl Panel {
         if view.tabs.opened.is_empty() {
             return None;
         }
-        let items = row(view.tabs.opened.iter().map(|surface| {
-            let surface = *surface;
-            let (name, icon) = surface.presentation();
-            let selected = view.tabs.active == Some(surface);
-            let variant = if selected {
-                ButtonStyle::Selected
-            } else {
-                ButtonStyle::Quiet
-            };
-            let title = style::control_with(
+        let active_index = view
+            .tabs
+            .active
+            .and_then(|active| view.tabs.opened.iter().position(|s| *s == active));
+        let tab_items: Vec<Element<'_, Message>> = view
+            .tabs
+            .opened
+            .iter()
+            .map(|surface| {
+                let surface = *surface;
+                let (name, icon) = surface.presentation();
+                let selected = view.tabs.active == Some(surface);
+                let variant = if selected {
+                    ButtonStyle::Plain
+                } else {
+                    ButtonStyle::Quiet
+                };
+                let title = style::control_with(
+                    row![
+                        icon.sized(13),
+                        style::ui_text(name).size(style::scaled(12.0))
+                    ]
+                    .spacing(5)
+                    .align_y(Center),
+                    variant,
+                )
+                .size(Size::Sm)
+                .padding_x(7.0)
+                .on_press(Message::Select(surface));
+                let close = style::icon_control(
+                    lucide::X,
+                    ButtonStyle::Quiet,
+                    Some(Message::Close(surface)),
+                );
                 row![
-                    icon.sized(13),
-                    style::ui_text(name).size(style::scaled(12.0))
+                    title,
+                    container(ice_ui::tooltip::tooltip(
+                        close,
+                        i18n::current().close_surface(name)
+                    ))
+                    .id(format!("close-{}", surface.id())),
                 ]
-                .spacing(5)
-                .align_y(Center),
-                variant,
-            )
-            .size(Size::Sm)
-            .padding_x(7.0)
-            .on_press(Message::Select(surface));
-            let close =
-                style::icon_control(lucide::X, ButtonStyle::Quiet, Some(Message::Close(surface)));
-            row![
-                title,
-                container(ice_ui::tooltip::tooltip(
-                    close,
-                    i18n::current().close_surface(name)
-                ))
-                .id(format!("close-{}", surface.id()))
-            ]
-            .align_y(Center)
-            .into()
-        }))
-        .spacing(5)
-        .padding([3, 7]);
-        let strip = scrollable(items)
+                .align_y(Center)
+                .into()
+            })
+            .collect();
+        let indicator = motion::tab_indicator(tab_items, active_index, colors.selected)
+            .pill(true)
+            .spacing(5.0)
+            .padding([3.0, 7.0])
+            .radius(6.0);
+        let strip = scrollable(indicator)
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new()
                     .width(4)
@@ -794,6 +888,14 @@ impl Panel {
             .and_then(|checkout| checkout.result.as_ref())
             .and_then(|result| result.as_ref().err());
         launcher(available, git_error.map(String::as_str), colors)
+    }
+}
+
+fn layout_targets(layout: Layout) -> (f32, f32) {
+    match layout {
+        Layout::Closed => (0.0, 0.0),
+        Layout::Split => (1.0, 0.0),
+        Layout::Expanded => (1.0, 1.0),
     }
 }
 

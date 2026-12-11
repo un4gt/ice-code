@@ -7,7 +7,7 @@ use shadcn_iced::{button::Size, icon::lucide, scroll_area::scroll_area};
 
 use super::Context;
 use crate::app::{
-    backend, i18n,
+    backend, i18n, motion,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -23,20 +23,62 @@ pub(in crate::app) enum Message {
     },
 }
 
-#[derive(Default)]
 pub(super) struct Panel {
     answering: Option<PendingApproval>,
     error: Option<String>,
+    cached: Option<PendingApproval>,
+    spring: motion::Spring,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            answering: None,
+            error: None,
+            cached: None,
+            spring: motion::Spring::settled(0.0, motion::SpringParams::SNAPPY),
+        }
+    }
 }
 
 impl Panel {
+    pub(super) fn is_animating(&self) -> bool {
+        self.spring.is_active()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        if !self.spring.step(dt) && self.spring.target() == 0.0 {
+            self.cached = None;
+        }
+    }
+
     pub(super) fn sync(&mut self, thread: Option<&Thread>) {
-        if pending(thread).is_none() {
-            *self = Self::default();
-        } else if let Some(answering) = &self.answering
-            && pending(thread).is_some_and(|(_, approval)| approval.id != answering.id)
-        {
+        if let Some((_, approval)) = pending(thread) {
+            let opening = self.cached.is_none() || self.spring.target() < 0.5;
+            if self
+                .cached
+                .as_ref()
+                .is_none_or(|cached| cached.id != approval.id)
+            {
+                self.cached = Some(approval.clone());
+            }
+            if let Some(answering) = &self.answering
+                && approval.id != answering.id
+            {
+                self.answering = None;
+            }
+            if opening {
+                self.spring.animate_to(1.0);
+            }
+        } else {
             self.answering = None;
+            self.error = None;
+            if self.cached.is_some() {
+                self.spring.animate_to(0.0);
+                if !self.spring.is_active() {
+                    self.cached = None;
+                }
+            }
         }
     }
 
@@ -50,17 +92,16 @@ impl Panel {
                 let Some(context) = context else {
                     return Task::none();
                 };
-                let Some((run, current)) = pending(context.thread) else {
+                let Some(thread) = context.thread else {
+                    return Task::none();
+                };
+                let Some((run, current)) = pending(Some(thread)) else {
                     return Task::none();
                 };
                 if self.answering.is_some() || current.id != approval.id {
                     return Task::none();
                 }
-                let thread = context
-                    .thread
-                    .expect("a pending run has a thread")
-                    .id
-                    .clone();
+                let thread = thread.id.clone();
                 let run = run.id;
                 let id = current.id;
                 self.answering = Some(approval.clone());
@@ -111,7 +152,17 @@ impl Panel {
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
         let ct = i18n::composer();
-        let (_, approval) = pending(thread)?;
+        let current = pending(thread).map(|(_, approval)| approval);
+        let open = current.is_some();
+        let progress = if open && self.cached.is_none() {
+            1.0
+        } else {
+            self.spring.effective(if open { 1.0 } else { 0.0 })
+        };
+        if !open && progress <= 0.001 {
+            return None;
+        }
+        let approval = current.or(self.cached.as_ref())?;
         let prompt = &approval.prompt;
         let title = match prompt.kind {
             ApprovalKind::Command => ct.approve_command,
@@ -163,12 +214,10 @@ impl Panel {
             decisions,
         ]
         .spacing(7);
-        Some(
-            style::surface(content, cs.sidebar, 9.0)
-                .padding(9)
-                .width(Fill)
-                .into(),
-        )
+        let card = style::surface(content, cs.sidebar, 9.0)
+            .padding(9)
+            .width(Fill);
+        Some(motion::collapse(progress, open, card).fade(true).into())
     }
 }
 

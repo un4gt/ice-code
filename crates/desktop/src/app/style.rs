@@ -10,14 +10,16 @@ use ice_ui::{
     tooltip::tooltip,
 };
 use iced::{
-    Color, Element, Theme, border, color,
-    widget::{Container, container, text},
+    Color, Element, Fill, Font, Padding, Shadow, Theme, Vector, border, color,
+    widget::{Container, Space, container, text},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
     Icon, Mode, font,
     theme::{self, tokens},
 };
+
+use super::i18n::Locale;
 
 pub(super) mod ellipsized;
 
@@ -40,6 +42,142 @@ pub(super) fn text_xs() -> f32 {
     scaled(rem(0.75))
 }
 
+/// Unified typography scale aligned with the Alpine Craft V2 desktop specification.
+pub(super) struct TypeScale;
+
+impl TypeScale {
+    pub(super) const MICRO: f32 = 11.0;
+    pub(super) const CAPTION: f32 = 12.0;
+    pub(super) const UI: f32 = 13.0;
+    pub(super) const SUBTITLE: f32 = 15.5;
+}
+
+/// Platform- and locale-aware UI regular font.
+/// On Windows with Simplified Chinese, selects `Microsoft YaHei UI` directly so
+/// CJK and Latin glyphs share crisp metrics and hinting instead of falling back
+/// from a Latin-only font.
+pub(super) fn font_ui(locale: Locale) -> Font {
+    if ice_ui::ui_font_family() != ice_ui::FontFamily::Default {
+        return ui_font();
+    }
+    #[cfg(windows)]
+    if matches!(locale, Locale::ZhCn) {
+        return Font::with_name("Microsoft YaHei UI");
+    }
+    let _ = locale;
+    font::sans()
+}
+
+/// Platform- and locale-aware medium-emphasis UI font (nav items, buttons, active labels).
+/// On Windows with Simplified Chinese, `Microsoft YaHei UI` ships 300/400/700 weights
+/// (no 500/600), so mapping to `Weight::Bold` hits crisp `msyhbd.ttc` bold glyphs
+/// instead of silently falling back to Regular 400.
+pub(super) fn font_medium(locale: Locale) -> Font {
+    if ice_ui::ui_font_family() != ice_ui::FontFamily::Default {
+        return ui_font_medium();
+    }
+    #[cfg(windows)]
+    if matches!(locale, Locale::ZhCn) {
+        return Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::with_name("Microsoft YaHei UI")
+        };
+    }
+    let _ = locale;
+    font::medium()
+}
+
+/// Platform- and locale-aware heading/display font (draft title, section headers, modals).
+pub(super) fn font_heading(locale: Locale) -> Font {
+    if ice_ui::ui_font_family() != ice_ui::FontFamily::Default {
+        return ui_font_semibold();
+    }
+    #[cfg(windows)]
+    if matches!(locale, Locale::ZhCn) {
+        return Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::with_name("Microsoft YaHei UI")
+        };
+    }
+    let _ = locale;
+    font::semibold()
+}
+
+/// Default application font passed to `iced::Settings::default_font`.
+pub(super) fn default_font(locale: Locale) -> Font {
+    font_ui(locale)
+}
+
+/// Unified corner radius scale across chrome, cards, popovers, and modals.
+pub(super) struct Radius;
+
+impl Radius {
+    pub(super) const XS: f32 = 4.0;
+    pub(super) const SM: f32 = 6.0;
+    pub(super) const MD: f32 = 8.0;
+    pub(super) const LG: f32 = 12.0;
+    pub(super) const XL: f32 = 16.0;
+    pub(super) const PILL: f32 = 999.0;
+}
+
+/// Elevation shadow tiers. Static panels use no shadow; floating chrome and modals step up cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShadowLevel {
+    Subtle,
+    Floating,
+    Modal,
+}
+
+pub(super) fn shadow_alpha(level: ShadowLevel, dark: bool, alpha: f32) -> Shadow {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return Shadow::default();
+    }
+    match (level, dark) {
+        (ShadowLevel::Subtle, false) => Shadow {
+            color: Color::from_rgba8(15, 23, 42, 0.05 * alpha),
+            offset: Vector::new(0.0, 1.5),
+            blur_radius: 6.0,
+        },
+        (ShadowLevel::Subtle, true) => Shadow {
+            color: Color::from_rgba8(0, 0, 0, 0.28 * alpha),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+        (ShadowLevel::Floating, false) => Shadow {
+            color: Color::from_rgba8(15, 23, 42, 0.10 * alpha),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        },
+        (ShadowLevel::Floating, true) => Shadow {
+            color: Color::from_rgba8(0, 0, 0, 0.46 * alpha),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: 28.0,
+        },
+        (ShadowLevel::Modal, false) => Shadow {
+            color: Color::from_rgba8(15, 23, 42, 0.16 * alpha),
+            offset: Vector::new(0.0, 18.0),
+            blur_radius: 48.0,
+        },
+        (ShadowLevel::Modal, true) => Shadow {
+            color: Color::from_rgba8(0, 0, 0, 0.62 * alpha),
+            offset: Vector::new(0.0, 22.0),
+            blur_radius: 56.0,
+        },
+    }
+}
+
+/// Blends `a` over `b` by factor `t` (`t = 0.0` yields `b`, `t = 1.0` yields `a`).
+pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color::from_rgba(
+        b.r + (a.r - b.r) * t,
+        b.g + (a.g - b.g) * t,
+        b.b + (a.b - b.b) * t,
+        b.a + (a.a - b.a) * t,
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) enum Appearance {
     Forest,
@@ -60,23 +198,77 @@ impl std::fmt::Display for Appearance {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Colors {
+    pub dark: bool,
+    pub opacity: f32,
     pub(super) background: Color,
     pub sidebar: Color,
+    pub surface_subtle: Color,
     pub(super) surface: Color,
     pub(super) surface_raised: Color,
     pub(super) surface_overlay: Color,
+    pub elevated: Color,
+    pub hover: Color,
     pub(super) selected: Color,
     pub(super) line: Color,
+    pub border_subtle: Color,
+    pub border: Color,
+    pub border_strong: Color,
     pub text: Color,
     pub muted: Color,
+    pub faint: Color,
     pub accent: Color,
-    pub(super) accent_foreground: Color,
+    pub accent_foreground: Color,
     pub success: Color,
+    pub warning: Color,
     pub danger: Color,
+    pub danger_solid: Color,
+    pub danger_foreground: Color,
     pub(super) terminal_background: Color,
     pub(super) terminal_foreground: Color,
     pub(super) terminal_cursor: Color,
     pub(super) terminal_selection: Color,
+}
+
+impl Colors {
+    /// Scales every explicit color token and the tracked opacity uniformly so
+    /// containers/text styled via `Colors` fade in lockstep with `theme.faded`.
+    pub(super) fn with_alpha(self, alpha: f32) -> Self {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha >= 0.999 {
+            return self;
+        }
+        Self {
+            dark: self.dark,
+            opacity: (self.opacity * alpha).clamp(0.0, 1.0),
+            background: self.background.scale_alpha(alpha),
+            sidebar: self.sidebar.scale_alpha(alpha),
+            surface_subtle: self.surface_subtle.scale_alpha(alpha),
+            surface: self.surface.scale_alpha(alpha),
+            surface_raised: self.surface_raised.scale_alpha(alpha),
+            surface_overlay: self.surface_overlay.scale_alpha(alpha),
+            elevated: self.elevated.scale_alpha(alpha),
+            hover: self.hover.scale_alpha(alpha),
+            selected: self.selected.scale_alpha(alpha),
+            line: self.line.scale_alpha(alpha),
+            border_subtle: self.border_subtle.scale_alpha(alpha),
+            border: self.border.scale_alpha(alpha),
+            border_strong: self.border_strong.scale_alpha(alpha),
+            text: self.text.scale_alpha(alpha),
+            muted: self.muted.scale_alpha(alpha),
+            faint: self.faint.scale_alpha(alpha),
+            accent: self.accent.scale_alpha(alpha),
+            accent_foreground: self.accent_foreground.scale_alpha(alpha),
+            success: self.success.scale_alpha(alpha),
+            warning: self.warning.scale_alpha(alpha),
+            danger: self.danger.scale_alpha(alpha),
+            danger_solid: self.danger_solid.scale_alpha(alpha),
+            danger_foreground: self.danger_foreground.scale_alpha(alpha),
+            terminal_background: self.terminal_background.scale_alpha(alpha),
+            terminal_foreground: self.terminal_foreground.scale_alpha(alpha),
+            terminal_cursor: self.terminal_cursor.scale_alpha(alpha),
+            terminal_selection: self.terminal_selection.scale_alpha(alpha),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -173,57 +365,93 @@ impl Appearance {
     pub(super) fn colors(self) -> Colors {
         match self {
             Self::Forest => Colors {
-                background: color!(0x16221c),
+                dark: true,
+                opacity: 1.0,
                 sidebar: color!(0x121c17),
+                background: color!(0x16221c),
+                surface_subtle: color!(0x1a2821),
                 surface: color!(0x1d2d25),
                 surface_raised: color!(0x1c2b23),
                 surface_overlay: color!(0x22342b),
+                elevated: color!(0x22342b),
+                hover: Color::from_rgba8(232, 248, 240, 0.06),
                 selected: color!(0x274738),
                 line: color!(0x2d4539),
+                border_subtle: Color::from_rgba8(220, 245, 232, 0.085),
+                border: color!(0x2d4539),
+                border_strong: Color::from_rgba8(220, 245, 232, 0.24),
                 text: color!(0xedf5f0),
                 muted: color!(0x9cb3a5),
+                faint: color!(0x6c8779),
                 accent: color!(0x7cd4ab),
                 accent_foreground: color!(0x101c16),
                 success: color!(0x7ad0a0),
+                warning: color!(0xecc268),
                 danger: color!(0xf29f95),
+                danger_solid: color!(0xf29f95),
+                danger_foreground: color!(0x101c16),
                 terminal_background: color!(0x16221c),
                 terminal_foreground: color!(0xedf5f0),
                 terminal_cursor: color!(0x7cd4ab),
                 terminal_selection: color!(0x274738),
             },
             Self::Graphite => Colors {
-                background: color!(0x111921),
+                dark: true,
+                opacity: 1.0,
                 sidebar: color!(0x0c131a),
+                background: color!(0x111921),
+                surface_subtle: color!(0x151e28),
                 surface: color!(0x18232e),
                 surface_raised: color!(0x16212b),
                 surface_overlay: color!(0x1b2834),
+                elevated: color!(0x1b2834),
+                hover: Color::from_rgba8(255, 255, 255, 0.055),
                 selected: color!(0x193445),
                 line: color!(0x223342),
+                border_subtle: Color::from_rgba8(255, 255, 255, 0.075),
+                border: color!(0x223342),
+                border_strong: Color::from_rgba8(255, 255, 255, 0.21),
                 text: color!(0xeaf4fa),
                 muted: color!(0x849bad),
+                faint: color!(0x6f7a8c),
                 accent: color!(0x56d8ee),
                 accent_foreground: color!(0x081b24),
                 success: color!(0x4cd4a8),
+                warning: color!(0xf0b95b),
                 danger: color!(0xf28482),
+                danger_solid: color!(0xf28482),
+                danger_foreground: color!(0x081b24),
                 terminal_background: color!(0x111921),
                 terminal_foreground: color!(0xeaf4fa),
                 terminal_cursor: color!(0x56d8ee),
                 terminal_selection: color!(0x1c3c4f),
             },
             Self::Light => Colors {
-                background: color!(0xf7fafc),
+                dark: false,
+                opacity: 1.0,
                 sidebar: color!(0xedf4f8),
+                background: color!(0xf7fafc),
+                surface_subtle: color!(0xe5eff5),
                 surface: color!(0xe2edf3),
                 surface_raised: color!(0xffffff),
                 surface_overlay: color!(0xffffff),
+                elevated: color!(0xffffff),
+                hover: Color::from_rgba8(15, 29, 40, 0.045),
                 selected: color!(0xd6ebf5),
                 line: color!(0xd6e3ec),
+                border_subtle: Color::from_rgba8(15, 29, 40, 0.08),
+                border: color!(0xd6e3ec),
+                border_strong: Color::from_rgba8(15, 29, 40, 0.20),
                 text: color!(0x0f1d28),
                 muted: color!(0x52687a),
+                faint: color!(0x6e8293),
                 accent: color!(0x0e7490),
-                accent_foreground: color!(0xffffff),
+                accent_foreground: Color::WHITE,
                 success: color!(0x0d7d6c),
+                warning: color!(0xc67a0d),
                 danger: color!(0xc63637),
+                danger_solid: color!(0xc63637),
+                danger_foreground: Color::WHITE,
                 terminal_background: color!(0xf7fafc),
                 terminal_foreground: color!(0x0f1d28),
                 terminal_cursor: color!(0x0e7490),
@@ -293,20 +521,54 @@ impl Appearance {
                 .or_else(|| builtin_color(theme_id, role, dark));
             value.and_then(parse_color)
         };
-        colors.background = get("canvas").unwrap_or(colors.background);
+        let custom_canvas = get("canvas");
+        let surface_token = get("surface");
+        let custom_border = get("border");
+        let custom_text = get("text");
+        let custom_muted = get("textMuted");
+        let custom_accent = get("accent");
+        let custom_danger = get("error");
+
+        colors.background = custom_canvas.unwrap_or(colors.background);
         colors.sidebar = get("sidebar")
             .or_else(|| get("chrome"))
             .unwrap_or(colors.sidebar);
-        let surface_token = get("surface");
-        colors.surface = surface_token.unwrap_or(colors.surface);
         colors.selected = get("sidebarRowSelected")
             .or_else(|| get("secondary"))
             .unwrap_or(colors.selected);
-        colors.line = get("border").unwrap_or(colors.line);
-        colors.text = get("text").unwrap_or(colors.text);
-        colors.muted = get("textMuted").unwrap_or(colors.muted);
-        colors.accent = get("accent").unwrap_or(colors.accent);
-        colors.danger = get("error").unwrap_or(colors.danger);
+        colors.text = custom_text.unwrap_or(colors.text);
+        colors.muted = custom_muted.unwrap_or(colors.muted);
+        colors.accent = custom_accent.unwrap_or(colors.accent);
+        colors.danger = custom_danger.unwrap_or(colors.danger);
+
+        // Derive clear positive surface steps whenever an environment theme omits `surface`
+        // or sets it identical to `canvas` (such as grove/ocean/ember/iris).
+        let flat_surface = surface_token.is_none_or(|surface| {
+            (surface.r - colors.background.r).abs() < 0.005
+                && (surface.g - colors.background.g).abs() < 0.005
+                && (surface.b - colors.background.b).abs() < 0.005
+        });
+        if custom_canvas.is_some() || surface_token.is_some() {
+            if flat_surface {
+                if dark {
+                    colors.surface_subtle = mix(Color::WHITE, colors.background, 0.025);
+                    colors.surface = mix(Color::WHITE, colors.background, 0.05);
+                    colors.elevated = mix(Color::WHITE, colors.background, 0.085);
+                } else {
+                    colors.surface_subtle = mix(colors.text, colors.background, 0.04);
+                    colors.surface = mix(Color::WHITE, colors.background, 0.92);
+                    colors.elevated = Color::WHITE;
+                }
+            } else if let Some(surface) = surface_token {
+                colors.surface = surface;
+                colors.surface_subtle = mix(surface, colors.background, 0.55);
+                colors.elevated = if dark {
+                    mix(Color::WHITE, surface, 0.045)
+                } else {
+                    mix(Color::WHITE, surface, 0.75)
+                };
+            }
+        }
 
         colors.surface_raised = get("surfaceRaised").unwrap_or_else(|| {
             if let Some(surface) = surface_token
@@ -326,10 +588,34 @@ impl Appearance {
                 Color::WHITE
             }
         });
+        if get("surfaceOverlay").is_some() {
+            colors.elevated = colors.surface_overlay;
+        }
+
+        if custom_border.is_some() || custom_text.is_some() {
+            let ink = if dark { Color::WHITE } else { colors.text };
+            colors.border_subtle = ink.scale_alpha(0.075);
+            colors.border = ink.scale_alpha(0.13);
+            colors.border_strong = ink.scale_alpha(0.21);
+            colors.line = custom_border.unwrap_or(colors.border);
+            colors.hover = ink.scale_alpha(if dark { 0.055 } else { 0.045 });
+        }
+        if custom_muted.is_some() || custom_canvas.is_some() {
+            colors.faint = mix(colors.background, colors.muted, 0.34);
+        }
         colors.accent_foreground = legible_foreground(
             colors.accent,
             get("accentForeground").or_else(|| get("messageActionForeground")),
         );
+        if custom_danger.is_some() {
+            colors.danger_solid = if dark {
+                mix(color!(0x220808), colors.danger, 0.22)
+            } else {
+                colors.danger
+            };
+            colors.danger_foreground = Color::WHITE;
+        }
+
         colors.terminal_background = get("terminalBackground").unwrap_or(colors.background);
         colors.terminal_foreground = get("terminalForeground").unwrap_or(colors.text);
         colors.terminal_cursor = get("terminalCursor").unwrap_or(colors.accent);
@@ -392,11 +678,13 @@ fn unique_theme_name(base_name: &str, appearance: Appearance, cs: Colors) -> Str
     for color in [
         cs.background,
         cs.sidebar,
+        cs.surface_subtle,
         cs.surface,
         cs.surface_raised,
         cs.surface_overlay,
         cs.selected,
         cs.line,
+        cs.border,
         cs.text,
         cs.muted,
         cs.accent,
@@ -851,6 +1139,59 @@ pub(super) fn surface<'a, M: 'a>(
     })
 }
 
+pub(super) fn bordered_surface<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    fill: Color,
+    stroke: Color,
+    radius: f32,
+) -> Container<'a, M> {
+    container(content).style(move |_| container::Style {
+        background: Some(fill.into()),
+        border: border::rounded(radius).width(1).color(stroke),
+        ..Default::default()
+    })
+}
+
+pub(super) fn elevated_surface<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    fill: Color,
+    stroke: Color,
+    radius: f32,
+    level: ShadowLevel,
+    dark: bool,
+) -> Container<'a, M> {
+    elevated_surface_alpha(content, fill, stroke, radius, level, dark, 1.0)
+}
+
+pub(super) fn elevated_surface_alpha<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    fill: Color,
+    stroke: Color,
+    radius: f32,
+    level: ShadowLevel,
+    dark: bool,
+    alpha: f32,
+) -> Container<'a, M> {
+    container(content).style(move |_| container::Style {
+        background: Some(fill.into()),
+        border: border::rounded(radius).width(1).color(stroke),
+        shadow: shadow_alpha(level, dark, alpha),
+        ..Default::default()
+    })
+}
+
+pub(super) fn hairline_h<'a, M: 'a>(color: Color, inset_x: f32) -> Element<'a, M> {
+    container(
+        container(Space::new())
+            .width(Fill)
+            .height(1)
+            .style(move |_| container::Style::default().background(color)),
+    )
+    .width(Fill)
+    .padding(Padding::ZERO.left(inset_x).right(inset_x))
+    .into()
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ButtonStyle {
     Quiet,
@@ -914,14 +1255,14 @@ pub(super) fn icon_control<'a, M: Clone + 'a>(
 }
 
 pub(super) fn project_icon<'a, M: 'a>(name: &str) -> Container<'a, M> {
-    project_icon_with_emphasis(name, true)
+    project_icon_with(name, 18.0, true)
 }
 
 pub(super) fn project_icon_subtle<'a, M: 'a>(name: &str, active: bool) -> Container<'a, M> {
-    project_icon_with_emphasis(name, active)
+    project_icon_with(name, 18.0, active)
 }
 
-fn project_icon_with_emphasis<'a, M: 'a>(name: &str, emphasized: bool) -> Container<'a, M> {
+fn project_icon_with<'a, M: 'a>(name: &str, size: f32, emphasized: bool) -> Container<'a, M> {
     let initials: String = name
         .chars()
         .filter(|ch| ch.is_alphanumeric())
@@ -933,14 +1274,19 @@ fn project_icon_with_emphasis<'a, M: 'a>(name: &str, emphasized: bool) -> Contai
     } else {
         initials
     };
-    let label_size = if initials.is_ascii() { 9 } else { 8 };
+    let label_size = if initials.is_ascii() {
+        (size * 0.5).round().max(8.5)
+    } else {
+        (size * 0.44).round().max(7.5)
+    };
+    let radius = (size * 0.22).clamp(4.0, Radius::SM);
     container(
         text(initials)
             .size(label_size)
             .font(font::weight(font::mono(), iced::font::Weight::Semibold))
             .wrapping(text::Wrapping::None),
     )
-    .center(18)
+    .center(size)
     .clip(true)
     .style(move |theme| {
         let palette = tokens(theme).palette;
@@ -958,7 +1304,7 @@ fn project_icon_with_emphasis<'a, M: 'a>(name: &str, emphasized: bool) -> Contai
         container::Style {
             background: Some(bg.into()),
             text_color: Some(fg),
-            border: border::rounded(4.0),
+            border: border::rounded(radius),
             ..Default::default()
         }
     })

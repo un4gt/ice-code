@@ -18,7 +18,7 @@ use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Sele
 use crate::app::{
     brand::provider_icon,
     i18n, scrolling,
-    style::{self, ButtonStyle, Colors},
+    style::{self, ButtonStyle, Colors, Radius, TypeScale},
     windows::Shortcut,
 };
 
@@ -81,6 +81,7 @@ impl ModelPicker {
                     short_label.as_deref().unwrap_or(label),
                     label_size,
                     model_width,
+                    style::font_ui(locale),
                 )
             }))
             .push(
@@ -126,6 +127,7 @@ impl ModelPicker {
             .align(Align::End)
             .offset(8.0)
             .modal(true)
+            .animate(false)
             .focus_ring(|theme| {
                 let tokens = tokens(theme);
                 shadcn_iced::style::focus_visible(&tokens, tokens.radius_lg())
@@ -224,7 +226,7 @@ impl ModelPicker {
             .id(SEARCH)
             .icon(lucide::SEARCH)
             .chromeless(true)
-            .text_size(style::TEXT_SIZE)
+            .text_size(TypeScale::UI)
             .width(Fill)
             .on_input(Message::Search)
             .on_submit(Message::Submit)
@@ -302,10 +304,12 @@ fn model_row<'a>(
     selected: bool,
     cs: Colors,
 ) -> Element<'a, Message> {
+    let locale = i18n::current();
+    let ct = locale.composer();
     let name = container(
         text(&model.entry.name)
-            .size(style::TEXT_SIZE)
-            .font(shadcn_iced::font::medium())
+            .size(TypeScale::UI)
+            .font(style::font_medium(locale))
             .wrapping(text::Wrapping::None),
     )
     .width(Fill)
@@ -314,7 +318,7 @@ fn model_row<'a>(
         provider_icon(Some(model.catalog.driver), cs.muted, 15),
         name
     ]
-    .push(selected.then(|| lucide::CHECK.sized(13)))
+    .push(selected.then(|| lucide::CHECK.sized(13).color(cs.accent)))
     .push((index < 9).then(|| kbd(format!("Ctrl+{}", index + 1))))
     .align_y(Center)
     .spacing(7);
@@ -323,7 +327,6 @@ fn model_row<'a>(
         .padding_x(7.0)
         .width(Fill)
         .on_press(Message::Select(model.selection()));
-    let ct = i18n::composer();
     let favorite_button = style::icon_button(
         lucide::STAR,
         if favorite {
@@ -354,33 +357,56 @@ fn reasoning<'a>(
     let locale = i18n::current();
     let ct = locale.composer();
     let header = row![
-        text(ct.reasoning).size(style::TEXT_SIZE).color(cs.muted),
+        text(ct.reasoning)
+            .size(TypeScale::CAPTION)
+            .font(style::font_heading(locale))
+            .color(cs.muted),
         Space::new().width(Fill),
-        clipped_label(&model.name, 12.0, width - 92.0),
+        clipped_label(
+            &model.name,
+            TypeScale::CAPTION,
+            width - 92.0,
+            style::font_ui(locale),
+        ),
     ]
     .height(36)
     .align_y(Center);
-    let mut list = Column::new().width(Fill).spacing(1);
+    let mut list = Column::new().width(Fill).spacing(2);
     if model.reasoning_efforts.is_empty() {
         list = list.push(
-            container(text(ct.no_reasoning_settings).size(12).color(cs.muted)).padding([9, 4]),
+            container(
+                text(ct.no_reasoning_settings)
+                    .size(TypeScale::CAPTION)
+                    .color(cs.muted),
+            )
+            .padding([9, 4]),
         );
     }
     for effort in &model.reasoning_efforts {
         let selected = options.reasoning_effort.as_ref() == Some(effort);
         let default = model.default_reasoning_effort.as_ref() == Some(effort);
         let label = row![
-            text(locale.effort_label(effort)).size(style::TEXT_SIZE),
+            text(locale.effort_label(effort))
+                .size(TypeScale::UI)
+                .font(if selected {
+                    style::font_medium(locale)
+                } else {
+                    style::font_ui(locale)
+                }),
             Space::new().width(Fill)
         ]
-        .push(default.then(|| text(ct.default_badge).size(11).color(cs.muted)))
-        .push(selected.then(|| lucide::CHECK.sized(13)))
+        .push(default.then(|| {
+            text(ct.default_badge)
+                .size(TypeScale::MICRO)
+                .color(cs.faint)
+        }))
+        .push(selected.then(|| lucide::CHECK.sized(13).color(cs.accent)))
         .align_y(Center)
         .spacing(5);
         list = list.push(
-            style::control_with(label, ButtonStyle::Plain)
+            style::control_with(label, selection_style(selected))
                 .size(Size::Sm)
-                .padding_x(5.0)
+                .padding_x(7.0)
                 .width(Fill)
                 .on_press(Message::Reasoning(effort.clone())),
         );
@@ -416,9 +442,14 @@ fn speed_selector(speed: ModelSpeed, cs: Colors) -> Element<'static, Message> {
     .size(Size::Sm)
     .padding_x(7.0)
     .on_press(Message::Speed(ModelSpeed::Fast));
-    style::surface(row![standard, fast].spacing(1), cs.sidebar, 7.0)
-        .padding(2)
-        .into()
+    style::bordered_surface(
+        row![standard, fast].spacing(2),
+        cs.surface_subtle,
+        cs.border_subtle,
+        Radius::MD,
+    )
+    .padding(2)
+    .into()
 }
 
 fn selection_style(selected: bool) -> ButtonStyle {
@@ -433,10 +464,12 @@ fn clipped_label<Message>(
     label: &str,
     size: f32,
     width: f32,
+    font: iced::Font,
 ) -> container::Container<'static, Message> {
     container(
         text(label.to_owned())
             .size(size)
+            .font(font)
             .wrapping(text::Wrapping::None),
     )
     .max_width(width)

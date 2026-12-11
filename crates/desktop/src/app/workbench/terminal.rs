@@ -15,8 +15,12 @@ use tokio::sync::mpsc;
 
 use crate::app::{
     i18n,
+    motion::{self, Spring, SpringParams},
     style::{self, Appearance, ButtonStyle, Colors},
 };
+
+pub(super) const MIN_SPLIT: f32 = 0.38;
+pub(super) const MAX_SPLIT: f32 = 0.78;
 
 mod connection;
 mod grid;
@@ -49,15 +53,32 @@ pub(super) enum Dock {
     Right,
 }
 
-#[derive(Default)]
 pub(super) struct Panel {
     project_thread: Option<(String, PathBuf)>,
     tabs: HashMap<String, Tabs>,
     active: Option<Active>,
+    closing_active: Option<Active>,
     view: u64,
     size: Size,
     split: Option<f32>,
+    bottom_spring: Spring,
     driver: Option<mpsc::UnboundedSender<Command>>,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            project_thread: None,
+            tabs: HashMap::new(),
+            active: None,
+            closing_active: None,
+            view: 0,
+            size: Size::default(),
+            split: None,
+            bottom_spring: Spring::settled(0.0, SpringParams::SMOOTH),
+            driver: None,
+        }
+    }
 }
 
 struct Tabs {
@@ -83,6 +104,44 @@ struct Active {
 }
 
 impl Panel {
+    pub(super) fn is_animating(&self) -> bool {
+        self.bottom_spring.is_active()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        self.bottom_spring.step(dt);
+        if self.bottom_spring.is_settled() && self.dock() != Some(Dock::Bottom) {
+            self.closing_active = None;
+        }
+    }
+
+    pub(super) fn bottom_visible(&self) -> bool {
+        self.dock() == Some(Dock::Bottom) || self.bottom_spring.is_active()
+    }
+
+    pub(super) fn animated_split(&self) -> f32 {
+        let logical = if self.dock() == Some(Dock::Bottom) {
+            1.0
+        } else {
+            0.0
+        };
+        let progress = self.bottom_spring.effective(logical).clamp(0.0, 1.0);
+        let target = self.split().clamp(MIN_SPLIT, MAX_SPLIT);
+        motion::lerp(1.0, target, progress).clamp(0.0, 1.0)
+    }
+
+    fn snap_bottom(&mut self) {
+        let target = if self.dock() == Some(Dock::Bottom) {
+            1.0
+        } else {
+            0.0
+        };
+        self.bottom_spring.snap_to(target);
+        if target == 0.0 {
+            self.closing_active = None;
+        }
+    }
+
     pub(super) fn has_tabs(&self, thread: &str) -> bool {
         self.tabs.contains_key(thread)
     }
@@ -113,6 +172,8 @@ impl Panel {
             return Task::none();
         }
         self.project_thread = target.map(|(id, cwd)| (id.to_owned(), cwd.to_owned()));
+        self.closing_active = None;
+        self.snap_bottom();
         self.connect(session, false)
     }
 
@@ -167,7 +228,12 @@ impl Panel {
             }
             Message::Clear => self.command(Command::Clear { view: self.view }),
             Message::Restart => return self.connect(session, true),
-            Message::Split(ratio) => self.split = Some(ratio),
+            Message::Split(ratio) => {
+                if self.dock() == Some(Dock::Bottom) {
+                    self.split = Some(ratio);
+                    self.bottom_spring.snap_to(1.0);
+                }
+            }
             Message::Viewport(message) => self.update_viewport(message),
             Message::Connection(message) => {
                 return self.update_connection(message, session, appearance, colors);
@@ -193,6 +259,27 @@ impl Panel {
         }
         let tabs = self.tabs.entry(thread.clone()).or_insert_with(Tabs::new);
         let previous = std::mem::replace(&mut tabs.dock, dock);
+        match (previous, dock) {
+            (_, Some(Dock::Bottom)) => {
+                self.closing_active = None;
+                self.bottom_spring
+                    .animate_to_with(1.0, SpringParams::SMOOTH);
+            }
+            (Some(Dock::Bottom), None) => {
+                if motion::is_enabled() {
+                    self.closing_active = self.active.take();
+                } else {
+                    self.closing_active = None;
+                }
+                self.bottom_spring
+                    .animate_to_with(0.0, SpringParams::SMOOTH.exit());
+            }
+            (_, Some(Dock::Right)) => {
+                self.closing_active = None;
+                self.bottom_spring.snap_to(0.0);
+            }
+            (Some(Dock::Right), None) | (None, None) => {}
+        }
         match (previous, dock) {
             (None, None) => Task::none(),
             (Some(_), Some(_)) => viewport::focus(),
@@ -444,11 +531,26 @@ impl Panel {
             }
             return Task::none();
         }
+        let was_current_bottom = self
+            .project_thread
+            .as_ref()
+            .is_some_and(|(thread, _)| *thread == key.thread_id)
+            && tabs.dock == Some(Dock::Bottom);
         tabs.entries.remove(index);
-        if tabs.entries.is_empty() {
+        let emptied = tabs.entries.is_empty();
+        if emptied {
             self.tabs.remove(&key.thread_id);
         } else if selected {
             tabs.selected = tabs.entries[index.min(tabs.entries.len() - 1)].number;
+        }
+        if emptied && was_current_bottom {
+            if motion::is_enabled() {
+                self.closing_active = self.active.take();
+            } else {
+                self.closing_active = None;
+            }
+            self.bottom_spring
+                .animate_to_with(0.0, SpringParams::SMOOTH.exit());
         }
         if selected
             && self
@@ -465,7 +567,11 @@ impl Panel {
     pub(super) fn view(&self, appearance: Appearance, cs: Colors) -> Element<'_, Message> {
         let locale = i18n::current();
         let pt = locale.panels();
-        let (Some(tabs), Some(active)) = (self.current_tabs(), &self.active) else {
+        let active = self.active.as_ref().or(self.closing_active.as_ref());
+        let (Some(tabs), Some(active)) = (self.current_tabs(), active) else {
+            if self.dock().is_none() && self.bottom_spring.is_active() {
+                return container(Space::new()).width(Fill).height(Fill).into();
+            }
             return container(text(pt.terminal_connecting).size(12).color(cs.muted))
                 .center(Fill)
                 .into();
@@ -487,7 +593,7 @@ impl Panel {
             );
         }
         let closing = tabs.selected().is_some_and(|tab| tab.closing);
-        let running = active.status == Status::Running && !closing;
+        let running = self.active.is_some() && active.status == Status::Running && !closing;
         let status = if closing {
             pt.terminal_closing.into()
         } else {
