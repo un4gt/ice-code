@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Ice Code Server API",
-    "version": "0.1.0",
+    "version": "0.3.0",
     "description": "HTTP and WebSocket API implemented by ice-code-server. No account or cloud relay service is included; authentication uses local one-time pairing tokens exchanged for HttpOnly session cookies (or Bearer tokens for MCP/attachments)."
   },
   "servers": [

@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "ice"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "ice-code-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "ice-code-mcp"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "headless_chrome",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "ice-code-server"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "actix-files",
  "actix-web",
@@ -3125,7 +3125,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3207,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-acp"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "ice",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-antigravity"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3252,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-claude"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3271,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-codex"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "ice",
@@ -3288,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-opencode"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "actix-web",
  "base64 0.22.1",
@@ -3308,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-pi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "actix-web",
  "base64 0.22.1",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "ice-setup"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "embed-resource",
  "sha2 0.10.9",
@@ -3339,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "ice-ui"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "iced",
  "shadcn-iced",
