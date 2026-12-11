@@ -56,6 +56,7 @@ pub(in crate::app) struct Snapshot {
 #[derive(Clone, Debug)]
 pub(super) struct Paths {
     pub(super) base_dir: PathBuf,
+    #[cfg(windows)]
     pub(super) userdata: PathBuf,
     pub(super) bin_dir: PathBuf,
     pub(super) desktop_exe: Option<PathBuf>,
@@ -70,6 +71,7 @@ impl Paths {
         Self {
             bin_dir: base_dir.join("bin"),
             base_dir,
+            #[cfg(windows)]
             userdata: userdata.to_path_buf(),
             desktop_exe,
             bundled_cli,

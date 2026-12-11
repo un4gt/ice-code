@@ -109,8 +109,11 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
     };
 
     let dev_url = options.dev_url.map(validate_dev_url).transpose()?;
-    let web_dir = if dev_url.is_none() && options.web_dir.is_some() {
-        Some(resolve_web_dir(options.web_dir)?)
+    let web_dir = if dev_url.is_none() {
+        match options.web_dir {
+            Some(path) => Some(resolve_web_dir(path)?),
+            None => discover_web_dir(),
+        }
     } else {
         None
     };
@@ -317,9 +320,7 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
                 .route(web::head().to(web_app::file)),
         );
 }
-fn resolve_web_dir(path: Option<PathBuf>) -> io::Result<PathBuf> {
-    let path =
-        path.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist"));
+fn resolve_web_dir(path: PathBuf) -> io::Result<PathBuf> {
     let path = path.canonicalize().map_err(|error| {
         io::Error::new(
             error.kind(),
