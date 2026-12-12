@@ -1,6 +1,6 @@
 //! Project and conversation state shared by local clients.
 
-use std::{collections::BTreeMap, io, path::PathBuf};
+use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -255,7 +255,7 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<RunItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff: Option<String>,
+    pub diff: Option<Arc<str>>,
     pub status: RunStatus,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -377,7 +377,7 @@ impl RunStatus {
 pub struct Workspace {
     pub sequence: u64,
     pub projects: BTreeMap<String, Project>,
-    pub threads: BTreeMap<String, Thread>,
+    pub threads: BTreeMap<String, Arc<Thread>>,
     #[serde(default)]
     pub environment_preferences: crate::environment::Preferences,
     #[serde(default)]
@@ -505,7 +505,7 @@ impl Workspace {
         let now = timestamp();
         self.threads.insert(
             id.clone(),
-            Thread {
+            Arc::new(Thread {
                 id,
                 project_id,
                 title,
@@ -521,7 +521,7 @@ impl Workspace {
                 branch: None,
                 title_revision: 0,
                 side_chat: None,
-            },
+            }),
         );
         Ok(())
     }
@@ -529,12 +529,25 @@ impl Workspace {
     pub fn thread_mut(&mut self, id: &str) -> io::Result<&mut Thread> {
         self.threads
             .get_mut(id)
+            .map(Arc::make_mut)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Thread does not exist"))
     }
 
     /// Recover a persisted conversation when no provider process survives a server restart.
     pub fn recover_runs(&mut self) {
         for thread in self.threads.values_mut() {
+            let needs_recovery = thread.metadata.title_regeneration.is_some()
+                || thread.runs.last().is_some_and(|run| run.status.is_active())
+                || thread.subagents.iter().any(|agent| {
+                    matches!(
+                        agent.status,
+                        SubagentStatus::Running | SubagentStatus::Pending
+                    )
+                });
+            if !needs_recovery {
+                continue;
+            }
+            let thread = Arc::make_mut(thread);
             thread.metadata.title_regeneration = None;
             let mut changed = false;
             if let Some(run) = thread.runs.last_mut().filter(|run| run.status.is_active()) {

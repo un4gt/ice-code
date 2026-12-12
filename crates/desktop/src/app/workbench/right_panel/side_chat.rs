@@ -70,7 +70,8 @@ fn selected_child<'a>(
         Some(target) => workspace
             .threads
             .get(target)
-            .filter(|thread| thread.is_side_chat_of(parent)),
+            .filter(|thread| thread.is_side_chat_of(parent))
+            .map(std::sync::Arc::as_ref),
         None => workspace.side_chat(parent),
     }
 }
@@ -394,11 +395,15 @@ impl Panel {
 }
 
 fn parent<'a>(workspace: &'a Workspace, id: &str) -> Option<&'a Thread> {
-    workspace.threads.get(id).filter(|thread| {
-        !thread.is_side_chat()
-            && thread.metadata.archived_at.is_none()
-            && thread.model.instance_id == "codex"
-    })
+    workspace
+        .threads
+        .get(id)
+        .filter(|thread| {
+            !thread.is_side_chat()
+                && thread.metadata.archived_at.is_none()
+                && thread.model.instance_id == "codex"
+        })
+        .map(std::sync::Arc::as_ref)
 }
 
 fn active_run(thread: Option<&Thread>) -> Option<Uuid> {

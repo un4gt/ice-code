@@ -175,6 +175,7 @@ fn source_thread<'a>(workspace: &'a Workspace, id: &str) -> io::Result<&'a Threa
         .threads
         .get(id)
         .filter(|thread| !thread.is_side_chat())
+        .map(std::sync::Arc::as_ref)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The thread was not found."))
 }
 

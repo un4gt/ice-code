@@ -1386,7 +1386,7 @@ fn build_run_items<'a>(run: &'a Run, workspace: &'a Workspace) -> Vec<RunItemVie
             workspace
                 .threads
                 .get(&task.child_thread)
-                .map(|child| (task, child))
+                .map(|child| (task, child.as_ref()))
         })
         .collect();
     run_tasks.sort_by(|(_, a), (_, b)| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));

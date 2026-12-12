@@ -199,7 +199,15 @@ impl Pane {
             .delegated_tasks
             .values()
             .filter(|task| task.parent_thread == thread.id)
-            .filter_map(|task| Some((task, workspace.threads.get(&task.child_thread)?)))
+            .filter_map(|task| {
+                Some((
+                    task,
+                    workspace
+                        .threads
+                        .get(&task.child_thread)
+                        .map(std::sync::Arc::as_ref)?,
+                ))
+            })
             .collect();
         delegated.sort_by(|(_, a), (_, b)| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
 

@@ -687,7 +687,7 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
     });
     run.diff = Some(["docs/pricing.md", "frontend/src/components/console/Pricing.tsx"].map(|path|
         format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n")
-    ).concat());
+    ).concat().into());
     let mut wb = Workbench::default();
     let _ = wb.sync(&state);
     let _ = wb.composer.update(
@@ -2057,7 +2057,13 @@ async fn previous_agents_excludes_the_main_agent_and_leaves_its_breadcrumb_alone
     assert_eq!(
         workbench
             .details
-            .known_agents(state.workspace.threads.get("thread"))
+            .known_agents(
+                state
+                    .workspace
+                    .threads
+                    .get("thread")
+                    .map(std::sync::Arc::as_ref),
+            )
             .len(),
         2
     );
@@ -2578,7 +2584,11 @@ async fn opening_and_closing_right_panel_preserves_transcript_scroll_position()
     })?;
 
     // Reflow while pinned to bottom keeps following instead of flipping follow off.
-    let thread = state.workspace.threads.get("thread");
+    let thread = state
+        .workspace
+        .threads
+        .get("thread")
+        .map(std::sync::Arc::as_ref);
     let _ = wb.transcript.update(
         transcript::Message::Scrolled {
             thread: "thread".into(),

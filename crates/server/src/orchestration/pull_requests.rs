@@ -88,31 +88,41 @@ impl Orchestration {
         if store.shutting_down {
             return Ok(());
         }
-        let mut draft = store.workspace.clone();
-        let mut changed = false;
-        let mut wakeups = Vec::new();
         let repo = key.repository.to_string();
-        for thread in draft
+        let mut updates = Vec::new();
+        for (thread_id, thread) in store
+            .workspace
             .threads
-            .values_mut()
-            .filter(|thread| thread.metadata.archived_at.is_none())
+            .iter()
+            .filter(|(_, thread)| thread.metadata.archived_at.is_none())
         {
-            let Some(link) = thread
+            let Some((index, link)) = thread
                 .metadata
                 .pull_requests
-                .iter_mut()
-                .find(|link| link["repository"] == repo && link["number"] == key.number)
+                .iter()
+                .enumerate()
+                .find(|(_, link)| link["repository"] == repo && link["number"] == key.number)
             else {
                 continue;
             };
             let previous = link["observed"].clone();
-            let before = link.clone();
-            pull_requests::update_link(link, pull);
-            link["observed"] = current.clone();
-            if before == *link {
+            let mut updated = link.clone();
+            pull_requests::update_link(&mut updated, pull);
+            updated["observed"] = current.clone();
+            if updated == *link {
                 continue;
             }
-            changed = true;
+            updates.push((thread_id.clone(), index, previous, updated));
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut draft = store.workspace.clone();
+        let mut wakeups = Vec::new();
+        for (thread_id, index, previous, mut updated) in updates {
+            let Ok(thread) = draft.thread_mut(&thread_id) else {
+                continue;
+            };
             let ended = matches!(current["state"].as_str(), Some("merged" | "closed"));
             let checks_changed = previous["checks"] != current["checks"]
                 && matches!(current["checks"].as_str(), Some("passing" | "failing"));
@@ -124,10 +134,12 @@ impl Orchestration {
                             > previous[field].as_u64().unwrap_or_default()
                     });
             let conflicting = previous["mergeable"] != false && current["mergeable"] == false;
-            let watch = link["watching"] == true;
+            let watch = updated["watching"] == true;
             if ended {
-                link["watching"] = json!(false);
+                updated["watching"] = json!(false);
             }
+            let url = updated["url"].clone();
+            thread.metadata.pull_requests[index] = updated;
             let notify = watch
                 && !thread.metadata.queue_held
                 && !previous.is_null()
@@ -135,7 +147,7 @@ impl Orchestration {
             if notify {
                 let text = format!(
                     "A watched pull request changed. Read the current pull request before acting.\n{}",
-                    json!({"url":link["url"],"previous":previous,"current":current})
+                    json!({"url":url,"previous":previous,"current":current})
                 );
                 let options = thread
                     .metadata
@@ -169,13 +181,11 @@ impl Orchestration {
                 thread.metadata.snoozed_until = None;
             }
         }
-        if changed {
-            self.commit(&mut store, draft)?;
-            for thread in wakeups {
-                self.advance_queue(&mut store, &thread)?;
-            }
-            self.deliver_completed_tasks(&mut store)?;
+        self.commit(&mut store, draft)?;
+        for thread in wakeups {
+            self.advance_queue(&mut store, &thread)?;
         }
+        self.deliver_completed_tasks(&mut store)?;
         Ok(())
     }
 }

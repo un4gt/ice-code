@@ -181,7 +181,7 @@ pub(super) fn main_thread_only(workspace: &Workspace, id: &str) -> io::Result<()
     if workspace
         .threads
         .get(id)
-        .map_or_else(|| id.starts_with(ID_PREFIX), Thread::is_side_chat)
+        .map_or_else(|| id.starts_with(ID_PREFIX), |t| t.is_side_chat())
     {
         return Err(missing_thread());
     }
@@ -219,6 +219,7 @@ fn child_thread<'a>(
         .threads
         .get(thread_id)
         .filter(|thread| thread.is_side_chat_of(parent_id))
+        .map(std::sync::Arc::as_ref)
         .ok_or_else(missing_thread)
 }
 

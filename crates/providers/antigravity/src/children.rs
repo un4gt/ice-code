@@ -287,6 +287,7 @@ pub fn history(
     let mut thread = workspace
         .threads
         .remove(&agent.id)
+        .map(std::sync::Arc::unwrap_or_clone)
         .ok_or_else(|| io::Error::other("Could not open the subagent transcript"))?;
     thread.native_id = Some(agent.id.clone());
     let mut file = profile.to_owned();

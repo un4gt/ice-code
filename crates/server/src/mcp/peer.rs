@@ -1241,7 +1241,7 @@ async fn notify_thread_message(
         .read(|ws| {
             ws.threads
                 .get(thread_id)
-                .map(crate::orchestration::transfer::thread_options)
+                .map(|thread| crate::orchestration::transfer::thread_options(thread))
                 .unwrap_or_default()
         })
         .unwrap_or_default();

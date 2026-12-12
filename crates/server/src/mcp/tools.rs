@@ -69,7 +69,7 @@ impl Context<'_> {
                         .last()
                         .is_some_and(|run| run.id == self.caller.run_id && run.status.is_active())
             });
-        thread.ok_or_else(|| {
+        thread.map(std::sync::Arc::as_ref).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "The calling thread no longer has a live run",
@@ -186,6 +186,7 @@ pub(super) fn thread<'a>(workspace: &'a Workspace, id: &str) -> io::Result<&'a T
         .threads
         .get(id)
         .filter(|thread| !thread.is_side_chat())
+        .map(std::sync::Arc::as_ref)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The thread was not found."))
 }
 

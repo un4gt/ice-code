@@ -90,5 +90,6 @@ impl Workspace {
             .values()
             .filter(|thread| thread.is_side_chat_of(parent_id))
             .max_by_key(|t| (&t.created_at, &t.id))
+            .map(std::sync::Arc::as_ref)
     }
 }

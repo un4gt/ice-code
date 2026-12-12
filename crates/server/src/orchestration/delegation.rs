@@ -82,12 +82,15 @@ impl Orchestration {
                 .get_mut(&task.id)
                 .expect("task exists")
                 .delivered = true;
-            let Some(parent) = draft.threads.get_mut(&task.parent_thread) else {
+            let Some(parent) = draft.threads.get(&task.parent_thread) else {
                 continue;
             };
             if parent.metadata.queue_held || parent.metadata.archived_at.is_some() {
                 continue;
             }
+            let Ok(parent) = draft.thread_mut(&task.parent_thread) else {
+                continue;
+            };
             let options = parent
                 .metadata
                 .model_options
@@ -159,7 +162,7 @@ pub(super) fn hold_thread_and_children(workspace: &mut Workspace, id: &str) -> V
     let mut stop = Vec::new();
     let mut threads = vec![id.to_owned()];
     while let Some(id) = threads.pop() {
-        if let Some(thread) = workspace.threads.get_mut(&id) {
+        if let Ok(thread) = workspace.thread_mut(&id) {
             thread.metadata.queue_held = true;
             for link in &mut thread.metadata.pull_requests {
                 link["watching"] = json!(false);

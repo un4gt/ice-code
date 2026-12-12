@@ -99,6 +99,7 @@ async fn completed(service: &Orchestration, thread_id: &str) -> io::Result<Strin
                 }
                 return thread
                     .native_id
+                    .clone()
                     .ok_or_else(|| io::Error::other("The ACP session ID is absent"));
             }
             changes.changed().await.map_err(io::Error::other)?;

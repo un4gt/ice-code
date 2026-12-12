@@ -127,6 +127,7 @@ fn project(
     let mut thread = workspace
         .threads
         .remove(&agent.id)
+        .map(std::sync::Arc::unwrap_or_clone)
         .ok_or_else(|| io::Error::other("Could not read subagent"))?;
     thread.native_id = Some(agent.id.clone());
     thread.subagents = children;

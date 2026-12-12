@@ -1353,7 +1353,7 @@ impl Orchestration {
                     turn: current,
                     patch,
                 } if current == turn => {
-                    run.diff = (!patch.is_empty()).then_some(patch);
+                    run.diff = (!patch.is_empty()).then_some(patch.into());
                 }
                 ProviderEvent::ClaudeCache {
                     turn: current,

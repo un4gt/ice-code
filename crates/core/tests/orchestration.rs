@@ -208,3 +208,48 @@ fn thread_reference_escapes_the_id_and_uses_only_the_stable_environment_id() {
     environment.name = "machine2".into();
     assert_eq!(environment.thread_reference("thread/雪?#%"), reference);
 }
+
+#[test]
+fn workspace_clone_shares_unchanged_threads_and_roundtrips_json() -> io::Result<()> {
+    let mut workspace = Workspace::default();
+    workspace.add_project("p".into(), PathBuf::from("."), "Project".into(), None)?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "gpt-5".into(),
+    };
+    workspace.open_thread("t1".into(), "p".into(), "One".into(), model.clone())?;
+    workspace.open_thread("t2".into(), "p".into(), "Two".into(), model)?;
+    workspace
+        .thread_mut("t1")?
+        .begin("m1".into(), "hello".into(), None)?;
+    workspace.thread_mut("t1")?.runs[0].diff = Some("diff --git a/x b/x\n+1\n".into());
+
+    let mut cloned = workspace.clone();
+    assert!(std::sync::Arc::ptr_eq(
+        &workspace.threads["t1"],
+        &cloned.threads["t1"]
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &workspace.threads["t2"],
+        &cloned.threads["t2"]
+    ));
+
+    cloned.thread_mut("t2")?.title = "Two updated".into();
+    assert!(std::sync::Arc::ptr_eq(
+        &workspace.threads["t1"],
+        &cloned.threads["t1"]
+    ));
+    assert!(!std::sync::Arc::ptr_eq(
+        &workspace.threads["t2"],
+        &cloned.threads["t2"]
+    ));
+
+    let json = serde_json::to_string(&cloned).map_err(io::Error::other)?;
+    let restored: Workspace = serde_json::from_str(&json).map_err(io::Error::other)?;
+    assert_eq!(
+        restored.threads["t1"].runs[0].diff.as_deref(),
+        Some("diff --git a/x b/x\n+1\n")
+    );
+    assert_eq!(restored.threads["t2"].title, "Two updated");
+    Ok(())
+}

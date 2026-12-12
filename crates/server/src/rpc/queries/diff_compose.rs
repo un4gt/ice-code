@@ -840,7 +840,7 @@ mod tests {
             "p".into(),
             vec![],
         );
-        run.diff = Some(diff.to_owned());
+        run.diff = Some(diff.into());
         run
     }
 

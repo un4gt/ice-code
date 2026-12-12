@@ -384,7 +384,8 @@ impl Workbench {
         let thread = self
             .thread
             .as_ref()
-            .and_then(|id| state.workspace.threads.get(id));
+            .and_then(|id| state.workspace.threads.get(id))
+            .map(std::sync::Arc::as_ref);
         conversation_directory(self.project.as_ref(), thread)
     }
 
@@ -498,7 +499,8 @@ impl Workbench {
         let thread = self
             .thread
             .as_ref()
-            .and_then(|id| state.workspace.threads.get(id));
+            .and_then(|id| state.workspace.threads.get(id))
+            .map(std::sync::Arc::as_ref);
         self.composer.select(
             self.project.as_ref().map(|project| project.id.as_str()),
             self.thread.as_deref(),
@@ -799,7 +801,8 @@ impl Workbench {
                 state.remote.is_some(),
                 self.thread
                     .as_ref()
-                    .and_then(|id| state.workspace.threads.get(id)),
+                    .and_then(|id| state.workspace.threads.get(id))
+                    .map(std::sync::Arc::as_ref),
             ),
             Message::Retry => return Action::Retry,
             Message::Sidebar(sidebar::Message::Match(id, message)) => {
@@ -1070,7 +1073,8 @@ impl Workbench {
                 let thread = self
                     .thread
                     .as_ref()
-                    .and_then(|id| state.workspace.threads.get(id));
+                    .and_then(|id| state.workspace.threads.get(id))
+                    .map(std::sync::Arc::as_ref);
                 self.transcript
                     .update(message, thread, state.session.as_ref())
                     .map(Message::Transcript)
@@ -1085,7 +1089,8 @@ impl Workbench {
                 let parent = self
                     .thread
                     .as_ref()
-                    .and_then(|id| state.workspace.threads.get(id));
+                    .and_then(|id| state.workspace.threads.get(id))
+                    .map(std::sync::Arc::as_ref);
                 let agent = self
                     .agents
                     .update(
@@ -1109,7 +1114,8 @@ impl Workbench {
                 let parent = self
                     .thread
                     .as_ref()
-                    .and_then(|id| state.workspace.threads.get(id));
+                    .and_then(|id| state.workspace.threads.get(id))
+                    .map(std::sync::Arc::as_ref);
                 let choices = self.details.known_agents(parent);
                 let path = agents::path_to(&id, &choices);
                 if path.is_empty() {
@@ -1593,7 +1599,8 @@ impl Workbench {
         let thread = self
             .thread
             .as_ref()
-            .and_then(|id| state.workspace.threads.get(id));
+            .and_then(|id| state.workspace.threads.get(id))
+            .map(std::sync::Arc::as_ref);
         let service = state
             .remote
             .as_ref()
@@ -1726,7 +1733,8 @@ impl Workbench {
         let thread: Option<&Thread> = self
             .thread
             .as_ref()
-            .and_then(|id| state.workspace.threads.get(id));
+            .and_then(|id| state.workspace.threads.get(id))
+            .map(std::sync::Arc::as_ref);
         let sidebar_width = self.sidebar.width(width);
         let layout = self.right_panel.layout();
         let right_animating = self.right_panel.is_animating();
@@ -2216,6 +2224,7 @@ impl Workbench {
                 .exiting_thread
                 .as_deref()
                 .and_then(|id| state.workspace.threads.get(id))
+                .map(std::sync::Arc::as_ref)
         } else {
             None
         };
@@ -2223,7 +2232,13 @@ impl Workbench {
             self.agents.thread()
         } else {
             thread
-                .or_else(|| state.workspace.threads.get(&pending?.thread))
+                .or_else(|| {
+                    state
+                        .workspace
+                        .threads
+                        .get(&pending?.thread)
+                        .map(std::sync::Arc::as_ref)
+                })
                 .or(exiting_thread)
         };
         let transcript_state = if viewing_agent {

@@ -371,6 +371,22 @@ impl Orchestration {
         let Some(turn) = event.timeline_turn() else {
             return Ok(());
         };
+        let has_matching_run = store
+            .workspace
+            .threads
+            .get(thread)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Thread does not exist"))?
+            .runs
+            .iter()
+            .rev()
+            .any(|r| {
+                r.model.instance_id == instance
+                    && r.provider_thread_id.as_deref() == Some(&turn.thread_id)
+                    && r.provider_turn_id.as_deref() == Some(&turn.turn_id)
+            });
+        if !has_matching_run {
+            return Ok(());
+        }
         let mut draft = store.workspace.clone();
         let run = draft.thread_mut(thread)?.runs.iter_mut().rev().find(|r| {
             r.model.instance_id == instance

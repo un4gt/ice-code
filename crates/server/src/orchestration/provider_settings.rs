@@ -155,6 +155,7 @@ impl Orchestration {
                         .values_mut()
                         .filter(|thread| thread.model.instance_id == id)
                     {
+                        let thread = std::sync::Arc::make_mut(thread);
                         thread.native_id = None;
                         thread.subagents.clear();
                     }

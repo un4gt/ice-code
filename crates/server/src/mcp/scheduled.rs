@@ -257,7 +257,7 @@ fn check_mode(
         .thread_id
         .as_ref()
         .and_then(|thread| workspace.threads.get(thread))
-        .map(threads::defaults);
+        .map(|thread| threads::defaults(thread));
     for options in std::iter::once(&task.options).chain(bound.as_ref()) {
         threads::target_mode(context, options.permissions)
             .and_then(|_| threads::target_interaction(context, Some(options.interaction_mode)))

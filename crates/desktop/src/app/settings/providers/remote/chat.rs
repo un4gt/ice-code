@@ -19,7 +19,7 @@ pub(super) fn shell(value: &Value) -> io::Result<Workspace> {
         .chain(value["archivedThreads"].as_array().into_iter().flatten())
     {
         let thread = thread_header(header)?;
-        workspace.threads.insert(thread.id.clone(), thread);
+        workspace.threads.insert(thread.id.clone(), thread.into());
     }
     Ok(workspace)
 }

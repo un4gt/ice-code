@@ -340,19 +340,18 @@ impl Orchestration {
             return;
         }
         let mut draft = store.workspace.clone();
-        let entry = draft
-            .threads
-            .get_mut(thread)
-            .expect("card thread")
-            .runs
-            .iter_mut()
-            .find(|entry| entry.id == run)
-            .expect("card run");
+        let Ok(thread) = draft.thread_mut(thread) else {
+            return;
+        };
+        let Some(entry) = thread.runs.iter_mut().find(|entry| entry.id == run) else {
+            return;
+        };
         entry.secret_requests[index].status = SecretStatus::Cancelled;
-        if let Err(error) = self.commit(store, draft.clone()) {
-            self.publish(store, draft);
+        draft.sequence = store.workspace.sequence + 1;
+        if let Err(error) = self.persist(&draft) {
             eprintln!("Could not persist the closed secret request: {error}");
         }
+        self.publish(store, draft);
     }
 
     pub(super) fn start_secret_cleanup(self: &Arc<Self>) {

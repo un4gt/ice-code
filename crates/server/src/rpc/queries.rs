@@ -261,7 +261,7 @@ pub(super) fn get_older_settled_threads(state: &ServerState, payload: Value) -> 
                         dt < before_dt || (dt == before_dt && thread.id.as_str() > cursor_id)
                     }
                 };
-                below_cursor.then_some((dt, thread))
+                below_cursor.then_some((dt, thread.as_ref()))
             })
             .collect();
 

@@ -42,6 +42,8 @@ impl Workspace {
             && let Some(header) = workspace.threads.get_mut(id)
             && let Some(previous) = self.backend.workspace.threads.get_mut(id)
         {
+            let header = std::sync::Arc::make_mut(header);
+            let previous = std::sync::Arc::make_mut(previous);
             header.runs = std::mem::take(&mut previous.runs);
             header.subagents = std::mem::take(&mut previous.subagents);
             header.queued = std::mem::take(&mut previous.queued);
@@ -88,7 +90,10 @@ impl Workspace {
         match result {
             Ok(thread) if thread.id == id => {
                 self.loaded_thread = Some(id.clone());
-                self.backend.workspace.threads.insert(id.clone(), *thread);
+                self.backend
+                    .workspace
+                    .threads
+                    .insert(id.clone(), (*thread).into());
                 let sync = self.workbench.sync(&self.backend).map(Event::Workbench);
                 if let Some((target, message)) = self.pending_jump.take()
                     && target == id
