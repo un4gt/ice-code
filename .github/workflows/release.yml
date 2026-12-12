@@ -128,9 +128,9 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  windows:
-    name: Build & package Windows (Desktop)
-    needs: [prepare, linux]
+  build-windows:
+    name: Build Windows (Desktop + CLI + Setup)
+    needs: [prepare]
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: windows-2022
     defaults:
@@ -155,6 +155,46 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/rust
+      - name: Prepare manifests
+        run: python scripts/ci/release.py --prepare "$VERSION"
+      - name: Build Desktop, lean CLI, and ice-setup
+        run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
+        env:
+          ICE_RELEASE_REPOSITORY: ${{ github.repository }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-stage
+          path: desktop-stage/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 1
+
+  package-windows:
+    name: Package & verify Windows (Velopack)
+    needs: [prepare, linux, build-windows]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Exclude packaging directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $paths = @("${{ github.workspace }}", "${{ runner.temp }}")
+            Add-MpPreference -ExclusionPath $paths -ErrorAction SilentlyContinue
+          } catch {
+            Write-Warning "Skipping Defender exclusion: $_"
+          }
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -164,21 +204,16 @@ jobs:
           python -c 'import os, pathlib; open(os.environ["GITHUB_PATH"], "a", encoding="utf8").write(str(pathlib.Path.home() / ".dotnet" / "tools") + "\n")'
       - uses: actions/download-artifact@v4
         with:
+          name: windows-stage
+          path: desktop-stage
+      - uses: actions/download-artifact@v4
+        with:
           name: release-linux
           path: linux-artifacts
-      - name: Prepare manifests and unpack web bundle
-        run: |
-          python scripts/ci/release.py --prepare "$VERSION"
-          mkdir -p apps/web/dist
-          tar -C apps/web/dist -xzf linux-artifacts/_internal/web.tar.gz
-      - name: Build Desktop, lean CLI, and ice-setup
-        run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
-        env:
-          ICE_RELEASE_REPOSITORY: ${{ github.repository }}
       - name: Package and verify Windows Desktop with Velopack
         run: |
           python scripts/ci/velopack_desktop.py desktop-stage upload/velopack "$TARGET" "$VERSION" \
-            --web-dir apps/web/dist \
+            --web-tar linux-artifacts/_internal/web.tar.gz \
             --wsl-server linux-artifacts/_internal/wsl-ice-server.gz
       - uses: actions/upload-artifact@v4
         with:
@@ -190,7 +225,7 @@ jobs:
 
   publish:
     name: Publish nightly release
-    needs: [prepare, linux, windows]
+    needs: [prepare, linux, package-windows]
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
