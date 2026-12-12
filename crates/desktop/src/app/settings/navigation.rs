@@ -491,7 +491,7 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
             .spacing(3)
         }
     };
-    let left_radius = (rem(1.0) - 1.0).max(0.0);
+    let left_radius = (super::DIALOG_RADIUS - 1.0).max(0.0);
     container(
         column![
             search_box,

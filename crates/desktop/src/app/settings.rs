@@ -569,6 +569,7 @@ impl ProjectSettings {
     }
 }
 
+const DIALOG_RADIUS: f32 = Radius::XL;
 const TYPOGRAPHY_SCALE_VERSION: u8 = 2;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -1342,10 +1343,11 @@ impl Settings {
                 .id("settings-dialog")
                 .width(size.width)
                 .height(size.height)
+                .padding(1)
                 .clip(true)
                 .style(move |_| iced::widget::container::Style {
                     background: Some(modal_cs.background.into()),
-                    border: iced::border::rounded(Radius::XL)
+                    border: iced::border::rounded(DIALOG_RADIUS)
                         .color(modal_cs.border)
                         .width(1),
                     shadow: style::shadow_alpha(
