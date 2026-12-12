@@ -124,14 +124,29 @@ impl Composer {
             for (index, file) in draft.files.iter().enumerate() {
                 if file.is_image() {
                     let size = (input_size * 5.0).clamp(48.0, 80.0);
-                    let thumb = super::super::gallery::thumbnail(
-                        iced::widget::image(file.path().to_owned())
-                            .width(size)
-                            .height(size)
-                            .border_radius(8)
-                            .content_fit(iced::ContentFit::Cover),
-                        Message::PreviewImage(index),
-                    );
+                    let picture: Element<'_, Message> =
+                        if let Some(handle) = self.thumbnails.get(file.path()) {
+                            iced::widget::image(handle.clone())
+                                .width(size)
+                                .height(size)
+                                .border_radius(8)
+                                .content_fit(iced::ContentFit::Cover)
+                                .into()
+                        } else if self.pending_thumbnails.contains(file.path()) {
+                            style::surface(Space::new(), cs.selected, 8.0)
+                                .width(size)
+                                .height(size)
+                                .into()
+                        } else {
+                            iced::widget::image(file.path().to_owned())
+                                .width(size)
+                                .height(size)
+                                .border_radius(8)
+                                .content_fit(iced::ContentFit::Cover)
+                                .into()
+                        };
+                    let thumb =
+                        super::super::gallery::thumbnail(picture, Message::PreviewImage(index));
                     let remove = shadcn_iced::primitive::Pressable::new(lucide::X.sized(12))
                         .padding(3)
                         .focusable(true)

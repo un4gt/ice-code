@@ -1,6 +1,6 @@
 use ice::http::{self, Client, Options};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, Cursor},
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -19,12 +19,17 @@ use uuid::Uuid;
 use super::Message;
 
 const IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const PREVIEW_PIXELS: u32 = 2048;
+const MAX_PREVIEW_WIDTH: u32 = 1120;
+const MAX_PREVIEW_HEIGHT: u32 = 720;
+const CACHE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 128;
 
 #[derive(Default)]
 pub(in crate::app::workbench) struct Images {
     pub(super) directory: Option<PathBuf>,
     entries: HashMap<String, ImageState>,
+    order: VecDeque<String>,
+    cached_bytes: usize,
 }
 
 pub(in crate::app::workbench) enum ImageState {
@@ -53,6 +58,8 @@ impl Images {
         }
         self.directory = directory.map(Path::to_path_buf);
         self.entries.clear();
+        self.order.clear();
+        self.cached_bytes = 0;
         true
     }
 
@@ -62,7 +69,11 @@ impl Images {
 
     pub(in crate::app::workbench) fn load(&mut self, source: &str, retry: bool) -> Task<Message> {
         match self.entries.get(source) {
-            Some(ImageState::Loading(_) | ImageState::Ready(_)) => return Task::none(),
+            Some(ImageState::Ready(_)) => {
+                self.touch(source);
+                return Task::none();
+            }
+            Some(ImageState::Loading(_)) => return Task::none(),
             Some(ImageState::Failed(_)) if !retry => return Task::none(),
             _ => {}
         }
@@ -70,6 +81,7 @@ impl Images {
         let target = source.clone();
         let directory = self.directory.clone();
         let request = Uuid::new_v4();
+        self.remove_entry(&source);
         self.entries
             .insert(source.clone(), ImageState::Loading(request));
         Task::perform(
@@ -91,15 +103,86 @@ impl Images {
         if !matches!(self.entries.get(&source), Some(ImageState::Loading(id)) if *id == request) {
             return false;
         }
-        self.entries.insert(
-            source,
-            match result {
-                Ok(image) => ImageState::Ready(image),
-                Err(error) => ImageState::Failed(error),
-            },
-        );
+        let state = match result {
+            Ok(image) => {
+                self.cached_bytes = self.cached_bytes.saturating_add(rgba_bytes(&image));
+                ImageState::Ready(image)
+            }
+            Err(error) => ImageState::Failed(error),
+        };
+        self.entries.insert(source.clone(), state);
+        self.touch(&source);
+        self.evict_over_budget(&source);
         true
     }
+
+    fn touch(&mut self, source: &str) {
+        if let Some(pos) = self.order.iter().position(|item| item == source) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(source.to_owned());
+    }
+
+    fn remove_entry(&mut self, source: &str) {
+        if let Some(ImageState::Ready(handle)) = self.entries.remove(source) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(rgba_bytes(&handle));
+        }
+        if let Some(pos) = self.order.iter().position(|item| item == source) {
+            self.order.remove(pos);
+        }
+    }
+
+    fn evict_over_budget(&mut self, pinned: &str) {
+        while (self.cached_bytes > CACHE_BYTE_BUDGET || self.entries.len() > MAX_CACHE_ENTRIES)
+            && self.order.len() > 1
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest == pinned {
+                self.order.push_back(oldest);
+                break;
+            }
+            if let Some(ImageState::Ready(handle)) = self.entries.remove(&oldest) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(rgba_bytes(&handle));
+            }
+        }
+    }
+}
+
+pub(in crate::app::workbench) fn rgba_bytes(handle: &Handle) -> usize {
+    match handle {
+        Handle::Rgba { width, height, .. } => (*width as usize)
+            .saturating_mul(*height as usize)
+            .saturating_mul(4),
+        _ => 0,
+    }
+}
+
+pub(in crate::app::workbench) fn decode_thumbnail(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+    cover_square: bool,
+) -> Result<Handle, String> {
+    use std::io::Read as _;
+
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Image file is unavailable".into());
+    }
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > IMAGE_BYTES {
+        return Err("The image exceeds 16 MiB".into());
+    }
+    let is_svg = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+    decode_with_bounds(bytes, is_svg, max_width, max_height, cover_square)
 }
 
 pub(in crate::app::workbench) fn file_link_path(link: &str) -> Option<PathBuf> {
@@ -219,8 +302,18 @@ async fn load_file(source: &str, directory: Option<&Path>) -> io::Result<(Vec<u8
 }
 
 fn decode(bytes: Vec<u8>, is_svg: bool) -> Result<Handle, String> {
+    decode_with_bounds(bytes, is_svg, MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT, false)
+}
+
+fn decode_with_bounds(
+    bytes: Vec<u8>,
+    is_svg: bool,
+    max_width: u32,
+    max_height: u32,
+    cover_square: bool,
+) -> Result<Handle, String> {
     if is_svg {
-        return decode_svg(&bytes);
+        return decode_svg(&bytes, max_width, max_height);
     }
     let mut reader = ::image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -231,8 +324,14 @@ fn decode(bytes: Vec<u8>, is_svg: bool) -> Result<Handle, String> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().map_err(|error| error.to_string())?;
-    let image = if image.width().max(image.height()) > PREVIEW_PIXELS {
-        image.thumbnail(PREVIEW_PIXELS, PREVIEW_PIXELS)
+    let image = if cover_square {
+        image.resize_to_fill(
+            max_width,
+            max_height,
+            ::image::imageops::FilterType::Triangle,
+        )
+    } else if image.width() > max_width || image.height() > max_height {
+        image.thumbnail(max_width, max_height)
     } else {
         image
     };
@@ -243,7 +342,7 @@ fn decode(bytes: Vec<u8>, is_svg: bool) -> Result<Handle, String> {
     ))
 }
 
-fn decode_svg(bytes: &[u8]) -> Result<Handle, String> {
+fn decode_svg(bytes: &[u8], max_width: u32, max_height: u32) -> Result<Handle, String> {
     let options = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_string: Box::new(|_, _| None),
@@ -253,7 +352,9 @@ fn decode_svg(bytes: &[u8]) -> Result<Handle, String> {
     };
     let tree = usvg::Tree::from_data(bytes, &options).map_err(|error| error.to_string())?;
     let size = tree.size();
-    let scale = (PREVIEW_PIXELS as f32 / size.width().max(size.height())).min(1.0);
+    let scale = (max_width as f32 / size.width())
+        .min(max_height as f32 / size.height())
+        .min(1.0);
     let width = (size.width() * scale).ceil().max(1.0) as u32;
     let height = (size.height() * scale).ceil().max(1.0) as u32;
     let mut pixmap =
@@ -410,6 +511,38 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_downsamples_large_images_and_evicts_over_byte_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut encoded = Vec::new();
+        ::image::RgbImage::new(2400, 1600)
+            .write_to(&mut Cursor::new(&mut encoded), ::image::ImageFormat::Png)?;
+        let handle = decode(encoded, false).map_err(io::Error::other)?;
+        match handle {
+            Handle::Rgba { width, height, .. } => {
+                assert!(width <= MAX_PREVIEW_WIDTH && height <= MAX_PREVIEW_HEIGHT);
+                assert_eq!((width, height), (1080, 720));
+            }
+            _ => return Err("expected rgba handle".into()),
+        }
+
+        let mut cache = Images::default();
+        // Each 1024x1024 RGBA image is 4 MiB; inserting 20 images (80 MiB) must stay <= 64 MiB.
+        for index in 0..20 {
+            let key = format!("img-{index}");
+            let request = Uuid::new_v4();
+            cache
+                .entries
+                .insert(key.clone(), ImageState::Loading(request));
+            let big = Handle::from_rgba(1024, 1024, vec![0; 1024 * 1024 * 4]);
+            assert!(cache.finish(key, request, Ok(big)));
+        }
+        assert!(cache.cached_bytes <= CACHE_BYTE_BUDGET);
+        assert!(cache.get("img-0").is_none());
+        assert!(matches!(cache.get("img-19"), Some(ImageState::Ready(_))));
         Ok(())
     }
 }

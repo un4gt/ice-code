@@ -1,4 +1,11 @@
-use std::{collections::HashMap, fmt, io, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    fmt,
+    hash::{Hash, Hasher},
+    io,
+    path::Path,
+    sync::Arc,
+};
 
 use ice_code_server::local::visualization::{self, PREFIX};
 use iced::{
@@ -20,18 +27,36 @@ pub(super) enum Block {
 
 #[derive(Default)]
 pub(super) struct Reply {
-    source: String,
+    fingerprint: (usize, u64),
+    streaming_source: Option<String>,
     pub(super) blocks: Vec<Block>,
 }
 
+fn text_fingerprint(source: &str) -> (usize, u64) {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    (source.len(), hasher.finish())
+}
+
 impl Reply {
-    pub(super) fn sync(&mut self, source: &str) {
-        if source == self.source {
+    pub(super) fn sync(&mut self, source: &str, streaming: bool) {
+        let fingerprint = text_fingerprint(source);
+        if fingerprint == self.fingerprint
+            && self
+                .streaming_source
+                .as_deref()
+                .is_none_or(|cached| cached == source)
+        {
+            if !streaming {
+                self.streaming_source = None;
+            }
             return;
         }
-        if !source.contains(PREFIX)
+        if streaming
+            && !source.contains(PREFIX)
             && let [Block::Markdown(document)] = self.blocks.as_mut_slice()
-            && let Some(delta) = source.strip_prefix(&self.source)
+            && let Some(previous) = self.streaming_source.as_deref()
+            && let Some(delta) = source.strip_prefix(previous)
         {
             document.push_str(delta);
         } else {
@@ -54,8 +79,18 @@ impl Reply {
             push_markdown(&mut blocks, &source[start..]);
             self.blocks = blocks;
         }
-        self.source.clear();
-        self.source.push_str(source);
+        self.fingerprint = fingerprint;
+        if streaming {
+            match &mut self.streaming_source {
+                Some(cached) => {
+                    cached.clear();
+                    cached.push_str(source);
+                }
+                None => self.streaming_source = Some(source.to_owned()),
+            }
+        } else {
+            self.streaming_source = None;
+        }
     }
 
     pub(super) fn documents(&self) -> impl Iterator<Item = &markdown::Content> {
@@ -241,16 +276,16 @@ mod tests {
         let mut reply = Reply::default();
         let mut message = format!("Before\n\n~~~\n{marker}\n~~~\n\n");
         message.push_str(&marker[..marker.len() - END.len_utf8()]);
-        reply.sync(&message);
+        reply.sync(&message, true);
         assert_eq!(reply.paths().count(), 0);
         message.push(END);
-        reply.sync(&message);
+        reply.sync(&message, true);
         assert_eq!(reply.paths().collect::<Vec<_>>(), ["chart.html"]);
         if let Block::Chart { selected, .. } = &mut reply.blocks[1] {
             *selected = 2;
         }
         message.push_str(&format!("\n\nBetween\n\n{marker}\n\nAfter"));
-        reply.sync(&message);
+        reply.sync(&message, true);
         assert!(matches!(
             reply.blocks.as_slice(),
             [
@@ -261,8 +296,11 @@ mod tests {
                 Block::Markdown(_)
             ]
         ));
-        reply.sync("Replaced");
+        reply.sync(&message, false);
+        assert!(reply.streaming_source.is_none());
+        reply.sync("Replaced", false);
         assert_eq!(reply.paths().count(), 0);
+        assert!(reply.streaming_source.is_none());
     }
 
     #[tokio::test]
@@ -290,10 +328,10 @@ mod tests {
         let mut transcript = super::super::Transcript::default();
         let path = "report.html";
         let reply = Uuid::new_v4();
-        transcript.replies.entry(reply).or_default().sync(&format!(
-            "{PREFIX}{}{END}",
-            serde_json::json!({"path":path})
-        ));
+        transcript.replies.entry(reply).or_default().sync(
+            &format!("{PREFIX}{}{END}", serde_json::json!({"path":path})),
+            false,
+        );
         let task = transcript.charts.load(root.path(), path).ok_or("load")?;
         assert!(transcript.charts.load(root.path(), path).is_none());
         let mut stream = iced_runtime::task::into_stream(task).ok_or("task")?;

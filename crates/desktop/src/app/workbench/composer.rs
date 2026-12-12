@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -10,7 +10,7 @@ use ice_code_server::local::{
 };
 use iced::{
     Task,
-    widget::{markdown, text_editor},
+    widget::{image::Handle as ImageHandle, markdown, text_editor},
 };
 use uuid::Uuid;
 
@@ -57,6 +57,10 @@ pub(in crate::app) enum Message {
     Picked {
         target: Target,
         files: Result<Vec<DraftFile>, String>,
+    },
+    ThumbnailLoaded {
+        path: PathBuf,
+        result: Result<ImageHandle, String>,
     },
     RemoveAttachment(usize),
     PreviewImage(usize),
@@ -228,6 +232,8 @@ pub(super) struct Composer {
     // The open draft keeps the sidebar preview it had when it was selected.
     active_draft_preview: Option<String>,
     drafts: HashMap<Target, Draft>,
+    thumbnails: HashMap<PathBuf, ImageHandle>,
+    pending_thumbnails: HashSet<PathBuf>,
     empty: Draft,
     model_picker: model_picker::ModelPicker,
     suggestions: Option<suggestions::Menu>,
@@ -245,6 +251,8 @@ impl Default for Composer {
             active: None,
             active_draft_preview: None,
             drafts: HashMap::new(),
+            thumbnails: HashMap::new(),
+            pending_thumbnails: HashSet::new(),
             empty: Draft::default(),
             model_picker: model_picker::ModelPicker::default(),
             suggestions: None,
@@ -394,6 +402,7 @@ impl Composer {
             return false;
         }
         self.drafts.remove(&target);
+        self.prune_thumbnails();
         if self.active.as_ref() == Some(&target) {
             self.drafts.insert(
                 target,
@@ -605,6 +614,7 @@ impl Composer {
                 }
             }
             Message::Picked { target, files } => {
+                let mut loads = Vec::new();
                 if let Some(draft) = self.drafts.get_mut(&target) {
                     draft.choosing = false;
                     match files {
@@ -623,11 +633,48 @@ impl Composer {
                                     );
                                     break;
                                 }
+                                if file.is_image() {
+                                    let path = file.path().to_path_buf();
+                                    if !self.thumbnails.contains_key(&path)
+                                        && self.pending_thumbnails.insert(path.clone())
+                                    {
+                                        let decode_path = path.clone();
+                                        loads.push(Task::perform(
+                                            async move {
+                                                tokio::task::spawn_blocking(move || {
+                                                    super::transcript::media::decode_thumbnail(
+                                                        &decode_path,
+                                                        160,
+                                                        160,
+                                                        true,
+                                                    )
+                                                })
+                                                .await
+                                                .map_err(|error| error.to_string())?
+                                            },
+                                            move |result| Message::ThumbnailLoaded { path, result },
+                                        ));
+                                    }
+                                }
                                 draft.files.push(file);
                             }
                         }
                         Err(error) => draft.error = Some(error),
                     }
+                }
+                if !loads.is_empty() {
+                    return Action::Task(Task::batch(loads));
+                }
+            }
+            Message::ThumbnailLoaded { path, result } => {
+                self.pending_thumbnails.remove(&path);
+                if let Ok(handle) = result
+                    && self.references_path(&path)
+                {
+                    if self.thumbnails.len() >= 32 {
+                        self.prune_thumbnails();
+                    }
+                    self.thumbnails.insert(path, handle);
                 }
             }
             Message::PreviewImage(index) => {
@@ -665,6 +712,7 @@ impl Composer {
                 {
                     draft.files.remove(index);
                     draft.error = None;
+                    self.prune_thumbnails();
                 }
             }
             Message::Send | Message::SendAlternate => {
@@ -770,8 +818,10 @@ impl Composer {
             }
         }
         if active {
+            self.prune_thumbnails();
             Action::Sent(thread)
         } else {
+            self.prune_thumbnails();
             Action::None
         }
     }
@@ -1067,6 +1117,7 @@ impl Composer {
                             .is_none_or(|id| workspace.threads.contains_key(id)))
             });
         }
+        self.prune_thumbnails();
         self.approvals.sync(thread);
         self.questions.sync(thread);
         if let Some(draft) = self
@@ -1077,6 +1128,35 @@ impl Composer {
         {
             draft.stopping = None;
         }
+    }
+
+    fn references_path(&self, path: &Path) -> bool {
+        self.drafts.values().any(|draft| {
+            draft.files.iter().any(|file| file.path() == path)
+                || draft
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.files.iter().any(|file| file.path() == path))
+        })
+    }
+
+    fn prune_thumbnails(&mut self) {
+        let live: HashSet<PathBuf> = self
+            .drafts
+            .values()
+            .flat_map(|draft| {
+                draft.files.iter().chain(
+                    draft
+                        .pending
+                        .iter()
+                        .flat_map(|pending| pending.files.iter()),
+                )
+            })
+            .filter(|file| file.is_image())
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        self.thumbnails.retain(|path, _| live.contains(path));
+        self.pending_thumbnails.retain(|path| live.contains(path));
     }
 }
 

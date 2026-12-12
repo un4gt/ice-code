@@ -546,7 +546,7 @@ impl Workbench {
                 .sync(
                     thread,
                     conversation_directory(self.project.as_ref(), thread),
-                    state.session.as_ref().map(|s| s.data_directory()),
+                    state.session.as_ref(),
                 )
                 .map(Message::Transcript)
         };

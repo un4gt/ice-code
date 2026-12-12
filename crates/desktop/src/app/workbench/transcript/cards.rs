@@ -1,13 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ice::orchestration::{
     Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, DelegatedTask,
     ModelSelection, ModelSpeed, Run, RunStatus, Thread,
 };
-use ice_code_server::local::{
-    ProviderCatalogs, Session,
-    diff::{PatchKind, TurnFile},
-};
+use ice_code_server::local::{ProviderCatalogs, Session};
 use ice_ui::tooltip::tooltip;
 use iced::{
     Center, ContentFit, Element, Fill, Length, Right,
@@ -19,7 +16,10 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use super::super::gallery;
-use super::{Disclosure, ForkButton, Message, hover_reveal::HoverReveal, navigation};
+use super::{
+    AttachmentPreview, ChangedFileSummary, Disclosure, ForkButton, Message,
+    hover_reveal::HoverReveal, navigation,
+};
 mod activity;
 pub(super) mod mcp_presentation;
 pub(super) mod subagent;
@@ -40,6 +40,7 @@ pub(super) struct UserMessage<'a> {
 pub(super) struct Cards<'a> {
     pub(super) selection: &'a super::selection::Document,
     pub(super) disclosures: &'a motion::SpringMap<Disclosure>,
+    pub(super) attachments: &'a HashMap<Uuid, AttachmentPreview>,
     pub(super) preferences: Preferences,
     pub(super) width: f32,
     pub(super) colors: Colors,
@@ -114,6 +115,12 @@ impl Cards<'_> {
             ));
         }
         if !message.attachments.is_empty() {
+            enum AttachmentTile {
+                Ready { index: usize, handle: image::Handle },
+                Loading,
+                Card,
+            }
+
             let max_width = (width * 0.78).min(322.0);
             let mut files = column![].align_x(Right).spacing(size * 0.5);
             let mut images = Vec::new();
@@ -121,38 +128,74 @@ impl Cards<'_> {
                 .attachments
                 .iter()
                 .map(|file| {
-                    let session = session.filter(|_| file.kind == AttachmentKind::Image)?;
-                    let thumb = session
-                        .attachment_preview(file)
-                        .filter(|path| path.is_file());
-                    let original = session.attachment_file(file).filter(|path| path.is_file());
-                    let path = original.or_else(|| thumb.clone())?;
-                    let thumbnail = thumb.unwrap_or_else(|| path.clone());
-                    let index = images.len();
-                    images.push(gallery::Item {
-                        name: file.name.clone(),
-                        source: gallery::Source::Attachment(path),
-                    });
-                    Some((index, thumbnail))
+                    let Some(session) = session.filter(|_| file.kind == AttachmentKind::Image)
+                    else {
+                        return AttachmentTile::Card;
+                    };
+                    match self.attachments.get(&file.id) {
+                        Some(AttachmentPreview::Ready(resolved)) => {
+                            let index = images.len();
+                            images.push(gallery::Item {
+                                name: file.name.clone(),
+                                source: gallery::Source::Attachment(resolved.original.clone()),
+                            });
+                            AttachmentTile::Ready {
+                                index,
+                                handle: resolved.thumbnail.clone(),
+                            }
+                        }
+                        Some(AttachmentPreview::Loading(_)) => AttachmentTile::Loading,
+                        Some(AttachmentPreview::Unavailable) => AttachmentTile::Card,
+                        None => {
+                            let thumb = session
+                                .attachment_preview(file)
+                                .filter(|path| path.is_file());
+                            let original =
+                                session.attachment_file(file).filter(|path| path.is_file());
+                            let Some(path) = original.or_else(|| thumb.clone()) else {
+                                return AttachmentTile::Card;
+                            };
+                            let thumbnail = thumb.unwrap_or_else(|| path.clone());
+                            let index = images.len();
+                            images.push(gallery::Item {
+                                name: file.name.clone(),
+                                source: gallery::Source::Attachment(path),
+                            });
+                            AttachmentTile::Ready {
+                                index,
+                                handle: image::Handle::from_path(thumbnail),
+                            }
+                        }
+                    }
                 })
                 .collect();
             let images: std::sync::Arc<[_]> = images.into();
             for (file, preview) in message.attachments.iter().zip(previews) {
-                if let Some((index, path)) = preview {
-                    let thumb = image(path)
-                        .width(max_width.min(240.0))
-                        .height(144.0)
-                        .content_fit(ContentFit::Contain)
-                        .border_radius(10.0);
-                    files = files.push(gallery::thumbnail(
-                        thumb,
-                        Message::Inspect(gallery::Selection {
-                            items: images.clone(),
-                            index,
-                        }),
-                    ));
-                } else {
-                    files = files.push(attachment_card(file, session, max_width));
+                match preview {
+                    AttachmentTile::Ready { index, handle } => {
+                        let thumb = image(handle)
+                            .width(max_width.min(240.0))
+                            .height(144.0)
+                            .content_fit(ContentFit::Contain)
+                            .border_radius(10.0);
+                        files = files.push(gallery::thumbnail(
+                            thumb,
+                            Message::Inspect(gallery::Selection {
+                                items: images.clone(),
+                                index,
+                            }),
+                        ));
+                    }
+                    AttachmentTile::Loading => {
+                        files = files.push(
+                            style::surface(Space::new(), cs.selected, 10.0)
+                                .width(max_width.min(240.0))
+                                .height(144.0),
+                        );
+                    }
+                    AttachmentTile::Card => {
+                        files = files.push(attachment_card(file, session, max_width));
+                    }
                 }
             }
             card = card.push(files);
@@ -581,7 +624,7 @@ fn file_description(file: &Attachment) -> String {
 
 pub(super) fn changed_files<'a>(
     run: Uuid,
-    files: &'a [TurnFile],
+    files: &'a [ChangedFileSummary],
     expanded: &HashSet<Disclosure>,
     disclosures: &motion::SpringMap<Disclosure>,
     chat_size: f32,
@@ -617,7 +660,7 @@ pub(super) fn changed_files<'a>(
         .spacing(gap * 1.5),
     ]
     .spacing(1);
-    let mut groups = BTreeMap::<&str, Vec<(usize, &TurnFile)>>::new();
+    let mut groups = BTreeMap::<&str, Vec<(usize, &ChangedFileSummary)>>::new();
     for (index, file) in files.iter().enumerate() {
         let group = file.path.rsplit_once('/').map_or("", |(parent, _)| parent);
         groups.entry(group).or_default().push((index, file));
@@ -735,14 +778,11 @@ fn change_row<'a>(
         .into()
 }
 
-fn lines(file: &TurnFile) -> (usize, usize) {
-    match file.patch.kind {
-        PatchKind::Text { added, removed } => (added, removed),
-        _ => (0, 0),
-    }
+fn lines(file: &ChangedFileSummary) -> (usize, usize) {
+    (file.added, file.removed)
 }
 
-fn totals(files: &[TurnFile]) -> (usize, usize) {
+fn totals(files: &[ChangedFileSummary]) -> (usize, usize) {
     files
         .iter()
         .map(lines)

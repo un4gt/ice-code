@@ -136,11 +136,7 @@ impl Agents {
                     }
                     return self
                         .transcript
-                        .sync(
-                            self.thread.as_deref(),
-                            directory,
-                            session.map(|s| s.data_directory()),
-                        )
+                        .sync(self.thread.as_deref(), directory, session)
                         .map(Message::Transcript);
                 }
                 Err(error) => self.error = Some(error),

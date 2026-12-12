@@ -1,19 +1,20 @@
 use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
 use ice::{
     orchestration::{
-        Activity, ActivityStatus, AssistantMessage, Attachment, DelegatedTask, MessagePhase, Run,
-        SteeredMessage, Thread, TimelineEntry, Workspace,
+        Activity, ActivityStatus, AssistantMessage, Attachment, AttachmentKind, DelegatedTask,
+        MessagePhase, Run, SteeredMessage, Thread, TimelineEntry, Workspace,
     },
     provider::inventory::Skill,
 };
 use ice_code_server::local::{
     ProviderCatalogs, Session,
-    diff::{self, TurnFile},
+    diff::{self, PatchKind},
 };
 use iced::{
     Element, Fill, Padding, Task, clipboard,
@@ -121,6 +122,11 @@ pub(in crate::app) enum Message {
         request: Uuid,
         result: Result<image::Handle, String>,
     },
+    AttachmentLoaded {
+        id: Uuid,
+        request: Uuid,
+        result: Option<ResolvedAttachment>,
+    },
     RevealAttachment(Attachment),
     InspectDiff(Uuid, Option<usize>),
     ClosePreview,
@@ -133,15 +139,153 @@ pub(super) enum ForkButton {
     Pending,
 }
 
+const ATTACHMENT_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+const MAX_ATTACHMENT_ENTRIES: usize = 64;
+
+#[derive(Clone, Debug)]
+pub(in crate::app) struct ResolvedAttachment {
+    pub(super) original: PathBuf,
+    pub(super) thumbnail: image::Handle,
+}
+
+pub(super) enum AttachmentPreview {
+    Loading(Uuid),
+    Ready(ResolvedAttachment),
+    Unavailable,
+}
+
+#[derive(Default)]
+struct AttachmentCache {
+    entries: HashMap<Uuid, AttachmentPreview>,
+    order: VecDeque<Uuid>,
+    cached_bytes: usize,
+}
+
+impl AttachmentCache {
+    fn load(&mut self, attachment: &Attachment, session: &Session) -> Task<Message> {
+        if attachment.kind != AttachmentKind::Image {
+            return Task::none();
+        }
+        match self.entries.get(&attachment.id) {
+            Some(AttachmentPreview::Ready(_)) => {
+                self.touch(attachment.id);
+                return Task::none();
+            }
+            Some(AttachmentPreview::Loading(_) | AttachmentPreview::Unavailable) => {
+                return Task::none();
+            }
+            None => {}
+        }
+        let preview = session.attachment_preview(attachment);
+        let original = session.attachment_file(attachment);
+        if preview.is_none() && original.is_none() {
+            self.entries
+                .insert(attachment.id, AttachmentPreview::Unavailable);
+            self.touch(attachment.id);
+            self.evict_over_budget(attachment.id);
+            return Task::none();
+        }
+        let id = attachment.id;
+        let request = Uuid::new_v4();
+        self.entries.insert(id, AttachmentPreview::Loading(request));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let preview = preview.filter(|path| path.is_file());
+                    let original = original.filter(|path| path.is_file());
+                    let gallery = original.or_else(|| preview.clone())?;
+                    let source = preview.unwrap_or_else(|| gallery.clone());
+                    let thumbnail = media::decode_thumbnail(&source, 480, 288, false).ok()?;
+                    Some(ResolvedAttachment {
+                        original: gallery,
+                        thumbnail,
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+            move |result| Message::AttachmentLoaded {
+                id,
+                request,
+                result,
+            },
+        )
+    }
+
+    fn finish(&mut self, id: Uuid, request: Uuid, result: Option<ResolvedAttachment>) -> bool {
+        if !matches!(self.entries.get(&id), Some(AttachmentPreview::Loading(expected)) if *expected == request)
+        {
+            return false;
+        }
+        let state = match result {
+            Some(resolved) => {
+                self.cached_bytes = self
+                    .cached_bytes
+                    .saturating_add(media::rgba_bytes(&resolved.thumbnail));
+                AttachmentPreview::Ready(resolved)
+            }
+            None => AttachmentPreview::Unavailable,
+        };
+        self.entries.insert(id, state);
+        self.touch(id);
+        self.evict_over_budget(id);
+        true
+    }
+
+    fn touch(&mut self, id: Uuid) {
+        if let Some(pos) = self.order.iter().position(|item| *item == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id);
+    }
+
+    fn evict_over_budget(&mut self, pinned: Uuid) {
+        while (self.cached_bytes > ATTACHMENT_BYTE_BUDGET
+            || self.entries.len() > MAX_ATTACHMENT_ENTRIES)
+            && self.order.len() > 1
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest == pinned {
+                self.order.push_back(oldest);
+                break;
+            }
+            if let Some(AttachmentPreview::Ready(resolved)) = self.entries.remove(&oldest) {
+                self.cached_bytes = self
+                    .cached_bytes
+                    .saturating_sub(media::rgba_bytes(&resolved.thumbnail));
+            }
+        }
+    }
+}
+
 enum Preview {
-    Diff(Uuid, Option<usize>),
+    Diff {
+        run_id: Uuid,
+        title: String,
+        contents: Option<String>,
+    },
 }
 
 use visualization::{Block, Reply};
 
+pub(super) struct ChangedFileSummary {
+    pub(super) path: String,
+    pub(super) added: usize,
+    pub(super) removed: usize,
+}
+
 struct Changes {
-    source: String,
-    files: Vec<TurnFile>,
+    fingerprint: (usize, u64),
+    files: Vec<ChangedFileSummary>,
+}
+
+fn diff_fingerprint(source: &str) -> (usize, u64) {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    (source.len(), hasher.finish())
 }
 
 pub(super) struct Transcript {
@@ -156,6 +300,7 @@ pub(super) struct Transcript {
     replies: HashMap<Uuid, Reply>,
     charts: visualization::Charts,
     pub(super) images: media::Images,
+    attachments: AttachmentCache,
     changes: HashMap<Uuid, Changes>,
     expanded: HashSet<Disclosure>,
     disclosure_springs: motion::SpringMap<Disclosure>,
@@ -180,6 +325,7 @@ impl Default for Transcript {
             replies: HashMap::new(),
             charts: Default::default(),
             images: media::Images::default(),
+            attachments: AttachmentCache::default(),
             changes: HashMap::new(),
             expanded: HashSet::new(),
             disclosure_springs: motion::SpringMap::new(motion::SpringParams::SNAPPY),
@@ -235,9 +381,9 @@ impl Transcript {
         &mut self,
         thread: Option<&Thread>,
         directory: Option<&Path>,
-        userdata: Option<&Path>,
+        session: Option<&Session>,
     ) -> Task<Message> {
-        self.sync_conversation(thread, directory, userdata, true)
+        self.sync_conversation(thread, directory, session, true)
     }
 
     pub(super) fn sync_remote(&mut self, thread: Option<&Thread>) -> Task<Message> {
@@ -248,7 +394,7 @@ impl Transcript {
         &mut self,
         thread: Option<&Thread>,
         directory: Option<&Path>,
-        userdata: Option<&Path>,
+        session: Option<&Session>,
         load_images: bool,
     ) -> Task<Message> {
         if self.thread.as_deref() != thread.map(|thread| thread.id.as_str()) {
@@ -261,11 +407,17 @@ impl Transcript {
         if self.images.set_directory(directory) {
             self.charts = Default::default();
         }
+        let mut attachment_loads = Vec::new();
         for run in &thread.runs {
             if !run.is_system_delivery() {
                 self.prompts
                     .entry(run.message_id.clone())
                     .or_insert_with(|| (run.id, markdown::Content::parse(&run.prompt)));
+            }
+            if load_images && let Some(session) = session {
+                for attachment in &run.attachments {
+                    attachment_loads.push(self.attachments.load(attachment, session));
+                }
             }
             for steer in &run.steering {
                 self.prompts
@@ -274,25 +426,36 @@ impl Transcript {
             }
             // Providers can replace the patch several times before the turn settles.
             if let Some(source) = run.diff.as_ref().filter(|_| !run.status.is_active()) {
+                let fingerprint = diff_fingerprint(source);
                 if self
                     .changes
                     .get(&run.id)
-                    .is_none_or(|changes| &changes.source != source)
+                    .is_none_or(|changes| changes.fingerprint != fingerprint)
                 {
-                    self.changes.insert(
-                        run.id,
-                        Changes {
-                            source: source.clone(),
-                            files: diff::turn_files(source).unwrap_or_default(),
-                        },
-                    );
+                    let files = diff::turn_files(source)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|file| {
+                            let (added, removed) = match file.patch.kind {
+                                PatchKind::Text { added, removed } => (added, removed),
+                                _ => (0, 0),
+                            };
+                            ChangedFileSummary {
+                                path: file.path,
+                                added,
+                                removed,
+                            }
+                        })
+                        .collect();
+                    self.changes.insert(run.id, Changes { fingerprint, files });
                 }
             } else {
                 self.changes.remove(&run.id);
             }
+            let streaming = run.status.is_active();
             for reply in &run.replies {
                 let cached = self.replies.entry(reply.id).or_default();
-                cached.sync(&reply.text);
+                cached.sync(&reply.text, streaming);
             }
         }
         let sources = self
@@ -306,11 +469,13 @@ impl Transcript {
                 .flat_map(|document| document.images())
                 .map(|source| self.images.load(source, false)),
         );
+        let attachments = Task::batch(attachment_loads);
         let scroll = if self.follow {
             latest(&thread.id)
         } else {
             Task::none()
         };
+        let userdata = session.map(Session::data_directory);
         let published = userdata.map(|root| {
             ice_code_server::local::visualization::published_directory(root, &thread.id)
         });
@@ -327,7 +492,7 @@ impl Transcript {
                     self.charts.load(root?, path)
                 }),
         );
-        Task::batch([images, charts, scroll])
+        Task::batch([images, attachments, charts, scroll])
     }
 
     pub(super) fn resume(&self) -> Task<Message> {
@@ -548,6 +713,18 @@ impl Transcript {
                     return latest(thread);
                 }
             }
+            Message::AttachmentLoaded {
+                id,
+                request,
+                result,
+            } => {
+                if self.attachments.finish(id, request, result)
+                    && self.follow
+                    && let Some(thread) = &self.thread
+                {
+                    return latest(thread);
+                }
+            }
             Message::RevealAttachment(file) => {
                 if let Some(path) = session.and_then(|session| session.attachment_file(&file))
                     && let Some(folder) = path.parent()
@@ -556,8 +733,26 @@ impl Transcript {
                 }
             }
             Message::InspectDiff(id, file) => {
+                if !self.changes.contains_key(&id) {
+                    return Task::none();
+                }
                 let opening = self.preview.is_none();
-                self.preview = Some(Preview::Diff(id, file));
+                let (title, contents) = if let Some(index) = file
+                    && let Some(source) = thread
+                        .and_then(|t| t.runs.iter().find(|r| r.id == id))
+                        .and_then(|r| r.diff.as_deref())
+                    && let Some(selected) = diff::turn_files(source).ok().and_then(|mut files| {
+                        (index < files.len()).then(|| files.swap_remove(index))
+                    }) {
+                    (selected.path, Some(selected.patch.contents))
+                } else {
+                    (i18n::transcript().turn_diff.to_owned(), None)
+                };
+                self.preview = Some(Preview::Diff {
+                    run_id: id,
+                    title,
+                    contents,
+                });
                 self.closing_preview = None;
                 if opening {
                     self.preview_presence.restart_open();
@@ -652,6 +847,7 @@ impl Transcript {
         let cards = cards::Cards {
             selection: &selection,
             disclosures: &self.disclosure_springs,
+            attachments: &self.attachments.entries,
             preferences,
             width,
             colors: cs,
@@ -1011,7 +1207,7 @@ impl Transcript {
                 ),
             );
         }
-        self.with_preview(base.into(), cs)
+        self.with_preview(base.into(), thread, cs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1072,26 +1268,38 @@ impl Transcript {
             .into()
     }
 
-    fn with_preview<'a>(&'a self, base: Element<'a, Message>, cs: Colors) -> Element<'a, Message> {
+    fn with_preview<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        thread: Option<&'a Thread>,
+        cs: Colors,
+    ) -> Element<'a, Message> {
         let tt = i18n::transcript();
         let active_preview = self.preview.as_ref().or(self.closing_preview.as_ref());
         let progress = self.preview_presence.progress();
         let open = self.preview.is_some();
         let modal_cs = cs.with_alpha(motion::modal_opacity(progress, open));
         let content = match active_preview {
-            Some(Preview::Diff(id, file)) => self.changes.get(id).map(|changes| {
-                let selection = file.and_then(|index| changes.files.get(index));
-                let (title, contents) = selection
-                    .map_or((tt.turn_diff, changes.source.as_str()), |file| {
-                        (file.path.as_str(), file.patch.contents.as_str())
-                    });
+            Some(Preview::Diff {
+                run_id,
+                title,
+                contents,
+            }) => self.changes.contains_key(run_id).then(|| {
+                let contents = contents
+                    .as_deref()
+                    .or_else(|| {
+                        thread
+                            .and_then(|t| t.runs.iter().find(|r| r.id == *run_id))
+                            .and_then(|r| r.diff.as_deref())
+                    })
+                    .unwrap_or("");
                 let body = if contents.is_empty() {
                     text(tt.no_text_patch).color(modal_cs.muted).into()
                 } else {
                     patch::view(contents, modal_cs)
                 };
                 preview_panel(
-                    title,
+                    title.as_str(),
                     container(body)
                         .max_height(560.0)
                         .height(Fill)
