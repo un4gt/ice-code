@@ -272,7 +272,9 @@ impl Cache {
             .zip(&grid.lines)
             .any(|(row, revision)| row.revision != *revision)
         {
-            let mut fonts = font_system().write().unwrap();
+            let mut fonts = font_system()
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (line, (row, revision)) in self.rows.iter_mut().zip(&grid.lines).enumerate() {
                 if row.revision != *revision {
                     *row = Row::shape(grid, line, *revision, palette, metrics, fonts.raw());

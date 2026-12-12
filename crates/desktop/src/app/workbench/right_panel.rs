@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+};
 
 use ice::orchestration::Workspace;
 use ice_code_server::local::Session;
@@ -33,6 +36,7 @@ mod side_chat;
 const MIN_CONVERSATION_WIDTH: f32 = 252.0;
 const MIN_PANEL_WIDTH: f32 = 312.0;
 const LAUNCHER_WIDTH: f32 = 322.0;
+const MAX_CACHED_SCOPES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -192,6 +196,14 @@ struct Surfaces {
     side_chat: side_chat::Panel,
 }
 
+impl Surfaces {
+    fn release_heavy_cache(&mut self) {
+        self.files.release_cache();
+        self.diff.release_cache();
+        self.pull_request.close();
+    }
+}
+
 struct Checkout {
     root: Option<PathBuf>,
     environment: Uuid,
@@ -202,6 +214,7 @@ struct Checkout {
 pub(super) struct Panel {
     scope: Option<Scope>,
     surfaces: BTreeMap<Scope, Surfaces>,
+    recent_scopes: VecDeque<Scope>,
     checkout: Option<Checkout>,
     checkout_request: u64,
     open_spring: Spring,
@@ -213,6 +226,7 @@ impl Default for Panel {
         Self {
             scope: None,
             surfaces: BTreeMap::new(),
+            recent_scopes: VecDeque::new(),
             checkout: None,
             checkout_request: 0,
             open_spring: Spring::settled(0.0, SpringParams::SMOOTH),
@@ -227,8 +241,39 @@ impl Panel {
     }
 
     pub(super) fn advance_motion(&mut self, dt: f32) {
+        let was_animating = self.is_animating();
         self.open_spring.step(dt);
         self.expand_spring.step(dt);
+        if was_animating
+            && !self.is_animating()
+            && self.layout() == Layout::Closed
+            && let Some(view) = self.current_mut()
+        {
+            view.release_heavy_cache();
+        }
+    }
+
+    pub(super) fn prune(&mut self, mut keep_thread: impl FnMut(&str) -> bool) {
+        let active = self.scope.clone();
+        self.surfaces
+            .retain(|scope, _| active.as_ref() == Some(scope) || keep_thread(&scope.thread));
+        self.recent_scopes
+            .retain(|scope| self.surfaces.contains_key(scope));
+    }
+
+    fn touch_scope(&mut self, scope: &Scope) {
+        if let Some(position) = self.recent_scopes.iter().position(|item| item == scope) {
+            self.recent_scopes.remove(position);
+        }
+        self.recent_scopes.push_back(scope.clone());
+        while self.recent_scopes.len() > MAX_CACHED_SCOPES {
+            if let Some(evicted) = self.recent_scopes.pop_front()
+                && self.scope.as_ref() != Some(&evicted)
+                && let Some(view) = self.surfaces.get_mut(&evicted)
+            {
+                view.release_heavy_cache();
+            }
+        }
     }
 
     fn animate_layout(&mut self) {
@@ -386,14 +431,15 @@ impl Panel {
                 thread: thread.to_owned(),
             });
         let switched = self.scope != next;
-        if switched
-            && let Some(previous) = self.current_mut()
-            && previous.tabs.opened.contains(&Surface::PullRequest)
-        {
-            previous.pull_request.close();
+        if switched && let Some(previous) = self.current_mut() {
+            if previous.tabs.layout == Layout::Closed {
+                previous.release_heavy_cache();
+            } else if previous.tabs.opened.contains(&Surface::PullRequest) {
+                previous.pull_request.close();
+            }
         }
         self.scope = next;
-        let Some(scope) = &self.scope else {
+        let Some(scope) = self.scope.clone() else {
             self.checkout = None;
             self.snap_layout();
             return Task::none();
@@ -430,6 +476,7 @@ impl Panel {
             Task::none()
         };
         if switched {
+            self.touch_scope(&scope);
             self.snap_layout();
         }
         Task::batch([side_chat, restore, self.probe(session, false)])
@@ -492,6 +539,11 @@ impl Panel {
                         view.pull_request.close();
                     }
                     self.animate_layout();
+                    if !self.is_animating()
+                        && let Some(view) = self.current_mut()
+                    {
+                        view.release_heavy_cache();
+                    }
                 }
             }
             Message::Expand => {
@@ -595,8 +647,11 @@ impl Panel {
         {
             view.tabs.active = Some(Surface::Diff);
         }
-        if surface == Surface::PullRequest {
-            view.pull_request.close();
+        match surface {
+            Surface::Files => view.files.release_cache(),
+            Surface::Diff => view.diff.release_cache(),
+            Surface::PullRequest => view.pull_request.close(),
+            Surface::Terminal | Surface::SideChat => {}
         }
         let (task, terminal) = if active {
             self.load_active(session, workspace)
@@ -621,18 +676,34 @@ impl Panel {
         let Some(session) = session else {
             return Task::none();
         };
-        Task::batch(
-            self.surfaces
-                .iter_mut()
-                .filter(|(scope, _)| scope.environment == session.environment().id)
-                .map(|(scope, view)| {
-                    let task = view.files.language_changed(session, &scope.project, id);
-                    let scope = scope.clone();
-                    task.map(move |message| {
-                        Message::Surface(scope.clone(), SurfaceMessage::Files(message))
-                    })
-                }),
-        )
+        let env_id = session.environment().id;
+        let active_files_scope = self
+            .scope
+            .as_ref()
+            .filter(|scope| {
+                scope.environment == env_id
+                    && self.layout() != Layout::Closed
+                    && self.active() == Some(Surface::Files)
+            })
+            .cloned();
+        let mut reload = Task::none();
+        for (scope, view) in &mut self.surfaces {
+            if scope.environment != env_id {
+                continue;
+            }
+            if active_files_scope.as_ref() == Some(scope) {
+                let scope_key = scope.clone();
+                reload = view
+                    .files
+                    .language_changed(session, &scope.project, id)
+                    .map(move |message| {
+                        Message::Surface(scope_key.clone(), SurfaceMessage::Files(message))
+                    });
+            } else {
+                view.files.invalidate_language(id);
+            }
+        }
+        reload
     }
 
     pub(super) fn side_prompt(&mut self, session: &Session, prompt: String) {

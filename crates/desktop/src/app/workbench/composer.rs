@@ -409,6 +409,12 @@ impl Composer {
         false
     }
 
+    pub(super) fn has_draft_id(&self, id: &str) -> bool {
+        self.drafts
+            .values()
+            .any(|draft| draft.id.as_deref() == Some(id))
+    }
+
     pub(super) fn thread_id(&self) -> Option<&str> {
         self.active
             .as_ref()?
@@ -1046,6 +1052,20 @@ impl Composer {
                     draft.pending = None;
                 }
             }
+        }
+        if !workspace.projects.is_empty() {
+            let active = self.active.as_ref();
+            self.drafts.retain(|target, draft| {
+                active == Some(target)
+                    || draft.sending
+                    || draft.choosing
+                    || draft.pending.is_some()
+                    || (workspace.projects.contains_key(&target.project)
+                        && target
+                            .thread
+                            .as_deref()
+                            .is_none_or(|id| workspace.threads.contains_key(id)))
+            });
         }
         self.approvals.sync(thread);
         self.questions.sync(thread);

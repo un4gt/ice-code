@@ -476,6 +476,31 @@ fn refresh_records_per_source_file_and_malformed_diagnostics() -> io::Result<()>
     Ok(())
 }
 
+#[test]
+fn single_root_source_snapshot_shares_provider_records_arc() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("pi-only");
+    fs::create_dir_all(&root)?;
+    let now = Utc::now();
+    fs::write(
+        root.join("session.jsonl"),
+        format!("{}\n", pi_message("m1", now, 12)),
+    )?;
+    let mut index = Cache::open(directory.path())?;
+    index.refresh(
+        sources(root, Provider::Pi, Format::Jsonl),
+        now.timestamp_millis() + 1,
+    )?;
+    let snap = snapshot(&index);
+    assert_eq!(snap.sources.len(), 1);
+    let provider_records = snap
+        .records
+        .get(&Provider::Pi)
+        .ok_or_else(|| io::Error::other("missing Pi provider records"))?;
+    assert!(Arc::ptr_eq(provider_records, &snap.sources[0].records));
+    Ok(())
+}
+
 fn snapshot(index: &Cache) -> Snapshot {
     index.snapshot(EnvironmentIdentity {
         id: uuid::Uuid::nil(),

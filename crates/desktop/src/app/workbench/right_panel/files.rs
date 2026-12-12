@@ -379,6 +379,24 @@ impl Panel {
         )
     }
 
+    pub(super) fn release_cache(&mut self) {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.directories.clear();
+        self.selection = None;
+        self.editors = None;
+        self.opening_editor = None;
+        self.editor_error = None;
+    }
+
+    pub(super) fn invalidate_language(&mut self, language: &'static str) {
+        if self.selection.as_ref().is_some_and(|selection| {
+            syntax::package_for_path(&selection.path).is_some_and(|package| package.id == language)
+        }) {
+            self.sequence = self.sequence.wrapping_add(1);
+            self.selection = None;
+        }
+    }
+
     pub(super) fn language_changed(
         &mut self,
         session: &Session,

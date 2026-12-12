@@ -146,6 +146,12 @@ impl Panel {
         self.tabs.contains_key(thread)
     }
 
+    pub(super) fn prune(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let active = self.project_thread.as_ref().map(|(id, _)| id.as_str());
+        self.tabs
+            .retain(|id, _| active == Some(id.as_str()) || keep(id));
+    }
+
     pub(super) fn dock(&self) -> Option<Dock> {
         self.current_tabs().and_then(|tabs| tabs.dock)
     }

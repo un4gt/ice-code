@@ -134,6 +134,16 @@ impl Panel {
         ])
     }
 
+    pub(super) fn release_cache(&mut self) {
+        self.refreshing = false;
+        self.refresh_again = false;
+        self.selected = None;
+        self.lists.latest.fetch_add(1, Ordering::Relaxed);
+        self.patches.latest.fetch_add(1, Ordering::Relaxed);
+        self.files = Load::Idle;
+        self.patch = Load::Idle;
+    }
+
     fn reset(&mut self) {
         self.refreshing = false;
         self.refresh_again = false;

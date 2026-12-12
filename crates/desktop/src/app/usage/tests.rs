@@ -23,6 +23,39 @@ fn source_changes_ignore_results_from_the_old_scan() {
 }
 
 #[test]
+fn closing_and_reloading_usage_releases_cached_snapshots_and_report_cache() {
+    let environment = Environment::from_u128(1);
+    let mut usage = Usage::default();
+    usage.available.insert(environment, "Local".into());
+    let _ = usage.show(None);
+    let at = (usage.now - Duration::hours(1)).unix_timestamp() * 1_000;
+    usage.snapshots.insert(
+        environment,
+        snapshot(environment, vec![record(Provider::Codex, at, 42)]),
+    );
+    let old_cache = Arc::clone(&usage.report_cache);
+    let _ = usage.reload_sources(None);
+    assert!(usage.snapshots.is_empty());
+    assert!(!Arc::ptr_eq(&old_cache, &usage.report_cache));
+
+    usage.snapshots.insert(
+        environment,
+        snapshot(environment, vec![record(Provider::Codex, at, 42)]),
+    );
+    let before_close = Arc::clone(&usage.report_cache);
+    let _ = usage.update(Message::Close, None);
+    for _ in 0..120 {
+        usage.advance_motion(1.0 / 60.0);
+        if usage.presence.is_dismissed() {
+            break;
+        }
+    }
+    assert!(usage.presence.is_dismissed());
+    assert!(usage.snapshots.is_empty());
+    assert!(!Arc::ptr_eq(&before_close, &usage.report_cache));
+}
+
+#[test]
 fn usage_filters_intersect_and_allow_empty_selections() {
     let local = Environment::from_u128(1);
     let dev_server = Environment::from_u128(2);

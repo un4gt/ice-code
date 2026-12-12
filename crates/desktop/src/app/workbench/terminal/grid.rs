@@ -53,11 +53,17 @@ impl Dimensions for DimensionsOf {
     }
 }
 
+const SCROLLBACK_LINES: usize = 3_000;
+
 impl Grid {
     pub(super) fn new(size: Size) -> Self {
         let (events, receiver) = mpsc::channel();
+        let config = Config {
+            scrolling_history: SCROLLBACK_LINES,
+            ..Config::default()
+        };
         Self {
-            term: Term::new(Config::default(), &DimensionsOf(size), Events(events)),
+            term: Term::new(config, &DimensionsOf(size), Events(events)),
             parser: Processor::new(),
             events: receiver,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),

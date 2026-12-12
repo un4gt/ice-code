@@ -222,12 +222,26 @@ impl Usage {
     }
 
     pub(super) fn advance_motion(&mut self, dt: f32) {
+        let was_mounted = self.presence.is_mounted();
         self.presence.step(dt);
+        if was_mounted && self.presence.is_dismissed() {
+            self.clear_cached_data();
+        }
         self.model_presence.step(dt);
         if self.model_presence.is_dismissed() {
             self.model = None;
         }
         self.prices.advance_motion(dt);
+    }
+
+    fn clear_cached_data(&mut self) {
+        self.source_revision = self.source_revision.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+        self.refreshing = false;
+        self.calculating = false;
+        self.snapshots.clear();
+        self.report = Arc::default();
+        self.report_cache = Arc::default();
     }
 
     pub(super) fn sync_providers(&mut self, catalogs: Option<&ProviderCatalogs>) {
@@ -300,11 +314,7 @@ impl Usage {
     }
 
     pub(super) fn reload_sources(&mut self, session: Option<&Session>) -> Task<Message> {
-        self.source_revision = self.source_revision.wrapping_add(1);
-        self.revision = self.revision.wrapping_add(1);
-        self.refreshing = false;
-        self.snapshots.clear();
-        self.report = Arc::default();
+        self.clear_cached_data();
         self.model = None;
         self.model_presence.snap(false);
         if self.presence.is_open() {
@@ -409,6 +419,9 @@ impl Usage {
                 self.model = None;
                 self.model_presence.snap(false);
                 self.prices.close_immediate();
+                if self.presence.is_dismissed() {
+                    self.clear_cached_data();
+                }
             }
             Message::Metric(metric) => {
                 self.preferences.metric = metric;
@@ -524,11 +537,16 @@ impl Usage {
                         .is_none_or(|previous| !Arc::ptr_eq(previous, &prices))
                 {
                     self.rate_tables.insert(id, prices);
-                    return self.recalculate();
+                    if self.presence.is_open() {
+                        return self.recalculate();
+                    }
                 }
             }
             Message::Calculated(revision, result) => {
                 self.calculating = false;
+                if !self.presence.is_open() {
+                    return Task::none();
+                }
                 if revision != self.revision {
                     return self.calculate();
                 }

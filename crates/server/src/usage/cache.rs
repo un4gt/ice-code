@@ -266,8 +266,13 @@ impl Cache {
                 )
             })
             .collect();
-        self.source_snapshots =
-            build_source_snapshots(&self.files, &self.sources, &self.source_stats, cutoff);
+        self.source_snapshots = build_source_snapshots(
+            &self.files,
+            &self.sources,
+            &self.source_stats,
+            &self.records,
+            cutoff,
+        );
     }
 
     pub(super) fn refresh(&mut self, sources: BTreeSet<Source>, now: i64) -> io::Result<()> {
@@ -362,8 +367,13 @@ impl Cache {
             );
         }
         self.source_stats = next_stats;
-        self.source_snapshots =
-            build_source_snapshots(&self.files, &self.sources, &self.source_stats, cutoff);
+        self.source_snapshots = build_source_snapshots(
+            &self.files,
+            &self.sources,
+            &self.source_stats,
+            &self.records,
+            cutoff,
+        );
         self.scanned_at = Some(now);
         self.warnings = partial
             .into_iter()
@@ -505,14 +515,19 @@ fn build_source_snapshots(
     files: &BTreeMap<FileKey, CachedFile>,
     sources: &BTreeSet<Source>,
     stats_map: &BTreeMap<SourceKey, SourceScanStats>,
+    provider_records: &BTreeMap<Provider, Arc<[Record]>>,
     cutoff: i64,
 ) -> Vec<SourceSnapshot> {
     let mut grouped: BTreeMap<SourceKey, BTreeSet<Source>> = BTreeMap::new();
+    let mut provider_root_counts: BTreeMap<Provider, usize> = BTreeMap::new();
     for source in sources {
-        grouped
+        let entry = grouped
             .entry((source.provider, source.logical_root()))
-            .or_default()
-            .insert(source.clone());
+            .or_default();
+        if entry.is_empty() {
+            *provider_root_counts.entry(source.provider).or_insert(0) += 1;
+        }
+        entry.insert(source.clone());
     }
     grouped
         .into_iter()
@@ -526,7 +541,13 @@ fn build_source_snapshots(
             let malformed_records = matching_files.iter().fold(0u64, |acc, file| {
                 acc.saturating_add(file.malformed_records())
             });
-            let records = collect_records(files, &group_sources, provider, cutoff);
+            let records = if provider_root_counts.get(&provider).copied() == Some(1)
+                && let Some(shared) = provider_records.get(&provider)
+            {
+                Arc::clone(shared)
+            } else {
+                collect_records(files, &group_sources, provider, cutoff)
+            };
             let (exists, scanned_files, skipped_files, partial) =
                 match stats_map.get(&(provider, root.clone())) {
                     Some(stats) => (

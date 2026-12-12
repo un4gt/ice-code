@@ -529,42 +529,53 @@ impl Workbench {
             .zip(self.composer.thread_id())
             .map(|(project, thread)| (project.id.as_str(), thread));
         self.usage.sync_providers(state.providers.as_ref());
-        Task::batch([
-            self.usage
-                .sync_source_scope(
-                    state
-                        .workspace
-                        .environment_preferences
-                        .include_other_provider_usage,
-                    state.session.as_ref(),
-                )
-                .map(Message::Usage),
-            if preserve_transcript {
-                Task::none()
-            } else {
-                self.transcript
-                    .sync(
-                        thread,
-                        conversation_directory(self.project.as_ref(), thread),
-                        state.session.as_ref().map(|s| s.data_directory()),
-                    )
-                    .map(Message::Transcript)
-            },
-            self.details
+        let usage = self
+            .usage
+            .sync_source_scope(
+                state
+                    .workspace
+                    .environment_preferences
+                    .include_other_provider_usage,
+                state.session.as_ref(),
+            )
+            .map(Message::Usage);
+        let transcript = if preserve_transcript {
+            Task::none()
+        } else {
+            self.transcript
                 .sync(
-                    self.project.as_ref(),
                     thread,
-                    state.session.as_ref(),
-                    self.draft_dock.is_animating(),
+                    conversation_directory(self.project.as_ref(), thread),
+                    state.session.as_ref().map(|s| s.data_directory()),
                 )
-                .map(Message::Details),
+                .map(Message::Transcript)
+        };
+        let details = self
+            .details
+            .sync(
+                self.project.as_ref(),
+                thread,
+                state.session.as_ref(),
+                self.draft_dock.is_animating(),
+            )
+            .map(Message::Details);
+        let terminal = self
+            .terminal
+            .sync(terminal_target, state.session.as_ref())
+            .map(Message::Terminal);
+        let right_panel = self
+            .right_panel
+            .sync(surface_target, state.session.as_ref(), &state.workspace)
+            .map(Message::RightPanel);
+        if !state.workspace.projects.is_empty() {
+            let workspace = &state.workspace;
+            let composer = &self.composer;
             self.terminal
-                .sync(terminal_target, state.session.as_ref())
-                .map(Message::Terminal),
+                .prune(|id| workspace.threads.contains_key(id) || composer.has_draft_id(id));
             self.right_panel
-                .sync(surface_target, state.session.as_ref(), &state.workspace)
-                .map(Message::RightPanel),
-        ])
+                .prune(|id| workspace.threads.contains_key(id) || composer.has_draft_id(id));
+        }
+        Task::batch([usage, transcript, details, terminal, right_panel])
     }
 
     pub(super) fn find_bar_open(&self) -> bool {
@@ -815,6 +826,13 @@ impl Workbench {
                 }
                 sidebar::Action::Usage => {
                     self.composer.close_picker();
+                    if !state.workspace.projects.is_empty() {
+                        let workspace = &state.workspace;
+                        let composer = &self.composer;
+                        self.terminal.prune(|id| {
+                            workspace.threads.contains_key(id) || composer.has_draft_id(id)
+                        });
+                    }
                     self.usage.sync_providers(state.providers.as_ref());
                     self.usage.show(state.session.as_ref()).map(Message::Usage)
                 }
@@ -853,7 +871,10 @@ impl Workbench {
                     project_id,
                     draft_id,
                 } => {
-                    if self.composer.discard_draft(project_id, &draft_id) {
+                    let was_active = self.composer.discard_draft(project_id, &draft_id);
+                    self.terminal.prune(|id| id != draft_id);
+                    self.right_panel.prune(|id| id != draft_id);
+                    if was_active {
                         self.sync_inner(state, false)
                     } else {
                         Task::none()
