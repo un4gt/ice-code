@@ -192,7 +192,7 @@ impl Projection {
         let text = match event["type"].as_str() {
             Some("message_start") => {
                 self.message_id = event["message"]["id"].as_str().map(str::to_owned);
-                self.request_started = time::OffsetDateTime::now_utc().unix_timestamp();
+                self.request_started = chrono::Utc::now().timestamp();
                 self.request_ttl = None;
                 self.request_input = 0;
                 self.request_output = 0;

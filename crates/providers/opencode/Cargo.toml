@@ -19,7 +19,7 @@ uuid = { version = "1", features = ["v4", "v5"] }
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-actix-web.workspace = true
+actix-web = { workspace = true, features = ["macros"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt"] }
 

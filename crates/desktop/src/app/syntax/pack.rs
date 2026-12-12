@@ -143,7 +143,13 @@ impl Package {
     }
 
     fn verify(&self, archive: &[u8]) -> io::Result<()> {
-        if format!("{:x}", Sha256::digest(archive)) == self.sha256 {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut digest = String::with_capacity(64);
+        for byte in Sha256::digest(archive) {
+            digest.push(HEX[(byte >> 4) as usize] as char);
+            digest.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        if digest == self.sha256 {
             Ok(())
         } else {
             Err(invalid(

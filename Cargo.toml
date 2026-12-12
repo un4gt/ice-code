@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 
 [workspace.dependencies]
@@ -28,7 +28,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio", "client-proxy"] }
 hyper-tls = "0.6"
 native-tls = "0.2"
-actix-web = "4.20.0"
+actix-web = { version = "4.20.0", default-features = false }
 clap = "4.6.9"
 clap_complete = "4.6.12"
 iced = { version = "=0.14.0", default-features = false }

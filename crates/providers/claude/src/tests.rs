@@ -17,7 +17,7 @@ fn cache_expiry_tracks_the_latest_request_start_and_its_own_usage() {
     };
     let mut events = VecDeque::new();
     let mut check = |frame, expected_tokens, ttl: Option<i64>| {
-        let before = time::OffsetDateTime::now_utc().unix_timestamp();
+        let before = chrono::Utc::now().timestamp();
         projection.message(&turn, frame, &mut events);
         let Some(ProviderEvent::ClaudeCache {
             used_tokens,
