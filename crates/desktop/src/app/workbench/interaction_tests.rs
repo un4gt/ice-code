@@ -1079,6 +1079,108 @@ async fn sidebar_collapsing_sections_renumbers_only_visible_threads()
 }
 
 #[tokio::test]
+async fn collapsed_sidebar_keeps_the_icon_rail_actions() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "thread".into(),
+        "project".into(),
+        "Existing thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
+    let (expanded_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let brand_bounds = expanded_labels
+        .text_bounds("ice code")
+        .ok_or("missing expanded brand text")?;
+    assert!(
+        brand_bounds.x < 90.0,
+        "expanded brand must sit right after the 45px toggle slot, got x={}",
+        brand_bounds.x
+    );
+
+    let _ = wb.update(
+        Message::Sidebar(sidebar::Message::Toggle),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(wb.sidebar.width(1440.0), 46.0);
+
+    let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(labels.at("ice code").is_none());
+
+    let mut rail_buttons: Vec<Point> = labels
+        .focusable
+        .iter()
+        .copied()
+        .filter(|point| point.x < 46.0)
+        .collect();
+    rail_buttons.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert_eq!(rail_buttons.len(), 5);
+    assert!(rail_buttons[0].y < titlebar::HEIGHT);
+    assert!(rail_buttons[1].y > titlebar::HEIGHT && rail_buttons[2].y < 200.0);
+    assert!(rail_buttons[3].y > 600.0 && rail_buttons[4].y > rail_buttons[3].y);
+
+    let mut click = |point: Point| -> Vec<Message> {
+        let mut emitted = Vec::new();
+        for event in [
+            mouse::Event::CursorMoved { position: point },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            emitted.extend(
+                ui.prepare(
+                    wb.view(&state, &settings, ui.viewport, false),
+                    Some((Event::Mouse(event), point)),
+                )
+                .1,
+            );
+        }
+        emitted
+    };
+
+    assert!(
+        click(rail_buttons[0])
+            .iter()
+            .any(|m| matches!(m, Message::Sidebar(sidebar::Message::Toggle)))
+    );
+    assert!(
+        click(rail_buttons[1])
+            .iter()
+            .any(|m| matches!(m, Message::Sidebar(sidebar::Message::OpenFolder)))
+    );
+    assert!(
+        click(rail_buttons[2])
+            .iter()
+            .any(|m| matches!(m, Message::Sidebar(sidebar::Message::NewThread)))
+    );
+    assert!(
+        click(rail_buttons[3])
+            .iter()
+            .any(|m| matches!(m, Message::Sidebar(sidebar::Message::Settings)))
+    );
+    assert!(
+        click(rail_buttons[4])
+            .iter()
+            .any(|m| matches!(m, Message::Sidebar(sidebar::Message::Usage)))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
 -> Result<(), Box<dyn std::error::Error>> {
     use iced::keyboard::{self, Key, Modifiers, key::Named};
@@ -1987,6 +2089,177 @@ async fn previous_agents_excludes_the_main_agent_and_leaves_its_breadcrumb_alone
 }
 
 #[tokio::test]
+async fn delegated_subagents_appear_in_thread_details_and_system_wakeups_stay_out_of_composer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{DelegatedTask, QueuedRun, Run, RunStatus};
+    use uuid::Uuid;
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "gpt-5.4".into(),
+    };
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "parent".into(),
+        "project".into(),
+        "Main thread".into(),
+        model.clone(),
+    )?;
+    state.workspace.open_thread(
+        "child-running".into(),
+        "project".into(),
+        "Active worker".into(),
+        model.clone(),
+    )?;
+    state.workspace.open_thread(
+        "child-done".into(),
+        "project".into(),
+        "Finished worker".into(),
+        model.clone(),
+    )?;
+
+    let parent_run_id = {
+        let parent = state.workspace.thread_mut("parent")?;
+        parent.begin("m1".into(), "Delegate work".into(), None)?;
+        let run = parent.runs.last_mut().ok_or("missing parent run")?;
+        run.start();
+        run.id
+    };
+
+    let running_task = Uuid::new_v4();
+    let done_task = Uuid::new_v4();
+    {
+        let child = state.workspace.thread_mut("child-running")?;
+        child.metadata.parent_thread = Some("parent".into());
+        child.metadata.delegated_task = Some(running_task);
+        child.begin("c1".into(), "Run active check".into(), None)?;
+        child.runs.last_mut().ok_or("missing child run")?.start();
+    }
+    {
+        let child = state.workspace.thread_mut("child-done")?;
+        child.metadata.parent_thread = Some("parent".into());
+        child.metadata.delegated_task = Some(done_task);
+        child.begin("c2".into(), "Run finished check".into(), None)?;
+        let run = child.runs.last_mut().ok_or("missing child run")?;
+        run.start();
+        run.finish(RunStatus::Completed, None);
+    }
+
+    state.workspace.delegated_tasks.insert(
+        running_task,
+        DelegatedTask {
+            id: running_task,
+            parent_thread: "parent".into(),
+            parent_run: parent_run_id,
+            child_thread: "child-running".into(),
+            wake_parent: true,
+            cancelled: false,
+            acknowledged: false,
+            delivered: false,
+        },
+    );
+    state.workspace.delegated_tasks.insert(
+        done_task,
+        DelegatedTask {
+            id: done_task,
+            parent_thread: "parent".into(),
+            parent_run: parent_run_id,
+            child_thread: "child-done".into(),
+            wake_parent: true,
+            cancelled: false,
+            acknowledged: false,
+            delivered: true,
+        },
+    );
+
+    // Queue both a system delegated-task completion wakeup and a real user follow-up.
+    let parent = state.workspace.thread_mut("parent")?;
+    parent.queued.push(QueuedRun {
+        run: Run::new(
+            model.clone(),
+            Default::default(),
+            format!("ice-task-completion:{done_task}"),
+            "Your delegated task has ended.".into(),
+            Vec::new(),
+        ),
+        fresh_context: false,
+    });
+    parent.queued.push(QueuedRun {
+        run: Run::new(
+            model,
+            Default::default(),
+            "user-queued-1".into(),
+            "Follow up question".into(),
+            Vec::new(),
+        ),
+        fresh_context: false,
+    });
+
+    let mut workbench = Workbench::default();
+    let _ = workbench.sync(&state);
+    let _ = workbench.update(
+        Message::Sidebar(sidebar::Message::Thread("parent".into())),
+        &state,
+        &mut settings,
+    );
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+        .await
+        .ok_or("tiny-skia renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::new(1440.0, 860.0),
+    };
+    let (labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+
+    // Delegated subagents appear in Thread Details: active directly, finished under Previous agents.
+    assert!(labels.at("Lineage · 1 running").is_some());
+    assert!(labels.at("Active worker").is_some());
+    assert!(labels.at("Previous agents").is_some());
+    assert!(labels.at("1").is_some());
+
+    // System delivery wakeup stays out of the composer; only the user queued message shows as Queued 1.
+    assert!(labels.at("Queued 1 · Delegated task completed").is_none());
+    assert!(labels.at("Queued 2 · Follow up question").is_none());
+    assert!(labels.at("Queued 1 · Follow up question").is_some());
+
+    // Clicking the delegated row opens the child thread, whose Details shows the parent link.
+    let active_pos = labels.at("Active worker").ok_or("missing Active worker")?;
+    let mut emitted = Vec::new();
+    for event in [
+        mouse::Event::CursorMoved {
+            position: active_pos,
+        },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        emitted.extend(
+            ui.prepare(
+                workbench.view(&state, &settings, ui.viewport, false),
+                Some((Event::Mouse(event), active_pos)),
+            )
+            .1,
+        );
+    }
+    for message in emitted {
+        let _ = workbench.update(message, &state, &mut settings);
+    }
+    assert_eq!(workbench.thread.as_deref(), Some("child-running"));
+    let (child_labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+    assert!(child_labels.at("Lineage").is_some());
+    assert!(child_labels.at("Main thread").is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut workspace = Workspace::default();
@@ -2155,6 +2428,202 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     let (without_details, _) = frame(&mut ui, &settings, None);
     assert_eq!(without_details.vertical_scroll, labels.vertical_scroll);
     assert!(without_details.at("Local environment").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn opening_and_closing_right_panel_preserves_transcript_scroll_position()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("workspace");
+    std::fs::create_dir_all(&root)?;
+    let session = Session::open_with_config(
+        &directory.path().join("state"),
+        ice::config::ConfigFile::new(directory.path().join("config.toml")),
+    )?;
+    let project = session.open_project(&root, directory.path())?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace = session.snapshot()?;
+    state.session = Some(session);
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "gpt-5.4".into(),
+    };
+    state
+        .workspace
+        .open_thread("thread".into(), project.id, "Long thread".into(), model)?;
+    let thread = state.workspace.thread_mut("thread")?;
+    for index in 0..24 {
+        thread.begin(
+            format!("m-{index}"),
+            format!("Prompt {index}: keep the conversation scrollable across panel transitions."),
+            None,
+        )?;
+        let run = thread.runs.last_mut().ok_or("missing run")?;
+        run.update_reply(
+            format!("r-{index}"),
+            &format!(
+                "Response {index}: line one of a longer reply that wraps cleanly when the right panel opens.\n\nSecond paragraph for turn {index}."
+            ),
+            true,
+        );
+        run.finish(ice::orchestration::RunStatus::Completed, None);
+    }
+
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
+    let transcript_id = transcript::navigation::transcript_id("thread");
+    let scroll_offset = |labels: &Labels| -> Option<f32> {
+        labels
+            .vertical_scroll
+            .iter()
+            .find(|scroll| scroll.id.as_ref() == Some(&transcript_id))
+            .map(|scroll| scroll.offset)
+    };
+
+    let (initial, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let timeline = initial
+        .vertical_scroll
+        .iter()
+        .find(|scroll| scroll.id.as_ref() == Some(&transcript_id))
+        .ok_or("missing transcript scroll area")?;
+    let center = timeline.bounds.center();
+
+    // Scroll down to the bottom of the transcript.
+    let wheel_down = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Pixels {
+            x: 0.0,
+            y: -20_000.0,
+        },
+    });
+    let (_, messages) = ui.prepare(
+        wb.view(&state, &settings, ui.viewport, false),
+        Some((wheel_down, center)),
+    );
+    for message in messages {
+        let _ = wb.update(message, &state, &mut settings);
+    }
+    let (at_bottom, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let bottom_offset = scroll_offset(&at_bottom).ok_or("missing transcript at bottom")?;
+    assert!(
+        bottom_offset > 400.0,
+        "expected transcript scrolled near bottom, got {bottom_offset}"
+    );
+
+    motion::with_enabled_for_test(true, || -> Result<(), Box<dyn std::error::Error>> {
+        // Open right panel (Closed -> Split) and animate to settled.
+        let _ = wb.update(
+            Message::RightPanel(right_panel::Message::Toggle),
+            &state,
+            &mut settings,
+        );
+        assert_eq!(wb.right_panel.layout(), right_panel::Layout::Split);
+        let (mid_open, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+        assert!(
+            scroll_offset(&mid_open).unwrap_or(0.0) > 400.0,
+            "opening right panel must not reset transcript scroll to top on frame 0"
+        );
+        for _ in 0..40 {
+            let _ = wb.advance_motion(1.0 / 60.0);
+        }
+        let (opened, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+        assert!(
+            scroll_offset(&opened).unwrap_or(0.0) > 400.0,
+            "settled split right panel must preserve transcript scroll"
+        );
+
+        // Expand right panel (Split -> Expanded) then restore (Expanded -> Split).
+        let _ = wb.update(
+            Message::RightPanel(right_panel::Message::Expand),
+            &state,
+            &mut settings,
+        );
+        for _ in 0..40 {
+            let _ = wb.advance_motion(1.0 / 60.0);
+        }
+        let _ = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+        let _ = wb.update(
+            Message::RightPanel(right_panel::Message::Expand),
+            &state,
+            &mut settings,
+        );
+        for _ in 0..40 {
+            let _ = wb.advance_motion(1.0 / 60.0);
+        }
+        let (restored, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+        assert!(
+            scroll_offset(&restored).unwrap_or(0.0) > 400.0,
+            "restoring from expanded right panel must preserve transcript scroll"
+        );
+
+        // Close right panel (Split -> Closed) and animate all the way to settled.
+        let _ = wb.update(
+            Message::RightPanel(right_panel::Message::Toggle),
+            &state,
+            &mut settings,
+        );
+        assert_eq!(wb.right_panel.layout(), right_panel::Layout::Closed);
+        for _ in 0..40 {
+            let _ = wb.advance_motion(1.0 / 60.0);
+        }
+        assert!(!wb.right_panel.is_animating());
+        let (closed, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+        assert!(
+            scroll_offset(&closed).unwrap_or(0.0) > 400.0,
+            "closing right panel after animation settles must not jump transcript to top"
+        );
+        Ok(())
+    })?;
+
+    // Reflow while pinned to bottom keeps following instead of flipping follow off.
+    let thread = state.workspace.threads.get("thread");
+    let _ = wb.transcript.update(
+        transcript::Message::Scrolled {
+            thread: "thread".into(),
+            remaining: 0.0,
+            position: 1400.0,
+            content_height: 2000.0,
+            viewport_height: 600.0,
+        },
+        thread,
+        None,
+    );
+    let _ = wb.transcript.update(
+        transcript::Message::Scrolled {
+            thread: "thread".into(),
+            remaining: 800.0,
+            position: 1400.0,
+            content_height: 2800.0,
+            viewport_height: 600.0,
+        },
+        thread,
+        None,
+    );
+    let (after_reflow, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(
+        after_reflow.at("Jump to latest").is_none(),
+        "content reflow while at bottom must keep bottom-follow active"
+    );
+
+    // Manual upward scroll breaks out of bottom-follow.
+    let _ = wb.transcript.update(
+        transcript::Message::Scrolled {
+            thread: "thread".into(),
+            remaining: 1000.0,
+            position: 1200.0,
+            content_height: 2800.0,
+            viewport_height: 600.0,
+        },
+        thread,
+        None,
+    );
+    let (after_scroll_up, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(
+        after_scroll_up.at("Jump to latest").is_some(),
+        "manual upward scroll must disengage bottom-follow"
+    );
     Ok(())
 }
 
@@ -3781,7 +4250,7 @@ fn draft_dock_transition_triggers_and_guards_correctly() -> Result<(), Box<dyn s
         let dt = 1.0 / 60.0;
         let mut elapsed = 0.0_f32;
         while wb.draft_dock.is_animating() && elapsed < 0.5 {
-            wb.advance_motion(dt);
+            let _ = wb.advance_motion(dt);
             elapsed += dt;
             let cur = wb.draft_dock.progress(true);
             assert!(
@@ -3807,7 +4276,7 @@ fn draft_dock_transition_triggers_and_guards_correctly() -> Result<(), Box<dyn s
         assert!(wb.details.is_animating());
 
         // Mid-flight reversal: advance 60ms then immediately click + New thread.
-        wb.advance_motion(0.060);
+        let _ = wb.advance_motion(0.060);
         let mid = wb.draft_dock.progress(false);
         assert!(mid > 0.35 && mid < 0.85, "mid progress={mid}");
         let _ = wb.update(
@@ -3821,7 +4290,7 @@ fn draft_dock_transition_triggers_and_guards_correctly() -> Result<(), Box<dyn s
             (wb.draft_dock.progress(true) - mid).abs() < 1e-4,
             "mid-flight reversal must preserve position without jump"
         );
-        wb.advance_motion(0.30);
+        let _ = wb.advance_motion(0.30);
         assert!(!wb.draft_dock.is_animating());
         assert_eq!(wb.draft_dock.progress(true), 0.0);
 
@@ -3834,7 +4303,7 @@ fn draft_dock_transition_triggers_and_guards_correctly() -> Result<(), Box<dyn s
         let mut prev = wb.draft_dock.progress(false);
         let mut elapsed = 0.0_f32;
         while wb.draft_dock.is_animating() && elapsed < 0.5 {
-            wb.advance_motion(dt);
+            let _ = wb.advance_motion(dt);
             elapsed += dt;
             let cur = wb.draft_dock.progress(false);
             assert!(

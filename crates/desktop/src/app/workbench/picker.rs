@@ -699,7 +699,7 @@ impl Picker {
     }
 
     pub(super) fn overlay<'a>(
-        &'a self,
+        picker: Option<&'a Self>,
         base: Element<'a, super::Message>,
         viewport: Viewport,
         cs: Colors,
@@ -710,10 +710,15 @@ impl Picker {
             viewport.height * 0.04
         };
         let top = top.max(titlebar::HEIGHT + 8.0);
-        let panel = self
-            .view_panel(viewport, top, cs)
-            .map(super::Message::Picker);
-        Layer::new(base, panel, true)
+        let open = picker.is_some();
+        let panel = picker
+            .map(|picker| {
+                picker
+                    .view_panel(viewport, top, cs)
+                    .map(super::Message::Picker)
+            })
+            .unwrap_or_else(|| Space::new().into());
+        Layer::new(base, panel, open)
             .animation(Animation::None)
             .align_y(iced::Top)
             .padding(Padding::ZERO.top(top))

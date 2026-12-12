@@ -41,10 +41,9 @@ pub(super) use list::{draft_heading, recent_project};
 
 pub(in crate::app) const SEARCH: &str = "sidebar-search";
 
-const COLLAPSED_WIDTH: f32 = 0.0;
+const COLLAPSED_WIDTH: f32 = 46.0;
 const MIN_EXPANDED_WIDTH: f32 = 224.0;
 const MAX_EXPANDED_WIDTH: f32 = 268.0;
-const COLLAPSE_FADE_THRESHOLD: f32 = 0.22;
 pub(super) const MOTION_EPSILON: f32 = 0.001;
 
 pub(super) const SECTION_ACTIVE: usize = 0;
@@ -205,7 +204,7 @@ impl Sidebar {
     }
 
     fn search_active(&self) -> bool {
-        self.search_open || !self.search.is_empty()
+        !self.collapsed && (self.search_open || !self.search.is_empty())
     }
 
     fn search_progress(&self) -> f32 {
@@ -240,7 +239,7 @@ impl Sidebar {
         });
     }
 
-    pub(super) fn expanded_width(&self, window_width: f32) -> f32 {
+    fn expanded_width(&self, window_width: f32) -> f32 {
         let scale = style::ui_scale().clamp(1.0, 1.35);
         (window_width * 0.178).clamp(MIN_EXPANDED_WIDTH * scale, MAX_EXPANDED_WIDTH * scale)
     }
@@ -353,9 +352,15 @@ impl Sidebar {
                 self.dismiss_popups();
                 self.collapsed = !self.collapsed;
                 if self.collapsed {
+                    self.search_spring
+                        .animate_to_with(0.0, SpringParams::SNAPPY.exit());
                     self.collapse_spring
                         .animate_to_with(0.0, SpringParams::SMOOTH.exit());
                 } else {
+                    if self.search_active() {
+                        self.search_spring
+                            .animate_to_with(1.0, SpringParams::SNAPPY);
+                    }
                     self.collapse_spring
                         .animate_to_with(1.0, SpringParams::SMOOTH);
                 }
@@ -564,29 +569,38 @@ impl Sidebar {
         &'a self,
         can_go_back: bool,
         can_go_forward: bool,
+        width: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
         let wt = i18n::workbench();
         let ct = i18n::common();
+        let expand_progress = self.expand_progress();
+        let toggle =
+            titlebar::brand_button(lucide::PANEL_LEFT, wt.toggle_sidebar, Some(Message::Toggle));
+        if self.collapsed && expand_progress <= MOTION_EPSILON {
+            return container(toggle).center(Fill).into();
+        }
         let search_open = self.search_active();
         let search_progress = self.search_progress();
         let brand_visible = !search_open || search_progress < 1.0 - MOTION_EPSILON;
         let search_visible = search_open || search_progress > MOTION_EPSILON;
+        let expand_fade = ((expand_progress - 0.30) / 0.45).clamp(0.0, 1.0);
 
         let brand_layer: Element<'a, Message> = if brand_visible {
             let dark = style::is_dark(cs.sidebar);
-            let opacity = (1.0 - search_progress * 1.5).clamp(0.0, 1.0);
-            let toggle = titlebar::brand_button(
-                lucide::PANEL_LEFT,
-                wt.toggle_sidebar,
-                Some(Message::Toggle),
-            );
+            let search_fade = (1.0 - search_progress * 1.5).clamp(0.0, 1.0);
+            let brand_alpha = search_fade * expand_fade;
+            let toggle_slot = container(toggle)
+                .width(COLLAPSED_WIDTH - 1.0)
+                .height(Fill)
+                .align_x(Center)
+                .align_y(Center);
             let brand = row![
-                brand::titlebar_icon(dark).opacity(opacity),
+                brand::titlebar_icon(dark).opacity(brand_alpha),
                 text("ice code")
                     .size(13.5)
                     .font(shadcn_iced::font::semibold())
-                    .color(cs.text.scale_alpha(opacity))
+                    .color(cs.text.scale_alpha(brand_alpha))
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(7)
@@ -610,7 +624,7 @@ impl Sidebar {
                 wt.search_placeholder,
                 Some(Message::FocusSearch),
             ));
-            let brand_bar = row![toggle, brand, Space::new().width(Fill), right_controls]
+            let rest = row![brand, Space::new().width(Fill), right_controls]
                 .spacing(6)
                 .align_y(Center)
                 .width(Fill)
@@ -619,14 +633,25 @@ impl Sidebar {
                     top: 0.0,
                     right: 8.0,
                     bottom: 0.0,
-                    left: 8.0,
+                    left: 0.0,
                 });
+            let rest: Element<'a, Message> = if expand_fade < 1.0 - MOTION_EPSILON {
+                motion::reveal(Vector::ZERO, 1.0, expand_fade, rest)
+                    .interactive(!self.collapsed)
+                    .into()
+            } else {
+                rest.into()
+            };
+            let brand_bar = row![toggle_slot, rest]
+                .align_y(Center)
+                .width(Fill)
+                .height(Fill);
             let offset = if search_progress <= MOTION_EPSILON {
                 Vector::ZERO
             } else {
                 Vector::new(-4.0 * search_progress, 0.0)
             };
-            motion::reveal(offset, 1.0, opacity, brand_bar)
+            motion::reveal(offset, 1.0, search_fade, brand_bar)
                 .interactive(!search_open)
                 .into()
         } else {
@@ -673,7 +698,13 @@ impl Sidebar {
                 motion::reveal(offset, 1.0, search_progress, search_bar).interactive(search_open),
             );
         }
-        header.into()
+        if expand_progress >= 1.0 - MOTION_EPSILON {
+            header.into()
+        } else {
+            let content_width = (width - 1.0).max(0.0);
+            let layout_width = (self.last_expanded_width.get() - 1.0).max(content_width);
+            motion::clipped_width(content_width, layout_width, header).into()
+        }
     }
 
     pub(super) fn view<'a>(
@@ -683,15 +714,111 @@ impl Sidebar {
         cs: Colors,
     ) -> Element<'a, Message> {
         let expand_progress = self.expand_progress();
-        if (self.collapsed && expand_progress <= MOTION_EPSILON) || width <= MOTION_EPSILON {
-            return Space::new().width(0).height(Fill).into();
-        }
-        let locale = i18n::current();
-        let wt = locale.workbench();
         let now = OffsetDateTime::now_utc();
+        let content_width = (width - 1.0).max(0.0);
+        let body: Element<'a, Message> = if self.collapsed && expand_progress <= MOTION_EPSILON {
+            self.collapsed_rail(view)
+        } else if !self.collapsed && expand_progress >= 1.0 - MOTION_EPSILON {
+            self.expanded_body(view, now, cs)
+        } else {
+            let rail_opacity = (1.0 - expand_progress / 0.25).clamp(0.0, 1.0);
+            let expanded_opacity = ((expand_progress - 0.18) / 0.32).clamp(0.0, 1.0);
+            let layout_width = (self.last_expanded_width.get() - 1.0).max(content_width);
+            let mut layers = Stack::new().width(content_width).height(Fill);
+            if expanded_opacity > MOTION_EPSILON {
+                let expanded = motion::clipped_width(
+                    content_width,
+                    layout_width,
+                    motion::reveal(
+                        Vector::ZERO,
+                        1.0,
+                        expanded_opacity,
+                        self.expanded_body(view, now, cs.with_alpha(expanded_opacity)),
+                    )
+                    .interactive(!self.collapsed),
+                )
+                .interactive(!self.collapsed);
+                layers = layers.push(expanded);
+            }
+            if rail_opacity > MOTION_EPSILON {
+                layers = layers.push(
+                    motion::reveal(Vector::ZERO, 1.0, rail_opacity, self.collapsed_rail(view))
+                        .interactive(self.collapsed),
+                );
+            }
+            layers.into()
+        };
+
+        let base = row![
+            style::surface(body, cs.sidebar, 0.0)
+                .width(content_width)
+                .height(Fill),
+            vertical_separator(),
+        ]
+        .width(width)
+        .height(Fill)
+        .into();
+        dialog::view(base, self.dialog.as_ref(), now, cs)
+    }
+
+    fn collapsed_rail<'a>(&'a self, view: &View<'a>) -> Element<'a, Message> {
+        let wt = i18n::workbench();
         let quiet = ButtonStyle::Quiet;
-        let opacity = fade_in(expand_progress, COLLAPSE_FADE_THRESHOLD);
-        let body_cs = cs.with_alpha(opacity);
+        let open = rail_icon_button(
+            lucide::FOLDER_PLUS,
+            wt.add_project,
+            Some(Message::OpenFolder),
+        );
+        let compose = rail_icon_button(
+            lucide::SQUARE_PEN,
+            wt.new_thread_shortcut,
+            view.project.map(|_| Message::NewThread),
+        );
+        let settings =
+            rail_icon_button(lucide::SETTINGS, wt.settings_title, Some(Message::Settings));
+        let usage = rail_icon_button(
+            lucide::CHART_NO_AXES_COLUMN,
+            wt.usage_title,
+            Some(Message::Usage),
+        );
+        let update: Option<Element<'a, Message>> = view.updates.enabled().then(|| {
+            let action = view.updates.action().map(Message::Update);
+            let icon = match view.updates.action() {
+                Some(updates::Command::Download) => lucide::DOWNLOAD,
+                Some(updates::Command::Restart) => lucide::ROTATE_CW,
+                _ => lucide::REFRESH_CW,
+            };
+            tooltip(
+                style::icon_control(icon, quiet, action),
+                view.updates.description(),
+            )
+            .side(Side::Right)
+            .into()
+        });
+        column![
+            open,
+            compose,
+            Space::new().height(Fill),
+            settings,
+            usage,
+            update,
+        ]
+        .align_x(Center)
+        .padding([7, 0])
+        .spacing(4)
+        .width(COLLAPSED_WIDTH - 1.0)
+        .height(Fill)
+        .into()
+    }
+
+    fn expanded_body<'a>(
+        &'a self,
+        view: &View<'a>,
+        now: OffsetDateTime,
+        body_cs: Colors,
+    ) -> Element<'a, Message> {
+        let wt = i18n::workbench();
+        let quiet = ButtonStyle::Quiet;
         let settings = style::control_with(
             row![
                 lucide::SETTINGS.sized(13.5).color(body_cs.muted),
@@ -755,7 +882,7 @@ impl Sidebar {
             .spacing(2)
             .padding([0, 10])
             .height(44);
-        let expanded_body = column![
+        column![
             actions,
             style::hairline_h(body_cs.border_subtle, 12.0),
             scrolling::vertical(self.list(view, now, body_cs).padding([6, 8]), |scroll| {
@@ -764,30 +891,8 @@ impl Sidebar {
             style::hairline_h(body_cs.border_subtle, 12.0),
             footer,
         ]
-        .spacing(0);
-        let layout_width = if expand_progress >= 1.0 - MOTION_EPSILON {
-            width
-        } else {
-            self.last_expanded_width.get().max(width)
-        };
-        let content_width = (width - 1.0).max(0.0);
-        let body = motion::clipped_width(
-            content_width,
-            layout_width,
-            motion::reveal(Vector::ZERO, 1.0, opacity, expanded_body).interactive(!self.collapsed),
-        )
-        .interactive(!self.collapsed);
-
-        let base = row![
-            style::surface(body, cs.sidebar, 0.0)
-                .width(content_width)
-                .height(Fill),
-            vertical_separator(),
-        ]
-        .width(width)
-        .height(Fill)
-        .into();
-        dialog::view(base, self.dialog.as_ref(), now, cs)
+        .spacing(0)
+        .into()
     }
 
     fn project_accordion<'a>(
@@ -927,12 +1032,17 @@ fn section_action_button<'a>(
     .into()
 }
 
-fn fade_in(progress: f32, threshold: f32) -> f32 {
-    if progress >= threshold {
-        1.0
-    } else {
-        (progress / threshold).clamp(0.0, 1.0)
-    }
+fn rail_icon_button<'a>(
+    icon: shadcn_iced::Icon,
+    label: &'a str,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    tooltip(
+        style::icon_control(icon, ButtonStyle::Quiet, on_press),
+        label,
+    )
+    .side(Side::Right)
+    .into()
 }
 
 fn wake_at(deadline: &OffsetDateTime) -> impl iced::futures::Stream<Item = Message> + use<> {

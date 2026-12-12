@@ -99,10 +99,13 @@ impl Composer {
         ]
         .spacing(5);
         if let Some(thread) = thread {
-            for (index, queued) in thread.queued.iter().enumerate() {
-                let prompt = if queued.run.is_system_delivery() {
-                    i18n::transcript().delegated_task_completed
-                } else if queued.run.prompt.is_empty() {
+            for (index, queued) in thread
+                .queued
+                .iter()
+                .filter(|queued| !queued.run.is_system_delivery())
+                .enumerate()
+            {
+                let prompt = if queued.run.prompt.is_empty() {
                     ct.attachment
                 } else {
                     &queued.run.prompt

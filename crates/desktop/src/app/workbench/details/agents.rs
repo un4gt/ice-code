@@ -1,6 +1,12 @@
 use std::borrow::Cow;
 
-use ice::orchestration::{Subagent, SubagentStatus, Thread, record_subagents};
+use ice::{
+    orchestration::{
+        DelegatedTask, Run, RunStatus, Subagent, SubagentStatus, Thread, Workspace,
+        record_subagents,
+    },
+    provider::{ProviderCatalogs, ProviderDriver},
+};
 use ice_code_server::local::Session;
 use ice_ui::button::{self, Variant};
 use iced::{
@@ -8,10 +14,11 @@ use iced::{
     widget::{column, container, row},
 };
 use shadcn_iced::{icon::lucide, primitive::Pressable};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{control, error_text, label};
 use crate::app::{
-    i18n,
+    brand, i18n,
     motion::{self, Spring, SpringParams},
     scrolling,
     style::{self, ButtonStyle, Colors},
@@ -22,6 +29,7 @@ pub(in crate::app) enum Message {
     Toggle,
     Load,
     Select(String),
+    OpenThread(String),
     Loaded {
         selection: u64,
         result: Result<Vec<Subagent>, String>,
@@ -145,7 +153,7 @@ impl Pane {
                     Err(error) => self.error = Some(error),
                 }
             }
-            Message::Loaded { .. } | Message::Select(_) => {}
+            Message::Loaded { .. } | Message::Select(_) | Message::OpenThread(_) => {}
         }
         Task::none()
     }
@@ -175,16 +183,49 @@ impl Pane {
 
     pub(super) fn view<'a>(
         &'a self,
+        workspace: &'a Workspace,
+        providers: Option<&'a ProviderCatalogs>,
         thread: Option<&'a Thread>,
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
-        let agents = self.known(thread);
-        if agents.is_empty() {
+        let thread = thread?;
+        let parent = thread
+            .is_subagent()
+            .then_some(thread.metadata.parent_thread.as_deref())
+            .flatten()
+            .and_then(|id| workspace.threads.get(id));
+
+        let mut delegated: Vec<(&DelegatedTask, &Thread)> = workspace
+            .delegated_tasks
+            .values()
+            .filter(|task| task.parent_thread == thread.id)
+            .filter_map(|task| Some((task, workspace.threads.get(&task.child_thread)?)))
+            .collect();
+        delegated.sort_by(|(_, a), (_, b)| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+
+        let native = self.known(Some(thread));
+        let mut entries: Vec<Entry<'_>> = delegated
+            .iter()
+            .map(|&(task, child)| Entry::Delegated {
+                child,
+                status: delegated_status(task, child),
+            })
+            .collect();
+        for agent in native.iter().rev() {
+            let duplicated = delegated.iter().any(|(_, child)| {
+                child.id == agent.id || child.native_id.as_deref() == Some(agent.id.as_str())
+            });
+            if !duplicated {
+                entries.push(Entry::Native(agent));
+            }
+        }
+
+        if parent.is_none() && entries.is_empty() {
             return None;
         }
-        let (previous, active): (Vec<_>, Vec<_>) = agents.iter().rev().partition(|agent| {
+        let (previous, active): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
             matches!(
-                agent.status,
+                entry.status(),
                 SubagentStatus::Completed
                     | SubagentStatus::Interrupted
                     | SubagentStatus::Failed
@@ -194,26 +235,40 @@ impl Pane {
         let locale = i18n::current();
         let pt = locale.panels();
         let mut body = column![];
-        if !active.is_empty() {
+        if parent.is_some() || !active.is_empty() {
             let running = active
                 .iter()
-                .filter(|agent| agent.status == SubagentStatus::Running)
+                .filter(|entry| entry.status() == SubagentStatus::Running)
                 .count();
             let heading = if running > 0 {
                 locale.lineage_running(running)
             } else {
                 pt.lineage.to_owned()
             };
-            body = body
-                .push(
-                    container(
-                        style::ui_text(heading)
-                            .size(style::scaled(12.0))
-                            .color(cs.muted),
-                    )
-                    .padding([4, 8]),
+            body = body.push(
+                container(
+                    style::ui_text(heading)
+                        .size(style::scaled(12.0))
+                        .color(cs.muted),
                 )
-                .push(agent_list(&active, cs));
+                .padding([4, 8]),
+            );
+        }
+        if let Some(parent) = parent {
+            body = body.push(
+                control(
+                    row![
+                        lucide::CORNER_LEFT_UP.sized(14).color(cs.muted),
+                        label(&parent.title, 28),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                )
+                .on_press(Message::OpenThread(parent.id.clone())),
+            );
+        }
+        if !active.is_empty() {
+            body = body.push(agent_list(&active, providers, cs));
         }
         if previous.is_empty() {
             return Some(body.padding([4, 6]).into());
@@ -262,35 +317,131 @@ impl Pane {
                     style::control(pt.retry_history, ButtonStyle::Quiet).on_press(Message::Load),
                 );
             }
-            section = section.push(agent_list(&previous, cs));
+            section = section.push(agent_list(&previous, providers, cs));
             body = body.push(motion::collapse(progress, self.open, section).fade(true));
         }
         Some(body.padding([4, 6]).into())
     }
 }
 
-fn agent_list<'a>(agents: &[&Subagent], cs: Colors) -> Element<'a, Message> {
-    let list = column(agents.iter().map(|agent| agent_row(agent, cs)));
+enum Entry<'a> {
+    Delegated {
+        child: &'a Thread,
+        status: SubagentStatus,
+    },
+    Native(&'a Subagent),
+}
+
+impl Entry<'_> {
+    fn status(&self) -> SubagentStatus {
+        match self {
+            Self::Delegated { status, .. } => *status,
+            Self::Native(agent) => agent.status,
+        }
+    }
+}
+
+fn delegated_status(task: &DelegatedTask, child: &Thread) -> SubagentStatus {
+    if task.cancelled {
+        return SubagentStatus::Interrupted;
+    }
+    let latest = child.local_runs().last();
+    if latest.is_some_and(|run| run.status.is_active())
+        || (!child.metadata.queue_held && !child.queued.is_empty())
+    {
+        return SubagentStatus::Running;
+    }
+    match latest.map(|run| run.status) {
+        Some(RunStatus::Starting | RunStatus::Running) => SubagentStatus::Running,
+        Some(RunStatus::Completed) => SubagentStatus::Completed,
+        Some(RunStatus::Interrupted) => SubagentStatus::Interrupted,
+        Some(RunStatus::Failed) => SubagentStatus::Failed,
+        None => SubagentStatus::Pending,
+    }
+}
+
+fn agent_list<'a>(
+    entries: &[Entry<'_>],
+    providers: Option<&ProviderCatalogs>,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let list = column(entries.iter().map(|entry| entry_row(entry, providers, cs)));
     scrolling::vertical(list, |scroll| {
-        scroll.height((agents.len() as f32 * style::scaled(42.0)).min(style::scaled(162.0)))
+        scroll.height((entries.len() as f32 * style::scaled(42.0)).min(style::scaled(162.0)))
     })
 }
 
-fn agent_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
+fn entry_row<'a>(
+    entry: &Entry<'_>,
+    providers: Option<&ProviderCatalogs>,
+    cs: Colors,
+) -> Element<'a, Message> {
+    match entry {
+        Entry::Delegated { child, status } => delegated_row(child, *status, providers, cs),
+        Entry::Native(agent) => native_row(agent, cs),
+    }
+}
+
+fn delegated_row<'a>(
+    child: &Thread,
+    status: SubagentStatus,
+    providers: Option<&ProviderCatalogs>,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let (status_label, tone) = status_style(status, cs);
+    let latest = child.local_runs().last();
+    let elapsed = latest.and_then(run_elapsed);
+    let detail = match elapsed {
+        Some(duration) => format!("{status_label} · {duration}"),
+        None if !child.model.model.is_empty() => format!("{status_label} · {}", child.model.model),
+        None => status_label.to_owned(),
+    };
+    let driver = providers
+        .and_then(|catalogs| catalogs.get(&child.model.instance_id))
+        .map(|catalog| catalog.driver)
+        .or_else(|| driver_for(&child.model.instance_id));
+    let icon_color = match status {
+        SubagentStatus::Running => cs.accent,
+        SubagentStatus::Failed => cs.danger,
+        _ => cs.muted,
+    };
+    let icon: Element<'_, Message> = if driver.is_some() {
+        brand::provider_icon(driver, icon_color, 14)
+    } else {
+        lucide::BOT.sized(14).color(icon_color).into()
+    };
+    Pressable::new(
+        row![
+            icon,
+            column![
+                label(&child.title, 31),
+                style::ui_text(super::super::sidebar::short(&detail, 36))
+                    .size(style::scaled(11.0))
+                    .color(tone),
+            ]
+            .width(Fill)
+            .spacing(2)
+        ]
+        .width(Fill)
+        .height(Fill)
+        .spacing(8)
+        .align_y(Center),
+    )
+    .width(Fill)
+    .height(style::scaled(42.0))
+    .padding([2, 8])
+    .focusable(true)
+    .style(|theme, status| button::style(theme, status, Variant::Ghost))
+    .on_press(Message::OpenThread(child.id.clone()))
+    .into()
+}
+
+fn native_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
     let locale = i18n::current();
-    let pt = locale.panels();
     let suffix = agent.id.rsplit('-').next().unwrap_or(&agent.id);
     let fallback = locale.agent_fallback(&super::super::sidebar::short(suffix, 10));
     let title = agent.title.as_deref().unwrap_or(&fallback);
-    let (status, tone) = match agent.status {
-        SubagentStatus::Unknown => (pt.agent_status_recorded, cs.muted),
-        SubagentStatus::Pending => (pt.agent_status_pending, cs.muted),
-        SubagentStatus::Running => (pt.agent_status_running, cs.accent),
-        SubagentStatus::Completed => (pt.agent_status_completed, cs.success),
-        SubagentStatus::Interrupted => (pt.agent_status_interrupted, cs.muted),
-        SubagentStatus::Failed => (pt.agent_status_failed, cs.danger),
-        SubagentStatus::Closed => (pt.agent_status_closed, cs.muted),
-    };
+    let (status, tone) = status_style(agent.status, cs);
     let detail = agent
         .model
         .as_deref()
@@ -319,4 +470,48 @@ fn agent_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
     .style(|theme, status| button::style(theme, status, Variant::Ghost))
     .on_press(Message::Select(agent.id.clone()))
     .into()
+}
+
+fn status_style(status: SubagentStatus, cs: Colors) -> (&'static str, iced::Color) {
+    let pt = i18n::panels();
+    match status {
+        SubagentStatus::Unknown => (pt.agent_status_recorded, cs.muted),
+        SubagentStatus::Pending => (pt.agent_status_pending, cs.muted),
+        SubagentStatus::Running => (pt.agent_status_running, cs.accent),
+        SubagentStatus::Completed => (pt.agent_status_completed, cs.success),
+        SubagentStatus::Interrupted => (pt.agent_status_interrupted, cs.muted),
+        SubagentStatus::Failed => (pt.agent_status_failed, cs.danger),
+        SubagentStatus::Closed => (pt.agent_status_closed, cs.muted),
+    }
+}
+
+fn run_elapsed(run: &Run) -> Option<String> {
+    let start_str = run.started_at.as_deref().unwrap_or(&run.requested_at);
+    let start = OffsetDateTime::parse(start_str, &Rfc3339).ok()?;
+    let end = if let Some(completed) = run.completed_at.as_deref() {
+        OffsetDateTime::parse(completed, &Rfc3339).ok()?
+    } else if run.status.is_active() {
+        OffsetDateTime::now_utc()
+    } else {
+        return None;
+    };
+    let seconds = (end - start).whole_seconds().max(1);
+    Some(i18n::current().duration_text(seconds))
+}
+
+fn driver_for(instance_id: &str) -> Option<ProviderDriver> {
+    let lower = instance_id.to_ascii_lowercase();
+    if lower == "codex" || lower.starts_with("codex") {
+        Some(ProviderDriver::Codex)
+    } else if lower == "claude" || lower.starts_with("claude") {
+        Some(ProviderDriver::Claude)
+    } else if lower == "pi" || lower.starts_with("pi") {
+        Some(ProviderDriver::Pi)
+    } else if lower == "opencode" || lower.starts_with("opencode") {
+        Some(ProviderDriver::OpenCode)
+    } else if lower == "antigravity" || lower.starts_with("antigravity") {
+        Some(ProviderDriver::Antigravity)
+    } else {
+        None
+    }
 }

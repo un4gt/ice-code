@@ -302,14 +302,17 @@ impl Desktop {
     fn update(&mut self, message: Message) -> Task<Message> {
         if let Message::Frame(now) = message {
             let dt = self.motion_clock.tick(now);
-            self.workbench.advance_motion(dt);
-            self.remote.workbench.advance_motion(dt);
+            let local = self.workbench.advance_motion(dt).map(Message::Workbench);
+            let remote_generation = self.remote.generation;
+            let remote = self.remote.workbench.advance_motion(dt).map(move |m| {
+                Message::Remote(remote_generation, workbench::remote::Event::Workbench(m))
+            });
             self.settings.advance_motion(dt);
             self.update_dialog_presence.step(dt);
             if !self.is_animating() {
                 self.motion_clock.reset();
             }
-            return Task::none();
+            return Task::batch([local, remote]);
         }
         let was_animating = self.is_animating();
         #[cfg(windows)]
@@ -1057,7 +1060,7 @@ impl Desktop {
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         self.settings.preferences.typography.apply_ui();
-        let base = self.workspace_view(id);
+        let mut layers = iced::widget::Stack::new().push(self.workspace_view(id));
         if self.update_dialog_presence.is_mounted()
             && let Some(dialog) = self
                 .settings
@@ -1071,34 +1074,36 @@ impl Desktop {
                 open,
                 dialog.map(|confirmed| Message::Update(updates::Event::Confirmed(confirmed))),
             );
-            return iced::widget::stack![base, modal].into();
-        }
-        let Some((key, record)) = self.notifications.guide.as_ref() else {
-            return base;
-        };
-        let mut content = column![].spacing(10);
-        let t = i18n::updates();
-        if let Some(run) = record.run.as_ref().filter(|r| r["_tag"] == "Failed") {
-            content = content.push(text(run["detail"].as_str().unwrap_or(t.notif_guide_failed)));
-        } else if let Some(stops) = record.guide.as_ref().and_then(|g| g["stops"].as_array()) {
-            for stop in stops {
-                content = content
-                    .push(
-                        text(stop["title"].as_str().unwrap_or_default())
-                            .font(shadcn_iced::font::semibold()),
-                    )
-                    .push(text(stop["summary"].as_str().unwrap_or_default()));
+            layers = layers.push(modal);
+        } else if let Some((key, record)) = self.notifications.guide.as_ref() {
+            let mut content = column![].spacing(10);
+            let t = i18n::updates();
+            if let Some(run) = record.run.as_ref().filter(|r| r["_tag"] == "Failed") {
+                content =
+                    content.push(text(run["detail"].as_str().unwrap_or(t.notif_guide_failed)));
+            } else if let Some(stops) = record.guide.as_ref().and_then(|g| g["stops"].as_array()) {
+                for stop in stops {
+                    content = content
+                        .push(
+                            text(stop["title"].as_str().unwrap_or_default())
+                                .font(shadcn_iced::font::semibold()),
+                        )
+                        .push(text(stop["summary"].as_str().unwrap_or_default()));
+                }
             }
+            let modal: Element<'_, notifications::Event> = shadcn_iced::dialog::dialog(
+                Space::new().width(iced::Fill).height(iced::Fill),
+                true,
+            )
+            .title(t.review_guide_title)
+            .description(key.clone())
+            .width(640.0)
+            .content(iced::widget::scrollable(content).height(iced::Length::Shrink))
+            .on_close(notifications::Event::CloseGuide)
+            .into();
+            layers = layers.push(modal.map(Message::Notification));
         }
-        let modal: Element<'_, notifications::Event> =
-            shadcn_iced::dialog::dialog(Space::new().width(iced::Fill).height(iced::Fill), true)
-                .title(t.review_guide_title)
-                .description(key.clone())
-                .width(640.0)
-                .content(iced::widget::scrollable(content).height(iced::Length::Shrink))
-                .on_close(notifications::Event::CloseGuide)
-                .into();
-        iced::widget::stack![base, modal.map(Message::Notification)].into()
+        layers.into()
     }
 
     fn workspace_view(&self, id: window::Id) -> Element<'_, Message> {

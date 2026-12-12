@@ -2,7 +2,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 use ice::{
     environment::EnvironmentIdentity,
-    orchestration::{Project, Subagent, Thread},
+    orchestration::{Project, Subagent, Thread, Workspace},
+    provider::ProviderCatalogs,
 };
 use ice_code_server::local::Session;
 use ice_ui::tooltip;
@@ -266,6 +267,8 @@ impl Details {
     pub(super) fn view<'a>(
         &'a self,
         environment: Option<&'a EnvironmentIdentity>,
+        workspace: &'a Workspace,
+        providers: Option<&'a ProviderCatalogs>,
         thread: Option<&'a Thread>,
         width: f32,
         cs: Colors,
@@ -303,7 +306,7 @@ impl Details {
         .spacing(8)
         .padding([0, 8]);
 
-        let workspace = column![
+        let workspace_section = column![
             header,
             self.editors.view(cs).map(Message::Editors),
             // TODO: "Add project script"（项目脚本配置）为待实现功能，待实现后在此处恢复入口。
@@ -313,7 +316,7 @@ impl Details {
         ]
         .padding([4, 6]);
 
-        let mut body = column![workspace].width(Fill);
+        let mut body = column![workspace_section].width(Fill);
         if let Some(repo) = self.repository.view(cs) {
             body = body
                 .push(style::hairline_h(cs.border_subtle, 0.0))
@@ -322,7 +325,7 @@ impl Details {
                     message => Message::Repository(message),
                 }));
         }
-        if let Some(agents) = self.agents.view(thread, cs) {
+        if let Some(agents) = self.agents.view(workspace, providers, thread, cs) {
             body = body
                 .push(style::hairline_h(cs.border_subtle, 0.0))
                 .push(agents.map(Message::Agents));

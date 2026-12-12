@@ -80,6 +80,8 @@ pub(in crate::app) enum Message {
         thread: String,
         remaining: f32,
         position: f32,
+        content_height: f32,
+        viewport_height: f32,
     },
     Jump(String),
     ReadingAnchor {
@@ -146,6 +148,8 @@ pub(super) struct Transcript {
     thread: Option<String>,
     follow: bool,
     position: f32,
+    content_height: f32,
+    viewport_height: f32,
     anchor: Option<(iced::widget::Id, f32)>,
     pending_jump: Option<String>,
     prompts: HashMap<String, (Uuid, markdown::Content)>,
@@ -168,6 +172,8 @@ impl Default for Transcript {
             thread: None,
             follow: true,
             position: 0.0,
+            content_height: 0.0,
+            viewport_height: 0.0,
             anchor: None,
             pending_jump: None,
             prompts: HashMap::new(),
@@ -363,8 +369,25 @@ impl Transcript {
                 thread: id,
                 remaining,
                 position,
+                content_height,
+                viewport_height,
             } => {
                 if self.thread.as_ref() == Some(&id) && self.pending_jump.is_none() {
+                    let initial_layout = self.content_height == 0.0 && position <= 0.5;
+                    let layout_grew = (self.content_height > 0.0
+                        && content_height > self.content_height + 0.5)
+                        || (self.viewport_height > 0.0
+                            && viewport_height < self.viewport_height - 0.5);
+                    let scrolled_up = position < self.position - 1.0;
+                    self.content_height = content_height;
+                    self.viewport_height = viewport_height;
+                    if self.follow
+                        && remaining > 28.0
+                        && (initial_layout || layout_grew)
+                        && !scrolled_up
+                    {
+                        return latest(&id);
+                    }
                     self.set_follow(remaining <= 28.0);
                     self.position = position;
                     if !self.follow
@@ -929,17 +952,21 @@ impl Transcript {
             turns = turns.push(cards.pending(pending, pending_formatted));
         }
         let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
-        let timeline = scroll_area(selection.area(thread_id, body.into()))
-            .id(navigation::transcript_id(thread_id))
-            .on_scroll(move |view| Message::Scrolled {
-                thread: thread_id.to_owned(),
-                remaining: view.content_bounds().height
-                    - view.bounds().height
-                    - view.absolute_offset().y,
-                position: view.absolute_offset().y,
-            })
-            .height(Fill)
-            .width(Fill);
+        let timeline = crate::app::scrolling::smooth(
+            scroll_area(selection.area(thread_id, body.into()))
+                .id(navigation::transcript_id(thread_id))
+                .on_scroll(move |view| Message::Scrolled {
+                    thread: thread_id.to_owned(),
+                    remaining: view.content_bounds().height
+                        - view.bounds().height
+                        - view.absolute_offset().y,
+                    position: view.absolute_offset().y,
+                    content_height: view.content_bounds().height,
+                    viewport_height: view.bounds().height,
+                })
+                .height(Fill)
+                .width(Fill),
+        );
         let mut base = Stack::new().push(timeline);
         let jump_visible = !self.follow;
         let jump_progress = self.jump_latest.progress();

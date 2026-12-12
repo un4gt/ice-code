@@ -46,6 +46,7 @@ pub(super) mod remote;
 mod right_panel;
 mod search;
 pub(super) mod sidebar;
+mod split_slot;
 mod terminal;
 mod thread_actions;
 mod transcript;
@@ -287,7 +288,11 @@ impl Workbench {
             || self.draft_dock.is_animating()
     }
 
-    pub(super) fn advance_motion(&mut self, dt: f32) {
+    pub(super) fn advance_motion(&mut self, dt: f32) -> Task<Message> {
+        let layout_was_animating = self.right_panel.is_animating()
+            || self.terminal.is_animating()
+            || self.sidebar.is_animating()
+            || self.details.is_animating();
         self.sidebar.advance_motion(dt);
         self.composer.advance_motion(dt);
         self.transcript.advance_motion(dt);
@@ -300,6 +305,18 @@ impl Workbench {
         self.draft_dock.advance_motion(dt);
         if had_exiting_thread && self.draft_dock.exiting_thread.is_none() && self.thread.is_none() {
             self.transcript.reset();
+        }
+        let layout_is_animating = self.right_panel.is_animating()
+            || self.terminal.is_animating()
+            || self.sidebar.is_animating()
+            || self.details.is_animating();
+        if layout_was_animating
+            && !layout_is_animating
+            && self.right_panel.layout() != right_panel::Layout::Expanded
+        {
+            self.transcript.resume().map(Message::Transcript)
+        } else {
+            Task::none()
         }
     }
 
@@ -711,9 +728,15 @@ impl Workbench {
         cs: Colors,
     ) -> Action {
         let old_layout = self.right_panel.layout();
+        let old_terminal_dock = self.terminal.dock();
         let resized = matches!(
             message,
             Message::RightPanel(right_panel::Message::Resize(_))
+                | Message::Terminal(terminal::Message::Split(_))
+        );
+        let layout_toggled = matches!(
+            message,
+            Message::Sidebar(sidebar::Message::Toggle) | Message::Details(details::Message::Toggle)
         );
         let task = match message {
             Message::Gallery(event) => self.update_gallery(event),
@@ -1058,6 +1081,9 @@ impl Workbench {
                     agent
                 }
             }
+            Message::Details(details::Message::Agents(details::agents::Message::OpenThread(
+                id,
+            ))) => self.open_thread_by_id(id, state),
             Message::Details(details::Message::Agents(details::agents::Message::Select(id))) => {
                 let parent = self
                     .thread
@@ -1172,7 +1198,10 @@ impl Workbench {
             }
             Message::ProjectOpened { .. } => Task::none(),
         };
-        if (old_layout != self.right_panel.layout() || resized)
+        if (old_layout != self.right_panel.layout()
+            || old_terminal_dock != self.terminal.dock()
+            || resized
+            || layout_toggled)
             && self.right_panel.layout() != right_panel::Layout::Expanded
         {
             return Action::Task(Task::batch([
@@ -1677,7 +1706,6 @@ impl Workbench {
             .thread
             .as_ref()
             .and_then(|id| state.workspace.threads.get(id));
-        let brand_width = self.sidebar.expanded_width(width);
         let sidebar_width = self.sidebar.width(width);
         let layout = self.right_panel.layout();
         let right_animating = self.right_panel.is_animating();
@@ -1714,99 +1742,98 @@ impl Workbench {
         } else {
             0.0
         };
-        let (header, body): (Element<'a, Message>, Element<'a, Message>) = if layout
-            == right_panel::Layout::Expanded
-            && !right_animating
-        {
-            (
-                self.right_header(maximized, surfaces, cs),
-                self.with_bottom_terminal(
-                    self.right_surface(state, surfaces, preferences, cs),
-                    appearance,
-                    cs,
-                ),
-            )
-        } else {
-            let sidebar_view = self.sidebar_view(state, settings);
-            let sidebar = self
-                .sidebar
-                .view(&sidebar_view, sidebar_width, cs)
-                .map(Message::Sidebar);
-            let header_window_controls = layout == right_panel::Layout::Closed;
-            let header = self.header(
-                (&sidebar_view, brand_width, sidebar_width),
-                thread,
-                show_details,
-                header_window_controls,
-                cs,
-                maximized,
-                conversation_width,
-            );
-            let body = if project.is_some() {
-                self.conversation(
-                    state,
-                    settings,
-                    appearance,
-                    cs,
-                    thread,
-                    details_open,
-                    details_progress,
-                    Viewport::new(conversation_width, viewport.height),
+        let (header, body): (Element<'a, Message>, Element<'a, Message>) =
+            if layout == right_panel::Layout::Expanded && !right_animating {
+                (
+                    self.right_header(maximized, surfaces, cs),
+                    split_slot::second_only(self.with_bottom_terminal(
+                        self.right_surface(state, surfaces, preferences, cs),
+                        appearance,
+                        cs,
+                    ))
+                    .into(),
                 )
             } else {
-                self.empty(state, cs)
+                let sidebar_view = self.sidebar_view(state, settings);
+                let sidebar = self
+                    .sidebar
+                    .view(&sidebar_view, sidebar_width, cs)
+                    .map(Message::Sidebar);
+                let header_window_controls = layout == right_panel::Layout::Closed;
+                let header = self.header(
+                    (&sidebar_view, sidebar_width),
+                    thread,
+                    show_details,
+                    header_window_controls,
+                    cs,
+                    maximized,
+                    conversation_width,
+                );
+                let body = if project.is_some() {
+                    self.conversation(
+                        state,
+                        settings,
+                        appearance,
+                        cs,
+                        thread,
+                        details_open,
+                        details_progress,
+                        Viewport::new(conversation_width, viewport.height),
+                    )
+                } else {
+                    self.empty(state, cs)
+                };
+                let left = motion::inert(
+                    layout != right_panel::Layout::Expanded,
+                    row![sidebar, body].width(Fill).height(Fill),
+                );
+                if show_split {
+                    let header = if layout == right_panel::Layout::Closed {
+                        header
+                    } else if right_animating {
+                        let left_header_width =
+                            workspace_width.min((width - RIGHT_HEADER_MIN_WIDTH).max(0.0));
+                        let layout_width = (width * split_ratio).max(sidebar_width);
+                        row![
+                            motion::clipped_width(left_header_width, layout_width, header)
+                                .height(titlebar::HEIGHT)
+                                .interactive(layout != right_panel::Layout::Expanded),
+                            self.right_header(maximized, surfaces, cs),
+                        ]
+                        .width(Fill)
+                        .into()
+                    } else {
+                        row![
+                            container(header).width(workspace_width),
+                            self.right_header(maximized, surfaces, cs),
+                        ]
+                        .width(Fill)
+                        .into()
+                    };
+                    let (min_limit, max_limit) = if right_animating {
+                        (lower.min(active_ratio), upper.max(active_ratio))
+                    } else {
+                        (lower, upper)
+                    };
+                    let right = motion::inert(
+                        layout != right_panel::Layout::Closed,
+                        self.right_surface(state, surfaces, preferences, cs),
+                    );
+                    let body = split_slot::split(
+                        resizable(left, right)
+                            .axis(Axis::Horizontal)
+                            .ratio(active_ratio)
+                            .limits(min_limit, max_limit)
+                            .grip(true)
+                            .on_resize(|ratio| {
+                                Message::RightPanel(right_panel::Message::Resize(ratio))
+                            }),
+                    );
+                    (header, body.into())
+                } else {
+                    (header, split_slot::first_only(left).into())
+                }
             };
-            let left = row![sidebar, body].width(Fill).height(Fill);
-            if show_split {
-                let header = if layout == right_panel::Layout::Closed {
-                    header
-                } else if right_animating {
-                    let left_header_width =
-                        workspace_width.min((width - RIGHT_HEADER_MIN_WIDTH).max(0.0));
-                    let layout_width = (width * split_ratio).max(brand_width);
-                    row![
-                        motion::clipped_width(left_header_width, layout_width, header)
-                            .height(titlebar::HEIGHT)
-                            .interactive(layout != right_panel::Layout::Expanded),
-                        self.right_header(maximized, surfaces, cs),
-                    ]
-                    .width(Fill)
-                    .into()
-                } else {
-                    row![
-                        container(header).width(workspace_width),
-                        self.right_header(maximized, surfaces, cs),
-                    ]
-                    .width(Fill)
-                    .into()
-                };
-                let (min_limit, max_limit) = if right_animating {
-                    (lower.min(active_ratio), upper.max(active_ratio))
-                } else {
-                    (lower, upper)
-                };
-                let right = self.right_surface(state, surfaces, preferences, cs);
-                let right = if layout == right_panel::Layout::Closed {
-                    motion::inert(false, right).into()
-                } else {
-                    right
-                };
-                let left: Element<'a, Message> = if layout == right_panel::Layout::Expanded {
-                    motion::inert(false, left).into()
-                } else {
-                    left.into()
-                };
-                let body = resizable(left, right)
-                    .axis(Axis::Horizontal)
-                    .ratio(active_ratio)
-                    .limits(min_limit, max_limit)
-                    .grip(true)
-                    .on_resize(|ratio| Message::RightPanel(right_panel::Message::Resize(ratio)));
-                (header, body.into())
-            } else {
-                (header, left.into())
-            }
-        };
         let content = container(column![header, body].width(Fill).height(Fill))
             .width(Fill)
             .height(Fill)
@@ -1826,11 +1853,7 @@ impl Workbench {
             viewport,
             cs,
         );
-        let base = if let Some(picker) = &self.picker {
-            picker.overlay(base, viewport, cs)
-        } else {
-            base
-        };
+        let base = picker::Picker::overlay(self.picker.as_ref(), base, viewport, cs);
         let base = settings.overlay(base, viewport, state, cs);
         let markdown = self
             .gallery
@@ -1857,7 +1880,7 @@ impl Workbench {
     #[allow(clippy::too_many_arguments)]
     fn header<'a>(
         &'a self,
-        (sidebar_view, brand_width, sidebar_width): (&sidebar::View<'_>, f32, f32),
+        (sidebar_view, sidebar_width): (&sidebar::View<'_>, f32),
         thread: Option<&'a Thread>,
         show_details: Option<bool>,
         window_controls: bool,
@@ -1870,13 +1893,12 @@ impl Workbench {
             .header(
                 self.history.can_go_back(),
                 self.history.can_go_forward(),
+                sidebar_width,
                 cs,
             )
             .map(Message::Sidebar);
-        let brand = titlebar::drag_region(
-            titlebar::brand(brand, brand_width, sidebar_width, cs),
-            Message::Titlebar,
-        );
+        let brand =
+            titlebar::drag_region(titlebar::brand(brand, sidebar_width, cs), Message::Titlebar);
 
         let project = self.project.as_ref();
         let folder = self
@@ -2451,6 +2473,8 @@ impl Workbench {
                 .details
                 .view(
                     state.session.as_ref().map(|session| session.environment()),
+                    &state.workspace,
+                    state.providers.as_ref(),
                     thread,
                     details_width,
                     details_cs,
@@ -2546,21 +2570,21 @@ impl Workbench {
             } else {
                 (terminal::MIN_SPLIT, terminal::MAX_SPLIT)
             };
-            let pane = self.terminal.view(appearance, cs).map(Message::Terminal);
-            let pane = if self.terminal.dock() == Some(terminal::Dock::Bottom) {
-                pane
-            } else {
-                motion::inert(false, pane).into()
-            };
-            resizable(content, pane)
-                .axis(Axis::Vertical)
-                .ratio(ratio)
-                .limits(min_limit, max_limit)
-                .grip(true)
-                .on_resize(|ratio| Message::Terminal(terminal::Message::Split(ratio)))
-                .into()
+            let pane = motion::inert(
+                self.terminal.dock() == Some(terminal::Dock::Bottom),
+                self.terminal.view(appearance, cs).map(Message::Terminal),
+            );
+            split_slot::split(
+                resizable(content, pane)
+                    .axis(Axis::Vertical)
+                    .ratio(ratio)
+                    .limits(min_limit, max_limit)
+                    .grip(true)
+                    .on_resize(|ratio| Message::Terminal(terminal::Message::Split(ratio))),
+            )
+            .into()
         } else {
-            content
+            split_slot::first_only(content).into()
         }
     }
 

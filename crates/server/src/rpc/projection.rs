@@ -5,6 +5,7 @@ use ice::orchestration::{
     SecretDelivery, SecretStatus, Thread, TimelineEntry, Workspace,
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::{
     local::{ProviderCatalog, ProviderCatalogs},
@@ -416,17 +417,46 @@ pub(super) fn thread_projection(
             };
             let attachments: Vec<_> = attachments.iter().map(attachment).collect();
             let id = &message.id;
+            let delegated_completion = if matches!(entry, TimelineEntry::Prompt) {
+                run.delegated_task_completion_id().map(|task_id| {
+                    let parent_run_id = Uuid::parse_str(task_id)
+                        .ok()
+                        .and_then(|id| workspace.and_then(|ws| ws.delegated_tasks.get(&id)))
+                        .map_or(run.id, |task| task.parent_run);
+                    json!({
+                        "parentRunId": parent_run_id,
+                        "generation": 1,
+                        "taskIds": [task_id],
+                    })
+                })
+            } else {
+                None
+            };
             let is_user = message.role == "user";
-            let actor = if is_user { "user" } else { "agent" };
-            let source = if is_user { "web" } else { "provider" };
+            let actor = if is_user && delegated_completion.is_none() {
+                "user"
+            } else {
+                "agent"
+            };
+            let source = if delegated_completion.is_some() {
+                "server"
+            } else if is_user {
+                "web"
+            } else {
+                "provider"
+            };
             let item_id = format!("message:{id}");
             let ordinal = turns.len();
-            messages.push(json!({
+            let mut projected_message = json!({
                 "id": id, "threadId": thread.id, "runId": run.id, "nodeId": null,
                 "role": message.role, "text": message.text, "attachments": attachments,
                 "createdBy": actor, "creationSource": source, "streaming": message.streaming,
                 "createdAt": message.created_at, "updatedAt": message.updated_at,
-            }));
+            });
+            if let Some(completion) = delegated_completion {
+                projected_message["delegatedCompletion"] = completion;
+            }
+            messages.push(projected_message);
             let mut item = json!({
                 "id": item_id, "threadId": thread.id, "runId": run.id, "nodeId": null,
                 "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null,
@@ -878,6 +908,80 @@ mod tests {
             .find(|v| v["type"] == "subagent")
             .ok_or_else(|| std::io::Error::other("missing starting subagent"))?;
         assert_eq!(starting_item["status"], "pending");
+        Ok(())
+    }
+
+    #[test]
+    fn queued_delegated_completion_marks_message_for_queue_exclusion() -> std::io::Result<()> {
+        use ice::orchestration::DelegatedTask;
+
+        let mut ws = Workspace::default();
+        let model = ModelSelection {
+            instance_id: "codex".into(),
+            model: "fixture".into(),
+        };
+        ws.add_project("p".into(), std::env::temp_dir(), "Project".into(), None)?;
+        ws.open_thread("parent".into(), "p".into(), "Parent".into(), model.clone())?;
+        ws.open_thread(
+            "child".into(),
+            "p".into(),
+            "Child task".into(),
+            model.clone(),
+        )?;
+        let task_id = Uuid::new_v4();
+        let mut parent_run = Run::new(
+            model.clone(),
+            Default::default(),
+            "m1".into(),
+            "Delegate".into(),
+            vec![],
+        );
+        parent_run.start();
+        let parent_run_id = parent_run.id;
+        ws.thread_mut("parent")?.runs.push(parent_run);
+        ws.delegated_tasks.insert(
+            task_id,
+            DelegatedTask {
+                id: task_id,
+                parent_thread: "parent".into(),
+                parent_run: parent_run_id,
+                child_thread: "child".into(),
+                wake_parent: true,
+                cancelled: false,
+                acknowledged: false,
+                delivered: true,
+            },
+        );
+        let completion_id = format!("ice-task-completion:{task_id}");
+        ws.thread_mut("parent")?.queued.push(QueuedRun {
+            run: Run::new(
+                model,
+                Default::default(),
+                completion_id.clone(),
+                "Your delegated task has ended.".into(),
+                vec![],
+            ),
+            fresh_context: false,
+        });
+
+        let projection = thread_projection(&ws.threads["parent"], Some(&ws), &Default::default());
+        let message = projection["messages"]
+            .as_array()
+            .ok_or_else(|| std::io::Error::other("missing messages"))?
+            .iter()
+            .find(|m| m["id"] == completion_id)
+            .ok_or_else(|| std::io::Error::other("missing completion message"))?;
+        assert_eq!(message["createdBy"], "agent");
+        assert_eq!(message["creationSource"], "server");
+        assert_eq!(
+            message["delegatedCompletion"]["parentRunId"],
+            parent_run_id.to_string()
+        );
+        assert_eq!(message["delegatedCompletion"]["generation"], 1);
+        assert_eq!(
+            message["delegatedCompletion"]["taskIds"][0],
+            task_id.to_string()
+        );
         Ok(())
     }
 }
