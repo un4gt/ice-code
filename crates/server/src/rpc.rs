@@ -216,6 +216,83 @@ fn thread_view(state: &ServerState, thread_id: &str) -> io::Result<Value> {
         .ok_or_else(|| commands::missing("Thread"))
 }
 
+const WS_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
+
+struct ThreadSignature {
+    thread: std::sync::Weak<ice::orchestration::Thread>,
+    side_chat: Option<std::sync::Weak<ice::orchestration::Thread>>,
+    children: Vec<(
+        uuid::Uuid,
+        bool,
+        bool,
+        bool,
+        std::sync::Weak<ice::orchestration::Thread>,
+    )>,
+    transfers: usize,
+}
+
+impl ThreadSignature {
+    fn capture(workspace: &ice::orchestration::Workspace, thread_id: &str) -> Option<Self> {
+        let thread = workspace.threads.get(thread_id)?;
+        let side_chat = workspace
+            .threads
+            .values()
+            .filter(|candidate| candidate.is_side_chat_of(thread_id))
+            .max_by_key(|candidate| (&candidate.created_at, &candidate.id))
+            .map(std::sync::Arc::downgrade);
+        let children = workspace
+            .delegated_tasks
+            .values()
+            .filter(|task| task.parent_thread == thread_id)
+            .filter_map(|task| {
+                let child = workspace.threads.get(&task.child_thread)?;
+                Some((
+                    task.id,
+                    task.cancelled,
+                    task.acknowledged,
+                    task.delivered,
+                    std::sync::Arc::downgrade(child),
+                ))
+            })
+            .collect();
+        let transfers = workspace
+            .context_transfers
+            .iter()
+            .filter(|t| t.source_thread == thread_id || t.target_thread == thread_id)
+            .count();
+        Some(Self {
+            thread: std::sync::Arc::downgrade(thread),
+            side_chat,
+            children,
+            transfers,
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        fn weak_eq(
+            a: &std::sync::Weak<ice::orchestration::Thread>,
+            b: &std::sync::Weak<ice::orchestration::Thread>,
+        ) -> bool {
+            a.upgrade()
+                .zip(b.upgrade())
+                .is_some_and(|(lhs, rhs)| std::sync::Arc::ptr_eq(&lhs, &rhs))
+        }
+        weak_eq(&self.thread, &other.thread)
+            && self.transfers == other.transfers
+            && match (&self.side_chat, &other.side_chat) {
+                (None, None) => true,
+                (Some(a), Some(b)) => weak_eq(a, b),
+                _ => false,
+            }
+            && self.children.len() == other.children.len()
+            && self.children.iter().zip(&other.children).all(
+                |((id_a, c_a, a_a, d_a, w_a), (id_b, c_b, a_b, d_b, w_b))| {
+                    id_a == id_b && c_a == c_b && a_a == a_b && d_a == d_b && weak_eq(w_a, w_b)
+                },
+            )
+    }
+}
+
 pub(super) async fn upgrade(
     request: HttpRequest,
     body: web::Payload,
@@ -237,6 +314,7 @@ pub(super) async fn upgrade(
     actix_web::rt::spawn(async move {
         let _connection = connection;
         let mut subscriptions: HashMap<RequestId, Subscription> = HashMap::new();
+        let mut last_threads: HashMap<RequestId, ThreadSignature> = HashMap::new();
         let mut changes = state.orchestration.subscribe();
         let mut settings = state
             .orchestration
@@ -245,6 +323,12 @@ pub(super) async fn upgrade(
         let mut catalog = state.orchestration.catalog.subscribe();
         let mut terminal_events = state.orchestration.terminals.events();
         let mut terminal_metadata = state.orchestration.terminals.metadata();
+        let mut last_workspace_push = tokio::time::Instant::now()
+            .checked_sub(WS_COALESCE_INTERVAL)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let mut workspace_dirty = false;
+        let workspace_flush = tokio::time::sleep_until(tokio::time::Instant::now());
+        tokio::pin!(workspace_flush);
         let expiry = sleep(Duration::from_secs(
             (client.expires - OffsetDateTime::now_utc().unix_timestamp()).max(0) as u64,
         ));
@@ -264,22 +348,43 @@ pub(super) async fn upgrade(
                     continue;
                 }
                 Ok(()) = changes.changed() => {
-                    if !push_changes(&mut session, &state, &subscriptions, false).await { return; }
-                    let next=state.orchestration.read(|workspace|workspace.settings_revision).ok();
-                    if settings!=next {
-                        settings=next;
-                        for (id,subscription) in &subscriptions {
-                            if matches!(subscription,Subscription::Config)
-                                && let Ok(update)=snapshot(&state,subscription)
-                                && !send(&mut session,&state,chunk(id.clone(),[update])).await {
-                                return;
-                            }
+                    if last_workspace_push.elapsed() >= WS_COALESCE_INTERVAL {
+                        workspace_dirty = false;
+                        last_workspace_push = tokio::time::Instant::now();
+                        if !flush_workspace_changes(
+                            &mut session,
+                            &state,
+                            &subscriptions,
+                            &mut last_threads,
+                            &mut settings,
+                        ).await {
+                            return;
                         }
+                    } else if !workspace_dirty {
+                        workspace_dirty = true;
+                        workspace_flush
+                            .as_mut()
+                            .reset(last_workspace_push + WS_COALESCE_INTERVAL);
+                    }
+                    continue;
+                }
+                _ = &mut workspace_flush, if workspace_dirty => {
+                    workspace_dirty = false;
+                    let _ = *changes.borrow_and_update();
+                    last_workspace_push = tokio::time::Instant::now();
+                    if !flush_workspace_changes(
+                        &mut session,
+                        &state,
+                        &subscriptions,
+                        &mut last_threads,
+                        &mut settings,
+                    ).await {
+                        return;
                     }
                     continue;
                 }
                 Ok(()) = catalog.changed() => {
-                    if !push_changes(&mut session, &state, &subscriptions, true).await { return; }
+                    if !push_changes(&mut session, &state, &subscriptions, &mut last_threads, true).await { return; }
                     continue;
                 }
                 event = terminal_events.recv() => {
@@ -312,7 +417,14 @@ pub(super) async fn upgrade(
                     if !state.auth.active(&client.id) {
                         break;
                     }
-                    if let Some(reply) = reply(frame, &client, &state, &mut subscriptions).await
+                    if let Some(reply) = reply(
+                        frame,
+                        &client,
+                        &state,
+                        &mut subscriptions,
+                        &mut last_threads,
+                    )
+                    .await
                         && !send(&mut session, &state, reply).await
                     {
                         return;
@@ -435,10 +547,39 @@ async fn send(session: &mut Session, state: &ServerState, reply: Value) -> bool 
     session.text(text).await.is_ok()
 }
 
+async fn flush_workspace_changes(
+    session: &mut Session,
+    state: &ServerState,
+    subscriptions: &HashMap<RequestId, Subscription>,
+    last_threads: &mut HashMap<RequestId, ThreadSignature>,
+    settings: &mut Option<u64>,
+) -> bool {
+    if !push_changes(session, state, subscriptions, last_threads, false).await {
+        return false;
+    }
+    let next = state
+        .orchestration
+        .read(|workspace| workspace.settings_revision)
+        .ok();
+    if *settings != next {
+        *settings = next;
+        for (id, subscription) in subscriptions {
+            if matches!(subscription, Subscription::Config)
+                && let Ok(update) = snapshot(state, subscription)
+                && !send(session, state, chunk(id.clone(), [update])).await
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn push_changes(
     session: &mut Session,
     state: &ServerState,
     subscriptions: &HashMap<RequestId, Subscription>,
+    last_threads: &mut HashMap<RequestId, ThreadSignature>,
     catalog: bool,
 ) -> bool {
     for (id, subscription) in subscriptions {
@@ -451,6 +592,24 @@ async fn push_changes(
             )
         };
         if eligible {
+            if !catalog && let Subscription::Thread(thread_id) = subscription {
+                let current = state
+                    .orchestration
+                    .read(|workspace| ThreadSignature::capture(workspace, thread_id))
+                    .ok()
+                    .flatten();
+                if let Some(current) = current {
+                    if last_threads
+                        .get(id)
+                        .is_some_and(|previous| previous.matches(&current))
+                    {
+                        continue;
+                    }
+                    last_threads.insert(id.clone(), current);
+                } else {
+                    last_threads.remove(id);
+                }
+            }
             let update = if catalog {
                 Ok(json!({
                     "version": 1, "type": "providerStatuses",
@@ -474,12 +633,14 @@ async fn reply(
     client: &auth::Client,
     state: &ServerState,
     subscriptions: &mut HashMap<RequestId, Subscription>,
+    last_threads: &mut HashMap<RequestId, ThreadSignature>,
 ) -> Option<Value> {
     match frame {
         ClientMessage::Ping => Some(json!({ "_tag": "Pong" })),
         ClientMessage::Ack | ClientMessage::Eof => None,
         ClientMessage::Interrupt { request_id } => {
             subscriptions.remove(&request_id);
+            last_threads.remove(&request_id);
             Some(failure(
                 request_id,
                 json!({ "_tag": "Interrupt", "fiberId": null }),
@@ -564,10 +725,22 @@ async fn reply(
                 _ => None,
             };
             if let Some(subscription) = subscription {
+                let initial_sig = if let Subscription::Thread(thread_id) = &subscription {
+                    state
+                        .orchestration
+                        .read(|workspace| ThreadSignature::capture(workspace, thread_id))
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
                 let view = match snapshot(state, &subscription) {
                     Ok(view) => view,
                     Err(error) => return Some(defect(id, error)),
                 };
+                if let Some(sig) = initial_sig {
+                    last_threads.insert(id.clone(), sig);
+                }
                 subscriptions.insert(id.clone(), subscription);
                 let mut values = vec![view];
                 if payload["requestCompletionMarker"].as_bool() == Some(true) {

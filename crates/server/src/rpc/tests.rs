@@ -342,6 +342,7 @@ async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()>
     assert!(service.read(|ws| !ws.projects.contains_key("p1"))?);
 
     // Verify WS dispatch router accepts new operation names cleanly
+    let mut last_threads = HashMap::new();
     let probe = reply(
         ClientMessage::Request {
             id: RequestId::Number(1),
@@ -352,6 +353,7 @@ async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()>
         &client,
         &state,
         &mut subs,
+        &mut last_threads,
     )
     .await
     .ok_or_else(|| io::Error::other("missing reply"))?;
