@@ -87,6 +87,20 @@ struct ThreadTabs {
     revision: u64,
 }
 
+pub struct PreviewCleanup(Vec<Arc<Session>>);
+
+impl PreviewCleanup {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn close(self) {
+        for session in self.0 {
+            let _ = session.tab.close(false);
+        }
+    }
+}
+
 pub struct Previews {
     epoch: Uuid,
     threads: Mutex<BTreeMap<String, ThreadTabs>>,
@@ -100,6 +114,27 @@ impl Default for Previews {
     }
 }
 impl Previews {
+    pub fn take_stale(&self, mut keep_thread: impl FnMut(&str) -> bool) -> PreviewCleanup {
+        let Ok(mut threads) = self.threads.lock() else {
+            return PreviewCleanup(Vec::new());
+        };
+        let stale_ids: Vec<String> = threads
+            .keys()
+            .filter(|id| !keep_thread(id))
+            .cloned()
+            .collect();
+        let mut sessions = Vec::new();
+        for id in stale_ids {
+            if let Some(state) = threads.remove(&id) {
+                sessions.extend(state.tabs.into_values());
+            }
+        }
+        PreviewCleanup(sessions)
+    }
+
+    pub fn shutdown(&self) {
+        self.take_stale(|_| false).close();
+    }
     pub fn call(
         &self,
         thread: &str,

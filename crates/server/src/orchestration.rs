@@ -1022,6 +1022,8 @@ impl Orchestration {
             .unwrap_or_default();
         let service = Arc::clone(self);
         let terminals = tokio::task::spawn_blocking(move || service.terminals.shutdown());
+        let service_previews = Arc::clone(self);
+        let previews = tokio::task::spawn_blocking(move || service_previews.previews.shutdown());
         let wait_active = timeout(Duration::from_secs(12), async {
             while self.lock().is_ok_and(|store| !store.active.is_empty()) {
                 if changes.changed().await.is_err() {
@@ -1035,7 +1037,7 @@ impl Orchestration {
             futures_util::future::join_all(idle_acp.into_values().map(|idle| idle.close()));
         let _ = tokio::join!(wait_active, close_idle, close_acp);
         self.native_providers.shutdown().await;
-        let _ = terminals.await;
+        let _ = tokio::join!(terminals, previews);
         if let Ok(mut mcp) = self.mcp.lock() {
             mcp.take();
         }
@@ -1513,6 +1515,15 @@ impl Orchestration {
             })
         }) {
             self.runtime.spawn(idle.close());
+        }
+        let stale_previews = self.previews.take_stale(|id| {
+            draft
+                .threads
+                .get(id)
+                .is_some_and(|thread| thread.metadata.archived_at.is_none())
+        });
+        if !stale_previews.is_empty() {
+            self.runtime.spawn_blocking(move || stale_previews.close());
         }
         store.workspace = draft;
         let sequence = store.workspace.sequence;

@@ -1,6 +1,11 @@
-use std::{io, path::PathBuf, sync::Arc};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{mpsc, watch},
+    task::AbortHandle,
+    time::{Instant, sleep_until},
+};
+use uuid::Uuid;
 
 use super::{Job, Orchestration, RunControl};
 use crate::provider::{
@@ -12,6 +17,17 @@ use crate::provider::{
 #[cfg(test)]
 mod tests;
 
+const IDLE_ACP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_IDLE_ACP: usize = 4;
+
+struct TimerGuard(AbortHandle);
+
+impl Drop for TimerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(super) struct LiveAcp {
     servers: std::collections::BTreeMap<String, serde_json::Value>,
     mcp_grant: Option<crate::mcp::Grant>,
@@ -20,6 +36,9 @@ pub(super) struct LiveAcp {
     native_id: String,
     directory: PathBuf,
     configuration: ProviderInstanceConfig,
+    run_id: Uuid,
+    parked_at: Instant,
+    _timer: TimerGuard,
 }
 
 enum IdleConnection {
@@ -178,7 +197,34 @@ impl Orchestration {
                 } else {
                     IdleConnection::Parked(Box::new(connection))
                 };
-                store.idle_acp.insert(
+                let parked_at = Instant::now();
+                let deadline = parked_at + IDLE_ACP_TIMEOUT;
+                let service = Arc::downgrade(self);
+                let thread_id = job.thread_id.clone();
+                let run_id = job.id;
+                let timer = TimerGuard(
+                    self.runtime
+                        .spawn(async move {
+                            sleep_until(deadline).await;
+                            let idle = service.upgrade().and_then(|service| {
+                                let mut store = service.lock().ok()?;
+                                if store
+                                    .idle_acp
+                                    .get(&thread_id)
+                                    .is_some_and(|live| live.run_id == run_id)
+                                {
+                                    store.idle_acp.remove(&thread_id)
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(idle) = idle {
+                                idle.close().await;
+                            }
+                        })
+                        .abort_handle(),
+                );
+                if let Some(previous) = store.idle_acp.insert(
                     job.thread_id.clone(),
                     LiveAcp {
                         servers,
@@ -188,8 +234,27 @@ impl Orchestration {
                         native_id,
                         directory: job.directory.clone(),
                         configuration,
+                        run_id,
+                        parked_at,
+                        _timer: timer,
                     },
-                );
+                ) {
+                    self.runtime.spawn(previous.close());
+                }
+                while store.idle_acp.len() > MAX_IDLE_ACP {
+                    let oldest = store
+                        .idle_acp
+                        .iter()
+                        .filter(|(id, _)| id.as_str() != job.thread_id.as_str())
+                        .min_by_key(|(_, live)| live.parked_at)
+                        .map(|(id, _)| id.clone());
+                    let Some(oldest_id) = oldest else {
+                        break;
+                    };
+                    if let Some(evicted) = store.idle_acp.remove(&oldest_id) {
+                        self.runtime.spawn(evicted.close());
+                    }
+                }
                 return outcome;
             }
         }

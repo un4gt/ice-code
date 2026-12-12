@@ -15,7 +15,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 pub use page::html_preview;
-pub use session::Previews;
+pub use session::{PreviewCleanup, Previews};
 
 fn failed(e: impl std::fmt::Display) -> Error {
     Error::code("preview_unavailable", e.to_string())

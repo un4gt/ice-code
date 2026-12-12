@@ -292,6 +292,11 @@ impl Orchestration {
         })
         .await
         .map_err(|_| io::Error::other("Antigravity sessions are still stopping"))?;
+        self.stop_idle_acp(id).await?;
+        Ok(())
+    }
+
+    async fn stop_idle_acp(&self, id: &str) -> io::Result<()> {
         let idle: Vec<_> = self
             .lock()?
             .idle_acp
@@ -310,11 +315,13 @@ impl Orchestration {
         registry::set_instance_enabled(&self.config, id, enabled)?;
         if enabled {
             self.start_claude_setup(id)?;
-        } else if registry::instances(&self.config)?
-            .get(id)
-            .is_some_and(|c| c.driver == ProviderDriver::Antigravity)
-        {
-            self.stop_antigravity(id).await?;
+        } else if let Some(driver) = registry::instances(&self.config)?.get(id).map(|c| c.driver) {
+            match driver {
+                ProviderDriver::Antigravity => self.stop_antigravity(id).await?,
+                ProviderDriver::OpenCode => self.native_providers.stop_opencode(id).await,
+                ProviderDriver::Acp => self.stop_idle_acp(id).await?,
+                _ => {}
+            }
         }
         self.publish_provider_settings(id).await
     }
@@ -336,7 +343,9 @@ impl Orchestration {
             && edit.driver == ProviderDriver::Claude
             && !previous.as_ref().is_some_and(|instance| instance.enabled());
         let antigravity = edit.driver == ProviderDriver::Antigravity;
-        let disabling_antigravity = antigravity && !edit.enabled;
+        let disabling = !edit.enabled;
+        let driver = edit.driver;
+        let disabling_antigravity = antigravity && disabling;
         let change_antigravity_auth = antigravity
             && previous
                 .as_ref()
@@ -348,6 +357,12 @@ impl Orchestration {
         }
         if disabling_antigravity || change_antigravity_auth {
             self.stop_antigravity(id).await?;
+        } else if disabling {
+            match driver {
+                ProviderDriver::OpenCode => self.native_providers.stop_opencode(id).await,
+                ProviderDriver::Acp => self.stop_idle_acp(id).await?,
+                _ => {}
+            }
         }
         self.publish_provider_settings(id).await
     }
@@ -359,15 +374,20 @@ impl Orchestration {
                 "Built-in providers cannot be removed",
             ));
         }
-        let is_antigravity = registry::instances(&self.config)?
+        let driver = registry::instances(&self.config)?
             .get(id)
-            .is_some_and(|instance| instance.driver == ProviderDriver::Antigravity);
-        if is_antigravity {
+            .map(|instance| instance.driver);
+        if driver == Some(ProviderDriver::Antigravity) {
             self.antigravity_action(id, ice::provider::antigravity::Action::RemoveInstance, None)
                 .await?;
             return Ok(());
         }
         registry::remove_instance(&self.config, id)?;
+        match driver {
+            Some(ProviderDriver::OpenCode) => self.native_providers.stop_opencode(id).await,
+            Some(ProviderDriver::Acp) => self.stop_idle_acp(id).await?,
+            _ => {}
+        }
         self.update_environment(|_, environment| {
             for record in environment
                 .preferences

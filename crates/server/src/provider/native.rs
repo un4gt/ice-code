@@ -252,6 +252,13 @@ impl NativeProviders {
         Ok(instance)
     }
 
+    pub(crate) async fn stop_opencode(&self, instance_id: &str) {
+        let removed = self.opencode.lock().await.remove(instance_id);
+        if let Some(entry) = removed {
+            let _ = timeout(Duration::from_secs(6), entry.instance.shutdown()).await;
+        }
+    }
+
     pub(crate) async fn shutdown(&self) {
         let instances = std::mem::take(&mut *self.opencode.lock().await);
         futures_util::future::join_all(instances.into_values().map(|entry| async move {
