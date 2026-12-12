@@ -502,9 +502,11 @@ impl super::Workbench {
                         .padding(20)
                         .into()
                 } else {
-                    container(iced::widget::scrollable(list.padding([0, 6])))
-                        .max_height(list_height)
-                        .into()
+                    container(crate::app::scrolling::smooth(iced::widget::scrollable(
+                        list.padding([0, 6]),
+                    )))
+                    .max_height(list_height)
+                    .into()
                 };
                 let input = row![
                     lucide::SEARCH.sized(15).color(cs.muted),

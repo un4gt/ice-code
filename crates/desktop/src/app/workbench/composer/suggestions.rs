@@ -862,8 +862,10 @@ impl Menu {
             list = list.push(item);
         }
         style::elevated_surface_alpha(
-            iced::widget::container(iced::widget::scrollable(list).id("composer-suggestions"))
-                .max_height(196),
+            iced::widget::container(crate::app::scrolling::smooth(
+                iced::widget::scrollable(list).id("composer-suggestions"),
+            ))
+            .max_height(196),
             cs.elevated,
             cs.border,
             Radius::LG,

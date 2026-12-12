@@ -8,6 +8,10 @@ use iced::{
 };
 use shadcn_iced::{primitive::scroll_keys, scroll_area, tokens};
 
+mod smooth;
+
+pub(in crate::app) use smooth::smooth;
+
 pub(super) fn vertical<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     configure: impl FnOnce(scrollable::Scrollable<'a, M>) -> scrollable::Scrollable<'a, M>,
@@ -18,7 +22,7 @@ pub(super) fn vertical<'a, M: 'a>(
             scroll_area::scrollbar().spacing(4),
         ))
         .style(style);
-    scroll_keys(configure(area)).vertical(true).into()
+    smooth(scroll_keys(configure(area)).vertical(true))
 }
 
 pub(super) fn style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {

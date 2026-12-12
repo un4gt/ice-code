@@ -384,7 +384,7 @@ impl Prices {
         dialog::surface(
             column![
                 header,
-                container(scroll_area(content)).max_height(412),
+                container(crate::app::scrolling::smooth(scroll_area(content))).max_height(412),
                 footer
             ]
             .spacing(16)

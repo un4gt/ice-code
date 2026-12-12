@@ -742,15 +742,16 @@ fn preview_content<'a>(
                 .size(style::scaled(12.0))
                 .wrapping(text::Wrapping::None)
                 .color(colors.text);
-            scrollable(container(text).padding([4, 2]))
-                .direction(scrollable::Direction::Both {
-                    vertical: scrollable::Scrollbar::new(),
-                    horizontal: scrollable::Scrollbar::new(),
-                })
-                .style(scrolling::style)
-                .width(Fill)
-                .height(Fill)
-                .into()
+            scrolling::smooth(
+                scrollable(container(text).padding([4, 2]))
+                    .direction(scrollable::Direction::Both {
+                        vertical: scrollable::Scrollbar::new(),
+                        horizontal: scrollable::Scrollbar::new(),
+                    })
+                    .style(scrolling::style)
+                    .width(Fill)
+                    .height(Fill),
+            )
         };
     column![
         notice.map(|notice| {

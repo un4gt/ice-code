@@ -467,11 +467,11 @@ impl Panel {
                     body = body.push(notice(pt.patch_preview_limit, colors));
                 }
                 if !data.contents.is_empty() {
-                    body = body.push(
+                    body = body.push(crate::app::scrolling::smooth(
                         patch::with_layout(&data.contents, layout, colors)
                             .id(self.patch_scroll.id.clone())
                             .on_scroll(|view| Message::Scrolled(true, view.absolute_offset())),
-                    );
+                    ));
                 }
             }
         }

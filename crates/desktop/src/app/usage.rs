@@ -657,7 +657,9 @@ impl Usage {
             column![
                 self.header(width, cs),
                 divider(1.0),
-                scroll_area(container(body).center_x(Fill)).height(Fill),
+                crate::app::scrolling::smooth(
+                    scroll_area(container(body).center_x(Fill)).height(Fill),
+                ),
             ]
             .height(Fill)
             .width(Fill),

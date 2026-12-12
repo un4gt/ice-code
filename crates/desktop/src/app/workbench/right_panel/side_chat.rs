@@ -461,12 +461,13 @@ fn timeline<'a>(parent: &str, thread: Option<&'a Thread>, colors: Colors) -> Ele
         }
     }
     let parent = parent.to_owned();
-    scroll_area(messages)
-        .id(scroll_id(&parent))
-        .on_scroll(move |view| Message::Scroll(parent.clone(), view.relative_offset().y))
-        .width(Fill)
-        .height(Fill)
-        .into()
+    crate::app::scrolling::smooth(
+        scroll_area(messages)
+            .id(scroll_id(&parent))
+            .on_scroll(move |view| Message::Scroll(parent.clone(), view.relative_offset().y))
+            .width(Fill)
+            .height(Fill),
+    )
 }
 
 fn composer<'a>(parent: &str, chat: &'a Chat, running: bool) -> Element<'a, Message> {

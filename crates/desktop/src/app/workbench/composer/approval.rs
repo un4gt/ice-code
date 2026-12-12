@@ -207,7 +207,10 @@ impl Panel {
             .align_y(Center);
         let content = column![
             header,
-            container(scroll_area(request).width(Fill)).max_height(124),
+            container(crate::app::scrolling::smooth(
+                scroll_area(request).width(Fill),
+            ))
+            .max_height(124),
             self.error
                 .as_deref()
                 .map(|error| text(error).size(12).color(cs.danger)),

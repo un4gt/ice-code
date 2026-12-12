@@ -645,7 +645,7 @@ pub(super) fn model_details(
     dialog::surface(
         column![
             header,
-            container(scroll_area(content)).max_height(495),
+            container(crate::app::scrolling::smooth(scroll_area(content))).max_height(495),
             footer,
         ]
         .spacing(18)
