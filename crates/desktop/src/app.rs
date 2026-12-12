@@ -212,7 +212,7 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
                     .workbench
                     .subscription(&desktop.backend, desktop.settings.preferences.show_details)
                     .map(Message::Workbench),
-                if desktop.is_animating() {
+                if desktop.is_animating() || desktop.windows.needs_startup_frame() {
                     window::frames().map(Message::Frame)
                 } else {
                     iced::Subscription::none()
@@ -302,6 +302,11 @@ impl Desktop {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         if let Message::Frame(now) = message {
+            let reveal = self.windows.on_frame().map(Message::Window);
+            if !self.is_animating() {
+                self.motion_clock.reset();
+                return reveal;
+            }
             let dt = self.motion_clock.tick(now);
             let local = self.workbench.advance_motion(dt).map(Message::Workbench);
             let remote_generation = self.remote.generation;
@@ -313,7 +318,7 @@ impl Desktop {
             if !self.is_animating() {
                 self.motion_clock.reset();
             }
-            return Task::batch([local, remote]);
+            return Task::batch([local, remote, reveal]);
         }
         let was_animating = self.is_animating();
         #[cfg(windows)]

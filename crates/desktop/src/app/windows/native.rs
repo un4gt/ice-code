@@ -1,15 +1,21 @@
-use std::cell::Cell;
+use std::{cell::Cell, mem, ptr};
 
-use ::windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{InvalidateRect, MONITOR_DEFAULTTONULL, MonitorFromWindow, ValidateRect},
-    UI::{
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{
-            GetClientRect, IsIconic, IsZoomed, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
-            SW_RESTORE, ShowWindow, WM_NCDESTROY, WM_PAINT, WM_SIZE,
+use ::windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+            Gdi::{InvalidateRect, MONITOR_DEFAULTTONULL, MonitorFromWindow, ValidateRect},
+        },
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GetClientRect, IsIconic, IsZoomed, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+                SW_RESTORE, ShowWindow, WM_NCDESTROY, WM_PAINT, WM_SIZE,
+            },
         },
     },
+    core::BOOL,
 };
 use iced::{Task, window};
 
@@ -40,18 +46,40 @@ pub(super) fn install<M: Send + 'static>(id: window::Id, sender: accessibility::
             if !SetWindowSubclass(hwnd, Some(window_proc), 0, 0).as_bool() {
                 eprintln!("Could not install the main window resize handler");
             }
+            // Keep the HWND cloaked in DWM while ShowWindow/maximize and the first
+            // DX12 swap-chain frame complete, preventing an unrendered black/white flash.
+            set_cloaked(hwnd, true);
         }
         accessibility::install(hwnd, sender);
     })
 }
 
+pub(super) fn uncloak<M: Send + 'static>(id: window::Id) -> Task<M> {
+    with_hwnd(id, |hwnd| unsafe {
+        set_cloaked(hwnd, false);
+    })
+}
+
 pub(super) fn restore<M: Send + 'static>(id: window::Id) -> Task<M> {
     with_hwnd(id, |hwnd| unsafe {
+        set_cloaked(hwnd, false);
         // Let Windows restore the saved placement exactly once, including maximized windows.
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
     })
+}
+
+unsafe fn set_cloaked(hwnd: HWND, cloaked: bool) {
+    let value = BOOL::from(cloaked);
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            ptr::from_ref(&value).cast(),
+            mem::size_of::<BOOL>() as u32,
+        )
+    };
 }
 
 pub(super) fn is_on_monitor(id: window::Id) -> Task<bool> {

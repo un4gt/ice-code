@@ -20,6 +20,18 @@ const DEFAULT_WINDOW_SIZE: Size = Size::new(1500.0, 960.0);
 const MIN_WINDOW_SIZE: Size = Size::new(850.0, 545.0);
 const MIN_VALID_COORD: f32 = -10_000.0;
 const MAX_VALID_COORD: f32 = 20_000.0;
+#[cfg(windows)]
+const STARTUP_UNCLOAK_FRAMES: u8 = 2;
+#[cfg(windows)]
+const STARTUP_UNCLOAK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupReveal {
+    WaitingForShow,
+    WaitingForFrames(u8),
+    Revealed,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct WindowState {
@@ -70,6 +82,9 @@ pub(super) enum Message {
     Modifiers(window::Id, Modifiers),
     Titlebar(titlebar::Message),
     MainMaximized(bool),
+    MainShown(bool),
+    #[cfg(windows)]
+    RevealTimeout,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +144,8 @@ pub(super) struct Windows {
     pub(super) main_maximized: bool,
     normal_size: Size,
     normal_position: Option<Point>,
+    #[cfg(windows)]
+    startup_reveal: StartupReveal,
 }
 
 impl Windows {
@@ -176,9 +193,9 @@ impl Windows {
                 if start_maximized {
                     reveal
                         .chain(window::maximize(id, true))
-                        .chain(window::is_maximized(id).map(Message::MainMaximized))
+                        .chain(window::is_maximized(id).map(Message::MainShown))
                 } else {
-                    reveal
+                    reveal.chain(Task::done(Message::MainShown(false)))
                 }
             });
             #[cfg(windows)]
@@ -192,6 +209,8 @@ impl Windows {
                 main_maximized: start_maximized,
                 normal_size,
                 normal_position,
+                #[cfg(windows)]
+                startup_reveal: StartupReveal::WaitingForShow,
             },
             open,
         )
@@ -218,6 +237,29 @@ impl Windows {
 
     pub(super) fn is_main(&self, id: window::Id) -> bool {
         self.main == id
+    }
+
+    pub(super) fn needs_startup_frame(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self.startup_reveal, StartupReveal::WaitingForFrames(_))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn on_frame(&mut self) -> Task<Message> {
+        #[cfg(windows)]
+        if let StartupReveal::WaitingForFrames(remaining) = self.startup_reveal {
+            if remaining <= 1 {
+                self.startup_reveal = StartupReveal::Revealed;
+                return native::uncloak(self.main);
+            }
+            self.startup_reveal = StartupReveal::WaitingForFrames(remaining - 1);
+        }
+        Task::none()
     }
 
     pub(super) fn focus_main(&self) -> Task<Message> {
@@ -292,6 +334,26 @@ impl Windows {
             }
             Message::MainMaximized(maximized) => {
                 self.main_maximized = maximized;
+                Action::Task(Task::none())
+            }
+            Message::MainShown(maximized) => {
+                self.main_maximized = maximized;
+                #[cfg(windows)]
+                if self.startup_reveal == StartupReveal::WaitingForShow {
+                    self.startup_reveal = StartupReveal::WaitingForFrames(STARTUP_UNCLOAK_FRAMES);
+                    return Action::Task(Task::perform(
+                        async { tokio::time::sleep(STARTUP_UNCLOAK_TIMEOUT).await },
+                        |()| Message::RevealTimeout,
+                    ));
+                }
+                Action::Task(Task::none())
+            }
+            #[cfg(windows)]
+            Message::RevealTimeout => {
+                if self.startup_reveal != StartupReveal::Revealed {
+                    self.startup_reveal = StartupReveal::Revealed;
+                    return Action::Task(native::uncloak(self.main));
+                }
                 Action::Task(Task::none())
             }
             Message::Titlebar(message) => self.update_titlebar(message),
@@ -561,6 +623,8 @@ mod tests {
             main_maximized: false,
             normal_size: DEFAULT_WINDOW_SIZE,
             normal_position: None,
+            #[cfg(windows)]
+            startup_reveal: StartupReveal::Revealed,
         };
         let bindings = Keybindings::default();
         let _ = windows.update(
@@ -688,5 +752,61 @@ mod tests {
             resolve("p", Modifiers::CTRL, event::Status::Captured, palette),
             Some(Shortcut::FilePicker)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_reveal_waits_for_rendered_frames_and_supports_timeout_fallback() {
+        let bindings = Keybindings::default();
+        let mut windows = Windows {
+            main: window::Id::unique(),
+            main_size: DEFAULT_WINDOW_SIZE,
+            main_maximized: false,
+            normal_size: DEFAULT_WINDOW_SIZE,
+            normal_position: None,
+            startup_reveal: StartupReveal::WaitingForShow,
+        };
+        assert!(!windows.needs_startup_frame());
+        let _ = windows.on_frame();
+        assert_eq!(windows.startup_reveal, StartupReveal::WaitingForShow);
+
+        let _ = windows.update(
+            Message::MainShown(true),
+            &bindings,
+            ShortcutContext::default(),
+        );
+        assert!(windows.main_maximized);
+        assert!(windows.needs_startup_frame());
+        assert_eq!(
+            windows.startup_reveal,
+            StartupReveal::WaitingForFrames(STARTUP_UNCLOAK_FRAMES)
+        );
+
+        let _ = windows.on_frame();
+        assert!(windows.needs_startup_frame());
+        assert_eq!(
+            windows.startup_reveal,
+            StartupReveal::WaitingForFrames(STARTUP_UNCLOAK_FRAMES - 1)
+        );
+
+        let _ = windows.on_frame();
+        assert!(!windows.needs_startup_frame());
+        assert_eq!(windows.startup_reveal, StartupReveal::Revealed);
+
+        let mut timed_out = Windows {
+            main: window::Id::unique(),
+            main_size: DEFAULT_WINDOW_SIZE,
+            main_maximized: false,
+            normal_size: DEFAULT_WINDOW_SIZE,
+            normal_position: None,
+            startup_reveal: StartupReveal::WaitingForFrames(STARTUP_UNCLOAK_FRAMES),
+        };
+        let _ = timed_out.update(
+            Message::RevealTimeout,
+            &bindings,
+            ShortcutContext::default(),
+        );
+        assert!(!timed_out.needs_startup_frame());
+        assert_eq!(timed_out.startup_reveal, StartupReveal::Revealed);
     }
 }
