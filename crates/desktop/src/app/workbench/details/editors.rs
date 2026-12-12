@@ -6,13 +6,13 @@ use std::{
 use ice_code_server::local::{Editor, installed_editors};
 use iced::{
     Center, Element, Fill, Task,
-    widget::{Space, column, row, svg},
+    widget::{Space, column, image, row},
 };
 use shadcn_iced::{icon::lucide, popover::popover_with_width, primitive::Align};
 
 use super::{control, error_text, label};
 use crate::app::{
-    backend, i18n, scrolling,
+    backend, brand, i18n, scrolling,
     style::{self, ButtonStyle, Colors},
 };
 
@@ -169,52 +169,64 @@ impl Pane {
 }
 
 fn editor_icon<'a>(id: &str, cs: Colors) -> Element<'a, Message> {
-    macro_rules! icon {
+    macro_rules! color_icon {
         ($name:literal) => {{
-            static HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| {
-                svg::Handle::from_memory(
+            static HANDLE: LazyLock<image::Handle> = LazyLock::new(|| {
+                brand::svg_rgba(
                     include_bytes!(concat!(
                         env!("CARGO_MANIFEST_DIR"),
                         "/../../assets/editors/",
                         $name,
                         ".svg"
-                    ))
-                    .as_slice(),
+                    )),
+                    32,
                 )
             });
             HANDLE.clone()
         }};
     }
-    let (handle, monochrome): (svg::Handle, bool) = match id {
-        "vscode" => (icon!("vscode"), false),
-        "vscode-insiders" => (icon!("vscode-insiders"), false),
-        "cursor" => (icon!("cursor"), true),
-        "vscodium" => (icon!("vscodium"), false),
-        "zed" => (icon!("zed"), true),
-        "antigravity" => (icon!("antigravity"), false),
-        "trae" => (icon!("trae"), true),
-        "kiro" => (icon!("kiro"), false),
-        "idea" => (icon!("idea"), false),
-        "aqua" => (icon!("aqua"), false),
-        "clion" => (icon!("clion"), false),
-        "datagrip" => (icon!("datagrip"), false),
-        "dataspell" => (icon!("dataspell"), false),
-        "goland" => (icon!("goland"), false),
-        "phpstorm" => (icon!("phpstorm"), false),
-        "pycharm" => (icon!("pycharm"), false),
-        "rider" => (icon!("rider"), false),
-        "rubymine" => (icon!("rubymine"), false),
-        "rustrover" => (icon!("rustrover"), false),
-        "webstorm" => (icon!("webstorm"), false),
+    macro_rules! tinted_icon {
+        ($name:literal) => {{
+            static MASK: LazyLock<brand::SvgMask> = LazyLock::new(|| {
+                brand::SvgMask::from_svg(
+                    include_bytes!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../assets/editors/",
+                        $name,
+                        ".svg"
+                    )),
+                    32,
+                )
+            });
+            MASK.tinted(concat!("editor/", $name), cs.text)
+        }};
+    }
+    let handle = match id {
+        "vscode" => color_icon!("vscode"),
+        "vscode-insiders" => color_icon!("vscode-insiders"),
+        "cursor" => tinted_icon!("cursor"),
+        "vscodium" => color_icon!("vscodium"),
+        "zed" => tinted_icon!("zed"),
+        "antigravity" => color_icon!("antigravity"),
+        "trae" => tinted_icon!("trae"),
+        "kiro" => color_icon!("kiro"),
+        "idea" => color_icon!("idea"),
+        "aqua" => color_icon!("aqua"),
+        "clion" => color_icon!("clion"),
+        "datagrip" => color_icon!("datagrip"),
+        "dataspell" => color_icon!("dataspell"),
+        "goland" => color_icon!("goland"),
+        "phpstorm" => color_icon!("phpstorm"),
+        "pycharm" => color_icon!("pycharm"),
+        "rider" => color_icon!("rider"),
+        "rubymine" => color_icon!("rubymine"),
+        "rustrover" => color_icon!("rustrover"),
+        "webstorm" => color_icon!("webstorm"),
         _ => return lucide::CODE.sized(15).color(cs.muted).into(),
     };
-    let rgb = iced::Color { a: 1.0, ..cs.text };
-    svg(handle)
+    image::Image::new(handle)
         .width(15)
         .height(15)
-        .opacity(cs.opacity)
-        .style(move |_, _| svg::Style {
-            color: monochrome.then_some(rgb),
-        })
+        .opacity(cs.opacity.clamp(0.0, 1.0))
         .into()
 }

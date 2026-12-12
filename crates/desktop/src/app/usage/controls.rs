@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, sync::LazyLock};
 use iced::{
     Center, Color, Element, Fill,
     font::Weight,
-    widget::{Space, Text, container, row, svg, text},
+    widget::{Space, Text, container, image, row, text},
 };
 use shadcn_iced::{
     button::Size,
@@ -216,34 +216,41 @@ pub(super) fn provider_mark<M: 'static>(
     cs: Colors,
 ) -> Element<'static, M> {
     use Provider::*;
-    macro_rules! mark {
+    macro_rules! color_mark {
         ($name:literal) => {{
-            static HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| {
-                svg::Handle::from_memory(
-                    include_bytes!(concat!("../../../../../assets/providers/", $name, ".svg"))
-                        .as_slice(),
+            static HANDLE: LazyLock<image::Handle> = LazyLock::new(|| {
+                crate::app::brand::svg_rgba(
+                    include_bytes!(concat!("../../../../../assets/providers/", $name, ".svg")),
+                    36,
                 )
             });
             HANDLE.clone()
         }};
     }
-    let mark = match provider {
-        Codex => mark!("codex"),
-        Claude => mark!("claude"),
-        Grok => mark!("grok"),
-        Cursor => mark!("cursor"),
-        OpenCode => mark!("opencode"),
-        Pi => mark!("pi"),
-        Muse => mark!("muse"),
+    macro_rules! tinted_mark {
+        ($name:literal) => {{
+            static MASK: LazyLock<crate::app::brand::SvgMask> = LazyLock::new(|| {
+                crate::app::brand::SvgMask::from_svg(
+                    include_bytes!(concat!("../../../../../assets/providers/", $name, ".svg")),
+                    36,
+                )
+            });
+            MASK.tinted(concat!("usage/", $name), cs.text)
+        }};
+    }
+    let handle = match provider {
+        Codex => tinted_mark!("codex"),
+        Claude => color_mark!("claude"),
+        Grok => tinted_mark!("grok"),
+        Cursor => tinted_mark!("cursor"),
+        OpenCode => tinted_mark!("opencode"),
+        Pi => tinted_mark!("pi"),
+        Muse => color_mark!("muse"),
         Antigravity => return crate::app::brand::antigravity_icon(size, cs.opacity),
     };
-    let mut icon = svg::Svg::new(mark)
+    image::Image::new(handle)
         .width(size)
         .height(size)
-        .opacity(cs.opacity);
-    if !matches!(provider, Claude | Muse) {
-        let rgb = Color { a: 1.0, ..cs.text };
-        icon = icon.style(move |_, _| svg::Style { color: Some(rgb) });
-    }
-    icon.into()
+        .opacity(cs.opacity.clamp(0.0, 1.0))
+        .into()
 }

@@ -189,6 +189,7 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
     iced::daemon(boot, Desktop::update, Desktop::view)
         .settings(iced::Settings {
             default_text_size: iced::Pixels(style::TEXT_SIZE as f32),
+            antialiasing: false,
             ..Default::default()
         })
         .title(Desktop::title)
@@ -316,9 +317,7 @@ impl Desktop {
         }
         let was_animating = self.is_animating();
         #[cfg(windows)]
-        let refresh = self.accessibility.active
-            && !matches!(&message, Message::Accessibility(_))
-            && !self.closing;
+        let refresh = !matches!(&message, Message::Accessibility(_)) && !self.closing;
         let mode = self.settings.preferences.notification_mode;
         let task = self.dispatch(message);
         self.sync_themes();
@@ -332,7 +331,7 @@ impl Desktop {
             self.notifications.clear();
         }
         #[cfg(windows)]
-        if refresh && !self.closing {
+        if refresh && !self.closing && self.accessibility.should_poll() {
             return Task::batch([
                 task,
                 Task::done(Message::Accessibility(accessibility::Event::Poll)),

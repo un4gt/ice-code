@@ -2,11 +2,17 @@ use std::sync::LazyLock;
 
 use ice_ui::tooltip::tooltip;
 use iced::{
-    Center, Color, Element, Fill, Length, Theme, color, mouse,
-    widget::{
-        Space, button, column, container, mouse_area, row,
-        svg::{Handle, Style as SvgStyle, Svg},
+    Border, Center, Color, Element, Fill, Length, Point, Rectangle, Renderer, Size as LayoutSize,
+    Theme,
+    advanced::{
+        Layout, Renderer as _, Widget,
+        image::{Image as RawImage, Renderer as _},
+        layout::{Limits, Node},
+        renderer::{self, Quad},
+        widget::Tree,
     },
+    border, color, mouse,
+    widget::{Space, button, column, container, mouse_area, row},
     window::Direction,
 };
 use shadcn_iced::{
@@ -17,6 +23,7 @@ use shadcn_iced::{
 };
 
 use super::{
+    brand::SvgMask,
     i18n,
     style::{self, ButtonStyle, Colors},
 };
@@ -118,44 +125,120 @@ enum WindowGlyph {
     Close,
 }
 
-impl WindowGlyph {
-    fn handle(self) -> Handle {
-        match self {
-            Self::Minimize => {
-                static ICON: LazyLock<Handle> = LazyLock::new(|| {
-                    Handle::from_memory(
-                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 42"><rect x="18" y="20.5" width="10" height="1" rx="0.4" fill="#000"/></svg>"##
-                            .as_slice(),
-                    )
-                });
-                ICON.clone()
+struct WindowGlyphWidget {
+    glyph: WindowGlyph,
+    idle_fg: Color,
+}
+
+impl Widget<Message, Theme, Renderer> for WindowGlyphWidget {
+    fn size(&self) -> LayoutSize<Length> {
+        LayoutSize::new(Fill, Fill)
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &Renderer, limits: &Limits) -> Node {
+        Node::new(limits.resolve(Fill, Fill, LayoutSize::ZERO))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let cx = (bounds.x + bounds.width * 0.5).floor();
+        let cy = (bounds.y + bounds.height * 0.5).floor();
+        let fg = style.text_color;
+        match self.glyph {
+            WindowGlyph::Minimize => {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(cx - 5.0, cy),
+                            LayoutSize::new(10.0, 1.0),
+                        ),
+                        border: border::rounded(0.4),
+                        ..Quad::default()
+                    },
+                    fg,
+                );
             }
-            Self::Maximize => {
-                static ICON: LazyLock<Handle> = LazyLock::new(|| {
-                    Handle::from_memory(
-                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 42"><path fill-rule="evenodd" d="M18 16h10v10H18V16zm1 1v8h8v-8h-8z" fill="#000"/></svg>"##
-                            .as_slice(),
-                    )
-                });
-                ICON.clone()
+            WindowGlyph::Maximize => {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(cx - 5.0, cy - 5.0),
+                            LayoutSize::new(10.0, 10.0),
+                        ),
+                        border: Border {
+                            color: fg,
+                            width: 1.0,
+                            radius: 0.0.into(),
+                        },
+                        ..Quad::default()
+                    },
+                    Color::TRANSPARENT,
+                );
             }
-            Self::Restore => {
-                static ICON: LazyLock<Handle> = LazyLock::new(|| {
-                    Handle::from_memory(
-                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 42"><path fill-rule="evenodd" d="M20 16h8v8h-1v-7h-7v-1zM18 18h8v8h-8v-8zm1 1v6h6v-6h-6z" fill="#000"/></svg>"##
-                            .as_slice(),
-                    )
-                });
-                ICON.clone()
+            WindowGlyph::Restore => {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(cx - 5.0, cy - 3.0),
+                            LayoutSize::new(8.0, 8.0),
+                        ),
+                        border: Border {
+                            color: fg,
+                            width: 1.0,
+                            radius: 0.0.into(),
+                        },
+                        ..Quad::default()
+                    },
+                    Color::TRANSPARENT,
+                );
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(cx - 3.0, cy - 5.0),
+                            LayoutSize::new(8.0, 1.0),
+                        ),
+                        ..Quad::default()
+                    },
+                    fg,
+                );
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new(cx + 4.0, cy - 4.0),
+                            LayoutSize::new(1.0, 7.0),
+                        ),
+                        ..Quad::default()
+                    },
+                    fg,
+                );
             }
-            Self::Close => {
-                static ICON: LazyLock<Handle> = LazyLock::new(|| {
-                    Handle::from_memory(
-                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 42"><path d="M18.7 16 23 20.3 27.3 16l.7.7-4.3 4.3 4.3 4.3-.7.7-4.3-4.3-4.3 4.3-.7-.7 4.3-4.3-4.3-4.3z" fill="#000"/></svg>"##
-                            .as_slice(),
+            WindowGlyph::Close => {
+                static CLOSE_MASK: LazyLock<SvgMask> = LazyLock::new(|| {
+                    SvgMask::from_svg(
+                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 16 10 10"><path d="M18.7 16 23 20.3 27.3 16l.7.7-4.3 4.3 4.3 4.3-.7.7-4.3-4.3-4.3 4.3-.7-.7 4.3-4.3-4.3-4.3z" fill="#000"/></svg>"##,
+                        24,
                     )
                 });
-                ICON.clone()
+                let close_fg = if cursor.is_over(bounds) {
+                    Color::WHITE
+                } else {
+                    self.idle_fg
+                };
+                let handle = CLOSE_MASK.tinted("titlebar/close", close_fg);
+                renderer.draw_image(
+                    RawImage::new(handle).opacity(close_fg.a.clamp(0.0, 1.0)),
+                    Rectangle::new(Point::new(cx - 5.0, cy - 5.0), LayoutSize::new(10.0, 10.0)),
+                    *viewport,
+                );
             }
         }
     }
@@ -179,20 +262,7 @@ fn window_button(
         cs.text.scale_alpha(0.12)
     };
     let idle_fg = style::mix_color(cs.text, cs.muted, 0.35);
-    let icon = Svg::new(glyph.handle())
-        .width(Fill)
-        .height(Fill)
-        .style(move |_: &Theme, status| {
-            let hovered = matches!(status, iced::widget::svg::Status::Hovered);
-            let fg = if hovered && matches!(message, Message::Close) {
-                Color::WHITE
-            } else if hovered {
-                cs.text
-            } else {
-                idle_fg
-            };
-            SvgStyle { color: Some(fg) }
-        });
+    let icon: Element<'static, Message> = Element::new(WindowGlyphWidget { glyph, idle_fg });
     let control = Pressable::new(icon)
         .width(WINDOW_BUTTON_WIDTH)
         .height(Fill)

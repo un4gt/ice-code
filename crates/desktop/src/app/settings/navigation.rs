@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use ice_ui::input::input;
 use iced::{
     Border, Color, Element, Fill, Length, Task, border,
-    widget::{Id, column, container, operation, row, scrollable::AbsoluteOffset, svg},
+    widget::{Id, Image, column, container, operation, row, scrollable::AbsoluteOffset},
 };
 use shadcn_iced::{button::Size as ButtonSize, icon::lucide, kbd::kbd};
 
@@ -11,6 +11,7 @@ use super::{
     Message, Page, rem, scaled, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text,
 };
 use crate::app::{
+    brand::SvgMask,
     i18n::{self, Locale},
     scrolling,
     style::{self, ButtonStyle, Colors, Radius},
@@ -545,17 +546,16 @@ fn icon(page: Page, color: Color) -> Element<'static, Message> {
         Page::About | Page::Licenses => lucide::INFO,
         Page::Archive => lucide::ARCHIVE,
         Page::Snapshots => {
-            static SNAPSHOT_ICON: LazyLock<svg::Handle> = LazyLock::new(|| {
-                svg::Handle::from_memory(
-                    include_bytes!("../../../../../assets/settings/snapshot.svg").as_slice(),
+            static SNAPSHOT_ICON: LazyLock<SvgMask> = LazyLock::new(|| {
+                SvgMask::from_svg(
+                    include_bytes!("../../../../../assets/settings/snapshot.svg"),
+                    32,
                 )
             });
-            let rgb = Color { a: 1.0, ..color };
-            return svg(SNAPSHOT_ICON.clone())
+            return Image::new(SNAPSHOT_ICON.tinted("settings/snapshot", color))
                 .width(rem(1.0))
                 .height(rem(1.0))
-                .opacity(color.a)
-                .style(move |_, _| svg::Style { color: Some(rgb) })
+                .opacity(color.a.clamp(0.0, 1.0))
                 .into();
         }
     };

@@ -22,10 +22,12 @@ use std::{
     cell::RefCell,
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
+    time::{Duration, Instant},
 };
 
 pub(super) type Sender = tokio::sync::mpsc::UnboundedSender<Event>;
 const ROOT: NodeId = NodeId(0);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 thread_local! {static ADAPTER:RefCell<Option<SubclassingAdapter>>=const {RefCell::new(None)};}
 
 struct Handler(Sender);
@@ -55,6 +57,7 @@ pub(super) fn install(hwnd: HWND, sender: Sender) {
 pub(super) enum Event {
     Activate,
     Poll,
+    ScheduledPoll,
     Action(ActionRequest),
     Captured(Scene),
 }
@@ -174,6 +177,8 @@ pub(super) struct Bridge {
     pub(super) active: bool,
     dirty: bool,
     busy: bool,
+    scheduled: bool,
+    last_poll: Option<Instant>,
     last: Scene,
 }
 impl Bridge {
@@ -190,11 +195,40 @@ impl Bridge {
                 active: false,
                 dirty: false,
                 busy: false,
+                scheduled: false,
+                last_poll: None,
                 last: Scene::default(),
             },
             Task::stream(stream),
         )
     }
+
+    pub(super) fn should_poll(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.busy || self.scheduled {
+            self.dirty = true;
+            return false;
+        }
+        true
+    }
+
+    fn schedule_poll(&mut self) -> Task<Output> {
+        self.dirty = true;
+        if self.scheduled {
+            return Task::none();
+        }
+        self.scheduled = true;
+        let delay = self
+            .last_poll
+            .and_then(|last| POLL_INTERVAL.checked_sub(last.elapsed()))
+            .unwrap_or(Duration::ZERO);
+        Task::perform(tokio::time::sleep(delay), |_| {
+            Output::Bridge(Event::ScheduledPoll)
+        })
+    }
+
     pub(super) fn subscription(&self) -> Subscription<Event> {
         if self.active {
             iced::event::listen_with(|event, _, _| {
@@ -223,12 +257,32 @@ impl Bridge {
     ) -> Task<Output> {
         let mut focus = None;
         match event {
-            Event::Activate => self.active = true,
+            Event::Activate => {
+                self.active = true;
+                self.dirty = false;
+            }
+            Event::Poll if !self.active => return Task::none(),
             Event::Poll if self.busy => {
                 self.dirty = true;
                 return Task::none();
             }
-            Event::Poll => {}
+            Event::Poll
+                if self
+                    .last_poll
+                    .is_some_and(|last| last.elapsed() < POLL_INTERVAL) =>
+            {
+                return self.schedule_poll();
+            }
+            Event::Poll => {
+                self.dirty = false;
+            }
+            Event::ScheduledPoll => {
+                self.scheduled = false;
+                if !self.active || !self.dirty || self.busy {
+                    return Task::none();
+                }
+                self.dirty = false;
+            }
             Event::Captured(scene) => {
                 self.busy = false;
                 self.last = scene.clone();
@@ -252,8 +306,9 @@ impl Bridge {
                     }
                 })
                 .discard();
-                return if std::mem::take(&mut self.dirty) {
-                    publish.chain(Task::done(Output::Bridge(Event::Poll)))
+                return if self.dirty {
+                    let next = self.schedule_poll();
+                    publish.chain(next)
                 } else {
                     publish
                 };
@@ -268,7 +323,10 @@ impl Bridge {
                     return Task::none();
                 };
                 match request.action {
-                    Action::Focus => focus = Some(entry.id.clone()),
+                    Action::Focus => {
+                        self.dirty = false;
+                        focus = Some(entry.id.clone());
+                    }
                     Action::Click => {
                         return entry
                             .control
@@ -287,6 +345,7 @@ impl Bridge {
             }
         }
         self.busy = true;
+        self.last_poll = Some(Instant::now());
         operate(Inspect {
             controls: wb.accessible_controls(backend),
             scene: Scene::default(),

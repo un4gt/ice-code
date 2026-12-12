@@ -38,6 +38,12 @@ struct Options {
 
 fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        // SAFETY: Called at process startup on the main thread before any other threads exist.
+        unsafe { std::env::set_var("WGPU_BACKEND", "dx12") };
+    }
+
+    #[cfg(target_os = "windows")]
     velopack::VelopackApp::build()
         .on_before_uninstall_fast_callback(|_| {
             app::cleanup_cli_on_uninstall();
