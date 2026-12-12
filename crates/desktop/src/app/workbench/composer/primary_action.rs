@@ -112,7 +112,7 @@ impl Composer {
             return stop_button().into();
         }
         let enabled = has_content
-            && picker.is_some()
+            && picker.and_then(|p| draft.selection.request(p)).is_some()
             && permissions_ok
             && !draft.choosing
             && !draft.sending

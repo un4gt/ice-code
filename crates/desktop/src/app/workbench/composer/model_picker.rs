@@ -154,13 +154,29 @@ impl<'a> Context<'a> {
             })
     }
 
+    fn project_id(self) -> Option<&'a str> {
+        self.thread
+            .map(|thread| thread.project_id.as_str())
+            .or(self.defaults.project.map(|project| project.id.as_str()))
+    }
+
+    fn is_checking(self, id: &str) -> bool {
+        self.catalogs.get(id).is_some_and(|catalog| {
+            !catalog.available
+                && catalog.error.is_none()
+                && catalog.enabled_for(self.project_id())
+                && !(catalog.driver == ProviderDriver::Antigravity
+                    && catalog.runtime.auth == ice::provider::AuthStatus::Unauthenticated
+                    && catalog.instance_settings.as_ref().is_some_and(|settings| {
+                        settings.antigravity_auth
+                            == ice::provider::instance::AntigravityAuth::GoogleAccount
+                    }))
+        })
+    }
+
     fn permits(self, catalog: &ProviderCatalog) -> bool {
         catalog.available
-            && catalog.enabled_for(
-                self.thread
-                    .map(|thread| thread.project_id.as_str())
-                    .or(self.defaults.project.map(|project| project.id.as_str())),
-            )
+            && catalog.enabled_for(self.project_id())
             && catalog
                 .models
                 .iter()
@@ -210,21 +226,41 @@ impl Selection {
             .model
             .as_ref()
             .or_else(|| context.thread.map(|thread| &thread.model));
-        if let Some(model) = selection.and_then(|selection| context.find_model(selection)) {
-            return Some(model);
+        if let Some(selection) = selection {
+            if let Some(model) = context.find_model(selection) {
+                return Some(model);
+            }
+            if context.is_checking(&selection.instance_id) {
+                return None;
+            }
         }
-        if context.thread.is_none()
-            && let Some(model) = context
-                .defaults
-                .models()
-                .find_map(|selection| context.find_model(selection))
-        {
-            return Some(model);
+        if context.thread.is_none() {
+            for default in context.defaults.models() {
+                if let Some(model) = context.find_model(default) {
+                    return Some(model);
+                }
+                if context.is_checking(&default.instance_id) {
+                    return None;
+                }
+            }
         }
         let catalog = selection
             .and_then(|selection| context.provider(&selection.instance_id))
-            .or_else(|| context.provider("codex"))
-            .or_else(|| context.providers().next())?;
+            .or_else(|| context.provider("codex"));
+        if catalog.is_none() && context.is_checking("codex") {
+            return None;
+        }
+        let catalog = catalog.or_else(|| {
+            context
+                .providers()
+                .find(|catalog| {
+                    catalog
+                        .driver
+                        .permissions()
+                        .contains(&catalog.driver.default_permission())
+                })
+                .or_else(|| context.providers().next())
+        })?;
         let entry = catalog
             .models
             .iter()
@@ -750,6 +786,94 @@ mod tests {
             Some(context),
         );
         assert!(selection.permission_error(context).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_probe_waits_for_checking_provider_instead_of_falling_back_to_pi()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalogs: ProviderCatalogs = serde_json::from_value(json!({
+            "codex": {
+                "instance_id": "codex", "display_name": "Codex", "driver": "codex",
+                "enabled": true, "available": false, "installed": false, "checked_at": "",
+                "models": []
+            },
+            "pi": {
+                "instance_id": "pi", "display_name": "Pi", "driver": "pi",
+                "enabled": true, "available": true, "installed": true, "checked_at": "",
+                "models": [{"slug": "pi-default", "name": "Pi default", "is_default": true, "reasoning_efforts": [], "supports_fast": false}]
+            }
+        }))?;
+        let mut workspace = Workspace::default();
+        workspace.add_project(
+            "p".into(),
+            std::path::PathBuf::new(),
+            "Project".into(),
+            None,
+        )?;
+        workspace.open_thread(
+            "t".into(),
+            "p".into(),
+            "Codex thread".into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "gpt-6.3-astra".into(),
+            },
+        )?;
+        let thread = workspace.threads.get("t").ok_or("missing thread")?;
+        let selection = Selection::default();
+
+        // While Codex is still probing on startup, do not flash Pi default or its permission error.
+        let thread_ctx = Context::available(
+            Some(&catalogs),
+            Some(thread),
+            &[],
+            Defaults::new(&workspace, Some("p")),
+        )
+        .ok_or("thread context")?;
+        assert!(selection.request(thread_ctx).is_none());
+        assert!(selection.permission_error(thread_ctx).is_none());
+
+        // Same for a new draft waiting on default Codex probe.
+        let draft_ctx = Context::available(
+            Some(&catalogs),
+            None,
+            &[],
+            Defaults::new(&workspace, Some("p")),
+        )
+        .ok_or("draft context")?;
+        assert!(selection.request(draft_ctx).is_none());
+        assert!(selection.permission_error(draft_ctx).is_none());
+
+        // Once Codex probe finishes with an error and Claude is available, prefer Claude over Pi.
+        let failed_codex: ProviderCatalogs = serde_json::from_value(json!({
+            "codex": {
+                "instance_id": "codex", "display_name": "Codex", "driver": "codex",
+                "enabled": true, "available": false, "installed": false, "checked_at": "",
+                "error": "Codex not found",
+                "models": []
+            },
+            "claude": {
+                "instance_id": "claude", "display_name": "Claude", "driver": "claude",
+                "enabled": true, "available": true, "installed": true, "checked_at": "",
+                "models": [{"slug": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6", "is_default": true, "reasoning_efforts": [], "supports_fast": false}]
+            },
+            "pi": {
+                "instance_id": "pi", "display_name": "Pi", "driver": "pi",
+                "enabled": true, "available": true, "installed": true, "checked_at": "",
+                "models": [{"slug": "pi-default", "name": "Pi default", "is_default": true, "reasoning_efforts": [], "supports_fast": false}]
+            }
+        }))?;
+        let fallback_ctx = Context::available(
+            Some(&failed_codex),
+            Some(thread),
+            &[],
+            Defaults::new(&workspace, Some("p")),
+        )
+        .ok_or("fallback context")?;
+        let (model, _) = selection.request(fallback_ctx).ok_or("fallback model")?;
+        assert_eq!(model.instance_id, "claude");
+        assert!(selection.permission_error(fallback_ctx).is_none());
         Ok(())
     }
 }
