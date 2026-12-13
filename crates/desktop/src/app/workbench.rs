@@ -1880,6 +1880,7 @@ impl Workbench {
                 &settings.keybindings,
             ),
             viewport,
+            settings.window_scale_factor,
             cs,
         );
         let base = picker::Picker::overlay(self.picker.as_ref(), base, viewport, cs);

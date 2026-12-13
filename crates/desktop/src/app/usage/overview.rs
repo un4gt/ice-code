@@ -14,7 +14,7 @@ use shadcn_iced::{
 };
 
 use super::{
-    ButtonStyle, Colors, Message, Metric, Period,
+    ButtonStyle, Colors, Message, Metric, Period, Preferences,
     controls::{divider, dot, provider_mark, segmented, text_medium},
     data::{MetricValue, Model, Provider, Report, Totals, mix, provider_color},
     i18n, style,
@@ -23,12 +23,14 @@ use super::{
 pub(super) fn view(
     report: &Report,
     by_time: bool,
-    metric: Metric,
-    period: Period,
+    preferences: &Preferences,
     wide: bool,
+    scale_factor: f32,
     cs: Colors,
 ) -> Element<'static, Message> {
     let ut = i18n::usage();
+    let metric = preferences.metric;
+    let period = preferences.period;
     let totals = report.total;
     let providers = report.active_providers().collect::<Vec<_>>();
     let mut ranked = providers.clone();
@@ -55,7 +57,7 @@ pub(super) fn view(
     };
     let plot = column![
         text_medium(title, 14),
-        provider_chart(report, &providers, metric, period, cs)
+        provider_chart(report, &providers, metric, period, scale_factor, cs)
     ]
     .spacing(12)
     .width(Fill);
@@ -188,6 +190,7 @@ fn provider_chart(
     providers: &[Provider],
     metric: Metric,
     period: Period,
+    scale_factor: f32,
     cs: Colors,
 ) -> Element<'static, Message> {
     let locale = i18n::current();
@@ -264,7 +267,7 @@ fn provider_chart(
     ]
     .padding(Padding::default().left(64.0));
     column![
-        plot,
+        ice_ui::chart::antialiased(plot, scale_factor),
         container(axis).style(move |_| container::Style::default().color(cs.muted))
     ]
     .spacing(4)
@@ -556,8 +559,8 @@ pub(super) fn model_details(
     amount: Totals,
     total: Totals,
     single: &Report,
-    metric: Metric,
-    period: Period,
+    preferences: &Preferences,
+    scale_factor: f32,
     cs: Colors,
 ) -> Element<'static, Message> {
     let locale = i18n::current();
@@ -612,8 +615,13 @@ pub(super) fn model_details(
     let plot = provider_chart(
         single,
         &[model.provider],
-        if unknown { Metric::Tokens } else { metric },
-        period,
+        if unknown {
+            Metric::Tokens
+        } else {
+            preferences.metric
+        },
+        preferences.period,
+        scale_factor,
         cs,
     );
     let bars = row![

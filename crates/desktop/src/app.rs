@@ -189,6 +189,7 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
     iced::daemon(boot, Desktop::update, Desktop::view)
         .settings(iced::Settings {
             default_text_size: iced::Pixels(style::TEXT_SIZE as f32),
+            // Charts antialias locally to avoid iced_wgpu's full-window MSAA resolve.
             antialiasing: false,
             ..Default::default()
         })
@@ -902,6 +903,10 @@ impl Desktop {
             },
         ) {
             windows::Action::Task(task) => task.map(Message::Window),
+            windows::Action::ScaleFactor(scale) => {
+                self.settings.window_scale_factor = scale;
+                Task::none()
+            }
             windows::Action::Shortcut(shortcut)
                 if self.settings.remote_selected()
                     && !self.settings.is_open()

@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-iced = { workspace = true, features = ["advanced"] }
+iced = { workspace = true, features = ["advanced", "image-without-codecs", "tiny-skia", "wgpu"] }
+iced_tiny_skia = { version = "0.14", default-features = false }
 shadcn-iced = { workspace = true, features = ["geist", "lucide"] }
 unicode-segmentation = "1"
 

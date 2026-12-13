@@ -5,6 +5,7 @@ use shadcn_iced::{menu::menu_tokens, theme::alpha, tokens};
 
 pub mod breadcrumb;
 pub mod button;
+pub mod chart;
 pub mod ellipsized;
 pub mod input;
 pub mod menu;

@@ -71,6 +71,7 @@ pub(super) enum Message {
     CloseRequested(window::Id),
     Closed(window::Id),
     Resized(window::Id, Size),
+    Rescaled(window::Id, f32),
     Moved(window::Id, Point),
     BoundsChecked {
         size: Option<Size>,
@@ -135,6 +136,7 @@ pub(super) enum Action {
     Task(Task<Message>),
     Shortcut(Shortcut),
     Modifiers(Modifiers),
+    ScaleFactor(f32),
     Quit,
 }
 
@@ -200,7 +202,8 @@ impl Windows {
             });
             #[cfg(windows)]
             let show = native::install(id, sender.clone()).chain(show);
-            show
+            let scale = window::scale_factor(id).map(move |scale| Message::Rescaled(id, scale));
+            Task::batch([scale, show])
         });
         (
             Self {
@@ -281,6 +284,8 @@ impl Windows {
             Message::Focus(..) => Action::Task(Task::none()),
             Message::CloseRequested(id) | Message::Closed(id) if id == self.main => Action::Quit,
             Message::CloseRequested(_) | Message::Closed(_) => Action::Task(Task::none()),
+            Message::Rescaled(id, scale) if id == self.main => Action::ScaleFactor(scale),
+            Message::Rescaled(..) => Action::Task(Task::none()),
             Message::Resized(id, size) => {
                 if id == self.main {
                     self.main_size = size;
@@ -387,6 +392,9 @@ fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Mess
         }
         Event::Window(window::Event::Moved(point)) => {
             return Some(Message::Moved(id, *point));
+        }
+        Event::Window(window::Event::Rescaled(scale)) => {
+            return Some(Message::Rescaled(id, *scale));
         }
         Event::Window(window::Event::Unfocused) => {
             return Some(Message::Focus(id, false));
