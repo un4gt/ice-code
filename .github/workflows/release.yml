@@ -71,29 +71,15 @@ jobs:
           ref: main
           path: web-source
           persist-credentials: false
-      - name: Resolve web toolchain versions
-        id: web_toolchain
-        run: |
-          python - <<'PY'
-          import json, os, pathlib
-          pkg = json.loads(pathlib.Path("web-source/package.json").read_text(encoding="utf8"))
-          node = pkg["engines"]["node"].strip()
-          pm = pkg["packageManager"].strip()
-          if not pm.startswith("pnpm@"):
-              raise ValueError(f"Unsupported packageManager in ice-code-web: {pm}")
-          pnpm = pm.removeprefix("pnpm@").split("+", 1)[0]
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
-              print(f"node={node}", file=out)
-              print(f"pnpm={pnpm}", file=out)
-          PY
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ steps.web_toolchain.outputs.pnpm }}
+      # pnpm's preinstall script needs node on PATH in the Ubuntu container.
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ steps.web_toolchain.outputs.node }}
-          cache: pnpm
-          cache-dependency-path: web-source/pnpm-lock.yaml
+          node-version-file: web-source/package.json
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web-source/package.json
+          cache: true
+          cache_dependency_path: web-source/pnpm-lock.yaml
       - name: Sync brand icons and build web bundle
         run: |
           set -euo pipefail
