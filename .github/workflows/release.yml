@@ -41,11 +41,29 @@ jobs:
     needs: prepare
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-24.04
+    # Link and smoke-test against Jammy's glibc, independent of the hosted runner.
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     env:
+      DEBIAN_FRONTEND: noninteractive
       TARGET: x86_64-unknown-linux-gnu
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
+      - name: Bootstrap Ubuntu 22.04 build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl file git libicu70 python-is-python3 \
+            python3-tomli squashfs-tools sudo unzip xz-utils zstd
+          curl -fsSL --retry 3 -o /tmp/rustup-init \
+            https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+          echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init' | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
@@ -53,9 +71,6 @@ jobs:
           ref: main
           path: web-source
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Resolve web toolchain versions
         id: web_toolchain
         run: |
@@ -96,6 +111,9 @@ jobs:
           VITE_RELEASE_CHANNEL: nightly
           T3CODE_WEB_SOURCEMAP: 'false'
       - uses: ./.github/actions/rust
+        with:
+          # headless_chrome formats its generated protocol bindings at build time.
+          components: rustfmt
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -111,6 +129,8 @@ jobs:
             --no-web \
             --web-dist web-source/apps/web/dist \
             --standalone-server "upload/ice-server-$TARGET.tar.gz"
+          python scripts/ci/check_glibc.py desktop-stage/{ice-desktop,ice,libice_grammars.so,ice-server} \
+            "target/$TARGET/desktop-release/ice-server"
           python scripts/ci/smoke.py "upload/ice-server-$TARGET.tar.gz" "$VERSION"
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}

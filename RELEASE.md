@@ -1,6 +1,8 @@
 # Ice Code 发布
 
-GitHub Actions 为 Windows x64（MSVC）和 Linux x86-64（Ubuntu 24.04 构建，glibc）发布 Desktop（内置同版本 `ice` CLI）以及 Linux 独立 `ice-server`。CI 与发版职责分离，所有发布产物统一使用 `[profile.desktop-release]`（`opt-level = "z"`、`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`）编译，并配合 `sccache`（Windows 使用 Rust 自带 `rust-lld.exe` 与静态 CRT）：
+GitHub Actions 为 Windows x64（MSVC）和 Linux x86-64（glibc 2.35 及以上）发布 Desktop（内置同版本 `ice` CLI）以及 Linux 独立 `ice-server`。CI 与发版职责分离，所有发布产物统一使用 `[profile.desktop-release]`（`opt-level = "z"`、`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`）编译，并配合 `sccache`（Windows 使用 Rust 自带 `rust-lld.exe` 与静态 CRT）。
+
+Linux 发布任务在 Ubuntu 24.04 运行器上启动 Ubuntu 22.04 容器，在容器内编译、打包并运行冒烟测试。`scripts/ci/check_glibc.py` 用 `readelf` 检查 Desktop、CLI、语法动态库、Windows 随附的 WSL 服务端和独立服务端。任何产物引用高于 `GLIBC_2.35` 的符号（包括弱引用）都会中止发布。在较新发行版上直接运行 Cargo 构建时，产物可能依赖本机较新的 glibc。
 
 - **Test（`.github/workflows/test.yml`）**：在 PR、`main` 分支推送或手动触发时运行双平台工作区测试。
 - **Lint（`.github/workflows/lint.yml`）**：在 PR、`main` 分支推送或手动触发时并行运行格式检查（`Format`）、依赖禁令（`Dependency bans`）与双平台 `Clippy`。

@@ -6,7 +6,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib  # Ubuntu 22.04 ships Python 3.10.
 
 BASE = Path(__file__).resolve().parents[2]
 BASE_VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
