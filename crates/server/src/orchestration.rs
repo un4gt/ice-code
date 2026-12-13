@@ -75,6 +75,19 @@ pub(super) use secrets::SecretStore;
 pub use side_chat::SideChatDraft;
 
 pub(super) const CODEX_INSTANCE: &str = "codex";
+const PRIMARY_PROBE_LIMIT: usize = 2;
+const PRIMARY_PROBE_CONCURRENCY: usize = 2;
+const BACKGROUND_PROBE_CONCURRENCY: usize = 2;
+const PROVIDER_PROBE_TIMEOUT: Duration = Duration::from_secs(50);
+
+struct ProbeJob {
+    id: String,
+    rev: Uuid,
+    config: ProviderInstanceConfig,
+    catalog: ProviderCatalog,
+    setup: Option<crate::provider::claude::setup::Status>,
+    cancelled: oneshot::Receiver<()>,
+}
 pub(super) const RUNTIME_MODE: &str = "auto-accept-edits";
 
 pub(super) struct Orchestration {
@@ -386,12 +399,14 @@ impl Orchestration {
     }
 
     pub(super) async fn refresh_catalog(&self) {
-        let mut last_probe = self.last_probe.lock().await;
-        if last_probe.is_some_and(|time| time.elapsed() < Duration::from_secs(30)) {
-            return;
+        {
+            let mut last_probe = self.last_probe.lock().await;
+            if last_probe.is_some_and(|time| time.elapsed() < Duration::from_secs(30)) {
+                return;
+            }
+            *last_probe = Some(Instant::now());
         }
         self.refresh_instances(None).await;
-        *last_probe = Some(Instant::now());
     }
 
     async fn refresh_instances(&self, only: Option<&str>) {
@@ -405,13 +420,16 @@ impl Orchestration {
                 return;
             }
         };
-        let overrides = match self.read(|workspace| {
-            workspace
-                .environment_preferences
-                .project_settings_overrides
-                .clone()
+        let (overrides, priority) = match self.read(|workspace| {
+            (
+                workspace
+                    .environment_preferences
+                    .project_settings_overrides
+                    .clone(),
+                probe_priority_order(workspace),
+            )
         }) {
-            Ok(overrides) => overrides,
+            Ok(snapshot) => snapshot,
             Err(error) => {
                 eprintln!("Could not read project provider settings: {error}");
                 return;
@@ -492,49 +510,84 @@ impl Orchestration {
             if enabled {
                 let (stop, cancelled) = tokio::sync::oneshot::channel();
                 cancellations.insert(id.clone(), stop);
-                jobs.push((id, rev, config, catalog, setup, cancelled));
+                jobs.push(ProbeJob {
+                    id,
+                    rev,
+                    config,
+                    catalog,
+                    setup,
+                    cancelled,
+                });
             }
         }
         drop(revisions);
+        let (primary, background) = partition_probe_jobs(jobs, &priority, |job| &job.id);
+        self.run_probe_batch(primary, PRIMARY_PROBE_CONCURRENCY)
+            .await;
+        self.run_probe_batch(background, BACKGROUND_PROBE_CONCURRENCY)
+            .await;
+    }
+
+    async fn run_probe_batch(&self, jobs: Vec<ProbeJob>, concurrency: usize) {
+        if jobs.is_empty() {
+            return;
+        }
         stream::iter(jobs)
-            .for_each_concurrent(
-                4,
-                |(id, rev, config, catalog, setup, cancelled)| async move {
-                    let mut probed = tokio::select! {
-                        biased;
-                        _ = cancelled => return,
-                        catalog = self.probe_provider(catalog, &config) => catalog,
-                    };
-                    if let Some(crate::provider::claude::setup::Status::Failed(reason)) = setup
-                        && !probed.available
-                        && (probed.runtime.resolved_path.is_none()
-                            || probed.error.as_deref()
-                                == Some(crate::provider::claude::setup::REQUIRED))
-                    {
-                        probed.error = Some(format!(
-                            "{} {reason}",
-                            crate::provider::claude::setup::REQUIRED
-                        ));
-                    }
-                    let revisions = self.probe_revisions.lock().await;
-                    if revisions.get(&id) != Some(&rev) {
-                        return;
-                    }
-                    self.probe_cancellations.lock().await.remove(&id);
-                    self.catalog.send_modify(|entries| {
-                        if let Some(previous) = entries.get(&id)
-                            && previous.driver == probed.driver
-                            && previous.command == probed.command
-                            && (previous.runtime.resolved_path == probed.runtime.resolved_path
-                                || probed.runtime.resolved_path.is_none())
-                        {
-                            registry::retain_models(&mut probed, previous);
+            .for_each_concurrent(concurrency, |job| async move {
+                let ProbeJob {
+                    id,
+                    rev,
+                    config,
+                    catalog,
+                    setup,
+                    cancelled,
+                } = job;
+                let fallback = catalog.clone();
+                let mut probed = tokio::select! {
+                    biased;
+                    _ = cancelled => return,
+                    outcome = timeout(PROVIDER_PROBE_TIMEOUT, self.probe_provider(catalog, &config)) => {
+                        match outcome {
+                            Ok(catalog) => catalog,
+                            Err(_) => failed_catalog(
+                                fallback,
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "Provider probe timed out",
+                                ),
+                            ),
                         }
-                        registry::include_custom_models(&mut probed);
-                        entries.insert(id, probed);
-                    });
-                },
-            )
+                    }
+                };
+                if let Some(crate::provider::claude::setup::Status::Failed(reason)) = setup
+                    && !probed.available
+                    && (probed.runtime.resolved_path.is_none()
+                        || probed.error.as_deref()
+                            == Some(crate::provider::claude::setup::REQUIRED))
+                {
+                    probed.error = Some(format!(
+                        "{} {reason}",
+                        crate::provider::claude::setup::REQUIRED
+                    ));
+                }
+                let revisions = self.probe_revisions.lock().await;
+                if revisions.get(&id) != Some(&rev) {
+                    return;
+                }
+                self.probe_cancellations.lock().await.remove(&id);
+                self.catalog.send_modify(|entries| {
+                    if let Some(previous) = entries.get(&id)
+                        && previous.driver == probed.driver
+                        && previous.command == probed.command
+                        && (previous.runtime.resolved_path == probed.runtime.resolved_path
+                            || probed.runtime.resolved_path.is_none())
+                    {
+                        registry::retain_models(&mut probed, previous);
+                    }
+                    registry::include_custom_models(&mut probed);
+                    entries.insert(id, probed);
+                });
+            })
             .await;
     }
 
@@ -1602,6 +1655,68 @@ fn failed_catalog(mut catalog: ProviderCatalog, error: io::Error) -> ProviderCat
     catalog
 }
 
+/// Rank provider instances by recent activity (LRU) and configured defaults so
+/// startup probing finishes the providers the user is most likely to use first.
+fn probe_priority_order(workspace: &Workspace) -> Vec<String> {
+    let mut ordered = Vec::new();
+    let mut push_unique = |id: &str| {
+        if !id.is_empty() && !ordered.iter().any(|existing| existing == id) {
+            ordered.push(id.to_owned());
+        }
+    };
+
+    let mut recent_threads: Vec<&Thread> = workspace
+        .threads
+        .values()
+        .map(Arc::as_ref)
+        .filter(|thread| {
+            thread.metadata.archived_at.is_none() && !thread.is_side_chat() && !thread.is_subagent()
+        })
+        .collect();
+    recent_threads.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for thread in recent_threads {
+        push_unique(&thread.model.instance_id);
+    }
+
+    if let Some(default) = &workspace.environment_preferences.default_thread_model {
+        push_unique(&default.selection.instance_id);
+    }
+    if let Some(fallback) = &workspace.environment_preferences.fallback_thread_model {
+        push_unique(&fallback.instance_id);
+    }
+    for project in workspace.projects.values() {
+        if let Some(default) = &project.default_model {
+            push_unique(&default.instance_id);
+        }
+    }
+    push_unique(CODEX_INSTANCE);
+    ordered
+}
+
+fn partition_probe_jobs<T>(
+    mut jobs: Vec<T>,
+    priority: &[String],
+    id_of: impl Fn(&T) -> &str,
+) -> (Vec<T>, Vec<T>) {
+    jobs.sort_by(|a, b| {
+        let rank = |item: &T| {
+            let id = id_of(item);
+            priority
+                .iter()
+                .position(|candidate| candidate == id)
+                .unwrap_or(usize::MAX)
+        };
+        rank(a).cmp(&rank(b)).then_with(|| id_of(a).cmp(id_of(b)))
+    });
+    let split = jobs.len().min(PRIMARY_PROBE_LIMIT);
+    let background = jobs.split_off(split);
+    (jobs, background)
+}
+
 enum TerminalRoots {
     Thread(Vec<PathBuf>),
     Draft(Vec<PathBuf>),
@@ -1637,5 +1752,89 @@ fn resolve_terminal_directory(
             io::ErrorKind::PermissionDenied,
             "Terminal directory must be inside its workspace",
         ))
+    }
+}
+
+#[cfg(test)]
+mod probe_order_tests {
+    use super::*;
+    use ice::environment::ThreadModel;
+
+    #[test]
+    fn probe_priority_orders_recent_active_providers_and_splits_two_stages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut workspace = Workspace::default();
+        workspace.add_project(
+            "p1".into(),
+            PathBuf::from("p1"),
+            "Project 1".into(),
+            Some(ModelSelection {
+                instance_id: "opencode".into(),
+                model: "m".into(),
+            }),
+        )?;
+        workspace.environment_preferences.default_thread_model = Some(ThreadModel {
+            selection: ModelSelection {
+                instance_id: "claude".into(),
+                model: "claude-sonnet".into(),
+            },
+            options: TurnOptions::default(),
+        });
+        workspace.open_thread(
+            "t-older".into(),
+            "p1".into(),
+            "Older".into(),
+            ModelSelection {
+                instance_id: "pi".into(),
+                model: "pi-default".into(),
+            },
+        )?;
+        workspace.thread_mut("t-older")?.updated_at = "2026-12-10T00:00:00Z".into();
+
+        workspace.open_thread(
+            "t-newest".into(),
+            "p1".into(),
+            "Newest".into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "gpt-6.3".into(),
+            },
+        )?;
+        workspace.thread_mut("t-newest")?.updated_at = "2026-12-12T00:00:00Z".into();
+
+        // Archived threads must not push their provider ahead of active recent threads.
+        workspace.open_thread(
+            "t-archived".into(),
+            "p1".into(),
+            "Archived".into(),
+            ModelSelection {
+                instance_id: "acp-slow".into(),
+                model: "m".into(),
+            },
+        )?;
+        let archived = workspace.thread_mut("t-archived")?;
+        archived.updated_at = "2026-12-13T00:00:00Z".into();
+        archived.metadata.archived_at = Some("2026-12-13T00:00:01Z".into());
+
+        let priority = probe_priority_order(&workspace);
+        assert_eq!(priority, vec!["codex", "pi", "claude", "opencode"]);
+
+        // Even when slow ACP providers sort earlier alphabetically, the two most recent
+        // active providers are probed in the first stage and the rest in the background stage.
+        let jobs = vec![
+            "acp-alpha".to_owned(),
+            "acp-slow".to_owned(),
+            "claude".to_owned(),
+            "codex".to_owned(),
+            "opencode".to_owned(),
+            "pi".to_owned(),
+        ];
+        let (primary, background) = partition_probe_jobs(jobs, &priority, String::as_str);
+        assert_eq!(primary, vec!["codex", "pi"]);
+        assert_eq!(
+            background,
+            vec!["claude", "opencode", "acp-alpha", "acp-slow"]
+        );
+        Ok(())
     }
 }
