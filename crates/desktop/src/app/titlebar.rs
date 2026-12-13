@@ -2,8 +2,7 @@ use std::sync::LazyLock;
 
 use ice_ui::tooltip::tooltip;
 use iced::{
-    Border, Center, Color, Element, Fill, Length, Point, Rectangle, Renderer, Size as LayoutSize,
-    Theme,
+    Center, Color, Element, Fill, Length, Point, Rectangle, Renderer, Size as LayoutSize, Theme,
     advanced::{
         Layout, Renderer as _, Widget,
         image::{Image as RawImage, Renderer as _},
@@ -11,7 +10,7 @@ use iced::{
         renderer::{self, Quad},
         widget::Tree,
     },
-    border, color, mouse,
+    color, mouse,
     widget::{Space, button, column, container, mouse_area, row},
     window::Direction,
 };
@@ -19,7 +18,6 @@ use shadcn_iced::{
     Icon,
     button::Size,
     primitive::{Pressable, Side},
-    separator::vertical_separator,
 };
 
 use super::{
@@ -55,13 +53,10 @@ pub(super) fn drag_region<'a, M: Clone + 'a>(
 }
 
 pub(super) fn brand<'a, M: 'a>(content: Element<'a, M>, width: f32, cs: Colors) -> Element<'a, M> {
-    let strip = container(content)
-        .width((width - 1.0).max(0.0))
-        .height(Fill)
-        .style(move |_| container::Style::default().background(cs.sidebar));
-    row![strip, vertical_separator()]
+    container(content)
         .width(width)
         .height(Fill)
+        .style(move |_| container::Style::default().background(cs.sidebar))
         .into()
 }
 
@@ -90,8 +85,8 @@ pub(super) fn panel_button<'a, M: Clone + 'a>(
 }
 
 pub(super) fn divider<'a, M: 'a>(cs: Colors) -> Element<'a, M> {
-    container(Space::new().width(1).height(16))
-        .style(move |_| container::Style::default().background(cs.line))
+    container(Space::new().width(1).height(14))
+        .style(move |_| container::Style::default().background(cs.border_subtle))
         .into()
 }
 
@@ -130,6 +125,16 @@ struct WindowGlyphWidget {
     idle_fg: Color,
 }
 
+fn fill_bar(renderer: &mut Renderer, x: f32, y: f32, width: f32, height: f32, color: Color) {
+    renderer.fill_quad(
+        Quad {
+            bounds: Rectangle::new(Point::new(x, y), LayoutSize::new(width, height)),
+            ..Quad::default()
+        },
+        color,
+    );
+}
+
 impl Widget<Message, Theme, Renderer> for WindowGlyphWidget {
     fn size(&self) -> LayoutSize<Length> {
         LayoutSize::new(Fill, Fill)
@@ -153,79 +158,38 @@ impl Widget<Message, Theme, Renderer> for WindowGlyphWidget {
         let cx = (bounds.x + bounds.width * 0.5).floor();
         let cy = (bounds.y + bounds.height * 0.5).floor();
         let fg = style.text_color;
+        // Draw all orthogonal strokes with solid 1px quads (never `Quad::border`)
+        // so Windows & Linux fractional DPI scales (125% / 150%) keep uniform stroke
+        // thickness across Minimize, Maximize, and both layers of Restore.
         match self.glyph {
             WindowGlyph::Minimize => {
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle::new(
-                            Point::new(cx - 5.0, cy),
-                            LayoutSize::new(10.0, 1.0),
-                        ),
-                        border: border::rounded(0.4),
-                        ..Quad::default()
-                    },
-                    fg,
-                );
+                fill_bar(renderer, cx - 5.0, cy, 10.0, 1.0, fg);
             }
             WindowGlyph::Maximize => {
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle::new(
-                            Point::new(cx - 5.0, cy - 5.0),
-                            LayoutSize::new(10.0, 10.0),
-                        ),
-                        border: Border {
-                            color: fg,
-                            width: 1.0,
-                            radius: 0.0.into(),
-                        },
-                        ..Quad::default()
-                    },
-                    Color::TRANSPARENT,
-                );
+                fill_bar(renderer, cx - 5.0, cy - 5.0, 10.0, 1.0, fg);
+                fill_bar(renderer, cx - 5.0, cy + 4.0, 10.0, 1.0, fg);
+                fill_bar(renderer, cx - 5.0, cy - 4.0, 1.0, 8.0, fg);
+                fill_bar(renderer, cx + 4.0, cy - 4.0, 1.0, 8.0, fg);
             }
             WindowGlyph::Restore => {
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle::new(
-                            Point::new(cx - 5.0, cy - 3.0),
-                            LayoutSize::new(8.0, 8.0),
-                        ),
-                        border: Border {
-                            color: fg,
-                            width: 1.0,
-                            radius: 0.0.into(),
-                        },
-                        ..Quad::default()
-                    },
-                    Color::TRANSPARENT,
-                );
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle::new(
-                            Point::new(cx - 3.0, cy - 5.0),
-                            LayoutSize::new(8.0, 1.0),
-                        ),
-                        ..Quad::default()
-                    },
-                    fg,
-                );
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle::new(
-                            Point::new(cx + 4.0, cy - 4.0),
-                            LayoutSize::new(1.0, 7.0),
-                        ),
-                        ..Quad::default()
-                    },
-                    fg,
-                );
+                // Front 8x8 frame (x: -5..+3, y: -3..+5)
+                fill_bar(renderer, cx - 5.0, cy - 3.0, 8.0, 1.0, fg);
+                fill_bar(renderer, cx - 5.0, cy + 4.0, 8.0, 1.0, fg);
+                fill_bar(renderer, cx - 5.0, cy - 2.0, 1.0, 6.0, fg);
+                fill_bar(renderer, cx + 2.0, cy - 2.0, 1.0, 6.0, fg);
+                // Back 8x8 frame visible segments (x: -3..+5, y: -5..+3)
+                fill_bar(renderer, cx - 3.0, cy - 5.0, 8.0, 1.0, fg);
+                fill_bar(renderer, cx - 3.0, cy - 4.0, 1.0, 1.0, fg);
+                fill_bar(renderer, cx + 4.0, cy - 4.0, 1.0, 7.0, fg);
+                fill_bar(renderer, cx + 3.0, cy + 2.0, 1.0, 1.0, fg);
             }
             WindowGlyph::Close => {
+                // Kept on the image pipeline (not Canvas/triangle) so MSAA targets stay
+                // lazily unallocated until a chart/canvas is actually rendered.
                 static CLOSE_MASK: LazyLock<SvgMask> = LazyLock::new(|| {
                     SvgMask::from_svg(
-                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 16 10 10"><path d="M18.7 16 23 20.3 27.3 16l.7.7-4.3 4.3 4.3 4.3-.7.7-4.3-4.3-4.3 4.3-.7-.7 4.3-4.3-4.3-4.3z" fill="#000"/></svg>"##,
-                        24,
+                        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M0.9 0.9 L9.1 9.1 M9.1 0.9 L0.9 9.1" stroke="#000" stroke-width="0.9" stroke-linecap="butt" fill="none"/></svg>"##,
+                        40,
                     )
                 });
                 let close_fg = if cursor.is_over(bounds) {

@@ -2047,7 +2047,7 @@ impl Workbench {
         .align_y(Center)
         .width(Fill)
         .height(Fill);
-        let main = container(column![main_bar, separator()].width(Fill).height(Fill))
+        let main = container(main_bar)
             .width(Fill)
             .height(Fill)
             .style(move |_| container::Style::default().background(cs.background));
