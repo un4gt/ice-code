@@ -4678,3 +4678,115 @@ async fn capture_draft_dock_transition() -> Result<(), Box<dyn std::error::Error
     println!("all frames saved to {}", out_dir.display());
     Ok(())
 }
+
+#[tokio::test]
+async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let project_root = directory.path().join("network-check");
+    std::fs::create_dir_all(&project_root)?;
+    let session = Session::open_with_config(
+        &directory.path().join("state"),
+        ice::config::ConfigFile::new(directory.path().join("config.toml")),
+    )?;
+    let expected_host = session.environment().name.clone();
+    let project = session.open_project(&project_root, directory.path())?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.show_details = false;
+    let mut state = Backend::default();
+    state.workspace = session.snapshot()?;
+    state.session = Some(session);
+    state.workspace.open_thread(
+        "thread-1".into(),
+        project.id,
+        "Inspect local bandwidth usage".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
+    let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+
+    let row_bounds = *labels
+        .containers
+        .get(&Id::from("thread-row/thread-1"))
+        .ok_or("missing thread-row/thread-1")?;
+    let in_row = |needle: &str| {
+        labels
+            .text
+            .iter()
+            .find(|(text, bounds)| text == needle && row_bounds.contains(bounds.center()))
+            .map(|(_, bounds)| *bounds)
+    };
+
+    let project_bounds = in_row("network-check").ok_or("missing project directory on line 1")?;
+    let title_bounds =
+        in_row("Inspect local bandwidth usage").ok_or("missing thread title on line 2")?;
+    let host_bounds = in_row(&expected_host).ok_or("missing environment hostname on line 3")?;
+    let badge_bounds = in_row("NC").ok_or("missing project initials badge")?;
+
+    assert!(
+        project_bounds.y < title_bounds.y && title_bounds.y < host_bounds.y,
+        "thread card must stack project ({project_bounds:?}) -> title ({title_bounds:?}) -> host ({host_bounds:?})"
+    );
+    assert!(
+        (title_bounds.x - badge_bounds.x).abs() < 8.0,
+        "thread title ({title_bounds:?}) must align with card left edge ({badge_bounds:?}) without badge indent"
+    );
+    assert!(
+        row_bounds.height <= 68.0,
+        "thread card height ({}) must stay aligned with T3 Code's 4.875rem (~62.4px logical) budget",
+        row_bounds.height
+    );
+    assert!(
+        title_bounds.height < settings.preferences.typography.chat_size() * 1.35,
+        "sidebar thread title height ({}) must stay smaller than chat body line height",
+        title_bounds.height
+    );
+
+    // Selected idle thread pins inline Settle quick action on Line 1 without triggering thread switch.
+    let settle_point = labels.at("Settle").ok_or("missing inline Settle action")?;
+    let mut emitted = Vec::new();
+    for event in [
+        mouse::Event::CursorMoved {
+            position: settle_point,
+        },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        emitted.extend(
+            ui.prepare(
+                wb.view(&state, &settings, ui.viewport, false),
+                Some((Event::Mouse(event), settle_point)),
+            )
+            .1,
+        );
+    }
+    let mut settled = false;
+    let mut selected_thread = false;
+    for message in emitted {
+        if let Message::Sidebar(sidebar_msg) = message {
+            match wb.sidebar.update(sidebar_msg) {
+                sidebar::Action::ThreadMutation {
+                    thread_id,
+                    mutation: ice::orchestration::ThreadMutation::Settle,
+                } if thread_id == "thread-1" => settled = true,
+                sidebar::Action::Thread(_) => selected_thread = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        settled,
+        "inline Settle action must emit ThreadMutation::Settle"
+    );
+    assert!(
+        !selected_thread,
+        "clicking inline Settle must not also fire outer row selection"
+    );
+    Ok(())
+}

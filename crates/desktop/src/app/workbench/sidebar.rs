@@ -10,14 +10,13 @@ use ice::{
 };
 use ice_ui::{input::input, tooltip::tooltip};
 use iced::{
-    Center, Element, Fill, Padding, Subscription, Task, Vector, border,
+    Alignment, Center, Element, Fill, Padding, Subscription, Task, Vector, border,
     widget::{Column, Space, Stack, button as iced_button, column, container, row, text},
 };
 use shadcn_iced::{
     button::Size,
     icon::lucide,
     primitive::{Pressable, Side},
-    separator::vertical_separator,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -27,7 +26,7 @@ use crate::app::{
     motion::{self, Spring, SpringParams},
     scrolling,
     settings::ProjectOrder,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius},
     titlebar, updates,
 };
 
@@ -42,8 +41,9 @@ pub(super) use list::{draft_heading, recent_project};
 pub(in crate::app) const SEARCH: &str = "sidebar-search";
 
 const COLLAPSED_WIDTH: f32 = 46.0;
-const MIN_EXPANDED_WIDTH: f32 = 224.0;
-const MAX_EXPANDED_WIDTH: f32 = 268.0;
+// Matches T3 Code's `SIDEBAR_WIDTH` (`16rem` = 204.8px logical / 256px at 125% DPI).
+const MIN_EXPANDED_WIDTH: f32 = style::rem(16.0);
+const MAX_EXPANDED_WIDTH: f32 = style::rem(16.5);
 pub(super) const MOTION_EPSILON: f32 = 0.001;
 
 pub(super) const SECTION_ACTIVE: usize = 0;
@@ -146,6 +146,7 @@ pub(super) struct Sidebar {
     collapse_spring: Spring,
     search_spring: Spring,
     projects_spring: Spring,
+    menu_presence: motion::Presence,
     section_springs: [Spring; 5],
 }
 
@@ -166,10 +167,11 @@ impl Default for Sidebar {
             filter: None,
             menu: None,
             dialog: None,
-            last_expanded_width: Cell::new(252.0),
+            last_expanded_width: Cell::new(style::rem(16.25)),
             collapse_spring: Spring::settled(1.0, SpringParams::SMOOTH),
             search_spring: Spring::settled(0.0, SpringParams::SNAPPY),
             projects_spring: Spring::settled(0.0, SpringParams::SNAPPY),
+            menu_presence: motion::Presence::closed(SpringParams::MICRO),
             section_springs: [
                 Spring::settled(1.0, SpringParams::SNAPPY),
                 Spring::settled(1.0, SpringParams::SNAPPY),
@@ -186,6 +188,7 @@ impl Sidebar {
         self.collapse_spring.is_active()
             || self.search_spring.is_active()
             || self.projects_spring.is_active()
+            || self.menu_presence.is_animating()
             || self.section_springs.iter().any(Spring::is_active)
     }
 
@@ -193,6 +196,7 @@ impl Sidebar {
         self.collapse_spring.step(dt);
         self.search_spring.step(dt);
         self.projects_spring.step(dt);
+        self.menu_presence.step(dt);
         for spring in &mut self.section_springs {
             spring.step(dt);
         }
@@ -241,7 +245,7 @@ impl Sidebar {
 
     fn expanded_width(&self, window_width: f32) -> f32 {
         let scale = style::ui_scale().clamp(1.0, 1.35);
-        (window_width * 0.178).clamp(MIN_EXPANDED_WIDTH * scale, MAX_EXPANDED_WIDTH * scale)
+        (window_width * 0.145).clamp(MIN_EXPANDED_WIDTH * scale, MAX_EXPANDED_WIDTH * scale)
     }
 
     pub(super) fn width(&self, window_width: f32) -> f32 {
@@ -266,7 +270,11 @@ impl Sidebar {
 
     fn dismiss_popups(&mut self) -> bool {
         let dialog_open = self.dialog.take().is_some();
-        self.menu.take().is_some() || dialog_open
+        let menu_open = self.menu.take().is_some();
+        if menu_open {
+            self.menu_presence.snap(false);
+        }
+        menu_open || dialog_open
     }
 
     pub(super) fn dismiss(&mut self) -> bool {
@@ -473,7 +481,7 @@ impl Sidebar {
                     } else {
                         short(&thread.title, max_chars)
                     })
-                    .size(style::scaled(TypeScale::UI))
+                    .size(style::text_sm())
                     .font(style::ui_font_medium())
                     .wrapping(text::Wrapping::None)
                 )
@@ -504,7 +512,13 @@ impl Sidebar {
         .size(Size::Xs)
         .padding_x(4.0)
         .on_press(menu::open(&thread.id, &thread.project_id, origin));
-        menu::dropdown(anchor.into(), &thread.id, actions, origin)
+        menu::dropdown(
+            anchor.into(),
+            &thread.id,
+            actions,
+            origin,
+            self.menu_presence.progress(),
+        )
     }
 
     fn update_menu(&mut self, message: menu::Message) -> Action {
@@ -521,7 +535,10 @@ impl Sidebar {
                 origin,
             } => {
                 self.menu = Some((thread_id, origin));
-                return Action::InspectBranch(project_id);
+                self.menu_presence.restart_open();
+                if origin != menu::Origin::Snooze {
+                    return Action::InspectBranch(project_id);
+                }
             }
             menu::Message::Close { thread_id, origin } => {
                 if self
@@ -530,6 +547,7 @@ impl Sidebar {
                     .is_some_and(|opened| opened == &(thread_id, origin))
                 {
                     self.menu = None;
+                    self.menu_presence.snap(false);
                 }
             }
             menu::Message::NewThread(id) => return Action::NewThreadForProject(id),
@@ -598,12 +616,12 @@ impl Sidebar {
             let brand = row![
                 brand::titlebar_icon(dark).opacity(brand_alpha),
                 text("ice code")
-                    .size(13.5)
+                    .size(style::text_base())
                     .font(shadcn_iced::font::semibold())
                     .color(cs.text.scale_alpha(brand_alpha))
                     .wrapping(text::Wrapping::None),
             ]
-            .spacing(7)
+            .spacing(6)
             .align_y(Center);
             let mut right_controls = iced::widget::Row::new().spacing(2).align_y(Center);
             if can_go_back || can_go_forward {
@@ -625,13 +643,13 @@ impl Sidebar {
                 Some(Message::FocusSearch),
             ));
             let rest = row![brand, Space::new().width(Fill), right_controls]
-                .spacing(6)
+                .spacing(2)
                 .align_y(Center)
                 .width(Fill)
                 .height(Fill)
                 .padding(Padding {
                     top: 0.0,
-                    right: 8.0,
+                    right: 6.0,
                     bottom: 0.0,
                     left: 0.0,
                 });
@@ -673,7 +691,7 @@ impl Sidebar {
                     .on_input(Message::Search)
                     .chromeless(true)
                     .padding([4, 4])
-                    .text_size(style::scaled(TypeScale::UI)),
+                    .text_size(style::text_sm()),
                 search_cs.surface_subtle,
                 stroke,
                 Radius::SM,
@@ -701,9 +719,8 @@ impl Sidebar {
         if expand_progress >= 1.0 - MOTION_EPSILON {
             header.into()
         } else {
-            let content_width = (width - 1.0).max(0.0);
-            let layout_width = (self.last_expanded_width.get() - 1.0).max(content_width);
-            motion::clipped_width(content_width, layout_width, header).into()
+            let layout_width = self.last_expanded_width.get().max(width);
+            motion::clipped_width(width, layout_width, header).into()
         }
     }
 
@@ -715,7 +732,6 @@ impl Sidebar {
     ) -> Element<'a, Message> {
         let expand_progress = self.expand_progress();
         let now = OffsetDateTime::now_utc();
-        let content_width = (width - 1.0).max(0.0);
         let body: Element<'a, Message> = if self.collapsed && expand_progress <= MOTION_EPSILON {
             self.collapsed_rail(view)
         } else if !self.collapsed && expand_progress >= 1.0 - MOTION_EPSILON {
@@ -723,11 +739,11 @@ impl Sidebar {
         } else {
             let rail_opacity = (1.0 - expand_progress / 0.25).clamp(0.0, 1.0);
             let expanded_opacity = ((expand_progress - 0.18) / 0.32).clamp(0.0, 1.0);
-            let layout_width = (self.last_expanded_width.get() - 1.0).max(content_width);
-            let mut layers = Stack::new().width(content_width).height(Fill);
+            let layout_width = self.last_expanded_width.get().max(width);
+            let mut layers = Stack::new().width(width).height(Fill);
             if expanded_opacity > MOTION_EPSILON {
                 let expanded = motion::clipped_width(
-                    content_width,
+                    width,
                     layout_width,
                     motion::reveal(
                         Vector::ZERO,
@@ -749,15 +765,10 @@ impl Sidebar {
             layers.into()
         };
 
-        let base = row![
-            style::surface(body, cs.sidebar, 0.0)
-                .width(content_width)
-                .height(Fill),
-            vertical_separator(),
-        ]
-        .width(width)
-        .height(Fill)
-        .into();
+        let base = style::surface(body, cs.sidebar, 0.0)
+            .width(width)
+            .height(Fill)
+            .into();
         dialog::view(base, self.dialog.as_ref(), now, cs)
     }
 
@@ -806,7 +817,7 @@ impl Sidebar {
         .align_x(Center)
         .padding([7, 0])
         .spacing(4)
-        .width(COLLAPSED_WIDTH - 1.0)
+        .width(COLLAPSED_WIDTH)
         .height(Fill)
         .into()
     }
@@ -818,54 +829,47 @@ impl Sidebar {
         body_cs: Colors,
     ) -> Element<'a, Message> {
         let wt = i18n::workbench();
-        let quiet = ButtonStyle::Quiet;
-        let settings = style::control_with(
-            row![
-                lucide::SETTINGS.sized(13.5).color(body_cs.muted),
-                style::ui_text(wt.settings_title)
-                    .size(style::scaled(TypeScale::CAPTION))
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(5)
-            .align_y(Center),
-            quiet,
-        )
-        .size(Size::Sm)
-        .padding_x(6.0)
-        .on_press(Message::Settings);
-        let usage = style::control_with(
-            row![
-                lucide::CHART_NO_AXES_COLUMN
-                    .sized(13.5)
-                    .color(body_cs.muted),
-                style::ui_text(wt.usage_title)
-                    .size(style::scaled(TypeScale::CAPTION))
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(5)
-            .align_y(Center),
-            quiet,
-        )
-        .size(Size::Sm)
-        .padding_x(6.0)
-        .on_press(Message::Usage);
+        let settings = footer_icon_button(
+            lucide::SETTINGS,
+            wt.settings_title,
+            Some(Message::Settings),
+            body_cs,
+        );
+        let usage = footer_icon_button(
+            lucide::CHART_NO_AXES_COLUMN,
+            wt.usage_title,
+            Some(Message::Usage),
+            body_cs,
+        );
         let update: Option<Element<'a, Message>> = view.updates.enabled().then(|| {
-            let action = view.updates.action().map(Message::Update);
-            let trigger: Element<_> = if let Some(label) = view.updates.sidebar_label() {
-                style::control(label, quiet)
-                    .size(Size::Sm)
-                    .disabled(action.is_none())
-                    .on_press_maybe(action)
-                    .into()
-            } else {
-                let icon = match view.updates.action() {
-                    Some(updates::Command::Download) => lucide::DOWNLOAD,
-                    Some(updates::Command::Restart) => lucide::ROTATE_CW,
-                    _ => lucide::REFRESH_CW,
-                };
-                style::icon_control(icon, quiet, action).into()
+            let action = view.updates.action();
+            let trigger: Element<_> = match action {
+                None if let Some(label) = view.updates.sidebar_label() => {
+                    style::control(label, ButtonStyle::Quiet)
+                        .size(Size::Sm)
+                        .disabled(true)
+                        .into()
+                }
+                Some(command @ (updates::Command::Download | updates::Command::Restart)) => {
+                    let icon = match command {
+                        updates::Command::Download => lucide::DOWNLOAD,
+                        updates::Command::Restart => lucide::ROTATE_CW,
+                        updates::Command::Check => lucide::REFRESH_CW,
+                    };
+                    footer_update_badge_button(icon, Message::Update(command), body_cs)
+                }
+                other => {
+                    let icon = match other {
+                        Some(updates::Command::Download) => lucide::DOWNLOAD,
+                        Some(updates::Command::Restart) => lucide::ROTATE_CW,
+                        _ => lucide::REFRESH_CW,
+                    };
+                    footer_icon_button_raw(icon, other.map(Message::Update), body_cs)
+                }
             };
-            tooltip(trigger, view.updates.description()).into()
+            tooltip(trigger, view.updates.description())
+                .side(Side::Top)
+                .into()
         });
 
         let projects = self.project_accordion(view, now, body_cs);
@@ -879,19 +883,17 @@ impl Sidebar {
             .width(Fill);
         let footer = row![settings, usage, Space::new().width(Fill), update]
             .align_y(Center)
-            .spacing(2)
-            .padding([0, 10])
+            .spacing(6)
+            .padding([0, 12])
             .height(44);
         column![
             actions,
-            style::hairline_h(body_cs.border_subtle, 12.0),
             scrolling::vertical(self.list(view, now, body_cs).padding([6, 8]), |scroll| {
                 scroll.id("thread-list").width(Fill).height(Fill)
             }),
-            style::hairline_h(body_cs.border_subtle, 12.0),
             footer,
         ]
-        .spacing(0)
+        .spacing(2)
         .into()
     }
 
@@ -911,13 +913,15 @@ impl Sidebar {
         let trigger = style::control_with(
             row![
                 style::ui_text(wt.projects_title)
-                    .size(style::scaled(TypeScale::CAPTION))
+                    .size(style::text_xs())
                     .font(style::ui_font_medium())
                     .color(cs.muted),
                 style::ui_text(projects.len().to_string())
-                    .size(style::scaled(TypeScale::MICRO))
+                    .size(style::text_2xs())
                     .color(cs.faint),
-                chevron.sized(12).color(cs.faint),
+                chevron
+                    .sized(style::scaled(style::rem(0.75)))
+                    .color(cs.faint),
                 Space::new().width(Fill),
             ]
             .spacing(6)
@@ -959,7 +963,7 @@ impl Sidebar {
         let content: Element<'a, Message> = if projects.is_empty() {
             container(
                 style::ui_text(wt.empty_add_project)
-                    .size(style::scaled(TypeScale::CAPTION))
+                    .size(style::text_xs())
                     .color(cs.muted),
             )
             .padding(Padding::ZERO.left(8).top(4).bottom(4))
@@ -993,17 +997,28 @@ impl Sidebar {
     }
 }
 
-fn section_action_button<'a>(
+fn footer_icon_button<'a>(
     icon: shadcn_iced::Icon,
     label: &'a str,
     on_press: Option<Message>,
     cs: Colors,
 ) -> Element<'a, Message> {
+    tooltip(footer_icon_button_raw(icon, on_press, cs), label)
+        .side(Side::Top)
+        .into()
+}
+
+fn footer_icon_button_raw<'a>(
+    icon: shadcn_iced::Icon,
+    on_press: Option<Message>,
+    cs: Colors,
+) -> Element<'a, Message> {
     let disabled = on_press.is_none();
-    tooltip(
-        Pressable::new(container(icon.sized(14)).center(Fill))
-            .width(24)
-            .height(24)
+    ice_ui::blur_pointer_focus(
+        Pressable::new(container(icon.sized(16)).center(Fill))
+            .width(30)
+            .height(30)
+            .focusable(true)
             .on_press_maybe(on_press)
             .style(move |_theme, status| {
                 if disabled {
@@ -1016,7 +1031,7 @@ fn section_action_button<'a>(
                 }
                 let (background, text_color) = match status {
                     iced_button::Status::Hovered => (Some(cs.hover), cs.text),
-                    iced_button::Status::Pressed => (Some(cs.selected), cs.accent),
+                    iced_button::Status::Pressed => (Some(cs.selected), cs.text),
                     _ => (None, cs.muted),
                 };
                 iced_button::Style {
@@ -1026,6 +1041,86 @@ fn section_action_button<'a>(
                     ..Default::default()
                 }
             }),
+    )
+}
+
+fn footer_update_badge_button<'a>(
+    icon: shadcn_iced::Icon,
+    message: Message,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let dot = style::surface(Space::new(), cs.text, Radius::PILL)
+        .width(6)
+        .height(6);
+    let content = Stack::new()
+        .width(Fill)
+        .height(Fill)
+        .push(container(icon.sized(15)).center(Fill))
+        .push(
+            container(dot)
+                .width(Fill)
+                .height(Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::Start)
+                .padding(Padding::ZERO.top(4).right(4)),
+        );
+    ice_ui::blur_pointer_focus(
+        Pressable::new(content)
+            .width(32)
+            .height(32)
+            .focusable(true)
+            .on_press(message)
+            .style(move |_theme, status| {
+                let (background, text_color) = match status {
+                    iced_button::Status::Pressed => (cs.selected, cs.text),
+                    iced_button::Status::Hovered => (cs.selected, cs.text),
+                    _ => (cs.hover, cs.text),
+                };
+                iced_button::Style {
+                    background: Some(background.into()),
+                    text_color,
+                    border: border::rounded(Radius::PILL),
+                    ..Default::default()
+                }
+            }),
+    )
+}
+
+fn section_action_button<'a>(
+    icon: shadcn_iced::Icon,
+    label: &'a str,
+    on_press: Option<Message>,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let disabled = on_press.is_none();
+    tooltip(
+        ice_ui::blur_pointer_focus(
+            Pressable::new(container(icon.sized(14)).center(Fill))
+                .width(24)
+                .height(24)
+                .on_press_maybe(on_press)
+                .style(move |_theme, status| {
+                    if disabled {
+                        return iced_button::Style {
+                            background: None,
+                            text_color: cs.faint,
+                            border: border::rounded(Radius::SM),
+                            ..Default::default()
+                        };
+                    }
+                    let (background, text_color) = match status {
+                        iced_button::Status::Hovered => (Some(cs.hover), cs.text),
+                        iced_button::Status::Pressed => (Some(cs.selected), cs.accent),
+                        _ => (None, cs.muted),
+                    };
+                    iced_button::Style {
+                        background: background.map(Into::into),
+                        text_color,
+                        border: border::rounded(Radius::SM),
+                        ..Default::default()
+                    }
+                }),
+        ),
         label,
     )
     .side(Side::Bottom)

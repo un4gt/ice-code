@@ -25,7 +25,7 @@ use super::{Message, Sidebar, View, menu, short, thread_row};
 use crate::app::{
     i18n, motion,
     settings::ProjectOrder,
-    style::{self, ButtonStyle, Colors, TypeScale},
+    style::{self, ButtonStyle, Colors},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -441,7 +441,7 @@ impl Sidebar {
                 .then(|| view.keybindings.jump_label(slot))
                 .flatten()
         };
-        let mut list = Column::new().width(Fill).spacing(3);
+        let mut list = Column::new().width(Fill).spacing(4);
         for row in self.rows(view, now) {
             match row {
                 Row::Filter(project) => {
@@ -449,7 +449,7 @@ impl Sidebar {
                         style::control_with(
                             row![
                                 style::ui_text(locale.filtered_by(&short(&project.title, 20)))
-                                    .size(style::scaled(12.0)),
+                                    .size(style::text_xs()),
                                 Space::new().width(Fill),
                                 lucide::X.sized(13)
                             ]
@@ -491,7 +491,7 @@ impl Sidebar {
                         list = list.push(header);
                         continue;
                     }
-                    let mut body = Column::new().width(Fill).spacing(3);
+                    let mut body = Column::new().width(Fill).spacing(4);
                     for item in rows {
                         let element = match item {
                             SectionRow::Project(project) => project_row(project, view),
@@ -537,7 +537,7 @@ impl Sidebar {
                         }
                     }
                     if show_expanded {
-                        let mut body = Column::new().width(Fill).spacing(3);
+                        let mut body = Column::new().width(Fill).spacing(4);
                         for item in rows {
                             let element = match item {
                                 SectionRow::Project(project) => project_row(project, view),
@@ -572,8 +572,14 @@ impl Sidebar {
                         let branch = view.branches.get(&project.id).and_then(Option::as_deref);
                         menu::draft_actions(draft, project, branch)
                     });
-                    let row = thread_row::draft(draft, project, open, next_hint(), cs);
-                    list = list.push(menu::anchor(row, draft.id, &project.id, actions));
+                    let row = thread_row::draft(draft, project, view, open, next_hint(), cs);
+                    list = list.push(menu::anchor(
+                        row,
+                        draft.id,
+                        &project.id,
+                        actions,
+                        self.menu_presence.progress(),
+                    ));
                 }
                 Row::Empty(label) => {
                     let badge = style::bordered_surface(
@@ -588,7 +594,7 @@ impl Sidebar {
                             column![
                                 badge,
                                 style::ui_text(label)
-                                    .size(style::scaled(TypeScale::CAPTION))
+                                    .size(style::text_xs())
                                     .color(cs.muted)
                                     .align_x(Center),
                             ]
@@ -616,10 +622,23 @@ impl Sidebar {
             thread, project, ..
         } = *entry;
         let open = self.menu_is_open(&thread.id, menu::Origin::Sidebar);
+        let snooze_open = self.menu_is_open(&thread.id, menu::Origin::Snooze);
+        let progress = self.menu_presence.progress();
         let actions =
             open.then(|| menu::actions(thread, project, view, self.filter.as_deref(), now));
-        let row = thread_row::view(entry, view, now, open, hint, cs);
-        menu::anchor(row, &thread.id, &project.id, actions)
+        let row = thread_row::view(
+            entry,
+            view,
+            now,
+            thread_row::RowState {
+                menu_open: open,
+                snooze_open,
+                menu_progress: progress,
+            },
+            hint,
+            cs,
+        );
+        menu::anchor(row, &thread.id, &project.id, actions, progress)
     }
 }
 
@@ -751,7 +770,7 @@ pub(super) fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<
         && view.thread.is_none()
         && !view.drafts.iter().any(|draft| draft.active);
     let name = style::ui_text(short(&project.title, 26))
-        .size(style::scaled(TypeScale::UI))
+        .size(style::text_sm())
         .font(if selected {
             style::ui_font_medium()
         } else {
@@ -794,7 +813,7 @@ fn working_summary(count: usize, projects: Vec<&Project>, cs: Colors) -> Element
         row![
             avatars,
             style::ui_text(locale.working_count(count))
-                .size(style::scaled(12.0))
+                .size(style::text_xs())
                 .color(cs.muted),
             Space::new().width(Fill),
             lucide::CHEVRON_RIGHT.sized(12).color(cs.muted)
@@ -824,14 +843,16 @@ fn heading<'a>(
     };
     let content = row![
         style::ui_text(label)
-            .size(style::scaled(TypeScale::CAPTION))
+            .size(style::text_xs())
             .font(style::ui_font_medium())
             .color(cs.muted),
         Space::new().width(Fill),
         style::ui_text(count.to_string())
-            .size(style::scaled(TypeScale::MICRO))
+            .size(style::text_2xs())
             .color(cs.faint),
-        toggle.as_ref().map(|_| chevron.sized(12).color(cs.faint)),
+        toggle.as_ref().map(|_| chevron
+            .sized(style::scaled(style::rem(0.75)))
+            .color(cs.faint)),
     ]
     .align_y(Center)
     .spacing(6);
