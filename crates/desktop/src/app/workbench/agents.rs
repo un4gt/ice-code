@@ -19,7 +19,7 @@ use shadcn_iced::{
 use super::{sidebar, transcript};
 use crate::app::{
     i18n,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius},
 };
 
 #[derive(Clone, Debug)]
@@ -161,7 +161,7 @@ impl Agents {
                         row![
                             lucide::CIRCLE_ALERT.sized(14).color(cs.danger),
                             style::ui_text(error.clone())
-                                .size(style::scaled(TypeScale::UI))
+                                .size(style::text_sm())
                                 .color(cs.danger),
                         ]
                         .spacing(8)
@@ -179,7 +179,7 @@ impl Agents {
         } else {
             body = body.push(
                 style::ui_text(i18n::panels().subagent_loading)
-                    .size(style::scaled(TypeScale::UI))
+                    .size(style::text_sm())
                     .color(cs.muted),
             );
         }
@@ -220,7 +220,7 @@ impl Agents {
             row![
                 container(
                     style::ui_text(title)
-                        .size(style::scaled(TypeScale::UI))
+                        .size(style::text_sm())
                         .font(shadcn_iced::font::medium())
                         .wrapping(text::Wrapping::None)
                 )

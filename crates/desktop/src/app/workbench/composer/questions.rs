@@ -7,18 +7,18 @@ use ice::orchestration::{
 use ice_code_server::local::{HandoffDecision, LinkDecision, SecretAnswer};
 use ice_ui::input::input;
 use iced::{
-    Element, Fill, Task,
+    Alignment, Center, Element, Fill, Padding, Task,
     alignment::Horizontal,
     widget::{Space, column, container, row, text},
 };
 use serde_json::json;
-use shadcn_iced::{button::Size, font};
+use shadcn_iced::{button::Size, icon::lucide};
 use uuid::Uuid;
 
 use super::Context;
 use crate::app::{
     backend, i18n, motion, scrolling,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
 };
 
 #[derive(Clone, Debug)]
@@ -430,6 +430,8 @@ impl Panel {
     pub(super) fn view<'a>(
         &'a self,
         thread: Option<&'a Thread>,
+        max_height: f32,
+        card_id: iced::widget::Id,
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
         let current = pending(thread);
@@ -444,21 +446,45 @@ impl Panel {
         }
         let active = current.or_else(|| self.cached.as_ref().map(CachedRequest::as_ref))?;
         let card = match active {
-            Request::Secret(request) => self.secret_card(request, cs),
+            Request::Secret(request) => self.secret_card(request, max_height, cs),
             Request::Link(request) => self.link_card(request, cs),
             Request::Handoff(handoff) => self.handoff_card(handoff, cs),
-            Request::Question(request) => self.question_card(request, cs),
+            Request::Question(request) => self.question_card(request, max_height, cs),
         };
-        Some(motion::collapse(progress, open, card).fade(true).into())
+        Some(
+            motion::collapse(progress, open, container(card).id(card_id).width(Fill))
+                .fade(true)
+                .into(),
+        )
     }
 
     fn question_card<'a>(
         &'a self,
         pending: &'a PendingQuestion,
+        max_height: f32,
         cs: Colors,
     ) -> Element<'a, Message> {
-        let ct = i18n::composer();
-        let mut body = column![].spacing(8);
+        let locale = i18n::current();
+        let ct = locale.composer();
+        let single_question = pending.questions.len() == 1;
+        let card_title = if single_question {
+            pending
+                .questions
+                .first()
+                .and_then(|question| question["header"].as_str())
+                .filter(|header| !header.trim().is_empty())
+                .unwrap_or(ct.question_header_fallback)
+        } else {
+            ct.question_header_fallback
+        };
+        let header_row = card_header(lucide::LIST_CHECKS, cs.accent, card_title, locale, cs);
+        let section_size = style::scaled(12.5);
+        let prompt_size = style::scaled(14.0);
+        let label_size = style::scaled(13.5);
+        let description_size = style::scaled(12.5);
+        let input_size = style::scaled(13.0);
+
+        let mut body = column![].spacing(14).width(Fill);
         let mut valid = true;
         for question in &pending.questions {
             let Some(id) = question["id"].as_str() else {
@@ -472,13 +498,29 @@ impl Panel {
                 || multiple && !selected.is_empty();
             let header = question["header"]
                 .as_str()
+                .filter(|header| !header.trim().is_empty())
                 .unwrap_or(ct.question_header_fallback);
             let prompt_text = question["question"].as_str().unwrap_or_default();
-            let mut content = column![
-                text(header).size(11).color(cs.muted).font(font::medium()),
-                text(prompt_text).size(13).color(cs.text),
-            ]
-            .spacing(4);
+            let mut content = column![].spacing(8).width(Fill);
+            if !single_question {
+                content = content.push(
+                    text(header)
+                        .size(section_size)
+                        .color(cs.muted)
+                        .font(style::font_medium(locale))
+                        .width(Fill),
+                );
+            }
+            if !prompt_text.trim().is_empty() {
+                content = content.push(
+                    text(prompt_text)
+                        .size(prompt_size)
+                        .font(style::font_medium(locale))
+                        .line_height(text::LineHeight::Relative(1.45))
+                        .color(cs.text)
+                        .width(Fill),
+                );
+            }
             for option in question["options"].as_array().into_iter().flatten() {
                 let Some(label) = option["label"].as_str() else {
                     continue;
@@ -489,17 +531,41 @@ impl Panel {
                 let description = option["description"]
                     .as_str()
                     .filter(|text| !text.is_empty());
-                let option_body: Element<'_, Message> = if let Some(description) = description {
-                    column![
-                        text(label).size(12.5).color(cs.text),
-                        text(description).size(11).color(cs.muted),
-                    ]
-                    .spacing(2)
-                    .width(Fill)
-                    .into()
-                } else {
-                    text(label).size(12.5).into()
+                let indicator_icon = match (multiple, is_selected) {
+                    (true, true) => lucide::SQUARE_CHECK,
+                    (true, false) => lucide::SQUARE,
+                    (false, true) => lucide::CIRCLE_CHECK,
+                    (false, false) => lucide::CIRCLE,
                 };
+                let indicator = container(indicator_icon.sized(16).color(if is_selected {
+                    cs.accent
+                } else {
+                    cs.muted
+                }))
+                .padding(Padding::ZERO.top(2.0));
+                let mut text_column = column![
+                    text(label)
+                        .size(label_size)
+                        .font(style::font_medium(locale))
+                        .line_height(text::LineHeight::Relative(1.4))
+                        .color(cs.text)
+                        .width(Fill),
+                ]
+                .spacing(4)
+                .width(Fill);
+                if let Some(description) = description {
+                    text_column = text_column.push(
+                        text(description)
+                            .size(description_size)
+                            .line_height(text::LineHeight::Relative(1.45))
+                            .color(cs.muted)
+                            .width(Fill),
+                    );
+                }
+                let option_body = row![indicator, text_column]
+                    .spacing(10)
+                    .align_y(Alignment::Start)
+                    .width(Fill);
                 content = content.push(
                     style::control_with(
                         option_body,
@@ -510,9 +576,10 @@ impl Panel {
                         },
                     )
                     .height(iced::Length::Shrink)
-                    .padding([6, 10])
+                    .padding([10, 12])
                     .width(Fill)
                     .align_x(Horizontal::Left)
+                    .disabled(self.sending)
                     .on_press_maybe((!self.sending).then(|| {
                         if multiple {
                             Message::Toggle {
@@ -546,6 +613,8 @@ impl Panel {
                 };
                 content = content.push(
                     input(placeholder, value)
+                        .text_size(input_size)
+                        .padding([8, 12])
                         .secure(question["isSecret"] == true)
                         .width(Fill)
                         .on_input_maybe((!self.sending).then_some(move |answer| Message::Edit {
@@ -557,43 +626,71 @@ impl Panel {
             }
             body = body.push(content);
         }
+        let scroll_max_height = (max_height - 116.0).clamp(112.0, 320.0);
         let content = column![
-            container(scrolling::vertical(body, |scroll| scroll.width(Fill))).max_height(260),
-            self.error
-                .as_deref()
-                .map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
+            header_row,
+            container(scrolling::vertical(
+                body.padding(Padding::ZERO.right(4)),
+                |scroll| scroll.width(Fill)
+            ))
+            .max_height(scroll_max_height)
+            .width(Fill),
+            self.error.as_deref().map(|error| {
+                text(error)
+                    .size(style::scaled(12.5))
+                    .color(cs.danger)
+                    .width(Fill)
+            }),
             row![
                 Space::new().width(Fill),
                 pending.message_response.then(|| {
-                    style::control(ct.dismiss, ButtonStyle::Quiet)
-                        .size(Size::Sm)
-                        .on_press_maybe((!self.sending).then_some(Message::Decline(pending.id)))
+                    action_button(
+                        ct.dismiss,
+                        ButtonStyle::Plain,
+                        (!self.sending).then_some(Message::Decline(pending.id)),
+                    )
                 }),
-                style::control(ct.submit_answers, ButtonStyle::Primary)
-                    .size(Size::Sm)
-                    .on_press_maybe((valid && !self.sending).then_some(Message::Send(pending.id)))
+                action_button(
+                    ct.submit_answers,
+                    ButtonStyle::Primary,
+                    (valid && !self.sending).then_some(Message::Send(pending.id)),
+                ),
             ]
-            .spacing(6),
+            .spacing(8)
+            .align_y(Center),
         ]
-        .spacing(8)
-        .padding([10, 12])
+        .spacing(12)
         .width(Fill);
-        panel_card(content, cs.accent, cs)
+        panel_card(content, cs)
     }
 
-    fn secret_card<'a>(&'a self, request: &'a SecretRequest, cs: Colors) -> Element<'a, Message> {
-        let ct = i18n::composer();
+    fn secret_card<'a>(
+        &'a self,
+        request: &'a SecretRequest,
+        max_height: f32,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let locale = i18n::current();
+        let ct = locale.composer();
         let id = request.id;
         let mut valid = true;
+        let body_size = style::scaled(13.0);
+        let label_size = style::scaled(12.5);
         let mut fields = column![
-            text(&request.label).size(13),
-            text(&request.reason).size(13).color(cs.muted),
+            text(&request.reason)
+                .size(body_size)
+                .line_height(text::LineHeight::Relative(1.45))
+                .color(cs.muted)
+                .width(Fill),
         ]
-        .spacing(6);
+        .spacing(8)
+        .width(Fill);
         if request.url.is_some() {
             fields = fields.push(
-                style::control(ct.open_setup_page, ButtonStyle::Plain)
+                style::control(ct.open_setup_page, ButtonStyle::Outline)
                     .size(Size::Sm)
+                    .text_size(style::scaled(12.5))
+                    .padding_x(12.0)
                     .on_press(Message::OpenUrl(id)),
             );
         }
@@ -615,7 +712,13 @@ impl Panel {
         );
         for (name, label, placeholder, secret) in inputs {
             if let Some(label) = label {
-                fields = fields.push(text(label).size(12));
+                fields = fields.push(
+                    text(label)
+                        .size(label_size)
+                        .font(style::font_medium(locale))
+                        .color(cs.text)
+                        .width(Fill),
+                );
             }
             let value = self.answers.get(name).map_or("", String::as_str);
             valid &= !value.trim().is_empty();
@@ -628,6 +731,8 @@ impl Panel {
                 }),
                 value,
             )
+            .text_size(body_size)
+            .padding([8, 12])
             .secure(secret)
             .width(Fill)
             .on_input_maybe((!self.sending).then_some(move |answer| Message::Edit {
@@ -637,26 +742,40 @@ impl Panel {
             }));
             fields = fields.push(field);
         }
+        let scroll_max_height = (max_height - 116.0).clamp(112.0, 280.0);
         let content = column![
-            container(scrolling::vertical(fields, |scroll| scroll.width(Fill))).max_height(250),
-            self.error
-                .as_deref()
-                .map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
+            card_header(lucide::KEY_ROUND, cs.warning, &request.label, locale, cs),
+            container(scrolling::vertical(
+                fields.padding(Padding::ZERO.right(4)),
+                |scroll| scroll.width(Fill)
+            ))
+            .max_height(scroll_max_height)
+            .width(Fill),
+            self.error.as_deref().map(|error| {
+                text(error)
+                    .size(style::scaled(12.5))
+                    .color(cs.danger)
+                    .width(Fill)
+            }),
             row![
                 Space::new().width(Fill),
-                style::control(ct.decline, ButtonStyle::Plain)
-                    .size(Size::Sm)
-                    .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
-                style::control(ct.save_secret, ButtonStyle::Primary)
-                    .size(Size::Sm)
-                    .on_press_maybe((valid && !self.sending).then_some(Message::Send(id))),
+                action_button(
+                    ct.decline,
+                    ButtonStyle::Plain,
+                    (!self.sending).then_some(Message::Decline(id)),
+                ),
+                action_button(
+                    ct.save_secret,
+                    ButtonStyle::Primary,
+                    (valid && !self.sending).then_some(Message::Send(id)),
+                ),
             ]
-            .spacing(6)
+            .spacing(8)
+            .align_y(Center),
         ]
-        .spacing(8)
-        .padding([10, 12])
+        .spacing(12)
         .width(Fill);
-        panel_card(content, cs.warning, cs)
+        panel_card(content, cs)
     }
 
     fn link_card<'a>(&'a self, request: &'a LinkRequest, cs: Colors) -> Element<'a, Message> {
@@ -669,19 +788,29 @@ impl Panel {
         let valid =
             !address.trim().is_empty() && (!credential.trim().is_empty() || has_embedded_token);
         let heading = locale.link_environment_heading(request.hint.as_deref());
-        let mut fields = column![text(heading).size(13).font(font::medium())].spacing(6);
+        let body_size = style::scaled(13.0);
+        let mut fields = column![].spacing(8).width(Fill);
         if !request.reason.trim().is_empty() {
-            fields = fields.push(text(&request.reason).size(12.5).color(cs.muted));
+            fields = fields.push(
+                text(&request.reason)
+                    .size(body_size)
+                    .line_height(text::LineHeight::Relative(1.45))
+                    .color(cs.muted)
+                    .width(Fill),
+            );
         }
         if let Some(access) = request.requested_access.as_deref() {
             fields = fields.push(
                 text(locale.requested_access(access))
-                    .size(11.5)
-                    .color(cs.muted),
+                    .size(style::scaled(12.5))
+                    .color(cs.muted)
+                    .width(Fill),
             );
         }
         fields = fields.push(
             input(ct.link_address_placeholder, address)
+                .text_size(body_size)
+                .padding([8, 12])
                 .width(Fill)
                 .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
                     request: id,
@@ -691,6 +820,8 @@ impl Panel {
         );
         fields = fields.push(
             input(ct.link_credential_placeholder, credential)
+                .text_size(body_size)
+                .padding([8, 12])
                 .secure(true)
                 .width(Fill)
                 .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
@@ -700,25 +831,33 @@ impl Panel {
                 })),
         );
         let content = column![
+            card_header(lucide::LINK, cs.accent, heading, locale, cs),
             fields,
-            self.error
-                .as_deref()
-                .map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
+            self.error.as_deref().map(|error| {
+                text(error)
+                    .size(style::scaled(12.5))
+                    .color(cs.danger)
+                    .width(Fill)
+            }),
             row![
                 Space::new().width(Fill),
-                style::control(ct.decline, ButtonStyle::Plain)
-                    .size(Size::Sm)
-                    .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
-                style::control(ct.link_environment, ButtonStyle::Primary)
-                    .size(Size::Sm)
-                    .on_press_maybe((valid && !self.sending).then_some(Message::Send(id))),
+                action_button(
+                    ct.decline,
+                    ButtonStyle::Plain,
+                    (!self.sending).then_some(Message::Decline(id)),
+                ),
+                action_button(
+                    ct.link_environment,
+                    ButtonStyle::Primary,
+                    (valid && !self.sending).then_some(Message::Send(id)),
+                ),
             ]
-            .spacing(6),
+            .spacing(8)
+            .align_y(Center),
         ]
-        .spacing(8)
-        .padding([10, 12])
+        .spacing(12)
         .width(Fill);
-        panel_card(content, cs.accent, cs)
+        panel_card(content, cs)
     }
 
     fn handoff_card<'a>(
@@ -732,14 +871,21 @@ impl Panel {
         let env_id = self.answers.get("environmentId").map_or("", String::as_str);
         let project_id = self.answers.get("projectId").map_or("", String::as_str);
         let heading = locale.move_thread_heading(handoff.label.as_deref());
+        let body_size = style::scaled(13.0);
         let mut fields = column![
-            text(heading).size(13).font(font::medium()),
-            text(ct.handoff_description).size(12).color(cs.muted),
+            text(ct.handoff_description)
+                .size(body_size)
+                .line_height(text::LineHeight::Relative(1.45))
+                .color(cs.muted)
+                .width(Fill),
         ]
-        .spacing(6);
+        .spacing(8)
+        .width(Fill);
         if handoff.environment_id.is_none() {
             fields = fields.push(
                 input(ct.handoff_env_placeholder, env_id)
+                    .text_size(body_size)
+                    .padding([8, 12])
                     .width(Fill)
                     .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
                         request: id,
@@ -751,6 +897,8 @@ impl Panel {
         if handoff.project_id.is_none() {
             fields = fields.push(
                 input(ct.handoff_project_placeholder, project_id)
+                    .text_size(body_size)
+                    .padding([8, 12])
                     .width(Fill)
                     .on_input_maybe((!self.sending).then_some(move |value| Message::Edit {
                         request: id,
@@ -761,39 +909,82 @@ impl Panel {
         }
         let error_text = self.error.as_deref().or(handoff.failure.as_deref());
         let content = column![
+            card_header(lucide::ARROW_RIGHT_LEFT, cs.accent, heading, locale, cs),
             fields,
-            error_text.map(|error| text(error).size(TypeScale::CAPTION).color(cs.danger)),
+            error_text.map(|error| {
+                text(error)
+                    .size(style::scaled(12.5))
+                    .color(cs.danger)
+                    .width(Fill)
+            }),
             row![
                 Space::new().width(Fill),
-                style::control(ct.decline, ButtonStyle::Plain)
-                    .size(Size::Sm)
-                    .on_press_maybe((!self.sending).then_some(Message::Decline(id))),
-                style::control(ct.move_thread, ButtonStyle::Primary)
-                    .size(Size::Sm)
-                    .on_press_maybe((!self.sending).then_some(Message::Send(id))),
+                action_button(
+                    ct.decline,
+                    ButtonStyle::Plain,
+                    (!self.sending).then_some(Message::Decline(id)),
+                ),
+                action_button(
+                    ct.move_thread,
+                    ButtonStyle::Primary,
+                    (!self.sending).then_some(Message::Send(id)),
+                ),
             ]
-            .spacing(6),
+            .spacing(8)
+            .align_y(Center),
         ]
-        .spacing(8)
-        .padding([10, 12])
+        .spacing(12)
         .width(Fill);
-        panel_card(content, cs.accent, cs)
+        panel_card(content, cs)
     }
 }
 
-fn panel_card<'a>(
-    content: impl Into<Element<'a, Message>>,
-    accent: iced::Color,
+fn card_header<'a>(
+    icon: shadcn_iced::Icon,
+    icon_color: iced::Color,
+    title: impl text::IntoFragment<'a>,
+    locale: i18n::Locale,
     cs: Colors,
 ) -> Element<'a, Message> {
-    let accent_bar = style::surface(Space::new().width(3).height(Fill), accent, 1.5);
-    style::bordered_surface(
-        row![accent_bar, content.into()].width(Fill),
-        cs.surface,
+    row![
+        icon.sized(16).color(icon_color),
+        text(title)
+            .size(style::scaled(14.5))
+            .font(style::font_heading(locale))
+            .color(cs.text)
+            .width(Fill),
+    ]
+    .spacing(8)
+    .align_y(Center)
+    .width(Fill)
+    .into()
+}
+
+fn action_button<'a>(
+    label: impl Into<String>,
+    variant: ButtonStyle,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    style::control(label, variant)
+        .size(Size::Default)
+        .text_size(style::scaled(13.0))
+        .padding_x(14.0)
+        .disabled(on_press.is_none())
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn panel_card<'a>(content: impl Into<Element<'a, Message>>, cs: Colors) -> Element<'a, Message> {
+    style::elevated_surface_alpha(
+        content,
+        cs.elevated,
         cs.border,
-        Radius::LG,
+        Radius::XL,
+        ShadowLevel::Floating,
+        cs.dark,
+        cs.opacity,
     )
-    .clip(true)
+    .padding([14, 16])
     .width(Fill)
     .into()
 }

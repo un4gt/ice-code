@@ -62,8 +62,7 @@ impl Context<'_> {
             .threads
             .get(&self.caller.thread_id)
             .filter(|thread| {
-                !thread.is_side_chat()
-                    && thread.metadata.archived_at.is_none()
+                thread.metadata.archived_at.is_none()
                     && thread
                         .runs
                         .last()
@@ -185,7 +184,6 @@ pub(super) fn thread<'a>(workspace: &'a Workspace, id: &str) -> io::Result<&'a T
     workspace
         .threads
         .get(id)
-        .filter(|thread| !thread.is_side_chat())
         .map(std::sync::Arc::as_ref)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The thread was not found."))
 }

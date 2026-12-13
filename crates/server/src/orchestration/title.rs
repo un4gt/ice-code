@@ -63,7 +63,6 @@ impl Orchestration {
             .workspace
             .threads
             .get(thread_id)
-            .filter(|thread| !thread.is_side_chat())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Thread does not exist"))?
             .metadata
             .title_commands;
@@ -377,12 +376,6 @@ fn prepare_title(
         .and_then(|thread| workspace.projects.get(&thread.project_id))
         .map(|project| project.title.clone());
     let thread = workspace.thread_mut(thread_id)?;
-    if thread.is_side_chat() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Thread does not exist",
-        ));
-    }
     if matches!(kind, TitleKind::Initial) && thread.title_revision != 0 {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,

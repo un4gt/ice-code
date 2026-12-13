@@ -312,7 +312,7 @@ impl Panel {
     ) {
         use crate::app::accessibility::Control;
         let action = |m| {
-            crate::app::workbench::Message::RightPanel(super::Message::Surface(
+            crate::app::workbench::Message::RightPanel(super::Message::surface(
                 scope.clone(),
                 super::SurfaceMessage::Diff(m),
             ))

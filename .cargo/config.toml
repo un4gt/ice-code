@@ -7,3 +7,16 @@ CFLAGS_x86_64_pc_windows_msvc = "-DLIBWASM_STATIC"
 
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 linker = "rust-lld"
+
+[alias]
+# Stable Cargo cannot set rustflags per profile. Keep linker LTO off host
+# build scripts and proc macros by explicitly selecting the host target.
+desktop-release = [
+    "build", "--profile", "desktop-release", "--target", "host-tuple",
+    "--config", '''
+    target.x86_64-pc-windows-msvc.rustflags = [
+        "-Clinker-plugin-lto",
+        "-Clink-arg=/lldltocache:target/x86_64-pc-windows-msvc/desktop-release/thinlto",
+        "-Clink-arg=/lldltocachepolicy:cache_size_bytes=5g:prune_after=604800s",
+    ]''',
+]

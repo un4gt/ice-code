@@ -91,11 +91,7 @@ impl Orchestration {
         if *stop.borrow() {
             return Ok(TurnStatus::Interrupted);
         }
-        let grant = if job.side_chat.is_none() {
-            Some(self.grant_mcp(job)?)
-        } else {
-            None
-        };
+        let grant = Some(self.grant_mcp(job)?);
         let environment = self.project_environment(&job.project_id)?;
         let revision = crate::provider::discovery::revision();
         let (mut codex, native_id) = tokio::select! {
@@ -112,9 +108,7 @@ impl Orchestration {
         let outcome = self.run(&mut codex, &native_id, job, stop, commands).await;
         drop(grant);
         let mut connection = Some(codex);
-        if matches!(outcome, Ok(TurnStatus::Completed | TurnStatus::Interrupted))
-            && job.side_chat.is_none()
-        {
+        if matches!(outcome, Ok(TurnStatus::Completed | TurnStatus::Interrupted)) {
             self.park_provider(job, &mut connection, environment, revision);
         }
         if let Some(codex) = connection {
@@ -169,19 +163,9 @@ impl Orchestration {
             // The next turn has not been submitted, so a fresh connection can safely resume it.
             let _ = codex.shutdown().await;
         }
-        let mut codex = if let Some(context) = &job.side_chat {
-            Codex::connect_side_chat(
-                &self.codex_executable(),
-                self.userdata(),
-                &job.directory,
-                context.clone(),
-                super::side_chat::reader(),
-            )
-            .await?
-        } else {
-            self.connect_project_codex(&self.codex_executable(), environment)
-                .await?
-        };
+        let mut codex = self
+            .connect_project_codex(&self.codex_executable(), environment)
+            .await?;
         if let Some(grant) = grant {
             codex.enable_ice_tools(
                 grant.url(),

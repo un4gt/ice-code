@@ -14,11 +14,11 @@ use shadcn_iced::{
     tokens,
 };
 
-use super::{Context, LIST, Message, Model, ModelPicker, ROW_HEIGHT, SEARCH, Selection};
+use super::{Context, Message, Model, ModelPicker, ROW_HEIGHT, Selection};
 use crate::app::{
     brand::provider_icon,
     i18n, scrolling,
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius},
     windows::Shortcut,
 };
 
@@ -32,6 +32,7 @@ impl ModelPicker {
         context: Option<Context<'a>>,
         viewport: Viewport,
         input_size: f32,
+        trigger_id: iced::widget::Id,
         cs: Colors,
     ) -> Element<'a, Message> {
         let locale = i18n::current();
@@ -105,7 +106,7 @@ impl ModelPicker {
         .disabled(selected.is_none())
         .on_press_maybe(selected.is_some().then_some(Message::Toggle));
 
-        let trigger = container(trigger).id("composer-model");
+        let trigger = container(trigger).id(trigger_id);
         let Some((context, model, options)) = selected else {
             return tooltip(trigger, ct.provider_models_unavailable).into();
         };
@@ -223,10 +224,10 @@ impl ModelPicker {
     ) -> Element<'a, Message> {
         let ct = i18n::composer();
         let search = input(ct.search_models, &self.query)
-            .id(SEARCH)
+            .id(self.search_id())
             .icon(lucide::SEARCH)
             .chromeless(true)
-            .text_size(TypeScale::UI)
+            .text_size(style::text_sm())
             .width(Fill)
             .on_input(Message::Search)
             .on_submit(Message::Submit)
@@ -245,7 +246,9 @@ impl ModelPicker {
             } else {
                 ct.no_matching_models
             };
-            list = list.push(container(text(message).size(13).color(cs.muted)).padding([10, 4]));
+            list = list.push(
+                container(text(message).size(style::text_sm()).color(cs.muted)).padding([10, 4]),
+            );
         }
         for (index, model) in models.into_iter().enumerate() {
             list = list.push(model_row(
@@ -261,7 +264,10 @@ impl ModelPicker {
         column![
             header,
             separator(),
-            scrolling::vertical(list, |scroll| scroll.id(LIST).width(Fill).height(Fill)),
+            scrolling::vertical(list, |scroll| scroll
+                .id(self.list_id())
+                .width(Fill)
+                .height(Fill)),
         ]
         .spacing(5)
         .padding([3, 11])
@@ -308,7 +314,7 @@ fn model_row<'a>(
     let ct = locale.composer();
     let name = container(
         text(&model.entry.name)
-            .size(TypeScale::UI)
+            .size(style::text_sm())
             .font(style::font_medium(locale))
             .wrapping(text::Wrapping::None),
     )
@@ -358,13 +364,13 @@ fn reasoning<'a>(
     let ct = locale.composer();
     let header = row![
         text(ct.reasoning)
-            .size(TypeScale::CAPTION)
+            .size(style::text_xs())
             .font(style::font_heading(locale))
             .color(cs.muted),
         Space::new().width(Fill),
         clipped_label(
             &model.name,
-            TypeScale::CAPTION,
+            style::text_xs(),
             width - 92.0,
             style::font_ui(locale),
         ),
@@ -376,7 +382,7 @@ fn reasoning<'a>(
         list = list.push(
             container(
                 text(ct.no_reasoning_settings)
-                    .size(TypeScale::CAPTION)
+                    .size(style::text_xs())
                     .color(cs.muted),
             )
             .padding([9, 4]),
@@ -387,7 +393,7 @@ fn reasoning<'a>(
         let default = model.default_reasoning_effort.as_ref() == Some(effort);
         let label = row![
             text(locale.effort_label(effort))
-                .size(TypeScale::UI)
+                .size(style::text_sm())
                 .font(if selected {
                     style::font_medium(locale)
                 } else {
@@ -397,7 +403,7 @@ fn reasoning<'a>(
         ]
         .push(default.then(|| {
             text(ct.default_badge)
-                .size(TypeScale::MICRO)
+                .size(style::text_2xs())
                 .color(cs.faint)
         }))
         .push(selected.then(|| lucide::CHECK.sized(13).color(cs.accent)))
@@ -430,13 +436,16 @@ fn speed_selector(speed: ModelSpeed, cs: Colors) -> Element<'static, Message> {
         selection_style(speed == ModelSpeed::Standard),
     )
     .size(Size::Sm)
-    .text_size(12.0)
+    .text_size(style::text_sm())
     .padding_x(7.0)
     .on_press(Message::Speed(ModelSpeed::Standard));
     let fast = style::control_with(
-        row![lucide::ZAP.sized(13), text(ct.speed_fast).size(12)]
-            .align_y(Center)
-            .spacing(4),
+        row![
+            lucide::ZAP.sized(13),
+            text(ct.speed_fast).size(style::text_sm())
+        ]
+        .align_y(Center)
+        .spacing(4),
         selection_style(speed == ModelSpeed::Fast),
     )
     .size(Size::Sm)

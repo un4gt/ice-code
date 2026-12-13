@@ -5,13 +5,16 @@ use shadcn_iced::{menu::menu_tokens, theme::alpha, tokens};
 
 pub mod breadcrumb;
 pub mod button;
+pub mod chart;
 pub mod ellipsized;
+pub mod focus;
 pub mod input;
 pub mod menu;
 pub mod select;
 pub mod tooltip;
 pub mod typography;
 
+pub use focus::blur_pointer_focus;
 pub use menu::{context_menu, dropdown_menu};
 pub use tooltip::tooltip;
 pub use typography::{
@@ -26,7 +29,8 @@ pub const fn rem(value: f32) -> f32 {
 }
 
 /// Default logical font size (in pixels) for compact desktop dropdowns and menus.
-pub const DEFAULT_TEXT_SIZE: f32 = 12.0;
+/// Matches `text_sm` (`0.875rem = 11.2px`, rendering at `14px` under 125% DPI).
+pub const DEFAULT_TEXT_SIZE: f32 = rem(0.875);
 
 /// Corner radius for floating menus, select popups, and popover surfaces.
 pub const PANEL_RADIUS: f32 = 12.0;
@@ -42,7 +46,7 @@ pub(crate) fn icon_size(text_size: f32) -> f32 {
     (text_size * 1.15).round().max(12.0)
 }
 
-fn is_dark_theme(theme: &Theme) -> bool {
+pub(crate) fn is_dark_theme(theme: &Theme) -> bool {
     let bg = tokens(theme).palette.background;
     (0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b) < 0.5
 }

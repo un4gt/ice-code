@@ -1,8 +1,7 @@
-use super::super::ellipsized;
 use super::{Action, Composer, Context, Message, Service, model_picker};
 use crate::app::{
     backend, i18n,
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
 };
 use ice::provider::inventory::{Inventory, Skill};
 use iced::widget::{container, row};
@@ -460,7 +459,7 @@ impl Composer {
                     m.selected as f32 / n.saturating_sub(1).max(1) as f32
                 });
                 return Action::Task(iced::widget::operation::snap_to(
-                    "composer-suggestions",
+                    self.widget_id("composer-suggestions"),
                     iced::widget::scrollable::RelativeOffset { x: 0.0, y },
                 ));
             }
@@ -769,7 +768,7 @@ impl Menu {
             }
         }
     }
-    pub(super) fn view(&self, cs: Colors) -> Element<'_, Message> {
+    pub(super) fn view(&self, scroll_id: iced::widget::Id, cs: Colors) -> Element<'_, Message> {
         let locale = i18n::current();
         let ct = locale.composer();
         let mut list = column![].spacing(2);
@@ -786,31 +785,39 @@ impl Menu {
                             ct.no_skills_found
                         }),
                 )
-                .size(12),
+                .size(style::text_xs()),
             );
         }
+        let item_size = style::text_sm();
+        let item_height = (item_size * 1.45).round();
         for (index, choice) in self.choices.iter().enumerate() {
             let content = iced::widget::responsive(move |size| {
-                let name = ellipsized::label(&choice.label, cs.text, iced::Shrink);
+                let name = ice_ui::ellipsized::sized_label(
+                    &choice.label,
+                    Some(cs.text),
+                    iced::Shrink,
+                    item_size,
+                );
                 if choice.description.is_empty() {
                     return name;
                 }
                 row![
                     container(name).max_width(size.width * 0.45),
-                    ellipsized::label(&choice.description, cs.muted, Fill),
+                    ice_ui::ellipsized::sized_label(
+                        &choice.description,
+                        Some(cs.muted),
+                        Fill,
+                        item_size
+                    ),
                 ]
                 .align_y(iced::Center)
                 .spacing(8)
                 .into()
             });
-            let mut label = row![
-                container(content)
-                    .width(Fill)
-                    .height(style::TEXT_SIZE as f32 * 1.5)
-            ]
-            .width(Fill)
-            .spacing(8)
-            .align_y(iced::Center);
+            let mut label = row![container(content).width(Fill).height(item_height)]
+                .width(Fill)
+                .spacing(8)
+                .align_y(iced::Center);
             if let Some(skill) = &choice.skill {
                 let (source, icon) = skill_source(skill);
                 let source = if self.token.starts_with('/') {
@@ -822,12 +829,12 @@ impl Menu {
                     container(
                         row![
                             icon.sized(12).color(cs.muted),
-                            text(source).size(TypeScale::MICRO).color(cs.muted)
+                            text(source).size(style::text_2xs()).color(cs.muted)
                         ]
                         .spacing(3)
                         .align_y(iced::Center),
                     )
-                    .padding([1, 4])
+                    .padding([1, 5])
                     .style(move |_| container::Style {
                         background: Some(cs.surface_subtle.into()),
                         border: iced::Border::default()
@@ -851,7 +858,7 @@ impl Menu {
                     ButtonStyle::Quiet
                 },
             )
-            .size(shadcn_iced::button::Size::Xs)
+            .size(shadcn_iced::button::Size::Sm)
             .width(Fill)
             .on_press(Message::Suggest(Event::Choose(index)));
             let item: Element<'_, Message> = if description.is_empty() {
@@ -863,7 +870,7 @@ impl Menu {
         }
         style::elevated_surface_alpha(
             iced::widget::container(crate::app::scrolling::smooth(
-                iced::widget::scrollable(list).id("composer-suggestions"),
+                iced::widget::scrollable(list).id(scroll_id),
             ))
             .max_height(196),
             cs.elevated,

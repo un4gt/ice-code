@@ -163,6 +163,7 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
                     thread: Some(thread),
                     pending: None,
                     cached_skills: Vec::new(),
+                    side_chat_embedded: false,
                 },
                 None,
                 Appearance::Light.colors(),
@@ -260,6 +261,7 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
                         thread: Some(thread),
                         pending: None,
                         cached_skills: Vec::new(),
+                        side_chat_embedded: false,
                     },
                     None,
                     Appearance::Light.colors(),
@@ -368,6 +370,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
                 thread: Some(thread),
                 pending: None,
                 cached_skills: Vec::new(),
+                side_chat_embedded: false,
             },
             Some(&session),
             Appearance::Light.colors(),
@@ -404,7 +407,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
         })
         .ok_or("thumbnail did not open")?;
     let mut wb = Workbench::default();
-    let _ = wb.open_gallery(selection, false);
+    let _ = wb.open_gallery(selection, gallery::Origin::Main);
     for (event, name) in [
         (None, "second.png"),
         (Some(true), "first.png"),
@@ -1310,7 +1313,7 @@ async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
         let _ = wb.update(message, &state, &mut settings);
     }
     assert!(matches!(wb.search, search::Search::Closed));
-    assert_eq!(wb.right_panel.active(), Some(Surface::Files));
+    assert_eq!(wb.right_panel.active(), Some(&Surface::Files));
     session.shutdown().await;
     Ok(())
 }
@@ -1779,6 +1782,7 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
                 thread: Some(thread),
                 pending: None,
                 cached_skills: Vec::new(),
+                side_chat_embedded: false,
             },
             None,
             Appearance::Light.colors(),
@@ -1876,7 +1880,7 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
     let colors = appearance.colors();
     let theme = appearance.theme();
 
-    let render = |tree: &mut Tree, renderer: &mut Renderer, cursor: Option<Point>| {
+    let step = |tree: &mut Tree, renderer: &mut Renderer, event: Event, cursor: Option<Point>| {
         let mut element = transcript.view(
             transcript::Conversation {
                 workspace: &empty_ws,
@@ -1884,6 +1888,7 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
                 thread: Some(thread),
                 pending: None,
                 cached_skills: Vec::new(),
+                side_chat_embedded: false,
             },
             None,
             colors,
@@ -1901,9 +1906,6 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
         let mut labels = Labels::default();
         widget.operate(tree, layout, renderer, &mut labels);
         let cursor_state = cursor.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
-        let event = cursor.map_or(Event::Mouse(mouse::Event::CursorLeft), |position| {
-            Event::Mouse(mouse::Event::CursorMoved { position })
-        });
         let mut messages = Vec::new();
         widget.update(
             tree,
@@ -1926,6 +1928,13 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
             &viewport,
         );
         let pixels = renderer.screenshot(Size::new(width, height), 1.0, colors.background);
+        (labels, pixels, messages)
+    };
+    let render = |tree: &mut Tree, renderer: &mut Renderer, cursor: Option<Point>| {
+        let event = cursor.map_or(Event::Mouse(mouse::Event::CursorLeft), |position| {
+            Event::Mouse(mouse::Event::CursorMoved { position })
+        });
+        let (labels, pixels, _) = step(tree, renderer, event, cursor);
         (labels, pixels)
     };
 
@@ -1991,6 +2000,55 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
     assert!(has_ink(&user_pixels, user_copy));
     assert!(!has_ink(&user_pixels, assistant_copy));
     assert_eq!(user_labels.at("Assistant reply"), Some(reply_point));
+
+    // Clicking the user copy button emits Copy without pinning it visible or
+    // lighting a focus ring after leaving and pressing a shortcut key.
+    let _ = step(
+        &mut tree,
+        &mut renderer,
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: user_copy,
+        }),
+        Some(user_copy),
+    );
+    let _ = step(
+        &mut tree,
+        &mut renderer,
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Some(user_copy),
+    );
+    let (_, _, copy_messages) = step(
+        &mut tree,
+        &mut renderer,
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        Some(user_copy),
+    );
+    assert!(
+        matches!(copy_messages.as_slice(), [transcript::Message::Copy(text)] if text == "Hello")
+    );
+
+    // Leaving the message hides the copy button immediately, even after a key press.
+    let (_, after_click_left_pixels) = render(&mut tree, &mut renderer, None);
+    assert!(!has_ink(&after_click_left_pixels, user_copy));
+
+    let key = iced::keyboard::Key::Character("v".into());
+    let (_, after_key_pixels, _) = step(
+        &mut tree,
+        &mut renderer,
+        Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        }),
+        None,
+    );
+    assert!(!has_ink(&after_key_pixels, user_copy));
 
     // Hovering the assistant reply reveals only the assistant footer without shifting layout.
     let (assistant_labels, assistant_pixels) = render(&mut tree, &mut renderer, Some(reply_point));
@@ -2307,6 +2365,7 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
                 thread: Some(thread),
                 pending: None,
                 cached_skills: Vec::new(),
+                side_chat_embedded: false,
             },
             None,
             Appearance::Light.colors(),
@@ -3299,6 +3358,7 @@ async fn multiline_command_stays_single_line_until_expanded()
                     thread: Some(thread),
                     pending: None,
                     cached_skills: Vec::new(),
+                    side_chat_embedded: false,
                 },
                 None,
                 Appearance::Light.colors(),
@@ -3511,6 +3571,7 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
                     thread: Some(main_thread),
                     pending: None,
                     cached_skills: Vec::new(),
+                    side_chat_embedded: false,
                 },
                 None,
                 Appearance::Light.colors(),
@@ -3850,6 +3911,7 @@ async fn model_change_and_compaction_dividers_render_across_locales()
                     thread: Some(thread),
                     pending: None,
                     cached_skills: Vec::new(),
+                    side_chat_embedded: false,
                 },
                 None,
                 Appearance::Light.colors(),
@@ -4631,5 +4693,549 @@ async fn capture_draft_dock_transition() -> Result<(), Box<dyn std::error::Error
     })?;
 
     println!("all frames saved to {}", out_dir.display());
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_and_question_cards_float_above_composer_without_compressing_buttons()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{ApprovalKind, ApprovalPrompt, PendingApproval, PendingQuestion};
+
+    let directory = tempfile::tempdir()?;
+    let settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "thread".into(),
+        "project".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = state.workspace.thread_mut("thread")?;
+    thread.begin("prompt".into(), "Run tool".into(), None)?;
+    let run = thread.runs.last_mut().ok_or("missing active run")?;
+    run.approvals.push(PendingApproval {
+        id: uuid::Uuid::new_v4(),
+        created_at: String::new(),
+        prompt: ApprovalPrompt {
+            kind: ApprovalKind::McpElicitation,
+            detail: Some("moor".into()),
+            directory: None,
+            reason: Some(
+                "Allow the moor MCP server to run tool \"openaideveloperdocs__list_openai_docs\"?"
+                    .into(),
+            ),
+            can_approve: true,
+        },
+    });
+
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let mut ui = Interface::new(Size::new(1100.0, 560.0)).await?;
+    let (approval_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+
+    let shell = approval_labels
+        .containers
+        .get(&Id::from("composer-shell"))
+        .copied()
+        .ok_or("missing composer-shell")?;
+    let approval_card = approval_labels
+        .containers
+        .get(&Id::from("composer-approval"))
+        .copied()
+        .ok_or("missing composer-approval")?;
+    assert!(
+        approval_card.y + approval_card.height < shell.y,
+        "approval card {approval_card:?} must sit independently above composer-shell {shell:?}"
+    );
+    assert!((approval_card.width - shell.width).abs() < 2.0);
+    let allow = approval_labels
+        .text_bounds("Allow once")
+        .ok_or("missing Allow once label")?;
+    let decline = approval_labels
+        .text_bounds("Decline")
+        .ok_or("missing Decline label")?;
+    assert!(allow.y >= approval_card.y);
+    assert!(allow.y + allow.height <= approval_card.y + approval_card.height);
+    assert!((allow.y - decline.y).abs() < 2.0);
+
+    // Switch to a multi-option user selection question on the same compact viewport.
+    let thread = state.workspace.thread_mut("thread")?;
+    let run = thread.runs.last_mut().ok_or("missing active run")?;
+    run.approvals.clear();
+    run.questions.push(PendingQuestion {
+        id: uuid::Uuid::new_v4(),
+        created_at: String::new(),
+        message_response: true,
+        questions: vec![serde_json::json!({
+            "id": "choice",
+            "header": "Architecture",
+            "question": "Pick one",
+            "options": [
+                {
+                    "label": "Option A — Standalone prompt card",
+                    "description": "Keeps the approval and question UI cleanly above the composer with full width and readable typography."
+                },
+                {
+                    "label": "Option B — Compact list item",
+                    "description": "Long description text that wraps smoothly inside the scrollable body without shrinking action buttons."
+                },
+                {
+                    "label": "Option C — Third choice",
+                    "description": "Extra option to force vertical scrolling on a 560px viewport."
+                },
+                {
+                    "label": "Option D — Fourth choice",
+                    "description": "Extra option to ensure bottom Submit/Dismiss controls stay completely visible."
+                },
+                {
+                    "label": "Option E — Fifth choice",
+                    "description": "Additional overflowing option inside the vertical scroll area."
+                }
+            ]
+        })],
+    });
+    let _ = wb.sync(&state);
+    let (question_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+
+    let shell = question_labels
+        .containers
+        .get(&Id::from("composer-shell"))
+        .copied()
+        .ok_or("missing composer-shell with question")?;
+    let question_card = question_labels
+        .containers
+        .get(&Id::from("composer-question"))
+        .copied()
+        .ok_or("missing composer-question")?;
+    assert!(
+        question_card.y + question_card.height < shell.y,
+        "question card {question_card:?} must sit independently above composer-shell {shell:?}"
+    );
+    assert!((question_card.width - shell.width).abs() < 2.0);
+
+    let option_a = question_labels
+        .text_bounds("Option A — Standalone prompt card")
+        .ok_or("missing option A label")?;
+    assert!(
+        option_a.width > 180.0,
+        "option label must not be horizontally compressed to prompt width: {option_a:?}"
+    );
+
+    let submit = question_labels
+        .text_bounds("Submit answers")
+        .ok_or("missing Submit answers button")?;
+    let dismiss = question_labels
+        .text_bounds("Dismiss")
+        .ok_or("missing Dismiss button")?;
+    assert!(
+        submit.y + submit.height <= question_card.y + question_card.height,
+        "Submit button {submit:?} must stay unclipped inside question card {question_card:?}"
+    );
+    assert!((submit.y - dismiss.y).abs() < 2.0);
+    assert!(
+        question_card.y + question_card.height - submit.y >= 16.0,
+        "Submit button row must retain vertical breathing room"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let project_root = directory.path().join("network-check");
+    std::fs::create_dir_all(&project_root)?;
+    let session = Session::open_with_config(
+        &directory.path().join("state"),
+        ice::config::ConfigFile::new(directory.path().join("config.toml")),
+    )?;
+    let expected_host = session.environment().name.clone();
+    let project = session.open_project(&project_root, directory.path())?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.show_details = false;
+    let mut state = Backend::default();
+    state.workspace = session.snapshot()?;
+    state.session = Some(session);
+    state.workspace.open_thread(
+        "thread-1".into(),
+        project.id,
+        "Inspect local bandwidth usage".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
+    let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+
+    let row_bounds = *labels
+        .containers
+        .get(&Id::from("thread-row/thread-1"))
+        .ok_or("missing thread-row/thread-1")?;
+    let in_row = |needle: &str| {
+        labels
+            .text
+            .iter()
+            .find(|(text, bounds)| text == needle && row_bounds.contains(bounds.center()))
+            .map(|(_, bounds)| *bounds)
+    };
+
+    let project_bounds = in_row("network-check").ok_or("missing project directory on line 1")?;
+    let title_bounds =
+        in_row("Inspect local bandwidth usage").ok_or("missing thread title on line 2")?;
+    let host_bounds = in_row(&expected_host).ok_or("missing environment hostname on line 3")?;
+    let badge_bounds = in_row("NC").ok_or("missing project initials badge")?;
+
+    assert!(
+        project_bounds.y < title_bounds.y && title_bounds.y < host_bounds.y,
+        "thread card must stack project ({project_bounds:?}) -> title ({title_bounds:?}) -> host ({host_bounds:?})"
+    );
+    assert!(
+        (title_bounds.x - badge_bounds.x).abs() < 8.0,
+        "thread title ({title_bounds:?}) must align with card left edge ({badge_bounds:?}) without badge indent"
+    );
+    assert!(
+        row_bounds.height <= 68.0,
+        "thread card height ({}) must stay aligned with T3 Code's 4.875rem (~62.4px logical) budget",
+        row_bounds.height
+    );
+    assert!(
+        title_bounds.height < settings.preferences.typography.chat_size() * 1.35,
+        "sidebar thread title height ({}) must stay smaller than chat body line height",
+        title_bounds.height
+    );
+
+    // Selected idle thread pins inline Settle quick action on Line 1 without triggering thread switch.
+    let settle_point = labels.at("Settle").ok_or("missing inline Settle action")?;
+    let mut emitted = Vec::new();
+    for event in [
+        mouse::Event::CursorMoved {
+            position: settle_point,
+        },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        emitted.extend(
+            ui.prepare(
+                wb.view(&state, &settings, ui.viewport, false),
+                Some((Event::Mouse(event), settle_point)),
+            )
+            .1,
+        );
+    }
+    let mut settled = false;
+    let mut selected_thread = false;
+    for message in emitted {
+        if let Message::Sidebar(sidebar_msg) = message {
+            match wb.sidebar.update(sidebar_msg) {
+                sidebar::Action::ThreadMutation {
+                    thread_id,
+                    mutation: ice::orchestration::ThreadMutation::Settle,
+                } if thread_id == "thread-1" => settled = true,
+                sidebar::Action::Thread(_) => selected_thread = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        settled,
+        "inline Settle action must emit ThreadMutation::Settle"
+    );
+    assert!(
+        !selected_thread,
+        "clicking inline Settle must not also fire outer row selection"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn side_chat_multi_tab_details_promotion_and_waiting_banner()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{ApprovalKind, ApprovalPrompt, PendingApproval, RunStatus, SideChat};
+
+    let directory = tempfile::tempdir()?;
+    let project_root = directory.path().join("demo");
+    let state_dir = directory.path().join("state");
+    std::fs::create_dir_all(&project_root)?;
+    std::fs::create_dir_all(&state_dir)?;
+    let config = ice::config::ConfigFile::new(directory.path().join("config.toml"));
+    std::fs::write(
+        config.path(),
+        ["codex", "claude", "opencode", "pi"]
+            .map(|id| format!("[providers.{id}]\ndriver = \"{id}\"\nenabled = false\n"))
+            .concat(),
+    )?;
+
+    // Pre-seed workspace.json with a Claude main thread + one existing used side chat.
+    let mut seed = Workspace::default();
+    seed.add_project(
+        "project-1".into(),
+        project_root.clone(),
+        "demo".into(),
+        None,
+    )?;
+    let claude_model = ModelSelection {
+        instance_id: "claude".into(),
+        model: "claude-sonnet-4-6".into(),
+    };
+    seed.open_thread(
+        "parent-1".into(),
+        "project-1".into(),
+        "Parent Claude Thread".into(),
+        claude_model.clone(),
+    )?;
+    seed.open_thread(
+        "side-used".into(),
+        "project-1".into(),
+        "Inspect retry bug".into(),
+        claude_model,
+    )?;
+    let parent_capture = SideChat::capture(seed.threads.get("parent-1").ok_or("parent-1")?);
+    {
+        let side = seed.thread_mut("side-used")?;
+        side.side_chat = Some(parent_capture);
+        side.metadata.parent_thread = Some("parent-1".into());
+        side.begin("sm1".into(), "Why did retry loop?".into(), None)?;
+        if let Some(run) = side.runs.last_mut() {
+            run.update_reply("sr1".into(), "Backoff was reset on timeout.", true);
+            run.finish(RunStatus::Completed, None);
+        }
+    }
+    std::fs::write(state_dir.join("workspace.json"), serde_json::to_vec(&seed)?)?;
+
+    let session = Session::open_with_config(&state_dir, config)?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.show_details = true;
+
+    // Legacy SavedPanel with unit `"side-chat"` must deserialize cleanly alongside keyed side chats.
+    let saved_legacy: SavedPanel = serde_json::from_value(serde_json::json!({
+        "scope": {
+            "environment": session.environment().id,
+            "project": "project-1",
+            "thread": "parent-1"
+        },
+        "tabs": {
+            "layout": "split",
+            "opened": ["files", "side-chat", "side-chat:kept-1"],
+            "active": "side-chat:kept-1"
+        }
+    }))?;
+    let saved_json = serde_json::to_value(&saved_legacy)?;
+    assert_eq!(
+        saved_json["tabs"]["opened"],
+        serde_json::json!(["files", "side-chat:kept-1"])
+    );
+    assert_eq!(
+        saved_json["tabs"]["active"],
+        serde_json::json!("side-chat:kept-1")
+    );
+
+    let mut state = Backend::default();
+    state.session = Some(session.clone());
+    state.workspace = session.snapshot()?;
+    state.providers = Some(serde_json::from_value(serde_json::json!({
+        "claude": {
+            "instance_id": "claude",
+            "display_name": "Claude",
+            "driver": "claude",
+            "enabled": true,
+            "available": true,
+            "installed": true,
+            "checked_at": "",
+            "models": [{
+                "slug": "claude-sonnet-4-6",
+                "name": "Claude Sonnet 4.6",
+                "is_default": true,
+                "reasoning_efforts": [],
+                "supports_fast": false
+            }]
+        }
+    }))?);
+
+    let mut wb = Workbench::default();
+    wb.restore(&settings);
+    let _ = wb.sync(&state);
+    assert_eq!(wb.thread.as_deref(), Some("parent-1"));
+    assert!(
+        wb.right_panel_availability(&state).side_chat,
+        "non-Codex main thread must allow Side chat"
+    );
+
+    // Open two fresh side chats in Right Panel -> two independent SideChat tabs.
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::NewSideChat),
+        &state,
+        &mut settings,
+    );
+    state.workspace = session.snapshot()?;
+    let _ = wb.sync(&state);
+    let Some(Surface::SideChat(first_side)) = wb.right_panel.active().cloned() else {
+        return Err("expected first SideChat tab active".into());
+    };
+
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::NewSideChat),
+        &state,
+        &mut settings,
+    );
+    state.workspace = session.snapshot()?;
+    let _ = wb.sync(&state);
+    let Some(Surface::SideChat(second_side)) = wb.right_panel.active().cloned() else {
+        return Err("expected second SideChat tab active".into());
+    };
+    assert_ne!(first_side, second_side);
+
+    let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
+    let (pane_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(
+        pane_labels.at("Context from").is_some(),
+        "side chat transcript must show Context from divider"
+    );
+    assert!(
+        pane_labels.at("Add to chat").is_some(),
+        "side chat header must show Add to chat button"
+    );
+
+    // Closing unused side chat tabs auto-deletes them from the persisted Session.
+    for unused in [&second_side, &first_side] {
+        let _ = wb.update(
+            Message::RightPanel(right_panel::Message::Close(Surface::SideChat(
+                unused.clone(),
+            ))),
+            &state,
+            &mut settings,
+        );
+    }
+    state.workspace = session.snapshot()?;
+    let _ = wb.sync(&state);
+    assert!(
+        !state.workspace.threads.contains_key(&second_side)
+            && !state.workspace.threads.contains_key(&first_side),
+        "closing unused side chats must auto-delete them"
+    );
+
+    // Open the persisted used side chat, then close its tab -> must be preserved!
+    let _ = wb.update(
+        Message::OpenSideChatInPanel("side-used".into()),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(
+        wb.right_panel.active(),
+        Some(&Surface::SideChat("side-used".into()))
+    );
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Close(Surface::SideChat(
+            "side-used".into(),
+        ))),
+        &state,
+        &mut settings,
+    );
+    state.workspace = session.snapshot()?;
+    let _ = wb.sync(&state);
+    assert!(
+        state.workspace.threads.contains_key("side-used"),
+        "closing a used side chat must preserve it"
+    );
+
+    // Close right panel so Details is visible and test waiting banner when side-used has an active approval.
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Toggle),
+        &state,
+        &mut settings,
+    );
+    {
+        let side = state.workspace.thread_mut("side-used")?;
+        side.begin("sm2".into(), "Run status".into(), None)?;
+        let run = side.runs.last_mut().ok_or("missing active run")?;
+        run.approvals.push(PendingApproval {
+            id: uuid::Uuid::new_v4(),
+            created_at: String::new(),
+            prompt: ApprovalPrompt {
+                kind: ApprovalKind::Command,
+                detail: Some("git status".into()),
+                directory: None,
+                reason: None,
+                can_approve: true,
+            },
+        });
+    }
+    let _ = wb.sync(&state);
+    let (main_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(
+        main_labels.at("Side chat waiting").is_some(),
+        "main thread must show waiting banner when hidden side chat needs approval"
+    );
+    assert!(
+        main_labels.at("Open approval").is_some(),
+        "waiting banner must offer Open approval button"
+    );
+    assert!(
+        main_labels.at("Inspect retry bug").is_some(),
+        "Thread Details Side chats section must list the preserved side chat"
+    );
+
+    // Clicking Open approval opens the side chat tab in Right Panel and hides the waiting banner.
+    let _ = wb.update(
+        Message::OpenSideChatInPanel("side-used".into()),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(
+        wb.right_panel.active(),
+        Some(&Surface::SideChat("side-used".into()))
+    );
+
+    // Add to chat inserts the side chat markdown link into parent composer.
+    let link = session
+        .environment()
+        .thread_markdown_link("side-used", "Inspect retry bug");
+    let _ = wb.composer.append_text(link);
+    assert!(wb.composer.text().contains("side-used"));
+
+    // Promote side chat to main view: closes right panel tab without deleting, opens in main view, highlights parent in sidebar.
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::PromoteSideChat("side-used".into())),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(wb.thread.as_deref(), Some("side-used"));
+    assert_eq!(
+        listed_ancestor(&state.workspace, "side-used"),
+        "parent-1",
+        "promoted side chat must keep parent highlighted in sidebar"
+    );
+    assert!(
+        session.snapshot()?.threads.contains_key("side-used"),
+        "promoting a side chat must never delete it"
+    );
+    let (promoted_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(
+        promoted_labels.at("Context from").is_some(),
+        "promoted side chat in main view must display Context from parent divider"
+    );
+
+    // Clicking ice-thread:// reference to the side chat returns to parent main view + opens SideChat tab in Right Panel.
+    let ref_uri = session.environment().thread_reference("side-used");
+    let _ = wb.open_transcript_link(&ref_uri, &state, false);
+    assert_eq!(wb.thread.as_deref(), Some("parent-1"));
+    assert_eq!(
+        wb.right_panel.active(),
+        Some(&Surface::SideChat("side-used".into()))
+    );
+
+    session.shutdown().await;
     Ok(())
 }

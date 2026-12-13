@@ -31,7 +31,7 @@ use uuid::Uuid;
 use super::{composer::PendingMessage, gallery, right_panel::patch};
 use crate::app::{
     i18n, motion,
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
 };
 
 mod cards;
@@ -51,6 +51,7 @@ pub(super) struct Conversation<'a> {
     pub(super) thread: Option<&'a Thread>,
     pub(super) pending: Option<&'a PendingMessage>,
     pub(super) cached_skills: Vec<&'a Skill>,
+    pub(super) side_chat_embedded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -809,12 +810,14 @@ impl Transcript {
             thread,
             pending,
             cached_skills,
+            side_chat_embedded,
         } = conversation;
+        let is_side_chat = thread.is_some_and(Thread::is_side_chat);
         let runs = thread.map_or(&[][..], |thread| thread.runs.as_slice());
         let pending =
             pending.filter(|pending| !runs.iter().rev().any(|run| run.message_id == pending.id));
         let thread_id = thread
-            .filter(|_| !runs.is_empty())
+            .filter(|_| !runs.is_empty() || is_side_chat)
             .map(|thread| thread.id.as_str())
             .or_else(|| pending.map(|message| message.thread.as_str()));
         let Some(thread_id) = thread_id else {
@@ -828,7 +831,7 @@ impl Transcript {
             let empty_state = column![
                 badge,
                 text(tt.new_thread)
-                    .size(TypeScale::SUBTITLE)
+                    .size(style::text_base())
                     .font(style::ui_font_semibold())
                     .color(cs.text),
             ]
@@ -843,6 +846,14 @@ impl Transcript {
         let mut turns = column![]
             .spacing(preferences.typography.chat_size() * 2.4)
             .width(Fill);
+        if let Some(side) = thread.and_then(|thread| thread.side_chat.as_ref()) {
+            turns = turns.push(side_chat_context_divider(
+                workspace,
+                &side.parent_id,
+                side_chat_embedded,
+                cs,
+            ));
+        }
         let selection = selection::Document::default();
         let cards = cards::Cards {
             selection: &selection,
@@ -1173,7 +1184,7 @@ impl Transcript {
                     row![
                         lucide::ARROW_DOWN.sized(13).color(pill_cs.text),
                         text(tt.jump_to_latest)
-                            .size(TypeScale::CAPTION)
+                            .size(style::text_xs())
                             .font(style::ui_font_medium())
                             .color(pill_cs.text),
                     ]
@@ -1191,11 +1202,16 @@ impl Transcript {
                 pill_cs.dark,
                 pill_cs.opacity,
             );
+            let jump_id = if is_side_chat {
+                iced::widget::Id::from(format!("jump-to-latest/{thread_id}"))
+            } else {
+                iced::widget::Id::from("jump-to-latest")
+            };
             let pill = motion::reveal(
                 iced::Vector::new(0.0, motion::lerp(5.0, 0.0, jump_progress)),
                 1.0,
                 jump_progress,
-                container(latest).id("jump-to-latest"),
+                container(latest).id(jump_id),
             )
             .interactive(jump_visible);
             base = base.push(
@@ -1337,7 +1353,7 @@ fn preview_panel<'a>(
 ) -> Element<'a, Message> {
     let header = row![
         text(title.to_owned())
-            .size(TypeScale::SUBTITLE)
+            .size(style::text_base())
             .font(style::ui_font_semibold())
             .color(cs.text)
             .width(Fill),
@@ -1604,4 +1620,62 @@ fn build_prompt_skills<'a>(
         }
     }
     map
+}
+
+fn side_chat_context_divider<'a>(
+    workspace: &'a Workspace,
+    parent_id: &str,
+    embedded: bool,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let pt = i18n::panels();
+    let parent_title = workspace
+        .threads
+        .get(parent_id)
+        .map(|thread| thread.title.as_str())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(pt.side_chat_parent_thread);
+    let label_row = row![
+        lucide::MESSAGES_SQUARE.sized(12).color(cs.muted),
+        style::ui_text(pt.side_chat_context_from)
+            .size(style::text_xs())
+            .color(cs.muted),
+        style::ui_text("·").size(style::text_xs()).color(cs.muted),
+        style::ui_text(super::sidebar::short(parent_title, 42))
+            .size(style::text_xs())
+            .font(if embedded {
+                style::ui_font()
+            } else {
+                style::ui_font_medium()
+            })
+            .color(if embedded { cs.muted } else { cs.text }),
+    ]
+    .spacing(5)
+    .align_y(iced::Center);
+    let badge: Element<'a, Message> = if embedded {
+        container(label_row).padding([2, 6]).into()
+    } else {
+        ice_ui::tooltip::tooltip(
+            style::bordered_surface(
+                style::control_with(label_row, ButtonStyle::Quiet)
+                    .size(shadcn_iced::button::Size::Xs)
+                    .padding_x(8.0)
+                    .on_press(Message::OpenThread(parent_id.to_owned())),
+                cs.surface_subtle,
+                cs.border_subtle,
+                Radius::PILL,
+            ),
+            pt.side_chat_open_parent,
+        )
+        .into()
+    };
+    let line = || container(style::hairline_h(cs.border_subtle, 0.0)).width(Fill);
+    container(
+        row![line(), badge, line()]
+            .spacing(10)
+            .align_y(iced::Center),
+    )
+    .padding([2, 0])
+    .width(Fill)
+    .into()
 }

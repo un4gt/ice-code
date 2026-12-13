@@ -534,10 +534,10 @@ fn changes_row(comparison: &Comparison, cs: Colors) -> Element<'_, Message> {
 fn counts<'a>(added: u64, removed: u64, cs: Colors) -> Element<'a, Message> {
     row![
         style::ui_text(format!("+{added}"))
-            .size(style::scaled(12.0))
+            .size(style::text_xs())
             .color(cs.success),
         style::ui_text(format!("−{removed}"))
-            .size(style::scaled(12.0))
+            .size(style::text_xs())
             .color(cs.danger)
     ]
     .align_y(Center)

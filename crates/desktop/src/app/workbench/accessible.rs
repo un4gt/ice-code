@@ -59,7 +59,7 @@ impl Workbench {
                 .value(self.composer.text()),
         );
         for (id, label, action) in [
-            ("composer-send", pt.side_chat_send, composer::Message::Send),
+            ("composer-send", pt.accessible_send, composer::Message::Send),
             ("composer-stop", pt.accessible_stop, composer::Message::Stop),
         ] {
             let mut control = Control::new(Role::Button, label);

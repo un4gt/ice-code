@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io, path::PathBuf};
+use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
@@ -219,10 +219,34 @@ impl Workspace {
             }
             ThreadMutation::Archive(true) => {
                 if thread.metadata.archived_at.is_none() {
-                    thread.metadata.archived_at = Some(format_date(now)?);
+                    let archived_at = format_date(now)?;
+                    thread.metadata.archived_at = Some(archived_at.clone());
+                    for child in self.threads.values_mut() {
+                        if child.is_side_chat_of(id)
+                            && child.metadata.archived_at.is_none()
+                            && !child.has_active_run()
+                        {
+                            Arc::make_mut(child).metadata.archived_at = Some(archived_at.clone());
+                        }
+                    }
                 }
             }
-            ThreadMutation::Archive(false) => thread.metadata.archived_at = None,
+            ThreadMutation::Archive(false) => {
+                let previous = thread.metadata.archived_at.take();
+                if let Some(previous) = previous {
+                    for child in self.threads.values_mut() {
+                        if child.is_side_chat_of(id)
+                            && child
+                                .metadata
+                                .archived_at
+                                .as_deref()
+                                .is_some_and(|stamp| stamp >= previous.as_str())
+                        {
+                            Arc::make_mut(child).metadata.archived_at = None;
+                        }
+                    }
+                }
+            }
             ThreadMutation::Delete => {
                 if thread.has_active_run()
                     || self
@@ -235,8 +259,16 @@ impl Workspace {
                         "Stop the active run before deleting the thread",
                     ));
                 }
+                let removed: Vec<String> = self
+                    .threads
+                    .iter()
+                    .filter(|(key, thread)| key.as_str() == id || thread.is_side_chat_of(id))
+                    .map(|(key, _)| key.clone())
+                    .collect();
                 self.threads
                     .retain(|key, thread| key != id && !thread.is_side_chat_of(id));
+                self.context_transfers
+                    .retain(|transfer| !removed.contains(&transfer.target_thread));
             }
         }
         Ok(())

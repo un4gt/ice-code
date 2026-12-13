@@ -11,7 +11,7 @@ use ice_code_server::{
 };
 use ice_ui::{breadcrumb, menu};
 use iced::{
-    Center, Color, Element, Fill, Padding, Shadow, Size, Task, Vector, border,
+    Center, Color, Element, Fill, Padding, Size, Task, border,
     widget::{Space, column, container, row, text},
 };
 use serde::{Deserialize, Serialize};
@@ -572,6 +572,7 @@ impl Usage {
         &'a self,
         base: Element<'a, workbench::Message>,
         viewport: Size,
+        scale_factor: f32,
         cs: Colors,
     ) -> Element<'a, workbench::Message> {
         let inset: f32 = if viewport.width >= 1024.0 { 40.0 } else { 24.0 };
@@ -588,7 +589,7 @@ impl Usage {
             motion::modal_reveal(
                 progress,
                 open,
-                self.view(width, viewport.width >= 1024.0, modal_cs),
+                self.view(width, viewport.width >= 1024.0, scale_factor, modal_cs),
             )
             .into()
         } else {
@@ -605,10 +606,8 @@ impl Usage {
             .into()
     }
 
-    fn view(&self, width: f32, wide: bool, cs: Colors) -> Element<'_, Message> {
+    fn view(&self, width: f32, wide: bool, scale_factor: f32, cs: Colors) -> Element<'_, Message> {
         let ut = i18n::usage();
-        let metric = self.preferences.metric;
-        let period = self.preferences.period;
         let model_progress = self.model_presence.progress();
         let model_open = self.model_presence.is_open();
         let model_cs = cs.with_alpha(motion::modal_opacity(model_progress, model_open));
@@ -632,8 +631,8 @@ impl Usage {
                         amounts,
                         report.total,
                         single,
-                        metric,
-                        period,
+                        &self.preferences,
+                        scale_factor,
                         model_cs,
                     ))
                 });
@@ -654,9 +653,9 @@ impl Usage {
                     content = content.push(overview::view(
                         report,
                         self.by_time,
-                        metric,
-                        period,
+                        &self.preferences,
                         wide,
+                        scale_factor,
                         cs,
                     ));
                 }
@@ -687,6 +686,8 @@ impl Usage {
         .max_width(1280)
         .max_height(960)
         .clip(true)
+        // The border and backdrop separate the panel. A large blurred shadow
+        // accumulates outside the repainted region on partial software redraws.
         .style(move |theme| container::Style {
             background: Some(cs.background.into()),
             text_color: Some(cs.text),
@@ -698,11 +699,6 @@ impl Usage {
                         .scale_alpha(cs.opacity),
                 )
                 .width(1),
-            shadow: Shadow {
-                color: Color::BLACK.scale_alpha(0.24 * cs.opacity),
-                offset: Vector::new(0.0, 10.0),
-                blur_radius: 26.0,
-            },
             ..Default::default()
         });
         let model_mounted = self.model_presence.is_mounted() && model.is_some();

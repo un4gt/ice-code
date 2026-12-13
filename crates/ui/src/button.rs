@@ -223,9 +223,11 @@ fn size_gap(size: Size) -> f32 {
     }
 }
 
-fn size_line_height(size: Size) -> text::LineHeight {
+fn size_line_height(size: Size, text_size: f32) -> text::LineHeight {
     match size {
-        Size::Sm | Size::IconSm => text::LineHeight::Absolute(iced::Pixels(20.0)),
+        Size::Sm | Size::IconSm => {
+            text::LineHeight::Absolute(iced::Pixels(20.0_f32.max(crate::line_height_px(text_size))))
+        }
         _ => text::LineHeight::default(),
     }
 }
@@ -236,7 +238,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
         let icon_size = size.icon_size();
         let scale = crate::ui_scale();
         let text_size = button.text_size.unwrap_or_else(|| size.text_size() * scale);
-        let default_height = if size.is_icon() || scale <= 1.0 {
+        let default_height = if size.is_icon() {
             size.height()
         } else {
             size.height()
@@ -262,7 +264,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
         let label = match button.content {
             Content::Label(label) => text(label)
                 .size(text_size)
-                .line_height(size_line_height(size))
+                .line_height(size_line_height(size, text_size))
                 .font(crate::ui_font_medium())
                 .wrapping(text::Wrapping::None)
                 .into(),
@@ -343,7 +345,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             }
         };
 
-        Pressable::new(content)
+        let pressable = Pressable::new(content)
             .on_press_maybe(button.on_press)
             .disabled(button.disabled)
             .focusable(true)
@@ -371,9 +373,9 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                     button_style.text_color = t.palette.foreground;
                 }
 
-                if focused && !(variant == Variant::Outline && t.is_dark()) {
+                if focused {
                     button_style.border.color = if variant == Variant::Destructive {
-                        alpha(t.palette.destructive, 0.4)
+                        alpha(t.palette.destructive, 0.5)
                     } else {
                         t.palette.ring
                     };
@@ -386,26 +388,9 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 };
 
                 button_style
-            })
-            .ring(move |theme, _status, focused| {
-                focused.then(|| {
-                    let t = tokens(theme);
-                    let mut ring = style::ring(
-                        &t,
-                        if position == style::Position::Middle {
-                            0.0
-                        } else {
-                            radius(&t)
-                        },
-                    );
-                    if variant == Variant::Destructive {
-                        ring.color =
-                            alpha(t.palette.destructive, if t.is_dark() { 0.4 } else { 0.2 });
-                    }
-                    ring
-                })
-            })
-            .into()
+            });
+
+        crate::blur_pointer_focus(pressable)
     }
 }
 
@@ -501,13 +486,30 @@ fn transparent_border(radius: f32) -> Border {
 
 #[cfg(test)]
 mod tests {
-    use iced::advanced::layout::Limits;
+    use iced::advanced::layout::{Layout, Limits};
     use iced::advanced::renderer::Headless;
     use iced::advanced::widget::Tree;
+    use iced::advanced::{Shell, clipboard};
+    use iced::keyboard::{self, Modifiers, key::Named};
     use iced::widget::{Space, column, text};
-    use iced::{Font, Length, Pixels, Size as Viewport};
+    use iced::{Event, Font, Length, Pixels, Point, Rectangle, Size as Viewport, mouse};
+    use shadcn_iced::primitive::focus;
 
     use super::*;
+
+    fn key_pressed(key: keyboard::Key, modifiers: Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
 
     #[tokio::test]
     async fn shrink_height_allows_multiline_card_content_to_expand() -> Result<(), &'static str> {
@@ -538,6 +540,100 @@ mod tests {
             "expected card height > 60px, got {}",
             layout.size().height
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pointer_click_releases_focus_while_keyboard_focus_still_activates()
+    -> Result<(), &'static str> {
+        let mut element: Element<'_, ()> = button("Copy").on_press(()).into();
+        let mut tree = Tree::new(&element);
+        let renderer = <iced::Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(crate::DEFAULT_TEXT_SIZE),
+            Some("tiny-skia"),
+        )
+        .await
+        .ok_or("headless renderer")?;
+        let viewport = Rectangle::with_size(Viewport::new(200.0, 80.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Viewport::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let center = layout.bounds().center();
+
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: center }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Available(center),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        assert_eq!(messages.len(), 1);
+
+        // Subsequent keypresses (e.g. Ctrl+V or Enter) must not light up or re-trigger the button.
+        let mut key_messages = Vec::new();
+        for event in [
+            key_pressed(keyboard::Key::Character("v".into()), Modifiers::CTRL),
+            key_pressed(keyboard::Key::Named(Named::Enter), Modifiers::empty()),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Available(Point::new(190.0, 70.0)),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut key_messages),
+                &viewport,
+            );
+        }
+        assert!(key_messages.is_empty());
+
+        let mut any_focused = false;
+        let mut any_visible = false;
+        focus::for_each_control(&mut element, &mut tree, layout, &renderer, |_, control| {
+            any_focused |= control.is_focused();
+            any_visible |= control.is_visible();
+        });
+        assert!(!any_focused);
+        assert!(!any_visible);
+
+        // Keyboard focus (`Tab`) still shows visible focus and activates on Enter.
+        focus::for_each_control(&mut element, &mut tree, layout, &renderer, |_, control| {
+            control.focus_with_keyboard();
+        });
+        let enter = key_pressed(keyboard::Key::Named(Named::Enter), Modifiers::empty());
+        let mut keyboard_messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &enter,
+            layout,
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut keyboard_messages),
+            &viewport,
+        );
+        assert_eq!(keyboard_messages.len(), 1);
+
+        let mut visible_after_keyboard = false;
+        focus::for_each_control(&mut element, &mut tree, layout, &renderer, |_, control| {
+            visible_after_keyboard |= control.is_visible();
+        });
+        assert!(visible_after_keyboard);
         Ok(())
     }
 }

@@ -218,7 +218,15 @@ mod tests {
         let short = "This skill has a long summary that cannot fit into the remaining row width.";
         let full = "Complete skill description from the provider.";
         menu.extend(serde_json::from_value(serde_json::json!({"skills":[{"name":"git-commit","enabled":true,"path":"skills/git-commit","scope":"user","shortDescription":short,"description":full}]}))?, false);
-        let mut anchor = view(menu.view(Appearance::Light.colors()), 4., 1.0, true);
+        let mut anchor = view(
+            menu.view(
+                iced::widget::Id::from("composer-suggestions"),
+                Appearance::Light.colors(),
+            ),
+            4.,
+            1.0,
+            true,
+        );
         let mut tree = Tree::new(&anchor);
         let size = Size::new(300., 280.);
         let viewport = Rectangle::with_size(size);

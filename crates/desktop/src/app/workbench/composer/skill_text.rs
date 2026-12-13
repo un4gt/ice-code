@@ -336,6 +336,30 @@ impl DraftText {
         self.insert_file(self.cursor().position, path);
     }
 
+    pub(super) fn append_text(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let line = self.line_count().saturating_sub(1);
+        let (column, needs_space) = self
+            .line(line)
+            .map(|last| {
+                (
+                    last.text.len(),
+                    last.text.chars().last().is_some_and(|c| !c.is_whitespace()),
+                )
+            })
+            .unwrap_or_default();
+        self.move_to(Cursor {
+            position: Position { line, column },
+            selection: None,
+        });
+        if needs_space {
+            self.perform(Action::Edit(Edit::Insert(' ')));
+        }
+        self.perform_edit_or_motion(Action::Edit(Edit::Paste(std::sync::Arc::new(text))));
+    }
+
     pub(super) fn insert_file(&mut self, start: Position, path: String) {
         let file = FileMention::new(path);
         self.perform_edit_or_motion(Action::Edit(Edit::Paste(std::sync::Arc::new(

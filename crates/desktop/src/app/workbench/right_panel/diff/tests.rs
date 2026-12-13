@@ -1,5 +1,6 @@
 use super::super::{Layout, Message as PanelMessage, Panel as RightPanel, Surface, SurfaceMessage};
 use super::*;
+use crate::app::{backend::Backend, settings::Settings};
 use ice::{
     config::ConfigFile,
     orchestration::{ModelSelection, Workspace},
@@ -11,15 +12,15 @@ use std::{collections::VecDeque, fs, process::Command, time::Duration};
 async fn drive(
     panel: &mut RightPanel,
     task: Task<PanelMessage>,
-    session: &Session,
-    workspace: &Workspace,
+    backend: &Backend,
+    settings: &Settings,
 ) {
     let mut tasks = VecDeque::from([task]);
     while let Some(task) = tasks.pop_front() {
         if let Some(mut actions) = iced_runtime::task::into_stream(task) {
             while let Some(action) = actions.next().await {
                 if let iced_runtime::Action::Output(message) = action {
-                    tasks.push_back(panel.update(message, Some(session), workspace).0);
+                    tasks.push_back(panel.update(message, backend, settings).task);
                 }
             }
         }
@@ -89,38 +90,47 @@ async fn thread_switch_and_checkout_edits_keep_panels_and_selected_patch_in_sync
         )?;
     }
     ws.thread_mut("a")?.metadata.worktree_path = Some(other.clone());
+    let settings = Settings::load_for_test(temp.path());
+    let mut backend = Backend::default();
+    backend.session = Some(session.clone());
+    backend.workspace = ws.clone();
     let mut panel = RightPanel::default();
-    let select =
-        |panel: &mut RightPanel, id| panel.sync(Some((&project.id, id)), Some(&session), &ws);
+    let select = |panel: &mut RightPanel, id| {
+        panel.sync(
+            Some((&project.id, id)),
+            backend.session.as_ref(),
+            &backend.workspace,
+        )
+    };
     let task = select(&mut panel, "a");
-    drive(&mut panel, task, &session, &ws).await;
+    drive(&mut panel, task, &backend, &settings).await;
     let task = panel
-        .update(PanelMessage::Open(Surface::Diff), Some(&session), &ws)
-        .0;
-    drive(&mut panel, task, &session, &ws).await;
+        .update(PanelMessage::Open(Surface::Diff), &backend, &settings)
+        .task;
+    drive(&mut panel, task, &backend, &settings).await;
     let a = panel.scope.clone().ok_or("missing scope")?;
     let task = panel
         .update(
-            PanelMessage::Surface(a.clone(), SurfaceMessage::Diff(Message::Select(0))),
-            Some(&session),
-            &ws,
+            PanelMessage::surface(a.clone(), SurfaceMessage::Diff(Message::Select(0))),
+            &backend,
+            &settings,
         )
-        .0;
-    drive(&mut panel, task, &session, &ws).await;
-    let _ = panel.update(PanelMessage::Expand, Some(&session), &ws);
+        .task;
+    drive(&mut panel, task, &backend, &settings).await;
+    let _ = panel.update(PanelMessage::Expand, &backend, &settings);
 
-    let late = panel.refresh_diff(Some(&session));
+    let late = panel.refresh_diff(backend.session.as_ref());
     let task = select(&mut panel, "b");
-    drive(&mut panel, task, &session, &ws).await;
-    drive(&mut panel, late, &session, &ws).await;
+    drive(&mut panel, task, &backend, &settings).await;
+    drive(&mut panel, late, &backend, &settings).await;
     assert_eq!(panel.layout(), Layout::Closed);
     assert_eq!(panel.active(), None);
     assert!(!panel.diff_visible());
     fs::write(other.join("sample"), "edited while B was open\n")?;
     let task = select(&mut panel, "a");
-    drive(&mut panel, task, &session, &ws).await;
+    drive(&mut panel, task, &backend, &settings).await;
     assert_eq!(panel.layout(), Layout::Expanded);
-    assert_eq!(panel.active(), Some(Surface::Diff));
+    assert_eq!(panel.active(), Some(&Surface::Diff));
     let selected_patch = |panel: &RightPanel| match &panel.surfaces[&a].diff.patch {
         Load::Ready(patch) => Some(patch.contents.clone()),
         _ => None,
@@ -151,8 +161,8 @@ async fn thread_switch_and_checkout_edits_keep_panels_and_selected_patch_in_sync
     tokio::time::timeout(Duration::from_secs(5), events.next())
         .await?
         .ok_or("watcher stopped")?;
-    let task = panel.refresh_diff(Some(&session));
-    drive(&mut panel, task, &session, &ws).await;
+    let task = panel.refresh_diff(backend.session.as_ref());
+    drive(&mut panel, task, &backend, &settings).await;
     assert!(
         selected_patch(&panel)
             .ok_or("missing refreshed patch")?
@@ -181,8 +191,8 @@ async fn thread_switch_and_checkout_edits_keep_panels_and_selected_patch_in_sync
     );
 
     fs::write(other.join("sample"), "original\n")?;
-    let task = panel.refresh_diff(Some(&session));
-    drive(&mut panel, task, &session, &ws).await;
+    let task = panel.refresh_diff(backend.session.as_ref());
+    drive(&mut panel, task, &backend, &settings).await;
     assert!(panel.surfaces[&a].diff.selected.is_none());
     let mut restored = RightPanel::default();
     restored.restore(panel.saved(&ws));

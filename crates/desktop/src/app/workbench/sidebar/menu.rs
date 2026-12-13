@@ -1,7 +1,7 @@
 use ice::orchestration::{Project, RunStatus, Thread, ThreadMutation, ThreadSection};
 use ice_ui::menu::{Kind, Menu, item, menu};
 use iced::{
-    Element,
+    Element, Vector,
     widget::{Space, mouse_area},
 };
 use shadcn_iced::{
@@ -11,12 +11,13 @@ use shadcn_iced::{
 use time::OffsetDateTime;
 
 use super::{DraftRow, Message as SidebarMessage, View, dialog, short, snooze};
-use crate::app::{i18n, style};
+use crate::app::{i18n, motion, style};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum Origin {
     Sidebar,
     Title,
+    Snooze,
 }
 
 #[derive(Clone, Debug)]
@@ -51,9 +52,10 @@ pub(super) fn anchor<'a>(
     thread_id: &str,
     project_id: &str,
     actions: Option<Menu<'a, SidebarMessage>>,
+    progress: f32,
 ) -> Element<'a, SidebarMessage> {
     let anchor = mouse_area(row).on_right_press(open(thread_id, project_id, Origin::Sidebar));
-    dropdown(anchor.into(), thread_id, actions, Origin::Sidebar)
+    dropdown(anchor.into(), thread_id, actions, Origin::Sidebar, progress)
 }
 
 pub(super) fn open(thread_id: &str, project_id: &str, origin: Origin) -> SidebarMessage {
@@ -64,19 +66,51 @@ pub(super) fn open(thread_id: &str, project_id: &str, origin: Origin) -> Sidebar
     })
 }
 
+pub(super) fn snooze_actions<'a>(thread_id: &str, now: OffsetDateTime) -> Menu<'a, SidebarMessage> {
+    let wt = i18n::workbench();
+    let mut choices = menu().min_width(style::scaled(164.0));
+    for (label, at) in snooze::presets(now) {
+        choices = choices.item(item(label).on_select(SidebarMessage::Menu(Message::Mutate {
+            thread_id: thread_id.to_owned(),
+            mutation: ThreadMutation::Snooze(at),
+        })));
+    }
+    choices
+        .separator()
+        .item(
+            item(wt.menu_custom_snooze).on_select(SidebarMessage::Menu(Message::Dialog(
+                dialog::Open::Snooze {
+                    thread_id: thread_id.to_owned(),
+                },
+            ))),
+        )
+}
+
 pub(super) fn dropdown<'a>(
     anchor: Element<'a, SidebarMessage>,
     thread_id: &str,
     actions: Option<Menu<'a, SidebarMessage>>,
     origin: Origin,
+    progress: f32,
 ) -> Element<'a, SidebarMessage> {
     let open = actions.is_some();
-    let (side, kind) = match origin {
-        Origin::Sidebar => (Side::Right, Kind::Context),
-        Origin::Title => (Side::Bottom, Kind::Dropdown),
+    let (side, align, kind) = match origin {
+        Origin::Sidebar => (Side::Right, Align::Start, Kind::Context),
+        Origin::Title => (Side::Bottom, Align::Start, Kind::Dropdown),
+        Origin::Snooze => (Side::Bottom, Align::End, Kind::Dropdown),
     };
     let content: Element<'a, SidebarMessage> = if let Some(actions) = actions {
-        actions.kind(kind).into()
+        let panel: Element<'a, SidebarMessage> = actions.kind(kind).into();
+        let p = progress.clamp(0.0, 1.0);
+        if p >= 0.995 {
+            panel
+        } else {
+            let offset = match origin {
+                Origin::Sidebar => Vector::new((1.0 - p) * -4.0, 0.0),
+                Origin::Title | Origin::Snooze => Vector::new(0.0, (1.0 - p) * -3.0),
+            };
+            motion::reveal(offset, 1.0, motion::popover_opacity(p, true), panel).into()
+        }
     } else {
         Space::new().into()
     };
@@ -87,7 +121,7 @@ pub(super) fn dropdown<'a>(
             origin,
         }))
         .side(side)
-        .align(Align::Start)
+        .align(align)
         .offset(4.0)
         .outset(1.0)
         .modal(true)
@@ -215,19 +249,11 @@ pub(super) fn actions<'a>(
     {
         actions = actions.item(item(wt.menu_snooze).icon(lucide::CLOCK));
     } else {
-        let mut choices = menu().min_width(style::scaled(164.0));
-        for (label, at) in snooze::presets(now) {
-            choices = choices.item(item(label).on_select(mutate(ThreadMutation::Snooze(at))));
-        }
-        choices =
-            choices
-                .separator()
-                .item(item(wt.menu_custom_snooze).on_select(SidebarMessage::Menu(
-                    Message::Dialog(dialog::Open::Snooze {
-                        thread_id: thread.id.clone(),
-                    }),
-                )));
-        actions = actions.sub_with_icon(lucide::CLOCK, wt.menu_snooze, choices);
+        actions = actions.sub_with_icon(
+            lucide::CLOCK,
+            wt.menu_snooze,
+            snooze_actions(&thread.id, now),
+        );
     }
     let regenerate = if view.regenerating.contains(&thread.id) {
         item(wt.regenerating).icon(lucide::REFRESH_CW)

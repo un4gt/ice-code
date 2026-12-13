@@ -256,7 +256,7 @@ impl Pane {
             body = body.push(
                 container(
                     style::ui_text(heading)
-                        .size(style::scaled(12.0))
+                        .size(style::text_xs())
                         .color(cs.muted),
                 )
                 .padding([4, 8]),
@@ -288,7 +288,7 @@ impl Pane {
         };
         let count = (!self.open).then(|| {
             style::ui_text(previous.len().to_string())
-                .size(style::scaled(12.0))
+                .size(style::text_xs())
                 .color(cs.muted)
         });
         body = body.push(
@@ -314,7 +314,7 @@ impl Pane {
                 section = section.push(
                     container(
                         style::ui_text(pt.reading_agent_history)
-                            .size(style::scaled(12.0))
+                            .size(style::text_xs())
                             .color(cs.muted),
                     )
                     .padding([4, 8]),
@@ -424,7 +424,7 @@ fn delegated_row<'a>(
             column![
                 label(&child.title, 31),
                 style::ui_text(super::super::sidebar::short(&detail, 36))
-                    .size(style::scaled(11.0))
+                    .size(style::text_xs())
                     .color(tone),
             ]
             .width(Fill)
@@ -460,7 +460,7 @@ fn native_row<'a>(agent: &Subagent, cs: Colors) -> Element<'a, Message> {
             column![
                 label(title, 31),
                 style::ui_text(super::super::sidebar::short(&detail, 36))
-                    .size(style::scaled(11.0))
+                    .size(style::text_xs())
                     .color(tone),
             ]
             .width(Fill)

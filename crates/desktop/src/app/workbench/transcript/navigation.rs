@@ -17,7 +17,7 @@ use shadcn_iced::{primitive::Pressable, tokens};
 use super::Message;
 use crate::app::{
     i18n, motion, scrolling,
-    style::{self, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, Colors, Radius, ShadowLevel},
 };
 
 pub(super) const WIDTH: f32 = 30.0;
@@ -50,17 +50,19 @@ pub(super) fn rail<'a>(
                 NORMAL_WIDTH
             },
         });
-        let control = Pressable::new(marker)
-            .focusable(true)
-            .ring(|theme, _, focused| {
-                focused.then(|| shadcn_iced::primitive::focus::Ring {
-                    color: tokens(theme).palette.ring,
-                    width: 1.0,
-                    radius: border::radius(4.0),
+        let control = ice_ui::blur_pointer_focus(
+            Pressable::new(marker)
+                .focusable(true)
+                .ring(|theme, _, focused| {
+                    focused.then(|| shadcn_iced::primitive::focus::Ring {
+                        color: tokens(theme).palette.ring,
+                        width: 1.0,
+                        radius: border::radius(4.0),
+                    })
                 })
-            })
-            .style(|_, _| widget::button::Style::default())
-            .on_press(Message::Jump(run.message_id.clone()));
+                .style(|_, _| widget::button::Style::default())
+                .on_press(Message::Jump(run.message_id.clone())),
+        );
         let summary = if run.is_system_delivery() {
             i18n::transcript().delegated_task_completed.to_owned()
         } else if run.prompt.trim().is_empty() {
@@ -80,7 +82,7 @@ pub(super) fn rail<'a>(
         tooltip(
             control,
             style::elevated_surface(
-                widget::text(title).size(TypeScale::CAPTION).color(cs.text),
+                widget::text(title).size(style::text_xs()).color(cs.text),
                 cs.elevated,
                 cs.border,
                 Radius::MD,

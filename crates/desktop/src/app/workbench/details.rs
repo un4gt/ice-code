@@ -6,23 +6,27 @@ use ice::{
     provider::ProviderCatalogs,
 };
 use ice_code_server::local::Session;
-use ice_ui::tooltip;
+use ice_ui::{
+    button::{Size as UiButtonSize, Variant, button},
+    tooltip,
+};
 use iced::{
     Center, Element, Fill, Task, clipboard,
     widget::{Space, column, container, mouse_area, row},
 };
-use shadcn_iced::{icon::lucide, primitive::Side};
+use shadcn_iced::{dialog::dialog, icon::lucide, primitive::Side};
 
 use crate::app::{
     backend, i18n,
     motion::{self, Spring, SpringParams},
     scrolling,
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
 };
 
 pub(super) mod agents;
 mod editors;
 mod repository;
+pub(super) mod side_chats;
 
 pub(super) fn width(conversation_width: f32) -> f32 {
     let scale = style::ui_scale().clamp(1.0, 1.35);
@@ -41,6 +45,7 @@ pub(in crate::app) enum Message {
     Editors(editors::Message),
     Repository(repository::Message),
     Agents(agents::Message),
+    SideChats(side_chats::Message),
 }
 
 pub(super) struct Details {
@@ -51,6 +56,7 @@ pub(super) struct Details {
     editors: editors::Pane,
     repository: repository::Pane,
     agents: agents::Pane,
+    side_chats: side_chats::Pane,
     open_spring: Spring,
 }
 
@@ -64,6 +70,7 @@ impl Default for Details {
             editors: editors::Pane::default(),
             repository: repository::Pane::default(),
             agents: agents::Pane::default(),
+            side_chats: side_chats::Pane::default(),
             open_spring: Spring::settled(0.0, SpringParams::SMOOTH),
         }
     }
@@ -179,6 +186,7 @@ impl Details {
             self.editors.clear_error();
         }
         let agents = self.agents.sync(thread, session).map(Message::Agents);
+        self.side_chats.sync(thread);
         let git = self
             .repository
             .sync(next.filter(|_| session.is_some()), thread)
@@ -253,8 +261,21 @@ impl Details {
             Message::Agents(message) => {
                 return self.agents.update(message, session).map(Message::Agents);
             }
+            Message::SideChats(_) => {}
         }
         Task::none()
+    }
+
+    pub(super) fn dismiss(&mut self) -> bool {
+        self.side_chats.dismiss()
+    }
+
+    pub(super) fn update_side_chat(
+        &mut self,
+        message: side_chats::Message,
+        confirm_delete: bool,
+    ) -> Option<String> {
+        self.side_chats.update(message, confirm_delete)
     }
 
     pub(super) fn known_agents<'a>(
@@ -284,7 +305,7 @@ impl Details {
         );
         let location = container(
             style::ui_text(path.to_string_lossy().into_owned())
-                .size(style::scaled(TypeScale::CAPTION))
+                .size(style::text_xs())
                 .wrapping(iced::widget::text::Wrapping::Glyph),
         )
         .max_width(width - 16.0)
@@ -316,40 +337,67 @@ impl Details {
         ]
         .padding([4, 6]);
 
-        let mut body = column![workspace_section].width(Fill);
+        let mut body = column![workspace_section].spacing(10).width(Fill);
         if let Some(repo) = self.repository.view(cs) {
-            body = body
-                .push(style::hairline_h(cs.border_subtle, 0.0))
-                .push(repo.map(|message| match message {
-                    repository::Message::OpenDiff => Message::OpenDiff,
-                    message => Message::Repository(message),
-                }));
+            body = body.push(repo.map(|message| match message {
+                repository::Message::OpenDiff => Message::OpenDiff,
+                message => Message::Repository(message),
+            }));
         }
         if let Some(agents) = self.agents.view(workspace, providers, thread, cs) {
-            body = body
-                .push(style::hairline_h(cs.border_subtle, 0.0))
-                .push(agents.map(Message::Agents));
+            body = body.push(agents.map(Message::Agents));
+        }
+        if let Some(side_chats) = self.side_chats.view(workspace, thread, cs) {
+            body = body.push(side_chats.map(Message::SideChats));
         }
 
-        style::elevated_surface_alpha(
+        let card = style::elevated_surface_alpha(
             scrolling::vertical(body, |scroll| scroll.width(Fill)),
-            cs.surface,
+            cs.elevated,
             cs.border_subtle,
             Radius::LG,
             ShadowLevel::Subtle,
             cs.dark,
             cs.opacity,
         )
-        .padding([3, 1])
-        .width(width)
-        .into()
+        .padding([4, 2])
+        .width(width);
+        let confirming = self.side_chats.confirming_delete();
+        let overlay = dialog(card, confirming.is_some())
+            .on_close(Message::SideChats(side_chats::Message::CancelDelete));
+        let Some((id, title)) = confirming else {
+            return overlay.into();
+        };
+        let locale = i18n::current();
+        let common = locale.common();
+        let confirm_id = id.to_owned();
+        overlay
+            .title(pt.side_chat_delete)
+            .description(locale.side_chat_delete_confirm(title))
+            .footer_buttons(move |fill| {
+                let cancel = style::control(common.cancel, ButtonStyle::Plain)
+                    .size(UiButtonSize::Sm)
+                    .on_press(Message::SideChats(side_chats::Message::CancelDelete));
+                let confirm = button(common.delete)
+                    .variant(Variant::Destructive)
+                    .size(UiButtonSize::Sm)
+                    .on_press(Message::SideChats(side_chats::Message::ConfirmDelete(
+                        confirm_id.clone(),
+                    )));
+                if fill {
+                    vec![cancel.width(Fill).into(), confirm.width(Fill).into()]
+                } else {
+                    vec![cancel.into(), confirm.into()]
+                }
+            })
+            .into()
     }
 }
 
 fn label<'a, M: 'a>(value: &str, chars: usize) -> Element<'a, M> {
     container(
         style::ui_text(super::sidebar::short(value, chars))
-            .size(style::scaled(TypeScale::UI))
+            .size(style::text_sm())
             .wrapping(iced::widget::text::Wrapping::None),
     )
     .width(Fill)
@@ -367,7 +415,7 @@ fn control<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> ice_ui::but
 fn error_text<'a, M: 'a>(error: &str, cs: Colors) -> Element<'a, M> {
     container(
         style::ui_text(super::sidebar::short(error, 240))
-            .size(style::scaled(TypeScale::CAPTION))
+            .size(style::text_xs())
             .color(cs.danger)
             .wrapping(iced::widget::text::Wrapping::Glyph),
     )

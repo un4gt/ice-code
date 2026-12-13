@@ -152,14 +152,14 @@ impl<'a, Message: Clone + 'a> From<Breadcrumb<'a, Message>> for Element<'a, Mess
                     .style(link_style);
 
                     if interactive {
-                        link.focusable(true)
-                            .ring(|theme, _status, focused| {
+                        crate::blur_pointer_focus(link.focusable(true).ring(
+                            |theme, _status, focused| {
                                 focused.then(|| {
                                     let t = tokens(theme);
                                     style::ring(&t, t.radius_sm())
                                 })
-                            })
-                            .into()
+                            },
+                        ))
                     } else {
                         link.into()
                     }
