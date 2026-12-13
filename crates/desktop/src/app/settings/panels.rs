@@ -7,8 +7,8 @@ use iced::{
 use shadcn_iced::{button::Size as ButtonSize, icon::lucide, switch::switch};
 
 use super::{
-    EnvironmentChange, Message, Page, Settings, group, group_keyed, separator, setting,
-    setting_keyed,
+    EnvironmentChange, Message, Page, RenderEngine, Settings, group, group_keyed, separator,
+    setting, setting_keyed,
 };
 use crate::app::{
     backend::Backend,
@@ -39,6 +39,7 @@ pub(super) fn view<'a>(
         Page::Worktrees => worktrees(backend),
         Page::Environments => environments(settings, backend, cs),
         Page::Access => settings.sharing.view(backend, cs),
+        Page::Advanced => advanced(settings),
         Page::Maintenance => maintenance(settings, backend),
         Page::Labs => labs(settings),
         Page::About => about(settings, cs),
@@ -340,6 +341,39 @@ fn environments<'a>(
         t.page_environments,
         body.push(separator())
             .push(settings.provider_editor.connection()),
+    )
+}
+
+fn advanced(settings: &Settings) -> Element<'_, Message> {
+    let locale = settings.locale();
+    let t = locale.settings();
+    let hint = if std::env::var("ICED_BACKEND").is_ok() {
+        t.render_engine_override
+    } else {
+        t.render_engine_restart
+    };
+    let description = match iced_renderer::active_backend() {
+        Some("cpui") => locale.render_engine_description("CPUI", hint),
+        Some("tiny-skia") => locale.render_engine_description("Tiny Skia", hint),
+        Some(api) => locale.render_engine_description(&format!("WGPU ({api})"), hint),
+        None => hint.to_owned(),
+    };
+    group(
+        t.graphics_group,
+        setting_keyed(
+            "Rendering engine",
+            t.render_engine_title,
+            description,
+            select(
+                Some(settings.preferences.render_engine),
+                Message::RenderEngine,
+            )
+            .option(RenderEngine::Auto, t.render_engine_auto)
+            .option(RenderEngine::Wgpu, "WGPU")
+            .option(RenderEngine::TinySkia, "Tiny Skia")
+            .option(RenderEngine::Cpui, t.render_engine_cpui)
+            .wide(),
+        ),
     )
 }
 

@@ -104,6 +104,9 @@ pub(crate) fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(),
         #[cfg(windows)]
         let (accessibility, listen) = accessibility::Bridge::new();
         let mut settings = Settings::load(&userdata, config.clone());
+        if let Some(backends) = settings.preferences.render_engine.backends() {
+            iced_renderer::set_default_backends(backends);
+        }
         let (windows, main_window) = Windows::open_main(
             settings.saved_window(),
             #[cfg(windows)]

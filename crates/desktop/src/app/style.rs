@@ -133,6 +133,11 @@ pub(super) fn shadow_alpha(level: ShadowLevel, dark: bool, alpha: f32) -> Shadow
     if alpha <= 0.001 {
         return Shadow::default();
     }
+    // iced_tiny_skia 0.14.1 paints the entire shadow on each partial redraw,
+    // darkening the modal outside the updated region. Keep its border and backdrop.
+    if level == ShadowLevel::Modal && iced_renderer::active_backend() == Some("tiny-skia") {
+        return Shadow::default();
+    }
     match (level, dark) {
         (ShadowLevel::Subtle, false) => Shadow {
             color: Color::from_rgba8(15, 23, 42, 0.05 * alpha),

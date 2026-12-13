@@ -577,14 +577,22 @@ impl Interface {
 #[tokio::test]
 async fn stop_button_paints_a_white_square_on_a_red_circle()
 -> Result<(), Box<dyn std::error::Error>> {
+    for backend in ["tiny-skia", "cpui"] {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some(backend))
+            .await
+            .ok_or_else(|| format!("missing {backend} renderer"))?;
+        assert_eq!(renderer.name(), backend);
+        check_stop_button_pixels(renderer)?;
+    }
+    Ok(())
+}
+
+fn check_stop_button_pixels(mut renderer: Renderer) -> Result<(), Box<dyn std::error::Error>> {
     use composer::primary_action::PrimaryAction;
     use iced::advanced::Renderer as _;
 
     let size = Size::new(32.0, 32.0);
     let viewport = Rectangle::with_size(size);
-    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
-        .await
-        .ok_or("missing renderer")?;
     let mut view = PrimaryAction::Stop.button("Stop generation".into(), Some(()));
     let mut tree = Tree::new(&view);
     let widget = view.as_widget_mut();

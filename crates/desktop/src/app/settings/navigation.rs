@@ -84,7 +84,13 @@ const SECTIONS: &[(Option<SectionHeading>, &[Page])] = &[
     ),
     (
         None,
-        &[Page::Maintenance, Page::Labs, Page::About, Page::Archive],
+        &[
+            Page::Advanced,
+            Page::Maintenance,
+            Page::Labs,
+            Page::About,
+            Page::Archive,
+        ],
     ),
 ];
 
@@ -293,6 +299,14 @@ const ROWS: &[(Page, &[Row])] = &[
                 "clients pairing link revoke token mcp 客户端 配对 链接 授权",
             ),
         ],
+    ),
+    (
+        Page::Advanced,
+        &[row_with_keywords(
+            "Rendering engine",
+            |l| l.settings().render_engine_title,
+            "renderer backend gpu cpu wgpu tiny-skia tiny skia cpui 图形 后端 显卡",
+        )],
     ),
     (
         Page::Maintenance,
@@ -541,6 +555,7 @@ fn icon(page: Page, color: Color) -> Element<'static, Message> {
         Page::Worktrees => lucide::FOLDER_TREE,
         Page::Environments => lucide::SERVER,
         Page::Access => lucide::SHIELD_CHECK,
+        Page::Advanced => lucide::SLIDERS_HORIZONTAL,
         Page::Maintenance => lucide::WRENCH,
         Page::Labs => lucide::FLASK_CONICAL,
         Page::About | Page::Licenses => lucide::INFO,

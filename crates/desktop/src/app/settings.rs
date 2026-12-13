@@ -63,6 +63,7 @@ use super::style::{rem, scaled, text_sm, text_xs, ui_font_medium, ui_font_semibo
 #[serde(default)]
 pub(super) struct Preferences {
     pub language: Language,
+    pub render_engine: RenderEngine,
     pub appearance: Appearance,
     pub in_app_notifications: bool,
     pub notification_mode: super::notifications::Mode,
@@ -90,6 +91,7 @@ pub(super) struct Preferences {
 impl Preferences {
     const DEFAULTS: Self = Self {
         language: Language::System,
+        render_engine: RenderEngine::Auto,
         appearance: Appearance::Light,
         in_app_notifications: false,
         notification_mode: super::notifications::Mode::Off,
@@ -117,6 +119,28 @@ impl Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self::DEFAULTS
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum RenderEngine {
+    Wgpu,
+    TinySkia,
+    Cpui,
+    #[serde(other)]
+    Auto,
+}
+
+impl RenderEngine {
+    pub(super) fn backends(self) -> Option<&'static str> {
+        // Keep the settings accessible if the preferred compositor fails to initialize.
+        match self {
+            Self::Auto => None,
+            Self::Wgpu => Some("wgpu,tiny-skia"),
+            Self::TinySkia => Some("tiny-skia,wgpu"),
+            Self::Cpui => Some("cpui,wgpu,tiny-skia"),
+        }
     }
 }
 
@@ -327,6 +351,7 @@ pub(super) enum Page {
     Worktrees,
     Environments,
     Access,
+    Advanced,
     Maintenance,
     Labs,
     About,
@@ -360,6 +385,7 @@ impl Page {
             Self::Worktrees => t.page_worktrees,
             Self::Environments => t.page_environments,
             Self::Access => t.page_access,
+            Self::Advanced => t.page_advanced,
             Self::Maintenance => t.page_maintenance,
             Self::Labs => t.page_labs,
             Self::About => t.page_about,
@@ -406,6 +432,7 @@ pub(super) enum Message {
     PullRequestsInApp(bool),
     ShowDetails(bool),
     Animations(bool),
+    RenderEngine(RenderEngine),
     DisplayLanguage(Language),
     InAppNotifications(bool),
     NotificationMode(super::notifications::Mode),
@@ -1172,6 +1199,9 @@ impl Settings {
             }
             Message::Animations(enabled) => {
                 self.change(|device| device.preferences.animations = enabled)
+            }
+            Message::RenderEngine(engine) => {
+                self.change(|device| device.preferences.render_engine = engine)
             }
             Message::DisplayLanguage(language) => {
                 self.change(|device| device.preferences.language = language)
@@ -2154,6 +2184,7 @@ mod tests {
         )?;
         let mut settings = Settings::load_for_test(directory.path());
         assert!(settings.error.is_none());
+        assert_eq!(settings.preferences.render_engine, RenderEngine::Auto);
         assert_eq!(settings.preferences.send_shortcut, SendShortcut::ModEnter);
         assert_eq!(
             settings.preferences.follow_up_behavior,
@@ -2165,6 +2196,7 @@ mod tests {
         assert_eq!(settings.usage_preferences(), &usage::Preferences::default());
 
         settings.update(Message::TitleModel(Some("title-model".into())));
+        settings.update(Message::RenderEngine(RenderEngine::Cpui));
         settings.update(Message::AutoSettleThreads(false));
         settings.update(Message::TimeFormat(TimeFormat::TwelveHour));
         settings.update(Message::ChatFontSize(16));
@@ -2179,8 +2211,9 @@ mod tests {
             model: "another-favorite".into(),
         })?;
 
-        let saved = Settings::load_for_test(directory.path());
+        let mut saved = Settings::load_for_test(directory.path());
         assert!(saved.error.is_none());
+        assert_eq!(saved.preferences.render_engine, RenderEngine::Cpui);
         assert_eq!(saved.preferences.send_shortcut, SendShortcut::ModEnter);
         assert_eq!(
             saved.preferences.follow_up_behavior,
@@ -2196,6 +2229,10 @@ mod tests {
         assert_eq!(saved.favorite_models[0].model, "favorite");
         assert!(directory.path().join("config.toml").is_file());
         assert!(directory.path().join("desktop-settings.json").is_file());
+        saved.update(Message::RestoreDefaults);
+        let reset = Settings::load_for_test(directory.path());
+        assert_eq!(reset.preferences.render_engine, RenderEngine::Auto);
+        assert_eq!(reset.favorite_models, saved.favorite_models);
         Ok(())
     }
 

@@ -1,0 +1,29 @@
+# iced_renderer 0.14.0 (iced-rs/iced@3997291), with an optional CPUI backend.
+[package]
+name = "iced_renderer"
+version = "0.14.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+cpui = ["dep:iced-cpui", "wgpu-bare", "tiny-skia"]
+wgpu = ["iced_wgpu/default"]
+wgpu-bare = ["iced_wgpu"]
+tiny-skia = ["iced_tiny_skia"]
+image = ["iced_tiny_skia?/image", "iced_wgpu?/image"]
+svg = ["iced_tiny_skia?/svg", "iced_wgpu?/svg"]
+geometry = ["iced_graphics/geometry", "iced_tiny_skia?/geometry", "iced_wgpu?/geometry"]
+web-colors = ["iced_wgpu?/web-colors"]
+webgl = ["iced_wgpu?/webgl"]
+fira-sans = ["iced_graphics/fira-sans"]
+strict-assertions = ["iced_wgpu?/strict-assertions"]
+x11 = ["iced_tiny_skia?/x11"]
+wayland = ["iced_tiny_skia?/wayland"]
+
+[dependencies]
+iced-cpui = { path = "../../crates/iced-cpui", optional = true }
+iced_graphics = "0.14"
+iced_tiny_skia = { version = "0.14", default-features = false, optional = true }
+iced_wgpu = { version = "0.14", default-features = false, optional = true }
+log = "0.4"

@@ -30,6 +30,7 @@ pub(in crate::app) struct Text {
     pub(in crate::app) page_worktrees: &'static str,
     pub(in crate::app) page_environments: &'static str,
     pub(in crate::app) page_access: &'static str,
+    pub(in crate::app) page_advanced: &'static str,
     pub(in crate::app) page_maintenance: &'static str,
     pub(in crate::app) page_labs: &'static str,
     pub(in crate::app) page_about: &'static str,
@@ -232,6 +233,12 @@ pub(in crate::app) struct Text {
     pub(in crate::app) connected: &'static str,
     pub(in crate::app) version_title: &'static str,
     pub(in crate::app) local_env_version_desc: &'static str,
+    pub(in crate::app) graphics_group: &'static str,
+    pub(in crate::app) render_engine_title: &'static str,
+    pub(in crate::app) render_engine_auto: &'static str,
+    pub(in crate::app) render_engine_cpui: &'static str,
+    pub(in crate::app) render_engine_restart: &'static str,
+    pub(in crate::app) render_engine_override: &'static str,
     pub(in crate::app) updates_group: &'static str,
     pub(in crate::app) provider_update_checks_title: &'static str,
     pub(in crate::app) provider_update_checks_desc: &'static str,
@@ -440,6 +447,7 @@ const EN: Text = Text {
     page_worktrees: "Worktrees",
     page_environments: "Environments",
     page_access: "Sharing & access",
+    page_advanced: "Advanced",
     page_maintenance: "Maintenance",
     page_labs: "Labs",
     page_about: "About",
@@ -636,6 +644,12 @@ const EN: Text = Text {
     connected: "Connected",
     version_title: "Version",
     local_env_version_desc: "Local environment version.",
+    graphics_group: "Graphics",
+    render_engine_title: "Rendering engine",
+    render_engine_auto: "Automatic",
+    render_engine_cpui: "CPUI (experimental)",
+    render_engine_restart: "Restart the app to apply changes.",
+    render_engine_override: "ICED_BACKEND overrides this setting. Unset it and restart the app to use your selection.",
     updates_group: "Updates",
     provider_update_checks_title: "Provider update checks",
     provider_update_checks_desc: "Check for provider updates in the background.",
@@ -841,6 +855,7 @@ const ZH_CN: Text = Text {
     page_worktrees: "工作树",
     page_environments: "运行环境",
     page_access: "共享与访问",
+    page_advanced: "高级设置",
     page_maintenance: "维护",
     page_labs: "实验功能",
     page_about: "关于",
@@ -1037,6 +1052,12 @@ const ZH_CN: Text = Text {
     connected: "已连接",
     version_title: "版本",
     local_env_version_desc: "本地运行环境版本。",
+    graphics_group: "图形",
+    render_engine_title: "渲染引擎",
+    render_engine_auto: "自动",
+    render_engine_cpui: "CPUI（实验性）",
+    render_engine_restart: "更改后需重启应用才能生效。",
+    render_engine_override: "环境变量 ICED_BACKEND 优先。清除该变量并重启应用后，所选引擎才会生效。",
     updates_group: "更新",
     provider_update_checks_title: "检查 Provider 更新",
     provider_update_checks_desc: "在后台自动检查各 Provider 是否有可用更新。",
@@ -1224,6 +1245,13 @@ pub(super) const fn text(locale: Locale) -> &'static Text {
 }
 
 impl Locale {
+    pub(in crate::app) fn render_engine_description(self, engine: &str, hint: &str) -> String {
+        match self {
+            Self::En => format!("Currently using {engine}. {hint}"),
+            Self::ZhCn => format!("当前使用 {engine}。{hint}"),
+        }
+    }
+
     pub(in crate::app) fn follow_up_behavior_desc(
         self,
         send_shortcut: crate::app::settings::SendShortcut,

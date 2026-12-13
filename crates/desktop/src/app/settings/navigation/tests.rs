@@ -270,6 +270,12 @@ fn bilingual_settings_search_matches_both_directions_with_stable_keys() -> Resul
             .ok_or("Chinese query should match Interface font size")?;
         assert_eq!(ui_size_from_zh.page, Page::Appearance);
         assert_eq!(ui_size_from_zh.title, "界面字号");
+
+        let engine = search("CPUI")
+            .find(|result| result.key == "Rendering engine")
+            .ok_or("CPUI should find the rendering engine setting")?;
+        assert_eq!(engine.page, Page::Advanced);
+        assert_eq!(engine.title, "渲染引擎");
     }
     Ok(())
 }

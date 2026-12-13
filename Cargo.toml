@@ -1,9 +1,11 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/iced_renderer"]
 members = [
     "crates/cli",
     "crates/core",
     "crates/desktop",
+    "crates/iced-cpui",
     "crates/installer",
     "crates/server",
     "crates/mcp",
@@ -16,6 +18,10 @@ members = [
     "crates/providers/pi",
     "crates/ui",
 ]
+
+# iced 0.14 fixes the concrete Renderer used by widgets and by shadcn-iced.
+[patch.crates-io]
+iced_renderer = { path = "vendor/iced_renderer" }
 
 [workspace.package]
 version = "0.4.1"
@@ -43,6 +49,12 @@ debug = "line-tables-only"
 debug = false
 
 [profile.dev.package.tiny-skia]
+opt-level = 2
+
+[profile.dev.package.cpui-render]
+opt-level = 2
+
+[profile.dev.package.iced-cpui]
 opt-level = 2
 
 [profile.dev.package.tiny-skia-path]
