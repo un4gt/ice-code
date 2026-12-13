@@ -34,7 +34,6 @@ mod agents;
 mod checkout_watch;
 mod composer;
 mod details;
-use super::style::ellipsized;
 mod file_actions;
 pub(in crate::app) mod gallery;
 #[cfg(test)]

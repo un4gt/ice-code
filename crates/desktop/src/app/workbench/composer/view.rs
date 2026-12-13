@@ -74,10 +74,17 @@ impl Composer {
                     && draft.files.len() < MAX_ATTACHMENTS)
                     .then_some(Message::Attach),
             ))
-            .id("composer-attach"),
+            .id(self.widget_id("composer-attach")),
             Space::new().width(Fill),
             self.model_picker
-                .view(&draft.selection, picker_context, viewport, input_size, cs)
+                .view(
+                    &draft.selection,
+                    picker_context,
+                    viewport,
+                    input_size,
+                    self.widget_id("composer-model"),
+                    cs,
+                )
                 .map(Message::ModelPicker),
             self.primary_button(
                 active,
@@ -89,15 +96,7 @@ impl Composer {
         .align_y(Center)
         .spacing((input_size * 0.35).clamp(3.0, 7.0));
 
-        let mut body = column![
-            self.approvals
-                .view(thread, cs)
-                .map(|view| view.map(Message::Approval)),
-            self.questions
-                .view(thread, cs)
-                .map(|view| view.map(Message::Question)),
-        ]
-        .spacing(5);
+        let mut body = column![].spacing(5);
         if let Some(thread) = thread {
             for (index, queued) in thread
                 .queued
@@ -204,6 +203,7 @@ impl Composer {
             );
         }
         body = body.push(editor(
+            self.widget_id(EDITOR),
             draft,
             self.suggestions
                 .as_ref()
@@ -231,8 +231,11 @@ impl Composer {
         let shell = focus::FocusWithin::new(body.push(controls), shell_style)
             .padding([input_size * 0.45, input_size * 0.65])
             .width(Fill);
-        let mut layers =
-            iced::widget::stack![container(shell).id("composer-shell").style(shell_surface)];
+        let mut layers = iced::widget::stack![
+            container(shell)
+                .id(self.widget_id("composer-shell"))
+                .style(shell_surface)
+        ];
         if self.suggestions_presence.is_mounted()
             && let Some(menu) = self
                 .suggestions
@@ -243,13 +246,39 @@ impl Composer {
             let progress = self.suggestions_presence.progress();
             let popup_cs = cs.with_alpha(crate::app::motion::popover_opacity(progress, open));
             layers = layers.push(super::suggestions::popup::view(
-                menu.view(popup_cs),
+                menu.view(self.widget_id("composer-suggestions"), popup_cs),
                 input_size * 0.65,
                 progress,
                 open,
             ));
         }
-        layers.into()
+        let prompt_max_height = (viewport.height * 0.48).clamp(220.0, 440.0);
+        let approval = self
+            .approvals
+            .view(
+                thread,
+                prompt_max_height,
+                self.widget_id("composer-approval"),
+                cs,
+            )
+            .map(|view| view.map(Message::Approval));
+        let question = self
+            .questions
+            .view(
+                thread,
+                prompt_max_height,
+                self.widget_id("composer-question"),
+                cs,
+            )
+            .map(|view| view.map(Message::Question));
+
+        if approval.is_none() && question.is_none() {
+            return layers.into();
+        }
+        column![approval, question, layers]
+            .spacing(10)
+            .width(Fill)
+            .into()
     }
 }
 
@@ -285,11 +314,11 @@ fn shell_style(theme: &Theme, status: focus::Status) -> focus::Style {
     let dark = theme.extended_palette().is_dark;
     let palette = tokens(theme).palette;
     let border_color = if status.focused {
-        palette.ring.scale_alpha(if dark { 0.55 } else { 0.45 })
+        palette.ring.scale_alpha(if dark { 0.50 } else { 0.40 })
     } else if dark {
-        palette.border.scale_alpha(0.45)
+        palette.border.scale_alpha(0.32)
     } else {
-        Color::BLACK.scale_alpha(0.09)
+        Color::BLACK.scale_alpha(0.055)
     };
     focus::Style {
         border: Border {
@@ -301,7 +330,9 @@ fn shell_style(theme: &Theme, status: focus::Status) -> focus::Style {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn editor<'a>(
+    editor_id: iced::widget::Id,
     draft: &'a Draft,
     suggesting: Option<bool>,
     send_shortcut: SendShortcut,
@@ -316,7 +347,7 @@ fn editor<'a>(
     let padding = [size * 0.4, size * 0.55];
     let max_height = (window_height * 0.24).clamp(line_height * 2.0, line_height * 10.0);
     let editor = text_editor(&draft.text)
-        .id(EDITOR)
+        .id(editor_id)
         .placeholder(i18n::composer().placeholder)
         .min_height(line_height * 2.0 + padding[0] * 2.0)
         .max_height(max_height)

@@ -4680,6 +4680,158 @@ async fn capture_draft_dock_transition() -> Result<(), Box<dyn std::error::Error
 }
 
 #[tokio::test]
+async fn approval_and_question_cards_float_above_composer_without_compressing_buttons()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{ApprovalKind, ApprovalPrompt, PendingApproval, PendingQuestion};
+
+    let directory = tempfile::tempdir()?;
+    let settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "thread".into(),
+        "project".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = state.workspace.thread_mut("thread")?;
+    thread.begin("prompt".into(), "Run tool".into(), None)?;
+    let run = thread.runs.last_mut().ok_or("missing active run")?;
+    run.approvals.push(PendingApproval {
+        id: uuid::Uuid::new_v4(),
+        created_at: String::new(),
+        prompt: ApprovalPrompt {
+            kind: ApprovalKind::McpElicitation,
+            detail: Some("moor".into()),
+            directory: None,
+            reason: Some(
+                "Allow the moor MCP server to run tool \"openaideveloperdocs__list_openai_docs\"?"
+                    .into(),
+            ),
+            can_approve: true,
+        },
+    });
+
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let mut ui = Interface::new(Size::new(1100.0, 560.0)).await?;
+    let (approval_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+
+    let shell = approval_labels
+        .containers
+        .get(&Id::from("composer-shell"))
+        .copied()
+        .ok_or("missing composer-shell")?;
+    let approval_card = approval_labels
+        .containers
+        .get(&Id::from("composer-approval"))
+        .copied()
+        .ok_or("missing composer-approval")?;
+    assert!(
+        approval_card.y + approval_card.height < shell.y,
+        "approval card {approval_card:?} must sit independently above composer-shell {shell:?}"
+    );
+    assert!((approval_card.width - shell.width).abs() < 2.0);
+    let allow = approval_labels
+        .text_bounds("Allow once")
+        .ok_or("missing Allow once label")?;
+    let decline = approval_labels
+        .text_bounds("Decline")
+        .ok_or("missing Decline label")?;
+    assert!(allow.y >= approval_card.y);
+    assert!(allow.y + allow.height <= approval_card.y + approval_card.height);
+    assert!((allow.y - decline.y).abs() < 2.0);
+
+    // Switch to a multi-option user selection question on the same compact viewport.
+    let thread = state.workspace.thread_mut("thread")?;
+    let run = thread.runs.last_mut().ok_or("missing active run")?;
+    run.approvals.clear();
+    run.questions.push(PendingQuestion {
+        id: uuid::Uuid::new_v4(),
+        created_at: String::new(),
+        message_response: true,
+        questions: vec![serde_json::json!({
+            "id": "choice",
+            "header": "Architecture",
+            "question": "Pick one",
+            "options": [
+                {
+                    "label": "Option A — Standalone prompt card",
+                    "description": "Keeps the approval and question UI cleanly above the composer with full width and readable typography."
+                },
+                {
+                    "label": "Option B — Compact list item",
+                    "description": "Long description text that wraps smoothly inside the scrollable body without shrinking action buttons."
+                },
+                {
+                    "label": "Option C — Third choice",
+                    "description": "Extra option to force vertical scrolling on a 560px viewport."
+                },
+                {
+                    "label": "Option D — Fourth choice",
+                    "description": "Extra option to ensure bottom Submit/Dismiss controls stay completely visible."
+                },
+                {
+                    "label": "Option E — Fifth choice",
+                    "description": "Additional overflowing option inside the vertical scroll area."
+                }
+            ]
+        })],
+    });
+    let _ = wb.sync(&state);
+    let (question_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+
+    let shell = question_labels
+        .containers
+        .get(&Id::from("composer-shell"))
+        .copied()
+        .ok_or("missing composer-shell with question")?;
+    let question_card = question_labels
+        .containers
+        .get(&Id::from("composer-question"))
+        .copied()
+        .ok_or("missing composer-question")?;
+    assert!(
+        question_card.y + question_card.height < shell.y,
+        "question card {question_card:?} must sit independently above composer-shell {shell:?}"
+    );
+    assert!((question_card.width - shell.width).abs() < 2.0);
+
+    let option_a = question_labels
+        .text_bounds("Option A — Standalone prompt card")
+        .ok_or("missing option A label")?;
+    assert!(
+        option_a.width > 180.0,
+        "option label must not be horizontally compressed to prompt width: {option_a:?}"
+    );
+
+    let submit = question_labels
+        .text_bounds("Submit answers")
+        .ok_or("missing Submit answers button")?;
+    let dismiss = question_labels
+        .text_bounds("Dismiss")
+        .ok_or("missing Dismiss button")?;
+    assert!(
+        submit.y + submit.height <= question_card.y + question_card.height,
+        "Submit button {submit:?} must stay unclipped inside question card {question_card:?}"
+    );
+    assert!((submit.y - dismiss.y).abs() < 2.0);
+    assert!(
+        question_card.y + question_card.height - submit.y >= 16.0,
+        "Submit button row must retain vertical breathing room"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;

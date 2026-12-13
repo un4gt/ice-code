@@ -228,6 +228,7 @@ pub(super) struct DraftRow<'a> {
 
 pub(super) struct Composer {
     pub(super) command_modifier: bool,
+    id_prefix: Option<String>,
     active: Option<Target>,
     // The open draft keeps the sidebar preview it had when it was selected.
     active_draft_preview: Option<String>,
@@ -248,6 +249,7 @@ impl Default for Composer {
     fn default() -> Self {
         Self {
             command_modifier: false,
+            id_prefix: None,
             active: None,
             active_draft_preview: None,
             drafts: HashMap::new(),
@@ -270,6 +272,23 @@ pub(super) fn file_mention(path: String) -> String {
 }
 
 impl Composer {
+    pub(super) fn with_id_prefix(prefix: impl Into<String>) -> Self {
+        let prefix = prefix.into();
+        let model_picker = model_picker::ModelPicker::with_id_prefix(prefix.clone());
+        Self {
+            id_prefix: Some(prefix),
+            model_picker,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn widget_id(&self, base: &'static str) -> iced::widget::Id {
+        match &self.id_prefix {
+            Some(prefix) => iced::widget::Id::from(format!("{prefix}-{base}")),
+            None => iced::widget::Id::from(base),
+        }
+    }
+
     pub(super) fn is_animating(&self) -> bool {
         self.approvals.is_animating()
             || self.questions.is_animating()
@@ -318,7 +337,7 @@ impl Composer {
     }
 
     pub(super) fn focus(&self) -> Task<Message> {
-        iced::widget::operation::focus(view::EDITOR)
+        iced::widget::operation::focus(self.widget_id(view::EDITOR))
     }
 
     pub(super) fn select(&mut self, project: Option<&str>, thread: Option<&str>) {

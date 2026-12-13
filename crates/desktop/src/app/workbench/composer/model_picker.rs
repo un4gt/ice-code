@@ -386,6 +386,7 @@ impl Selection {
 #[derive(Default)]
 pub(super) struct ModelPicker {
     pub(super) open: bool,
+    id_prefix: Option<String>,
     favorites: bool,
     provider: Option<String>,
     query: String,
@@ -394,6 +395,30 @@ pub(super) struct ModelPicker {
 }
 
 impl ModelPicker {
+    pub(super) fn with_id_prefix(prefix: impl Into<String>) -> Self {
+        Self {
+            id_prefix: Some(prefix.into()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn search_id(&self) -> iced::widget::Id {
+        match &self.id_prefix {
+            Some(prefix) => iced::widget::Id::from(format!("{prefix}-{SEARCH}")),
+            None => iced::widget::Id::from(SEARCH),
+        }
+    }
+
+    pub(super) fn list_id(&self) -> iced::widget::Id {
+        match &self.id_prefix {
+            Some(prefix) => iced::widget::Id::from(format!("{prefix}-{LIST}")),
+            None => iced::widget::Id::from(LIST),
+        }
+    }
+
+    fn scroll_to(&self, y: f32) -> Task<Message> {
+        operation::scroll_to(self.list_id(), AbsoluteOffset { x: 0.0, y })
+    }
     pub(super) fn workspace_access(
         &self,
         selection: &Selection,
@@ -455,27 +480,36 @@ impl ModelPicker {
                     .map(|model| model.catalog.instance_id.clone());
                 self.query.clear();
                 self.keyboard_row = None;
-                return Action::Task(Task::batch([operation::focus(SEARCH), scroll_to(0.0)]));
+                return Action::Task(Task::batch([
+                    operation::focus(self.search_id()),
+                    self.scroll_to(0.0),
+                ]));
             }
             Message::Close => self.close(),
             _ if !self.open => {}
             Message::Favorites(favorites) => {
                 self.favorites = favorites;
                 self.keyboard_row = None;
-                return Action::Task(Task::batch([operation::focus(SEARCH), scroll_to(0.0)]));
+                return Action::Task(Task::batch([
+                    operation::focus(self.search_id()),
+                    self.scroll_to(0.0),
+                ]));
             }
             Message::Provider(id) => {
                 if context.provider(&id).is_some() {
                     self.provider = Some(id);
                     self.favorites = false;
                     self.keyboard_row = None;
-                    return Action::Task(Task::batch([operation::focus(SEARCH), scroll_to(0.0)]));
+                    return Action::Task(Task::batch([
+                        operation::focus(self.search_id()),
+                        self.scroll_to(0.0),
+                    ]));
                 }
             }
             Message::Search(query) => {
                 self.query = query;
                 self.keyboard_row = None;
-                return Action::Task(scroll_to(0.0));
+                return Action::Task(self.scroll_to(0.0));
             }
             Message::Select(choice) => {
                 if let Some(model) = context.find_model(&choice) {
@@ -500,7 +534,9 @@ impl ModelPicker {
                         _ => count - 1,
                     };
                     self.keyboard_row = Some(index);
-                    return Action::Task(scroll_to((index as f32 * ROW_HEIGHT - 130.0).max(0.0)));
+                    return Action::Task(
+                        self.scroll_to((index as f32 * ROW_HEIGHT - 130.0).max(0.0)),
+                    );
                 }
             }
             Message::Jump(index) => {
@@ -598,10 +634,6 @@ impl ModelPicker {
     }
 }
 
-fn scroll_to(y: f32) -> Task<Message> {
-    operation::scroll_to(LIST, AbsoluteOffset { x: 0.0, y })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,7 +662,14 @@ mod tests {
         let colors = Appearance::Light.colors();
         for (label, id) in [("Fast", "priority"), ("Standard", "default")] {
             let (labels, _) = ui.prepare(
-                picker.view(&selection, Some(context), size, 13.0, colors),
+                picker.view(
+                    &selection,
+                    Some(context),
+                    size,
+                    13.0,
+                    iced::widget::Id::from("composer-model"),
+                    colors,
+                ),
                 None,
             );
             let point = labels.at(label).ok_or("missing speed button")?;
@@ -639,7 +678,14 @@ mod tests {
                 mouse::Event::ButtonReleased(mouse::Button::Left),
             ] {
                 let (_, messages) = ui.prepare(
-                    picker.view(&selection, Some(context), size, 13.0, colors),
+                    picker.view(
+                        &selection,
+                        Some(context),
+                        size,
+                        13.0,
+                        iced::widget::Id::from("composer-model"),
+                        colors,
+                    ),
                     Some((Event::Mouse(event), point)),
                 );
                 for message in messages {

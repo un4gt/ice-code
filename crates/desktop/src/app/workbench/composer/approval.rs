@@ -1,14 +1,14 @@
 use ice::orchestration::{ApprovalKind, PendingApproval, Run, Thread};
 use iced::{
-    Center, Element, Fill, Task,
+    Center, Element, Fill, Padding, Task,
     widget::{Space, column, container, row, text},
 };
-use shadcn_iced::{button::Size, icon::lucide, scroll_area::scroll_area};
+use shadcn_iced::{button::Size, icon::lucide};
 
 use super::Context;
 use crate::app::{
-    backend, i18n, motion,
-    style::{self, ButtonStyle, Colors},
+    backend, i18n, motion, scrolling,
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
 };
 
 #[derive(Clone, Debug)]
@@ -149,9 +149,12 @@ impl Panel {
     pub(super) fn view<'a>(
         &'a self,
         thread: Option<&'a Thread>,
+        max_height: f32,
+        card_id: iced::widget::Id,
         cs: Colors,
     ) -> Option<Element<'a, Message>> {
-        let ct = i18n::composer();
+        let locale = i18n::current();
+        let ct = locale.composer();
         let current = pending(thread).map(|(_, approval)| approval);
         let open = current.is_some();
         let progress = if open && self.cached.is_none() {
@@ -169,57 +172,103 @@ impl Panel {
             ApprovalKind::FileChange => ct.approve_file_changes,
             ApprovalKind::McpElicitation => ct.approve_mcp_tool,
         };
+        let detail_size = style::scaled(13.0);
+        let body_size = style::scaled(13.0);
+        let button_size = style::scaled(13.0);
         let request = column![
-            prompt
-                .detail
-                .as_deref()
-                .map(|detail| text(detail).size(13).font(shadcn_iced::font::mono())),
-            prompt
-                .directory
-                .as_deref()
-                .map(|directory| text(directory).size(12).color(cs.muted)),
-            prompt
-                .reason
-                .as_deref()
-                .map(|reason| text(reason).size(12).color(cs.muted)),
+            prompt.detail.as_deref().map(|detail| {
+                style::surface(
+                    text(detail)
+                        .size(detail_size)
+                        .font(shadcn_iced::font::mono())
+                        .line_height(text::LineHeight::Relative(1.4))
+                        .color(cs.text)
+                        .width(Fill),
+                    cs.surface_subtle,
+                    Radius::MD,
+                )
+                .padding([8, 10])
+                .width(Fill)
+            }),
+            prompt.directory.as_deref().map(|directory| {
+                text(directory)
+                    .size(body_size)
+                    .line_height(text::LineHeight::Relative(1.4))
+                    .color(cs.muted)
+                    .width(Fill)
+            }),
+            prompt.reason.as_deref().map(|reason| {
+                text(reason)
+                    .size(body_size)
+                    .line_height(text::LineHeight::Relative(1.45))
+                    .color(cs.muted)
+                    .width(Fill)
+            }),
         ]
-        .spacing(3);
+        .spacing(6)
+        .padding(Padding::ZERO.right(4))
+        .width(Fill);
         let available = self.answering.is_none();
         let decisions = row![
             Space::new().width(Fill),
             style::control(ct.decline, ButtonStyle::Plain)
-                .size(Size::Sm)
+                .size(Size::Default)
+                .text_size(button_size)
+                .padding_x(14.0)
+                .disabled(!available)
                 .on_press_maybe(available.then(|| Message::Answer {
                     approval: approval.clone(),
                     allowed: false
                 })),
             style::control(ct.allow_once, ButtonStyle::Primary)
-                .size(Size::Sm)
+                .size(Size::Default)
+                .text_size(button_size)
+                .padding_x(14.0)
                 .disabled(!prompt.can_approve || !available)
                 .on_press_maybe((available && prompt.can_approve).then(|| Message::Answer {
                     approval: approval.clone(),
                     allowed: true
                 })),
         ]
-        .spacing(6);
-        let header = row![lucide::SHIELD_CHECK.sized(15), text(title).size(14)]
-            .spacing(7)
-            .align_y(Center);
+        .spacing(8)
+        .align_y(Center);
+        let header = row![
+            lucide::SHIELD_CHECK.sized(16).color(cs.accent),
+            text(title)
+                .size(style::scaled(14.5))
+                .font(style::font_heading(locale))
+                .color(cs.text),
+        ]
+        .spacing(8)
+        .align_y(Center);
+        let scroll_max_height = (max_height - 116.0).clamp(80.0, 180.0);
         let content = column![
             header,
-            container(crate::app::scrolling::smooth(
-                scroll_area(request).width(Fill),
-            ))
-            .max_height(124),
-            self.error
-                .as_deref()
-                .map(|error| text(error).size(12).color(cs.danger)),
+            container(scrolling::vertical(request, |scroll| scroll.width(Fill)))
+                .max_height(scroll_max_height)
+                .width(Fill),
+            self.error.as_deref().map(|error| {
+                text(error)
+                    .size(style::scaled(12.5))
+                    .color(cs.danger)
+                    .width(Fill)
+            }),
             decisions,
         ]
-        .spacing(7);
-        let card = style::surface(content, cs.sidebar, 9.0)
-            .padding(9)
-            .width(Fill);
+        .spacing(10)
+        .width(Fill);
+        let card = style::elevated_surface_alpha(
+            content,
+            cs.elevated,
+            cs.border,
+            Radius::XL,
+            ShadowLevel::Floating,
+            cs.dark,
+            cs.opacity,
+        )
+        .id(card_id)
+        .padding([14, 16])
+        .width(Fill);
         Some(motion::collapse(progress, open, card).fade(true).into())
     }
 }
