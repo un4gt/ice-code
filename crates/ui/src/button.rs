@@ -223,9 +223,11 @@ fn size_gap(size: Size) -> f32 {
     }
 }
 
-fn size_line_height(size: Size) -> text::LineHeight {
+fn size_line_height(size: Size, text_size: f32) -> text::LineHeight {
     match size {
-        Size::Sm | Size::IconSm => text::LineHeight::Absolute(iced::Pixels(20.0)),
+        Size::Sm | Size::IconSm => {
+            text::LineHeight::Absolute(iced::Pixels(20.0_f32.max(crate::line_height_px(text_size))))
+        }
         _ => text::LineHeight::default(),
     }
 }
@@ -236,7 +238,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
         let icon_size = size.icon_size();
         let scale = crate::ui_scale();
         let text_size = button.text_size.unwrap_or_else(|| size.text_size() * scale);
-        let default_height = if size.is_icon() || scale <= 1.0 {
+        let default_height = if size.is_icon() {
             size.height()
         } else {
             size.height()
@@ -262,7 +264,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
         let label = match button.content {
             Content::Label(label) => text(label)
                 .size(text_size)
-                .line_height(size_line_height(size))
+                .line_height(size_line_height(size, text_size))
                 .font(crate::ui_font_medium())
                 .wrapping(text::Wrapping::None)
                 .into(),

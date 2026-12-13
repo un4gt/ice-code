@@ -1,17 +1,27 @@
 //! Compact menu, dropdown menu, and context menu built on `shadcn-iced` primitives.
 
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced::time::Duration;
 use iced::widget::{Row, container, text};
-use iced::{Alignment, Color, Length, Theme};
-use shadcn_iced::icon::{Icon, lucide};
-use shadcn_iced::menu::{
-    self, GAP, INSET, ITEM_PADDING, destructive_highlight, menu_tokens, shortcut_color,
+use iced::{
+    Alignment, Background, Color, Event, Length, Padding, Rectangle, Renderer, Size, Theme,
+    Transformation, Vector, border, touch,
 };
+use shadcn_iced::icon::{Icon, lucide};
+use shadcn_iced::menu::{self, GAP, INSET, destructive_highlight, menu_tokens, shortcut_color};
 pub use shadcn_iced::menu::{Kind, highlight, panel_with, separator};
 use shadcn_iced::primitive::anchored::{self, TouchOpen};
 use shadcn_iced::primitive::{Align, Anchored, Side, listbox, tracked};
 use shadcn_iced::theme::alpha;
 use shadcn_iced::{Element, style, tokens};
+
+const ITEM_PADDING: Padding = Padding {
+    top: 5.0,
+    right: 8.0,
+    bottom: 5.0,
+    left: 8.0,
+};
 
 /// An item in a compact [`Menu`].
 pub struct Item<Message> {
@@ -435,7 +445,7 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
         let text_size = menu.text_size.unwrap_or_else(crate::ui_text_size);
         let line_height = crate::line_height_px(text_size);
         let icon_size = crate::icon_size(text_size);
-        let mut list = listbox::Listbox::new(highlight).typeahead(true);
+        let mut list = listbox::Listbox::new(menu_highlight).typeahead(true);
 
         for entry in menu.entries {
             let typed = match &entry {
@@ -478,8 +488,14 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
                         });
                     }
 
+                    let row: Element<'a, Message> = if disabled {
+                        row.into()
+                    } else {
+                        press_feedback(row, destructive)
+                    };
+
                     if destructive {
-                        list.styled_item(row, item.on_select, destructive_highlight)
+                        list.styled_item(row, item.on_select, menu_destructive_highlight)
                     } else {
                         list.item(row, item.on_select)
                     }
@@ -520,6 +536,12 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
                         )
                         .spacing(8.0)
                         .padding(ITEM_PADDING.right(8))
+                    };
+
+                    let row: Element<'a, Message> = if disabled {
+                        row.into()
+                    } else {
+                        press_feedback(row, false)
                     };
 
                     list.item(row, on_select)
@@ -579,7 +601,7 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
                             }),
                             menu,
                         )
-                        .hover(Duration::ZERO, Duration::from_millis(150))
+                        .hover(Duration::from_millis(60), Duration::from_millis(150))
                         .touch_open(TouchOpen::Tap)
                         .menu_keys(true)
                         .side(Side::Right)
@@ -590,7 +612,7 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
                         .outset(1.0)
                         .animate(false)
                         .open_highlight(|theme| {
-                            let style = highlight(theme);
+                            let style = menu_highlight(theme);
                             (style.background, style.border)
                         }),
                     )
@@ -613,5 +635,304 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
         .style(menu_panel_style);
 
         panel.into()
+    }
+}
+
+fn menu_highlight(theme: &Theme) -> listbox::Style {
+    let mut base = highlight(theme);
+    base.border = border::rounded(crate::ITEM_RADIUS);
+    base
+}
+
+fn menu_destructive_highlight(theme: &Theme) -> listbox::Style {
+    let mut base = destructive_highlight(theme);
+    base.border = border::rounded(crate::ITEM_RADIUS);
+    base
+}
+
+fn press_feedback<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    destructive: bool,
+) -> Element<'a, Message> {
+    Element::new(PressFeedback {
+        content: content.into(),
+        destructive,
+    })
+}
+
+/// Observes pointer press/release on an enabled menu row without capturing events,
+/// so [`listbox::Listbox`] retains selection semantics while items render immediate
+/// tactile press feedback.
+struct PressFeedback<'a, Message> {
+    content: Element<'a, Message>,
+    destructive: bool,
+}
+
+#[derive(Default)]
+struct PressState {
+    holding: bool,
+    hovered: bool,
+}
+
+impl PressState {
+    fn is_pressed(&self) -> bool {
+        self.holding && self.hovered
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for PressFeedback<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PressState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(PressState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let Some(child) = tree.children.first_mut() else {
+            return layout::Node::new(Size::ZERO);
+        };
+        self.content.as_widget_mut().layout(child, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child) = tree.children.first_mut() {
+            self.content
+                .as_widget_mut()
+                .operate(child, layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child) = tree.children.first_mut() {
+            self.content.as_widget_mut().update(
+                child, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+        }
+
+        let bounds = layout.bounds();
+        let over = bounds
+            .intersection(viewport)
+            .is_some_and(|visible| cursor.is_over(visible));
+        let state = tree.state.downcast_mut::<PressState>();
+        let was_pressed = state.is_pressed();
+
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if over {
+                    state.holding = true;
+                    state.hovered = true;
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                state.holding = false;
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                state.hovered = over;
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                state.hovered = false;
+            }
+            Event::Touch(touch::Event::FingerPressed { .. }) => {
+                if over {
+                    state.holding = true;
+                    state.hovered = true;
+                }
+            }
+            Event::Touch(touch::Event::FingerMoved { .. }) => {
+                state.hovered = over;
+            }
+            Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+                state.holding = false;
+                state.hovered = false;
+            }
+            _ => {}
+        }
+
+        if state.is_pressed() != was_pressed {
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let Some(child) = tree.children.first() else {
+            return mouse::Interaction::None;
+        };
+        self.content
+            .as_widget()
+            .mouse_interaction(child, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let Some(child) = tree.children.first() else {
+            return;
+        };
+        let pressed = tree.state.downcast_ref::<PressState>().is_pressed();
+        if pressed {
+            let t = menu_tokens(theme);
+            let dark = crate::is_dark_theme(theme);
+            let tint = if self.destructive {
+                alpha(t.palette.destructive, if dark { 0.16 } else { 0.10 })
+            } else {
+                alpha(t.palette.foreground, if dark { 0.10 } else { 0.07 })
+            };
+            iced::advanced::Renderer::fill_quad(
+                renderer,
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: border::rounded(crate::ITEM_RADIUS),
+                    ..renderer::Quad::default()
+                },
+                Background::Color(tint),
+            );
+            iced::advanced::Renderer::with_transformation(
+                renderer,
+                Transformation::translate(0.0, 1.0),
+                |renderer| {
+                    self.content
+                        .as_widget()
+                        .draw(child, renderer, theme, style, layout, cursor, viewport);
+                },
+            );
+        } else {
+            self.content
+                .as_widget()
+                .draw(child, renderer, theme, style, layout, cursor, viewport);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let child = tree.children.first_mut()?;
+        self.content
+            .as_widget_mut()
+            .overlay(child, layout, renderer, viewport, translation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::advanced::graphics::futures::futures::executor::block_on;
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::{Layout, Shell, clipboard, layout};
+    use iced::{Event, Font, Pixels, Point, Rectangle, Renderer, Size, mouse};
+
+    use super::{item, menu};
+
+    #[test]
+    fn menu_item_press_requests_redraw_and_still_activates_on_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let renderer = block_on(<Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(12.0),
+            Some("tiny-skia"),
+        ))
+        .ok_or("tiny-skia renderer")?;
+        let mut element: shadcn_iced::Element<'_, &'static str> = menu()
+            .width(200.0)
+            .item(item("Settle thread").on_select("settle"))
+            .into();
+        let mut tree = Tree::new(&element);
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(240.0, 120.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let center = node.bounds().center();
+
+        let mut messages = Vec::new();
+        let mut press_shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            layout,
+            mouse::Cursor::Available(center),
+            &renderer,
+            &mut clipboard::Null,
+            &mut press_shell,
+            &viewport,
+        );
+        assert!(
+            press_shell.redraw_request() != iced::window::RedrawRequest::Wait,
+            "pressing a menu item must request a redraw for tactile feedback"
+        );
+        assert!(messages.is_empty());
+
+        let mut release_shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            layout,
+            mouse::Cursor::Available(center),
+            &renderer,
+            &mut clipboard::Null,
+            &mut release_shell,
+            &viewport,
+        );
+        assert_eq!(messages, vec!["settle"]);
+        Ok(())
     }
 }
