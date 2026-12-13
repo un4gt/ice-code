@@ -33,4 +33,4 @@ Desktop 使用 **Velopack** 打包并内置增量自更新，随包附带外部�
   ```
 - **手动解压**：下载 `ice-server-x86_64-unknown-linux-gnu.tar.gz`，按 `SHA256SUMS` 校验后解压使用。升级前请先停止正在运行的 `ice-server` 进程。
 
-CI 使用 `GITHUB_REPOSITORY` 设置编译时的 `ICE_RELEASE_REPOSITORY`，并在发布成功后自动清理本次运行的 2 个临时 Actions Artifacts（仅保留 1 天用于失败排障）。
+CI 使用 `GITHUB_REPOSITORY` 设置编译时的 `ICE_RELEASE_REPOSITORY`。发布成功后，工作流会自动清理本次运行的临时产物 `windows-stage`、`release-linux` 和 `release-windows`。发布失败时，这些产物保留 1 天供排障使用。

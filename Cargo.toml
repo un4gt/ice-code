@@ -24,7 +24,7 @@ members = [
 iced_renderer = { path = "vendor/iced_renderer" }
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 
 [workspace.dependencies]
