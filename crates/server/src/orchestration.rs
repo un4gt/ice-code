@@ -15,8 +15,8 @@ use ice::{
     environment::{EnvironmentIdentity, EnvironmentSource},
     orchestration::{
         Attachment, AttachmentKind, ModelSelection, ModelSpeed, PendingApproval, PendingQuestion,
-        Run, RunStatus, SideChat, SteeredMessage, Subagent, Thread, TokenUsage, TurnOptions,
-        Workspace, record_subagents, timestamp,
+        Run, RunStatus, SteeredMessage, Subagent, Thread, TokenUsage, TurnOptions, Workspace,
+        record_subagents, timestamp,
     },
     terminal::Key,
     workspace,
@@ -183,7 +183,6 @@ struct Job {
     text: String,
     attachments: Vec<Attachment>,
     options: TurnOptions,
-    side_chat: Option<SideChat>,
 }
 
 impl Orchestration {
@@ -884,7 +883,6 @@ impl Orchestration {
         self.validate_model(&thread.model, Some(&thread.project_id))?;
         let mut store = self.lock()?;
         let mut draft = store.workspace.clone();
-        side_chat::main_thread_only(&draft, &thread.id)?;
         let created = !draft.threads.contains_key(&thread.id);
         draft.open_thread(
             thread.id.clone(),
@@ -910,7 +908,6 @@ impl Orchestration {
         prepare: impl FnOnce(&mut Workspace, bool) -> io::Result<()>,
     ) -> io::Result<u64> {
         let mut store = self.lock()?;
-        side_chat::main_thread_only(&store.workspace, thread_id)?;
         let mut draft = store.workspace.clone();
         let seen = draft
             .thread_mut(thread_id)?
@@ -946,6 +943,13 @@ impl Orchestration {
             self.validate_model(&target_model, Some(&project_id))?;
             self.validate_options(&target_model, &prompt.options)?;
             if !seen {
+                let first_side_chat_turn = draft
+                    .threads
+                    .get(thread_id)
+                    .is_some_and(|thread| thread.is_side_chat() && thread.runs.is_empty());
+                if first_side_chat_turn {
+                    side_chat::inject_first_turn_context(&mut draft, thread_id);
+                }
                 self.prepare_provider_switch(&mut draft, thread_id, &target_model, fresh_context)?;
             }
             let thread = draft.thread_mut(thread_id)?;
@@ -992,7 +996,6 @@ impl Orchestration {
 
     pub(super) fn interrupt(&self, thread_id: &str, id: Uuid) -> io::Result<u64> {
         let store = self.lock()?;
-        side_chat::main_thread_only(&store.workspace, thread_id)?;
         Self::interrupt_run(&store, thread_id, id)
     }
 
@@ -1018,7 +1021,6 @@ impl Orchestration {
         approved: bool,
     ) -> io::Result<()> {
         let mut store = self.lock()?;
-        side_chat::main_thread_only(&store.workspace, thread_id)?;
         let resolved = || {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1380,7 +1382,7 @@ impl Orchestration {
             if let ProviderEvent::ApprovalRequested {
                 turn: current, id, ..
             } = &event
-                && (current != &turn || stop_deadline.is_some() || job.side_chat.is_some())
+                && (current != &turn || stop_deadline.is_some())
             {
                 provider.respond_to_approval(id, false).await?;
                 continue;
@@ -1433,9 +1435,8 @@ impl Orchestration {
                     parent,
                     mut agents,
                     discover,
-                } if job.side_chat.is_none()
-                    && (parent == turn.thread_id
-                        || thread.subagents.iter().any(|agent| agent.id == parent)) =>
+                } if parent == turn.thread_id
+                    || thread.subagents.iter().any(|agent| agent.id == parent) =>
                 {
                     agents.retain(|agent| agent.id != turn.thread_id && agent.id != thread.id);
                     if !record_subagents(&mut thread.subagents, agents, discover) {
@@ -1510,9 +1511,7 @@ impl Orchestration {
                         && run.model.model != model
                     {
                         run.model.model = model.clone();
-                        if job.side_chat.is_none() {
-                            thread.model.model = model;
-                        }
+                        thread.model.model = model;
                         changed = true;
                     }
                     if let Some(effort) = reasoning_effort {
@@ -1616,7 +1615,6 @@ impl Job {
             text: run.prompt.clone(),
             attachments: run.attachments.clone(),
             options: run.options.clone(),
-            side_chat: thread.side_chat.clone(),
         }
     }
 }

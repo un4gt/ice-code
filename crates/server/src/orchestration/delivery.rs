@@ -64,7 +64,6 @@ impl Orchestration {
         let (run, steering) = {
             let mut store = self.lock()?;
             authorize(&store.workspace)?;
-            side_chat::main_thread_only(&store.workspace, thread_id)?;
             let mut draft = store.workspace.clone();
             let thread = draft.thread_mut(thread_id)?;
             if thread.metadata.archived_at.is_some() {

@@ -93,20 +93,15 @@ impl Orchestration {
             configuration.instance_settings = Some(settings);
         }
         let mut live = self.lock()?.idle_acp.remove(&job.thread_id);
-        let mut servers = if job.side_chat.is_some() {
-            Default::default()
-        } else {
-            crate::mcp::configuration::effective(self, &job.project_id)?
-        };
-        let wants_mcp = job.side_chat.is_none()
-            && matches!(
-                configuration.driver,
-                ProviderDriver::Claude
-                    | ProviderDriver::Pi
-                    | ProviderDriver::OpenCode
-                    | ProviderDriver::Acp
-                    | ProviderDriver::Antigravity
-            );
+        let mut servers = crate::mcp::configuration::effective(self, &job.project_id)?;
+        let wants_mcp = matches!(
+            configuration.driver,
+            ProviderDriver::Claude
+                | ProviderDriver::Pi
+                | ProviderDriver::OpenCode
+                | ProviderDriver::Acp
+                | ProviderDriver::Antigravity
+        );
         let is_acp = matches!(
             configuration.driver,
             ProviderDriver::Acp | ProviderDriver::Antigravity

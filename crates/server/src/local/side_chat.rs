@@ -19,9 +19,13 @@ impl Session {
     }
 
     pub fn fork_side_chat(&self, parent: &str) -> io::Result<String> {
-        let target = format!("side-chat-{}", Uuid::new_v4());
+        let target = Uuid::new_v4().to_string();
         self.0.fork_side_chat(parent, &target)?;
         Ok(target)
+    }
+
+    pub fn delete_unused_side_chat(&self, thread_id: &str) -> io::Result<bool> {
+        self.0.delete_unused_side_chat(thread_id)
     }
 
     pub fn prepare_side_chat(&self, parent_id: &str) -> io::Result<SideChatDraft> {
@@ -35,7 +39,6 @@ impl Session {
         message_id: String,
         text: String,
     ) -> io::Result<String> {
-        self.side_chat_availability().await?;
         let session = self.clone();
         let parent_id = parent_id.to_owned();
         tokio::task::spawn_blocking(move || {

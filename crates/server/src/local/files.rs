@@ -183,49 +183,6 @@ fn read_preview(mut file: File, limit: usize) -> io::Result<Preview> {
     })
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn read_for_side_chat(root: &Path, relative: &Path) -> io::Result<String> {
-    const MAX_BYTES: usize = 16 * 1024;
-    const MAX_ENTRIES: usize = 80;
-    validate(relative, Kind::Directory)?;
-    if !relative.as_os_str().is_empty() {
-        match path::read(root, relative) {
-            Ok(file) => {
-                let preview = read_preview(file, MAX_BYTES)?;
-                let mut text = preview.text.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "Expected a UTF-8 text file")
-                })?;
-                if preview.truncated {
-                    text.push_str("\n[Content truncated]");
-                }
-                return Ok(text);
-            }
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => (),
-            Err(error) => return Err(error),
-        }
-    }
-    let entries = path::list_bounded(root, relative, MAX_ENTRIES + 1)?;
-    let truncated = entries.len() > MAX_ENTRIES;
-    let mut lines: Vec<_> = entries
-        .into_iter()
-        .take(MAX_ENTRIES)
-        .filter_map(|entry| {
-            let name = entry.path.file_name()?.to_string_lossy();
-            let suffix = if entry.kind == Kind::Directory {
-                "/"
-            } else {
-                ""
-            };
-            Some(format!("{name}{suffix}"))
-        })
-        .collect();
-    lines.sort_unstable();
-    if truncated {
-        lines.push("[More entries omitted]".into());
-    }
-    Ok(lines.join("\n"))
-}
-
 fn validate(path: &Path, kind: Kind) -> io::Result<()> {
     if path.as_os_str().is_empty() && kind == Kind::Directory {
         return Ok(());

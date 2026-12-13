@@ -493,7 +493,7 @@ impl Workspace {
             ));
         }
         if let Some(thread) = self.threads.get(&id) {
-            return if thread.project_id == project_id && !thread.is_side_chat() {
+            return if thread.project_id == project_id {
                 Ok(())
             } else {
                 Err(io::Error::new(

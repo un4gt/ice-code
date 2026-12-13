@@ -454,9 +454,6 @@ pub(super) async fn dispatch(
             service
                 .edit(|workspace| {
                     let thread = workspace.thread_mut(&thread_id)?;
-                    if thread.is_side_chat() {
-                        return Ok(());
-                    }
                     let Some(mode) = runtime_mode else {
                         return Err(invalid("A runtimeMode is required"));
                     };
@@ -484,9 +481,6 @@ pub(super) async fn dispatch(
             service
                 .edit(|workspace| {
                     let thread = workspace.thread_mut(&thread_id)?;
-                    if thread.is_side_chat() {
-                        return Err(missing("Thread"));
-                    }
                     let mut options = thread
                         .metadata
                         .model_options
@@ -710,18 +704,11 @@ pub(super) async fn dispatch(
             delivery_intent,
             fresh_context,
         } => {
-            if let Some(parent) = service.read(|ws| {
+            let is_first_side_chat_turn = service.read(|ws| {
                 ws.threads
                     .get(&thread_id)
-                    .and_then(|t| t.side_chat.as_ref().map(|side| side.parent_id.clone()))
-            })? {
-                service.side_chat_availability().await?;
-                let (prompt, claims) =
-                    message.into_prompt(None, Default::default(), state, client)?;
-                service.send_side_chat(&parent, Some(&thread_id), None, prompt)?;
-                claims.keep();
-                return Ok(json!({"sequence":service.read(|ws|ws.sequence)?}));
-            }
+                    .is_some_and(|t| t.is_side_chat() && t.runs.is_empty())
+            })?;
             // The web client includes runtime and interaction modes when launching a thread.
             // Subsequent dispatches can omit them, including when appending to an active turn.
             let inherited = service
@@ -774,6 +761,9 @@ pub(super) async fn dispatch(
                 .deliver(&thread_id, prompt, mode, fresh_context, |_| Ok(()))
                 .await?;
             claims.keep();
+            if is_first_side_chat_turn {
+                service.start_initial_title(&thread_id, None);
+            }
             service.read(|ws| ws.sequence)?
         }
         ThreadCommand::Promote {
