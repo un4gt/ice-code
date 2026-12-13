@@ -1,528 +1,658 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
-use ice::orchestration::{RunStatus, Thread, Workspace};
-use ice_code_server::local::{Session, SideChatDraft, SideChatTarget};
+use ice::orchestration::{ModelSelection, Thread, Workspace};
+use ice_code_server::local::Session;
+use ice_ui::{
+    button::{Size as UiButtonSize, Variant, button},
+    tooltip::tooltip,
+};
 use iced::{
-    Center, Element, Fill, Task,
-    keyboard::{Key, key::Named},
-    widget::{Space, column, container, row, scrollable, text_editor},
+    Center, Element, Fill, Padding, Size, Task,
+    widget::{Space, column, container, row, text},
 };
-use shadcn_iced::{icon::lucide, primitive::composition, scroll_area::scroll_area, textarea};
-use uuid::Uuid;
+use shadcn_iced::{button::Size as ShadcnButtonSize, dialog::dialog, icon::lucide};
 
-use super::super::composer::primary_action::PrimaryAction;
-use crate::app::{
-    backend, i18n,
-    style::{self, Colors},
+use super::super::{
+    composer::{self, Composer, DraftFile},
+    gallery, sidebar,
+    transcript::{self, Conversation, ForkButton, MessageColumn, Transcript, media::ImageState},
 };
+use crate::app::{
+    backend::Backend,
+    i18n,
+    settings::{Preferences, Settings},
+    style::{self, ButtonStyle, Colors},
+};
+
+const HEADER_HEIGHT: f32 = 36.0;
+const CONTENT_INSET: f32 = 12.0;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
-    Edit(String, text_editor::Action),
-    Send(String),
-    Stop(String),
-    Scroll(String, f32),
-    Checked {
-        parent: String,
-        request: Uuid,
-        result: Result<(), String>,
-    },
-    Sent {
-        parent: String,
-        request: Uuid,
-        result: Result<String, String>,
-    },
-    StopFailed {
-        parent: String,
-        run: Uuid,
-        error: String,
-    },
-    Stopped,
+    Transcript(String, transcript::Message),
+    Composer(String, composer::Message),
+    AddToChat(String),
+    RequestDelete(String),
+    ConfirmDelete(String),
+    CancelDelete(String),
+    Deleted(String, Result<(), String>),
+    Close(String),
+}
+
+pub(super) enum Action {
+    None,
+    Task(Task<Message>),
+    AddToChat(String),
+    Close(String),
+    Deleted(String),
+    ToggleFavorite(ModelSelection),
+    Preview(Option<String>, gallery::Selection),
+    Transcript(transcript::Message),
+}
+
+struct Pane {
+    transcript: Transcript,
+    composer: Composer,
+    confirm_delete: bool,
+    deleting: bool,
+    error: Option<String>,
+}
+
+impl Pane {
+    fn new(thread_id: &str) -> Self {
+        Self {
+            transcript: Transcript::default(),
+            composer: Composer::with_id_prefix(format!("side-chat-{thread_id}")),
+            confirm_delete: false,
+            deleting: false,
+            error: None,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
-    chats: HashMap<String, Chat>,
-}
-
-#[derive(Default)]
-struct Chat {
-    draft: Option<SideChatDraft>,
-    input: text_editor::Content,
-    available: bool,
-    submit_after_check: bool,
-    target: Option<String>,
-    checking: Option<Uuid>,
-    sending: Option<(Uuid, String)>,
-    sent: Option<String>,
-    retry: Option<(Uuid, String)>,
-    stopping: Option<Uuid>,
-    scroll_offset: Option<f32>,
-    error: Option<String>,
-}
-
-fn selected_child<'a>(
-    workspace: &'a Workspace,
-    parent: &str,
-    chat: Option<&Chat>,
-) -> Option<&'a Thread> {
-    match chat.and_then(|chat| chat.target.as_deref()) {
-        Some(target) => workspace
-            .threads
-            .get(target)
-            .filter(|thread| thread.is_side_chat_of(parent))
-            .map(std::sync::Arc::as_ref),
-        None => workspace.side_chat(parent),
-    }
+    panes: HashMap<String, Pane>,
 }
 
 impl Panel {
-    pub(super) fn set_prompt(&mut self, session: &Session, parent: &str, prompt: String) {
-        let chat = self.chats.entry(parent.into()).or_default();
-        match session.fork_side_chat(parent) {
-            Ok(target) => {
-                *chat = Chat {
-                    checking: chat.checking,
-                    target: Some(target),
-                    ..Chat::default()
-                };
-                chat.draft = None;
-                chat.error = None;
-                chat.submit_after_check = !prompt.is_empty();
-            }
-            Err(error) => {
-                chat.checking = None;
-                chat.error = Some(error.to_string());
-                chat.submit_after_check = false;
-            }
-        }
-        chat.input = text_editor::Content::with_text(&prompt);
+    pub(super) fn is_animating(&self) -> bool {
+        self.panes
+            .values()
+            .any(|pane| pane.transcript.is_animating() || pane.composer.is_animating())
     }
-    pub(super) fn open(
+
+    pub(super) fn advance_motion(&mut self, dt: f32) {
+        for pane in self.panes.values_mut() {
+            pane.transcript.advance_motion(dt);
+            pane.composer.advance_motion(dt);
+        }
+    }
+
+    pub(super) fn set_modifiers(&mut self, command: bool) {
+        for pane in self.panes.values_mut() {
+            pane.composer.command_modifier = command;
+        }
+    }
+
+    pub(super) fn close_pickers(&mut self) {
+        for pane in self.panes.values_mut() {
+            pane.composer.close_picker();
+        }
+    }
+
+    pub(super) fn dismiss(&mut self, active_id: &str) -> bool {
+        let Some(pane) = self.panes.get_mut(active_id) else {
+            return false;
+        };
+        if pane.confirm_delete {
+            pane.confirm_delete = false;
+            return true;
+        }
+        if pane.composer.picker_open() {
+            pane.composer.close_picker();
+            return true;
+        }
+        pane.transcript.dismiss()
+    }
+
+    pub(super) fn remove(&mut self, thread_id: &str) {
+        self.panes.remove(thread_id);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.panes.clear();
+    }
+
+    pub(super) fn image(&self, thread_id: &str, source: &str) -> Option<&ImageState> {
+        self.panes.get(thread_id)?.transcript.images.get(source)
+    }
+
+    pub(super) fn load_image(
         &mut self,
-        session: &Session,
-        parent_id: &str,
+        thread_id: &str,
+        source: &str,
+        retry: bool,
+    ) -> Task<Message> {
+        let Some(pane) = self.panes.get_mut(thread_id) else {
+            return Task::none();
+        };
+        let id = thread_id.to_owned();
+        pane.transcript
+            .images
+            .load(source, retry)
+            .map(move |message| Message::Transcript(id.clone(), message))
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        open_ids: &[&str],
+        project_id: &str,
+        session: Option<&Session>,
         workspace: &Workspace,
     ) -> Task<Message> {
-        if parent(workspace, parent_id).is_none() {
-            return Task::none();
+        self.panes.retain(|id, _| open_ids.contains(&id.as_str()));
+        let mut tasks = Vec::new();
+        for &id in open_ids {
+            let pane = self
+                .panes
+                .entry(id.to_owned())
+                .or_insert_with(|| Pane::new(id));
+            let thread = workspace.threads.get(id).map(std::sync::Arc::as_ref);
+            pane.composer.select(Some(project_id), Some(id));
+            pane.composer.sync(thread, workspace);
+            let directory = side_chat_directory(workspace, project_id, thread);
+            let thread_id = id.to_owned();
+            tasks.push(
+                pane.transcript
+                    .sync(thread, directory, session)
+                    .map(move |message| Message::Transcript(thread_id.clone(), message)),
+            );
         }
-        let chat = self.chats.entry(parent_id.to_owned()).or_default();
-        if workspace.side_chat(parent_id).is_none() && chat.draft.is_none() && chat.sent.is_none() {
-            match session.prepare_side_chat(parent_id) {
-                Ok(draft) => chat.draft = Some(draft),
-                Err(error) => {
-                    chat.error = Some(error.to_string());
-                    return Task::none();
-                }
-            }
-        }
-        let request = Uuid::new_v4();
-        chat.checking = Some(request);
-        let restore_scroll = chat.scroll_offset.map_or_else(Task::none, |y| {
-            iced::widget::operation::snap_to(
-                scroll_id(parent_id),
-                scrollable::RelativeOffset { x: 0.0, y },
-            )
-        });
-        let session = session.clone();
-        let parent = parent_id.to_owned();
+        Task::batch(tasks)
+    }
+
+    pub(super) fn open(
+        &mut self,
+        thread_id: &str,
+        project_id: &str,
+        session: Option<&Session>,
+        workspace: &Workspace,
+    ) -> Task<Message> {
+        let pane = self
+            .panes
+            .entry(thread_id.to_owned())
+            .or_insert_with(|| Pane::new(thread_id));
+        let thread = workspace.threads.get(thread_id).map(std::sync::Arc::as_ref);
+        pane.composer.select(Some(project_id), Some(thread_id));
+        pane.composer.sync(thread, workspace);
+        let directory = side_chat_directory(workspace, project_id, thread);
+        let id_sync = thread_id.to_owned();
+        let id_resume = thread_id.to_owned();
+        let id_focus = thread_id.to_owned();
         Task::batch([
-            self.sync(parent_id, workspace),
-            restore_scroll,
-            Task::perform(
-                async move {
-                    session
-                        .side_chat_availability()
-                        .await
-                        .map_err(|error| error.to_string())
-                },
-                move |result| Message::Checked {
-                    parent,
-                    request,
-                    result,
-                },
-            ),
+            pane.transcript
+                .sync(thread, directory, session)
+                .map(move |message| Message::Transcript(id_sync.clone(), message)),
+            pane.transcript
+                .resume()
+                .map(move |message| Message::Transcript(id_resume.clone(), message)),
+            pane.composer
+                .focus()
+                .map(move |message| Message::Composer(id_focus.clone(), message)),
         ])
+    }
+
+    pub(super) fn start_with_prompt(
+        &mut self,
+        thread_id: &str,
+        project_id: &str,
+        prompt: String,
+        files: Vec<DraftFile>,
+        backend: &Backend,
+        settings: &Settings,
+    ) -> Action {
+        let pane = self
+            .panes
+            .entry(thread_id.to_owned())
+            .or_insert_with(|| Pane::new(thread_id));
+        let thread = backend
+            .workspace
+            .threads
+            .get(thread_id)
+            .map(std::sync::Arc::as_ref);
+        pane.composer.select(Some(project_id), Some(thread_id));
+        pane.composer.sync(thread, &backend.workspace);
+        let directory = side_chat_directory(&backend.workspace, project_id, thread);
+        let sync_id = thread_id.to_owned();
+        let sync_task = pane
+            .transcript
+            .sync(thread, directory, backend.session.as_ref())
+            .map(move |message| Message::Transcript(sync_id.clone(), message));
+        let focus_id = thread_id.to_owned();
+        let focus_task = pane
+            .composer
+            .focus()
+            .map(move |message| Message::Composer(focus_id.clone(), message));
+        let context = build_composer_context(project_id, thread, backend, settings);
+        let send_action = pane.composer.seed_and_send(prompt, files, context);
+        let mut tasks = vec![sync_task, focus_task];
+        match send_action {
+            composer::Action::None | composer::Action::Sent(_) => Action::Task(Task::batch(tasks)),
+            composer::Action::Task(task) => {
+                let id = thread_id.to_owned();
+                tasks.push(task.map(move |message| Message::Composer(id.clone(), message)));
+                Action::Task(Task::batch(tasks))
+            }
+            composer::Action::Submitting(target_thread, task) => {
+                let follow_id = thread_id.to_owned();
+                let comp_id = thread_id.to_owned();
+                tasks.push(
+                    pane.transcript
+                        .follow_latest(&target_thread)
+                        .map(move |message| Message::Transcript(follow_id.clone(), message)),
+                );
+                tasks.push(task.map(move |message| Message::Composer(comp_id.clone(), message)));
+                Action::Task(Task::batch(tasks))
+            }
+            composer::Action::Preview(selection) => Action::Preview(None, selection),
+            composer::Action::ToggleFavorite(model) => Action::ToggleFavorite(model),
+            composer::Action::SideChat { .. } => Action::Task(Task::batch(tasks)),
+        }
     }
 
     pub(super) fn update(
         &mut self,
         message: Message,
-        session: &Session,
-        parent_id: &str,
-        workspace: &Workspace,
-    ) -> Task<Message> {
+        project_id: &str,
+        backend: &Backend,
+        settings: &Settings,
+    ) -> Action {
         match message {
-            Message::Checked {
-                parent,
-                request,
-                result,
-            } => {
-                if let Some(chat) = self.chats.get_mut(&parent)
-                    && chat.checking == Some(request)
-                {
-                    chat.checking = None;
-                    chat.available = result.is_ok();
-                    chat.error = result.err();
-                    if std::mem::take(&mut chat.submit_after_check) && chat.available {
-                        return self.send(session, parent, workspace);
+            Message::Transcript(id, msg) => match msg {
+                transcript::Message::Inspect(selection) => Action::Preview(Some(id), selection),
+                transcript::Message::OpenLink(_)
+                | transcript::Message::OpenThread(_)
+                | transcript::Message::OpenFileInEditor(_)
+                | transcript::Message::RevealFile(_)
+                | transcript::Message::OpenVisualization(_) => Action::Transcript(msg),
+                other => {
+                    let Some(pane) = self.panes.get_mut(&id) else {
+                        return Action::None;
+                    };
+                    let thread = backend
+                        .workspace
+                        .threads
+                        .get(&id)
+                        .map(std::sync::Arc::as_ref);
+                    let map_id = id.clone();
+                    Action::Task(
+                        pane.transcript
+                            .update(other, thread, backend.session.as_ref())
+                            .map(move |message| Message::Transcript(map_id.clone(), message)),
+                    )
+                }
+            },
+            Message::Composer(id, msg) => {
+                let pane = self
+                    .panes
+                    .entry(id.clone())
+                    .or_insert_with(|| Pane::new(&id));
+                pane.composer.select(Some(project_id), Some(&id));
+                let thread = backend
+                    .workspace
+                    .threads
+                    .get(&id)
+                    .map(std::sync::Arc::as_ref);
+                let context = build_composer_context(project_id, thread, backend, settings);
+                match pane.composer.update(msg, context) {
+                    composer::Action::None | composer::Action::Sent(_) => Action::None,
+                    composer::Action::Task(task) => {
+                        let map_id = id.clone();
+                        Action::Task(
+                            task.map(move |message| Message::Composer(map_id.clone(), message)),
+                        )
                     }
-                }
-            }
-            Message::Sent {
-                parent,
-                request,
-                result,
-            } => {
-                if let Some(chat) = self.chats.get_mut(&parent)
-                    && let Some((_, prompt)) =
-                        chat.sending.take_if(|(active, _)| *active == request)
-                {
-                    match result {
-                        Ok(thread_id) => {
-                            chat.sent = Some(thread_id);
-                            chat.draft = None;
-                            chat.retry = None;
-                            if chat.input.text() == prompt {
-                                chat.input = text_editor::Content::new();
-                            }
-                            chat.scroll_offset = None;
-                        }
-                        Err(error) => {
-                            chat.retry = Some((request, prompt));
-                            chat.error = Some(error);
-                        }
+                    composer::Action::Submitting(target_thread, task) => {
+                        let follow_id = id.clone();
+                        let comp_id = id.clone();
+                        Action::Task(Task::batch([
+                            pane.transcript
+                                .follow_latest(&target_thread)
+                                .map(move |message| {
+                                    Message::Transcript(follow_id.clone(), message)
+                                }),
+                            task.map(move |message| Message::Composer(comp_id.clone(), message)),
+                        ]))
                     }
+                    composer::Action::Preview(selection) => Action::Preview(None, selection),
+                    composer::Action::ToggleFavorite(model) => Action::ToggleFavorite(model),
+                    composer::Action::SideChat { .. } => Action::None,
                 }
             }
-            Message::StopFailed { parent, run, error } => {
-                if let Some(chat) = self.chats.get_mut(&parent)
-                    && chat.stopping == Some(run)
-                {
-                    chat.stopping = None;
-                    chat.error = Some(error);
+            Message::AddToChat(id) => Action::AddToChat(id),
+            Message::Close(id) => Action::Close(id),
+            Message::RequestDelete(id) => {
+                let pane = self
+                    .panes
+                    .entry(id.clone())
+                    .or_insert_with(|| Pane::new(&id));
+                if pane.deleting {
+                    return Action::None;
                 }
-            }
-            Message::Edit(parent, action) if parent == parent_id => {
-                if let Some(chat) = self.chats.get_mut(&parent) {
-                    chat.input.perform(action);
+                let used = backend
+                    .workspace
+                    .threads
+                    .get(&id)
+                    .is_some_and(|thread| thread.has_side_chat_usage());
+                if settings.preferences.confirm_delete && used {
+                    pane.confirm_delete = true;
+                    return Action::None;
                 }
+                self.delete_now(id, backend.session.as_ref())
             }
-            Message::Scroll(parent, offset) if parent == parent_id => {
-                if let Some(chat) = self.chats.get_mut(&parent) {
-                    chat.scroll_offset = (offset.is_finite() && offset < 0.97).then_some(offset);
+            Message::ConfirmDelete(id) => {
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    pane.confirm_delete = false;
                 }
+                self.delete_now(id, backend.session.as_ref())
             }
-            Message::Send(parent) if parent == parent_id => {
-                return self.send(session, parent, workspace);
+            Message::CancelDelete(id) => {
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    pane.confirm_delete = false;
+                }
+                Action::None
             }
-            Message::Stop(parent) if parent == parent_id => {
-                return self.stop(session, parent, workspace);
-            }
-            _ => {}
+            Message::Deleted(id, result) => match result {
+                Ok(()) => {
+                    self.panes.remove(&id);
+                    Action::Deleted(id)
+                }
+                Err(error) => {
+                    if let Some(pane) = self.panes.get_mut(&id) {
+                        pane.deleting = false;
+                        pane.error = Some(error);
+                    }
+                    Action::None
+                }
+            },
         }
-        Task::none()
     }
 
-    pub(super) fn sync(&mut self, parent_id: &str, workspace: &Workspace) -> Task<Message> {
-        self.chats
-            .retain(|id, _| workspace.threads.contains_key(id));
-        let Some(chat) = self.chats.get_mut(parent_id) else {
-            return Task::none();
+    fn delete_now(&mut self, id: String, session: Option<&Session>) -> Action {
+        let Some(session) = session.cloned() else {
+            return Action::None;
         };
-        let thread = selected_child(workspace, parent_id, Some(chat));
-        if thread.is_some() {
-            chat.sent = None;
-            chat.draft = None;
+        let pane = self
+            .panes
+            .entry(id.clone())
+            .or_insert_with(|| Pane::new(&id));
+        if pane.deleting {
+            return Action::None;
         }
-        if active_run(thread) != chat.stopping {
-            chat.stopping = None;
-        }
-        if chat.scroll_offset.is_some() || thread.is_none() {
-            Task::none()
-        } else {
-            iced::widget::operation::snap_to(scroll_id(parent_id), scrollable::RelativeOffset::END)
-        }
-    }
-
-    fn send(&mut self, session: &Session, parent: String, workspace: &Workspace) -> Task<Message> {
-        if self::parent(workspace, &parent).is_none() {
-            return Task::none();
-        }
-        let Some(chat) = self.chats.get_mut(&parent) else {
-            return Task::none();
-        };
-        let child = selected_child(workspace, &parent, Some(chat));
-        let prompt = chat.input.text();
-        if !chat.available
-            || chat.checking.is_some()
-            || chat.sending.is_some()
-            || prompt.trim().is_empty()
-            || active_run(child).is_some()
-        {
-            return Task::none();
-        }
-        let target = if let Some(id) = &chat.target {
-            SideChatTarget::Existing(id.clone())
-        } else if let Some(thread) = child {
-            SideChatTarget::Existing(thread.id.clone())
-        } else if let Some(draft) = &chat.draft {
-            SideChatTarget::Draft(draft.clone())
-        } else {
-            return Task::none();
-        };
-        let request = chat
-            .retry
-            .as_ref()
-            .filter(|(_, text)| text == &prompt)
-            .map_or_else(Uuid::new_v4, |(id, _)| *id);
-        chat.sending = Some((request, prompt.clone()));
-        chat.error = None;
-        let session = session.clone();
-        let id = parent.clone();
-        Task::perform(
+        pane.deleting = true;
+        pane.error = None;
+        let thread_id = id.clone();
+        Action::Task(Task::perform(
             async move {
                 session
-                    .send_side_chat(&id, target, request.to_string(), prompt)
+                    .delete_thread(&thread_id)
                     .await
                     .map_err(|error| error.to_string())
             },
-            move |result| Message::Sent {
-                parent,
-                request,
-                result,
-            },
-        )
+            move |result| Message::Deleted(id, result),
+        ))
     }
 
-    fn stop(&mut self, session: &Session, parent: String, workspace: &Workspace) -> Task<Message> {
-        let Some(chat) = self.chats.get_mut(&parent) else {
-            return Task::none();
-        };
-        let Some(thread) = selected_child(workspace, &parent, Some(chat)) else {
-            return Task::none();
-        };
-        let Some(run) = active_run(Some(thread)).filter(|_| chat.stopping.is_none()) else {
-            return Task::none();
-        };
-        chat.stopping = Some(run);
-        let session = session.clone();
-        let thread_id = thread.id.clone();
-        let parent_id = parent.clone();
-        Task::perform(
-            backend::blocking(move || session.stop_side_chat(&parent_id, &thread_id, run)),
-            move |result| match result {
-                Ok(()) => Message::Stopped,
-                Err(error) => Message::StopFailed { parent, run, error },
-            },
-        )
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn view<'a>(
         &'a self,
-        parent_id: &'a str,
-        workspace: &'a Workspace,
-        colors: Colors,
+        thread_id: &'a str,
+        project_id: &'a str,
+        backend: &'a Backend,
+        settings: &'a Settings,
+        preferences: Preferences,
+        panel_width: f32,
+        viewport: Size,
+        cs: Colors,
     ) -> Element<'a, Message> {
         let locale = i18n::current();
         let pt = locale.panels();
-        let Some(parent) = parent(workspace, parent_id) else {
+        let Some(thread) = backend
+            .workspace
+            .threads
+            .get(thread_id)
+            .map(std::sync::Arc::as_ref)
+        else {
             return container(
-                style::ui_text(pt.side_chat_requires_codex)
-                    .size(style::scaled(14.0))
-                    .color(colors.muted),
+                column![
+                    style::ui_text(pt.side_chat_deleted)
+                        .size(style::text_sm())
+                        .color(cs.muted),
+                    style::control(pt.side_chat_close, ButtonStyle::Quiet)
+                        .size(ShadcnButtonSize::Xs)
+                        .on_press(Message::Close(thread_id.to_owned())),
+                ]
+                .spacing(10)
+                .align_x(Center),
             )
-            .padding(14)
+            .padding(16)
             .center(Fill)
             .into();
         };
-        let chat = self.chats.get(parent_id);
-        let child = selected_child(workspace, parent_id, chat);
-        let source = child
-            .and_then(|thread| thread.side_chat.as_ref())
-            .map(|context| context.source_run_id)
-            .or_else(|| {
-                chat.and_then(|chat| chat.draft.as_ref())
-                    .map(SideChatDraft::source_run_id)
-            });
-        let context = match source {
-            Some(Some(id)) => parent
-                .runs
-                .iter()
-                .position(|run| run.id == id)
-                .map(|index| locale.side_chat_parent_turn_index(index + 1))
-                .unwrap_or_else(|| locale.side_chat_parent_turn_id(id)),
-            Some(None) => pt.side_chat_no_parent_turns.into(),
-            None => pt.side_chat_preparing_context.into(),
+        let pane = self.panes.get(thread_id);
+        let can_add = thread.has_side_chat_usage();
+        let deleting = pane.is_some_and(|pane| pane.deleting);
+        let title = if thread.title.trim().is_empty() {
+            pt.surface_side_chat
+        } else {
+            thread.title.as_str()
         };
-        let header = column![
-            row![
-                lucide::LOCK.sized(13).color(colors.muted),
-                style::ui_text(pt.side_chat_read_only)
-                    .size(style::scaled(13.0))
-                    .color(colors.text),
-            ]
-            .spacing(6)
-            .align_y(Center),
-            style::ui_text(context)
-                .size(style::scaled(12.0))
-                .color(colors.muted),
-        ]
-        .spacing(3);
-        let mut body = column![header, timeline(parent_id, child, colors)].spacing(10);
-        if let Some(chat) = chat {
-            if let Some(error) = &chat.error {
-                body = body.push(
-                    style::ui_text(error)
-                        .size(style::scaled(13.0))
-                        .color(colors.danger),
-                );
-            }
-            if chat.checking.is_some() {
-                body = body.push(
-                    style::ui_text(pt.side_chat_checking_support)
-                        .size(style::scaled(12.0))
-                        .color(colors.muted),
-                );
-            }
-            if active_run(child).is_some() || (chat.available && chat.checking.is_none()) {
-                body = body.push(composer(parent_id, chat, active_run(child).is_some()));
-            }
-        }
-        container(body).padding(12).width(Fill).height(Fill).into()
-    }
-}
-
-fn parent<'a>(workspace: &'a Workspace, id: &str) -> Option<&'a Thread> {
-    workspace
-        .threads
-        .get(id)
-        .filter(|thread| {
-            !thread.is_side_chat()
-                && thread.metadata.archived_at.is_none()
-                && thread.model.instance_id == "codex"
-        })
-        .map(std::sync::Arc::as_ref)
-}
-
-fn active_run(thread: Option<&Thread>) -> Option<Uuid> {
-    thread?
-        .runs
-        .last()
-        .filter(|run| run.status.is_active())
-        .map(|run| run.id)
-}
-
-fn scroll_id(parent: &str) -> String {
-    format!("side-chat-transcript-{parent}")
-}
-
-fn timeline<'a>(parent: &str, thread: Option<&'a Thread>, colors: Colors) -> Element<'a, Message> {
-    let pt = i18n::panels();
-    let Some(thread) = thread else {
-        return Space::new().height(Fill).into();
-    };
-    let mut messages = column![].spacing(13).width(Fill);
-    for run in &thread.runs {
-        let prompt = style::surface(
-            container(
-                style::ui_text(&run.prompt)
-                    .size(style::scaled(14.0))
-                    .color(colors.text),
+        let add_button = tooltip(
+            style::control_with(
+                row![
+                    lucide::CORNER_DOWN_LEFT.sized(12).color(if can_add {
+                        cs.text
+                    } else {
+                        cs.muted
+                    }),
+                    style::ui_text(pt.add_to_chat)
+                        .size(style::text_xs())
+                        .color(if can_add { cs.text } else { cs.muted }),
+                ]
+                .spacing(5)
+                .align_y(Center),
+                ButtonStyle::Quiet,
             )
-            .padding(9),
-            colors.selected,
-            9.0,
+            .size(ShadcnButtonSize::Xs)
+            .padding_x(8.0)
+            .disabled(!can_add)
+            .on_press_maybe(can_add.then(|| Message::AddToChat(thread_id.to_owned()))),
+            if can_add {
+                pt.side_chat_add_to_chat_tip
+            } else {
+                pt.side_chat_add_to_chat_disabled
+            },
         );
-        messages = messages.push(container(prompt).align_right(Fill));
-        for reply in &run.replies {
-            messages = messages.push(
-                style::ui_text(&reply.text)
-                    .size(style::scaled(14.0))
-                    .color(colors.text),
-            );
-        }
-        let status = match run.status {
-            RunStatus::Starting => Some(pt.side_chat_starting),
-            RunStatus::Running => Some(pt.side_chat_working),
-            RunStatus::Interrupted => Some(pt.side_chat_stopped),
-            RunStatus::Failed if run.error.is_none() => Some(pt.side_chat_failed),
-            _ => None,
-        };
-        if let Some(status) = status {
-            messages = messages.push(
-                style::ui_text(status)
-                    .size(style::scaled(12.0))
-                    .color(colors.muted),
-            );
-        }
-        if let Some(error) = &run.error {
-            messages = messages.push(
-                style::ui_text(error)
-                    .size(style::scaled(13.0))
-                    .color(colors.danger),
-            );
-        }
-    }
-    let parent = parent.to_owned();
-    crate::app::scrolling::smooth(
-        scroll_area(messages)
-            .id(scroll_id(&parent))
-            .on_scroll(move |view| Message::Scroll(parent.clone(), view.relative_offset().y))
+        let delete_button = tooltip(
+            style::icon_control(
+                lucide::TRASH_2,
+                ButtonStyle::Quiet,
+                (!deleting).then(|| Message::RequestDelete(thread_id.to_owned())),
+            ),
+            pt.side_chat_delete,
+        );
+        let close_button = tooltip(
+            style::icon_control(
+                lucide::X,
+                ButtonStyle::Quiet,
+                Some(Message::Close(thread_id.to_owned())),
+            ),
+            pt.side_chat_close,
+        );
+        let header = container(
+            row![
+                container(
+                    style::ui_text(sidebar::short(title, 48))
+                        .size(style::text_sm())
+                        .font(style::ui_font_medium())
+                        .color(cs.text)
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Fill)
+                .clip(true),
+                row![add_button, delete_button, close_button]
+                    .spacing(2)
+                    .align_y(Center),
+            ]
+            .spacing(8)
+            .align_y(Center)
             .width(Fill)
             .height(Fill),
-    )
+        )
+        .height(HEADER_HEIGHT)
+        .padding([0, 10])
+        .width(Fill);
+
+        let col_width = (panel_width - CONTENT_INSET * 2.0).max(200.0);
+        let mut body = column![header, style::hairline_h(cs.border_subtle, 0.0)]
+            .width(Fill)
+            .height(Fill);
+
+        if let Some(error) = pane.and_then(|pane| pane.error.as_deref()) {
+            body = body.push(
+                container(
+                    style::ui_text(error)
+                        .size(style::text_xs())
+                        .color(cs.danger),
+                )
+                .padding([6, 12])
+                .width(Fill),
+            );
+        }
+
+        if let Some(pane) = pane {
+            let directory = side_chat_directory(&backend.workspace, project_id, Some(thread));
+            let transcript_id = thread_id.to_owned();
+            let transcript = pane
+                .transcript
+                .view(
+                    Conversation {
+                        workspace: &backend.workspace,
+                        providers: backend.providers.as_ref(),
+                        thread: Some(thread),
+                        pending: pane.composer.pending(),
+                        cached_skills: pane
+                            .composer
+                            .cached_skills(Some(thread.model.instance_id.as_str()), directory),
+                        side_chat_embedded: true,
+                    },
+                    backend.session.as_ref(),
+                    cs,
+                    preferences,
+                    MessageColumn {
+                        left: CONTENT_INSET,
+                        width: col_width,
+                    },
+                    ForkButton::Hidden,
+                )
+                .map(move |message| Message::Transcript(transcript_id.clone(), message));
+
+            let composer_id = thread_id.to_owned();
+            let composer = pane
+                .composer
+                .view(
+                    backend,
+                    Some(thread),
+                    settings,
+                    composer::Defaults::new(&backend.workspace, Some(project_id)),
+                    Size::new(col_width.max(220.0), viewport.height),
+                    cs,
+                )
+                .map(move |message| Message::Composer(composer_id.clone(), message));
+
+            body = body
+                .push(container(transcript).width(Fill).height(Fill))
+                .push(
+                    container(composer)
+                        .padding(Padding {
+                            top: 6.0,
+                            right: CONTENT_INSET,
+                            bottom: CONTENT_INSET,
+                            left: CONTENT_INSET,
+                        })
+                        .width(Fill),
+                );
+        } else {
+            body = body.push(Space::new().height(Fill));
+        }
+
+        let confirming = pane.is_some_and(|pane| pane.confirm_delete);
+        let cancel_id = thread_id.to_owned();
+        let confirm_id = thread_id.to_owned();
+        let overlay = dialog(body, confirming).on_close(Message::CancelDelete(cancel_id.clone()));
+        if !confirming {
+            return overlay.into();
+        }
+        let common = locale.common();
+        overlay
+            .title(pt.side_chat_delete)
+            .description(locale.side_chat_delete_confirm(title))
+            .footer_buttons(move |fill| {
+                let cancel = style::control(common.cancel, ButtonStyle::Plain)
+                    .size(UiButtonSize::Sm)
+                    .on_press(Message::CancelDelete(cancel_id.clone()));
+                let confirm = button(common.delete)
+                    .variant(Variant::Destructive)
+                    .size(UiButtonSize::Sm)
+                    .on_press(Message::ConfirmDelete(confirm_id.clone()));
+                if fill {
+                    vec![cancel.width(Fill).into(), confirm.width(Fill).into()]
+                } else {
+                    vec![cancel.into(), confirm.into()]
+                }
+            })
+            .into()
+    }
 }
 
-fn composer<'a>(parent: &str, chat: &'a Chat, running: bool) -> Element<'a, Message> {
-    let pt = i18n::panels();
-    let parent = parent.to_owned();
-    let can_send = !running && chat.sending.is_none() && !chat.input.text().trim().is_empty();
-    let edit_parent = parent.clone();
-    let key_parent = parent.clone();
-    let input = composition(
-        text_editor(&chat.input)
-            .placeholder(pt.side_chat_placeholder)
-            .font(style::ui_font())
-            .min_height(42.0)
-            .max_height(150.0)
-            .size(style::scaled(14.0))
-            .on_action(move |action| Message::Edit(edit_parent.clone(), action))
-            .style(|theme, status| textarea::style(theme, status, false))
-            .key_binding(move |key| {
-                if matches!(key.status, text_editor::Status::Focused { .. })
-                    && key.key == Key::Named(Named::Enter)
-                    && key.modifiers.command()
-                {
-                    return Some(text_editor::Binding::Custom(Message::Send(
-                        key_parent.clone(),
-                    )));
-                }
-                text_editor::Binding::from_key_press(key)
-            }),
-    );
-    let (kind, label, action) = if running {
-        if chat.stopping.is_some() {
-            (PrimaryAction::Stop, pt.side_chat_stopping, None)
-        } else {
-            (
-                PrimaryAction::Stop,
-                pt.side_chat_stop,
-                Some(Message::Stop(parent)),
-            )
-        }
-    } else if chat.sending.is_some() {
-        (PrimaryAction::Sending, pt.side_chat_sending, None)
-    } else {
-        (
-            PrimaryAction::Send,
-            pt.side_chat_send,
-            can_send.then_some(Message::Send(parent)),
-        )
-    };
-    let button = kind.button(label.into(), action);
-    column![input, container(button).align_right(Fill)]
-        .spacing(6)
-        .into()
+fn side_chat_directory<'a>(
+    workspace: &'a Workspace,
+    project_id: &str,
+    thread: Option<&'a Thread>,
+) -> Option<&'a Path> {
+    thread
+        .and_then(|thread| thread.metadata.worktree_path.as_deref())
+        .or_else(|| {
+            workspace
+                .projects
+                .get(project_id)
+                .map(|project| project.root.as_path())
+        })
+}
+
+fn build_composer_context<'a>(
+    project_id: &str,
+    thread: Option<&'a Thread>,
+    backend: &'a Backend,
+    settings: &'a Settings,
+) -> Option<composer::Context<'a>> {
+    let service = backend
+        .remote
+        .as_ref()
+        .map(composer::Service::Remote)
+        .or_else(|| backend.session.as_ref().map(composer::Service::Local))?;
+    let directory = side_chat_directory(&backend.workspace, project_id, thread);
+    Some(composer::Context {
+        service,
+        catalog: backend.providers.as_ref(),
+        thread,
+        favorites: &settings.favorite_models,
+        side_chat: false,
+        follow_up_behavior: settings.preferences.follow_up_behavior,
+        slash_skills: settings.preferences.show_skills_in_slash_menu,
+        title_model: settings.title_model.as_deref(),
+        directory,
+        defaults: composer::Defaults::new(&backend.workspace, Some(project_id)),
+    })
 }

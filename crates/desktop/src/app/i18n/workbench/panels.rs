@@ -102,20 +102,22 @@ pub(in crate::app) struct Text {
     pub(in crate::app) pr_list_incomplete: &'static str,
 
     // Side chat panel
-    pub(in crate::app) side_chat_requires_codex: &'static str,
-    pub(in crate::app) side_chat_no_parent_turns: &'static str,
-    pub(in crate::app) side_chat_preparing_context: &'static str,
-    pub(in crate::app) side_chat_read_only: &'static str,
-    pub(in crate::app) side_chat_checking_support: &'static str,
-    pub(in crate::app) side_chat_starting: &'static str,
-    pub(in crate::app) side_chat_working: &'static str,
-    pub(in crate::app) side_chat_stopped: &'static str,
-    pub(in crate::app) side_chat_failed: &'static str,
-    pub(in crate::app) side_chat_placeholder: &'static str,
-    pub(in crate::app) side_chat_stopping: &'static str,
-    pub(in crate::app) side_chat_stop: &'static str,
-    pub(in crate::app) side_chat_sending: &'static str,
-    pub(in crate::app) side_chat_send: &'static str,
+    pub(in crate::app) side_chat_context_from: &'static str,
+    pub(in crate::app) side_chat_parent_thread: &'static str,
+    pub(in crate::app) side_chat_open_parent: &'static str,
+    pub(in crate::app) side_chat_add_to_chat_tip: &'static str,
+    pub(in crate::app) side_chat_add_to_chat_disabled: &'static str,
+    pub(in crate::app) side_chat_delete: &'static str,
+    pub(in crate::app) side_chat_close: &'static str,
+    pub(in crate::app) side_chat_deleted: &'static str,
+    pub(in crate::app) side_chat_open_in_main: &'static str,
+    pub(in crate::app) side_chat_open_in_panel: &'static str,
+    pub(in crate::app) side_chat_close_others: &'static str,
+    pub(in crate::app) side_chat_close_all: &'static str,
+    pub(in crate::app) side_chats_section: &'static str,
+    pub(in crate::app) side_chat_waiting: &'static str,
+    pub(in crate::app) side_chat_open_approval: &'static str,
+    pub(in crate::app) side_chat_open_question: &'static str,
 
     // Terminal panel
     pub(in crate::app) terminal_connecting: &'static str,
@@ -220,6 +222,8 @@ pub(in crate::app) struct Text {
     pub(in crate::app) accessible_conversations: &'static str,
     #[cfg(windows)]
     pub(in crate::app) accessible_message: &'static str,
+    #[cfg(windows)]
+    pub(in crate::app) accessible_send: &'static str,
     #[cfg(windows)]
     pub(in crate::app) accessible_stop: &'static str,
     #[cfg(windows)]
@@ -326,20 +330,22 @@ const EN: Text = Text {
     pr_load_more: "Load more",
     pr_list_incomplete: "The list is incomplete. Open GitHub for all results.",
 
-    side_chat_requires_codex: "Side chat requires a saved local Codex thread.",
-    side_chat_no_parent_turns: "No completed parent turns at opening",
-    side_chat_preparing_context: "Preparing parent context…",
-    side_chat_read_only: "Read-only",
-    side_chat_checking_support: "Checking Codex read-only support…",
-    side_chat_starting: "Starting Codex…",
-    side_chat_working: "Codex is working…",
-    side_chat_stopped: "Stopped",
-    side_chat_failed: "Failed",
-    side_chat_placeholder: "Ask a side question…",
-    side_chat_stopping: "Stopping…",
-    side_chat_stop: "Stop generation",
-    side_chat_sending: "Sending…",
-    side_chat_send: "Send",
+    side_chat_context_from: "Context from",
+    side_chat_parent_thread: "Parent thread",
+    side_chat_open_parent: "Open parent thread",
+    side_chat_add_to_chat_tip: "Adds this side chat to the main thread's next message.",
+    side_chat_add_to_chat_disabled: "Available after the first message.",
+    side_chat_delete: "Delete side chat",
+    side_chat_close: "Close side chat",
+    side_chat_deleted: "This side chat was deleted.",
+    side_chat_open_in_main: "Open in main view",
+    side_chat_open_in_panel: "Open in side panel",
+    side_chat_close_others: "Close others",
+    side_chat_close_all: "Close all",
+    side_chats_section: "Side chats",
+    side_chat_waiting: "Side chat waiting",
+    side_chat_open_approval: "Open approval",
+    side_chat_open_question: "Open question",
 
     terminal_connecting: "Connecting to terminal…",
     terminal_closing: "Closing…",
@@ -442,6 +448,8 @@ const EN: Text = Text {
     accessible_conversations: "Conversations",
     #[cfg(windows)]
     accessible_message: "Message",
+    #[cfg(windows)]
+    accessible_send: "Send",
     #[cfg(windows)]
     accessible_stop: "Stop",
     #[cfg(windows)]
@@ -548,20 +556,22 @@ const ZH_CN: Text = Text {
     pr_load_more: "加载更多",
     pr_list_incomplete: "列表未完全显示，请在 GitHub 上查看全部结果。",
 
-    side_chat_requires_codex: "旁路对话需要已保存的本地 Codex 会话。",
-    side_chat_no_parent_turns: "打开时主会话尚无已完成的轮次",
-    side_chat_preparing_context: "正在准备主会话上下文…",
-    side_chat_read_only: "只读",
-    side_chat_checking_support: "正在检查 Codex 只读支持…",
-    side_chat_starting: "正在启动 Codex…",
-    side_chat_working: "Codex 正在处理…",
-    side_chat_stopped: "已停止",
-    side_chat_failed: "失败",
-    side_chat_placeholder: "提出附加问题…",
-    side_chat_stopping: "正在停止…",
-    side_chat_stop: "停止生成",
-    side_chat_sending: "正在发送…",
-    side_chat_send: "发送",
+    side_chat_context_from: "上下文来自",
+    side_chat_parent_thread: "父会话",
+    side_chat_open_parent: "打开父会话",
+    side_chat_add_to_chat_tip: "将此旁路对话作为参考添加到主会话的下条消息。",
+    side_chat_add_to_chat_disabled: "发送第一条消息后可用。",
+    side_chat_delete: "删除旁路对话",
+    side_chat_close: "关闭旁路对话",
+    side_chat_deleted: "该旁路对话已被删除。",
+    side_chat_open_in_main: "在主视图中打开",
+    side_chat_open_in_panel: "在右侧面板中打开",
+    side_chat_close_others: "关闭其他标签页",
+    side_chat_close_all: "关闭全部标签页",
+    side_chats_section: "旁路对话",
+    side_chat_waiting: "旁路对话等待响应",
+    side_chat_open_approval: "查看审批",
+    side_chat_open_question: "查看提问",
 
     terminal_connecting: "正在连接终端…",
     terminal_closing: "正在关闭…",
@@ -664,6 +674,8 @@ const ZH_CN: Text = Text {
     accessible_conversations: "会话列表",
     #[cfg(windows)]
     accessible_message: "消息输入框",
+    #[cfg(windows)]
+    accessible_send: "发送",
     #[cfg(windows)]
     accessible_stop: "停止",
     #[cfg(windows)]
@@ -820,17 +832,28 @@ impl Locale {
         }
     }
 
-    pub(in crate::app) fn side_chat_parent_turn_index(self, turn: usize) -> String {
+    pub(in crate::app) fn side_chats_running(self, count: usize) -> String {
         match self {
-            Self::En => format!("Context through parent turn {turn}"),
-            Self::ZhCn => format!("上下文截至主会话第 {turn} 轮"),
+            Self::En => format!("Side chats · {count} running"),
+            Self::ZhCn => format!("旁路对话 · {count} 个运行中"),
         }
     }
 
-    pub(in crate::app) fn side_chat_parent_turn_id(self, id: uuid::Uuid) -> String {
+    pub(in crate::app) fn side_chats_show_more(self, count: usize) -> String {
         match self {
-            Self::En => format!("Parent turn {id}"),
-            Self::ZhCn => format!("主会话轮次 {id}"),
+            Self::En => format!("Show {count} more"),
+            Self::ZhCn => format!("展开其余 {count} 项"),
+        }
+    }
+
+    pub(in crate::app) fn side_chat_delete_confirm(self, title: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Delete side chat \"{title}\"? This permanently clears its conversation history."
+            ),
+            Self::ZhCn => {
+                format!("确定删除旁路对话“{title}”吗？这将永久清除其对话记录。")
+            }
         }
     }
 

@@ -163,6 +163,7 @@ async fn late_command_updates_keep_the_live_indicator_after_the_reply()
                     thread: Some(thread),
                     pending: None,
                     cached_skills: Vec::new(),
+                    side_chat_embedded: false,
                 },
                 None,
                 Appearance::Light.colors(),
@@ -260,6 +261,7 @@ async fn expanded_tool_rows_follow_the_summary_font_size() -> Result<(), Box<dyn
                         thread: Some(thread),
                         pending: None,
                         cached_skills: Vec::new(),
+                        side_chat_embedded: false,
                     },
                     None,
                     Appearance::Light.colors(),
@@ -368,6 +370,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
                 thread: Some(thread),
                 pending: None,
                 cached_skills: Vec::new(),
+                side_chat_embedded: false,
             },
             Some(&session),
             Appearance::Light.colors(),
@@ -404,7 +407,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
         })
         .ok_or("thumbnail did not open")?;
     let mut wb = Workbench::default();
-    let _ = wb.open_gallery(selection, false);
+    let _ = wb.open_gallery(selection, gallery::Origin::Main);
     for (event, name) in [
         (None, "second.png"),
         (Some(true), "first.png"),
@@ -1302,7 +1305,7 @@ async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
         let _ = wb.update(message, &state, &mut settings);
     }
     assert!(matches!(wb.search, search::Search::Closed));
-    assert_eq!(wb.right_panel.active(), Some(Surface::Files));
+    assert_eq!(wb.right_panel.active(), Some(&Surface::Files));
     session.shutdown().await;
     Ok(())
 }
@@ -1771,6 +1774,7 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
                 thread: Some(thread),
                 pending: None,
                 cached_skills: Vec::new(),
+                side_chat_embedded: false,
             },
             None,
             Appearance::Light.colors(),
@@ -1876,6 +1880,7 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
                 thread: Some(thread),
                 pending: None,
                 cached_skills: Vec::new(),
+                side_chat_embedded: false,
             },
             None,
             colors,
@@ -2352,6 +2357,7 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
                 thread: Some(thread),
                 pending: None,
                 cached_skills: Vec::new(),
+                side_chat_embedded: false,
             },
             None,
             Appearance::Light.colors(),
@@ -3344,6 +3350,7 @@ async fn multiline_command_stays_single_line_until_expanded()
                     thread: Some(thread),
                     pending: None,
                     cached_skills: Vec::new(),
+                    side_chat_embedded: false,
                 },
                 None,
                 Appearance::Light.colors(),
@@ -3556,6 +3563,7 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
                     thread: Some(main_thread),
                     pending: None,
                     cached_skills: Vec::new(),
+                    side_chat_embedded: false,
                 },
                 None,
                 Appearance::Light.colors(),
@@ -3895,6 +3903,7 @@ async fn model_change_and_compaction_dividers_render_across_locales()
                     thread: Some(thread),
                     pending: None,
                     cached_skills: Vec::new(),
+                    side_chat_embedded: false,
                 },
                 None,
                 Appearance::Light.colors(),
@@ -4940,5 +4949,285 @@ async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions(
         !selected_thread,
         "clicking inline Settle must not also fire outer row selection"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn side_chat_multi_tab_details_promotion_and_waiting_banner()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{ApprovalKind, ApprovalPrompt, PendingApproval, RunStatus, SideChat};
+
+    let directory = tempfile::tempdir()?;
+    let project_root = directory.path().join("demo");
+    let state_dir = directory.path().join("state");
+    std::fs::create_dir_all(&project_root)?;
+    std::fs::create_dir_all(&state_dir)?;
+    let config = ice::config::ConfigFile::new(directory.path().join("config.toml"));
+    std::fs::write(
+        config.path(),
+        ["codex", "claude", "opencode", "pi"]
+            .map(|id| format!("[providers.{id}]\ndriver = \"{id}\"\nenabled = false\n"))
+            .concat(),
+    )?;
+
+    // Pre-seed workspace.json with a Claude main thread + one existing used side chat.
+    let mut seed = Workspace::default();
+    seed.add_project(
+        "project-1".into(),
+        project_root.clone(),
+        "demo".into(),
+        None,
+    )?;
+    let claude_model = ModelSelection {
+        instance_id: "claude".into(),
+        model: "claude-sonnet-4-6".into(),
+    };
+    seed.open_thread(
+        "parent-1".into(),
+        "project-1".into(),
+        "Parent Claude Thread".into(),
+        claude_model.clone(),
+    )?;
+    seed.open_thread(
+        "side-used".into(),
+        "project-1".into(),
+        "Inspect retry bug".into(),
+        claude_model,
+    )?;
+    let parent_capture = SideChat::capture(seed.threads.get("parent-1").ok_or("parent-1")?);
+    {
+        let side = seed.thread_mut("side-used")?;
+        side.side_chat = Some(parent_capture);
+        side.metadata.parent_thread = Some("parent-1".into());
+        side.begin("sm1".into(), "Why did retry loop?".into(), None)?;
+        if let Some(run) = side.runs.last_mut() {
+            run.update_reply("sr1".into(), "Backoff was reset on timeout.", true);
+            run.finish(RunStatus::Completed, None);
+        }
+    }
+    std::fs::write(state_dir.join("workspace.json"), serde_json::to_vec(&seed)?)?;
+
+    let session = Session::open_with_config(&state_dir, config)?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.show_details = true;
+
+    // Legacy SavedPanel with unit `"side-chat"` must deserialize cleanly alongside keyed side chats.
+    let saved_legacy: SavedPanel = serde_json::from_value(serde_json::json!({
+        "scope": {
+            "environment": session.environment().id,
+            "project": "project-1",
+            "thread": "parent-1"
+        },
+        "tabs": {
+            "layout": "split",
+            "opened": ["files", "side-chat", "side-chat:kept-1"],
+            "active": "side-chat:kept-1"
+        }
+    }))?;
+    let saved_json = serde_json::to_value(&saved_legacy)?;
+    assert_eq!(
+        saved_json["tabs"]["opened"],
+        serde_json::json!(["files", "side-chat:kept-1"])
+    );
+    assert_eq!(
+        saved_json["tabs"]["active"],
+        serde_json::json!("side-chat:kept-1")
+    );
+
+    let mut state = Backend::default();
+    state.session = Some(session.clone());
+    state.workspace = session.snapshot()?;
+    state.providers = Some(serde_json::from_value(serde_json::json!({
+        "claude": {
+            "instance_id": "claude",
+            "display_name": "Claude",
+            "driver": "claude",
+            "enabled": true,
+            "available": true,
+            "installed": true,
+            "checked_at": "",
+            "models": [{
+                "slug": "claude-sonnet-4-6",
+                "name": "Claude Sonnet 4.6",
+                "is_default": true,
+                "reasoning_efforts": [],
+                "supports_fast": false
+            }]
+        }
+    }))?);
+
+    let mut wb = Workbench::default();
+    wb.restore(&settings);
+    let _ = wb.sync(&state);
+    assert_eq!(wb.thread.as_deref(), Some("parent-1"));
+    assert!(
+        wb.right_panel_availability(&state).side_chat,
+        "non-Codex main thread must allow Side chat"
+    );
+
+    // Open two fresh side chats in Right Panel -> two independent SideChat tabs.
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::NewSideChat),
+        &state,
+        &mut settings,
+    );
+    state.workspace = session.snapshot()?;
+    let _ = wb.sync(&state);
+    let Some(Surface::SideChat(first_side)) = wb.right_panel.active().cloned() else {
+        return Err("expected first SideChat tab active".into());
+    };
+
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::NewSideChat),
+        &state,
+        &mut settings,
+    );
+    state.workspace = session.snapshot()?;
+    let _ = wb.sync(&state);
+    let Some(Surface::SideChat(second_side)) = wb.right_panel.active().cloned() else {
+        return Err("expected second SideChat tab active".into());
+    };
+    assert_ne!(first_side, second_side);
+
+    let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
+    let (pane_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(
+        pane_labels.at("Context from").is_some(),
+        "side chat transcript must show Context from divider"
+    );
+    assert!(
+        pane_labels.at("Add to chat").is_some(),
+        "side chat header must show Add to chat button"
+    );
+
+    // Closing unused side chat tabs auto-deletes them from the persisted Session.
+    for unused in [&second_side, &first_side] {
+        let _ = wb.update(
+            Message::RightPanel(right_panel::Message::Close(Surface::SideChat(
+                unused.clone(),
+            ))),
+            &state,
+            &mut settings,
+        );
+    }
+    state.workspace = session.snapshot()?;
+    let _ = wb.sync(&state);
+    assert!(
+        !state.workspace.threads.contains_key(&second_side)
+            && !state.workspace.threads.contains_key(&first_side),
+        "closing unused side chats must auto-delete them"
+    );
+
+    // Open the persisted used side chat, then close its tab -> must be preserved!
+    let _ = wb.update(
+        Message::OpenSideChatInPanel("side-used".into()),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(
+        wb.right_panel.active(),
+        Some(&Surface::SideChat("side-used".into()))
+    );
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Close(Surface::SideChat(
+            "side-used".into(),
+        ))),
+        &state,
+        &mut settings,
+    );
+    state.workspace = session.snapshot()?;
+    let _ = wb.sync(&state);
+    assert!(
+        state.workspace.threads.contains_key("side-used"),
+        "closing a used side chat must preserve it"
+    );
+
+    // Close right panel so Details is visible and test waiting banner when side-used has an active approval.
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Toggle),
+        &state,
+        &mut settings,
+    );
+    {
+        let side = state.workspace.thread_mut("side-used")?;
+        side.begin("sm2".into(), "Run status".into(), None)?;
+        let run = side.runs.last_mut().ok_or("missing active run")?;
+        run.approvals.push(PendingApproval {
+            id: uuid::Uuid::new_v4(),
+            created_at: String::new(),
+            prompt: ApprovalPrompt {
+                kind: ApprovalKind::Command,
+                detail: Some("git status".into()),
+                directory: None,
+                reason: None,
+                can_approve: true,
+            },
+        });
+    }
+    let _ = wb.sync(&state);
+    let (main_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(
+        main_labels.at("Side chat waiting").is_some(),
+        "main thread must show waiting banner when hidden side chat needs approval"
+    );
+    assert!(
+        main_labels.at("Open approval").is_some(),
+        "waiting banner must offer Open approval button"
+    );
+    assert!(
+        main_labels.at("Inspect retry bug").is_some(),
+        "Thread Details Side chats section must list the preserved side chat"
+    );
+
+    // Clicking Open approval opens the side chat tab in Right Panel and hides the waiting banner.
+    let _ = wb.update(
+        Message::OpenSideChatInPanel("side-used".into()),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(
+        wb.right_panel.active(),
+        Some(&Surface::SideChat("side-used".into()))
+    );
+
+    // Add to chat inserts the side chat markdown link into parent composer.
+    let link = session
+        .environment()
+        .thread_markdown_link("side-used", "Inspect retry bug");
+    let _ = wb.composer.append_text(link);
+    assert!(wb.composer.text().contains("side-used"));
+
+    // Promote side chat to main view: closes right panel tab without deleting, opens in main view, highlights parent in sidebar.
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::PromoteSideChat("side-used".into())),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(wb.thread.as_deref(), Some("side-used"));
+    assert_eq!(
+        listed_ancestor(&state.workspace, "side-used"),
+        "parent-1",
+        "promoted side chat must keep parent highlighted in sidebar"
+    );
+    assert!(
+        session.snapshot()?.threads.contains_key("side-used"),
+        "promoting a side chat must never delete it"
+    );
+    let (promoted_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(
+        promoted_labels.at("Context from").is_some(),
+        "promoted side chat in main view must display Context from parent divider"
+    );
+
+    // Clicking ice-thread:// reference to the side chat returns to parent main view + opens SideChat tab in Right Panel.
+    let ref_uri = session.environment().thread_reference("side-used");
+    let _ = wb.open_transcript_link(&ref_uri, &state, false);
+    assert_eq!(wb.thread.as_deref(), Some("parent-1"));
+    assert_eq!(
+        wb.right_panel.active(),
+        Some(&Surface::SideChat("side-used".into()))
+    );
+
+    session.shutdown().await;
     Ok(())
 }

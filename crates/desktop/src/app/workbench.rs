@@ -50,7 +50,7 @@ mod terminal;
 mod thread_actions;
 mod transcript;
 
-pub(super) use right_panel::{SavedPanel, Surface};
+pub(super) use right_panel::{SavedPanel, Surface, SurfaceKind};
 
 const CONTENT_GUTTER: f32 = 24.0;
 const DETAILS_INSET: f32 = 12.0;
@@ -219,6 +219,7 @@ pub(super) enum Message {
         result: Result<Box<Project>, String>,
     },
     FileOpened(Result<(), String>),
+    OpenSideChatInPanel(String),
     DismissNotification(u64),
     Dismiss,
     Retry,
@@ -260,6 +261,7 @@ pub(super) struct Workbench {
 impl Workbench {
     pub(super) fn set_modifiers(&mut self, modifiers: iced::keyboard::Modifiers) {
         self.composer.command_modifier = modifiers.command();
+        self.right_panel.set_modifiers(modifiers.command());
         self.sidebar
             .hold_jump_modifier(modifiers == iced::keyboard::Modifiers::COMMAND);
     }
@@ -288,7 +290,7 @@ impl Workbench {
     }
 
     pub(super) fn advance_motion(&mut self, dt: f32) -> Task<Message> {
-        let layout_was_animating = self.right_panel.is_animating()
+        let layout_was_animating = self.right_panel.is_layout_animating()
             || self.terminal.is_animating()
             || self.sidebar.is_animating()
             || self.details.is_animating();
@@ -305,7 +307,7 @@ impl Workbench {
         if had_exiting_thread && self.draft_dock.exiting_thread.is_none() && self.thread.is_none() {
             self.transcript.reset();
         }
-        let layout_is_animating = self.right_panel.is_animating()
+        let layout_is_animating = self.right_panel.is_layout_animating()
             || self.terminal.is_animating()
             || self.sidebar.is_animating()
             || self.details.is_animating();
@@ -669,12 +671,18 @@ impl Workbench {
                 return Some(Message::Terminal(terminal::Message::Toggle));
             }
             Shortcut::Terminal => return None,
-            Shortcut::Surface(surface)
+            Shortcut::Surface(kind)
                 if self.right_panel.layout() != right_panel::Layout::Closed
                     && self.right_panel.active().is_none()
-                    && self.right_panel_availability(state).allows(surface) =>
+                    && self.right_panel_availability(state).allows_kind(kind) =>
             {
-                return Some(Message::RightPanel(right_panel::Message::Open(surface)));
+                return Some(Message::RightPanel(match kind {
+                    SurfaceKind::Terminal => right_panel::Message::Open(Surface::Terminal),
+                    SurfaceKind::Files => right_panel::Message::Open(Surface::Files),
+                    SurfaceKind::Diff => right_panel::Message::Open(Surface::Diff),
+                    SurfaceKind::PullRequest => right_panel::Message::Open(Surface::PullRequest),
+                    SurfaceKind::SideChat => right_panel::Message::NewSideChat,
+                }));
             }
             Shortcut::Surface(_) => return None,
             Shortcut::NumberedJump(index) if self.can_jump() => self
@@ -816,18 +824,21 @@ impl Workbench {
                 }
                 sidebar::Action::Settings => {
                     self.composer.close_picker();
+                    self.right_panel.close_pickers();
                     settings.show(None);
                     Task::none()
                 }
                 sidebar::Action::ProjectSettings(id) => {
                     if let Some(project) = state.workspace.projects.get(&id) {
                         self.composer.close_picker();
+                        self.right_panel.close_pickers();
                         settings.show(Some(project));
                     }
                     Task::none()
                 }
                 sidebar::Action::Usage => {
                     self.composer.close_picker();
+                    self.right_panel.close_pickers();
                     if !state.workspace.projects.is_empty() {
                         let workspace = &state.workspace;
                         let composer = &self.composer;
@@ -1012,7 +1023,11 @@ impl Workbench {
                 Task::none()
             }
             Message::Dismiss => {
-                if !self.sidebar.dismiss() && !self.agents.dismiss() {
+                if !self.sidebar.dismiss()
+                    && !self.details.dismiss()
+                    && !self.agents.dismiss()
+                    && !self.right_panel.dismiss()
+                {
                     self.transcript.dismiss();
                 }
                 Task::none()
@@ -1021,12 +1036,15 @@ impl Workbench {
                 self.notifications.dismiss(id);
                 Task::none()
             }
+            Message::OpenSideChatInPanel(id) => {
+                self.open_side_chat_in_panel(id, state, appearance, cs)
+            }
             Message::Transcript(transcript::Message::Inspect(selection)) => {
-                self.open_gallery(selection, false)
+                self.open_gallery(selection, gallery::Origin::Main)
             }
             Message::Agents(agents::Message::Transcript(transcript::Message::Inspect(
                 selection,
-            ))) => self.open_gallery(selection, true),
+            ))) => self.open_gallery(selection, gallery::Origin::Agent),
             Message::FileOpened(result) => {
                 if let Err(error) = result {
                     self.notifications
@@ -1150,12 +1168,55 @@ impl Workbench {
                     Task::none()
                 }
             }
-            Message::Details(details::Message::OpenDiff) => self.update_right_panel(
+            Message::Details(details::Message::SideChats(msg)) => match msg {
+                details::side_chats::Message::OpenInPanel(id) => {
+                    self.open_side_chat_in_panel(id, state, appearance, cs)
+                }
+                details::side_chats::Message::OpenInMain(id) => {
+                    let (close_task, _) = self.right_panel.close_side_chat_tab(
+                        &id,
+                        false,
+                        state.session.as_ref(),
+                        &state.workspace,
+                    );
+                    Task::batch([
+                        close_task.map(Message::RightPanel),
+                        self.open_thread_by_id(id, state),
+                    ])
+                }
+                other => {
+                    if let Some(delete_id) = self
+                        .details
+                        .update_side_chat(other, settings.preferences.confirm_delete)
+                    {
+                        let (close_task, _) = self.right_panel.close_side_chat_tab(
+                            &delete_id,
+                            false,
+                            state.session.as_ref(),
+                            &state.workspace,
+                        );
+                        let delete_task =
+                            state.session.as_ref().map_or_else(Task::none, |session| {
+                                self.thread_actions
+                                    .mutate(session, delete_id, ThreadMutation::Delete)
+                                    .map(Message::ThreadActions)
+                            });
+                        Task::batch([close_task.map(Message::RightPanel), delete_task])
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
+            Message::Details(details::Message::OpenDiff) => match self.update_right_panel(
                 right_panel::Message::Open(Surface::Diff),
                 state,
+                settings,
                 appearance,
                 cs,
-            ),
+            ) {
+                Ok(task) => task,
+                Err(model) => return Action::ToggleFavorite(model),
+            },
             Message::Details(message) => {
                 let details_default = self.details_default(settings.preferences.show_details);
                 self.details
@@ -1163,10 +1224,9 @@ impl Workbench {
                     .map(Message::Details)
             }
             Message::RightPanel(message) => {
-                if let Some(path) = self.right_panel.chat_mention(&message) {
-                    self.composer.append_file(path).map(Message::Composer)
-                } else {
-                    self.update_right_panel(message, state, appearance, cs)
+                match self.update_right_panel(message, state, settings, appearance, cs) {
+                    Ok(task) => task,
+                    Err(model) => return Action::ToggleFavorite(model),
                 }
             }
             Message::Terminal(message) => {
@@ -1398,22 +1458,28 @@ impl Workbench {
         }
     }
 
-    fn update_right_panel(
+    fn open_side_chat_in_panel(
         &mut self,
-        message: right_panel::Message,
+        thread_id: String,
         state: &Backend,
         appearance: Appearance,
         cs: Colors,
     ) -> Task<Message> {
-        if matches!(
-            message,
-            right_panel::Message::Open(_) | right_panel::Message::Select(_)
-        ) {
-            self.composer.close_picker();
-        }
+        self.composer.close_picker();
         let (panel, terminal) =
             self.right_panel
-                .update(message, state.session.as_ref(), &state.workspace);
+                .open_side_chat(thread_id, state.session.as_ref(), &state.workspace);
+        self.apply_terminal_action(panel, terminal, state, appearance, cs)
+    }
+
+    fn apply_terminal_action(
+        &mut self,
+        panel: Task<right_panel::Message>,
+        terminal: Option<right_panel::TerminalAction>,
+        state: &Backend,
+        appearance: Appearance,
+        cs: Colors,
+    ) -> Task<Message> {
         let dock = self.terminal.dock();
         let right = Some(terminal::Dock::Right);
         let action = match terminal {
@@ -1431,6 +1497,92 @@ impl Workbench {
                 .map(Message::Terminal)
         });
         Task::batch([panel.map(Message::RightPanel), terminal])
+    }
+
+    fn update_right_panel(
+        &mut self,
+        message: right_panel::Message,
+        state: &Backend,
+        settings: &Settings,
+        appearance: Appearance,
+        cs: Colors,
+    ) -> Result<Task<Message>, ModelSelection> {
+        if matches!(
+            message,
+            right_panel::Message::Open(_)
+                | right_panel::Message::Select(_)
+                | right_panel::Message::NewSideChat
+        ) {
+            self.composer.close_picker();
+        }
+        let update = self.right_panel.update(message, state, settings);
+        self.finish_right_panel_update(update, state, settings, appearance, cs)
+    }
+
+    fn finish_right_panel_update(
+        &mut self,
+        update: right_panel::Update,
+        state: &Backend,
+        settings: &Settings,
+        appearance: Appearance,
+        cs: Colors,
+    ) -> Result<Task<Message>, ModelSelection> {
+        let base = self.apply_terminal_action(update.task, update.terminal, state, appearance, cs);
+        let Some(effect) = update.effect else {
+            return Ok(base);
+        };
+        let extra = match effect {
+            right_panel::Effect::AddFileToChat(path) => {
+                self.composer.append_file(path).map(Message::Composer)
+            }
+            right_panel::Effect::AddSideChatToChat(side_id) => {
+                if let (Some(session), Some(side_thread)) = (
+                    state.session.as_ref(),
+                    state.workspace.threads.get(&side_id),
+                ) {
+                    let link = session
+                        .environment()
+                        .thread_markdown_link(&side_id, &side_thread.title);
+                    self.composer.append_text(link).map(Message::Composer)
+                } else {
+                    Task::none()
+                }
+            }
+            right_panel::Effect::PromoteSideChat(side_id) => self.open_thread_by_id(side_id, state),
+            right_panel::Effect::ToggleFavorite(model) => {
+                return Err(model);
+            }
+            right_panel::Effect::Preview(origin, selection) => {
+                let origin = match origin {
+                    Some(id) => gallery::Origin::SideChat(id),
+                    None => gallery::Origin::Main,
+                };
+                self.open_gallery(selection, origin)
+            }
+            right_panel::Effect::Transcript(msg) => match msg {
+                transcript::Message::OpenVisualization(document) => Task::perform(
+                    crate::app::backend::blocking(move || document.open()),
+                    Message::FileOpened,
+                ),
+                transcript::Message::OpenFileInEditor(link) => self.open_file_in_editor(link),
+                transcript::Message::RevealFile(path) => {
+                    Task::perform(file_actions::Open::Reveal.run(path), Message::FileOpened)
+                }
+                transcript::Message::OpenLink(link) => self.open_transcript_link(
+                    &link,
+                    state,
+                    settings.preferences.pull_requests_in_app,
+                ),
+                transcript::Message::OpenThread(id) => self.open_thread_by_id(id, state),
+                _ => Task::none(),
+            },
+            right_panel::Effect::Error(error) => {
+                self.notifications
+                    .show_error_message(i18n::panels().surface_side_chat, error);
+                Task::none()
+            }
+        };
+        Ok(Task::batch([base, extra]))
     }
 
     fn open_file_in_editor(&mut self, link: file_actions::Link) -> Task<Message> {
@@ -1478,7 +1630,17 @@ impl Workbench {
             );
             return Task::none();
         }
-        if state.workspace.threads.contains_key(&target_id) {
+        if let Some(target) = state.workspace.threads.get(&target_id) {
+            if let Some(side) = target.side_chat.as_ref() {
+                let parent_id = side.parent_id.clone();
+                let select = self.open_thread_by_id(parent_id, state);
+                let (open, _) = self.right_panel.open_side_chat(
+                    target_id,
+                    state.session.as_ref(),
+                    &state.workspace,
+                );
+                return Task::batch([select, open.map(Message::RightPanel)]);
+            }
             return self.open_thread_by_id(target_id, state);
         }
         Task::none()
@@ -1529,11 +1691,15 @@ impl Workbench {
         self.gallery.is_some()
     }
 
-    fn open_gallery(&mut self, selection: gallery::Selection, agent: bool) -> Task<Message> {
+    fn open_gallery(
+        &mut self,
+        selection: gallery::Selection,
+        origin: gallery::Origin,
+    ) -> Task<Message> {
         if selection.current().is_none() {
             return Task::none();
         }
-        let (gallery, capture) = gallery::Gallery::open(selection, agent);
+        let (gallery, capture) = gallery::Gallery::open(selection, origin);
         self.gallery = Some(gallery);
         Task::batch([capture.map(Message::Gallery), self.load_gallery_image(true)])
     }
@@ -1575,17 +1741,22 @@ impl Workbench {
         else {
             return Task::none();
         };
-        if gallery.agent {
-            self.agents
+        match &gallery.origin {
+            gallery::Origin::Agent => self
+                .agents
                 .transcript
                 .images
                 .load(source, retry)
-                .map(|msg| Message::Agents(agents::Message::Transcript(msg)))
-        } else {
-            self.transcript
+                .map(|msg| Message::Agents(agents::Message::Transcript(msg))),
+            gallery::Origin::Main => self
+                .transcript
                 .images
                 .load(source, retry)
-                .map(Message::Transcript)
+                .map(Message::Transcript),
+            gallery::Origin::SideChat(thread_id) => self
+                .right_panel
+                .load_side_chat_image(thread_id, source, retry)
+                .map(Message::RightPanel),
         }
     }
 
@@ -1625,23 +1796,24 @@ impl Workbench {
         });
         match self.composer.update(message, context) {
             composer::Action::Preview(selection) => {
-                Action::Task(self.open_gallery(selection, false))
+                Action::Task(self.open_gallery(selection, gallery::Origin::Main))
             }
-            composer::Action::SideChat(prompt) => {
+            composer::Action::SideChat { prompt, files } => {
+                let Some(parent_id) = self.thread.clone() else {
+                    return Action::Task(Task::none());
+                };
+                self.composer.close_picker();
                 let (appearance, cs) = settings
                     .preferences
                     .appearance
                     .environment(&state.workspace.themes, settings.system_theme);
-                let open = self.update_right_panel(
-                    right_panel::Message::Open(Surface::SideChat),
-                    state,
-                    appearance,
-                    cs,
-                );
-                if let Some(session) = &state.session {
-                    self.right_panel.side_prompt(session, prompt);
+                let update = self
+                    .right_panel
+                    .start_side_chat_with_prompt(&parent_id, prompt, files, state, settings);
+                match self.finish_right_panel_update(update, state, settings, appearance, cs) {
+                    Ok(task) => Action::Task(task),
+                    Err(model) => Action::ToggleFavorite(model),
                 }
-                Action::Task(open)
             }
             composer::Action::None => Action::Task(Task::none()),
             composer::Action::Task(task) => Action::Task(task.map(Message::Composer)),
@@ -1736,7 +1908,7 @@ impl Workbench {
             .map(std::sync::Arc::as_ref);
         let sidebar_width = self.sidebar.width(width);
         let layout = self.right_panel.layout();
-        let right_animating = self.right_panel.is_animating();
+        let right_animating = self.right_panel.is_layout_animating();
         let surfaces = self.right_panel_availability(state);
         let (split_ratio, lower, upper) = self.right_panel.split(width, sidebar_width);
         let active_ratio = self.right_panel.animated_ratio(split_ratio);
@@ -1745,6 +1917,11 @@ impl Workbench {
             (width * active_ratio).max(0.0)
         } else {
             width
+        };
+        let right_panel_width = if layout == right_panel::Layout::Expanded && !right_animating {
+            width
+        } else {
+            (width - workspace_width).max(312.0)
         };
         let conversation_width = (workspace_width - sidebar_width).max(0.0);
         let details_width = details::width(conversation_width);
@@ -1775,7 +1952,15 @@ impl Workbench {
                 (
                     self.right_header(maximized, surfaces, cs),
                     split_slot::second_only(self.with_bottom_terminal(
-                        self.right_surface(state, surfaces, preferences, cs),
+                        self.right_surface(
+                            state,
+                            settings,
+                            surfaces,
+                            preferences,
+                            right_panel_width,
+                            viewport,
+                            cs,
+                        ),
                         appearance,
                         cs,
                     ))
@@ -1845,7 +2030,15 @@ impl Workbench {
                     };
                     let right = motion::inert(
                         layout != right_panel::Layout::Closed,
-                        self.right_surface(state, surfaces, preferences, cs),
+                        self.right_surface(
+                            state,
+                            settings,
+                            surfaces,
+                            preferences,
+                            right_panel_width,
+                            viewport,
+                            cs,
+                        ),
                     );
                     let body = split_slot::split(
                         resizable(left, right)
@@ -1888,14 +2081,13 @@ impl Workbench {
             .gallery
             .as_ref()
             .and_then(|g| match &g.selection.current()?.source {
-                gallery::Source::Markdown(source) => {
-                    let transcript = if g.agent {
-                        &self.agents.transcript
-                    } else {
-                        &self.transcript
-                    };
-                    transcript.images.get(source)
-                }
+                gallery::Source::Markdown(source) => match &g.origin {
+                    gallery::Origin::Agent => self.agents.transcript.images.get(source),
+                    gallery::Origin::Main => self.transcript.images.get(source),
+                    gallery::Origin::SideChat(thread_id) => {
+                        self.right_panel.side_chat_image(thread_id, source)
+                    }
+                },
                 _ => None,
             });
         gallery::Gallery::overlay(
@@ -1962,6 +2154,12 @@ impl Workbench {
         if let (Some(thread), Some(project)) = (thread, project) {
             let subagent_ancestors = if thread.is_subagent() {
                 subagent_ancestor_chain(sidebar_view.workspace, thread)
+            } else if let Some(parent) = thread
+                .side_chat
+                .as_ref()
+                .and_then(|side| sidebar_view.workspace.threads.get(&side.parent_id))
+            {
+                vec![parent.as_ref()]
             } else {
                 Vec::new()
             };
@@ -1989,9 +2187,14 @@ impl Workbench {
                         ))),
                 );
             }
-            if thread.is_subagent() {
+            if thread.is_subagent() || thread.is_side_chat() {
+                let icon = if thread.is_side_chat() {
+                    lucide::MESSAGES_SQUARE
+                } else {
+                    lucide::BOT
+                };
                 let label = row![
-                    lucide::BOT.sized(13).color(cs.muted),
+                    icon.sized(13).color(cs.muted),
                     style::ui_text(sidebar::short(&thread.title, limit))
                         .size(style::text_size())
                         .font(style::ui_font_medium())
@@ -2070,12 +2273,8 @@ impl Workbench {
             .and_then(|id| state.workspace.threads.get(id))
             .is_some_and(|thread| {
                 !thread.is_side_chat()
-                    && thread.model.instance_id == "codex"
-                    && state
-                        .providers
-                        .as_ref()
-                        .and_then(|catalogs| catalogs.get("codex"))
-                        .is_some_and(|catalog| catalog.available)
+                    && !thread.is_subagent()
+                    && thread.metadata.archived_at.is_none()
             });
         right_panel::Availability {
             terminal: self.terminal_available(),
@@ -2163,15 +2362,19 @@ impl Workbench {
             .into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn right_surface<'a>(
         &'a self,
         state: &'a Backend,
+        settings: &'a Settings,
         available: right_panel::Availability,
         preferences: settings::Preferences,
+        panel_width: f32,
+        viewport: Viewport,
         colors: Colors,
     ) -> Element<'a, Message> {
         let appearance = preferences.appearance;
-        let active = if self.right_panel.active() == Some(Surface::Terminal)
+        let active = if self.right_panel.active() == Some(&Surface::Terminal)
             && self.terminal.dock() == Some(terminal::Dock::Right)
         {
             self.terminal
@@ -2179,12 +2382,20 @@ impl Workbench {
                 .map(Message::Terminal)
         } else {
             self.right_panel
-                .view(&state.workspace, available, colors, preferences.diff_layout)
+                .view(
+                    state,
+                    settings,
+                    preferences,
+                    panel_width,
+                    viewport,
+                    available,
+                    colors,
+                )
                 .map(Message::RightPanel)
         };
         column![
             self.right_panel
-                .tabs(colors)
+                .tabs(&state.workspace, colors)
                 .map(|tabs| tabs.map(Message::RightPanel)),
             container(active).width(Fill).height(Fill),
         ]
@@ -2348,7 +2559,16 @@ impl Workbench {
             .width(Fill)
             .into()
         } else {
-            let mut dock = column![composer].spacing(conv_measure * 0.35).width(Fill);
+            let mut dock = column![].spacing(conv_measure * 0.35).width(Fill);
+            if !project_draft
+                && let Some(thread) = thread
+                && !thread.is_side_chat()
+                && let Some((child, has_approval)) =
+                    waiting_side_chat(&state.workspace, &thread.id, &self.right_panel)
+            {
+                dock = dock.push(side_chat_waiting_banner(child, has_approval, cs));
+            }
+            dock = dock.push(composer);
             if !project_draft
                 && state.remote.is_some()
                 && let Some(thread) = thread
@@ -2445,6 +2665,7 @@ impl Workbench {
                                 displayed.map(|thread| thread.model.instance_id.as_str()),
                                 conversation_directory(self.project.as_ref(), displayed),
                             ),
+                            side_chat_embedded: false,
                         },
                         state.session.as_ref(),
                         timeline_cs,
@@ -2660,6 +2881,76 @@ fn conversation_directory<'a>(
         .or_else(|| project.map(|project| project.root.as_path()))
 }
 
+fn waiting_side_chat<'a>(
+    workspace: &'a Workspace,
+    parent_id: &str,
+    right_panel: &right_panel::Panel,
+) -> Option<(&'a Thread, bool)> {
+    workspace
+        .side_chats(parent_id)
+        .into_iter()
+        .find_map(|child| {
+            if right_panel.is_side_chat_visible(&child.id) {
+                return None;
+            }
+            let active = child.runs.last().filter(|run| run.status.is_active())?;
+            let has_approval = !active.approvals.is_empty();
+            let has_question = active.questions.iter().any(|q| !q.message_response);
+            (has_approval || has_question).then_some((child, has_approval))
+        })
+}
+
+fn side_chat_waiting_banner<'a>(
+    child: &'a Thread,
+    has_approval: bool,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let pt = i18n::panels();
+    let title = if child.title.trim().is_empty() {
+        pt.surface_side_chat
+    } else {
+        child.title.as_str()
+    };
+    let action_label = if has_approval {
+        pt.side_chat_open_approval
+    } else {
+        pt.side_chat_open_question
+    };
+    let content = row![
+        lucide::MESSAGES_SQUARE
+            .sized(style::scaled(style::rem(0.875)))
+            .color(cs.warning),
+        style::ui_text(pt.side_chat_waiting)
+            .size(style::text_xs())
+            .font(style::ui_font_medium())
+            .color(cs.text),
+        style::ui_text("·").size(style::text_xs()).color(cs.muted),
+        container(
+            style::ui_text(sidebar::short(title, 36))
+                .size(style::text_xs())
+                .color(cs.muted)
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Fill)
+        .clip(true),
+        style::control(action_label, ButtonStyle::Quiet)
+            .size(Size::Xs)
+            .padding_x(8.0)
+            .on_press(Message::OpenSideChatInPanel(child.id.clone())),
+    ]
+    .spacing(6)
+    .align_y(Center)
+    .width(Fill);
+    style::bordered_surface(
+        container(content).padding([5, 10]).width(Fill),
+        cs.surface_subtle,
+        cs.warning.scale_alpha(0.35),
+        style::Radius::MD,
+    )
+    .width(Fill)
+    .into()
+}
+
 fn listed_ancestor<'a>(
     workspace: &'a ice::orchestration::Workspace,
     thread_id: &'a str,
@@ -2669,10 +2960,15 @@ fn listed_ancestor<'a>(
         let Some(thread) = workspace.threads.get(current) else {
             break;
         };
-        if !thread.is_subagent() {
+        if !thread.is_subagent() && !thread.is_side_chat() {
             return current;
         }
-        let Some(parent) = thread.metadata.parent_thread.as_deref() else {
+        let Some(parent) = thread
+            .side_chat
+            .as_ref()
+            .map(|side| side.parent_id.as_str())
+            .or(thread.metadata.parent_thread.as_deref())
+        else {
             break;
         };
         current = parent;

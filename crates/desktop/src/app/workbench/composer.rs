@@ -84,7 +84,10 @@ pub(super) enum Action {
     Task(Task<Message>),
     Submitting(String, Task<Message>),
     Sent(String),
-    SideChat(String),
+    SideChat {
+        prompt: String,
+        files: Vec<DraftFile>,
+    },
     Preview(super::gallery::Selection),
     ToggleFavorite(ModelSelection),
 }
@@ -336,6 +339,41 @@ impl Composer {
         self.focus()
     }
 
+    pub(super) fn append_text(&mut self, text: String) -> Task<Message> {
+        let Some(draft) = self.edit() else {
+            return Task::none();
+        };
+        draft.text.append_text(text);
+        let previous = self.suggestions.take();
+        self.sync_suggestions_motion(previous);
+        self.focus()
+    }
+
+    pub(super) fn seed_and_send(
+        &mut self,
+        prompt: String,
+        files: Vec<DraftFile>,
+        context: Option<Context<'_>>,
+    ) -> Action {
+        let Some(draft) = self.edit() else {
+            return Action::None;
+        };
+        draft.text = Default::default();
+        if !prompt.is_empty() {
+            draft.text.append_text(prompt);
+        }
+        draft.files = files;
+        let is_empty = draft.text.text().trim().is_empty() && draft.files.is_empty();
+        self.suggestions = None;
+        if is_empty {
+            return Action::Task(self.focus());
+        }
+        match context {
+            Some(context) => self.send(context, false),
+            None => Action::Task(self.focus()),
+        }
+    }
+
     pub(super) fn focus(&self) -> Task<Message> {
         iced::widget::operation::focus(self.widget_id(view::EDITOR))
     }
@@ -501,7 +539,7 @@ impl Composer {
         Some(Message::ModelPicker(message))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(super) fn text(&self) -> String {
         self.current().text.text()
     }
@@ -860,10 +898,19 @@ impl Composer {
         {
             return Action::None;
         }
+        let (command, argument) = prompt
+            .split_once(char::is_whitespace)
+            .unwrap_or((&prompt, ""));
+        if context.side_chat && matches!(command.to_ascii_lowercase().as_str(), "/side" | "/btw") {
+            draft.text = Default::default();
+            let files = std::mem::take(&mut draft.files);
+            self.suggestions = None;
+            return Action::SideChat {
+                prompt: argument.trim().to_owned(),
+                files,
+            };
+        }
         if draft.files.is_empty() {
-            let (command, argument) = prompt
-                .split_once(char::is_whitespace)
-                .unwrap_or((&prompt, ""));
             match command.to_ascii_lowercase().as_str() {
                 "/usage-limits"
                     if argument.is_empty()
@@ -942,11 +989,6 @@ impl Composer {
                     draft.text = Default::default();
                     self.suggestions = None;
                     return Action::Task(self.focus());
-                }
-                "/side" | "/btw" if context.side_chat => {
-                    draft.text = Default::default();
-                    self.suggestions = None;
-                    return Action::SideChat(argument.trim().to_owned());
                 }
                 "/model" if argument.is_empty() => {
                     draft.text = Default::default();

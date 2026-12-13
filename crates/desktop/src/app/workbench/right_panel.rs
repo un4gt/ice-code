@@ -3,27 +3,33 @@ use std::{
     path::PathBuf,
 };
 
-use ice::orchestration::Workspace;
+use ice::orchestration::{ModelSelection, Thread, Workspace};
 use ice_code_server::local::Session;
 use ice_ui::{
-    dropdown_menu,
+    context_menu, dropdown_menu,
     menu::{item, menu},
 };
 use iced::{
-    Center, Element, Fill, Task,
-    widget::{Space, column, container, row, scrollable},
+    Center, Element, Fill, Size as Viewport, Task,
+    widget::{Space, Stack, column, container, mouse_area, row, scrollable},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shadcn_iced::{
     Icon, button::Size, icon::lucide, kbd::kbd, primitive::Align, separator::separator,
 };
 use uuid::Uuid;
 
+use super::{
+    composer::DraftFile,
+    gallery, sidebar,
+    transcript::{self, media::ImageState},
+};
 use crate::app::{
-    backend, i18n,
+    backend::{self, Backend},
+    i18n,
     motion::{self, Spring, SpringParams},
     scrolling,
-    settings::DiffLayout,
+    settings::{Preferences, Settings},
     style::{self, ButtonStyle, Colors},
 };
 
@@ -47,9 +53,8 @@ pub(super) enum Layout {
     Expanded,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub(in crate::app) enum Surface {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum SurfaceKind {
     Terminal,
     Files,
     Diff,
@@ -57,7 +62,7 @@ pub(in crate::app) enum Surface {
     SideChat,
 }
 
-impl Surface {
+impl SurfaceKind {
     pub(in crate::app) fn from_key(key: &str) -> Option<Self> {
         match key {
             "t" => Some(Self::Terminal),
@@ -66,16 +71,6 @@ impl Surface {
             "p" => Some(Self::PullRequest),
             "s" => Some(Self::SideChat),
             _ => None,
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::Terminal => "Terminal",
-            Self::Files => "Files",
-            Self::Diff => "Diff",
-            Self::PullRequest => "Pull request",
-            Self::SideChat => "Side chat",
         }
     }
 
@@ -89,6 +84,105 @@ impl Surface {
             Self::SideChat => (pt.surface_side_chat, lucide::MESSAGES_SQUARE),
         }
     }
+
+    fn open_message(self) -> Message {
+        match self {
+            Self::Terminal => Message::Open(Surface::Terminal),
+            Self::Files => Message::Open(Surface::Files),
+            Self::Diff => Message::Open(Surface::Diff),
+            Self::PullRequest => Message::Open(Surface::PullRequest),
+            Self::SideChat => Message::NewSideChat,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Surface {
+    Terminal,
+    Files,
+    Diff,
+    PullRequest,
+    SideChat(String),
+}
+
+impl Surface {
+    fn from_saved(value: &str) -> Option<Self> {
+        match value {
+            "terminal" => Some(Self::Terminal),
+            "files" => Some(Self::Files),
+            "diff" => Some(Self::Diff),
+            "pull-request" => Some(Self::PullRequest),
+            _ => value
+                .strip_prefix("side-chat:")
+                .filter(|id| !id.is_empty())
+                .map(|id| Self::SideChat(id.to_owned())),
+        }
+    }
+
+    fn close_id(&self) -> String {
+        match self {
+            Self::Terminal => "Terminal".to_owned(),
+            Self::Files => "Files".to_owned(),
+            Self::Diff => "Diff".to_owned(),
+            Self::PullRequest => "Pull request".to_owned(),
+            Self::SideChat(id) => format!("side-chat-{id}"),
+        }
+    }
+
+    fn side_chat_id(&self) -> Option<&str> {
+        match self {
+            Self::SideChat(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    fn static_presentation(&self) -> (&'static str, Icon) {
+        let pt = i18n::panels();
+        match self {
+            Self::Terminal => (pt.surface_terminal, lucide::SQUARE_TERMINAL),
+            Self::Files => (pt.surface_files, lucide::FILES),
+            Self::Diff => (pt.surface_diff, lucide::FILE_DIFF),
+            Self::PullRequest => (pt.surface_pull_request, lucide::GIT_PULL_REQUEST),
+            Self::SideChat(_) => (pt.surface_side_chat, lucide::MESSAGES_SQUARE),
+        }
+    }
+}
+
+impl Serialize for Surface {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Terminal => serializer.serialize_str("terminal"),
+            Self::Files => serializer.serialize_str("files"),
+            Self::Diff => serializer.serialize_str("diff"),
+            Self::PullRequest => serializer.serialize_str("pull-request"),
+            Self::SideChat(id) => serializer.serialize_str(&format!("side-chat:{id}")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Surface {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::from_saved(&value)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown surface: {value}")))
+    }
+}
+
+fn deserialize_surfaces<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Surface>, D::Error> {
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|value| Surface::from_saved(&value))
+        .collect())
+}
+
+fn deserialize_active_surface<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Surface>, D::Error> {
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| Surface::from_saved(&value)))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,15 +197,25 @@ pub(in crate::app) enum Message {
     Toggle,
     Expand,
     Resize(f32),
+    NewSideChat,
     Open(Surface),
     Select(Surface),
     Close(Surface),
+    CloseOthers(Surface),
+    CloseAll,
+    PromoteSideChat(String),
     RestoreActive(Scope),
     CheckoutChecked {
         request: u64,
         result: Result<bool, String>,
     },
-    Surface(Scope, SurfaceMessage),
+    Surface(Scope, Box<SurfaceMessage>),
+}
+
+impl Message {
+    pub(super) fn surface(scope: Scope, message: SurfaceMessage) -> Self {
+        Self::Surface(scope, Box::new(message))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -131,12 +235,12 @@ pub(super) struct Availability {
 }
 
 impl Availability {
-    pub(super) fn allows(self, surface: Surface) -> bool {
-        match surface {
-            Surface::Terminal => self.terminal,
-            Surface::Files => self.files,
-            Surface::Diff | Surface::PullRequest => self.git,
-            Surface::SideChat => self.side_chat,
+    pub(super) fn allows_kind(self, kind: SurfaceKind) -> bool {
+        match kind {
+            SurfaceKind::Terminal => self.terminal,
+            SurfaceKind::Files => self.files,
+            SurfaceKind::Diff | SurfaceKind::PullRequest => self.git,
+            SurfaceKind::SideChat => self.side_chat,
         }
     }
 }
@@ -146,35 +250,117 @@ pub(super) enum TerminalAction {
     Hide,
 }
 
+pub(super) enum Effect {
+    AddFileToChat(String),
+    AddSideChatToChat(String),
+    PromoteSideChat(String),
+    ToggleFavorite(ModelSelection),
+    Preview(Option<String>, gallery::Selection),
+    Transcript(transcript::Message),
+    Error(String),
+}
+
+pub(super) struct Update {
+    pub(super) task: Task<Message>,
+    pub(super) terminal: Option<TerminalAction>,
+    pub(super) effect: Option<Effect>,
+}
+
+impl Update {
+    fn none() -> Self {
+        Self {
+            task: Task::none(),
+            terminal: None,
+            effect: None,
+        }
+    }
+
+    fn task(task: Task<Message>) -> Self {
+        Self {
+            task,
+            terminal: None,
+            effect: None,
+        }
+    }
+
+    fn from_pair((task, terminal): (Task<Message>, Option<TerminalAction>)) -> Self {
+        Self {
+            task,
+            terminal,
+            effect: None,
+        }
+    }
+
+    fn effect(effect: Effect) -> Self {
+        Self {
+            task: Task::none(),
+            terminal: None,
+            effect: Some(effect),
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 struct Tabs {
     #[serde(default)]
     layout: Layout,
+    #[serde(default, deserialize_with = "deserialize_surfaces")]
     opened: Vec<Surface>,
+    #[serde(default, deserialize_with = "deserialize_active_surface")]
     active: Option<Surface>,
 }
 
 impl Tabs {
     fn activate(&mut self, surface: Surface) {
         if !self.opened.contains(&surface) {
-            self.opened.push(surface);
+            self.opened.push(surface.clone());
         }
         self.active = Some(surface);
     }
 
-    fn close(&mut self, surface: Surface) -> bool {
-        let Some(index) = self.opened.iter().position(|tab| *tab == surface) else {
+    fn close(&mut self, surface: &Surface) -> bool {
+        let Some(index) = self.opened.iter().position(|tab| tab == surface) else {
             return false;
         };
         self.opened.remove(index);
-        if self.active == Some(surface) {
+        if self.active.as_ref() == Some(surface) {
             self.active = self
                 .opened
                 .get(index)
                 .or_else(|| self.opened.last())
-                .copied();
+                .cloned();
         }
         true
+    }
+
+    fn close_others(&mut self, keep: &Surface) -> Vec<Surface> {
+        let mut closed = Vec::new();
+        self.opened.retain(|tab| {
+            if tab == keep {
+                true
+            } else {
+                closed.push(tab.clone());
+                false
+            }
+        });
+        if self.opened.contains(keep) {
+            self.active = Some(keep.clone());
+        } else {
+            self.active = self.opened.first().cloned();
+        }
+        closed
+    }
+
+    fn close_all(&mut self) -> Vec<Surface> {
+        self.active = None;
+        std::mem::take(&mut self.opened)
+    }
+
+    fn side_chat_ids(&self) -> Vec<&str> {
+        self.opened
+            .iter()
+            .filter_map(Surface::side_chat_id)
+            .collect()
     }
 }
 
@@ -237,20 +423,86 @@ impl Default for Panel {
 
 impl Panel {
     pub(super) fn is_animating(&self) -> bool {
+        self.open_spring.is_active()
+            || self.expand_spring.is_active()
+            || self.current().is_some_and(|v| v.side_chat.is_animating())
+    }
+
+    pub(super) fn is_layout_animating(&self) -> bool {
         self.open_spring.is_active() || self.expand_spring.is_active()
     }
 
     pub(super) fn advance_motion(&mut self, dt: f32) {
-        let was_animating = self.is_animating();
+        let was_layout_animating = self.is_layout_animating();
         self.open_spring.step(dt);
         self.expand_spring.step(dt);
-        if was_animating
-            && !self.is_animating()
+        if let Some(view) = self.current_mut() {
+            view.side_chat.advance_motion(dt);
+        }
+        if was_layout_animating
+            && !self.is_layout_animating()
             && self.layout() == Layout::Closed
             && let Some(view) = self.current_mut()
         {
             view.release_heavy_cache();
         }
+    }
+
+    pub(super) fn set_modifiers(&mut self, command: bool) {
+        if let Some(view) = self.current_mut() {
+            view.side_chat.set_modifiers(command);
+        }
+    }
+
+    pub(super) fn close_pickers(&mut self) {
+        if let Some(view) = self.current_mut() {
+            view.side_chat.close_pickers();
+        }
+    }
+
+    pub(super) fn dismiss(&mut self) -> bool {
+        if self.layout() == Layout::Closed {
+            return false;
+        }
+        let Some(view) = self.current_mut() else {
+            return false;
+        };
+        let Some(id) = view
+            .tabs
+            .active
+            .as_ref()
+            .and_then(Surface::side_chat_id)
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        view.side_chat.dismiss(&id)
+    }
+
+    pub(super) fn side_chat_image(&self, thread_id: &str, source: &str) -> Option<&ImageState> {
+        self.current()?.side_chat.image(thread_id, source)
+    }
+
+    pub(super) fn load_side_chat_image(
+        &mut self,
+        thread_id: &str,
+        source: &str,
+        retry: bool,
+    ) -> Task<Message> {
+        let Some(scope) = self.scope.clone() else {
+            return Task::none();
+        };
+        let Some(view) = self.surfaces.get_mut(&scope) else {
+            return Task::none();
+        };
+        view.side_chat
+            .load_image(thread_id, source, retry)
+            .map(move |message| Message::surface(scope.clone(), SurfaceMessage::SideChat(message)))
+    }
+
+    pub(super) fn is_side_chat_visible(&self, thread_id: &str) -> bool {
+        self.layout() != Layout::Closed
+            && matches!(self.active(), Some(Surface::SideChat(id)) if id == thread_id)
     }
 
     pub(super) fn prune(&mut self, mut keep_thread: impl FnMut(&str) -> bool) {
@@ -319,7 +571,7 @@ impl Panel {
             restored.active = tabs
                 .active
                 .filter(|active| restored.opened.contains(active))
-                .or_else(|| restored.opened.first().copied());
+                .or_else(|| restored.opened.first().cloned());
             self.surfaces.entry(scope).or_default().tabs = restored;
         }
         self.snap_layout();
@@ -328,16 +580,35 @@ impl Panel {
     pub(super) fn saved(&self, workspace: &Workspace) -> Vec<SavedPanel> {
         self.surfaces
             .iter()
-            .filter(|(scope, state)| {
-                (state.tabs.layout != Layout::Closed || !state.tabs.opened.is_empty())
-                    && workspace
-                        .threads
-                        .get(&scope.thread)
-                        .is_some_and(|thread| thread.project_id == scope.project)
-            })
-            .map(|(scope, state)| SavedPanel {
-                scope: scope.clone(),
-                tabs: state.tabs.clone(),
+            .filter_map(|(scope, state)| {
+                if workspace
+                    .threads
+                    .get(&scope.thread)
+                    .is_none_or(|thread| thread.project_id != scope.project)
+                {
+                    return None;
+                }
+                let mut tabs = state.tabs.clone();
+                if !workspace.projects.is_empty() {
+                    tabs.opened.retain(|surface| match surface {
+                        Surface::SideChat(id) => workspace
+                            .threads
+                            .get(id)
+                            .is_some_and(|t| t.metadata.archived_at.is_none()),
+                        _ => true,
+                    });
+                    if tabs
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| !tabs.opened.contains(active))
+                    {
+                        tabs.active = tabs.opened.first().cloned();
+                    }
+                }
+                (tabs.layout != Layout::Closed || !tabs.opened.is_empty()).then_some(SavedPanel {
+                    scope: scope.clone(),
+                    tabs,
+                })
             })
             .collect()
     }
@@ -346,8 +617,8 @@ impl Panel {
         self.current().map_or(Layout::Closed, |v| v.tabs.layout)
     }
 
-    pub(super) fn active(&self) -> Option<Surface> {
-        self.current()?.tabs.active
+    pub(super) fn active(&self) -> Option<&Surface> {
+        self.current()?.tabs.active.as_ref()
     }
 
     #[cfg(windows)]
@@ -375,7 +646,7 @@ impl Panel {
     }
 
     pub(super) fn diff_visible(&self) -> bool {
-        self.layout() != Layout::Closed && self.active() == Some(Surface::Diff)
+        self.layout() != Layout::Closed && self.active() == Some(&Surface::Diff)
     }
 
     pub(super) fn refresh_diff(&mut self, session: Option<&Session>) -> Task<Message> {
@@ -390,7 +661,7 @@ impl Panel {
                 view.diff
                     .update(diff::Message::Refresh, session, &scope.project)
         {
-            return task.map(move |m| Message::Surface(scope.clone(), SurfaceMessage::Diff(m)));
+            return task.map(move |m| Message::surface(scope.clone(), SurfaceMessage::Diff(m)));
         }
         Task::none()
     }
@@ -445,6 +716,28 @@ impl Panel {
             return Task::none();
         };
         let view = self.surfaces.entry(scope.clone()).or_default();
+        if !workspace.projects.is_empty() {
+            let active_surface = view.tabs.active.clone();
+            view.tabs.opened.retain(|surface| match surface {
+                Surface::SideChat(id) => {
+                    if let Some(thread) = workspace.threads.get(id) {
+                        thread.metadata.archived_at.is_none()
+                    } else {
+                        // Keep the active deleted side chat open so the pane shows the deleted notice.
+                        active_surface.as_ref() == Some(surface)
+                    }
+                }
+                _ => true,
+            });
+            if view
+                .tabs
+                .active
+                .as_ref()
+                .is_some_and(|active| !view.tabs.opened.contains(active))
+            {
+                view.tabs.active = view.tabs.opened.first().cloned();
+            }
+        }
         let checkout = workspace
             .threads
             .get(&scope.thread)
@@ -457,14 +750,22 @@ impl Panel {
             view.files
                 .set_checkout(session, &scope.project, view.checkout.as_deref());
         }
-        let side_chat = if view.tabs.opened.contains(&Surface::SideChat) {
-            let scope = scope.clone();
+        let open_side_chats: Vec<String> = view
+            .tabs
+            .side_chat_ids()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let side_chat_refs: Vec<&str> = open_side_chats.iter().map(String::as_str).collect();
+        let side_chat = if !side_chat_refs.is_empty() {
+            let scope_key = scope.clone();
             view.side_chat
-                .sync(&scope.thread, workspace)
+                .sync(&side_chat_refs, &scope.project, session, workspace)
                 .map(move |message| {
-                    Message::Surface(scope.clone(), SurfaceMessage::SideChat(message))
+                    Message::surface(scope_key.clone(), SurfaceMessage::SideChat(message))
                 })
         } else {
+            view.side_chat.clear();
             Task::none()
         };
         let restore = if (switched || checkout_changed)
@@ -516,21 +817,98 @@ impl Panel {
         )
     }
 
-    pub(super) fn update(
+    pub(super) fn open_side_chat(
         &mut self,
-        message: Message,
+        thread_id: String,
         session: Option<&Session>,
         workspace: &Workspace,
     ) -> (Task<Message>, Option<TerminalAction>) {
+        let opened = if let Some(view) = self.current_mut() {
+            view.tabs.activate(Surface::SideChat(thread_id));
+            if view.tabs.layout == Layout::Closed {
+                view.tabs.layout = Layout::Split;
+            }
+            true
+        } else {
+            false
+        };
+        if opened {
+            self.animate_layout();
+            return self.load_active(session, workspace);
+        }
+        (Task::none(), None)
+    }
+
+    pub(super) fn start_side_chat_with_prompt(
+        &mut self,
+        parent_id: &str,
+        prompt: String,
+        files: Vec<DraftFile>,
+        backend: &Backend,
+        settings: &Settings,
+    ) -> Update {
+        let (Some(scope), Some(session)) = (self.scope.clone(), backend.session.as_ref()) else {
+            return Update::none();
+        };
+        let thread_id = match session.fork_side_chat(parent_id) {
+            Ok(id) => id,
+            Err(error) => return Update::effect(Effect::Error(error.to_string())),
+        };
+        let Some(view) = self.surfaces.get_mut(&scope) else {
+            return Update::none();
+        };
+        view.tabs.activate(Surface::SideChat(thread_id.clone()));
+        if view.tabs.layout == Layout::Closed {
+            view.tabs.layout = Layout::Split;
+        }
+        let action = view.side_chat.start_with_prompt(
+            &thread_id,
+            &scope.project,
+            prompt,
+            files,
+            backend,
+            settings,
+        );
+        self.animate_layout();
+        self.finish_side_chat_action(scope, action, backend)
+    }
+
+    pub(super) fn close_side_chat_tab(
+        &mut self,
+        thread_id: &str,
+        delete_unused: bool,
+        session: Option<&Session>,
+        workspace: &Workspace,
+    ) -> (Task<Message>, Option<TerminalAction>) {
+        self.close_surface(
+            &Surface::SideChat(thread_id.to_owned()),
+            delete_unused,
+            session,
+            workspace,
+        )
+    }
+
+    pub(super) fn update(
+        &mut self,
+        message: Message,
+        backend: &Backend,
+        settings: &Settings,
+    ) -> Update {
+        let session = backend.session.as_ref();
+        let workspace = &backend.workspace;
         match message {
             Message::Toggle if self.layout() == Layout::Closed => {
                 let Some(view) = self.current_mut() else {
-                    return (Task::none(), None);
+                    return Update::none();
                 };
                 view.tabs.layout = Layout::Split;
                 self.animate_layout();
                 let (task, terminal) = self.load_active(session, workspace);
-                return (Task::batch([task, self.probe(session, true)]), terminal);
+                return Update {
+                    task: Task::batch([task, self.probe(session, true)]),
+                    terminal,
+                    effect: None,
+                };
             }
             Message::Toggle => {
                 if let Some(view) = self.current_mut() {
@@ -539,7 +917,7 @@ impl Panel {
                         view.pull_request.close();
                     }
                     self.animate_layout();
-                    if !self.is_animating()
+                    if !self.is_layout_animating()
                         && let Some(view) = self.current_mut()
                     {
                         view.release_heavy_cache();
@@ -548,7 +926,7 @@ impl Panel {
             }
             Message::Expand => {
                 let Some(view) = self.current_mut() else {
-                    return (Task::none(), None);
+                    return Update::none();
                 };
                 view.tabs.layout = match view.tabs.layout {
                     Layout::Closed => Layout::Closed,
@@ -570,6 +948,21 @@ impl Panel {
                     self.snap_layout();
                 }
             }
+            Message::NewSideChat => {
+                let (Some(scope), Some(session)) = (self.scope.clone(), session) else {
+                    return Update::none();
+                };
+                match session.fork_side_chat(&scope.thread) {
+                    Ok(thread_id) => {
+                        return Update::from_pair(self.open_side_chat(
+                            thread_id,
+                            Some(session),
+                            workspace,
+                        ));
+                    }
+                    Err(error) => return Update::effect(Effect::Error(error.to_string())),
+                }
+            }
             Message::Open(surface) => {
                 let opened = if let Some(view) = self.current_mut() {
                     view.tabs.activate(surface);
@@ -582,7 +975,7 @@ impl Panel {
                 };
                 if opened {
                     self.animate_layout();
-                    return self.load_active(session, workspace);
+                    return Update::from_pair(self.load_active(session, workspace));
                 }
             }
             Message::Select(surface) => {
@@ -591,17 +984,34 @@ impl Panel {
                     .as_ref()
                     .and_then(|scope| self.surfaces.get_mut(scope))
                     && view.tabs.opened.contains(&surface)
-                    && view.tabs.active != Some(surface)
+                    && view.tabs.active.as_ref() != Some(&surface)
                 {
                     view.tabs.active = Some(surface);
-                    return self.load_active(session, workspace);
+                    return Update::from_pair(self.load_active(session, workspace));
                 }
             }
-            Message::Close(surface) => return self.close(surface, session, workspace),
+            Message::Close(surface) => {
+                return Update::from_pair(self.close_surface(&surface, true, session, workspace));
+            }
+            Message::CloseOthers(keep) => {
+                return Update::from_pair(self.close_others(&keep, session, workspace));
+            }
+            Message::CloseAll => {
+                return Update::from_pair(self.close_all(session, workspace));
+            }
+            Message::PromoteSideChat(id) => {
+                let (task, terminal) =
+                    self.close_surface(&Surface::SideChat(id.clone()), false, session, workspace);
+                return Update {
+                    task,
+                    terminal,
+                    effect: Some(Effect::PromoteSideChat(id)),
+                };
+            }
             Message::RestoreActive(scope)
                 if self.scope.as_ref() == Some(&scope) && self.layout() != Layout::Closed =>
             {
-                return self.load_active(session, workspace);
+                return Update::from_pair(self.load_active(session, workspace));
             }
             Message::CheckoutChecked { request, result } if request == self.checkout_request => {
                 if let Some(checkout) = &mut self.checkout {
@@ -609,23 +1019,28 @@ impl Panel {
                 }
             }
             Message::Surface(scope, message) => {
-                if let Some(session) =
-                    session.filter(|session| session.environment().id == scope.environment)
-                {
-                    return (
-                        self.update_surface(scope, message, session, workspace),
-                        None,
-                    );
+                if session.is_some_and(|session| session.environment().id == scope.environment) {
+                    return self.update_surface(scope, *message, backend, settings);
                 }
             }
             Message::RestoreActive(_) | Message::CheckoutChecked { .. } => {}
         }
-        (Task::none(), None)
+        Update::none()
     }
 
     pub(super) fn close(
         &mut self,
         surface: Surface,
+        session: Option<&Session>,
+        workspace: &Workspace,
+    ) -> (Task<Message>, Option<TerminalAction>) {
+        self.close_surface(&surface, true, session, workspace)
+    }
+
+    fn close_surface(
+        &mut self,
+        surface: &Surface,
+        delete_unused_side_chat: bool,
         session: Option<&Session>,
         workspace: &Workspace,
     ) -> (Task<Message>, Option<TerminalAction>) {
@@ -636,23 +1051,18 @@ impl Panel {
         else {
             return (Task::none(), None);
         };
-        let active = view.tabs.active == Some(surface);
+        let active = view.tabs.active.as_ref() == Some(surface);
         if !view.tabs.close(surface) {
             return (Task::none(), None);
         }
-        if surface == Surface::Files
+        if *surface == Surface::Files
             && std::mem::take(&mut view.return_to_diff)
             && active
             && view.tabs.opened.contains(&Surface::Diff)
         {
             view.tabs.active = Some(Surface::Diff);
         }
-        match surface {
-            Surface::Files => view.files.release_cache(),
-            Surface::Diff => view.diff.release_cache(),
-            Surface::PullRequest => view.pull_request.close(),
-            Surface::Terminal | Surface::SideChat => {}
-        }
+        cleanup_closed_surface(view, surface, delete_unused_side_chat, session);
         let (task, terminal) = if active {
             self.load_active(session, workspace)
         } else {
@@ -660,11 +1070,78 @@ impl Panel {
         };
         (
             task,
-            if surface == Surface::Terminal {
+            if *surface == Surface::Terminal {
                 Some(TerminalAction::Hide)
             } else {
                 terminal
             },
+        )
+    }
+
+    fn close_others(
+        &mut self,
+        keep: &Surface,
+        session: Option<&Session>,
+        workspace: &Workspace,
+    ) -> (Task<Message>, Option<TerminalAction>) {
+        let Some(view) = self
+            .scope
+            .as_ref()
+            .and_then(|scope| self.surfaces.get_mut(scope))
+        else {
+            return (Task::none(), None);
+        };
+        let prev_active = view.tabs.active.clone();
+        let closed = view.tabs.close_others(keep);
+        if closed.is_empty() {
+            return (Task::none(), None);
+        }
+        let mut closed_terminal = false;
+        for surface in &closed {
+            if *surface == Surface::Terminal {
+                closed_terminal = true;
+            }
+            cleanup_closed_surface(view, surface, true, session);
+        }
+        let active_changed = view.tabs.active != prev_active;
+        let (task, terminal) = if active_changed {
+            self.load_active(session, workspace)
+        } else {
+            (Task::none(), None)
+        };
+        (
+            task,
+            if closed_terminal && *keep != Surface::Terminal {
+                Some(TerminalAction::Hide)
+            } else {
+                terminal
+            },
+        )
+    }
+
+    fn close_all(
+        &mut self,
+        session: Option<&Session>,
+        _workspace: &Workspace,
+    ) -> (Task<Message>, Option<TerminalAction>) {
+        let Some(view) = self
+            .scope
+            .as_ref()
+            .and_then(|scope| self.surfaces.get_mut(scope))
+        else {
+            return (Task::none(), None);
+        };
+        let closed = view.tabs.close_all();
+        let mut closed_terminal = false;
+        for surface in &closed {
+            if *surface == Surface::Terminal {
+                closed_terminal = true;
+            }
+            cleanup_closed_surface(view, surface, true, session);
+        }
+        (
+            Task::none(),
+            closed_terminal.then_some(TerminalAction::Hide),
         )
     }
 
@@ -683,7 +1160,7 @@ impl Panel {
             .filter(|scope| {
                 scope.environment == env_id
                     && self.layout() != Layout::Closed
-                    && self.active() == Some(Surface::Files)
+                    && self.active() == Some(&Surface::Files)
             })
             .cloned();
         let mut reload = Task::none();
@@ -697,21 +1174,13 @@ impl Panel {
                     .files
                     .language_changed(session, &scope.project, id)
                     .map(move |message| {
-                        Message::Surface(scope_key.clone(), SurfaceMessage::Files(message))
+                        Message::surface(scope_key.clone(), SurfaceMessage::Files(message))
                     });
             } else {
                 view.files.invalidate_language(id);
             }
         }
         reload
-    }
-
-    pub(super) fn side_prompt(&mut self, session: &Session, prompt: String) {
-        if let Some(scope) = &self.scope
-            && let Some(view) = self.surfaces.get_mut(scope)
-        {
-            view.side_chat.set_prompt(session, &scope.thread, prompt);
-        }
     }
 
     fn load_active(
@@ -725,7 +1194,7 @@ impl Panel {
         let Some(view) = self.surfaces.get_mut(&scope) else {
             return (Task::none(), None);
         };
-        let task = match view.tabs.active {
+        let task = match view.tabs.active.clone() {
             Some(Surface::Terminal) => return (Task::none(), Some(TerminalAction::Show)),
             Some(Surface::Files) => view
                 .files
@@ -739,27 +1208,16 @@ impl Panel {
                 .pull_request
                 .open(session, &scope.project)
                 .map(SurfaceMessage::PullRequest),
-            Some(Surface::SideChat) => view
+            Some(Surface::SideChat(thread_id)) => view
                 .side_chat
-                .open(session, &scope.thread, workspace)
+                .open(&thread_id, &scope.project, Some(session), workspace)
                 .map(SurfaceMessage::SideChat),
             None => Task::none(),
         };
         (
-            task.map(move |message| Message::Surface(scope.clone(), message)),
+            task.map(move |message| Message::surface(scope.clone(), message)),
             None,
         )
-    }
-
-    pub(super) fn chat_mention(&self, message: &Message) -> Option<String> {
-        if let Message::Surface(scope, SurfaceMessage::Files(files::Message::AddToChat(path))) =
-            message
-            && self.scope.as_ref() == Some(scope)
-            && self.current()?.tabs.active == Some(Surface::Files)
-        {
-            return Some(files::mention_path(path));
-        }
-        None
     }
 
     pub(super) fn show_project_file(&mut self, session: &Session, path: PathBuf) -> Task<Message> {
@@ -791,7 +1249,7 @@ impl Panel {
         }
         self.animate_layout();
         Some(task.map(move |message| {
-            Message::Surface(scope.clone(), SurfaceMessage::PullRequest(message))
+            Message::surface(scope.clone(), SurfaceMessage::PullRequest(message))
         }))
     }
 
@@ -799,69 +1257,144 @@ impl Panel {
         &mut self,
         scope: Scope,
         message: SurfaceMessage,
-        session: &Session,
-        workspace: &Workspace,
-    ) -> Task<Message> {
-        let Some(view) = self.surfaces.get_mut(&scope) else {
-            return Task::none();
+        backend: &Backend,
+        settings: &Settings,
+    ) -> Update {
+        let Some(session) = backend.session.as_ref() else {
+            return Update::none();
         };
-        let task = match message {
-            SurfaceMessage::Files(message) => view
-                .files
-                .update(message, session, &scope.project)
-                .map(SurfaceMessage::Files),
+        let Some(view) = self.surfaces.get_mut(&scope) else {
+            return Update::none();
+        };
+        match message {
+            SurfaceMessage::Files(files::Message::AddToChat(path))
+                if self.scope.as_ref() == Some(&scope)
+                    && view.tabs.active == Some(Surface::Files) =>
+            {
+                Update::effect(Effect::AddFileToChat(files::mention_path(&path)))
+            }
+            SurfaceMessage::Files(message) => {
+                let task = view
+                    .files
+                    .update(message, session, &scope.project)
+                    .map(SurfaceMessage::Files);
+                Update::task(task.map(move |message| Message::surface(scope.clone(), message)))
+            }
             SurfaceMessage::Diff(message) => {
                 match view.diff.update(message, session, &scope.project) {
-                    diff::Action::None => Task::none(),
-                    diff::Action::Task(task) => task.map(SurfaceMessage::Diff),
+                    diff::Action::None => Update::none(),
+                    diff::Action::Task(task) => Update::task(task.map(move |message| {
+                        Message::surface(scope.clone(), SurfaceMessage::Diff(message))
+                    })),
                     diff::Action::OpenFile(path)
                         if self.scope.as_ref() == Some(&scope)
                             && view.tabs.active == Some(Surface::Diff) =>
                     {
                         view.return_to_diff = true;
-                        return show_file(view, scope, path, session);
+                        Update::task(show_file(view, scope, path, session))
                     }
-                    diff::Action::OpenFile(_) => Task::none(),
+                    diff::Action::OpenFile(_) => Update::none(),
                 }
             }
-            SurfaceMessage::PullRequest(message) => view
-                .pull_request
-                .update(message, session, &scope.project)
-                .map(SurfaceMessage::PullRequest),
-            SurfaceMessage::SideChat(message) => view
-                .side_chat
-                .update(message, session, &scope.thread, workspace)
-                .map(SurfaceMessage::SideChat),
-        };
-        task.map(move |message| Message::Surface(scope.clone(), message))
+            SurfaceMessage::PullRequest(message) => {
+                let task = view
+                    .pull_request
+                    .update(message, session, &scope.project)
+                    .map(SurfaceMessage::PullRequest);
+                Update::task(task.map(move |message| Message::surface(scope.clone(), message)))
+            }
+            SurfaceMessage::SideChat(message) => {
+                let action = view
+                    .side_chat
+                    .update(message, &scope.project, backend, settings);
+                self.finish_side_chat_action(scope, action, backend)
+            }
+        }
     }
 
-    pub(super) fn tabs(&self, colors: Colors) -> Option<Element<'_, Message>> {
+    fn finish_side_chat_action(
+        &mut self,
+        scope: Scope,
+        action: side_chat::Action,
+        backend: &Backend,
+    ) -> Update {
+        match action {
+            side_chat::Action::None => Update::none(),
+            side_chat::Action::Task(task) => Update::task(task.map(move |message| {
+                Message::surface(scope.clone(), SurfaceMessage::SideChat(message))
+            })),
+            side_chat::Action::AddToChat(id) => Update::effect(Effect::AddSideChatToChat(id)),
+            side_chat::Action::Close(id) => Update::from_pair(self.close_surface(
+                &Surface::SideChat(id),
+                true,
+                backend.session.as_ref(),
+                &backend.workspace,
+            )),
+            side_chat::Action::Deleted(id) => Update::from_pair(self.close_surface(
+                &Surface::SideChat(id),
+                false,
+                backend.session.as_ref(),
+                &backend.workspace,
+            )),
+            side_chat::Action::ToggleFavorite(model) => {
+                Update::effect(Effect::ToggleFavorite(model))
+            }
+            side_chat::Action::Preview(origin, selection) => {
+                Update::effect(Effect::Preview(origin, selection))
+            }
+            side_chat::Action::Transcript(message) => Update::effect(Effect::Transcript(message)),
+        }
+    }
+
+    pub(super) fn tabs<'a>(
+        &'a self,
+        workspace: &'a Workspace,
+        colors: Colors,
+    ) -> Option<Element<'a, Message>> {
         let view = self.current()?;
         if view.tabs.opened.is_empty() {
             return None;
         }
+        let locale = i18n::current();
+        let pt = locale.panels();
         let active_index = view
             .tabs
             .active
-            .and_then(|active| view.tabs.opened.iter().position(|s| *s == active));
-        let tab_items: Vec<Element<'_, Message>> = view
+            .as_ref()
+            .and_then(|active| view.tabs.opened.iter().position(|s| s == active));
+        let multiple = view.tabs.opened.len() > 1;
+        let tab_items: Vec<Element<'a, Message>> = view
             .tabs
             .opened
             .iter()
             .map(|surface| {
-                let surface = *surface;
-                let (name, icon) = surface.presentation();
-                let selected = view.tabs.active == Some(surface);
+                let selected = view.tabs.active.as_ref() == Some(surface);
                 let variant = if selected {
                     ButtonStyle::Plain
                 } else {
                     ButtonStyle::Quiet
                 };
-                let title = style::control_with(
+                let (full_name, display_name, icon_el): (String, String, Element<'a, Message>) =
+                    match surface {
+                        Surface::SideChat(id) => {
+                            let thread = workspace.threads.get(id).map(std::sync::Arc::as_ref);
+                            let full = thread
+                                .map(|t| t.title.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(pt.surface_side_chat);
+                            let short = sidebar::short(full, 22);
+                            let icon = side_chat_tab_icon(thread, colors);
+                            (full.to_owned(), short, icon)
+                        }
+                        other => {
+                            let (name, icon) = other.static_presentation();
+                            (name.to_owned(), name.to_owned(), icon.sized(13).into())
+                        }
+                    };
+                let title_button = style::control_with(
                     row![
-                        icon.sized(13),
-                        style::ui_text(name).size(style::scaled(12.0))
+                        icon_el,
+                        style::ui_text(display_name).size(style::scaled(12.0)),
                     ]
                     .spacing(5)
                     .align_y(Center),
@@ -869,22 +1402,51 @@ impl Panel {
                 )
                 .size(Size::Sm)
                 .padding_x(7.0)
-                .on_press(Message::Select(surface));
+                .on_press(Message::Select(surface.clone()));
+                let title: Element<'a, Message> = if matches!(surface, Surface::SideChat(_)) {
+                    ice_ui::tooltip::tooltip(title_button, full_name.clone()).into()
+                } else {
+                    title_button.into()
+                };
                 let close = style::icon_control(
                     lucide::X,
                     ButtonStyle::Quiet,
-                    Some(Message::Close(surface)),
+                    Some(Message::Close(surface.clone())),
                 );
-                row![
+                let tab_row = row![
                     title,
                     container(ice_ui::tooltip::tooltip(
                         close,
-                        i18n::current().close_surface(name)
+                        locale.close_surface(&full_name)
                     ))
-                    .id(format!("close-{}", surface.id())),
+                    .id(format!("close-{}", surface.close_id())),
                 ]
-                .align_y(Center)
-                .into()
+                .align_y(Center);
+                let tab_row = mouse_area(tab_row).on_middle_press(Message::Close(surface.clone()));
+                let mut tab_menu = menu().min_width(style::scaled(168.0));
+                if let Surface::SideChat(id) = surface {
+                    tab_menu = tab_menu
+                        .item(
+                            item(pt.side_chat_open_in_main)
+                                .icon(lucide::ARROW_UP_LEFT)
+                                .on_select(Message::PromoteSideChat(id.clone())),
+                        )
+                        .separator();
+                }
+                let close_others = if multiple {
+                    item(pt.side_chat_close_others).on_select(Message::CloseOthers(surface.clone()))
+                } else {
+                    item(pt.side_chat_close_others)
+                };
+                tab_menu = tab_menu
+                    .item(
+                        item(locale.close_surface(&full_name))
+                            .icon(lucide::X)
+                            .on_select(Message::Close(surface.clone())),
+                    )
+                    .item(close_others)
+                    .item(item(pt.side_chat_close_all).on_select(Message::CloseAll));
+                context_menu(tab_row, tab_menu).into()
             })
             .collect();
         let indicator = motion::tab_indicator(tab_items, active_index, colors.selected)
@@ -913,29 +1475,42 @@ impl Panel {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn view<'a>(
         &'a self,
-        workspace: &'a Workspace,
+        backend: &'a Backend,
+        settings: &'a Settings,
+        preferences: Preferences,
+        panel_width: f32,
+        viewport: Viewport,
         available: Availability,
         colors: Colors,
-        diff_layout: DiffLayout,
     ) -> Element<'a, Message> {
         if let Some((scope, view)) = self.scope.as_ref().zip(self.current()) {
-            let child = match view.tabs.active {
+            let child = match view.tabs.active.as_ref() {
                 Some(Surface::Files) => Some(view.files.view(colors).map(SurfaceMessage::Files)),
                 Some(Surface::Diff) => Some(
                     view.diff
-                        .view(colors, diff_layout)
+                        .view(colors, preferences.diff_layout)
                         .map(SurfaceMessage::Diff),
                 ),
                 Some(Surface::PullRequest) => Some(
                     view.pull_request
-                        .view(colors, diff_layout)
+                        .view(colors, preferences.diff_layout)
                         .map(SurfaceMessage::PullRequest),
                 ),
-                Some(Surface::SideChat) => Some(
+                Some(Surface::SideChat(thread_id)) => Some(
                     view.side_chat
-                        .view(&scope.thread, workspace, colors)
+                        .view(
+                            thread_id,
+                            &scope.project,
+                            backend,
+                            settings,
+                            preferences,
+                            panel_width,
+                            viewport,
+                            colors,
+                        )
                         .map(SurfaceMessage::SideChat),
                 ),
                 Some(Surface::Terminal) => {
@@ -950,7 +1525,8 @@ impl Panel {
                 None => None,
             };
             if let Some(child) = child {
-                return child.map(|message| Message::Surface(scope.clone(), message));
+                let scope_key = scope.clone();
+                return child.map(move |message| Message::surface(scope_key.clone(), message));
             }
         }
         let git_error = self
@@ -959,6 +1535,48 @@ impl Panel {
             .and_then(|checkout| checkout.result.as_ref())
             .and_then(|result| result.as_ref().err());
         launcher(available, git_error.map(String::as_str), colors)
+    }
+}
+
+fn side_chat_tab_icon<'a, M: 'a>(thread: Option<&Thread>, colors: Colors) -> Element<'a, M> {
+    let dot_color = thread.and_then(|thread| {
+        let active = thread.runs.last().filter(|run| run.status.is_active())?;
+        if !active.approvals.is_empty() || active.questions.iter().any(|q| !q.message_response) {
+            Some(colors.warning)
+        } else {
+            Some(colors.accent)
+        }
+    });
+    let base = lucide::MESSAGES_SQUARE.sized(13);
+    let Some(dot_color) = dot_color else {
+        return base.into();
+    };
+    let dot = style::surface(Space::new().width(6).height(6), dot_color, 3.0);
+    Stack::new()
+        .push(container(base).padding([1, 2]))
+        .push(container(dot).align_right(Fill).align_bottom(Fill))
+        .width(17)
+        .height(15)
+        .into()
+}
+
+fn cleanup_closed_surface(
+    view: &mut Surfaces,
+    surface: &Surface,
+    delete_unused_side_chat: bool,
+    session: Option<&Session>,
+) {
+    match surface {
+        Surface::Files => view.files.release_cache(),
+        Surface::Diff => view.diff.release_cache(),
+        Surface::PullRequest => view.pull_request.close(),
+        Surface::Terminal => {}
+        Surface::SideChat(id) => {
+            view.side_chat.remove(id);
+            if delete_unused_side_chat && let Some(session) = session {
+                let _ = session.delete_unused_side_chat(id);
+            }
+        }
     }
 }
 
@@ -976,7 +1594,7 @@ fn show_file(view: &mut Surfaces, scope: Scope, path: PathBuf, session: &Session
     view.tabs.activate(Surface::Files);
     view.files
         .open_file(session, &scope.project, path)
-        .map(move |message| Message::Surface(scope.clone(), SurfaceMessage::Files(message)))
+        .map(move |message| Message::surface(scope.clone(), SurfaceMessage::Files(message)))
 }
 
 fn launcher(
@@ -993,9 +1611,7 @@ fn launcher(
         column(
             surfaces(available)
                 .into_iter()
-                .map(|(label, icon, key, surface)| {
-                    surface_row(label, icon, key, surface, colors)
-                })
+                .map(|(label, icon, key, kind)| { surface_row(label, icon, key, kind, colors) })
         )
         .spacing(3)
         .width(Fill),
@@ -1019,10 +1635,10 @@ pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
     let trigger =
         style::control_with(lucide::PLUS.sized(15), ButtonStyle::Quiet).size(Size::IconSm);
     let mut options = menu().width(style::scaled(260.0).min(340.0));
-    for (label, icon, key, surface) in surfaces(available) {
+    for (label, icon, key, kind) in surfaces(available) {
         let mut option = item(label).icon(icon).shortcut(key);
-        if let Some(surface) = surface {
-            option = option.on_select(Message::Open(surface));
+        if let Some(kind) = kind {
+            option = option.on_select(kind.open_message());
         }
         options = options.item(option);
     }
@@ -1032,28 +1648,28 @@ pub(super) fn add_button(available: Availability) -> Element<'static, Message> {
         .into()
 }
 
-type SurfaceEntry = (&'static str, Icon, &'static str, Option<Surface>);
+type SurfaceEntry = (&'static str, Icon, &'static str, Option<SurfaceKind>);
 
 fn surfaces(available: Availability) -> [SurfaceEntry; 8] {
     let pt = i18n::panels();
-    let entry = |surface: Surface, key| {
-        let (label, icon) = surface.presentation();
+    let entry = |kind: SurfaceKind, key| {
+        let (label, icon) = kind.presentation();
         (
             label,
             icon,
             key,
-            available.allows(surface).then_some(surface),
+            available.allows_kind(kind).then_some(kind),
         )
     };
     [
         (pt.surface_browser, lucide::EARTH, "B", None),
-        entry(Surface::Terminal, "T"),
-        entry(Surface::Files, "F"),
-        entry(Surface::Diff, "D"),
-        entry(Surface::PullRequest, "P"),
+        entry(SurfaceKind::Terminal, "T"),
+        entry(SurfaceKind::Files, "F"),
+        entry(SurfaceKind::Diff, "D"),
+        entry(SurfaceKind::PullRequest, "P"),
         (pt.surface_linked_items, lucide::LINK_2, "L", None),
         (pt.surface_device, lucide::SMARTPHONE, "M", None),
-        entry(Surface::SideChat, "S"),
+        entry(SurfaceKind::SideChat, "S"),
     ]
 }
 
@@ -1061,10 +1677,10 @@ fn surface_row(
     label: &'static str,
     icon: Icon,
     key: &'static str,
-    surface: Option<Surface>,
+    kind: Option<SurfaceKind>,
     colors: Colors,
 ) -> Element<'static, Message> {
-    let tone = if surface.is_some() {
+    let tone = if kind.is_some() {
         colors.text
     } else {
         colors.muted.scale_alpha(0.68)
@@ -1082,7 +1698,7 @@ fn surface_row(
         .size(Size::Sm)
         .padding_x(9.0)
         .width(Fill)
-        .disabled(surface.is_none())
-        .on_press_maybe(surface.map(Message::Open))
+        .disabled(kind.is_none())
+        .on_press_maybe(kind.map(SurfaceKind::open_message))
         .into()
 }

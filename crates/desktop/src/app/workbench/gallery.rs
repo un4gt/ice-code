@@ -71,16 +71,23 @@ pub(in crate::app) enum Event {
     Reveal,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum Origin {
+    Main,
+    Agent,
+    SideChat(String),
+}
+
 pub(super) struct Gallery {
     pub(super) selection: Selection,
-    pub(super) agent: bool,
+    pub(super) origin: Origin,
     pub(super) request: Uuid,
     capturing: bool,
     background: Option<image::Handle>,
 }
 
 impl Gallery {
-    pub(super) fn open(selection: Selection, agent: bool) -> (Self, Task<Event>) {
+    pub(super) fn open(selection: Selection, origin: Origin) -> (Self, Task<Event>) {
         let request = Uuid::new_v4();
         // Capture the main window before painting the viewer. Only the blurred
         // bitmap lives with the gallery; no screenshots are written to disk.
@@ -101,7 +108,7 @@ impl Gallery {
         (
             Self {
                 selection,
-                agent,
+                origin,
                 request,
                 capturing: true,
                 background: None,

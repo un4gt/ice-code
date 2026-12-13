@@ -10,7 +10,7 @@ use super::{
     settings::keybindings::Keybindings,
     titlebar,
     usage::{Metric, Period},
-    workbench::Surface,
+    workbench::SurfaceKind,
 };
 
 #[cfg(windows)]
@@ -110,7 +110,7 @@ pub(super) enum Shortcut {
     Diff,
     Details,
     Terminal,
-    Surface(Surface),
+    Surface(SurfaceKind),
     Settings,
     Usage,
     UsageMetric(Metric),
@@ -435,7 +435,7 @@ impl KeyPress {
         }
         let shortcut = shortcut.or_else(|| match self.key.as_ref() {
             Key::Character(key) if self.modifiers.is_empty() => {
-                Surface::from_key(key).map(Shortcut::Surface)
+                SurfaceKind::from_key(key).map(Shortcut::Surface)
             }
             _ => None,
         })?;
@@ -607,7 +607,7 @@ mod tests {
         let tokens = press("t", Modifiers::empty(), false);
         assert!(matches!(
             shortcut(tokens.clone(), event::Status::Ignored, false),
-            Some(Shortcut::Surface(Surface::Terminal))
+            Some(Shortcut::Surface(SurfaceKind::Terminal))
         ));
         assert!(shortcut(tokens.clone(), event::Status::Captured, false).is_none());
         assert!(matches!(
