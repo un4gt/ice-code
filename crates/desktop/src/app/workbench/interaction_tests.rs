@@ -1868,7 +1868,7 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
     let colors = appearance.colors();
     let theme = appearance.theme();
 
-    let render = |tree: &mut Tree, renderer: &mut Renderer, cursor: Option<Point>| {
+    let step = |tree: &mut Tree, renderer: &mut Renderer, event: Event, cursor: Option<Point>| {
         let mut element = transcript.view(
             transcript::Conversation {
                 workspace: &empty_ws,
@@ -1893,9 +1893,6 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
         let mut labels = Labels::default();
         widget.operate(tree, layout, renderer, &mut labels);
         let cursor_state = cursor.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
-        let event = cursor.map_or(Event::Mouse(mouse::Event::CursorLeft), |position| {
-            Event::Mouse(mouse::Event::CursorMoved { position })
-        });
         let mut messages = Vec::new();
         widget.update(
             tree,
@@ -1918,6 +1915,13 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
             &viewport,
         );
         let pixels = renderer.screenshot(Size::new(width, height), 1.0, colors.background);
+        (labels, pixels, messages)
+    };
+    let render = |tree: &mut Tree, renderer: &mut Renderer, cursor: Option<Point>| {
+        let event = cursor.map_or(Event::Mouse(mouse::Event::CursorLeft), |position| {
+            Event::Mouse(mouse::Event::CursorMoved { position })
+        });
+        let (labels, pixels, _) = step(tree, renderer, event, cursor);
         (labels, pixels)
     };
 
@@ -1983,6 +1987,55 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
     assert!(has_ink(&user_pixels, user_copy));
     assert!(!has_ink(&user_pixels, assistant_copy));
     assert_eq!(user_labels.at("Assistant reply"), Some(reply_point));
+
+    // Clicking the user copy button emits Copy without pinning it visible or
+    // lighting a focus ring after leaving and pressing a shortcut key.
+    let _ = step(
+        &mut tree,
+        &mut renderer,
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: user_copy,
+        }),
+        Some(user_copy),
+    );
+    let _ = step(
+        &mut tree,
+        &mut renderer,
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Some(user_copy),
+    );
+    let (_, _, copy_messages) = step(
+        &mut tree,
+        &mut renderer,
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        Some(user_copy),
+    );
+    assert!(
+        matches!(copy_messages.as_slice(), [transcript::Message::Copy(text)] if text == "Hello")
+    );
+
+    // Leaving the message hides the copy button immediately, even after a key press.
+    let (_, after_click_left_pixels) = render(&mut tree, &mut renderer, None);
+    assert!(!has_ink(&after_click_left_pixels, user_copy));
+
+    let key = iced::keyboard::Key::Character("v".into());
+    let (_, after_key_pixels, _) = step(
+        &mut tree,
+        &mut renderer,
+        Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        }),
+        None,
+    );
+    assert!(!has_ink(&after_key_pixels, user_copy));
 
     // Hovering the assistant reply reveals only the assistant footer without shifting layout.
     let (assistant_labels, assistant_pixels) = render(&mut tree, &mut renderer, Some(reply_point));

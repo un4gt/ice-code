@@ -301,13 +301,27 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverReveal<'_, Message> {
             );
         }
 
-        let focused =
-            focus::is_focus_within(&mut self.revealed, revealed_tree, revealed_layout, renderer);
+        let mut focused = false;
+        let mut blurred = false;
+        focus::for_each_control(
+            &mut self.revealed,
+            revealed_tree,
+            revealed_layout,
+            renderer,
+            |_, control| {
+                if control.is_visible() {
+                    focused = true;
+                } else if control.is_focused() {
+                    control.blur();
+                    blurred = true;
+                }
+            },
+        );
         let state = tree.state.downcast_mut::<State>();
         let was_visible = state.visible(self.always_visible);
         state.hovered = hovered;
         state.focused = focused;
-        if state.visible(self.always_visible) != was_visible {
+        if blurred || state.visible(self.always_visible) != was_visible {
             shell.request_redraw();
         }
     }

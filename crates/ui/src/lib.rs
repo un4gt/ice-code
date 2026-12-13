@@ -7,12 +7,14 @@ pub mod breadcrumb;
 pub mod button;
 pub mod chart;
 pub mod ellipsized;
+pub mod focus;
 pub mod input;
 pub mod menu;
 pub mod select;
 pub mod tooltip;
 pub mod typography;
 
+pub use focus::blur_pointer_focus;
 pub use menu::{context_menu, dropdown_menu};
 pub use tooltip::tooltip;
 pub use typography::{
