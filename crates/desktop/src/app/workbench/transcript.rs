@@ -31,7 +31,7 @@ use uuid::Uuid;
 use super::{composer::PendingMessage, gallery, right_panel::patch};
 use crate::app::{
     i18n, motion,
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
 };
 
 mod cards;
@@ -828,7 +828,7 @@ impl Transcript {
             let empty_state = column![
                 badge,
                 text(tt.new_thread)
-                    .size(TypeScale::SUBTITLE)
+                    .size(style::text_base())
                     .font(style::ui_font_semibold())
                     .color(cs.text),
             ]
@@ -1173,7 +1173,7 @@ impl Transcript {
                     row![
                         lucide::ARROW_DOWN.sized(13).color(pill_cs.text),
                         text(tt.jump_to_latest)
-                            .size(TypeScale::CAPTION)
+                            .size(style::text_xs())
                             .font(style::ui_font_medium())
                             .color(pill_cs.text),
                     ]
@@ -1337,7 +1337,7 @@ fn preview_panel<'a>(
 ) -> Element<'a, Message> {
     let header = row![
         text(title.to_owned())
-            .size(TypeScale::SUBTITLE)
+            .size(style::text_base())
             .font(style::ui_font_semibold())
             .color(cs.text)
             .width(Fill),

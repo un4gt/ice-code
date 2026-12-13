@@ -17,7 +17,7 @@ use crate::app::{
     backend, i18n,
     motion::{self, Spring, SpringParams},
     scrolling,
-    style::{self, ButtonStyle, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
 };
 
 pub(super) mod agents;
@@ -284,7 +284,7 @@ impl Details {
         );
         let location = container(
             style::ui_text(path.to_string_lossy().into_owned())
-                .size(style::scaled(TypeScale::CAPTION))
+                .size(style::text_xs())
                 .wrapping(iced::widget::text::Wrapping::Glyph),
         )
         .max_width(width - 16.0)
@@ -349,7 +349,7 @@ impl Details {
 fn label<'a, M: 'a>(value: &str, chars: usize) -> Element<'a, M> {
     container(
         style::ui_text(super::sidebar::short(value, chars))
-            .size(style::scaled(TypeScale::UI))
+            .size(style::text_sm())
             .wrapping(iced::widget::text::Wrapping::None),
     )
     .width(Fill)
@@ -367,7 +367,7 @@ fn control<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> ice_ui::but
 fn error_text<'a, M: 'a>(error: &str, cs: Colors) -> Element<'a, M> {
     container(
         style::ui_text(super::sidebar::short(error, 240))
-            .size(style::scaled(TypeScale::CAPTION))
+            .size(style::text_xs())
             .color(cs.danger)
             .wrapping(iced::widget::text::Wrapping::Glyph),
     )

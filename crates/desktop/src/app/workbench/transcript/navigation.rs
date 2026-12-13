@@ -17,7 +17,7 @@ use shadcn_iced::{primitive::Pressable, tokens};
 use super::Message;
 use crate::app::{
     i18n, motion, scrolling,
-    style::{self, Colors, Radius, ShadowLevel, TypeScale},
+    style::{self, Colors, Radius, ShadowLevel},
 };
 
 pub(super) const WIDTH: f32 = 30.0;
@@ -82,7 +82,7 @@ pub(super) fn rail<'a>(
         tooltip(
             control,
             style::elevated_surface(
-                widget::text(title).size(TypeScale::CAPTION).color(cs.text),
+                widget::text(title).size(style::text_xs()).color(cs.text),
                 cs.elevated,
                 cs.border,
                 Radius::MD,

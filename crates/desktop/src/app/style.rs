@@ -50,16 +50,6 @@ pub(super) fn text_base() -> f32 {
     scaled(rem(1.0))
 }
 
-/// Unified typography scale aligned with the Alpine Craft V2 desktop specification.
-pub(super) struct TypeScale;
-
-impl TypeScale {
-    pub(super) const MICRO: f32 = 11.0;
-    pub(super) const CAPTION: f32 = 12.0;
-    pub(super) const UI: f32 = 13.0;
-    pub(super) const SUBTITLE: f32 = 15.5;
-}
-
 /// Platform- and locale-aware UI regular font.
 /// On Windows with Simplified Chinese, selects `Microsoft YaHei UI` directly so
 /// CJK and Latin glyphs share crisp metrics and hinting instead of falling back

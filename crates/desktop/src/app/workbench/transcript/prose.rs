@@ -8,12 +8,7 @@ use std::{
 
 use ice::{orchestration::Workspace, provider::inventory::Skill};
 use iced::{
-    Center, Color, Element, Event, Fill, Font, Length, Padding, Pixels, Rectangle, Renderer, Theme,
-    advanced::{
-        Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer,
-        widget::{Operation, Tree},
-    },
-    border,
+    Center, Color, Element, Fill, Font, Padding, Pixels, border,
     widget::{Space, column, container, markdown, rich_text, row, text, text::Wrapping, tooltip},
 };
 use shadcn_iced::{
@@ -33,7 +28,7 @@ use super::{Message, media};
 use crate::app::{
     i18n,
     settings::typography::{TextFont, Typography},
-    style::{self, ButtonStyle, Colors, Radius, TypeScale},
+    style::{self, ButtonStyle, Colors, Radius},
 };
 
 pub(super) const LINE_HEIGHT: f32 = 1.625;
@@ -644,7 +639,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         let header = row![
             lucide::CODE_2.sized(13).color(self.colors.faint),
             text(super::super::sidebar::short(label, 52))
-                .size(TypeScale::CAPTION)
+                .size(style::text_xs())
                 .font(font::mono())
                 .color(self.colors.muted),
             Space::new().width(Fill),
@@ -671,29 +666,16 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         ]
         .align_y(Center)
         .spacing(6)
-        .padding([5, 10]);
+        .padding([6, 12]);
         let body = container(
             self.selection
                 .code(code, shadcn_iced::style::text::XS, block.into()),
         )
-        .padding(Padding::new(6.0).top(6.0))
-        .width(Fill)
-        .style({
-            let fill = self.colors.surface_subtle;
-            move |_| container::Style {
-                background: Some(fill.into()),
-                ..Default::default()
-            }
-        });
-        style::bordered_surface(
-            column![
-                header,
-                style::hairline_h(self.colors.border_subtle, 0.0),
-                body,
-            ]
-            .width(Fill),
-            self.colors.surface,
-            self.colors.border_subtle,
+        .padding(Padding::new(8.0).top(2.0))
+        .width(Fill);
+        style::surface(
+            column![header, body].width(Fill),
+            self.colors.surface_subtle,
             Radius::LG,
         )
         .clip(true)
@@ -767,198 +749,10 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             spacing: Pixels(cell_spacing),
             ..settings
         };
-        let header_height = (cell_size * LINE_HEIGHT + cell_spacing).round();
-        let table = Element::new(TableHeaderBackdrop {
-            content: markdown::table(&cell_viewer, cell_settings, columns, rows),
-            header_height,
-            fill: self.colors.surface_subtle,
-            divider: self.colors.border_subtle,
-        });
-        style::bordered_surface(
-            table,
-            self.colors.surface,
-            self.colors.border_subtle,
-            Radius::LG,
-        )
-        .clip(true)
-        .width(Fill)
-        .into()
-    }
-}
-
-struct TableHeaderBackdrop<'a> {
-    content: Element<'a, Message>,
-    header_height: f32,
-    fill: Color,
-    divider: Color,
-}
-
-impl Widget<Message, Theme, Renderer> for TableHeaderBackdrop<'_> {
-    fn size(&self) -> iced::Size<Length> {
-        iced::Size::new(Fill, self.content.as_widget().size().height)
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.content));
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        let child_node = if let Some(child_tree) = tree.children.first_mut() {
-            self.content
-                .as_widget_mut()
-                .layout(child_tree, renderer, limits)
-        } else {
-            layout::Node::new(limits.min())
-        };
-        let size = limits.resolve(Fill, Length::Shrink, child_node.size());
-        layout::Node::with_children(size, vec![child_node])
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        if let Some((child_tree, child_layout)) =
-            tree.children.first_mut().zip(layout.children().next())
-        {
-            self.content
-                .as_widget_mut()
-                .operate(child_tree, child_layout, renderer, operation);
-        }
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        if let Some((child_tree, child_layout)) =
-            tree.children.first_mut().zip(layout.children().next())
-        {
-            self.content.as_widget_mut().update(
-                child_tree,
-                event,
-                child_layout,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                viewport,
-            );
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &Renderer,
-    ) -> mouse::Interaction {
-        tree.children.first().zip(layout.children().next()).map_or(
-            mouse::Interaction::None,
-            |(child_tree, child_layout)| {
-                self.content.as_widget().mouse_interaction(
-                    child_tree,
-                    child_layout,
-                    cursor,
-                    viewport,
-                    renderer,
-                )
-            },
-        )
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &Renderer,
-        viewport: &Rectangle,
-        translation: iced::Vector,
-    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        let (child_tree, child_layout) = tree.children.first_mut().zip(layout.children().next())?;
-        self.content.as_widget_mut().overlay(
-            child_tree,
-            child_layout,
-            renderer,
-            viewport,
-            translation,
-        )
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        if bounds.intersects(viewport) {
-            let header_h = self.header_height.min(bounds.height);
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle {
-                        x: bounds.x,
-                        y: bounds.y,
-                        width: bounds.width,
-                        height: header_h,
-                    },
-                    ..renderer::Quad::default()
-                },
-                self.fill,
-            );
-            if bounds.height > header_h {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: Rectangle {
-                            x: bounds.x,
-                            y: bounds.y + header_h,
-                            width: bounds.width,
-                            height: 1.0,
-                        },
-                        ..renderer::Quad::default()
-                    },
-                    self.divider,
-                );
-            }
-        }
-        if let Some((child_tree, child_layout)) =
-            tree.children.first().zip(layout.children().next())
-        {
-            self.content.as_widget().draw(
-                child_tree,
-                renderer,
-                theme,
-                style,
-                child_layout,
-                cursor,
-                viewport,
-            );
-        }
+        container(markdown::table(&cell_viewer, cell_settings, columns, rows))
+            .padding([4, 0])
+            .width(Fill)
+            .into()
     }
 }
 
