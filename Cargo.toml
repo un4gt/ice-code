@@ -63,6 +63,8 @@ opt-level = 2
 [profile.dev.package.resvg]
 opt-level = 2
 
+# On Windows x64, `cargo desktop-release -p ice-desktop` also caches ThinLTO
+# objects with rust-lld. See the local build alias in .cargo/config.toml.
 [profile.desktop-release]
 inherits = "release"
 opt-level = "z"
