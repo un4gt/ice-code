@@ -3108,14 +3108,21 @@ name = "ice-code-mcp"
 version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "headless_chrome",
  "ice",
+ "if-addrs",
+ "libc",
  "regex",
  "rmcp",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

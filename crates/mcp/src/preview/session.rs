@@ -9,7 +9,7 @@ pub(super) struct Session {
 
 impl Session {
     fn new(visible: bool) -> Result<Self> {
-        let page = Page::launch(visible, false)?;
+        let page = Page::launch(visible)?;
         Ok(Self {
             tab: page.tab.clone(),
             diagnostics: page.diagnostics.clone(),
@@ -175,7 +175,7 @@ impl Previews {
             );
         }
         if name == "preview_status" && id.is_none() {
-            let available = headless_chrome::browser::default_executable().is_ok();
+            let available = crate::html_osr::executable().is_some();
             return Ok(
                 json!({"available":available,"visible":false,"tabId":null,"url":null,"title":null,"loading":false}),
             );

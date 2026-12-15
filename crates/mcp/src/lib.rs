@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 pub mod delegation;
+pub mod html_osr;
 pub mod preview;
 mod validate;
 pub use validate::validate_arguments;

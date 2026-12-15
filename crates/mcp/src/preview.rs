@@ -3,7 +3,7 @@ use headless_chrome::{Browser, LaunchOptions, Tab, protocol::cdp::types::Event};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -16,6 +16,14 @@ mod session;
 mod tests;
 pub use page::html_preview;
 pub use session::{PreviewCleanup, Previews};
+
+pub fn screenshot_directory(userdata: &Path) -> PathBuf {
+    userdata.join("screenshots")
+}
+
+pub fn screenshot_path(directory: &Path, id: Uuid) -> PathBuf {
+    directory.join(format!("{id}.png"))
+}
 
 fn failed(e: impl std::fmt::Display) -> Error {
     Error::code("preview_unavailable", e.to_string())
@@ -75,22 +83,12 @@ struct Page {
 }
 
 impl Page {
-    fn launch(visible: bool, html: bool) -> Result<Self> {
+    fn launch(visible: bool) -> Result<Self> {
         let browser = Browser::new(LaunchOptions {
             headless: !visible,
             ignore_certificate_errors: false,
             idle_browser_timeout: Duration::from_secs(65),
-            args: if html {
-                vec![
-                    std::ffi::OsStr::new("--proxy-server=127.0.0.1:0"),
-                    std::ffi::OsStr::new("--proxy-bypass-list=<-loopback>"),
-                    std::ffi::OsStr::new(
-                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                    ),
-                ]
-            } else {
-                vec![]
-            },
+            path: crate::html_osr::executable(),
             window_size: Some((1280, 800)),
             ..Default::default()
         })

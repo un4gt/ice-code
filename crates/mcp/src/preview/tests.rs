@@ -5,13 +5,18 @@ use super::*;
 #[ignore = "requires a locally installed Chromium"]
 fn browser_round_trip() -> Result<()> {
     let previews = Previews::default();
-    let invoke = |name, args| previews.call("one", name, &args, Path::new("."), false);
+    let userdata = tempfile::tempdir()?;
+    let screenshots = screenshot_directory(userdata.path());
+    let invoke = |name, args| previews.call("one", name, &args, &screenshots, false);
     let id = invoke("preview_open", json!({"open":false}))?["tabId"].clone();
     invoke(
         "preview_evaluate",
         json!({"expression":"document.body.innerHTML='<button>Submit</button>';document.querySelector('button').onclick=()=>document.title='clicked'"}),
     )?;
-    let snapshot = invoke("preview_snapshot", json!({"includeImage":true}))?;
+    let snapshot = invoke("preview_snapshot", json!({"includeImage":true,"save":true}))?;
+    let saved = Path::new(required(&snapshot, "screenshotPath")?);
+    assert_eq!(saved.parent(), Some(screenshots.as_path()));
+    assert!(std::fs::read(saved)?.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(
         snapshot["screenshot"]["data"]
             .as_str()

@@ -185,7 +185,7 @@ impl Page {
             let png = self.png()?;
             if args["save"] == true {
                 fs::create_dir_all(directory)?;
-                let path = directory.join(format!("{}.png", Uuid::new_v4()));
+                let path = screenshot_path(directory, Uuid::new_v4());
                 fs::write(&path, STANDARD.decode(&png).map_err(failed)?)?;
                 result["screenshotPath"] = json!(path);
             }
@@ -261,29 +261,13 @@ pub(super) fn deadline(args: &Value) -> Instant {
 }
 
 pub fn html_preview(source: &str, width: u64, appearance: &str) -> Result<Value> {
-    let mut page = Page::launch(false, true)?;
-    page.metrics(width, 1)?;
-    page.appearance(appearance)?;
-    let url = format!(
-        "data:text/html;charset=utf-8;base64,{}",
-        STANDARD.encode(source)
-    );
-    page.navigate(&url, &Value::Null)?;
-    page.evaluate("document.fonts.ready.then(()=>true)", true)?;
-    let height = page
-        .evaluate(
-            "Math.max(document.documentElement.scrollHeight,document.body?.scrollHeight??0,1)",
-            false,
-        )?
-        .as_u64()
-        .ok_or_else(|| failed("Could not measure the document"))?;
-    let captured = height.min(4000);
-    page.metrics(width, captured)?;
-    let png = page.png()?;
-    let missing=page.evaluate("Array.from(document.images).filter(i=>!i.naturalWidth).map(i=>i.getAttribute('src')).slice(0,50)",false)?;
-    let log = page.diagnostics.lock().map_err(failed)?;
-    let messages:Vec<_>=log.console.iter().map(|m|json!({"level":match m["level"].as_str(){Some("error")=>"error",Some("warning")=>"warning",Some("info")=>"info",_=>"log"},"text":m["text"]})).collect();
-    Ok(
-        json!({"width":width,"contentHeight":height,"capturedHeight":captured,"consoleMessages":messages,"missingImages":missing,"screenshot":{"mimeType":"image/png","width":width,"height":captured,"data":png}}),
-    )
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(crate::html_osr::preview(
+            source,
+            width as u32,
+            appearance == "dark",
+        ))
+        .map_err(failed)
 }
