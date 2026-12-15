@@ -11,3 +11,9 @@ pub mod runtime;
 pub mod terminal;
 pub mod update;
 pub mod workspace;
+
+pub mod client;
+pub mod editors;
+pub mod sharing;
+pub mod usage;
+pub mod visualization;

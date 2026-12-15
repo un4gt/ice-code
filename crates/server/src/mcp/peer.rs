@@ -1110,27 +1110,7 @@ pub(super) async fn forward_call(
     .await
 }
 
-/// User decision on an agent's pending `ice_environment_link` confirmation card.
-#[derive(Clone, Debug)]
-pub enum LinkDecision {
-    Link {
-        address: String,
-        credential: String,
-        access: Option<String>,
-    },
-    Decline,
-}
-
-/// User decision on an agent's pending `ice_thread_handoff` confirmation card.
-#[derive(Clone, Debug)]
-pub enum HandoffDecision {
-    Accept {
-        environment_id: Option<String>,
-        project_id: Option<String>,
-    },
-    Decline,
-}
-
+pub use ice::client::{HandoffDecision, LinkDecision};
 fn parse_pairing_input(address: &str, credential: &str) -> io::Result<(String, String)> {
     let raw_addr = address.trim();
     let raw_cred = credential.trim();

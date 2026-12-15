@@ -155,7 +155,7 @@ impl BrowserAuth {
         let rows = rows
             .query_map([], |row| {
                 Ok((
-                    Client::row(row)?,
+                    read_client(row)?,
                     row.get::<_, bool>(6)?,
                     row.get::<_, Option<i64>>(7)?,
                 ))

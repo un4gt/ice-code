@@ -168,6 +168,16 @@ pub enum ProviderDriver {
     Acp,
 }
 
+pub struct InstanceEdit {
+    pub driver: ProviderDriver,
+    pub display_name: String,
+    pub command: String,
+    pub enabled: bool,
+    pub create: bool,
+    pub custom_models: Option<Vec<CustomModel>>,
+    pub instance_settings: Option<instance::Settings>,
+}
+
 impl ProviderDriver {
     pub fn has_launch_settings(self) -> bool {
         matches!(self, Self::Claude | Self::Pi | Self::Antigravity)

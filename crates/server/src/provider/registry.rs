@@ -260,15 +260,7 @@ pub(crate) fn edit_custom_models(
     Ok(())
 }
 
-pub struct InstanceEdit {
-    pub driver: ProviderDriver,
-    pub display_name: String,
-    pub command: String,
-    pub enabled: bool,
-    pub create: bool,
-    pub custom_models: Option<Vec<ice::provider::CustomModel>>,
-    pub instance_settings: Option<InstanceSettings>,
-}
+pub use ice::provider::InstanceEdit;
 
 pub(crate) fn update_instance(file: &ConfigFile, id: &str, edit: InstanceEdit) -> io::Result<()> {
     let InstanceEdit {

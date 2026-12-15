@@ -11,8 +11,7 @@ use uuid::Uuid;
 
 use super::Session;
 
-pub const MAX_ATTACHMENTS: usize = 8;
-pub const MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
+pub use ice::client::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};
 
 pub(crate) struct StagedAttachments {
     pub(crate) files: Vec<Attachment>,

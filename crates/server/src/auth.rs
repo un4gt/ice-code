@@ -15,7 +15,7 @@ use actix_web::{
     web,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::watch;
@@ -26,35 +26,9 @@ use crate::ServerState;
 pub(super) mod access;
 
 const SESSION_METHOD: &str = "browser-session-cookie";
-pub const SCOPES: &[(&str, &str)] = &[
-    ("orchestration:read", "View environment"),
-    ("orchestration:operate", "Operate tasks"),
-    ("settings:write", "Change environment settings"),
-    ("providers:manage", "Manage providers"),
-    ("environment:maintain", "Maintain environment"),
-    ("preview:operate", "Control previews"),
-    ("diagnostics:read", "View diagnostics and usage"),
-    ("terminal:read", "View terminals"),
-    ("terminal:operate", "Use terminals"),
-    ("source-control:write", "Change source control"),
-    ("filesystem:read", "Read files"),
-    ("filesystem:write", "Write files"),
-    ("access:read", "View access"),
-    ("access:write", "Manage access"),
-    ("relay:read", "View relay"),
-    ("relay:write", "Manage relay"),
-    ("relay:configure", "Configure relay (admin)"),
-];
+pub use ice::sharing::{Client, SCOPES, standard_scopes};
 const LINK_SECONDS: i64 = 15 * 60;
 const SESSION_SECONDS: i64 = 12 * 60 * 60;
-
-pub fn standard_scopes() -> Vec<String> {
-    SCOPES
-        .iter()
-        .filter(|(scope, _)| *scope != "relay:configure")
-        .map(|(scope, _)| (*scope).to_owned())
-        .collect()
-}
 
 fn iso_time(seconds: i64) -> io::Result<String> {
     OffsetDateTime::from_unix_timestamp(seconds)
@@ -63,58 +37,24 @@ fn iso_time(seconds: i64) -> io::Result<String> {
         .map_err(io::Error::other)
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Client {
-    pub id: String,
-    pub label: String,
-    pub scopes: Vec<String>,
-    pub peer: String,
-    pub pending: bool,
-    pub expires: i64,
+fn read_client(row: &rusqlite::Row<'_>) -> rusqlite::Result<Client> {
+    let scopes: String = row.get(2)?;
+    Ok(Client {
+        id: row.get(0)?,
+        label: row.get(1)?,
+        scopes: scopes.split_whitespace().map(String::from).collect(),
+        peer: row.get(3)?,
+        pending: row.get(4)?,
+        expires: row.get(5)?,
+    })
 }
 
-impl Client {
-    pub(crate) fn allows(&self, scope: &str) -> bool {
-        self.scopes.iter().any(|s| s == scope)
-    }
-    fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        let scopes: String = row.get(2)?;
-        Ok(Self {
-            id: row.get(0)?,
-            label: row.get(1)?,
-            scopes: scopes.split_whitespace().map(String::from).collect(),
-            peer: row.get(3)?,
-            pending: row.get(4)?,
-            expires: row.get(5)?,
-        })
-    }
-    fn legacy_scopes(&self) -> Vec<&str> {
-        self.scopes
-            .iter()
-            .map(String::as_str)
-            .filter(|s| {
-                matches!(
-                    *s,
-                    "orchestration:read"
-                        | "orchestration:operate"
-                        | "terminal:operate"
-                        | "access:read"
-                        | "access:write"
-                        | "relay:read"
-                        | "relay:write"
-                )
-            })
-            .collect()
-    }
-
-    fn session_body(&self) -> Result<Value, Error> {
-        Ok(json!({
-            "authenticated": true, "permissions": self.scopes, "scopes": self.legacy_scopes(),
-            "sessionMethod": SESSION_METHOD, "sessionId": self.id,
-            "expiresAt": iso_time(self.expires).map_err(ErrorInternalServerError)?
-        }))
-    }
+fn session_body(client: &Client) -> Result<Value, Error> {
+    Ok(json!({
+        "authenticated": true, "permissions": client.scopes, "scopes": client.legacy_scopes(),
+        "sessionMethod": SESSION_METHOD, "sessionId": client.id,
+        "expiresAt": iso_time(client.expires).map_err(ErrorInternalServerError)?
+    }))
 }
 
 pub(super) struct BrowserAuth {
@@ -272,7 +212,7 @@ impl BrowserAuth {
                     scopes.join(" "),
                     LINK_SECONDS
                 ],
-                Client::row,
+                read_client,
             )
             .map_err(io::Error::other)?;
         self.changed();
@@ -286,7 +226,7 @@ impl BrowserAuth {
              WHERE expires > unixepoch() ORDER BY pending DESC,rowid DESC",
             )
             .map_err(io::Error::other)?;
-        stmt.query_map([], Client::row)
+        stmt.query_map([], read_client)
             .map_err(io::Error::other)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)
@@ -337,7 +277,7 @@ impl BrowserAuth {
                 "SELECT id,label,scopes,peer,pending,expires FROM credentials
              WHERE secret=?1 AND pending=0 AND expires>unixepoch()",
                 [digest(token)],
-                Client::row,
+                read_client,
             )
             .optional()
             .map_err(io::Error::other)
@@ -360,7 +300,7 @@ impl BrowserAuth {
              WHERE secret=?1 AND pending=1 AND expires>unixepoch()
              RETURNING id,label,scopes,peer,pending,expires",
                 params![digest(token), digest(bearer), peer, label, SESSION_SECONDS],
-                Client::row,
+                read_client,
             )
             .optional()
             .map_err(io::Error::other)?;
@@ -380,7 +320,7 @@ pub(super) async fn session_state(
     state: web::Data<ServerState>,
 ) -> Result<HttpResponse, Error> {
     let mut body = match state.auth.session(&request)? {
-        Some(client) => client.session_body()?,
+        Some(client) => session_body(&client)?,
         None => json!({"authenticated":false}),
     };
     body["auth"] = state.auth.descriptor();
@@ -423,7 +363,7 @@ pub(super) async fn exchange(
     Ok(HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .cookie(cookie)
-        .json(client.session_body()?))
+        .json(session_body(&client)?))
 }
 
 pub(super) async fn logout(

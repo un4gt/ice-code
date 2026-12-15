@@ -16,24 +16,7 @@ use crate::{ServerState, auth::BrowserAuth, launch, local::Session};
 
 const PORT_SCAN_SPAN: u16 = 100;
 const PRIMARY_NETWORK_IP_KEY: &str = "primary_network_ip";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NetworkEndpoint {
-    pub label: String,
-    pub address: SocketAddr,
-}
-
-pub struct PairingLink {
-    pub id: String,
-    token: Uuid,
-}
-
-impl PairingLink {
-    pub fn url(&self, address: SocketAddr) -> String {
-        format!("http://{address}/pair#token={}", self.token)
-    }
-}
-
+pub use ice::sharing::{NetworkEndpoint, PairingLink};
 struct Listener {
     label: String,
     address: SocketAddr,
@@ -253,7 +236,7 @@ impl Sharing {
     pub fn create(&self, label: &str, scopes: &[String]) -> io::Result<PairingLink> {
         let token = Uuid::new_v4();
         let link = self.state.auth.issue(token, label, scopes)?;
-        Ok(PairingLink { id: link.id, token })
+        Ok(PairingLink::new(link.id, token))
     }
     pub fn revoke(&self, id: Option<&str>) -> io::Result<()> {
         self.state

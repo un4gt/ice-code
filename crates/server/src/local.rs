@@ -32,8 +32,8 @@ pub use crate::provider::registry::{
 };
 
 pub(crate) mod attachments;
+mod client;
 pub mod diff;
-mod editors;
 pub mod files;
 mod git_repository;
 pub(crate) mod project_folders;
@@ -45,32 +45,11 @@ pub mod visualization;
 
 pub use crate::terminal::Attachment as TerminalAttachment;
 pub use attachments::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};
-pub use editors::{Editor, installed_editors};
+pub use ice::editors::{Editor, installed_editors};
 pub use repository::{Branch, Comparison, FileChange, Repository, RepositoryAction};
 pub use side_chat::{SideChatDraft, SideChatTarget};
 
-pub struct MessageTarget {
-    pub project_id: String,
-    pub thread_id: Option<String>,
-    pub draft_id: Option<String>,
-}
-
-pub struct OutgoingMessage {
-    pub id: Uuid,
-    pub text: String,
-    pub options: TurnOptions,
-}
-
-impl OutgoingMessage {
-    pub fn new(text: String, options: TurnOptions) -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            text,
-            options,
-        }
-    }
-}
-
+pub use ice::client::{MessageTarget, OutgoingMessage};
 #[derive(Clone)]
 pub struct Session(pub(super) Arc<Orchestration>);
 

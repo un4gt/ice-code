@@ -3066,6 +3066,7 @@ dependencies = [
 name = "ice"
 version = "0.5.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "http-body-util",
@@ -3132,6 +3133,7 @@ dependencies = [
  "actix-files",
  "actix-web",
  "actix-ws",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "chrono-tz",

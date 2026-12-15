@@ -24,10 +24,7 @@ mod windows;
 const MAX_VALUE_BYTES: usize = 256 * 1024;
 const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub enum SecretAnswer {
-    Decline,
-    Save(BTreeMap<String, String>),
-}
+pub use ice::client::SecretAnswer;
 
 pub(crate) struct SecretStore(PathBuf);
 
