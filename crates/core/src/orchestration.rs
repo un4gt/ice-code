@@ -141,6 +141,16 @@ pub enum ApprovalKind {
     McpElicitation,
 }
 
+impl ApprovalKind {
+    pub fn request_kind(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::FileChange => "file-change",
+            Self::McpElicitation => "mcp-elicitation",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPrompt {
     pub kind: ApprovalKind,

@@ -250,7 +250,7 @@ pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Valu
             "activeRunId": active.map(|run| run.id),
             "status": status, "activityRunStatus": active.map(|run| run.status),
             "lastError": run.and_then(|run| run.error.as_ref()),
-            "pendingRuntimeRequest": active.and_then(|run| run.pending_runtime_request()),
+            "pendingRuntimeRequest": run.and_then(|run| run.pending_runtime_request()),
             "lastErrorClass": run.filter(|run| run.usage_limit_failure()).map(|_| "usage_limit"),
             "hasActionableProposedPlan": false,
             "latestVisibleMessage": latest, "latestUserMessageAt": latest_steer.map(|m| &m.created_at).or_else(||run.map(|r|&r.requested_at)),
@@ -277,6 +277,100 @@ pub(super) fn shell(workspace: &Workspace, catalogs: &ProviderCatalogs) -> Value
     })
 }
 
+// Web reads pending state from runtimeRequests and joins it to turnItems by requestId.
+// The native client still uses the run's icePending* fields.
+fn pending_requests(
+    thread: &Thread,
+    run: &ice::orchestration::Run,
+    requests: &mut Vec<Value>,
+    turns: &mut Vec<Value>,
+    visible: &mut Vec<Value>,
+) {
+    let mut append = |id: Uuid, created: &str, kind: &str, message: bool, fields: Value| {
+        let capability = if message {
+            json!({"type":"message"})
+        } else {
+            json!({"type":"live","providerSessionId":run.id})
+        };
+        requests.push(json!({
+            "id":id, "nodeId":id, "providerTurnId":run.provider_turn_id,
+            "nativeRequestRef":null, "kind":kind, "status":"pending",
+            "responseCapability":capability, "createdAt":created, "resolvedAt":null,
+        }));
+        let mut item = json!({
+            "id":id, "nodeId":id, "requestId":id, "threadId":thread.id, "runId":run.id,
+            "providerThreadId":run.provider_thread_id, "providerTurnId":run.provider_turn_id,
+            "nativeItemRef":null, "parentItemId":null, "ordinal":turns.len(),
+            "status":"waiting", "title":null, "startedAt":created, "completedAt":null,
+            "updatedAt":created,
+        });
+        if let (Value::Object(item), Value::Object(fields)) = (&mut item, fields) {
+            item.extend(fields);
+        }
+        visible.push(json!({
+            "position":visible.len(), "visibility":"local", "sourceThreadId":thread.id,
+            "sourceItemId":id, "item":item,
+        }));
+        turns.push(item);
+    };
+    if run.status.is_active() {
+        for approval in &run.approvals {
+            let prompt = &approval.prompt;
+            let kind = prompt.kind.request_kind();
+            let mut options = Vec::new();
+            if prompt.can_approve {
+                options.push(json!({"decision":"accept","label":"Allow once"}));
+            }
+            options.push(json!({"decision":"decline","label":"Decline"}));
+            let mut fields = json!({
+                "type":"approval_request", "requestKind":kind, "options":options,
+            });
+            if let Some(detail) = &prompt.detail {
+                fields["prompt"] = json!(detail);
+            }
+            match (&prompt.reason, &prompt.directory) {
+                (Some(reason), Some(cwd)) => fields["reason"] = json!(format!("{reason}\n{cwd}")),
+                (Some(text), None) | (None, Some(text)) => fields["reason"] = json!(text),
+                (None, None) => {}
+            }
+            append(approval.id, &approval.created_at, kind, false, fields);
+        }
+    }
+    for question in &run.questions {
+        if !(run.status.is_active()
+            || run.status == RunStatus::Completed && question.message_response)
+        {
+            continue;
+        }
+        let mut questions = question.questions.clone();
+        for input in &mut questions {
+            if let Some(options) = input.get_mut("options").and_then(Value::as_array_mut) {
+                for option in options {
+                    // The Web V2 schema requires a non-empty option description.
+                    if option["label"].is_string()
+                        && option["description"]
+                            .as_str()
+                            .is_none_or(|s| s.trim().is_empty())
+                    {
+                        option["description"] = option["label"].clone();
+                    }
+                }
+            }
+        }
+        let mut fields = json!({"type":"user_input_request","questions":questions});
+        if question.message_response {
+            fields["responseMode"] = json!("message");
+        }
+        append(
+            question.id,
+            &question.created_at,
+            "user_input",
+            question.message_response,
+            fields,
+        );
+    }
+}
+
 pub(super) fn thread_projection(
     thread: &Thread,
     workspace: Option<&Workspace>,
@@ -284,6 +378,7 @@ pub(super) fn thread_projection(
 ) -> Value {
     let mut runs = Vec::new();
     let mut turns = Vec::new();
+    let mut requests = Vec::new();
     let mut visible = Vec::new();
     let mut messages = Vec::new();
     let mut subagents = Vec::new();
@@ -483,6 +578,9 @@ pub(super) fn thread_projection(
                 }));
             }
         }
+        if queue_position.is_none() && (!run.approvals.is_empty() || !run.questions.is_empty()) {
+            pending_requests(thread, run, &mut requests, &mut turns, &mut visible);
+        }
         for request in &run.secret_requests {
             let ordinal = turns.len();
             let label = request.label.trim();
@@ -585,7 +683,7 @@ pub(super) fn thread_projection(
         "thread": thread_header(thread, catalogs),
         "iceSubagents":thread.subagents, "runs": runs, "messages": messages, "turnItems": turns, "visibleTurnItems": visible,
         "attempts": [], "nodes": [], "subagents": subagents, "providerSessions": [],
-        "providerThreads": [], "providerTurns": [], "runtimeRequests": [], "plans": [],
+        "providerThreads": [], "providerTurns": [], "runtimeRequests": requests, "plans": [],
         "checkpointScopes": [], "checkpoints": [], "contextHandoffs": [], "contextTransfers": [],
         "updatedAt": thread.updated_at,
     })
@@ -705,22 +803,44 @@ mod tests {
             id: approval,
             prompt: ApprovalPrompt {
                 kind: ApprovalKind::Command,
-                detail: None,
+                detail: Some("git status".into()),
                 directory: None,
-                reason: None,
+                reason: Some("Check changes".into()),
                 can_approve: true,
             },
         });
         run.questions.push(PendingQuestion {
             created_at: run.requested_at.clone(),
             id: question,
-            questions: vec![json!({"question":"Private text"})],
+            questions: vec![
+                json!({"id":"q","header":"Question","question":"Private text",
+                "options":[{"label":"Yes","description":""}]}),
+            ],
             message_response: false,
         });
         thread.runs.push(run);
         let request = &thread_shell(thread, &Default::default())["pendingRuntimeRequest"];
         assert_eq!(request["kind"], "command");
         assert_eq!(request["id"], json!(approval));
+        let projection = thread_projection(thread, None, &Default::default());
+        let pending = &projection["runtimeRequests"][0];
+        assert_eq!(pending["id"], request["id"]);
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["responseCapability"]["type"], "live");
+        let item = &projection["turnItems"][1];
+        assert_eq!(item["type"], "approval_request");
+        assert_eq!(item["requestId"], pending["id"]);
+        assert_eq!(item["prompt"], "git status");
+        assert_eq!(item["reason"], "Check changes");
+        assert_eq!(item["options"][0]["decision"], "accept");
+        assert_eq!(item["options"][1]["decision"], "decline");
+        assert_eq!(projection["visibleTurnItems"][1]["item"], *item);
+        thread.runs[0].approvals[0].prompt.can_approve = false;
+        let restricted = thread_projection(thread, None, &Default::default());
+        assert_eq!(
+            restricted["turnItems"][1]["options"],
+            json!([{"decision":"decline","label":"Decline"}])
+        );
         thread.runs[0].approvals.clear();
         let request = &thread_shell(thread, &Default::default())["pendingRuntimeRequest"];
         assert_eq!(request["kind"], "user_input");
@@ -733,13 +853,38 @@ mod tests {
         );
         let projection = thread_projection(thread, None, &Default::default());
         assert_eq!(
+            projection["runtimeRequests"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(projection["runtimeRequests"][0]["id"], json!(question));
+        assert_eq!(projection["turnItems"][1]["type"], "user_input_request");
+        assert_eq!(
+            projection["turnItems"][1]["questions"][0]["options"][0]["description"],
+            "Yes"
+        );
+        assert_eq!(
             projection["runs"][0]["icePendingQuestions"][0]["questions"][0]["question"],
             "Private text"
         );
+        thread.runs[0].status = RunStatus::Completed;
+        thread.runs[0].questions[0].message_response = true;
+        let request = &thread_shell(thread, &Default::default())["pendingRuntimeRequest"];
+        assert_eq!(request["kind"], "user_input");
+        assert_eq!(request["blocking"], false);
+        let completed = thread_projection(thread, None, &Default::default());
+        assert_eq!(
+            completed["runtimeRequests"][0]["responseCapability"]["type"],
+            "message"
+        );
+        assert_eq!(completed["turnItems"][1]["responseMode"], "message");
         thread.runs[0].status = RunStatus::Failed;
         thread.runs[0].usage_limit_reached = true;
         let header = thread_shell(thread, &Default::default());
         assert!(header["pendingRuntimeRequest"].is_null());
+        assert_eq!(
+            thread_projection(thread, None, &Default::default())["runtimeRequests"],
+            json!([])
+        );
         assert_eq!(header["lastErrorClass"], "usage_limit");
         Ok(())
     }

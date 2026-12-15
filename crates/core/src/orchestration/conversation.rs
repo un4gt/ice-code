@@ -201,11 +201,7 @@ impl super::Run {
             return None;
         }
         if let Some(request) = self.approvals.first() {
-            let kind = match request.prompt.kind {
-                super::ApprovalKind::Command => "command",
-                super::ApprovalKind::FileChange => "file-change",
-                super::ApprovalKind::McpElicitation => "mcp-elicitation",
-            };
+            let kind = request.prompt.kind.request_kind();
             return Some(json!({"id":request.id,"kind":kind,"createdAt":request.created_at}));
         }
         if let Some(request) = self.questions.first() {
