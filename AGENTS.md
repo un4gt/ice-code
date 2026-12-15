@@ -10,6 +10,7 @@
 
 ## Rust 工程规则
 
+- 选择或替换依赖时，必须尽可能使用无原生依赖的纯 Rust 库。检查默认特性和传递依赖，能满足项目需求时优先启用纯 Rust 后端，避免引入额外的 C/C++ 编译和链接步骤。
 - 新建文件模块优先使用 `<module>.rs`，子模块放入同名 `<module>/` 目录。这是 Rust Reference 推荐的命名方式。[模块文件命名](https://doc.rust-lang.org/reference/items/modules.html#module-source-filenames)
 - Cargo 支持用 `path` 声明本地依赖，成员可用 `workspace = true` 继承根清单中的 `[workspace.dependencies]`。沿用本仓库现有的 crate 边界，由使用方显式声明直接依赖。模块内部项保持私有，按实际调用范围选择 `pub(super)`、`pub(crate)` 或 `pub`。[Cargo workspace](https://doc.rust-lang.org/cargo/reference/workspaces.html#the-dependencies-table) · [Cargo 路径依赖](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#specifying-path-dependencies) · [Rust 可见性](https://doc.rust-lang.org/reference/visibility-and-privacy.html)
 - Rust 的 trait 对象通过虚表在运行时分派方法。trait 只包含调用方需要的操作。已有具体类型或泛型能满足调用时沿用它们，需要在运行时选择实现时可使用 `dyn Trait`。[Rust trait 对象](https://doc.rust-lang.org/reference/types/trait-object.html)

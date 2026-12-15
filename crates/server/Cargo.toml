@@ -17,7 +17,7 @@ ice-provider-codex = { path = "../providers/codex" }
 ice-provider-opencode = { path = "../providers/opencode" }
 ice-provider-pi = { path = "../providers/pi" }
 actix-files = "0.7.5"
-actix-web = { workspace = true, features = ["compress-gzip", "compress-zstd", "cookies", "http2", "unicode", "ws"] }
+actix-web = { workspace = true, features = ["compress-brotli", "compress-gzip", "cookies", "http2", "unicode", "ws"] }
 actix-ws = "0.4.1"
 base64 = "0.22"
 clap = { workspace = true, features = ["derive", "env"] }
@@ -38,6 +38,7 @@ ring = "0.17"
 rmcp = { version = "3.10", features = ["server"] }
 rmcp-actix-web = "0.13.6"
 rusqlite = { version = "0.38", default-features = false, features = ["bundled"] }
+ruzstd = "0.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ice = { path = "../core" }
@@ -46,7 +47,6 @@ time = { version = "0.3", features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 url.workspace = true
 uuid = { version = "1", features = ["v4", "v5"] }
-zstd = "0.14"
 
 [dev-dependencies]
 actix-web = { workspace = true, features = ["macros"] }

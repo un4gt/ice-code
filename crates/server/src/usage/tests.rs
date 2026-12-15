@@ -7,6 +7,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde_json::{Value, json};
 
 use super::{
@@ -275,15 +276,52 @@ fn transcript_index_resumes_after_restart_and_replaces_rewritten_records() -> io
     let contents = fs::read(&path)?;
     fs::write(
         path.with_extension("jsonl.zst"),
-        zstd::stream::encode_all(contents.as_slice(), 1)?,
+        compress_to_vec(contents.as_slice(), CompressionLevel::Fastest),
     )?;
     fs::remove_file(&path)?;
     index.refresh(source.clone(), now.timestamp_millis() + 6)?;
+    assert!(snapshot(&index).warnings.is_empty());
     assert_eq!(snapshot(&index).records[&Provider::Pi].len(), 1);
     drop(index);
     let mut reopened = Cache::open(directory.path())?;
     reopened.select_sources(source, now.timestamp_millis() + 7);
     assert_eq!(snapshot(&reopened).records[&Provider::Pi].len(), 1);
+    Ok(())
+}
+
+#[test]
+fn archive_joins_split_records_and_rejects_a_corrupt_final_frame() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("session.jsonl.zst");
+    let now = Utc::now();
+    let line = format!("{}\n", pi_message("archived", now, 19));
+    let (start, end) = line.as_bytes().split_at(line.len() / 2);
+    let mut archive = compress_to_vec(start, CompressionLevel::Fastest);
+    // Zstandard skippable frame containing three bytes of metadata.
+    archive.extend_from_slice(b"\x50\x2a\x4d\x18\x03\x00\x00\x00abc");
+    archive.extend(compress_to_vec(end, CompressionLevel::Fastest));
+    fs::write(&path, &archive)?;
+
+    let source = sources(directory.path().to_owned(), Provider::Pi, Format::Jsonl);
+    let mut index = Cache::open(directory.path())?;
+    index.refresh(source.clone(), now.timestamp_millis())?;
+    let valid = snapshot(&index);
+    assert!(valid.warnings.is_empty());
+    assert_eq!(valid.records[&Provider::Pi].len(), 1);
+    assert_eq!(valid.records[&Provider::Pi][0].tokens[0], 19);
+
+    // A bad checksum must not replace the last good index with partial data.
+    archive.extend(compress_to_vec(line.as_bytes(), CompressionLevel::Fastest));
+    let checksum = archive
+        .last_mut()
+        .ok_or_else(|| io::Error::other("empty archive"))?;
+    *checksum ^= 1;
+    fs::write(&path, archive)?;
+    index.refresh(source, now.timestamp_millis() + 1)?;
+    let partial = snapshot(&index);
+    assert!(partial.sources[0].partial);
+    assert_eq!(partial.sources[0].skipped_files, 1);
+    assert_eq!(partial.records[&Provider::Pi][0].tokens[0], 19);
     Ok(())
 }
 

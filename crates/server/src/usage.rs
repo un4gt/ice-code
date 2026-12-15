@@ -12,6 +12,7 @@ use std::{
 use ice::{config::ConfigFile, environment::EnvironmentIdentity};
 use serde::{Deserialize, Serialize};
 
+mod archive;
 mod cache;
 mod opencode;
 mod pricing;

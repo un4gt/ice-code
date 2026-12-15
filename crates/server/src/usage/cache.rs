@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     fs::{self, File, Metadata},
-    io::{self, BufReader, Read},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Provider, RETENTION_MS, Record, Snapshot, SourceSnapshot,
+    Provider, RETENTION_MS, Record, Snapshot, SourceSnapshot, archive,
     opencode::{self, Database},
     sources::{Format, Source},
     transcript::Transcript,
@@ -114,8 +114,7 @@ impl CachedFile {
         let usage = match source.format {
             Format::Jsonl if path.extension().is_some_and(|extension| extension == "zst") => {
                 let mut transcript = Box::<Transcript>::default();
-                let reader = zstd::stream::read::Decoder::new(File::open(path)?)?;
-                transcript.scan(BufReader::new(reader), source.provider, cutoff)?;
+                transcript.scan(archive::open(path)?, source.provider, cutoff)?;
                 Usage::Transcript(transcript)
             }
             Format::Jsonl => {
