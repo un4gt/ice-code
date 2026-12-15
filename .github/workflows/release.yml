@@ -71,23 +71,24 @@ jobs:
           ref: main
           path: web-source
           persist-credentials: false
-      # pnpm's preinstall script needs node on PATH in the Ubuntu container.
       - uses: actions/setup-node@v4
         with:
           node-version-file: web-source/package.json
-      - uses: pnpm/action-setup@v4
+      - uses: oven-sh/setup-bun@v2
         with:
-          package_json_file: web-source/package.json
-          cache: true
-          cache_dependency_path: web-source/pnpm-lock.yaml
+          bun-version-file: web-source/package.json
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web-source/bun.lock') }}
       - name: Sync brand icons and build web bundle
         run: |
           set -euo pipefail
           node scripts/sync-web-icons.mjs web-source/apps/web/public
           (
             cd web-source
-            VP_GIT_HOOKS=0 pnpm install --frozen-lockfile
-            pnpm run build
+            VP_GIT_HOOKS=0 bun install --frozen-lockfile
+            bun run build
           )
           test -s web-source/apps/web/dist/index.html
           mkdir -p upload/_internal
