@@ -451,6 +451,114 @@ async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()>
 }
 
 #[actix_web::test]
+async fn web_vcs_streams_branch_and_worktree_changes_only_for_known_projects() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("repo");
+    let repo = git2::Repository::init(&project).map_err(io::Error::other)?;
+    repo.set_head("refs/heads/main").map_err(io::Error::other)?;
+    let service = Orchestration::open(root)?;
+    let state = launch::state_for(
+        ([127, 0, 0, 1], 3822).into(),
+        service.clone(),
+        auth::BrowserAuth::open(root, 3822, None)?,
+        root,
+        root.into(),
+        false,
+    )?;
+    service.edit(|ws| ws.add_project("p".into(), project.clone(), "Project".into(), None))?;
+    let client = test_client("web");
+    let mut subscriptions = HashMap::new();
+    let mut threads = HashMap::new();
+    let request = |tag: &str, id| ClientMessage::Request {
+        id: RequestId::Number(id),
+        tag: tag.into(),
+        payload: json!({"cwd":project}),
+        is_notification: false,
+    };
+    let mut restricted = client.clone();
+    restricted.scopes.retain(|scope| scope != "filesystem:read");
+    let denied = reply(
+        request("subscribeVcsStatus", 1),
+        &restricted,
+        &state,
+        &mut subscriptions,
+        &mut threads,
+    )
+    .await;
+    assert_eq!(
+        denied.as_ref().map(|r| &r["exit"]["_tag"]),
+        Some(&json!("Failure"))
+    );
+    assert!(subscriptions.is_empty());
+    assert!(
+        vcs::query(&state, "vcs.refreshStatus", json!({"cwd":root}))
+            .await
+            .is_err()
+    );
+    let result = reply(
+        request("subscribeVcsStatus", 2),
+        &client,
+        &state,
+        &mut subscriptions,
+        &mut threads,
+    )
+    .await;
+    assert!(result.is_none());
+    let timeout = std::time::Duration::from_secs(8);
+    let snapshot = tokio::time::timeout(timeout, vcs::next(&mut subscriptions))
+        .await
+        .map_err(io::Error::other)?;
+    let local = &snapshot["values"][0]["local"];
+    assert_eq!(snapshot["values"][0]["_tag"], "snapshot");
+    assert_eq!(local["refName"], "main");
+    assert_eq!(local["hasWorkingTreeChanges"], false);
+    std::fs::write(project.join("note.txt"), "one\ntwo\n")?;
+    let changed = tokio::time::timeout(timeout, vcs::next(&mut subscriptions))
+        .await
+        .map_err(io::Error::other)?;
+    let local = &changed["values"][0]["local"];
+    assert_eq!(local["hasWorkingTreeChanges"], true);
+    assert_eq!(local["workingTree"]["insertions"], 2);
+    assert_eq!(local["workingTree"]["files"][0]["path"], "note.txt");
+    let refs = vcs::query(&state, "vcs.listRefs", json!({"cwd":project})).await?;
+    assert_eq!(refs["refs"][0]["name"], "main");
+    assert_eq!(refs["refs"][0]["current"], true);
+    let status = vcs::query(&state, "vcs.refreshStatus", json!({"cwd":project})).await?;
+    assert_eq!(status["workingTree"], local["workingTree"]);
+    assert_eq!(status["hasUpstream"], false);
+    let mut review = json!({"cwd": project, "metadataOnly": true, "sourceKind": "branch-range"});
+    let preview = vcs::query(&state, "review.getDiffPreview", review.clone()).await?;
+    let source = &preview["sources"][0];
+    assert_eq!(source["patchesDeferred"], true);
+    assert_eq!(source["diff"], "");
+    assert_eq!(source["files"][0]["path"], "note.txt");
+    assert_eq!(source["files"][0]["additions"], 2);
+    review["file"] =
+        json!({"sourceKind": "branch-range", "path": "note.txt", "previousPath": null});
+    let preview = vcs::query(&state, "review.getDiffPreview", review).await?;
+    let source = &preview["sources"][0];
+    assert_eq!(source["patchesDeferred"], false);
+    assert!(
+        source["diff"]
+            .as_str()
+            .is_some_and(|diff| diff.contains("+one"))
+    );
+    reply(
+        ClientMessage::Interrupt {
+            request_id: RequestId::Number(2),
+        },
+        &client,
+        &state,
+        &mut subscriptions,
+        &mut threads,
+    )
+    .await;
+    assert!(subscriptions.is_empty());
+    Ok(())
+}
+
+#[actix_web::test]
 async fn regressions_for_diff_assets_project_validation_and_forks() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

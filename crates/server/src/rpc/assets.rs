@@ -175,7 +175,7 @@ pub(super) async fn create_url(
                 .map_err(io::Error::other)??
         }
         AssetResource::DraftWorkspaceFile { cwd, path } => {
-            let root = known_cwd_root(state, &cwd)?;
+            let root = super::known_cwd_root(state, &cwd)?;
             actix_web::web::block(move || inspect_workspace_media(root, &path, true))
                 .await
                 .map_err(io::Error::other)??
@@ -431,28 +431,6 @@ fn thread_root(state: &ServerState, thread_id: &str) -> io::Result<PathBuf> {
                 .or_else(|| ws.projects.get(&thread.project_id).map(|p| p.root.clone()))
         })?
         .ok_or_else(|| missing("Thread"))
-}
-
-fn known_cwd_root(state: &ServerState, cwd: &str) -> io::Result<PathBuf> {
-    let requested = PathBuf::from(cwd.trim());
-    let canonical_cwd = requested.canonicalize().unwrap_or(requested);
-    state
-        .orchestration
-        .read(|ws| {
-            ws.projects
-                .values()
-                .map(|p| &p.root)
-                .chain(
-                    ws.threads
-                        .values()
-                        .filter_map(|t| t.metadata.worktree_path.as_ref()),
-                )
-                .find(|root| {
-                    root.canonicalize().unwrap_or_else(|_| (*root).clone()) == canonical_cwd
-                })
-                .cloned()
-        })?
-        .ok_or_else(|| missing("Workspace"))
 }
 
 fn inspect_favicon(root: PathBuf, relative_or_abs: String) -> io::Result<ResolvedAsset> {

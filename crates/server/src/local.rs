@@ -32,6 +32,8 @@ pub use crate::provider::registry::{
 };
 
 pub(crate) mod attachments;
+mod checkout_watch;
+pub use checkout_watch::checkout_changes;
 mod client;
 pub mod diff;
 pub mod files;

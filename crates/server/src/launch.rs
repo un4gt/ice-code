@@ -216,7 +216,7 @@ pub(crate) fn state_for(
         "platform": { "os": environment_os(), "arch": environment_arch(), "machine": "desktop" },
         "serverVersion": env!("CARGO_PKG_VERSION"),
         "orchestrationProtocolVersion": 2,
-        "capabilities": { "repositoryIdentity": false, "connectionProbe": true, "freshContext": true, "sideChats": true, "providerWorkspaceSnapshotsOnDemand": true }
+        "capabilities": { "repositoryIdentity": false, "connectionProbe": true, "freshContext": true, "sideChats": true, "providerWorkspaceSnapshotsOnDemand": true, "vcsBranchStatus": true }
     });
     let project_name = cwd
         .file_name()

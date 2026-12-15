@@ -37,6 +37,7 @@ percent-encoding = "2"
 regex = "1"
 roxmltree = "0.20"
 mime_guess = "2"
+notify = "8"
 portable-pty = "0.9"
 ring = "0.17"
 rmcp = { version = "3.10", features = ["server"] }

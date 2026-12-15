@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io, time::Duration};
+use std::{collections::HashMap, io, path::PathBuf, time::Duration};
 
 use actix_web::{
     Error, HttpRequest, HttpResponse, error::ErrorInternalServerError, http::header, web,
@@ -26,6 +26,7 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 mod usage;
+mod vcs;
 
 #[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -174,6 +175,33 @@ fn serve_thread_snapshot(
         }
         Err(error) => Err(ErrorInternalServerError(error)),
     }
+}
+
+fn known_cwd_root(state: &ServerState, cwd: &str) -> io::Result<PathBuf> {
+    let requested = PathBuf::from(cwd.trim());
+    let roots = state.orchestration.read(|ws| {
+        ws.projects
+            .values()
+            .map(|p| &p.root)
+            .chain(
+                ws.threads
+                    .values()
+                    .filter_map(|t| t.metadata.worktree_path.as_ref()),
+            )
+            .cloned()
+            .collect::<Vec<_>>()
+    })?;
+    if roots.contains(&requested) {
+        return Ok(requested);
+    }
+    // Resolve alternative spellings outside the orchestration lock.
+    let canonical_cwd = requested
+        .canonicalize()
+        .map_err(|_| commands::missing("Workspace"))?;
+    roots
+        .into_iter()
+        .find(|root| root.canonicalize().is_ok_and(|path| path == canonical_cwd))
+        .ok_or_else(|| commands::missing("Workspace"))
 }
 
 fn snapshot_access(
@@ -402,6 +430,10 @@ pub(super) async fn upgrade(
                     if !terminal::push_metadata(&mut session, &state, &subscriptions).await { return; }
                     continue;
                 }
+                update = vcs::next(&mut subscriptions) => {
+                    if !send(&mut session, &state, update).await { return; }
+                    continue;
+                }
                 message = messages.next() => match message {
                     Some(Ok(message)) => message,
                     _ => break,
@@ -456,6 +488,7 @@ enum Subscription {
     Thread(String),
     Terminal(terminal::Stream),
     TerminalMetadata,
+    Vcs(vcs::Updates),
 }
 
 fn config(state: &ServerState) -> Value {
@@ -531,8 +564,8 @@ fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Valu
             view["kind"] = json!("snapshot");
             Ok(view)
         }
-        Subscription::Terminal(_) | Subscription::TerminalMetadata => {
-            unreachable!("terminal subscriptions use terminal snapshots")
+        Subscription::Terminal(_) | Subscription::TerminalMetadata | Subscription::Vcs(_) => {
+            unreachable!("terminal and VCS streams manage their own snapshots")
         }
     }
 }
@@ -679,7 +712,14 @@ async fn reply(
                     "providers:manage"
                 }
                 "server.updateSettings" => "settings:write",
-                "filesystem.browse" | "workspace.referenceFiles" => "filesystem:read",
+                "filesystem.browse"
+                | "workspace.referenceFiles"
+                | "subscribeVcsStatus"
+                | "subscribeVcsBranch"
+                | "vcs.refreshStatus"
+                | "vcs.refreshBranch"
+                | "vcs.listRefs"
+                | "review.getDiffPreview" => "filesystem:read",
                 "subscribeAuthAccess" => "access:read",
                 "provider.uploadFeedback" => "orchestration:operate",
                 "orchestration.dispatchCommand"
@@ -714,6 +754,15 @@ async fn reply(
                 return Some(defect(id, format!("Permission required: {required}")));
             }
             let subscription = match tag.as_str() {
+                "subscribeVcsStatus" | "subscribeVcsBranch" => {
+                    match vcs::subscribe(state, payload, tag == "subscribeVcsBranch") {
+                        Ok(stream) => {
+                            subscriptions.insert(id, Subscription::Vcs(stream));
+                            return None;
+                        }
+                        Err(error) => return Some(defect(id, error)),
+                    }
+                }
                 "subscribeAuthAccess" => Some(Subscription::Access(client.id.clone())),
                 "subscribeServerConfig" => Some(Subscription::Config),
                 "orchestration.subscribeShell" => Some(Subscription::Shell {
@@ -750,6 +799,10 @@ async fn reply(
                 return Some(chunk(id, values));
             }
             let result = match tag.as_str() {
+                "vcs.refreshStatus"
+                | "vcs.refreshBranch"
+                | "vcs.listRefs"
+                | "review.getDiffPreview" => vcs::query(state, &tag, payload).await,
                 "server.probe" => Ok(json!({})),
                 "server.getUsageSummary" => usage::get_summary(state, payload).await,
                 "server.refreshUsageRates" => usage::refresh_rates(state).await,
