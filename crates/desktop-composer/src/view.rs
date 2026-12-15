@@ -275,6 +275,9 @@ impl Composer {
         if approval.is_none() && question.is_none() {
             return layers.into();
         }
+        // Each sibling needs its own event shell. Otherwise a press captured by an
+        // answer field stops Stack at the chips layer, before TextEditor can blur.
+        let layers = Element::from(layers).map(std::convert::identity);
         column![approval, question, layers]
             .spacing(10)
             .width(Fill)
@@ -360,7 +363,7 @@ fn editor<'a>(
             let mut style = textarea::style(theme, status, false);
             style.background = Color::TRANSPARENT.into();
             style.border = Border::default();
-            if is_composing() {
+            if matches!(status, text_editor::Status::Focused { .. }) && is_composing() {
                 style.placeholder = Color::TRANSPARENT;
             }
             style

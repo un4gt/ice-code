@@ -4706,6 +4706,121 @@ async fn approval_and_question_cards_float_above_composer_without_compressing_bu
 }
 
 #[tokio::test]
+async fn question_answer_ime_isolated_from_draft() -> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::PendingQuestion;
+    use iced::advanced::input_method::Event as Ime;
+
+    let directory = tempfile::tempdir()?;
+    let settings = Settings::load_for_test(directory.path());
+    let mut state = active_prompt_backend(directory.path())?;
+    let run = state
+        .workspace
+        .thread_mut("thread")?
+        .runs
+        .last_mut()
+        .ok_or("run")?;
+    run.questions.push(PendingQuestion {
+        id: uuid::Uuid::new_v4(),
+        created_at: String::new(),
+        message_response: true,
+        questions: vec![serde_json::json!({
+            "id": "choice", "question": "Choose or type",
+            "options": [{"label": "Option A"}], "allowCustomAnswer": true
+        })],
+    });
+    let mut wb = Workbench::default();
+    let mut ui = Interface::new(Size::new(1100.0, 560.0)).await?;
+    let _ = wb.sync(&state);
+    let frame = |ui: &mut Interface, event| {
+        ui.prepare(wb.view(&state, &settings, ui.viewport, false), event)
+    };
+    let labels = frame(&mut ui, None).0;
+    let bounds = labels.composer_editor.ok_or("editor")?;
+    let editor = bounds.center();
+    let option = labels.at("Option A").ok_or("option")?;
+    let submit = labels.at("Submit answers").ok_or("submit")?;
+    let answer = labels
+        .focusable
+        .iter()
+        .copied()
+        .find(|point| point.x > bounds.x && point.y > option.y + 5.0 && point.y < submit.y - 5.0)
+        .ok_or("custom answer field")?;
+    let click = |point| {
+        [
+            (
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                point,
+            ),
+            (
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                point,
+            ),
+        ]
+    };
+    for event in click(editor) {
+        frame(&mut ui, Some(event));
+    }
+    assert!(
+        frame(&mut ui, None)
+            .0
+            .focused
+            .contains(&Id::from("composer-editor"))
+    );
+    for event in click(answer) {
+        frame(&mut ui, Some(event));
+    }
+    let draft_pixels = |ui: &mut Interface| -> Result<_, Box<dyn std::error::Error>> {
+        let redraw = Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        frame(ui, Some((redraw, answer)));
+        let pixels = render_workbench_frame(ui, &wb, &state, &settings)?;
+        Ok(image::imageops::crop_imm(
+            &pixels,
+            bounds.x as u32,
+            bounds.y as u32,
+            bounds.width as u32,
+            bounds.height as u32,
+        )
+        .to_image())
+    };
+    let before = draft_pixels(&mut ui)?;
+    let (labels, messages) = frame(
+        &mut ui,
+        Some((Event::InputMethod(Ime::Preedit("ni".into(), None)), answer)),
+    );
+    assert!(
+        !labels.focused.contains(&Id::from("composer-editor")),
+        "draft still focused after clicking the answer"
+    );
+    assert!(messages.is_empty());
+    assert!(
+        before == draft_pixels(&mut ui)?,
+        "answer preedit changed the draft pixels"
+    );
+    let (_, messages) = frame(
+        &mut ui,
+        Some((Event::InputMethod(Ime::Commit("你".into())), answer)),
+    );
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::Composer(composer::Message::Question(_))]
+    ));
+    for event in click(editor) {
+        frame(&mut ui, Some(event));
+    }
+    let (_, messages) = frame(
+        &mut ui,
+        Some((Event::InputMethod(Ime::Commit("好".into())), editor)),
+    );
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::Composer(composer::Message::Edit(_))]
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
