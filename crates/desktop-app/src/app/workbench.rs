@@ -482,6 +482,9 @@ impl Workbench {
     }
 
     pub(super) fn sync(&mut self, state: &Backend) -> Task<Message> {
+        if state.remote.is_none() {
+            self.sidebar.sync_local_requests(&state.workspace);
+        }
         let previous_project = self.project.clone();
         let previous_thread = self.thread.clone();
         let task = self.sync_inner(state, false);

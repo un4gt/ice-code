@@ -4565,6 +4565,21 @@ async fn approval_and_question_cards_float_above_composer_without_compressing_bu
     let _ = wb.sync(&state);
     let mut ui = Interface::new(Size::new(1100.0, 560.0)).await?;
     let (approval_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let row_id = Id::from("thread-row/thread");
+    assert!(approval_labels.at("Active").is_some());
+    assert!(approval_labels.at("Working").is_none());
+    let row = approval_labels
+        .containers
+        .get(&row_id)
+        .ok_or("thread row")?;
+    assert!(
+        row.contains(
+            approval_labels
+                .at("Pending Approval")
+                .ok_or("approval status")?
+        )
+    );
+
     let shell = approval_labels
         .containers
         .get(&Id::from("composer-shell"))
@@ -4628,6 +4643,13 @@ async fn approval_and_question_cards_float_above_composer_without_compressing_bu
     });
     let _ = wb.sync(&state);
     let (question_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(question_labels.at("Active").is_some());
+    assert!(question_labels.at("Working").is_none());
+    let row = question_labels
+        .containers
+        .get(&row_id)
+        .ok_or("thread row")?;
+    assert!(row.contains(question_labels.at("Awaiting Input").ok_or("input status")?));
 
     let shell = question_labels
         .containers
@@ -4667,6 +4689,18 @@ async fn approval_and_question_cards_float_above_composer_without_compressing_bu
     assert!(
         question_card.y + question_card.height - submit.y >= 16.0,
         "Submit button row must retain vertical breathing room"
+    );
+
+    state.workspace.thread_mut("thread")?.runs[0]
+        .questions
+        .clear();
+    let _ = wb.sync(&state);
+    let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let row = labels.containers.get(&row_id).ok_or("thread row")?;
+    assert!(
+        labels.text.iter().any(|(label, bounds)| {
+            label.starts_with("Working ") && row.contains(bounds.center())
+        })
     );
     Ok(())
 }

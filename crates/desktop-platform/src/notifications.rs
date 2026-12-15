@@ -95,6 +95,13 @@ struct Signal {
     kind: Kind,
     id: String,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    Approval,
+    Input,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Observation {
     title: String,
@@ -127,6 +134,19 @@ fn snoozed(until: Option<&str>, completed: Option<&str>) -> bool {
     })
 }
 impl Observation {
+    /// A remote shell can report a request without exposing the thread's messages.
+    pub fn pending_request<'a>(&'a self, thread: &'a str) -> Option<(&'a str, RequestKind)> {
+        if self.archived {
+            return None;
+        }
+        let kind = match self.signal.as_ref()?.kind {
+            Kind::Approval => RequestKind::Approval,
+            Kind::Input => RequestKind::Input,
+            _ => return None,
+        };
+        Some((self.parent.as_deref().unwrap_or(thread), kind))
+    }
+
     fn local(t: &Thread) -> Self {
         let latest = t.local_runs().last();
         let parent = t
@@ -441,11 +461,19 @@ mod tests {
         header["status"] = json!("running");
         update(&mut watcher, &header, None);
         let mut child = json!({"lineage":{"relationshipToParent":"subagent","parentThreadId":"t"},"pendingRuntimeRequest":{"kind":"command","id":"a"}});
+        assert_eq!(
+            Observation::shell(&child).pending_request("child"),
+            Some(("t", RequestKind::Approval))
+        );
         update(&mut watcher, &header, Some(child.clone()));
         let first = watcher.active[&key].0;
         update(&mut watcher, &header, Some(child.clone()));
         assert_eq!(watcher.active[&key].0, first);
         child["pendingRuntimeRequest"] = json!({"kind":"user_input","id":"b"});
+        assert_eq!(
+            Observation::shell(&child).pending_request("child"),
+            Some(("t", RequestKind::Input))
+        );
         update(&mut watcher, &header, Some(child));
         assert_ne!(watcher.active[&key].0, first);
         assert_eq!(watcher.active.len(), 1);

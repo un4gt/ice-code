@@ -1,5 +1,6 @@
 use ice::orchestration::{Project, RunStatus, ThreadMutation, ThreadSection};
 use ice::provider::ProviderDriver;
+use ice_desktop_platform::notifications::RequestKind;
 use ice_ui::Element;
 use ice_ui::tooltip::tooltip;
 use iced::{
@@ -736,19 +737,10 @@ pub(super) fn view<'a>(
     let working = super::list::working_started(context.workspace, thread, now);
     let regenerating = context.regenerating.contains(&thread.id);
     let selected = context.thread == Some(thread.id.as_str());
-    let is_busy = working.is_some() || regenerating;
-    let section = thread.section(now, context.auto_settle);
+    let is_busy = working.is_some() || regenerating || entry.request.is_some();
+    let section = entry.section;
     let settled = section == ThreadSection::Settled || thread.metadata.settled_at.is_some();
     let archived = section == ThreadSection::Archived;
-
-    let hint = match working {
-        _ if regenerating => wt.regenerating_title.into(),
-        Some(started) => {
-            let duration = locale.relative_elapsed((now - started).whole_seconds(), true);
-            locale.working_elapsed(&duration)
-        }
-        None => locale.relative_elapsed((now - thread.activity_at(now)).whole_seconds(), false),
-    };
 
     // Line 1: deterministic colored project badge + project directory + trailing timestamp/actions
     let directory = project
@@ -770,17 +762,53 @@ pub(super) fn view<'a>(
     let idle_trailing: Element<'a, Message> = match shortcut {
         Some(label) => shortcut_badge(label),
         None => {
-            let dot: Option<Element<'static, Message>> = if is_busy {
-                Some(motion::breathing_dot(cs.accent, 5.0).halo(true).into())
-            } else if thread.metadata.unread {
-                Some(status_dot(cs.accent))
-            } else {
-                None
+            let (hint, color, dot) = match entry.request {
+                Some(RequestKind::Approval) => {
+                    let color = if cs.dark {
+                        cs.warning
+                    } else {
+                        iced::color!(0x92400e).scale_alpha(cs.opacity)
+                    };
+                    (
+                        wt.pending_approval.to_owned(),
+                        color,
+                        Some(status_dot(cs.warning)),
+                    )
+                }
+                Some(RequestKind::Input) => {
+                    let indigo = if cs.dark {
+                        iced::color!(0xa5b4fc)
+                    } else {
+                        iced::color!(0x4338ca)
+                    };
+                    let color = indigo.scale_alpha(cs.opacity);
+                    (wt.awaiting_input.to_owned(), color, Some(status_dot(color)))
+                }
+                None if is_busy => {
+                    let hint = match working {
+                        Some(started) if !regenerating => {
+                            let duration =
+                                locale.relative_elapsed((now - started).whole_seconds(), true);
+                            locale.working_elapsed(&duration)
+                        }
+                        _ => wt.regenerating_title.to_owned(),
+                    };
+                    (
+                        hint,
+                        cs.accent,
+                        Some(motion::breathing_dot(cs.accent, 5.0).halo(true).into()),
+                    )
+                }
+                None => (
+                    locale.relative_elapsed((now - thread.activity_at(now)).whole_seconds(), false),
+                    cs.muted,
+                    thread.metadata.unread.then(|| status_dot(cs.accent)),
+                ),
             };
             let stamp = style::ui_text(hint)
                 .size(style::text_xs())
                 .wrapping(text::Wrapping::None)
-                .color(if is_busy { cs.accent } else { cs.muted });
+                .color(color);
             row![dot, stamp].align_y(Center).spacing(4).into()
         }
     };

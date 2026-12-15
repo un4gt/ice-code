@@ -1,4 +1,5 @@
 use ice_desktop_client::preferences::ProjectOrder;
+use ice_desktop_platform::notifications::RequestKind;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -83,6 +84,8 @@ enum Row<'a, 'v> {
 pub(super) struct Entry<'a> {
     pub(super) thread: &'a Thread,
     pub(super) project: &'a Project,
+    pub(super) request: Option<RequestKind>,
+    pub(super) section: ThreadSection,
     activity: OffsetDateTime,
     pub(super) hit: Option<super::super::search::Hit>,
 }
@@ -162,12 +165,16 @@ impl Sidebar {
                     && (hit.is_some() || matches(&thread.title) || project_matches(project))
             };
             if found {
-                let working = working_started(view.workspace, thread, now);
-                let section = thread.section(now, view.auto_settle);
-                let section = match section {
+                let request = self.requests.get(&thread.id).copied();
+                // Waiting for a person returns the thread to Active, including when
+                // Working is collapsed. Preserve explicit pin, settle and snooze choices.
+                let section = thread.section(now, view.auto_settle && request.is_none());
+                let group = match section {
                     ThreadSection::Pinned => Section::Pinned,
                     ThreadSection::Active | ThreadSection::Settled
-                        if view.working_section && working.is_some() =>
+                        if view.working_section
+                            && request.is_none()
+                            && working_started(view.workspace, thread, now).is_some() =>
                     {
                         Section::Working
                     }
@@ -176,9 +183,11 @@ impl Sidebar {
                     ThreadSection::Snoozed => Section::Snoozed,
                     ThreadSection::Archived => Section::Archived,
                 };
-                entries.entry(section).or_default().push(Entry {
+                entries.entry(group).or_default().push(Entry {
+                    section,
                     thread,
                     project,
+                    request,
                     activity: thread.activity_at(now),
                     hit,
                 });

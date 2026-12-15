@@ -59,6 +59,13 @@ impl Workspace {
         {
             self.workbench = Workbench::default();
         }
+        self.workbench.sidebar.sync_requests(
+            snapshot
+                .notification_threads
+                .iter()
+                .flatten()
+                .filter_map(|(id, row)| row.pending_request(id)),
+        );
         let task = self.workbench.sync(&self.backend).map(Event::Workbench);
         Task::batch([task, self.subscribe()])
     }

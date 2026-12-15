@@ -43,6 +43,8 @@ pub struct Text {
     pub projects_title: &'static str,
     pub regenerating: &'static str,
     pub regenerating_title: &'static str,
+    pub pending_approval: &'static str,
+    pub awaiting_input: &'static str,
 
     // Sidebar sections & empty states
     pub section_drafts: &'static str,
@@ -145,6 +147,8 @@ const EN: Text = Text {
     projects_title: "Projects",
     regenerating: "Regenerating…",
     regenerating_title: "Regenerating title…",
+    pending_approval: "Pending Approval",
+    awaiting_input: "Awaiting Input",
 
     section_drafts: "Drafts",
     section_pinned: "Pinned",
@@ -245,6 +249,8 @@ const ZH_CN: Text = Text {
     projects_title: "项目",
     regenerating: "正在重新生成…",
     regenerating_title: "正在重新生成标题…",
+    pending_approval: "等待审批",
+    awaiting_input: "等待输入",
 
     section_drafts: "草稿",
     section_pinned: "已置顶",

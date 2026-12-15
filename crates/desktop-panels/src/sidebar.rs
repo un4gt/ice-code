@@ -30,6 +30,8 @@ use crate::{
     titlebar, updates,
 };
 use ice_desktop_client::DraftRow;
+use ice_desktop_client::requests::{pending_approval, pending_input};
+use ice_desktop_platform::notifications::RequestKind;
 
 mod dialog;
 mod list;
@@ -131,6 +133,7 @@ pub struct View<'a> {
 pub struct Sidebar {
     pub search: String,
     pub remote_hits: BTreeMap<String, super::search::Hit>,
+    requests: BTreeMap<String, RequestKind>,
     search_open: bool,
     jump_hint_at: Option<OffsetDateTime>,
     collapsed: bool,
@@ -156,6 +159,7 @@ impl Default for Sidebar {
         Self {
             search: String::new(),
             remote_hits: BTreeMap::new(),
+            requests: BTreeMap::new(),
             search_open: false,
             jump_hint_at: None,
             collapsed: false,
@@ -207,6 +211,32 @@ pub fn listed_ancestor<'a>(workspace: &'a Workspace, thread_id: &'a str) -> &'a 
 }
 
 impl Sidebar {
+    pub fn sync_local_requests(&mut self, workspace: &Workspace) {
+        self.sync_requests(workspace.threads.values().filter_map(|thread| {
+            if thread.metadata.archived_at.is_some() {
+                return None;
+            }
+            let kind = if pending_approval(thread).is_some() {
+                RequestKind::Approval
+            } else {
+                pending_input(thread)?;
+                RequestKind::Input
+            };
+            Some((listed_ancestor(workspace, &thread.id), kind))
+        }));
+    }
+
+    pub fn sync_requests<'a>(&mut self, requests: impl Iterator<Item = (&'a str, RequestKind)>) {
+        self.requests.clear();
+        for (thread, kind) in requests {
+            // A hidden child and its parent may both need a response.
+            let current = self.requests.entry(thread.to_owned()).or_insert(kind);
+            if kind == RequestKind::Approval {
+                *current = kind;
+            }
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
         self.collapse_spring.is_active()
             || self.search_spring.is_active()
