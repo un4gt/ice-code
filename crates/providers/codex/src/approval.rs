@@ -24,7 +24,6 @@ pub(super) struct Approvals {
 
 struct Decisions {
     can_approve: bool,
-    reject: &'static str,
     mcp_acceptance: Option<Value>,
 }
 
@@ -45,18 +44,10 @@ impl Approvals {
     pub(super) fn request(&mut self, request: ServerRequest) -> io::Result<ProviderEvent> {
         let kind = kind(&request.method).expect("connection filters approval methods");
         let params: ApprovalParams = serde_json::from_value(request.params)?;
-        let supports = |decision: &str| {
-            params
-                .available_decisions
-                .as_ref()
-                .is_none_or(|choices| choices.iter().any(|choice| choice == decision))
-        };
-        let can_approve = supports("accept");
-        let reject = if supports("decline") {
-            "decline"
-        } else {
-            "cancel"
-        };
+        let can_approve = params
+            .available_decisions
+            .as_ref()
+            .is_none_or(|choices| choices.iter().any(|choice| choice == "accept"));
         let detail = match kind {
             ApprovalKind::Command => params.command,
             ApprovalKind::FileChange => self.file_changes.remove(&params.item_id),
@@ -66,7 +57,6 @@ impl Approvals {
             request.id.clone(),
             Decisions {
                 can_approve,
-                reject,
                 mcp_acceptance: None,
             },
         );
@@ -96,7 +86,6 @@ impl Approvals {
             request.id.clone(),
             Decisions {
                 can_approve: true,
-                reject: "decline",
                 mcp_acceptance: Some(acceptance),
             },
         );
@@ -157,7 +146,9 @@ impl Approvals {
         })?;
         let decision = match approved {
             true if pending.can_approve => "accept",
-            false => pending.reject,
+            // Codex may omit "decline" from availableDecisions. "cancel" aborts
+            // the entire turn, which is reserved for an explicit stop request.
+            false => "decline",
             true => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -251,4 +242,30 @@ pub(super) fn mcp_acceptance(params: &Value) -> Option<Value> {
         return None;
     }
     Some(json!({ "action": "accept", "content": content }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decline_rejects_only_the_command_even_when_codex_lists_cancel() -> io::Result<()> {
+        let mut approvals = Approvals::default();
+        let id = RequestId::Number(32);
+        approvals.request(ServerRequest {
+            id: id.clone(),
+            method: "item/commandExecution/requestApproval".into(),
+            params: json!({
+                "threadId": "thread",
+                "turnId": "turn",
+                "itemId": "command",
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        })?;
+        assert_eq!(
+            approvals.decision(&id, false)?,
+            json!({"decision": "decline"})
+        );
+        Ok(())
+    }
 }
