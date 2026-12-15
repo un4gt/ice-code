@@ -122,7 +122,8 @@ pub(super) async fn visualization_document(
     let Some((root, source)) = reply else {
         return Ok(HttpResponse::NotFound().finish());
     };
-    let root = if visualization::published_name(&query.path) {
+    let published = visualization::published_name(&query.path);
+    let root = if published {
         visualization::published_directory(state.orchestration.userdata(), &thread_id)
     } else {
         root
@@ -144,7 +145,7 @@ pub(super) async fn visualization_document(
     Ok(HttpResponse::Ok()
         .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(visualization::frame_document(&document)))
+        .json(visualization::frame_document(&document, published)))
 }
 
 fn serve_thread_snapshot(

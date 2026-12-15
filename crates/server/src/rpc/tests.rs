@@ -17,6 +17,95 @@ fn test_client(id: &str) -> auth::Client {
 }
 
 #[actix_web::test]
+async fn published_html_requires_session_and_reply_reference() -> io::Result<()> {
+    use crate::local::visualization;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let token = Uuid::new_v4();
+    let service = Orchestration::open(root)?;
+    let state = web::Data::new(launch::state_for(
+        ([127, 0, 0, 1], 3823).into(),
+        service.clone(),
+        auth::BrowserAuth::open(root, 3823, Some(token))?,
+        root,
+        root.into(),
+        false,
+    )?);
+    let app = test::init_service(App::new().app_data(state).configure(launch::routes)).await;
+    let name = format!("ice-render-{}.html", Uuid::new_v4());
+    let other = format!("ice-render-{}.html", Uuid::new_v4());
+    let directory = visualization::published_directory(service.userdata(), "thread");
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(directory.join(&name), "<p>Published</p>")?;
+    std::fs::write(directory.join(&other), "<p>Unrelated</p>")?;
+    let marker = format!(
+        "{}{}{}",
+        visualization::PREFIX,
+        json!({"path":name}),
+        visualization::END
+    );
+    let (reply, _) = service.edit(|ws| {
+        ws.add_project("project".into(), root.into(), "Project".into(), None)?;
+        let model = ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        };
+        ws.open_thread(
+            "thread".into(),
+            "project".into(),
+            "Test".into(),
+            model.clone(),
+        )?;
+        let mut run = Run::new(
+            model,
+            Default::default(),
+            "m".into(),
+            "Publish".into(),
+            vec![],
+        );
+        run.start();
+        run.update_reply("render".into(), &marker, true);
+        run.finish(RunStatus::Completed, None);
+        let reply = run.replies[0].id;
+        ws.thread_mut("thread")?.runs.push(run);
+        Ok(reply)
+    })?;
+    let uri = |path: &str| {
+        format!("/api/orchestration/threads/thread/visualizations/{reply}?path={path}")
+    };
+    let request = test::TestRequest::get().uri(&uri(&name)).to_request();
+    assert_eq!(test::call_service(&app, request).await.status(), 401);
+    let exchange = test::TestRequest::post()
+        .uri("/api/auth/browser-session")
+        .set_json(json!({"credential":token}))
+        .to_request();
+    let login = test::call_service(&app, exchange).await;
+    let cookie = login
+        .response()
+        .cookies()
+        .next()
+        .ok_or_else(|| io::Error::other("missing session cookie"))?
+        .into_owned();
+    let request = |path: &str| {
+        test::TestRequest::get()
+            .uri(&uri(path))
+            .cookie(cookie.clone())
+            .to_request()
+    };
+    assert_eq!(
+        test::call_service(&app, request(&other)).await.status(),
+        404
+    );
+    let response = test::call_service(&app, request(&name)).await;
+    assert_eq!(response.status(), 200);
+    let html: String = test::read_body_json(response).await;
+    assert!(html.contains("<p>Published</p>"));
+    assert!(html.contains("Content-Security-Policy"));
+    Ok(())
+}
+
+#[actix_web::test]
 async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

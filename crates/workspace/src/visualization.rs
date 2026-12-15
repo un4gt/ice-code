@@ -1,5 +1,4 @@
 use pulldown_cmark::{Event, Parser, Tag};
-use serde::Deserialize;
 use std::{
     fs,
     io::{self, Read},
@@ -7,8 +6,7 @@ use std::{
     path::{Component, Path},
 };
 
-pub const PREFIX: &str = "\u{e200}visualize\u{e202}";
-pub const END: char = '\u{e201}';
+pub use ice::visualization::{END, PREFIX, Reference};
 
 pub fn published_directory(userdata: &Path, thread: &str) -> std::path::PathBuf {
     let scope = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, thread.as_bytes());
@@ -21,13 +19,8 @@ pub fn published_name(name: &str) -> bool {
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
-#[derive(Deserialize)]
-struct Reference {
-    path: String,
-}
-
 /// Only a standalone Markdown paragraph can mount a visualization.
-pub fn references(source: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
+pub fn documents(source: &str) -> impl Iterator<Item = (Range<usize>, Reference)> + '_ {
     Parser::new(source)
         .into_offset_iter()
         .filter_map(|(event, span)| {
@@ -38,25 +31,51 @@ pub fn references(source: &str) -> impl Iterator<Item = (Range<usize>, String)> 
                 .trim()
                 .strip_prefix(PREFIX)?
                 .strip_suffix(END)?;
-            let reference: Reference = serde_json::from_str(json).ok()?;
-            (!reference.path.is_empty()).then_some((span, reference.path))
+            let mut reference: Reference = serde_json::from_str(json).ok()?;
+            if reference.heights.len() > 24 {
+                reference.heights.clear();
+            }
+            reference.heights.sort_unstable();
+            (!reference.path.is_empty()).then_some((span, reference))
         })
+}
+
+pub fn references(source: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
+    documents(source).map(|(span, reference)| (span, reference.path))
 }
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline' https://persistent.oaistatic.com; style-src 'unsafe-inline' https://persistent.oaistatic.com; img-src data: blob:; font-src data: https://persistent.oaistatic.com; connect-src https://persistent.oaistatic.com; form-action 'none'; base-uri 'none'";
 
-pub fn frame_document(source: &str) -> String {
+const PUBLISHED_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; media-src data: blob: https:; connect-src https:; worker-src blob:; form-action 'none'; base-uri 'none'";
+
+pub fn frame_document(source: &str, published: bool) -> String {
+    let policy = if published {
+        PUBLISHED_POLICY
+    } else {
+        CONTENT_POLICY
+    };
+    let split = if source
+        .trim_start()
+        .get(..10)
+        .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype "))
+    {
+        source.find('>').map_or(0, |i| i + 1)
+    } else {
+        0
+    };
     format!(
-        "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{CONTENT_POLICY}\">{source}"
+        "{}<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">{}",
+        &source[..split],
+        &source[split..]
     )
 }
 
 /// The browser must never give a generated document the privileges of a local HTML file.
 pub fn browser_preview(source: &str) -> String {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let document = frame_document(source);
+    let document = frame_document(source, false);
     format!(
         r#"<!doctype html><meta charset="utf-8"><title>Visualization</title><style>html,body,iframe{{margin:0;width:100%;height:100%;border:0;display:block}}</style><iframe title="Visualization" sandbox="allow-scripts" referrerpolicy="no-referrer" src="data:text/html;charset=utf-8;base64,{}"></iframe>"#,
         STANDARD.encode(document)
@@ -128,6 +147,22 @@ pub fn read(root: &Path, path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_markers_and_neighboring_height_estimates() {
+        let old = format!(r#"{PREFIX}{{"path":"old.html"}}{END}"#);
+        assert_eq!(
+            documents(&old).next().expect("old").1.frame_height(640),
+            240
+        );
+        let current = format!(
+            r#"{PREFIX}{{"path":"new.html","height":380,"heights":[[728,350],[320,500],[520,310]]}}{END}"#
+        );
+        let (_, r) = documents(&current).next().expect("current");
+        assert_eq!(r.frame_height(415), 500);
+        assert_eq!(r.frame_height(520), 310);
+        assert_eq!(r.frame_height(990), 350);
+    }
 
     #[test]
     fn workspace_html_and_linked_cargo_output_stay_inside_their_own_roots() -> io::Result<()> {

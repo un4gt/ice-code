@@ -27,7 +27,18 @@
   --chart-4: light-dark(#8252a8, #cf9ceb);
   --chart-5: light-dark(#287c84, #88cdd0);
   --chart-6: var(--destructive);
-  --radius: 8px;
+  --accent-surface: color-mix(in srgb, var(--accent) 16%, var(--background));
+  --accent-surface-foreground: var(--foreground);
+  --destructive-surface: color-mix(in srgb, var(--destructive) 16%, var(--background));
+  --warning-surface: color-mix(in srgb, var(--warning) 16%, var(--background));
+  --destructive-foreground: var(--background);
+  --warning-foreground: var(--background);
+  --success-foreground: var(--background);
+  --info-foreground: var(--background);
+  --code-foreground: var(--foreground);
+  --input: var(--border);
+  --radius: 0.625rem;
+  background: var(--background);
   --font-sans: system-ui, sans-serif;
   --font-mono: ui-monospace, monospace;
   font-family: var(--font-sans);
@@ -35,3 +46,5 @@
   padding: 8px;
 }
 :where(body) { margin: 0; }
+:where(input, textarea, select, button) { font: inherit; color: inherit; }
+:where(img, video, svg, canvas) { max-width: 100%; }
