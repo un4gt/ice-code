@@ -54,6 +54,7 @@ mod inventory;
 mod mcp_tests;
 mod native_sessions;
 mod output;
+mod persistence;
 mod provider_settings;
 mod pull_requests;
 pub(super) mod review_guides;
@@ -91,12 +92,12 @@ struct ProbeJob {
 pub(super) const RUNTIME_MODE: &str = "auto-accept-edits";
 
 pub(super) struct Orchestration {
-    path: PathBuf,
+    userdata: PathBuf,
     pub(super) config: ice::config::ConfigFile,
     pub(super) configuration_error: Option<String>,
-    _lock: File,
     environment: Box<dyn EnvironmentSource>,
     store: Mutex<Store>,
+    _lock: File,
     changes: watch::Sender<u64>,
     pub(super) catalog: watch::Sender<ProviderCatalogs>,
     pub(super) terminals: terminal::Manager,
@@ -120,6 +121,7 @@ pub(super) struct Orchestration {
 
 struct Store {
     workspace: Workspace,
+    database: persistence::WorkspaceDb,
     project_mcp_env: HashMap<String, Arc<ice::provider::mcp_environment::McpEnvironment>>,
     active: HashMap<Uuid, ActiveRun>,
     idle_codex: HashMap<String, codex_sessions::Idle>,
@@ -229,12 +231,7 @@ impl Orchestration {
             ),
             TryLockError::Error(error) => error,
         })?;
-        let path = directory.join("workspace.json");
-        let mut workspace: Workspace = match File::open(&path) {
-            Ok(file) => serde_json::from_reader(io::BufReader::new(file))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Workspace::default(),
-            Err(error) => return Err(error),
-        };
+        let (database, mut workspace) = persistence::WorkspaceDb::open(directory)?;
         let mut configuration_error = environment_settings::load(&config, &mut workspace)
             .err()
             .map(|error| format!("Could not load environment settings: {error}"));
@@ -265,7 +262,7 @@ impl Orchestration {
         }
         let sequence = workspace.sequence;
         let result = Arc::new(Self {
-            path,
+            userdata: directory.to_owned(),
             config,
             configuration_error,
             _lock: lock,
@@ -273,6 +270,7 @@ impl Orchestration {
             store: Mutex::new(Store {
                 project_mcp_env: HashMap::new(),
                 workspace,
+                database,
                 active: HashMap::new(),
                 idle_codex: HashMap::new(),
                 idle_acp: HashMap::new(),
@@ -317,7 +315,7 @@ impl Orchestration {
     }
 
     pub(super) fn userdata(&self) -> &Path {
-        self.path.parent().expect("workspace data directory")
+        &self.userdata
     }
 
     pub(super) fn open_terminal(
@@ -690,7 +688,7 @@ impl Orchestration {
     }
 
     pub(super) fn attachment_root(&self) -> PathBuf {
-        self.path.with_file_name("attachments")
+        self.userdata.join("attachments")
     }
 
     pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
@@ -1218,7 +1216,7 @@ impl Orchestration {
                     });
                 }
                 draft.sequence = store.workspace.sequence + 1;
-                if let Err(error) = self.persist(&draft) {
+                if let Err(error) = store.database.save(&draft) {
                     draft
                         .thread_mut(&job.thread_id)
                         .expect("thread exists")
@@ -1545,7 +1543,7 @@ impl Orchestration {
 
     fn commit(&self, store: &mut Store, mut draft: Workspace) -> io::Result<u64> {
         draft.sequence = store.workspace.sequence + 1;
-        self.persist(&draft)?;
+        store.database.save(&draft)?;
         Ok(self.publish(store, draft))
     }
 
@@ -1581,19 +1579,6 @@ impl Orchestration {
         let sequence = store.workspace.sequence;
         self.changes.send_replace(sequence);
         sequence
-    }
-
-    fn persist(&self, workspace: &Workspace) -> io::Result<()> {
-        let mut file =
-            tempfile::NamedTempFile::new_in(self.path.parent().expect("workspace data directory"))?;
-        {
-            let mut writer = std::io::BufWriter::new(file.as_file_mut());
-            serde_json::to_writer(&mut writer, workspace)?;
-            std::io::Write::flush(&mut writer)?;
-        }
-        file.as_file().sync_all()?;
-        file.persist(&self.path).map_err(|error| error.error)?;
-        Ok(())
     }
 }
 

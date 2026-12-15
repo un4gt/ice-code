@@ -150,7 +150,7 @@ pub struct ApprovalPrompt {
     pub can_approve: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingApproval {
     pub id: Uuid,
     pub created_at: String,
@@ -166,7 +166,7 @@ pub struct PendingQuestion {
     pub message_response: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Project {
     pub id: String,
     pub root: PathBuf,
@@ -225,7 +225,7 @@ pub struct Thread {
     pub side_chat: Option<SideChat>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Run {
     pub id: Uuid,
     pub model: ModelSelection,
@@ -302,12 +302,12 @@ pub struct QueuedRun {
     pub fresh_context: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RunOutput {
     pub value: serde_json::Value,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SteeredMessage {
     pub id: String,
     pub text: String,
@@ -346,7 +346,7 @@ impl TokenUsage {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AssistantMessage {
     pub id: Uuid,
     pub native_item_id: String,

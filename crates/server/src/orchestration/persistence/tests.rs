@@ -1,0 +1,155 @@
+use std::{fs, io, sync::Arc};
+
+use ice::orchestration::{ModelSelection, Run, RunStatus, Workspace};
+
+use super::{WorkspaceDb, load};
+
+fn fixture() -> io::Result<Workspace> {
+    let mut workspace = Workspace::default();
+    workspace.add_project("p".into(), "repo".into(), "Project".into(), None)?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "test".into(),
+    };
+    workspace.open_thread("a".into(), "p".into(), "First".into(), model.clone())?;
+    let thread = workspace.thread_mut("a")?;
+    for text in ["one", "two"] {
+        let mut run = Run::new(
+            model.clone(),
+            Default::default(),
+            text.into(),
+            text.into(),
+            vec![],
+        );
+        run.finish(RunStatus::Completed, None);
+        thread.runs.push(run);
+    }
+    let mut fork = thread.clone();
+    fork.id = "b".to_owned();
+    fork.metadata.inherited_runs = fork.runs.len();
+    workspace.threads.insert(fork.id.clone(), Arc::new(fork));
+    workspace.sequence = 17;
+    workspace.settings_revision = 5;
+    Ok(workspace)
+}
+
+#[test]
+fn imports_once_and_round_trips_forks_truncation_and_deletion() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let legacy = home.path().join("workspace.json");
+    let original = serde_json::to_vec(&fixture()?)?;
+    fs::write(&legacy, &original)?;
+
+    let (db, workspace) = WorkspaceDb::open(home.path())?;
+    assert_eq!(serde_json::to_vec(&workspace)?, original);
+    drop(db);
+    let (mut db, mut workspace) = WorkspaceDb::open(home.path())?;
+    assert_eq!(serde_json::to_vec(&workspace)?, original);
+    workspace.thread_mut("a")?.runs.truncate(1);
+    workspace.thread_mut("b")?.runs.swap(0, 1);
+    workspace.sequence += 1;
+    db.save(&workspace)?;
+    drop(db);
+
+    let (mut db, restored) = WorkspaceDb::open(home.path())?;
+    assert_eq!(
+        serde_json::to_vec(&restored)?,
+        serde_json::to_vec(&workspace)?
+    );
+    workspace.threads.clear();
+    workspace.projects.clear();
+    workspace.sequence += 1;
+    db.save(&workspace)?;
+    drop(db);
+    let (_, restored) = WorkspaceDb::open(home.path())?;
+    assert_eq!(
+        serde_json::to_vec(&restored)?,
+        serde_json::to_vec(&workspace)?
+    );
+    assert_eq!(fs::read(legacy)?, original);
+    Ok(())
+}
+
+#[test]
+fn failed_import_can_retry_and_a_broken_database_never_falls_back_to_json() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let legacy = home.path().join("workspace.json");
+    fs::write(&legacy, b"{")?;
+    assert!(WorkspaceDb::open(home.path()).is_err());
+    assert_eq!(fs::read(&legacy)?, b"{");
+    fs::write(&legacy, serde_json::to_vec(&fixture()?)?)?;
+    let (db, workspace) = WorkspaceDb::open(home.path())?;
+    assert_eq!(workspace.sequence, 17);
+    db.connection
+        .execute("DELETE FROM state WHERE key = 'metadata'", [])
+        .map_err(io::Error::other)?;
+    drop(db);
+    assert!(WorkspaceDb::open(home.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn failed_commit_rolls_back_all_rows_and_keeps_the_previous_baseline() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (mut db, _) = WorkspaceDb::open(home.path())?;
+    let mut live = fixture()?;
+    db.save(&live)?;
+    let before = serde_json::to_vec(&live)?;
+
+    // Provider events mutate the live workspace before the next command clones it.
+    live.thread_mut("a")?.runs[1].update_reply("answer".into(), "streamed", false);
+    let mut draft = live.clone();
+    draft.thread_mut("a")?.title = "Updated".into();
+    draft.sequence += 1;
+    db.connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_run BEFORE UPDATE ON runs
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )
+        .map_err(io::Error::other)?;
+    assert!(db.save(&draft).is_err());
+    assert_eq!(serde_json::to_vec(&load(&db.connection)?)?, before);
+
+    db.connection
+        .execute_batch("DROP TRIGGER fail_run")
+        .map_err(io::Error::other)?;
+    db.save(&draft)?;
+    drop(db);
+    let (_, restored) = WorkspaceDb::open(home.path())?;
+    assert_eq!(serde_json::to_vec(&restored)?, serde_json::to_vec(&draft)?);
+    Ok(())
+}
+
+#[test]
+fn small_edits_do_not_rewrite_history() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (mut db, _) = WorkspaceDb::open(home.path())?;
+    let mut workspace = fixture()?;
+    workspace.thread_mut("a")?.runs[0].prompt = "x".repeat(1024 * 1024);
+    workspace.thread_mut("b")?.runs[1].prompt = "y".repeat(1024 * 1024);
+    db.save(&workspace)?;
+
+    let changes = db.connection.total_changes();
+    workspace.thread_mut("a")?.title = "Renamed".into();
+    workspace.sequence += 1;
+    db.save(&workspace)?;
+    assert_eq!(
+        db.connection.total_changes() - changes,
+        2,
+        "sequence and thread only"
+    );
+
+    let changes = db.connection.total_changes();
+    workspace.thread_mut("a")?.runs[1].error = Some("changed".into());
+    workspace.sequence += 1;
+    db.save(&workspace)?;
+    assert_eq!(
+        db.connection.total_changes() - changes,
+        2,
+        "sequence and one run only"
+    );
+    let changes = db.connection.total_changes();
+    db.save(&workspace)?;
+    assert_eq!(db.connection.total_changes(), changes);
+    Ok(())
+}

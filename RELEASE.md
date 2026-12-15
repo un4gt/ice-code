@@ -14,6 +14,12 @@ Linux 发布任务在 Ubuntu 24.04 运行器上启动 Ubuntu 22.04 容器，在�
 
 手动触发使用所选分支或提交，不启用定时任务。工作流在首阶段检查当前提交是否已经发布过 Nightly：若已发布且未勾选 `force`，会直接跳过整轮编译与打包。每次发版在临时检出中写入版本和仓库地址，验证独立 `ice-server` 内嵌 Web 资源、双平台 Desktop 安装包（含外置 `web-dist/`、`ice serve` 与 15 种语法库加载）后，生成 `ice-server-installer.sh` 与全量 `SHA256SUMS`。所有资产上传到草稿后才公开。
 
+## 工作区升级与备份
+
+Desktop 和独立 Server 首次打开旧工作区时，会将 `userdata/workspace.json` 一次性导入 `userdata/workspace.sqlite3`。原 JSON 保留在原处，之后只更新 SQLite。回退到使用 JSON 的旧版只能看到迁移前的数据，旧版之后写入的内容也不会自动合并到新库。
+
+备份或迁移工作区前，先完全退出使用该目录的 Desktop 或 Server，再复制整个 `userdata` 目录。运行期间，最近提交的数据可能仍在 `workspace.sqlite3-wal` 中，单独复制主数据库文件可能遗漏这些数据。
+
 ## Desktop（含内置 `ice` CLI）
 
 Desktop 使用 **Velopack** 打包并内置增量自更新，随包附带外部语法动态库（15 种内置语法）、无重复内嵌前端的同版本 `ice` CLI 以及外置浏览器 Web 前端资产（`web-dist/`）：

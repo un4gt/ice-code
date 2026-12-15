@@ -348,7 +348,7 @@ impl Orchestration {
         };
         entry.secret_requests[index].status = SecretStatus::Cancelled;
         draft.sequence = store.workspace.sequence + 1;
-        if let Err(error) = self.persist(&draft) {
+        if let Err(error) = store.database.save(&draft) {
             eprintln!("Could not persist the closed secret request: {error}");
         }
         self.publish(store, draft);

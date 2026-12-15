@@ -211,15 +211,18 @@ async fn secret_answers_stay_private_and_references_are_spent_by_schedule_save()
         service.read(|workspace| workspace.threads["caller"].runs[0].secret_requests[2].status)?;
     assert_eq!(status, SecretStatus::Cancelled);
 
-    let persisted = std::fs::read_to_string(home.path().join("workspace.json"))?;
-    for sensitive in [
-        reference,
-        "fixture-signing-value",
-        "pasted-value",
-        "fixture-password",
-        "user@example.invalid",
-    ] {
-        assert!(!persisted.contains(sensitive));
+    // The live connection can still have committed pages in the WAL.
+    for file in ["workspace.sqlite3", "workspace.sqlite3-wal"] {
+        let persisted = std::fs::read(home.path().join(file))?;
+        for sensitive in [
+            reference,
+            "fixture-signing-value",
+            "pasted-value",
+            "fixture-password",
+            "user@example.invalid",
+        ] {
+            assert!(memchr::memmem::find(&persisted, sensitive.as_bytes()).is_none());
+        }
     }
     service.shutdown().await;
     Ok(())

@@ -158,7 +158,7 @@ pub enum SecretStatus {
     Cancelled,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SecretField {
     pub name: String,
     pub label: String,
@@ -168,7 +168,7 @@ pub struct SecretField {
     pub secret: Option<bool>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SecretRequest {
     pub id: Uuid,
     pub label: String,
