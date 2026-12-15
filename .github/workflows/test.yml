@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust
-      - run: cargo build --locked -p ice-desktop --lib
+      - run: cargo build --locked -p ice-grammars --lib
       - run: cargo test --workspace --locked -- --test-threads=1
         env:
           GIT_CONFIG_GLOBAL: ${{ runner.os == 'Windows' && 'NUL' || '/dev/null' }}

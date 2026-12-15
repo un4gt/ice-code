@@ -171,6 +171,8 @@ def build(target, out_dir, web_dist=None, include_web=True, standalone_server=No
         "-p",
         "ice-desktop",
         "-p",
+        "ice-grammars",
+        "-p",
         "ice-code-cli",
     ]
     if windows:

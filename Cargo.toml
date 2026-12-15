@@ -5,6 +5,8 @@ members = [
     "crates/cli",
     "crates/core",
     "crates/desktop",
+    "crates/grammar-api",
+    "crates/grammars",
     "crates/iced-cpui",
     "crates/installer",
     "crates/server",

@@ -9,4 +9,6 @@ CFLAGS_x86_64_pc_windows_msvc = "-DLIBWASM_STATIC"
 linker = "rust-lld"
 
 [alias]
-desktop-release = ["build", "--profile", "desktop-release", "-p", "ice-desktop"]
+# Build the optional resource DLL alongside the app, in the same directory
+# as cargo run --profile desktop-release -p ice-desktop.
+desktop-release = ["build", "--profile", "desktop-release", "-p", "ice-desktop", "-p", "ice-grammars"]

@@ -1,8 +1,7 @@
 //! Bundled native parsers and their matching queries. This target is shipped as
 //! a dynamic library, so neither is linked into the Desktop executable.
-mod grammar_api;
 
-use grammar_api::{GrammarAsset, GrammarId};
+use ice_grammar_api::{GrammarAsset, GrammarId};
 use std::sync::OnceLock;
 use tree_sitter_language::LanguageFn;
 
@@ -96,7 +95,7 @@ pub extern "C" fn ice_grammar_v1(id: GrammarId) -> GrammarAsset {
         ),
         Toml => (
             tree_sitter_toml_ng::LANGUAGE,
-            include_str!("app/syntax/toml.scm"),
+            include_str!("toml.scm"),
             "",
             "",
         ),

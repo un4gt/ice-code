@@ -18,7 +18,7 @@ mod activation;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod app;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-mod grammar_api;
+use ice_grammar_api as grammar_api;
 
 #[derive(Parser)]
 #[command(version, about = "Open the ice code desktop.")]

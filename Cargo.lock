@@ -3193,6 +3193,7 @@ dependencies = [
  "flate2",
  "ice",
  "ice-code-server",
+ "ice-grammar-api",
  "ice-ui",
  "iced",
  "iced_renderer",
@@ -3220,11 +3221,31 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tree-sitter",
+ "tree-sitter-highlight",
+ "tree-sitter-language",
+ "unicode-segmentation",
+ "url",
+ "uuid",
+ "velopack",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "winreg 0.56.0",
+ "zbus",
+]
+
+[[package]]
+name = "ice-grammar-api"
+version = "0.5.0"
+
+[[package]]
+name = "ice-grammars"
+version = "0.5.0"
+dependencies = [
+ "ice-grammar-api",
  "tree-sitter-bash",
  "tree-sitter-c",
  "tree-sitter-cpp",
  "tree-sitter-css",
- "tree-sitter-highlight",
  "tree-sitter-html",
  "tree-sitter-javascript",
  "tree-sitter-json",
@@ -3235,14 +3256,6 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
- "unicode-segmentation",
- "url",
- "uuid",
- "velopack",
- "windows 0.62.2",
- "windows-sys 0.61.2",
- "winreg 0.56.0",
- "zbus",
 ]
 
 [[package]]

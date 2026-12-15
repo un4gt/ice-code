@@ -1,0 +1,4 @@
+[package]
+name = "ice-grammar-api"
+version.workspace = true
+edition.workspace = true
