@@ -1,0 +1,1705 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use ice::provider::ProviderCatalogs;
+use ice::{
+    orchestration::{
+        Activity, ActivityStatus, AssistantMessage, Attachment, AttachmentKind, DelegatedTask,
+        MessagePhase, Run, SteeredMessage, Thread, TimelineEntry, Workspace,
+    },
+    provider::inventory::Skill,
+};
+use ice_ui::Element;
+use ice_workspace::{
+    attachments::Storage,
+    diff::{self, PatchKind},
+};
+use iced::{
+    Fill, Padding, Task, clipboard,
+    widget::{Container, Space, Stack, column, container, image, markdown, row, scrollable, text},
+};
+use shadcn_iced::{
+    dialog,
+    icon::lucide,
+    primitive::{Layer, layer::Animation},
+    scroll_area::scroll_area,
+};
+use uuid::Uuid;
+
+use super::gallery;
+use crate::{
+    i18n, motion,
+    style::{self, ButtonStyle, Colors, Radius, ShadowLevel},
+};
+use ice_desktop_client::{PendingMessage, patch};
+
+mod cards;
+mod hover_reveal;
+mod link_menu;
+pub mod media;
+pub mod navigation;
+mod prose;
+mod selection;
+mod visualization;
+
+pub const RAIL_WIDTH: f32 = navigation::WIDTH;
+
+pub struct Conversation<'a> {
+    pub workspace: &'a Workspace,
+    pub providers: Option<&'a ProviderCatalogs>,
+    pub thread: Option<&'a Thread>,
+    pub pending: Option<&'a PendingMessage>,
+    pub cached_skills: Vec<&'a Skill>,
+    pub side_chat_embedded: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct MessageColumn {
+    pub left: f32,
+    pub width: f32,
+}
+
+impl MessageColumn {
+    pub fn place<'a, M: 'a>(self, content: impl Into<Element<'a, M>>) -> Container<'a, M> {
+        container(container(content).width(self.width))
+            .padding(Padding::ZERO.left(self.left))
+            .width(Fill)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Disclosure {
+    TurnWork(Uuid),
+    Work(Uuid, usize),
+    Activity(Uuid, String),
+    Folder(Uuid, String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Scrolled {
+        thread: String,
+        remaining: f32,
+        position: f32,
+        content_height: f32,
+        viewport_height: f32,
+    },
+    Jump(String),
+    ReadingAnchor {
+        thread: String,
+        position: f32,
+        anchor: Option<(iced::widget::Id, f32)>,
+    },
+    Located {
+        thread: String,
+        message: String,
+        position: Option<f32>,
+    },
+    Latest,
+    Copy(String),
+    CopyTurn(Uuid),
+    Fork {
+        thread_id: String,
+        run_id: Uuid,
+    },
+    OpenLink(String),
+    OpenThread(String),
+    OpenFileInEditor(super::file_actions::Link),
+    RevealFile(std::path::PathBuf),
+    Toggle(Disclosure),
+    WrapCode(prose::CodeKey),
+    Inspect(gallery::Selection),
+    InlineImage(usize),
+    Html(crate::html_render::dialog::Event),
+    LoadChart(Uuid, String),
+    ChartLoaded {
+        reply: Uuid,
+        path: String,
+        request: Uuid,
+        result: Result<std::sync::Arc<visualization::Document>, String>,
+    },
+    SelectChart(Uuid, usize, usize),
+    OpenVisualization(std::sync::Arc<visualization::Document>),
+    ImageLoaded {
+        source: String,
+        request: Uuid,
+        result: Result<image::Handle, String>,
+    },
+    AttachmentLoaded {
+        id: Uuid,
+        request: Uuid,
+        result: Option<ResolvedAttachment>,
+    },
+    RevealAttachment(Attachment),
+    InspectDiff(Uuid, Option<usize>),
+    ClosePreview,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ForkButton {
+    Hidden,
+    Ready,
+    Pending,
+}
+
+const ATTACHMENT_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+const MAX_ATTACHMENT_ENTRIES: usize = 64;
+
+#[derive(Clone, Debug)]
+pub struct ResolvedAttachment {
+    pub original: PathBuf,
+    pub thumbnail: image::Handle,
+}
+
+pub enum AttachmentPreview {
+    Loading(Uuid),
+    Ready(ResolvedAttachment),
+    Unavailable,
+}
+
+#[derive(Default)]
+struct AttachmentCache {
+    entries: HashMap<Uuid, AttachmentPreview>,
+    order: VecDeque<Uuid>,
+    cached_bytes: usize,
+}
+
+impl AttachmentCache {
+    fn load(&mut self, attachment: &Attachment, session: Storage<'_>) -> Task<Message> {
+        if attachment.kind != AttachmentKind::Image {
+            return Task::none();
+        }
+        match self.entries.get(&attachment.id) {
+            Some(AttachmentPreview::Ready(_)) => {
+                self.touch(attachment.id);
+                return Task::none();
+            }
+            Some(AttachmentPreview::Loading(_) | AttachmentPreview::Unavailable) => {
+                return Task::none();
+            }
+            None => {}
+        }
+        let preview = session.attachment_preview(attachment);
+        let original = session.attachment_file(attachment);
+        if preview.is_none() && original.is_none() {
+            self.entries
+                .insert(attachment.id, AttachmentPreview::Unavailable);
+            self.touch(attachment.id);
+            self.evict_over_budget(attachment.id);
+            return Task::none();
+        }
+        let id = attachment.id;
+        let request = Uuid::new_v4();
+        self.entries.insert(id, AttachmentPreview::Loading(request));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let preview = preview.filter(|path| path.is_file());
+                    let original = original.filter(|path| path.is_file());
+                    let gallery = original.or_else(|| preview.clone())?;
+                    let source = preview.unwrap_or_else(|| gallery.clone());
+                    let thumbnail = media::decode_thumbnail(&source, 480, 288, false).ok()?;
+                    Some(ResolvedAttachment {
+                        original: gallery,
+                        thumbnail,
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+            move |result| Message::AttachmentLoaded {
+                id,
+                request,
+                result,
+            },
+        )
+    }
+
+    fn finish(&mut self, id: Uuid, request: Uuid, result: Option<ResolvedAttachment>) -> bool {
+        if !matches!(self.entries.get(&id), Some(AttachmentPreview::Loading(expected)) if *expected == request)
+        {
+            return false;
+        }
+        let state = match result {
+            Some(resolved) => {
+                self.cached_bytes = self
+                    .cached_bytes
+                    .saturating_add(media::rgba_bytes(&resolved.thumbnail));
+                AttachmentPreview::Ready(resolved)
+            }
+            None => AttachmentPreview::Unavailable,
+        };
+        self.entries.insert(id, state);
+        self.touch(id);
+        self.evict_over_budget(id);
+        true
+    }
+
+    fn touch(&mut self, id: Uuid) {
+        if let Some(pos) = self.order.iter().position(|item| *item == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id);
+    }
+
+    fn evict_over_budget(&mut self, pinned: Uuid) {
+        while (self.cached_bytes > ATTACHMENT_BYTE_BUDGET
+            || self.entries.len() > MAX_ATTACHMENT_ENTRIES)
+            && self.order.len() > 1
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest == pinned {
+                self.order.push_back(oldest);
+                break;
+            }
+            if let Some(AttachmentPreview::Ready(resolved)) = self.entries.remove(&oldest) {
+                self.cached_bytes = self
+                    .cached_bytes
+                    .saturating_sub(media::rgba_bytes(&resolved.thumbnail));
+            }
+        }
+    }
+}
+
+enum Preview {
+    Diff {
+        run_id: Uuid,
+        title: String,
+        contents: Option<String>,
+    },
+}
+
+use visualization::{Block, Reply};
+
+pub struct ChangedFileSummary {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
+struct Changes {
+    fingerprint: (usize, u64),
+    files: Vec<ChangedFileSummary>,
+}
+
+fn diff_fingerprint(source: &str) -> (usize, u64) {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    (source.len(), hasher.finish())
+}
+
+pub struct Transcript {
+    thread: Option<String>,
+    follow: bool,
+    position: f32,
+    content_height: f32,
+    viewport_height: f32,
+    anchor: Option<(iced::widget::Id, f32)>,
+    pending_jump: Option<String>,
+    prompts: HashMap<String, (Uuid, markdown::Content)>,
+    replies: HashMap<Uuid, Reply>,
+    charts: visualization::Charts,
+    pub images: media::Images,
+    attachments: AttachmentCache,
+    changes: HashMap<Uuid, Changes>,
+    expanded: HashSet<Disclosure>,
+    disclosure_springs: motion::SpringMap<Disclosure>,
+    jump_latest: motion::Presence,
+    wrap_overrides: HashSet<prose::CodeKey>,
+    preview: Option<Preview>,
+    closing_preview: Option<Preview>,
+    preview_presence: motion::Presence,
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            thread: None,
+            follow: true,
+            position: 0.0,
+            content_height: 0.0,
+            viewport_height: 0.0,
+            anchor: None,
+            pending_jump: None,
+            prompts: HashMap::new(),
+            replies: HashMap::new(),
+            charts: Default::default(),
+            images: media::Images::default(),
+            attachments: AttachmentCache::default(),
+            changes: HashMap::new(),
+            expanded: HashSet::new(),
+            disclosure_springs: motion::SpringMap::new(motion::SpringParams::SNAPPY),
+            jump_latest: motion::Presence::closed(motion::SpringParams::MICRO),
+            wrap_overrides: HashSet::new(),
+            preview: None,
+            closing_preview: None,
+            preview_presence: motion::Presence::closed(motion::SpringParams::SNAPPY),
+        }
+    }
+}
+
+impl Transcript {
+    pub fn is_animating(&self) -> bool {
+        self.disclosure_springs.is_animating()
+            || self.jump_latest.is_animating()
+            || self.preview_presence.is_animating()
+    }
+
+    pub fn advance_motion(&mut self, dt: f32) {
+        self.disclosure_springs.advance(dt, true);
+        self.jump_latest.step(dt);
+        self.preview_presence.step(dt);
+        if self.preview_presence.is_dismissed() {
+            self.closing_preview = None;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn dismiss(&mut self) -> bool {
+        let Some(previous) = self.preview.take() else {
+            return false;
+        };
+        if motion::is_enabled() {
+            self.closing_preview = Some(previous);
+            self.preview_presence.hide();
+        } else {
+            self.closing_preview = None;
+            self.preview_presence.snap(false);
+        }
+        true
+    }
+
+    fn set_follow(&mut self, follow: bool) {
+        self.follow = follow;
+        self.jump_latest.set_open(!follow);
+    }
+
+    pub fn sync(
+        &mut self,
+        thread: Option<&Thread>,
+        directory: Option<&Path>,
+        session: Option<Storage<'_>>,
+    ) -> Task<Message> {
+        self.sync_conversation(thread, directory, session, None)
+    }
+
+    pub fn sync_remote(
+        &mut self,
+        thread: Option<&Thread>,
+        remote: Option<&ice_desktop_client::remote::Remote>,
+    ) -> Task<Message> {
+        self.sync_conversation(thread, None, None, remote)
+    }
+
+    fn sync_conversation(
+        &mut self,
+        thread: Option<&Thread>,
+        directory: Option<&Path>,
+        session: Option<Storage<'_>>,
+        remote: Option<&ice_desktop_client::remote::Remote>,
+    ) -> Task<Message> {
+        if self.thread.as_deref() != thread.map(|thread| thread.id.as_str()) {
+            self.reset();
+            self.thread = thread.map(|thread| thread.id.clone());
+        }
+        let Some(thread) = thread else {
+            return Task::none();
+        };
+        let userdata = session.map(|storage| storage.userdata);
+        if self.images.set_directories(directory, userdata) {
+            self.charts = Default::default();
+        }
+        let load_images = remote.is_none();
+        let mut attachment_loads = Vec::new();
+        for run in &thread.runs {
+            if !run.is_system_delivery() {
+                self.prompts
+                    .entry(run.message_id.clone())
+                    .or_insert_with(|| (run.id, markdown::Content::parse(&run.prompt)));
+            }
+            if load_images && let Some(session) = session {
+                for attachment in &run.attachments {
+                    attachment_loads.push(self.attachments.load(attachment, session));
+                }
+            }
+            for steer in &run.steering {
+                self.prompts
+                    .entry(steer.id.clone())
+                    .or_insert_with(|| (Uuid::new_v4(), markdown::Content::parse(&steer.text)));
+            }
+            // Providers can replace the patch several times before the turn settles.
+            if let Some(source) = run.diff.as_ref().filter(|_| !run.status.is_active()) {
+                let fingerprint = diff_fingerprint(source);
+                if self
+                    .changes
+                    .get(&run.id)
+                    .is_none_or(|changes| changes.fingerprint != fingerprint)
+                {
+                    let files = diff::turn_files(source)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|file| {
+                            let (added, removed) = match file.patch.kind {
+                                PatchKind::Text { added, removed } => (added, removed),
+                                _ => (0, 0),
+                            };
+                            ChangedFileSummary {
+                                path: file.path,
+                                added,
+                                removed,
+                            }
+                        })
+                        .collect();
+                    self.changes.insert(run.id, Changes { fingerprint, files });
+                }
+            } else {
+                self.changes.remove(&run.id);
+            }
+            let streaming = run.status.is_active();
+            for reply in &run.replies {
+                let cached = self.replies.entry(reply.id).or_default();
+                cached.sync(&reply.text, streaming);
+            }
+        }
+        let sources = self
+            .prompts
+            .values()
+            .map(|(_, document)| document)
+            .chain(self.replies.values().flat_map(|reply| reply.documents()));
+        let images = Task::batch(
+            sources
+                .filter(|_| load_images)
+                .flat_map(|document| document.images())
+                .map(|source| self.images.load(source, false)),
+        );
+        let attachments = Task::batch(attachment_loads);
+        let scroll = if self.follow {
+            latest(&thread.id)
+        } else {
+            Task::none()
+        };
+        let published = userdata
+            .map(|root| ice_workspace::visualization::published_directory(root, &thread.id));
+        self.charts
+            .configure(directory, published, remote, &thread.id);
+        Task::batch([images, attachments, scroll])
+    }
+
+    pub fn resume(&self) -> Task<Message> {
+        self.thread.as_deref().map_or_else(Task::none, |thread| {
+            if self.follow {
+                latest(thread)
+            } else if let Some((id, offset)) = &self.anchor {
+                let thread = thread.to_owned();
+                let fallback = self.position;
+                let offset = *offset;
+                crate::scrolling::locate(navigation::transcript_id(&thread), id.clone()).then(
+                    move |top| {
+                        navigation::scroll_to(
+                            &thread,
+                            top.map_or(fallback, |y| (y + offset).max(0.0)),
+                        )
+                    },
+                )
+            } else {
+                navigation::scroll_to(thread, self.position)
+            }
+        })
+    }
+
+    pub fn follow_latest(&mut self, thread: &str) -> Task<Message> {
+        self.pending_jump = None;
+        self.set_follow(true);
+        latest(thread)
+    }
+
+    pub fn update(
+        &mut self,
+        message: Message,
+        thread: Option<&Thread>,
+        session: Option<Storage<'_>>,
+    ) -> Task<Message> {
+        match message {
+            Message::Scrolled {
+                thread: id,
+                remaining,
+                position,
+                content_height,
+                viewport_height,
+            } => {
+                if self.thread.as_ref() == Some(&id) && self.pending_jump.is_none() {
+                    let initial_layout = self.content_height == 0.0 && position <= 0.5;
+                    let layout_grew = (self.content_height > 0.0
+                        && content_height > self.content_height + 0.5)
+                        || (self.viewport_height > 0.0
+                            && viewport_height < self.viewport_height - 0.5);
+                    let scrolled_up = position < self.position - 1.0;
+                    self.content_height = content_height;
+                    self.viewport_height = viewport_height;
+                    if self.follow
+                        && remaining > 28.0
+                        && (initial_layout || layout_grew)
+                        && !scrolled_up
+                    {
+                        return latest(&id);
+                    }
+                    self.set_follow(remaining <= 28.0);
+                    self.position = position;
+                    if !self.follow
+                        && let Some(thread) = thread
+                    {
+                        let anchors =
+                            thread
+                                .runs
+                                .iter()
+                                .flat_map(|run| {
+                                    std::iter::once(navigation::message_id(&id, &run.message_id))
+                                        .chain(run.replies.iter().map(|r| {
+                                            navigation::message_id(&id, &r.id.to_string())
+                                        }))
+                                        .chain(
+                                            run.steering
+                                                .iter()
+                                                .map(|s| navigation::message_id(&id, &s.id)),
+                                        )
+                                })
+                                .collect();
+                        return crate::scrolling::reading_anchor(
+                            navigation::transcript_id(&id),
+                            anchors,
+                            position,
+                        )
+                        .map(move |anchor| Message::ReadingAnchor {
+                            thread: id.clone(),
+                            position,
+                            anchor,
+                        });
+                    }
+                }
+            }
+            Message::ReadingAnchor {
+                thread,
+                position,
+                anchor,
+            } => {
+                if self.thread.as_ref() == Some(&thread)
+                    && self.position == position
+                    && !self.follow
+                {
+                    self.anchor = anchor;
+                }
+            }
+            Message::Jump(message) => {
+                if let Some(thread_id) = &self.thread {
+                    if let Some(thread) = thread
+                        && let Some(run) = thread.runs.iter().find(|run| {
+                            run.replies
+                                .iter()
+                                .any(|reply| reply.id.to_string() == message)
+                                || run.steering.iter().any(|steer| steer.id == message)
+                        })
+                    {
+                        self.expanded.insert(Disclosure::TurnWork(run.id));
+                    }
+                    let task = navigation::jump(thread_id, &message);
+                    self.set_follow(false);
+                    self.pending_jump = Some(message);
+                    return task;
+                }
+            }
+            Message::Located {
+                thread,
+                message,
+                position,
+            } if self.thread.as_ref() == Some(&thread)
+                && self.pending_jump.as_ref() == Some(&message) =>
+            {
+                self.pending_jump = None;
+                if let Some(position) = position {
+                    self.position = position;
+                    self.anchor = Some((navigation::message_id(&thread, &message), 0.0));
+                    return navigation::scroll_to(&thread, position);
+                }
+            }
+            Message::Located { .. } => {}
+            Message::Latest => {
+                self.pending_jump = None;
+                self.set_follow(true);
+                if let Some(thread) = &self.thread {
+                    return latest(thread);
+                }
+            }
+            Message::Copy(text) => return clipboard::write(text),
+            Message::CopyTurn(id) => {
+                if let Some(run) = thread.and_then(|thread| {
+                    thread
+                        .runs
+                        .iter()
+                        .find(|run| run.id == id && !run.status.is_active())
+                }) {
+                    let reply = run
+                        .replies
+                        .iter()
+                        .map(|reply| reply.text.as_str())
+                        .filter(|text| !text.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    if !reply.is_empty() {
+                        return clipboard::write(reply);
+                    }
+                }
+            }
+            Message::OpenFileInEditor(_)
+            | Message::OpenVisualization(_)
+            | Message::RevealFile(_)
+            | Message::OpenLink(_)
+            | Message::OpenThread(_)
+            | Message::Fork { .. } => {}
+            Message::Toggle(key) => {
+                if self.expanded.remove(&key) {
+                    self.disclosure_springs.animate_to(key, 1.0, 0.0);
+                } else {
+                    self.expanded.insert(key.clone());
+                    self.disclosure_springs.animate_to(key, 0.0, 1.0);
+                }
+            }
+            Message::WrapCode(key) => {
+                if !self.wrap_overrides.remove(&key) {
+                    self.wrap_overrides.insert(key);
+                }
+            }
+            // The workbench opens image galleries over the whole window.
+            Message::Inspect(_) | Message::InlineImage(_) => {}
+            Message::Html(_) => {}
+            Message::LoadChart(reply, path) => {
+                return self.charts.load(reply, &path).unwrap_or_else(Task::none);
+            }
+            Message::ChartLoaded {
+                reply,
+                path,
+                request,
+                result,
+            } => {
+                if self.charts.finish(reply, path, request, result)
+                    && self.follow
+                    && let Some(thread) = &self.thread
+                {
+                    return latest(thread);
+                }
+            }
+            Message::SelectChart(reply, block, index) => {
+                if let Some(Block::Chart { selected, .. }) = self
+                    .replies
+                    .get_mut(&reply)
+                    .and_then(|reply| reply.blocks.get_mut(block))
+                {
+                    *selected = index;
+                }
+            }
+            Message::ImageLoaded {
+                source,
+                request,
+                result,
+            } => {
+                if self.images.finish(source, request, result)
+                    && self.follow
+                    && let Some(thread) = &self.thread
+                {
+                    return latest(thread);
+                }
+            }
+            Message::AttachmentLoaded {
+                id,
+                request,
+                result,
+            } => {
+                if self.attachments.finish(id, request, result)
+                    && self.follow
+                    && let Some(thread) = &self.thread
+                {
+                    return latest(thread);
+                }
+            }
+            Message::RevealAttachment(file) => {
+                if let Some(path) = session.and_then(|session| session.attachment_file(&file))
+                    && let Some(folder) = path.parent()
+                {
+                    let _ = open::that_detached(folder);
+                }
+            }
+            Message::InspectDiff(id, file) => {
+                if !self.changes.contains_key(&id) {
+                    return Task::none();
+                }
+                let opening = self.preview.is_none();
+                let (title, contents) = if let Some(index) = file
+                    && let Some(source) = thread
+                        .and_then(|t| t.runs.iter().find(|r| r.id == id))
+                        .and_then(|r| r.diff.as_deref())
+                    && let Some(selected) = diff::turn_files(source).ok().and_then(|mut files| {
+                        (index < files.len()).then(|| files.swap_remove(index))
+                    }) {
+                    (selected.path, Some(selected.patch.contents))
+                } else {
+                    (i18n::transcript().turn_diff.to_owned(), None)
+                };
+                self.preview = Some(Preview::Diff {
+                    run_id: id,
+                    title,
+                    contents,
+                });
+                self.closing_preview = None;
+                if opening {
+                    self.preview_presence.restart_open();
+                } else {
+                    self.preview_presence.show();
+                }
+            }
+            Message::ClosePreview => {
+                let _ = self.dismiss();
+            }
+        }
+        Task::none()
+    }
+
+    pub fn rail<'a>(&self, thread: &'a Thread, cs: Colors) -> Element<'a, Message> {
+        let active = self.active_run_message_id(thread);
+        navigation::rail(thread, active, cs)
+    }
+
+    fn active_run_message_id<'a>(&self, thread: &'a Thread) -> Option<&'a str> {
+        if self.follow {
+            return thread.runs.last().map(|run| run.message_id.as_str());
+        }
+        let (anchor_id, _) = self.anchor.as_ref()?;
+        thread
+            .runs
+            .iter()
+            .find(|run| {
+                navigation::message_id(&thread.id, &run.message_id) == *anchor_id
+                    || run.replies.iter().any(|reply| {
+                        navigation::message_id(&thread.id, &reply.id.to_string()) == *anchor_id
+                    })
+                    || run
+                        .steering
+                        .iter()
+                        .any(|steer| navigation::message_id(&thread.id, &steer.id) == *anchor_id)
+            })
+            .map(|run| run.message_id.as_str())
+    }
+
+    pub fn view<'a>(
+        &'a self,
+        conversation: Conversation<'a>,
+        session: Option<Storage<'_>>,
+        cs: Colors,
+        preferences: ice_desktop_client::preferences::Preferences,
+        message_column: MessageColumn,
+        fork: ForkButton,
+    ) -> Element<'a, Message> {
+        let tt = i18n::transcript();
+        let Conversation {
+            workspace,
+            providers,
+            thread,
+            pending,
+            cached_skills,
+            side_chat_embedded,
+        } = conversation;
+        let is_side_chat = thread.is_some_and(Thread::is_side_chat);
+        let runs = thread.map_or(&[][..], |thread| thread.runs.as_slice());
+        let pending =
+            pending.filter(|pending| !runs.iter().rev().any(|run| run.message_id == pending.id));
+        let thread_id = thread
+            .filter(|_| !runs.is_empty() || is_side_chat)
+            .map(|thread| thread.id.as_str())
+            .or_else(|| pending.map(|message| message.thread.as_str()));
+        let Some(thread_id) = thread_id else {
+            let badge = style::bordered_surface(
+                lucide::SQUARE_PEN.sized(18).color(cs.muted),
+                cs.surface_subtle,
+                cs.border_subtle,
+                Radius::PILL,
+            )
+            .center(46);
+            let empty_state = column![
+                badge,
+                text(tt.new_thread)
+                    .size(style::text_base())
+                    .font(style::ui_font_semibold())
+                    .color(cs.text),
+            ]
+            .spacing(10)
+            .align_x(iced::Center);
+            return message_column
+                .place(container(empty_state).center(Fill))
+                .height(Fill)
+                .into();
+        };
+        let width = message_column.width;
+        let mut turns = column![]
+            .spacing(preferences.typography.chat_size() * 2.4)
+            .width(Fill);
+        if let Some(side) = thread.and_then(|thread| thread.side_chat.as_ref()) {
+            turns = turns.push(side_chat_context_divider(
+                workspace,
+                &side.parent_id,
+                side_chat_embedded,
+                cs,
+            ));
+        }
+        let selection = selection::Document::default();
+        let cards = cards::Cards {
+            selection: &selection,
+            disclosures: &self.disclosure_springs,
+            attachments: &self.attachments.entries,
+            preferences,
+            width,
+            colors: cs,
+        };
+        let environment_id = session.map(|session| session.environment_id);
+        let preferred_instance = thread.map(|thread| thread.model.instance_id.as_str());
+        let prompt_skills = build_prompt_skills(providers, &cached_skills, preferred_instance);
+        let prompt_skills = (!prompt_skills.is_empty()).then(|| Rc::new(prompt_skills));
+        let formatted = |id: &str| {
+            let (key, document) = self.prompts.get(id)?;
+            let items = document.items();
+            (!items.is_empty()).then(|| {
+                prose::view(
+                    items,
+                    *key,
+                    prose::Context {
+                        colors: cs,
+                        typography: preferences.typography,
+                        wrap_overrides: &self.wrap_overrides,
+                        images: &self.images,
+                        selection: &selection,
+                        workspace,
+                        environment_id,
+                        prompt_skills: prompt_skills.clone(),
+                    },
+                )
+            })
+        };
+        let mut previous_run: Option<&Run> = None;
+        for run in runs {
+            let prompt: Element<'_, Message> =
+                if let Some(task_id) = run.delegated_task_completion_id() {
+                    delegated_completion_notice(task_id, workspace, cs)
+                } else {
+                    cards.prompt(
+                        thread_id,
+                        cards::UserMessage {
+                            id: &run.message_id,
+                            text: &run.prompt,
+                            time: &run.requested_at,
+                            attachments: &run.attachments,
+                            show_steer_marker: false,
+                        },
+                        formatted(&run.message_id),
+                        session,
+                    )
+                };
+            let gap = preferences.typography.chat_size() * 0.8;
+            let mut content = column![].spacing(gap).width(Fill);
+            if let Some(previous) = previous_run
+                && let Some(divider) = cards.model_change(previous, run, providers)
+            {
+                content = content.push(divider);
+            }
+            previous_run = Some(run);
+            content = content.push(prompt);
+
+            let entries = build_run_items(run, workspace);
+            let assistant_start = entries
+                .iter()
+                .rposition(|entry| matches!(entry, RunItemView::Steer(_, _)))
+                .filter(|&idx| idx + 1 < entries.len())
+                .map_or(0, |idx| idx + 1);
+            let mut assistant = column![].spacing(gap).width(Fill);
+            let mut assistant_has_items = false;
+            let has_active_subagent = entries.iter().any(|entry| {
+                matches!(entry, RunItemView::Subagent(_, child) if child.local_runs().last().is_some_and(|r| r.status.is_active()))
+            });
+            let final_reply_index = find_final_reply(&entries);
+            let can_collapse_turn = !run.status.is_active()
+                && !has_active_subagent
+                && final_reply_index.is_some_and(|idx| {
+                    idx > 0
+                        && entries[..idx].iter().any(|entry| {
+                            matches!(
+                                entry,
+                                RunItemView::ActivityGroup(_)
+                                    | RunItemView::Subagent(_, _)
+                                    | RunItemView::Reply(AssistantMessage {
+                                        phase: Some(MessagePhase::Commentary),
+                                        ..
+                                    })
+                            )
+                        })
+                        && !entries[..idx]
+                            .iter()
+                            .any(|entry| matches!(entry, RunItemView::Steer(_, _)))
+                });
+
+            let mut group = 0;
+            let mut has_live_group = false;
+            let total_entries = entries.len();
+            let mut render_entry = |idx: usize, entry: RunItemView<'a>| -> Element<'a, Message> {
+                let is_last = idx + 1 == total_entries;
+                match entry {
+                    RunItemView::Reply(reply) => self.reply(
+                        thread_id,
+                        reply,
+                        cs,
+                        preferences.typography,
+                        &selection,
+                        workspace,
+                        environment_id,
+                    ),
+                    RunItemView::Steer(message, show_steer_marker) => cards.prompt(
+                        thread_id,
+                        cards::UserMessage {
+                            id: &message.id,
+                            text: &message.text,
+                            time: &message.created_at,
+                            attachments: &message.attachments,
+                            show_steer_marker,
+                        },
+                        formatted(&message.id),
+                        session,
+                    ),
+                    RunItemView::ActivityGroup(actions) => {
+                        let live = if run.status.is_active() && is_last {
+                            actions
+                                .iter()
+                                .rev()
+                                .copied()
+                                .find(|item| item.status == ActivityStatus::Running)
+                                .or_else(|| {
+                                    actions.last().copied().filter(|item| {
+                                        item.status == ActivityStatus::Completed
+                                            && run.approvals.is_empty()
+                                            && run.questions.iter().all(|q| q.message_response)
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                        has_live_group |= live.is_some();
+                        let current_group = group;
+                        group += 1;
+                        cards.work(run, current_group, actions, live, &self.expanded)
+                    }
+                    RunItemView::Compaction(activity) => {
+                        cards.compaction(run.id, activity, &self.expanded)
+                    }
+                    RunItemView::Subagent(task, child) => cards.subagent_card(task, child),
+                }
+            };
+
+            if can_collapse_turn && let Some(split) = final_reply_index {
+                let turn_key = Disclosure::TurnWork(run.id);
+                let opened = self.expanded.contains(&turn_key);
+                let turn_progress = self.disclosure_springs.progress(&turn_key, opened);
+                assistant = assistant.push(cards.turn_work_header(run, opened));
+                assistant_has_items = true;
+                let mut iter = entries.into_iter().enumerate();
+                let mut before = Vec::with_capacity(split);
+                for _ in 0..split {
+                    if let Some(pair) = iter.next() {
+                        before.push(pair);
+                    }
+                }
+                // Published documents are part of the answer even when work is collapsed.
+                let mut published = Vec::new();
+                before.retain(|(idx, entry)| {
+                    if let RunItemView::Reply(reply) = entry
+                        && self
+                            .replies
+                            .get(&reply.id)
+                            .is_some_and(visualization::Reply::published)
+                    {
+                        published.push((*idx, RunItemView::Reply(reply)));
+                        return false;
+                    }
+                    true
+                });
+                if opened || turn_progress > 0.001 {
+                    let mut collapsed_segment = Vec::new();
+                    for (idx, entry) in before {
+                        if matches!(entry, RunItemView::Compaction(_)) {
+                            if !collapsed_segment.is_empty() {
+                                assistant = assistant.push(
+                                    motion::collapse(
+                                        turn_progress,
+                                        opened,
+                                        iced::widget::Column::with_children(std::mem::take(
+                                            &mut collapsed_segment,
+                                        ))
+                                        .spacing(gap)
+                                        .width(Fill),
+                                    )
+                                    .fade(true),
+                                );
+                            }
+                            assistant = assistant.push(render_entry(idx, entry));
+                        } else {
+                            collapsed_segment.push(render_entry(idx, entry));
+                        }
+                    }
+                    if !collapsed_segment.is_empty() {
+                        assistant = assistant.push(
+                            motion::collapse(
+                                turn_progress,
+                                opened,
+                                iced::widget::Column::with_children(collapsed_segment)
+                                    .spacing(gap)
+                                    .width(Fill),
+                            )
+                            .fade(true),
+                        );
+                    }
+                } else {
+                    for (idx, entry) in before {
+                        if matches!(entry, RunItemView::Compaction(_)) {
+                            assistant = assistant.push(render_entry(idx, entry));
+                        }
+                    }
+                }
+                for (idx, entry) in published.into_iter().chain(iter) {
+                    assistant = assistant.push(render_entry(idx, entry));
+                }
+            } else {
+                let had_subagents = entries
+                    .iter()
+                    .any(|entry| matches!(entry, RunItemView::Subagent(_, _)));
+                let had_compaction = entries
+                    .iter()
+                    .any(|entry| matches!(entry, RunItemView::Compaction(_)));
+                let has_live_compaction = entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        RunItemView::Compaction(item) if item.status == ActivityStatus::Running
+                    )
+                });
+                for (idx, entry) in entries.into_iter().enumerate() {
+                    let rendered = render_entry(idx, entry);
+                    if idx < assistant_start {
+                        content = content.push(rendered);
+                    } else {
+                        assistant = assistant.push(rendered);
+                        assistant_has_items = true;
+                    }
+                }
+                if (group == 0 && !had_subagents && !had_compaction)
+                    || (run.status.is_active() && !has_live_group && !has_live_compaction)
+                {
+                    assistant =
+                        assistant.push(cards.work(run, group, Vec::new(), None, &self.expanded));
+                    assistant_has_items = true;
+                }
+            }
+            if let Some(changes) = self.changes.get(&run.id).filter(|c| !c.files.is_empty()) {
+                assistant = assistant.push(cards::changed_files(
+                    run.id,
+                    &changes.files,
+                    &self.expanded,
+                    &self.disclosure_springs,
+                    preferences.typography.chat_size(),
+                    cs,
+                ));
+                assistant_has_items = true;
+            }
+            if let Some(error) = &run.error {
+                assistant = assistant.push(
+                    style::surface(
+                        selection.plain(error, 13.0, iced::Font::DEFAULT, Some(cs.danger)),
+                        cs.danger.scale_alpha(0.10),
+                        8.0,
+                    )
+                    .padding([8, 11])
+                    .width(Fill),
+                );
+                assistant_has_items = true;
+            }
+            if let Some(footer) =
+                cards::turn_footer(run, thread_id, fork, preferences.time_format, cs)
+            {
+                if assistant_has_items {
+                    content = content.push(
+                        hover_reveal::HoverReveal::new(assistant, footer)
+                            .width(Fill)
+                            .align(iced::alignment::Horizontal::Left)
+                            .spacing(gap)
+                            .always_visible(fork == ForkButton::Pending),
+                    );
+                } else {
+                    content = content.push(footer);
+                }
+            } else if assistant_has_items {
+                content = content.push(assistant);
+            }
+            turns = turns.push(content);
+        }
+        if let Some(pending) = pending {
+            let items = pending.document.items();
+            let pending_formatted = (!items.is_empty()
+                && prompt_skills
+                    .as_deref()
+                    .is_some_and(|skills| prose::has_skill_mention(&pending.prompt, skills)))
+            .then(|| {
+                prose::view(
+                    items,
+                    pending.key,
+                    prose::Context {
+                        colors: cs,
+                        typography: preferences.typography,
+                        wrap_overrides: &self.wrap_overrides,
+                        images: &self.images,
+                        selection: &selection,
+                        workspace,
+                        environment_id,
+                        prompt_skills: prompt_skills.clone(),
+                    },
+                )
+            });
+            turns = turns.push(cards.pending(pending, pending_formatted));
+        }
+        let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
+        let timeline = crate::scrolling::smooth(
+            scroll_area(selection.area(thread_id, body.into()))
+                .id(navigation::transcript_id(thread_id))
+                .on_scroll(move |view| Message::Scrolled {
+                    thread: thread_id.to_owned(),
+                    remaining: view.content_bounds().height
+                        - view.bounds().height
+                        - view.absolute_offset().y,
+                    position: view.absolute_offset().y,
+                    content_height: view.content_bounds().height,
+                    viewport_height: view.bounds().height,
+                })
+                .height(Fill)
+                .width(Fill),
+        );
+        let mut base = Stack::new().push(timeline);
+        let jump_visible = !self.follow;
+        let jump_progress = self.jump_latest.progress();
+        if self.jump_latest.is_mounted() {
+            let pill_cs = cs.with_alpha(jump_progress);
+            let latest = style::elevated_surface_alpha(
+                style::control_with(
+                    row![
+                        lucide::ARROW_DOWN.sized(13).color(pill_cs.text),
+                        text(tt.jump_to_latest)
+                            .size(style::text_xs())
+                            .font(style::ui_font_medium())
+                            .color(pill_cs.text),
+                    ]
+                    .align_y(iced::Center)
+                    .spacing(5),
+                    ButtonStyle::Plain,
+                )
+                .size(shadcn_iced::button::Size::Xs)
+                .padding_x(10.0)
+                .on_press(Message::Latest),
+                pill_cs.elevated,
+                pill_cs.border,
+                Radius::PILL,
+                ShadowLevel::Subtle,
+                pill_cs.dark,
+                pill_cs.opacity,
+            );
+            let jump_id = if is_side_chat {
+                iced::widget::Id::from(format!("jump-to-latest/{thread_id}"))
+            } else {
+                iced::widget::Id::from("jump-to-latest")
+            };
+            let pill = motion::reveal(
+                iced::Vector::new(0.0, motion::lerp(5.0, 0.0, jump_progress)),
+                1.0,
+                jump_progress,
+                container(latest).id(jump_id),
+            )
+            .interactive(jump_visible);
+            base = base.push(
+                message_column.place(
+                    container(pill)
+                        .center_x(Fill)
+                        .align_bottom(Fill)
+                        .padding(10),
+                ),
+            );
+        }
+        self.with_preview(base.into(), thread, cs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reply<'a>(
+        &'a self,
+        thread: &str,
+        reply: &'a AssistantMessage,
+        cs: Colors,
+        typography: ice_desktop_client::typography::Typography,
+        selection: &selection::Document,
+        workspace: &'a Workspace,
+        environment_id: Option<Uuid>,
+    ) -> Element<'a, Message> {
+        let body = match self.replies.get(&reply.id) {
+            Some(cached) if !cached.blocks.is_empty() => column(
+                cached
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, block)| match block {
+                        Block::Markdown(document) => prose::view(
+                            document.items(),
+                            reply.id,
+                            prose::Context {
+                                colors: cs,
+                                typography,
+                                wrap_overrides: &self.wrap_overrides,
+                                images: &self.images,
+                                selection,
+                                workspace,
+                                environment_id,
+                                prompt_skills: None,
+                            },
+                        ),
+                        Block::Chart {
+                            reference,
+                            selected,
+                        } => self.charts.view(
+                            reference,
+                            *selected,
+                            reply.id,
+                            i,
+                            typography.chat_size(),
+                            cs,
+                        ),
+                    }),
+            )
+            .spacing(typography.chat_size() * 0.75)
+            .width(Fill)
+            .into(),
+            _ => selection.plain(
+                &reply.text,
+                typography.chat_size(),
+                typography.chat_font.font(),
+                None,
+            ),
+        };
+        container(body)
+            .id(navigation::message_id(thread, &reply.id.to_string()))
+            .width(Fill)
+            .into()
+    }
+
+    fn with_preview<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        thread: Option<&'a Thread>,
+        cs: Colors,
+    ) -> Element<'a, Message> {
+        let tt = i18n::transcript();
+        let active_preview = self.preview.as_ref().or(self.closing_preview.as_ref());
+        let progress = self.preview_presence.progress();
+        let open = self.preview.is_some();
+        let modal_cs = cs.with_alpha(motion::modal_opacity(progress, open));
+        let content = match active_preview {
+            Some(Preview::Diff {
+                run_id,
+                title,
+                contents,
+            }) => self.changes.contains_key(run_id).then(|| {
+                let contents = contents
+                    .as_deref()
+                    .or_else(|| {
+                        thread
+                            .and_then(|t| t.runs.iter().find(|r| r.id == *run_id))
+                            .and_then(|r| r.diff.as_deref())
+                    })
+                    .unwrap_or("");
+                let body = if contents.is_empty() {
+                    text(tt.no_text_patch).color(modal_cs.muted).into()
+                } else {
+                    patch::view(contents, modal_cs)
+                };
+                preview_panel(
+                    title.as_str(),
+                    container(body)
+                        .max_height(560.0)
+                        .height(Fill)
+                        .width(Fill)
+                        .into(),
+                    1040.0,
+                    modal_cs,
+                )
+            }),
+            None => None,
+        };
+        let open = open && content.is_some();
+        let mounted = self.preview_presence.is_mounted() && content.is_some();
+        let backdrop_alpha = motion::backdrop_alpha(progress, cs.dark);
+        let content: Option<Element<'a, Message>> =
+            content.map(|panel| motion::modal_reveal(progress, open, panel).into());
+        Layer::new(
+            base,
+            content.unwrap_or_else(|| Space::new().into()),
+            mounted,
+        )
+        .animation(Animation::None)
+        .padding(dialog::LAYER_PADDING)
+        .backdrop_with(move |_| iced::Color::BLACK.scale_alpha(backdrop_alpha))
+        .on_dismiss(Message::ClosePreview)
+        .into()
+    }
+}
+
+fn preview_panel<'a>(
+    title: &str,
+    content: Element<'a, Message>,
+    width: f32,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let header = row![
+        text(title.to_owned())
+            .size(style::text_base())
+            .font(style::ui_font_semibold())
+            .color(cs.text)
+            .width(Fill),
+        dialog::close_button(Some(Message::ClosePreview)),
+    ]
+    .spacing(8)
+    .align_y(iced::Center);
+    style::elevated_surface_alpha(
+        column![header, style::hairline_h(cs.border_subtle, 0.0), content]
+            .padding(16)
+            .spacing(10)
+            .width(Fill),
+        cs.elevated,
+        cs.border,
+        Radius::XL,
+        ShadowLevel::Modal,
+        cs.dark,
+        cs.opacity,
+    )
+    .max_width(width)
+    .width(Fill)
+    .into()
+}
+
+fn latest(thread: &str) -> Task<Message> {
+    iced::widget::operation::snap_to(
+        navigation::transcript_id(thread),
+        scrollable::RelativeOffset::END,
+    )
+}
+
+enum RunItemView<'a> {
+    Reply(&'a AssistantMessage),
+    Steer(&'a SteeredMessage, bool),
+    ActivityGroup(Vec<&'a Activity>),
+    Compaction(&'a Activity),
+    Subagent(&'a DelegatedTask, &'a Thread),
+}
+
+fn build_run_items<'a>(run: &'a Run, workspace: &'a Workspace) -> Vec<RunItemView<'a>> {
+    let mut run_tasks: Vec<(&'a DelegatedTask, &'a Thread)> = workspace
+        .delegated_tasks
+        .values()
+        .filter(|task| task.parent_run == run.id)
+        .filter_map(|task| {
+            workspace
+                .threads
+                .get(&task.child_thread)
+                .map(|child| (task, child.as_ref()))
+        })
+        .collect();
+    run_tasks.sort_by(|(_, a), (_, b)| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+
+    let mut entries = Vec::new();
+    let mut placed = HashSet::new();
+    let mut pending_activities: Vec<&'a Activity> = Vec::new();
+    let mut previous_was_steer = false;
+
+    let flush_activities = |pending: &mut Vec<&'a Activity>, entries: &mut Vec<RunItemView<'a>>| {
+        if !pending.is_empty() {
+            entries.push(RunItemView::ActivityGroup(std::mem::take(pending)));
+        }
+    };
+
+    for item in run.timeline().into_iter().filter(|entry| {
+        !matches!(entry, TimelineEntry::Activity(item) if
+            item.kind == ice::orchestration::ActivityKind::Reasoning &&
+            item.status == ActivityStatus::Completed &&
+            item.detail.as_deref().is_none_or(|s| s.trim().is_empty()))
+    }) {
+        let is_steer = matches!(item, TimelineEntry::Steer(_));
+        let show_steer_marker = is_steer && !previous_was_steer;
+        previous_was_steer = is_steer;
+
+        match item {
+            TimelineEntry::Prompt => {}
+            TimelineEntry::Reply(reply) => {
+                flush_activities(&mut pending_activities, &mut entries);
+                entries.push(RunItemView::Reply(reply));
+            }
+            TimelineEntry::Steer(message) => {
+                flush_activities(&mut pending_activities, &mut entries);
+                entries.push(RunItemView::Steer(message, show_steer_marker));
+            }
+            TimelineEntry::Subagent(task_id) => {
+                if placed.insert(task_id)
+                    && let Some(task) = workspace.delegated_tasks.get(&task_id)
+                    && let Some(child) = workspace.threads.get(&task.child_thread)
+                {
+                    flush_activities(&mut pending_activities, &mut entries);
+                    entries.push(RunItemView::Subagent(task, child));
+                }
+            }
+            TimelineEntry::Activity(activity) => {
+                if activity.kind == ice::orchestration::ActivityKind::Compaction {
+                    flush_activities(&mut pending_activities, &mut entries);
+                    entries.push(RunItemView::Compaction(activity));
+                    continue;
+                }
+                if cards::mcp_presentation::is_delegate_task(activity)
+                    && activity.status != ActivityStatus::Failed
+                    && !run_tasks.is_empty()
+                {
+                    let matched = activity
+                        .detail
+                        .as_deref()
+                        .and_then(|detail| {
+                            run_tasks.iter().find(|(task, child)| {
+                                detail.contains(&task.id.to_string()) || detail.contains(&child.id)
+                            })
+                        })
+                        .or_else(|| {
+                            run_tasks
+                                .iter()
+                                .find(|(task, _)| !placed.contains(&task.id))
+                        });
+                    if let Some(&(task, child)) = matched {
+                        if placed.insert(task.id) {
+                            flush_activities(&mut pending_activities, &mut entries);
+                            entries.push(RunItemView::Subagent(task, child));
+                        }
+                        continue;
+                    }
+                }
+                pending_activities.push(activity);
+            }
+        }
+    }
+    flush_activities(&mut pending_activities, &mut entries);
+
+    let remaining: Vec<_> = run_tasks
+        .into_iter()
+        .filter(|(task, _)| !placed.contains(&task.id))
+        .collect();
+    if !remaining.is_empty() {
+        let insert_at = find_final_reply(&entries).unwrap_or(entries.len());
+        for (offset, (task, child)) in remaining.into_iter().enumerate() {
+            entries.insert(insert_at + offset, RunItemView::Subagent(task, child));
+        }
+    }
+    entries
+}
+
+fn delegated_completion_notice<'a>(
+    task_id: &str,
+    workspace: &'a Workspace,
+    cs: Colors,
+) -> Element<'a, Message> {
+    use ice::orchestration::RunStatus;
+
+    let tr = i18n::transcript();
+    let task = Uuid::parse_str(task_id)
+        .ok()
+        .and_then(|id| workspace.delegated_tasks.get(&id));
+    let child = task.and_then(|task| workspace.threads.get(&task.child_thread));
+    let status = child
+        .and_then(|thread| thread.local_runs().last())
+        .map(|run| run.status);
+    let (icon, icon_color, label) =
+        if task.is_some_and(|t| t.cancelled) || matches!(status, Some(RunStatus::Interrupted)) {
+            (lucide::CIRCLE_SLASH, cs.muted, tr.delegated_task_stopped)
+        } else if matches!(status, Some(RunStatus::Failed)) {
+            (lucide::CIRCLE_ALERT, cs.danger, tr.delegated_task_failed)
+        } else {
+            (
+                lucide::CHECK_CIRCLE_2,
+                cs.accent,
+                tr.delegated_task_completed,
+            )
+        };
+    let mut header = row![
+        icon.sized(13).color(icon_color),
+        style::ui_text(label)
+            .size(style::scaled(12.0))
+            .color(cs.muted),
+    ]
+    .spacing(6)
+    .align_y(iced::Center);
+    if let Some(child) = child {
+        let target = child.id.clone();
+        header = header.push(
+            style::control(
+                ice_desktop_client::short(&child.title, 48),
+                ButtonStyle::Quiet,
+            )
+            .size(shadcn_iced::button::Size::Xs)
+            .on_press(Message::OpenThread(target)),
+        );
+    }
+    container(header).padding([4, 2]).width(Fill).into()
+}
+
+fn find_final_reply(entries: &[RunItemView<'_>]) -> Option<usize> {
+    let is_final_position = |idx: usize| {
+        !entries[idx + 1..].iter().any(|entry| {
+            matches!(
+                entry,
+                RunItemView::ActivityGroup(_)
+                    | RunItemView::Compaction(_)
+                    | RunItemView::Subagent(_, _)
+            )
+        })
+    };
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, entry)| {
+            matches!(
+                entry,
+                RunItemView::Reply(reply)
+                    if reply.phase == Some(MessagePhase::FinalAnswer)
+                        && !reply.text.trim().is_empty()
+            )
+            .then_some(idx)
+        })
+        .or_else(|| {
+            entries.iter().enumerate().rev().find_map(|(idx, entry)| {
+                (is_final_position(idx)
+                    && matches!(
+                        entry,
+                        RunItemView::Reply(reply)
+                            if reply.phase != Some(MessagePhase::Commentary)
+                                && !reply.text.trim().is_empty()
+                    ))
+                .then_some(idx)
+            })
+        })
+        .or_else(|| {
+            entries.iter().enumerate().rev().find_map(|(idx, entry)| {
+                (is_final_position(idx)
+                    && matches!(
+                        entry,
+                        RunItemView::Reply(reply) if !reply.text.trim().is_empty()
+                    ))
+                .then_some(idx)
+            })
+        })
+}
+
+fn build_prompt_skills<'a>(
+    providers: Option<&'a ProviderCatalogs>,
+    cached_skills: &[&'a Skill],
+    preferred_instance: Option<&str>,
+) -> HashMap<&'a str, &'a Skill> {
+    let mut map = HashMap::new();
+    let mut register = |skill: &'a Skill| {
+        if skill.enabled && skill.user_invocable != Some(false) {
+            map.entry(skill.name.as_str()).or_insert(skill);
+        }
+    };
+    for &skill in cached_skills {
+        register(skill);
+    }
+    if let Some(catalogs) = providers {
+        if let Some(instance) = preferred_instance
+            && let Some(catalog) = catalogs.get(instance)
+        {
+            for skill in &catalog.runtime.inventory.skills {
+                register(skill);
+            }
+        }
+        for catalog in catalogs.values() {
+            for skill in &catalog.runtime.inventory.skills {
+                register(skill);
+            }
+        }
+    }
+    map
+}
+
+fn side_chat_context_divider<'a>(
+    workspace: &'a Workspace,
+    parent_id: &str,
+    embedded: bool,
+    cs: Colors,
+) -> Element<'a, Message> {
+    let pt = i18n::panels();
+    let parent_title = workspace
+        .threads
+        .get(parent_id)
+        .map(|thread| thread.title.as_str())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(pt.side_chat_parent_thread);
+    let label_row = row![
+        lucide::MESSAGES_SQUARE.sized(12).color(cs.muted),
+        style::ui_text(pt.side_chat_context_from)
+            .size(style::text_xs())
+            .color(cs.muted),
+        style::ui_text("·").size(style::text_xs()).color(cs.muted),
+        style::ui_text(ice_desktop_client::short(parent_title, 42))
+            .size(style::text_xs())
+            .font(if embedded {
+                style::ui_font()
+            } else {
+                style::ui_font_medium()
+            })
+            .color(if embedded { cs.muted } else { cs.text }),
+    ]
+    .spacing(5)
+    .align_y(iced::Center);
+    let badge: Element<'a, Message> = if embedded {
+        container(label_row).padding([2, 6]).into()
+    } else {
+        ice_ui::tooltip::tooltip(
+            style::bordered_surface(
+                style::control_with(label_row, ButtonStyle::Quiet)
+                    .size(shadcn_iced::button::Size::Xs)
+                    .padding_x(8.0)
+                    .on_press(Message::OpenThread(parent_id.to_owned())),
+                cs.surface_subtle,
+                cs.border_subtle,
+                Radius::PILL,
+            ),
+            pt.side_chat_open_parent,
+        )
+        .into()
+    };
+    let line = || container(style::hairline_h(cs.border_subtle, 0.0)).width(Fill);
+    container(
+        row![line(), badge, line()]
+            .spacing(10)
+            .align_y(iced::Center),
+    )
+    .padding([2, 0])
+    .width(Fill)
+    .into()
+}

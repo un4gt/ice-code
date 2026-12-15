@@ -3183,47 +3183,183 @@ dependencies = [
 name = "ice-desktop"
 version = "0.5.0"
 dependencies = [
- "accesskit",
- "accesskit_windows",
- "alacritty_terminal",
  "clap",
- "clipboard-win",
- "cosmic-text",
  "embed-resource",
  "ice",
+ "ice-desktop-app",
+ "ice-desktop-updater",
+ "rfd",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ice-desktop-app"
+version = "0.5.0"
+dependencies = [
+ "ice",
  "ice-code-server",
+ "ice-desktop-composer",
+ "ice-desktop-i18n",
+ "ice-desktop-panels",
+ "ice-desktop-platform",
+ "ice-desktop-settings",
  "ice-desktop-syntax",
+ "ice-desktop-terminal",
+ "ice-desktop-transcript",
+ "ice-desktop-updater",
+ "ice-desktop-usage",
  "ice-ui",
  "iced",
  "iced_renderer",
  "iced_runtime",
  "image",
- "mime_guess",
- "notify",
  "open",
- "percent-encoding",
- "pulldown-cmark",
- "regex",
- "resvg",
- "rfd",
- "scraper",
- "semver",
  "serde",
  "serde_json",
  "shadcn-iced",
- "sys-locale",
  "tempfile",
  "time",
  "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ice-desktop-client"
+version = "0.5.0"
+dependencies = [
+ "cosmic-text",
+ "ice",
+ "ice-desktop-i18n",
+ "ice-desktop-platform",
+ "ice-ui",
+ "iced",
+ "image",
+ "mime_guess",
+ "percent-encoding",
+ "regex",
+ "resvg",
+ "serde",
+ "serde_json",
+ "shadcn-iced",
+ "time",
+ "tokio",
  "tokio-tungstenite",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ice-desktop-composer"
+version = "0.5.0"
+dependencies = [
+ "cosmic-text",
+ "ice",
+ "ice-code-server",
+ "ice-desktop-client",
+ "ice-desktop-i18n",
+ "ice-desktop-platform",
+ "ice-ui",
+ "iced",
+ "image",
+ "open",
+ "rfd",
+ "serde_json",
+ "shadcn-iced",
+ "tempfile",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ice-desktop-i18n"
+version = "0.5.0"
+dependencies = [
+ "ice",
+ "serde",
+ "sys-locale",
+ "time",
+]
+
+[[package]]
+name = "ice-desktop-panels"
+version = "0.5.0"
+dependencies = [
+ "ice",
+ "ice-code-server",
+ "ice-desktop-client",
+ "ice-desktop-i18n",
+ "ice-desktop-platform",
+ "ice-desktop-syntax",
+ "ice-ui",
+ "ice-workspace",
+ "iced",
+ "iced_runtime",
+ "image",
+ "open",
+ "rfd",
+ "shadcn-iced",
+ "tempfile",
+ "time",
+ "tokio",
  "unicode-segmentation",
  "url",
  "uuid",
- "velopack",
+]
+
+[[package]]
+name = "ice-desktop-platform"
+version = "0.5.0"
+dependencies = [
+ "accesskit",
+ "accesskit_windows",
+ "clipboard-win",
+ "ice",
+ "ice-desktop-i18n",
+ "iced_core",
+ "iced_futures",
+ "iced_runtime",
+ "image",
+ "open",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
  "windows 0.62.2",
- "windows-sys 0.61.2",
  "winreg 0.56.0",
  "zbus",
+]
+
+[[package]]
+name = "ice-desktop-settings"
+version = "0.5.0"
+dependencies = [
+ "ice",
+ "ice-desktop-client",
+ "ice-desktop-i18n",
+ "ice-desktop-platform",
+ "ice-desktop-syntax",
+ "ice-ui",
+ "iced",
+ "iced_renderer",
+ "image",
+ "open",
+ "rfd",
+ "serde",
+ "serde_json",
+ "shadcn-iced",
+ "tempfile",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -3242,6 +3378,80 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-highlight",
  "tree-sitter-language",
+]
+
+[[package]]
+name = "ice-desktop-terminal"
+version = "0.5.0"
+dependencies = [
+ "alacritty_terminal",
+ "cosmic-text",
+ "ice",
+ "ice-desktop-i18n",
+ "ice-ui",
+ "iced",
+ "shadcn-iced",
+ "tokio",
+]
+
+[[package]]
+name = "ice-desktop-transcript"
+version = "0.5.0"
+dependencies = [
+ "base64 0.22.1",
+ "cosmic-text",
+ "ice",
+ "ice-code-mcp",
+ "ice-desktop-client",
+ "ice-desktop-i18n",
+ "ice-desktop-platform",
+ "ice-ui",
+ "ice-workspace",
+ "iced",
+ "iced_runtime",
+ "image",
+ "open",
+ "percent-encoding",
+ "pulldown-cmark",
+ "scraper",
+ "serde",
+ "serde_json",
+ "shadcn-iced",
+ "tempfile",
+ "time",
+ "tokio",
+ "unicode-segmentation",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ice-desktop-updater"
+version = "0.5.0"
+dependencies = [
+ "ice",
+ "ice-desktop-i18n",
+ "ice-desktop-platform",
+ "iced_futures",
+ "iced_runtime",
+ "semver",
+ "tokio",
+ "velopack",
+]
+
+[[package]]
+name = "ice-desktop-usage"
+version = "0.5.0"
+dependencies = [
+ "ice",
+ "ice-desktop-i18n",
+ "ice-desktop-platform",
+ "ice-ui",
+ "iced",
+ "shadcn-iced",
+ "tempfile",
+ "time",
+ "uuid",
 ]
 
 [[package]]
@@ -3421,11 +3631,19 @@ dependencies = [
 name = "ice-ui"
 version = "0.5.0"
 dependencies = [
+ "ice",
+ "ice-desktop-i18n",
  "iced",
+ "iced_renderer",
  "iced_tiny_skia",
+ "image",
+ "resvg",
+ "serde",
  "shadcn-iced",
+ "time",
  "tokio",
  "unicode-segmentation",
+ "uuid",
 ]
 
 [[package]]

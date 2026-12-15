@@ -1,0 +1,98 @@
+use super::Locale;
+
+pub struct Text {
+    pub cancel: &'static str,
+    pub close: &'static str,
+    pub save: &'static str,
+    pub saving: &'static str,
+    pub delete: &'static str,
+    pub remove: &'static str,
+    pub reset: &'static str,
+    pub retry: &'static str,
+    pub refresh: &'static str,
+    pub back: &'static str,
+    pub edit: &'static str,
+    pub add: &'static str,
+    pub open: &'static str,
+    pub clear: &'static str,
+    pub done: &'static str,
+    pub enabled: &'static str,
+    pub disabled: &'static str,
+    pub loading: &'static str,
+    pub default_label: &'static str,
+    pub custom: &'static str,
+    pub settings: &'static str,
+    pub search: &'static str,
+    pub clear_search: &'static str,
+    pub hide: &'static str,
+    #[cfg(windows)]
+    pub off: &'static str,
+    pub all: &'static str,
+}
+
+const EN: Text = Text {
+    cancel: "Cancel",
+    close: "Close",
+    save: "Save",
+    saving: "Saving…",
+    delete: "Delete",
+    remove: "Remove",
+    reset: "Reset",
+    retry: "Retry",
+    refresh: "Refresh",
+    back: "Back",
+    edit: "Edit",
+    add: "Add",
+    open: "Open",
+    clear: "Clear",
+    done: "Done",
+    enabled: "Enabled",
+    disabled: "Disabled",
+    loading: "Loading…",
+    default_label: "Default",
+    custom: "Custom",
+    settings: "Settings",
+    search: "Search",
+    clear_search: "Clear search",
+    hide: "Hide",
+    #[cfg(windows)]
+    off: "Off",
+    all: "All",
+};
+
+const ZH_CN: Text = Text {
+    cancel: "取消",
+    close: "关闭",
+    save: "保存",
+    saving: "保存中…",
+    delete: "删除",
+    remove: "移除",
+    reset: "重置",
+    retry: "重试",
+    refresh: "刷新",
+    back: "返回",
+    edit: "编辑",
+    add: "添加",
+    open: "打开",
+    clear: "清除",
+    done: "完成",
+    enabled: "已启用",
+    disabled: "已停用",
+    loading: "加载中…",
+    default_label: "默认",
+    custom: "自定义",
+    settings: "设置",
+    search: "搜索",
+    clear_search: "清除搜索",
+    hide: "隐藏",
+    #[cfg(windows)]
+    off: "关闭",
+    all: "全部",
+};
+
+pub(super) const fn text(locale: Locale) -> &'static Text {
+    match locale {
+        Locale::En => &EN,
+        Locale::ZhCn => &ZH_CN,
+    }
+}

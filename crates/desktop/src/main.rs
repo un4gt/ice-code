@@ -14,9 +14,7 @@ use windows_sys::Win32::{
 };
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-mod activation;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-mod app;
+use ice_desktop_app as app;
 
 #[derive(Parser)]
 #[command(version, about = "Open the ice code desktop.")]
@@ -41,14 +39,11 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var("WGPU_BACKEND", "dx12") };
     }
 
-    #[cfg(target_os = "windows")]
-    velopack::VelopackApp::build()
-        .on_before_uninstall_fast_callback(|_| {
-            app::cleanup_cli_on_uninstall();
-        })
-        .run();
-    #[cfg(target_os = "linux")]
-    velopack::VelopackApp::build().run();
+    #[cfg(any(windows, target_os = "linux"))]
+    ice_desktop_updater::initialize(
+        #[cfg(windows)]
+        app::cleanup_cli_on_uninstall,
+    );
 
     #[cfg(all(windows, not(debug_assertions)))]
     if !has_standard_handle(STD_OUTPUT_HANDLE) && !has_standard_handle(STD_ERROR_HANDLE) {

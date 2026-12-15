@@ -73,9 +73,9 @@ pub fn frame_document(source: &str, published: bool) -> String {
 }
 
 /// The browser must never give a generated document the privileges of a local HTML file.
-pub fn browser_preview(source: &str) -> String {
+pub fn browser_preview(source: &str, published: bool) -> String {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let document = frame_document(source, false);
+    let document = frame_document(source, published);
     format!(
         r#"<!doctype html><meta charset="utf-8"><title>Visualization</title><style>html,body,iframe{{margin:0;width:100%;height:100%;border:0;display:block}}</style><iframe title="Visualization" sandbox="allow-scripts" referrerpolicy="no-referrer" src="data:text/html;charset=utf-8;base64,{}"></iframe>"#,
         STANDARD.encode(document)

@@ -1,0 +1,32 @@
+[package]
+name = "ice-desktop-platform"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+ice = { path = "../core" }
+ice-desktop-i18n = { path = "../desktop-i18n" }
+iced_core = "0.14"
+iced_futures = { version = "0.14", features = ["tokio"] }
+iced_runtime = "0.14"
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+open = "5"
+percent-encoding = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+url.workspace = true
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
+
+[target.'cfg(windows)'.dependencies]
+accesskit = "0.25.2"
+accesskit_windows = "0.35.2"
+clipboard-win = { version = "5.4", features = ["std"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Data_Xml_Dom", "UI_Notifications", "Foundation", "Win32_Media_Audio"] }
+winreg = "0.56"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }

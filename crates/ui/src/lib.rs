@@ -1,7 +1,22 @@
 //! Compact desktop UI components layered over `shadcn-iced` primitives.
 
-use iced::{Color, Shadow, Theme, Vector, border, widget::container};
+use iced::{Color, Shadow, Vector, border, widget::container};
 use shadcn_iced::{menu::menu_tokens, theme::alpha, tokens};
+
+pub type Renderer = iced::Renderer;
+pub type Theme = iced::Theme;
+pub type Element<'a, Message> = iced::Element<'a, Message, Theme, Renderer>;
+
+pub mod brand;
+pub mod motion;
+pub mod panels;
+pub mod scrolling;
+pub mod shortcuts;
+pub mod snooze;
+pub mod style;
+pub mod titlebar;
+pub mod usage;
+pub mod window;
 
 pub mod breadcrumb;
 pub mod button;
@@ -145,3 +160,6 @@ pub fn segmented_item(theme: &Theme, active: bool, hovered: bool) -> container::
         }
     }
 }
+
+#[cfg(feature = "test-interface")]
+pub mod test_interface;

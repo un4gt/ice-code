@@ -1,0 +1,14 @@
+[package]
+name = "ice-desktop-updater"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+ice = { path = "../core" }
+ice-desktop-i18n = { path = "../desktop-i18n" }
+ice-desktop-platform = { path = "../desktop-platform" }
+iced_futures = { version = "0.14", features = ["tokio"] }
+iced_runtime = "0.14"
+semver = "1"
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+velopack = "1.2.161"

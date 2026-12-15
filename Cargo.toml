@@ -5,12 +5,22 @@ members = [
     "crates/cli",
     "crates/core",
     "crates/desktop",
+    "crates/desktop-app",
+    "crates/desktop-client",
+    "crates/desktop-composer",
+    "crates/desktop-i18n",
+    "crates/desktop-panels",
+    "crates/desktop-platform",
+    "crates/desktop-settings",
     "crates/desktop-syntax",
+    "crates/desktop-terminal",
+    "crates/desktop-transcript",
+    "crates/desktop-updater",
+    "crates/desktop-usage",
     "crates/grammar-api",
     "crates/grammars",
     "crates/iced-cpui",
     "crates/installer",
-    "crates/server",
     "crates/mcp",
     "crates/providers/acp",
     "crates/providers/antigravity",
@@ -19,6 +29,7 @@ members = [
     "crates/providers/common",
     "crates/providers/opencode",
     "crates/providers/pi",
+    "crates/server",
     "crates/ui",
     "crates/workspace",
 ]
@@ -41,8 +52,8 @@ native-tls = "0.2"
 actix-web = { version = "4.20.0", default-features = false }
 clap = "4.6.9"
 clap_complete = "4.6.12"
-iced = { version = "=0.14.0", default-features = false }
-shadcn-iced = { version = "0.3.1", default-features = false }
+iced = { version = "=0.14.0", default-features = false, features = ["advanced", "tiny-skia", "wgpu"] }
+shadcn-iced = { version = "0.3.1", default-features = false, features = ["geist", "lucide"] }
 tokio = "1"
 url = "2.5.9"
 

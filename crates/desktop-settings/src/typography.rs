@@ -1,0 +1,122 @@
+use ice_ui::select::select;
+use iced::{Element, widget::column};
+use shadcn_iced::switch::switch;
+
+use super::{Message, group, separator, setting_keyed};
+use crate::i18n;
+pub use ice_desktop_client::typography::*;
+pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
+    let t = i18n::settings();
+    group(
+        t.typography_group,
+        column![
+            setting_keyed(
+                "Interface font",
+                t.ui_font_title,
+                t.ui_font_desc,
+                select(Some(preferences.ui_font), Message::UiFont).options(TextFont::ALL)
+            ),
+            separator(),
+            setting_keyed(
+                "Interface font size",
+                t.ui_font_size_title,
+                t.ui_font_size_desc,
+                select(Some(preferences.ui_size), Message::UiFontSize)
+                    .options(Typography::MIN_UI_SIZE..=Typography::MAX_UI_SIZE)
+                    .compact()
+            ),
+            separator(),
+            setting_keyed(
+                "Chat font",
+                t.chat_font_title,
+                t.chat_font_desc,
+                select(Some(preferences.chat_font), Message::ChatFont).options(TextFont::ALL)
+            ),
+            separator(),
+            setting_keyed(
+                "Chat font size",
+                t.chat_font_size_title,
+                t.chat_font_size_desc,
+                select(Some(preferences.chat_size), Message::ChatFontSize)
+                    .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
+                    .compact()
+            ),
+            separator(),
+            setting_keyed(
+                "Input font",
+                t.input_font_title,
+                t.input_font_desc,
+                select(Some(preferences.input_font), Message::InputFont).options(TextFont::ALL)
+            ),
+            separator(),
+            setting_keyed(
+                "Input font size",
+                t.input_font_size_title,
+                t.input_font_size_desc,
+                select(Some(preferences.input_size), Message::InputFontSize)
+                    .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
+                    .compact()
+            ),
+            separator(),
+            setting_keyed(
+                "Word wrap",
+                t.word_wrap_title,
+                t.word_wrap_desc,
+                switch(preferences.wrap_code).on_toggle(Message::WrapCode)
+            ),
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ResetUiTypography;
+
+    impl Drop for ResetUiTypography {
+        fn drop(&mut self) {
+            Typography::DEFAULTS.apply_ui();
+        }
+    }
+
+    #[test]
+    fn ui_typography_defaults_deserialize_clamps_and_applies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _reset = ResetUiTypography;
+        assert_eq!(Typography::DEFAULTS.ui_font, TextFont::Default);
+        assert_eq!(Typography::DEFAULTS.ui_size, Typography::DEFAULT_UI_SIZE);
+        assert!((Typography::DEFAULTS.ui_scale() - 1.0).abs() < f32::EPSILON);
+
+        // Existing configs without ui_font / ui_size must keep loading with defaults.
+        let legacy: Typography = serde_json::from_str(
+            r#"{"chat_font":"serif","input_font":"monospace","chat_size":14,"input_size":13,"wrap_code":false}"#,
+        )?;
+        assert_eq!(legacy.ui_font, TextFont::Default);
+        assert_eq!(legacy.ui_size, Typography::DEFAULT_UI_SIZE);
+        assert_eq!(legacy.chat_font, TextFont::Serif);
+        assert_eq!(legacy.input_font, TextFont::Monospace);
+
+        let clamped_low = Typography {
+            ui_size: 2,
+            ..Typography::DEFAULTS
+        };
+        assert_eq!(clamped_low.ui_size(), f32::from(Typography::MIN_UI_SIZE));
+        let clamped_high = Typography {
+            ui_size: 99,
+            ..Typography::DEFAULTS
+        };
+        assert_eq!(clamped_high.ui_size(), f32::from(Typography::MAX_UI_SIZE));
+
+        let custom = Typography {
+            ui_font: TextFont::Serif,
+            ui_size: 16,
+            ..Typography::DEFAULTS
+        };
+        custom.apply_ui();
+        assert_eq!(ice_ui::ui_font_family(), ice_ui::FontFamily::Serif);
+        assert!((ice_ui::ui_scale() - (16.0 / 11.0)).abs() < 1e-5);
+        assert!((ice_ui::scaled(11.0) - 16.0).abs() < 1e-4);
+        Ok(())
+    }
+}

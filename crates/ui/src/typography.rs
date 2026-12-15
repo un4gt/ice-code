@@ -2,7 +2,7 @@
 
 use std::{
     cell::Cell,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, Ordering},
 };
 
 use iced::{Font, font, widget::text};
@@ -89,7 +89,7 @@ struct State {
 
 static ACTIVE_FAMILY: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
-static ACTIVE_CJK_MODE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CJK_MODE: AtomicU8 = AtomicU8::new(0);
 
 thread_local! {
     static THREAD_OVERRIDE: Cell<Option<State>> = const { Cell::new(None) };
@@ -129,7 +129,7 @@ pub fn set_thread_ui_typography(family: FontFamily, scale: f32) {
 
 /// Updates the process-wide CJK UI font hint (selects crisp `Microsoft YaHei UI` on Windows).
 pub fn set_ui_cjk_mode(enabled: bool) {
-    ACTIVE_CJK_MODE.store(enabled, Ordering::Relaxed);
+    ACTIVE_CJK_MODE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
 }
 
 /// Updates the current thread's CJK UI font hint without affecting sibling test threads.
@@ -142,7 +142,11 @@ pub fn ui_cjk_mode() -> bool {
     if let Some(enabled) = THREAD_CJK_OVERRIDE.with(Cell::get) {
         return enabled;
     }
-    ACTIVE_CJK_MODE.load(Ordering::Relaxed)
+    match ACTIVE_CJK_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => ice_desktop_i18n::current() == ice_desktop_i18n::Locale::ZhCn,
+    }
 }
 
 /// Active interface scale factor (`1.0` at the default UI font size).

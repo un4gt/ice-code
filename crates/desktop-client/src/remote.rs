@@ -1,0 +1,415 @@
+mod chat;
+
+use std::{collections::BTreeMap, fmt, io, time::Duration};
+
+use ice::http::{Client, Method, Options, header};
+use ice::{
+    environment::Preferences,
+    orchestration::ProviderModel,
+    provider::{ProviderCatalog, ProviderCatalogs, ProviderDriver, ProviderRuntime},
+};
+use iced::futures::{SinkExt, Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{net::TcpStream, time::timeout};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use url::Url;
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[derive(Clone)]
+pub struct Remote {
+    origin: Url,
+    cookie: String,
+    project_edits: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl fmt::Debug for Remote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Remote")
+            .field("origin", &self.origin.origin().ascii_serialization())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub notification_threads:
+        Option<BTreeMap<String, ice_desktop_platform::notifications::Observation>>,
+    pub label: String,
+    pub project_provider_mutation: bool,
+    pub preferences: Preferences,
+    pub providers: ProviderCatalogs,
+    pub workspace: ice::orchestration::Workspace,
+    pub instances: Value,
+}
+
+impl Remote {
+    pub async fn pair(link: String) -> io::Result<Self> {
+        let mut origin =
+            Url::parse(link.trim()).map_err(|_| io::Error::other("Invalid pairing URL"))?;
+        if !matches!(origin.scheme(), "https" | "http")
+            || origin.host().is_none()
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+        {
+            return Err(io::Error::other(
+                "Use the HTTP or HTTPS pairing URL from ice-server",
+            ));
+        }
+        let token = origin
+            .fragment()
+            .and_then(|fragment| fragment.strip_prefix("token="))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| io::Error::other("The pairing URL needs a token"))?
+            .to_owned();
+        origin.set_fragment(None);
+        origin.set_query(None);
+        origin.set_path("/");
+        let client = Client::new(Options {
+            use_env_proxy: true,
+            timeout: Some(Duration::from_secs(12)),
+            ..Options::default()
+        })?;
+        let res = client
+            .request(
+                Method::POST,
+                origin
+                    .join("api/auth/browser-session")
+                    .map_err(io::Error::other)?,
+            )
+            .json(&json!({"credential":token}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let cookie = res
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .filter(|value| value.contains('='))
+            .ok_or_else(|| io::Error::other("Remote server did not issue a session cookie"))?
+            .to_owned();
+        Ok(Self {
+            origin,
+            cookie,
+            project_edits: Default::default(),
+        })
+    }
+
+    pub async fn visualization(
+        &self,
+        thread: &str,
+        reply: uuid::Uuid,
+        path: &str,
+    ) -> io::Result<String> {
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .map_err(|_| io::Error::other("Invalid server URL"))?
+            .clear()
+            .extend([
+                "api",
+                "orchestration",
+                "threads",
+                thread,
+                "visualizations",
+                &reply.to_string(),
+            ]);
+        url.query_pairs_mut().append_pair("path", path);
+        let client = Client::new(Options {
+            use_env_proxy: true,
+            timeout: Some(Duration::from_secs(15)),
+            ..Options::default()
+        })?;
+        let mut response = client
+            .get(url)
+            .header(header::COOKIE, &self.cookie)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len() + chunk.len() > 52 * 1024 * 1024 {
+                return Err(io::Error::other("HTML response too large"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let source: String = serde_json::from_slice(&bytes)?;
+        if source.len() > 25 * 1024 * 1024 + 2048 {
+            return Err(io::Error::other("HTML document too large"));
+        }
+        Ok(source)
+    }
+
+    async fn socket(&self) -> io::Result<Socket> {
+        let mut url = self.origin.join("ws").map_err(io::Error::other)?;
+        url.set_scheme(if self.origin.scheme() == "https" {
+            "wss"
+        } else {
+            "ws"
+        })
+        .map_err(|_| io::Error::other("Invalid WebSocket URL"))?;
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(io::Error::other)?;
+        request
+            .headers_mut()
+            .insert("Cookie", self.cookie.parse().map_err(io::Error::other)?);
+        timeout(Duration::from_secs(12), connect_async(request))
+            .await
+            .map_err(io::Error::other)?
+            .map(|(socket, _)| socket)
+            .map_err(io::Error::other)
+    }
+
+    pub async fn set_project_provider(
+        &self,
+        project: String,
+        id: String,
+        enabled: Option<bool>,
+    ) -> io::Result<()> {
+        // This wire format replaces the entire project record. Read it under the same
+        // lock as the write so a second pending switch preserves the first one.
+        let _edit = self.project_edits.lock().await;
+        let settings = self.request("server.getSettings", json!({})).await?;
+        let mut record: ice::provider::ProjectProviderSettings = serde_json::from_value(
+            settings["projectSettingsOverrides"]
+                .get(&project)
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        )?;
+        record.set_enabled(&id, enabled);
+        let entry = (!record.is_empty()).then_some(record);
+        self.call(
+            "server.updateSettings",
+            json!({"patch":{"projectSettingsOverrides":{project:entry}}}),
+        )
+        .await
+    }
+
+    pub async fn call(&self, method: &str, payload: Value) -> io::Result<()> {
+        self.request(method, payload).await.map(|_| ())
+    }
+
+    pub async fn request(&self, method: &str, payload: Value) -> io::Result<Value> {
+        let mut socket = self.socket().await?;
+        let limit = if method == "server.antigravityAction" {
+            900
+        } else {
+            150
+        };
+        timeout(Duration::from_secs(limit), async {
+            request(&mut socket, 1, method, payload).await?;
+            let result = receive(&mut socket).await?;
+            if result["exit"]["_tag"] != "Success" {
+                let message = result["exit"]["cause"][0]["defect"]
+                    .as_str()
+                    .unwrap_or("Remote server rejected the operation");
+                return Err(io::Error::other(message.to_owned()));
+            }
+            Ok(result["exit"]["value"].clone())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub fn watch(self) -> impl Stream<Item = Result<Snapshot, String>> {
+        iced::stream::channel(4, async move |mut output| {
+            let result: io::Result<()> = async {
+                let mut socket = self.socket().await?;
+                request(&mut socket, 1, "subscribeServerConfig", json!({})).await?;
+                request(
+                    &mut socket,
+                    2,
+                    "orchestration.subscribeShell",
+                    json!({"includeReviewGuideStatuses":true}),
+                )
+                .await?;
+                let mut state = Snapshot::default();
+                loop {
+                    let received = receive(&mut socket).await?;
+                    let values = received["values"]
+                        .as_array()
+                        .ok_or_else(|| io::Error::other("Remote subscription ended"))?;
+                    for event in values {
+                        if received["requestId"] == 2 {
+                            state.workspace = chat::shell(&event["snapshot"])?;
+                            if let Some(statuses) = event.get("reviewGuideStatuses") {
+                                state.workspace.pull_request_guides =
+                                    serde_json::from_value(statuses.clone())?;
+                            }
+                            state.notification_threads =
+                                event["snapshot"]["threads"].as_array().map(|rows| {
+                                    rows.iter()
+                                        .filter_map(|row| {
+                                            Some((
+                                                row["id"].as_str()?.into(),
+                                                ice_desktop_platform::notifications::Observation::shell(row),
+                                            ))
+                                        })
+                                        .collect()
+                                });
+                        } else if event["type"] == "snapshot" {
+                            let config = &event["config"];
+                            state.project_provider_mutation = config["environment"]["capabilities"]
+                                ["projectProviderMutation"]
+                                == true;
+                            state.label = config["environment"]["label"]
+                                .as_str()
+                                .unwrap_or("Remote environment")
+                                .to_owned();
+                            state.preferences = serde_json::from_value(config["settings"].clone())?;
+                            state.instances = config["settings"]["providerInstances"].clone();
+                            state.catalogs(&config["providers"])?;
+                        } else if event["type"] == "providerStatuses" {
+                            state.catalogs(&event["payload"]["providers"])?;
+                        }
+                    }
+                    if !state.label.is_empty() && output.send(Ok(state.clone())).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = output.send(Err(error.to_string())).await;
+            }
+        })
+    }
+}
+
+async fn request(socket: &mut Socket, id: u32, method: &str, payload: Value) -> io::Result<()> {
+    socket
+        .send(Message::text(
+            json!({"_tag":"Request","id":id,"tag":method,"payload":payload}).to_string(),
+        ))
+        .await
+        .map_err(io::Error::other)
+}
+
+async fn receive(socket: &mut Socket) -> io::Result<Value> {
+    while let Some(frame) = socket.next().await {
+        match frame.map_err(io::Error::other)? {
+            Message::Text(text) => return Ok(serde_json::from_str(&text)?),
+            Message::Close(_) => break,
+            Message::Ping(_) => socket.flush().await.map_err(io::Error::other)?,
+            _ => {}
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "Remote connection closed",
+    ))
+}
+
+impl Snapshot {
+    fn catalogs(&mut self, providers: &Value) -> io::Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Status {
+            instance_id: String,
+            display_name: Option<String>,
+            enabled: bool,
+            installed: bool,
+            version: Option<String>,
+            resolved_path: Option<std::path::PathBuf>,
+            discovery_source: Option<String>,
+            availability: String,
+            checked_at: String,
+            message: Option<String>,
+            models: Vec<Value>,
+        }
+        let mut catalogs = BTreeMap::new();
+        for raw in providers
+            .as_array()
+            .ok_or_else(|| io::Error::other("Missing provider catalog"))?
+        {
+            let Ok(driver) = serde_json::from_value::<ProviderDriver>(raw["driver"].clone()) else {
+                continue;
+            };
+            let status: Status = serde_json::from_value(raw.clone())?;
+            let environment_enabled = self.instances[&status.instance_id]["enabled"]
+                .as_bool()
+                .unwrap_or(status.enabled);
+            let id = status.instance_id;
+            let config = &self.instances[&id]["config"];
+            let project_enabled = self
+                .preferences
+                .project_settings_overrides
+                .iter()
+                .filter_map(|(project, prefs)| {
+                    Some((project.clone(), prefs.provider_instances.get(&id)?.enabled?))
+                })
+                .collect();
+            let models = status
+                .models
+                .iter()
+                .filter_map(|model| {
+                    let mut entry = ProviderModel {
+                        slug: model["slug"].as_str()?.into(),
+                        name: model["name"].as_str()?.into(),
+                        is_default: model["isDefault"].as_bool().unwrap_or(false),
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        supports_fast: false,
+                        fast_service_tier: None,
+                    };
+                    ice::provider::apply_option_descriptors(&model["capabilities"], &mut entry);
+                    Some(entry)
+                })
+                .collect();
+            catalogs.insert(
+                id.clone(),
+                ProviderCatalog {
+                    instance_settings: driver
+                        .has_launch_settings()
+                        .then(|| {
+                            ice::provider::instance::Settings::default()
+                                .read_instance(&self.instances[&id])
+                        })
+                        .transpose()?,
+                    instance_id: id,
+                    display_name: status.display_name.unwrap_or_else(|| driver.label().into()),
+                    driver,
+                    enabled: environment_enabled,
+                    project_enabled,
+                    command: config["binaryPath"].as_str().map(str::to_owned),
+                    runtime: ProviderRuntime {
+                        inventory: serde_json::from_value(raw.clone()).unwrap_or_default(),
+                        usage_limits: serde_json::from_value(raw["usageLimits"].clone()).ok(),
+                        install_bytes: raw["installBytes"].as_u64(),
+                        managed_runtime: raw["managedRuntime"].as_bool().unwrap_or_default(),
+                        runtime_missing: raw["runtimeMissing"].as_bool().unwrap_or_default(),
+                        usage_status: raw["usageStatus"].as_str().map(str::to_owned),
+                        version: status.version,
+                        resolved_path: status.resolved_path,
+                        discovery_source: status.discovery_source,
+                        claude_model_routes: Default::default(),
+                        auth_label: raw["auth"]["label"].as_str().map(str::to_owned),
+                        environment_auth: raw["auth"]["fromEnvironment"]
+                            .as_bool()
+                            .unwrap_or_default(),
+                        auth: serde_json::from_value(raw["auth"]["status"].clone())
+                            .unwrap_or_default(),
+                    },
+                    custom_models: config
+                        .get("customModels")
+                        .map(|value| serde_json::from_value(value.clone()))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    models,
+                    installed: status.installed,
+                    available: status.availability == "available",
+                    checked_at: status.checked_at,
+                    error: status.message,
+                },
+            );
+        }
+        self.providers = catalogs;
+        Ok(())
+    }
+}

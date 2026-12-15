@@ -1,0 +1,47 @@
+[package]
+name = "ice-desktop-app"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["wasm-grammars"]
+wasm-grammars = ["ice-desktop-syntax/wasm-grammars"]
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+ice = { path = "../core" }
+ice-code-server = { path = "../server" }
+ice-desktop-composer = { path = "../desktop-composer" }
+ice-desktop-i18n = { path = "../desktop-i18n" }
+ice-desktop-panels = { path = "../desktop-panels" }
+ice-desktop-platform = { path = "../desktop-platform" }
+ice-desktop-settings = { path = "../desktop-settings" }
+ice-desktop-syntax = { path = "../desktop-syntax", default-features = false }
+ice-desktop-terminal = { path = "../desktop-terminal" }
+ice-desktop-transcript = { path = "../desktop-transcript" }
+ice-desktop-updater = { path = "../desktop-updater" }
+ice-desktop-usage = { path = "../desktop-usage" }
+ice-ui = { path = "../ui" }
+iced = { workspace = true, features = ["tokio", "advanced-shaping", "image"] }
+iced_renderer = { version = "=0.14.0", features = ["cpui"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shadcn-iced.workspace = true
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+url.workspace = true
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { workspace = true, features = ["x11"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dev-dependencies]
+ice-desktop-composer = { path = "../desktop-composer", features = ["test-support"] }
+ice-desktop-i18n = { path = "../desktop-i18n", features = ["test-locale"] }
+ice-desktop-panels = { path = "../desktop-panels", features = ["test-support"] }
+ice-desktop-settings = { path = "../desktop-settings", features = ["test-support"] }
+ice-desktop-syntax = { path = "../desktop-syntax", default-features = false, features = ["test-support"] }
+ice-ui = { path = "../ui", features = ["test-motion", "test-interface"] }
+iced_runtime = "0.14"

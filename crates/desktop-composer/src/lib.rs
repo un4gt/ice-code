@@ -1,0 +1,1373 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+use ice::client::ChatService;
+use ice::client::{MAX_ATTACHMENTS, MessageTarget, OutgoingMessage};
+use ice::orchestration::{ModelSelection, Run, Thread, Workspace, timestamp};
+use ice::provider::DispatchMode;
+use ice::provider::ProviderCatalogs;
+use iced::{
+    Task,
+    widget::{image::Handle as ImageHandle, markdown, text_editor},
+};
+use uuid::Uuid;
+
+use ice_desktop_client::{file_mention, gallery, preferences::FollowUpBehavior};
+use ice_desktop_i18n as i18n;
+use ice_ui::{brand, motion, scrolling, shortcuts::Shortcut, style};
+pub use view::ViewSettings;
+
+mod approval;
+#[cfg(windows)]
+use ice_desktop_platform::clipboard;
+
+mod model_picker;
+mod preedit;
+pub mod primary_action;
+mod prompt;
+
+mod skill_text;
+mod suggestions;
+pub use model_picker::Defaults;
+
+mod questions;
+mod view;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct Target {
+    project: String,
+    thread: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Edit(text_editor::Action),
+    CopyFileSelection {
+        cut: bool,
+    },
+    #[cfg(windows)]
+    SetText(String),
+    Suggest(suggestions::Event),
+    FeedbackResult(Target, String, Result<String, String>),
+    ModelPicker(model_picker::Message),
+    Approval(approval::Message),
+    Question(questions::Message),
+    Attach,
+    #[cfg(windows)]
+    PasteFiles(clipboard::Source),
+    Picked {
+        target: Target,
+        files: Result<Vec<DraftFile>, String>,
+    },
+    ThumbnailLoaded {
+        path: PathBuf,
+        result: Result<ImageHandle, String>,
+    },
+    RemoveAttachment(usize),
+    PreviewImage(usize),
+    Send,
+    SendAlternate,
+    Stop,
+    Sent {
+        target: Target,
+        prompt: String,
+        result: Result<String, String>,
+    },
+    Stopped {
+        target: Target,
+        run: Uuid,
+        result: Result<(), String>,
+    },
+}
+
+pub enum Action {
+    None,
+    Task(Task<Message>),
+    Submitting(String, Task<Message>),
+    Sent(String),
+    SideChat {
+        prompt: String,
+        files: Vec<DraftFile>,
+    },
+    Preview(gallery::Selection),
+    ToggleFavorite(ModelSelection),
+}
+
+#[derive(Clone, Copy)]
+pub enum Service<'a> {
+    Local(&'a dyn ChatService),
+    Remote(&'a ice_desktop_client::remote::Remote),
+}
+
+pub struct Context<'a> {
+    pub service: Service<'a>,
+    pub catalog: Option<&'a ProviderCatalogs>,
+    pub thread: Option<&'a Thread>,
+    pub favorites: &'a [ModelSelection],
+    pub side_chat: bool,
+    pub follow_up_behavior: FollowUpBehavior,
+    pub slash_skills: bool,
+    pub title_model: Option<&'a str>,
+    pub directory: Option<&'a Path>,
+    pub defaults: Defaults<'a>,
+}
+
+impl<'a> Context<'a> {
+    fn usage_limits(&self, draft: &Draft) -> Option<String> {
+        let (model, _) = draft.selection.request(self.picker()?)?;
+        let limits = self
+            .catalog?
+            .get(&model.instance_id)?
+            .runtime
+            .usage_limits
+            .as_ref()?;
+        let locale = i18n::current();
+        Some(
+            limits
+                .windows
+                .iter()
+                .map(|w| {
+                    locale.usage_limit_window(&w.label, w.used_percent, w.resets_at.as_deref())
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    fn picker(&self) -> Option<model_picker::Context<'a>> {
+        model_picker::Context::available(self.catalog, self.thread, self.favorites, self.defaults)
+    }
+}
+
+pub use ice_desktop_platform::DraftFile;
+
+#[derive(Default)]
+struct Draft {
+    fresh_context: bool,
+    command_notice: Option<String>,
+    id: Option<String>,
+    text: skill_text::DraftText,
+    skill_request: Option<Uuid>,
+    files: Vec<DraftFile>,
+    choosing: bool,
+    selection: model_picker::Selection,
+    sending: bool,
+    pending: Option<PendingSubmission>,
+    stopping: Option<Uuid>,
+    error: Option<String>,
+}
+
+use ice_desktop_client::PendingMessage;
+
+struct PendingSubmission {
+    preview: PendingMessage,
+    original: skill_text::DraftText,
+    confirmed: bool,
+}
+
+fn compact_command(prompt: &str) -> bool {
+    prompt
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("/compact"))
+}
+
+impl Draft {
+    fn can_steer(
+        &self,
+        run: &ice::orchestration::Run,
+        model: Option<&ModelSelection>,
+        catalogs: Option<&ProviderCatalogs>,
+        prompt: &str,
+    ) -> bool {
+        !self.fresh_context
+            && !(run.attachments.is_empty() && compact_command(&run.prompt))
+            && !(self.files.is_empty() && compact_command(prompt))
+            && model == Some(&run.model)
+            && catalogs
+                .and_then(|catalog| catalog.get(&run.model.instance_id))
+                .is_some_and(|provider| provider.driver.supports_steer())
+            && (run.status == ice::orchestration::RunStatus::Starting
+                || run.provider_turn_id.is_some())
+    }
+
+    fn preview(&self) -> Option<String> {
+        if let Some(line) = self.text.lines().find(|line| !line.text.trim().is_empty()) {
+            return Some(line.text.trim().to_owned());
+        }
+        (!self.files.is_empty()).then(|| i18n::current().draft_attachments(self.files.len()))
+    }
+}
+
+pub use ice_desktop_client::DraftRow;
+
+pub struct Composer {
+    pub command_modifier: bool,
+    id_prefix: Option<String>,
+    active: Option<Target>,
+    // The open draft keeps the sidebar preview it had when it was selected.
+    active_draft_preview: Option<String>,
+    drafts: HashMap<Target, Draft>,
+    thumbnails: HashMap<PathBuf, ImageHandle>,
+    pending_thumbnails: HashSet<PathBuf>,
+    empty: Draft,
+    model_picker: model_picker::ModelPicker,
+    suggestions: Option<suggestions::Menu>,
+    closing_suggestions: Option<suggestions::Menu>,
+    suggestions_presence: motion::Presence,
+    inventory_cache: suggestions::InventoryCache,
+    approvals: approval::Panel,
+    questions: questions::Panel,
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        Self {
+            command_modifier: false,
+            id_prefix: None,
+            active: None,
+            active_draft_preview: None,
+            drafts: HashMap::new(),
+            thumbnails: HashMap::new(),
+            pending_thumbnails: HashSet::new(),
+            empty: Draft::default(),
+            model_picker: model_picker::ModelPicker::default(),
+            suggestions: None,
+            closing_suggestions: None,
+            suggestions_presence: motion::Presence::closed(motion::SpringParams::SNAPPY),
+            inventory_cache: suggestions::InventoryCache::default(),
+            approvals: approval::Panel::default(),
+            questions: questions::Panel::default(),
+        }
+    }
+}
+
+pub fn file_mention(path: String) -> String {
+    file_mention::FileMention::new(path).source()
+}
+
+impl Composer {
+    pub fn with_id_prefix(prefix: impl Into<String>) -> Self {
+        let prefix = prefix.into();
+        let model_picker = model_picker::ModelPicker::with_id_prefix(prefix.clone());
+        Self {
+            id_prefix: Some(prefix),
+            model_picker,
+            ..Self::default()
+        }
+    }
+
+    pub fn widget_id(&self, base: &'static str) -> iced::widget::Id {
+        match &self.id_prefix {
+            Some(prefix) => iced::widget::Id::from(format!("{prefix}-{base}")),
+            None => iced::widget::Id::from(base),
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.approvals.is_animating()
+            || self.questions.is_animating()
+            || self.suggestions_presence.is_animating()
+    }
+
+    pub fn advance_motion(&mut self, dt: f32) {
+        self.approvals.advance_motion(dt);
+        self.questions.advance_motion(dt);
+        self.suggestions_presence.step(dt);
+        if self.suggestions_presence.is_dismissed() {
+            self.closing_suggestions = None;
+        }
+    }
+
+    fn sync_suggestions_motion(&mut self, previous: Option<suggestions::Menu>) {
+        match (previous, self.suggestions.is_some()) {
+            (None, true) => {
+                self.closing_suggestions = None;
+                self.suggestions_presence.restart_open();
+            }
+            (Some(menu), false) => {
+                if motion::is_enabled() {
+                    self.closing_suggestions = Some(menu);
+                    self.suggestions_presence.hide();
+                } else {
+                    self.closing_suggestions = None;
+                    self.suggestions_presence.snap(false);
+                }
+            }
+            (Some(_), true) => {
+                self.closing_suggestions = None;
+            }
+            (None, false) => {}
+        }
+    }
+
+    pub fn append_file(&mut self, path: String) -> Task<Message> {
+        let Some(draft) = self.edit() else {
+            return Task::none();
+        };
+        draft.text.append_file(path);
+        let previous = self.suggestions.take();
+        self.sync_suggestions_motion(previous);
+        self.focus()
+    }
+
+    pub fn append_text(&mut self, text: String) -> Task<Message> {
+        let Some(draft) = self.edit() else {
+            return Task::none();
+        };
+        draft.text.append_text(text);
+        let previous = self.suggestions.take();
+        self.sync_suggestions_motion(previous);
+        self.focus()
+    }
+
+    pub fn seed_and_send(
+        &mut self,
+        prompt: String,
+        files: Vec<DraftFile>,
+        context: Option<Context<'_>>,
+    ) -> Action {
+        let Some(draft) = self.edit() else {
+            return Action::None;
+        };
+        draft.text = Default::default();
+        if !prompt.is_empty() {
+            draft.text.append_text(prompt);
+        }
+        draft.files = files;
+        let is_empty = draft.text.text().trim().is_empty() && draft.files.is_empty();
+        self.suggestions = None;
+        if is_empty {
+            return Action::Task(self.focus());
+        }
+        match context {
+            Some(context) => self.send(context, false),
+            None => Action::Task(self.focus()),
+        }
+    }
+
+    pub fn focus(&self) -> Task<Message> {
+        iced::widget::operation::focus(self.widget_id(view::EDITOR))
+    }
+
+    pub fn select(&mut self, project: Option<&str>, thread: Option<&str>) {
+        // A newly created thread can appear in the sidebar before its send task returns.
+        let thread = thread.filter(|id| {
+            !project.is_some_and(|project| {
+                self.drafts
+                    .get(&Target {
+                        project: project.into(),
+                        thread: None,
+                    })
+                    .and_then(|draft| draft.pending.as_ref())
+                    .is_some_and(|pending| pending.preview.thread == *id)
+            })
+        });
+        if self
+            .active
+            .as_ref()
+            .map(|target| (target.project.as_str(), target.thread.as_deref()))
+            != project.map(|project| (project, thread))
+        {
+            self.active = project.map(|project| Target {
+                project: project.to_owned(),
+                thread: thread.map(str::to_owned),
+            });
+            self.active_draft_preview = None;
+            if let Some(target) = &self.active
+                && target.thread.is_none()
+            {
+                let draft = self.drafts.entry(target.clone()).or_default();
+                draft.id.get_or_insert_with(|| Uuid::new_v4().to_string());
+                self.active_draft_preview = draft.preview();
+            }
+            self.suggestions = None;
+            self.closing_suggestions = None;
+            self.suggestions_presence.snap(false);
+            self.model_picker.close();
+            self.approvals = approval::Panel::default();
+            self.questions = questions::Panel::default();
+        }
+    }
+
+    pub fn draft_rows(&self, has_terminal: impl Fn(&str) -> bool) -> Vec<DraftRow<'_>> {
+        self.drafts
+            .iter()
+            .filter_map(|(target, draft)| {
+                if target.thread.is_some() {
+                    return None;
+                }
+                let id = draft.id.as_deref()?;
+                let active = self.active.as_ref() == Some(target);
+                let preview = if active {
+                    self.active_draft_preview.clone()
+                } else {
+                    draft.preview()
+                };
+                let preview = preview.or_else(|| {
+                    has_terminal(id).then(|| i18n::workbench().draft_terminal.to_owned())
+                })?;
+                Some(DraftRow {
+                    id,
+                    project: &target.project,
+                    preview,
+                    active,
+                    can_discard: !draft.sending && !draft.choosing,
+                })
+            })
+            .collect()
+    }
+
+    pub fn discard_draft(&mut self, project: String, id: &str) -> bool {
+        let target = Target {
+            project,
+            thread: None,
+        };
+        if !self.drafts.get(&target).is_some_and(|draft| {
+            draft.id.as_deref() == Some(id) && !draft.sending && !draft.choosing
+        }) {
+            return false;
+        }
+        self.drafts.remove(&target);
+        self.prune_thumbnails();
+        if self.active.as_ref() == Some(&target) {
+            self.drafts.insert(
+                target,
+                Draft {
+                    id: Some(Uuid::new_v4().to_string()),
+                    ..Draft::default()
+                },
+            );
+            self.active_draft_preview = None;
+            self.close_picker();
+            return true;
+        }
+        false
+    }
+
+    pub fn has_draft_id(&self, id: &str) -> bool {
+        self.drafts
+            .values()
+            .any(|draft| draft.id.as_deref() == Some(id))
+    }
+
+    pub fn thread_id(&self) -> Option<&str> {
+        self.active
+            .as_ref()?
+            .thread
+            .as_deref()
+            .or(self.current().id.as_deref())
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.model_picker.open
+    }
+
+    pub fn pending(&self) -> Option<&PendingMessage> {
+        self.current()
+            .pending
+            .as_ref()
+            .map(|pending| &pending.preview)
+    }
+
+    pub fn cached_skills<'a>(
+        &'a self,
+        preferred_instance: Option<&str>,
+        preferred_cwd: Option<&Path>,
+    ) -> Vec<&'a ice::provider::inventory::Skill> {
+        let mut prioritized = Vec::new();
+        let mut instance_matches = Vec::new();
+        let mut others = Vec::new();
+        for (key, skill) in self.inventory_cache.skills() {
+            let same_instance = preferred_instance == Some(key.instance_id());
+            let same_cwd = preferred_cwd == Some(key.cwd());
+            if same_instance && same_cwd {
+                prioritized.push(skill);
+            } else if same_instance {
+                instance_matches.push(skill);
+            } else {
+                others.push(skill);
+            }
+        }
+        prioritized.extend(instance_matches);
+        prioritized.extend(others);
+        prioritized
+    }
+
+    pub fn close_picker(&mut self) {
+        self.model_picker.close();
+    }
+
+    pub fn shortcut(&self, shortcut: Shortcut) -> Option<Message> {
+        let message = match shortcut {
+            Shortcut::ModelPicker => model_picker::Message::Toggle,
+            Shortcut::NumberedJump(index) if self.model_picker.open => {
+                model_picker::Message::Jump(index)
+            }
+            Shortcut::ModelPickerStep(forward) if self.model_picker.open => {
+                model_picker::Message::Step(forward)
+            }
+            _ => return None,
+        };
+        Some(Message::ModelPicker(message))
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn text(&self) -> String {
+        self.current().text.text()
+    }
+
+    fn current(&self) -> &Draft {
+        self.active
+            .as_ref()
+            .and_then(|target| self.drafts.get(target))
+            .unwrap_or(&self.empty)
+    }
+
+    fn edit(&mut self) -> Option<&mut Draft> {
+        Some(self.drafts.entry(self.active.clone()?).or_default())
+    }
+
+    pub fn update(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
+        let previous = self.suggestions.clone();
+        let action = self.update_message(message, context);
+        self.sync_suggestions_motion(previous);
+        action
+    }
+
+    fn update_message(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
+        match message {
+            #[cfg(windows)]
+            Message::SetText(value) => {
+                let resolve = value.contains('$');
+                if let Some(draft) = self.edit() {
+                    draft.text.perform(text_editor::Action::SelectAll);
+                    draft
+                        .text
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            std::sync::Arc::new(value),
+                        )));
+                }
+                return self.after_text_edit(context.as_ref(), resolve);
+            }
+            Message::CopyFileSelection { cut } => {
+                let Some(draft) = self.edit() else {
+                    return Action::None;
+                };
+                if let Some(source) = draft.text.selected_source() {
+                    if cut {
+                        draft
+                            .text
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                        self.suggestions = None;
+                    }
+                    return Action::Task(iced::clipboard::write(source));
+                }
+            }
+            Message::Edit(action) => {
+                let resolve = self.current().text.commits_mention(&action);
+                if let Some(draft) = self.edit() {
+                    draft.text.perform(action);
+                }
+                return self.after_text_edit(context.as_ref(), resolve);
+            }
+            Message::FeedbackResult(target, prompt, result) => {
+                if let Some(draft) = self.drafts.get_mut(&target) {
+                    draft.sending = false;
+                    match result {
+                        Ok(id) => {
+                            if draft.text.prompt().trim() == prompt {
+                                draft.text = Default::default();
+                            }
+                            draft.command_notice = Some(i18n::current().feedback_sent(&id));
+                        }
+                        Err(error) => draft.error = Some(error),
+                    }
+                }
+            }
+            Message::Suggest(event) => {
+                return self.update_suggestions(event, context);
+            }
+            Message::ModelPicker(message) => {
+                self.suggestions = None;
+                let Some(target) = self.active.clone() else {
+                    return Action::None;
+                };
+                let picker_context = context.as_ref().and_then(Context::picker);
+                let selection = &mut self.drafts.entry(target).or_default().selection;
+                return match self.model_picker.update(message, selection, picker_context) {
+                    model_picker::Action::None => Action::None,
+                    model_picker::Action::Task(task) => {
+                        Action::Task(task.map(Message::ModelPicker))
+                    }
+                    model_picker::Action::ToggleFavorite(model) => Action::ToggleFavorite(model),
+                };
+            }
+            Message::Approval(message) => {
+                return Action::Task(
+                    self.approvals
+                        .update(message, context.as_ref())
+                        .map(Message::Approval),
+                );
+            }
+            Message::Question(message) => {
+                return Action::Task(
+                    self.questions
+                        .update(message, context.as_ref())
+                        .map(Message::Question),
+                );
+            }
+            Message::Attach => {
+                return self.attach(
+                    context
+                        .filter(|c| matches!(c.service, Service::Local(_)))
+                        .and_then(|context| context.directory),
+                );
+            }
+            #[cfg(windows)]
+            Message::PasteFiles(source) => {
+                let Some(target) = self.active.clone() else {
+                    return Action::None;
+                };
+                let draft = self.drafts.entry(target.clone()).or_default();
+                if context.is_none() {
+                    draft.error = Some(i18n::composer().connect_env_to_paste.into());
+                } else if draft.files.len() >= MAX_ATTACHMENTS {
+                    draft.error = Some(i18n::current().max_attachments_error(MAX_ATTACHMENTS));
+                } else if !draft.sending && !draft.choosing {
+                    draft.error = None;
+                    draft.choosing = true;
+                    return Action::Task(Task::perform(
+                        ice_desktop_platform::blocking(move || source.read()),
+                        move |files| Message::Picked { target, files },
+                    ));
+                }
+            }
+            Message::Picked { target, files } => {
+                let mut loads = Vec::new();
+                if let Some(draft) = self.drafts.get_mut(&target) {
+                    draft.choosing = false;
+                    match files {
+                        Ok(files) => {
+                            for file in files {
+                                if draft
+                                    .files
+                                    .iter()
+                                    .any(|existing| existing.path() == file.path())
+                                {
+                                    continue;
+                                }
+                                if draft.files.len() == MAX_ATTACHMENTS {
+                                    draft.error = Some(
+                                        i18n::current().max_attachments_error(MAX_ATTACHMENTS),
+                                    );
+                                    break;
+                                }
+                                if file.is_image() {
+                                    let path = file.path().to_path_buf();
+                                    if !self.thumbnails.contains_key(&path)
+                                        && self.pending_thumbnails.insert(path.clone())
+                                    {
+                                        let decode_path = path.clone();
+                                        loads.push(Task::perform(
+                                            async move {
+                                                tokio::task::spawn_blocking(move || {
+                                                    ice_desktop_client::images::decode_thumbnail(
+                                                        &decode_path,
+                                                        160,
+                                                        160,
+                                                        true,
+                                                    )
+                                                })
+                                                .await
+                                                .map_err(|error| error.to_string())?
+                                            },
+                                            move |result| Message::ThumbnailLoaded { path, result },
+                                        ));
+                                    }
+                                }
+                                draft.files.push(file);
+                            }
+                        }
+                        Err(error) => draft.error = Some(error),
+                    }
+                }
+                if !loads.is_empty() {
+                    return Action::Task(Task::batch(loads));
+                }
+            }
+            Message::ThumbnailLoaded { path, result } => {
+                self.pending_thumbnails.remove(&path);
+                if let Ok(handle) = result
+                    && self.references_path(&path)
+                {
+                    if self.thumbnails.len() >= 32 {
+                        self.prune_thumbnails();
+                    }
+                    self.thumbnails.insert(path, handle);
+                }
+            }
+            Message::PreviewImage(index) => {
+                let files = &self.current().files;
+                if !files.get(index).is_some_and(DraftFile::is_image) {
+                    return Action::None;
+                }
+                let mut items = Vec::new();
+                let mut position = 0;
+                for (attachment, file) in
+                    files.iter().enumerate().filter(|(_, file)| file.is_image())
+                {
+                    if attachment == index {
+                        position = items.len();
+                    }
+                    let path = file.path();
+                    items.push(gallery::Item {
+                        name: path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned(),
+                        source: gallery::Source::Draft(file.clone()),
+                    });
+                }
+                return Action::Preview(gallery::Selection {
+                    items: items.into(),
+                    index: position,
+                });
+            }
+            Message::RemoveAttachment(index) => {
+                if let Some(draft) = self.edit()
+                    && !draft.sending
+                    && index < draft.files.len()
+                {
+                    draft.files.remove(index);
+                    draft.error = None;
+                    self.prune_thumbnails();
+                }
+            }
+            Message::Send | Message::SendAlternate => {
+                return context.map_or(Action::None, |context| {
+                    self.send(context, matches!(message, Message::SendAlternate))
+                });
+            }
+            Message::Stop => return context.map_or(Action::None, |context| self.stop(context)),
+            Message::Sent {
+                target,
+                prompt,
+                result,
+            } => return self.sent(target, &prompt, result),
+            Message::Stopped {
+                target,
+                run,
+                result: Err(error),
+            } => {
+                if let Some(draft) = self.drafts.get_mut(&target)
+                    && draft.stopping == Some(run)
+                {
+                    draft.stopping = None;
+                    draft.error = Some(error);
+                }
+            }
+            Message::Stopped { .. } => {}
+        }
+        Action::None
+    }
+
+    fn attach(&mut self, directory: Option<&Path>) -> Action {
+        let Some(target) = self.active.clone() else {
+            return Action::None;
+        };
+        let draft = self.drafts.entry(target.clone()).or_default();
+        if draft.sending || draft.choosing || draft.files.len() >= MAX_ATTACHMENTS {
+            return Action::None;
+        }
+        draft.choosing = true;
+        draft.error = None;
+        let directory = directory.map(Path::to_owned);
+        let title = i18n::composer().attach_files;
+        Action::Task(Task::perform(
+            ice_desktop_platform::blocking(move || {
+                let mut dialog = rfd::FileDialog::new().set_title(title);
+                if let Some(directory) = directory {
+                    dialog = dialog.set_directory(directory);
+                }
+                Ok(dialog
+                    .pick_files()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(DraftFile::Selected)
+                    .collect())
+            }),
+            move |files| Message::Picked { target, files },
+        ))
+    }
+
+    fn sent(&mut self, target: Target, prompt: &str, result: Result<String, String>) -> Action {
+        let Some(draft) = self.drafts.get_mut(&target) else {
+            return Action::None;
+        };
+        draft.sending = false;
+        let confirmed = draft.pending.as_ref().filter(|pending| pending.confirmed);
+        let thread = match result {
+            Ok(thread) => thread,
+            Err(_) if let Some(pending) = confirmed => pending.preview.thread.clone(),
+            Err(error) => {
+                if let Some(mut pending) = draft.pending.take() {
+                    draft.text.restore(pending.original);
+                    pending.preview.files.append(&mut draft.files);
+                    draft.files = pending.preview.files;
+                }
+                draft.error = Some(error);
+                return Action::None;
+            }
+        };
+        if let Some(pending) = &mut draft.pending {
+            pending.preview.thread.clone_from(&thread);
+            if pending.confirmed {
+                draft.pending = None;
+            }
+        } else {
+            draft.files.clear();
+            if draft.text.prompt().trim() == prompt {
+                draft.text = Default::default();
+            }
+        }
+        draft.fresh_context = false;
+        draft.command_notice = None;
+        let active = self.active.as_ref() == Some(&target);
+        if target.thread.is_none() {
+            let new_target = Target {
+                project: target.project.clone(),
+                thread: Some(thread.clone()),
+            };
+            if let Some(draft) = self.drafts.remove(&target) {
+                self.drafts.entry(new_target.clone()).or_insert(draft);
+            }
+            if active {
+                self.active = Some(new_target);
+            }
+        }
+        if active {
+            self.prune_thumbnails();
+            Action::Sent(thread)
+        } else {
+            self.prune_thumbnails();
+            Action::None
+        }
+    }
+
+    fn send(&mut self, context: Context<'_>, alternate: bool) -> Action {
+        let Some(target) = self.active.clone() else {
+            return Action::None;
+        };
+        let Some(draft) = self.drafts.get_mut(&target) else {
+            return Action::None;
+        };
+        let prompt = draft.text.prompt().trim().to_owned();
+        if draft.sending
+            || draft.pending.is_some()
+            || draft.choosing
+            || (prompt.is_empty() && draft.files.is_empty())
+        {
+            return Action::None;
+        }
+        let (command, argument) = prompt
+            .split_once(char::is_whitespace)
+            .unwrap_or((&prompt, ""));
+        if context.side_chat && matches!(command.to_ascii_lowercase().as_str(), "/side" | "/btw") {
+            draft.text = Default::default();
+            let files = std::mem::take(&mut draft.files);
+            self.suggestions = None;
+            return Action::SideChat {
+                prompt: argument.trim().to_owned(),
+                files,
+            };
+        }
+        if draft.files.is_empty() {
+            match command.to_ascii_lowercase().as_str() {
+                "/usage-limits"
+                    if argument.is_empty()
+                        && let Some(limits) = context.usage_limits(draft) =>
+                {
+                    draft.command_notice = Some(limits);
+                    draft.text = Default::default();
+                    self.suggestions = None;
+                    return Action::Task(self.focus());
+                }
+                "/feedback"
+                    if context
+                        .picker()
+                        .and_then(|picker| draft.selection.request(picker))
+                        .and_then(|(model, _)| context.catalog?.get(&model.instance_id))
+                        .is_some_and(|provider| {
+                            provider.driver == ice::provider::ProviderDriver::Codex
+                        }) =>
+                {
+                    let Some(thread) = context.thread.filter(|t| {
+                        t.native_id.is_some()
+                            && context
+                                .catalog
+                                .and_then(|c| c.get(&t.model.instance_id))
+                                .is_some_and(|p| p.driver == ice::provider::ProviderDriver::Codex)
+                    }) else {
+                        draft.error = Some(i18n::composer().feedback_needs_message.into());
+                        return Action::None;
+                    };
+                    let id = thread.id.clone();
+                    let reason = (!argument.trim().is_empty()).then(|| argument.trim().to_owned());
+                    draft.sending = true;
+                    draft.error = None;
+                    let task = match context.service {
+                        Service::Local(session) => {
+                            let session = session.to_owned_service();
+                            Task::future(async move {
+                                session.upload_feedback(&id, reason.as_deref()).await
+                            })
+                        }
+                        Service::Remote(remote) => {
+                            let remote = remote.clone();
+                            Task::future(async move {
+                                let mut payload = serde_json::json!({"threadId":id});
+                                if let Some(reason) = reason {
+                                    payload["reason"] = serde_json::json!(reason);
+                                }
+                                let value =
+                                    remote.request("provider.uploadFeedback", payload).await?;
+                                value["feedbackId"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| {
+                                        std::io::Error::other("Remote server omitted feedback ID")
+                                    })
+                            })
+                        }
+                    };
+                    return Action::Task(task.map(move |r| {
+                        Message::FeedbackResult(
+                            target.clone(),
+                            prompt.clone(),
+                            r.map_err(|e| e.to_string()),
+                        )
+                    }));
+                }
+                "/clear"
+                    if argument.is_empty()
+                        && context.thread.is_some_and(|t| {
+                            t.runs
+                                .last()
+                                .is_some_and(|r| r.approvals.is_empty() && r.questions.is_empty())
+                        }) =>
+                {
+                    draft.fresh_context = true;
+                    draft.text = Default::default();
+                    self.suggestions = None;
+                    return Action::Task(self.focus());
+                }
+                "/model" if argument.is_empty() => {
+                    draft.text = Default::default();
+                    self.suggestions = None;
+                    return self.update(
+                        Message::ModelPicker(model_picker::Message::Toggle),
+                        Some(context),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let Some(picker) = context.picker() else {
+            return Action::None;
+        };
+        if draft.selection.permission_error(picker).is_some() {
+            return Action::None;
+        }
+        let Some((model, options)) = draft.selection.request(picker) else {
+            return Action::None;
+        };
+        draft.sending = true;
+        draft.error = None;
+        let title_model = context.title_model.map(str::to_owned);
+        let request = MessageTarget {
+            project_id: target.project.clone(),
+            thread_id: target.thread.clone(),
+            draft_id: draft.id.clone(),
+        };
+        let files = draft.files.clone();
+        let active = active_run(context.thread);
+        let dispatch = active.map_or(DispatchMode::StartImmediately, |run| {
+            let can_steer = draft.can_steer(run, Some(&model), context.catalog, &prompt);
+            match context.follow_up_behavior.resolve(can_steer, alternate) {
+                FollowUpBehavior::Steer => DispatchMode::SteerActive {
+                    target_run_id: run.id,
+                },
+                FollowUpBehavior::Queue => DispatchMode::QueueAfterActive,
+            }
+        });
+        let fresh_context = draft.fresh_context;
+        let message = OutgoingMessage::new(prompt.clone(), options);
+        let pending_thread = if matches!(dispatch, DispatchMode::StartImmediately) {
+            target.thread.as_ref().or(draft.id.as_ref()).cloned()
+        } else {
+            None
+        };
+        if let Some(thread) = &pending_thread {
+            draft.pending = Some(PendingSubmission {
+                preview: PendingMessage {
+                    thread: thread.clone(),
+                    id: message.id.to_string(),
+                    key: message.id,
+                    document: markdown::Content::parse(&prompt),
+                    prompt: prompt.clone(),
+                    time: timestamp(),
+                    files: std::mem::take(&mut draft.files),
+                },
+                original: std::mem::take(&mut draft.text),
+                confirmed: false,
+            });
+            self.suggestions = None;
+        }
+        let send = match context.service {
+            Service::Local(session)
+                if (active.is_some() || fresh_context)
+                    && let Some(thread_id) = target.thread.clone() =>
+            {
+                let session = session.to_owned_service();
+                Task::future(async move {
+                    let paths = files.iter().map(|file| file.path().to_owned()).collect();
+                    let result = session
+                        .dispatch_message(thread_id, model, message, paths, dispatch, fresh_context)
+                        .await;
+                    drop(files);
+                    result.map_err(|e| e.to_string())
+                })
+            }
+            Service::Local(session) => {
+                let session = session.to_owned_service();
+                Task::future(ice_desktop_platform::blocking(move || {
+                    let paths = files.iter().map(|file| file.path().to_owned()).collect();
+                    session.send_message(request, model, message, title_model, paths)
+                }))
+            }
+            Service::Remote(remote) => {
+                let remote = remote.clone();
+                let selection =
+                    ice::provider::catalog_model_config(picker.catalogs, &model, &message.options);
+                Task::future(async move {
+                    remote
+                        .send(
+                            request,
+                            selection,
+                            message,
+                            dispatch,
+                            fresh_context,
+                            &files
+                                .iter()
+                                .map(|file| file.path().to_owned())
+                                .collect::<Vec<_>>(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }
+        };
+        let task = send.map(move |result| Message::Sent {
+            target: target.clone(),
+            prompt: prompt.clone(),
+            result,
+        });
+        match pending_thread {
+            Some(thread) => Action::Submitting(thread, task),
+            None => Action::Task(task),
+        }
+    }
+
+    fn stop(&mut self, context: Context<'_>) -> Action {
+        let Some(target) = self.active.clone() else {
+            return Action::None;
+        };
+        let Some((thread, run)) = context
+            .thread
+            .and_then(|thread| Some((thread, thread.runs.last()?)))
+            .filter(|(_, run)| run.status.is_active())
+        else {
+            return Action::None;
+        };
+        let draft = self.drafts.entry(target.clone()).or_default();
+        if draft.stopping == Some(run.id) || run.stop_requested {
+            return Action::None;
+        }
+        draft.stopping = Some(run.id);
+        let (thread, run) = (thread.id.clone(), run.id);
+        let stop = match context.service {
+            Service::Local(session) => {
+                let session = session.to_owned_service();
+                Task::future(ice_desktop_platform::blocking(move || {
+                    session.interrupt(&thread, run)
+                }))
+            }
+            Service::Remote(remote) => {
+                let remote = remote.clone();
+                Task::future(async move {
+                    remote
+                        .interrupt(thread, run)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }
+        };
+        Action::Task(stop.map(move |result| Message::Stopped {
+            target: target.clone(),
+            run,
+            result,
+        }))
+    }
+
+    pub fn sync(&mut self, thread: Option<&Thread>, workspace: &Workspace) {
+        for draft in self.drafts.values_mut() {
+            if let Some(pending) = &mut draft.pending
+                && workspace
+                    .threads
+                    .get(&pending.preview.thread)
+                    .is_some_and(|thread| {
+                        thread
+                            .runs
+                            .iter()
+                            .rev()
+                            .any(|run| run.message_id == pending.preview.id)
+                    })
+            {
+                pending.confirmed = true;
+                if !draft.sending {
+                    draft.pending = None;
+                }
+            }
+        }
+        if !workspace.projects.is_empty() {
+            let active = self.active.as_ref();
+            self.drafts.retain(|target, draft| {
+                active == Some(target)
+                    || draft.sending
+                    || draft.choosing
+                    || draft.pending.is_some()
+                    || (workspace.projects.contains_key(&target.project)
+                        && target
+                            .thread
+                            .as_deref()
+                            .is_none_or(|id| workspace.threads.contains_key(id)))
+            });
+        }
+        self.prune_thumbnails();
+        self.approvals.sync(thread);
+        self.questions.sync(thread);
+        if let Some(draft) = self
+            .active
+            .as_ref()
+            .and_then(|target| self.drafts.get_mut(target))
+            && draft.stopping != active_run(thread).map(|run| run.id)
+        {
+            draft.stopping = None;
+        }
+    }
+
+    fn references_path(&self, path: &Path) -> bool {
+        self.drafts.values().any(|draft| {
+            draft.files.iter().any(|file| file.path() == path)
+                || draft.pending.as_ref().is_some_and(|pending| {
+                    pending.preview.files.iter().any(|file| file.path() == path)
+                })
+        })
+    }
+
+    fn prune_thumbnails(&mut self) {
+        let live: HashSet<PathBuf> = self
+            .drafts
+            .values()
+            .flat_map(|draft| {
+                draft.files.iter().chain(
+                    draft
+                        .pending
+                        .iter()
+                        .flat_map(|pending| pending.preview.files.iter()),
+                )
+            })
+            .filter(|file| file.is_image())
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        self.thumbnails.retain(|path, _| live.contains(path));
+        self.pending_thumbnails.retain(|path| live.contains(path));
+    }
+}
+
+fn active_run(thread: Option<&Thread>) -> Option<&Run> {
+    thread
+        .and_then(|thread| thread.runs.last())
+        .filter(|run| run.status.is_active())
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wide_draft_image_is_cropped_to_its_square_tile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice_ui::style::Appearance;
+        use iced::{
+            Color, Font, Pixels, Rectangle, Renderer, Size,
+            advanced::{
+                Layout, Renderer as _,
+                layout::Limits,
+                mouse,
+                renderer::{Headless, Style},
+                widget::Tree,
+            },
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wide.png");
+        let red = image::Rgb([250, 10, 20]);
+        image::RgbImage::from_pixel(400, 50, red).save(&path)?;
+        let mut composer = Composer::default();
+        composer.select(Some("project"), None);
+        composer
+            .edit()
+            .ok_or("missing draft")?
+            .files
+            .push(DraftFile::Selected(path));
+        let workspace = Workspace::default();
+        let bindings = ice_desktop_client::keybindings::Keybindings::default();
+        let settings = ViewSettings {
+            preferences: Default::default(),
+            favorite_models: &[],
+            keybindings: &bindings,
+        };
+        let size = Size::new(500.0, 220.0);
+        let mut view = composer.view(
+            None,
+            None,
+            settings,
+            Defaults::new(&workspace, None),
+            size,
+            Appearance::Light.colors(),
+        );
+        let mut renderer =
+            <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+                .await
+                .ok_or("missing renderer")?;
+        let mut tree = Tree::new(&view);
+        let widget = view.as_widget_mut();
+        let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let viewport = Rectangle::with_size(size);
+        renderer.reset(viewport);
+        widget.draw(
+            &tree,
+            &mut renderer,
+            &Appearance::Light.theme(),
+            &Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let pixels = renderer.screenshot(Size::new(500, 220), 1.0, Color::WHITE);
+        let frame = image::RgbaImage::from_raw(500, 220, pixels).ok_or("invalid screenshot")?;
+        // Across the middle of the first attachment, the visible colored run must
+        // equal one tile, regardless of the aspect ratio of the underlying image.
+        let red_width = frame
+            .rows()
+            .map(|row| row.filter(|pixel| pixel.0[..3] == red.0).count())
+            .max()
+            .ok_or("empty screenshot")?;
+        let tile = (settings.preferences.typography.input_size() * 5.0).clamp(48.0, 80.0);
+        assert!(
+            (red_width as f32 - tile).abs() <= 1.0,
+            "painted {red_width} px across a {tile} px tile"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preview_and_remove_use_the_clicked_attachment_in_a_mixed_draft() -> Result<(), &'static str>
+    {
+        let mut composer = Composer::default();
+        composer.select(Some("project"), None);
+        let draft = composer.edit().ok_or("missing draft")?;
+        draft.files = ["first.png", "notes.txt", "second.png"]
+            .map(|path| DraftFile::Selected(path.into()))
+            .into();
+        assert!(matches!(
+            composer.update(Message::PreviewImage(1), None),
+            Action::None
+        ));
+        let Action::Preview(selection) = composer.update(Message::PreviewImage(2), None) else {
+            return Err("missing gallery");
+        };
+        assert_eq!(selection.items.len(), 2);
+        assert_eq!(
+            selection.current().ok_or("missing image")?.name,
+            "second.png"
+        );
+        assert_eq!(composer.current().files.len(), 3);
+        let _ = composer.update(Message::RemoveAttachment(0), None);
+        let Action::Preview(selection) = composer.update(Message::PreviewImage(1), None) else {
+            return Err("missing remaining image");
+        };
+        assert_eq!(selection.index, 0);
+        assert_eq!(selection.items.len(), 1);
+        assert_eq!(
+            selection.current().ok_or("missing image")?.name,
+            "second.png"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod file_menu_tests {
+    use super::*;
+    #[test]
+    fn append_after_a_selected_multiline_draft() -> Result<(), &'static str> {
+        let mut composer = Composer::default();
+        composer.select(Some("project"), Some("first"));
+        let draft = composer.edit().ok_or("draft")?;
+        draft
+            .text
+            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                std::sync::Arc::new("首行\n光标".into()),
+            )));
+        draft.text.perform(text_editor::Action::SelectAll);
+        let _ = composer.append_file("src/中 文.rs".into());
+        assert_eq!(
+            composer.current().text.prompt(),
+            format!("首行\n光标 {} ", file_mention("src/中 文.rs".into()))
+        );
+        composer.select(Some("project"), Some("second"));
+        assert!(composer.current().text.prompt().is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Composer {
+    pub fn active_target(&self) -> Option<Target> {
+        self.active.clone()
+    }
+    pub fn pending_confirmed(&self) -> bool {
+        self.current()
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.confirmed)
+    }
+    pub fn draft_prompt(&self) -> String {
+        self.current().text.prompt()
+    }
+    pub fn draft_files(&self) -> &[DraftFile] {
+        &self.current().files
+    }
+    pub fn draft_error(&self) -> Option<&str> {
+        self.current().error.as_deref()
+    }
+    pub fn attach_for_test(&mut self, file: DraftFile) -> Result<(), &'static str> {
+        self.edit().ok_or("draft")?.files.push(file);
+        Ok(())
+    }
+}
