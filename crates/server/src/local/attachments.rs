@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use ice::orchestration::{Attachment, AttachmentKind};
@@ -144,37 +144,25 @@ fn is_image_extension(extension: &str) -> bool {
     )
 }
 
-pub(crate) fn valid_name(name: &str) -> bool {
-    !name.contains(['/', '\\', ':'])
-        && matches!(
-            Path::new(name).components().next(),
-            Some(Component::Normal(_))
-        )
-}
-
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-pub(crate) fn original(root: &Path, attachment: &Attachment) -> Option<PathBuf> {
-    valid_name(&attachment.name).then(|| {
-        root.join(attachment.id.to_string())
-            .join("original")
-            .join(&attachment.name)
-    })
-}
+pub(crate) use ice_workspace::attachments::{original, valid_name};
 
 impl Session {
+    pub fn attachment_storage(&self) -> ice_workspace::attachments::Storage<'_> {
+        ice_workspace::attachments::Storage {
+            userdata: self.data_directory(),
+            environment_id: self.environment().id,
+        }
+    }
+
     pub fn attachment_file(&self, attachment: &Attachment) -> Option<PathBuf> {
-        original(&self.0.attachment_root(), attachment)
+        self.attachment_storage().attachment_file(attachment)
     }
 
     pub fn attachment_preview(&self, attachment: &Attachment) -> Option<PathBuf> {
-        (attachment.kind == AttachmentKind::Image).then(|| {
-            self.0
-                .attachment_root()
-                .join(attachment.id.to_string())
-                .join("preview.png")
-        })
+        self.attachment_storage().attachment_preview(attachment)
     }
 }

@@ -17,6 +17,7 @@ members = [
     "crates/providers/opencode",
     "crates/providers/pi",
     "crates/ui",
+    "crates/workspace",
 ]
 
 # iced 0.14 fixes the concrete Renderer used by widgets and by shadcn-iced.

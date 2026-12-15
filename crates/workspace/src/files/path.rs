@@ -43,7 +43,7 @@ mod linux {
         )?)
     }
 
-    pub(in crate::local::files) fn list(root: &Path, relative: &Path) -> io::Result<Vec<Entry>> {
+    pub(in crate::files) fn list(root: &Path, relative: &Path) -> io::Result<Vec<Entry>> {
         let directory = open(root, relative, OFlags::RDONLY | OFlags::DIRECTORY)?;
         let mut entries = Vec::new();
         for entry in Dir::read_from(&directory)? {
@@ -79,13 +79,13 @@ mod linux {
         Ok(file)
     }
 
-    pub(in crate::local::files) fn read(root: &Path, relative: &Path) -> io::Result<File> {
+    pub(in crate::files) fn read(root: &Path, relative: &Path) -> io::Result<File> {
         // Reopen the validated inode, even if the entry is moved before the read.
         let file = regular_file(root, relative)?;
         File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
 
-    pub(in crate::local::files) fn check_file(root: &Path, relative: &Path) -> io::Result<()> {
+    pub(in crate::files) fn check_file(root: &Path, relative: &Path) -> io::Result<()> {
         regular_file(root, relative).map(drop)
     }
 }
@@ -165,7 +165,7 @@ mod native {
     }
 
     #[cfg(windows)]
-    pub(in crate::local::files) fn read_selected(path: &Path) -> io::Result<File> {
+    pub(in crate::files) fn read_selected(path: &Path) -> io::Result<File> {
         open_verified(path, Kind::File)
     }
 
@@ -209,7 +209,7 @@ mod native {
         }
     }
 
-    pub(in crate::local::files) fn list(root: &Path, relative: &Path) -> io::Result<Vec<Entry>> {
+    pub(in crate::files) fn list(root: &Path, relative: &Path) -> io::Result<Vec<Entry>> {
         list_bounded(root, relative, usize::MAX)
     }
 
@@ -234,7 +234,7 @@ mod native {
         Ok(entries)
     }
 
-    pub(in crate::local::files) fn read(root: &Path, relative: &Path) -> io::Result<File> {
+    pub(in crate::files) fn read(root: &Path, relative: &Path) -> io::Result<File> {
         let parent = relative.parent().expect("validated file path");
         let name = relative.file_name().expect("validated file name");
         let directory = Directory::open(root, parent)?;
@@ -252,7 +252,7 @@ mod native {
         }
     }
 
-    pub(in crate::local::files) fn check_file(root: &Path, relative: &Path) -> io::Result<()> {
+    pub(in crate::files) fn check_file(root: &Path, relative: &Path) -> io::Result<()> {
         read(root, relative).map(drop)
     }
 }

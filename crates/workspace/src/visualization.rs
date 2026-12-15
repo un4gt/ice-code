@@ -47,7 +47,7 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline' https://persistent.oaistatic.com; style-src 'unsafe-inline' https://persistent.oaistatic.com; img-src data: blob:; font-src data: https://persistent.oaistatic.com; connect-src https://persistent.oaistatic.com; form-action 'none'; base-uri 'none'";
 
-pub(crate) fn frame_document(source: &str) -> String {
+pub fn frame_document(source: &str) -> String {
     format!(
         "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{CONTENT_POLICY}\">{source}"
     )

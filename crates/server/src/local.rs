@@ -41,7 +41,7 @@ pub mod pull_request;
 pub(super) mod repository;
 mod side_chat;
 mod terminal;
-pub mod visualization;
+pub use ice_workspace::visualization;
 
 pub use crate::terminal::Attachment as TerminalAttachment;
 pub use attachments::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};

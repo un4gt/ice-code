@@ -140,11 +140,7 @@ fn resolve_repository(repository: &git2::Repository) -> Result<Checkout, Problem
                 commits.extend(tracking_commits(repository, fetch_remote, &remote_ref)?);
             }
         }
-        let published_sha = match commits.len() {
-            0 => return Err(Unavailable::Unpublished.into()),
-            1 => commits.pop_first().unwrap(),
-            _ => return Err(Unavailable::AmbiguousHead.into()),
-        };
+        let published_sha = unique_head(commits)?;
         (head, published_ref.to_owned(), published_sha)
     } else {
         let mut published = BTreeSet::new();
@@ -156,11 +152,7 @@ fn resolve_repository(repository: &git2::Repository) -> Result<Checkout, Problem
                 }
             }
         }
-        match published.len() {
-            0 => return Err(Unavailable::Unpublished.into()),
-            1 => published.pop_first().unwrap(),
-            _ => return Err(Unavailable::AmbiguousHead.into()),
-        }
+        unique_head(published)?
     };
 
     let upstream = remotes.iter().find(|(name, _, _)| name == "upstream");
@@ -187,6 +179,14 @@ fn resolve_repository(repository: &git2::Repository) -> Result<Checkout, Problem
         head,
         published_ref,
     })
+}
+
+fn unique_head<T: Ord>(mut candidates: BTreeSet<T>) -> Result<T, Problem> {
+    let head = candidates.pop_first().ok_or(Unavailable::Unpublished)?;
+    if !candidates.is_empty() {
+        return Err(Unavailable::AmbiguousHead.into());
+    }
+    Ok(head)
 }
 
 fn configured_push_ref(
@@ -313,7 +313,7 @@ fn optional<T>(value: Result<T, git2::Error>) -> Result<Option<T>, git2::Error> 
     }
 }
 
-pub(crate) fn github_repository(remote: &str) -> Option<Repository> {
+pub fn github_repository(remote: &str) -> Option<Repository> {
     let path;
     if let Some((scheme, _)) = remote.split_once("://") {
         let url = Url::parse(remote).ok()?;

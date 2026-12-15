@@ -21,14 +21,14 @@ const MAX_PAGES: u32 = 5;
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 128 * 1024;
 
-pub(crate) struct Github {
+pub struct Github {
     client: Client,
     base: String,
     authorization: Option<String>,
 }
 
 impl Github {
-    pub(crate) fn new() -> Result<Self, Error> {
+    pub fn new() -> Result<Self, Error> {
         let token = match env::var("ICE_GITHUB_TOKEN") {
             Ok(token) => Some(token),
             Err(env::VarError::NotPresent) => None,
@@ -37,7 +37,7 @@ impl Github {
         Self::build(API_URL, token)
     }
 
-    pub(crate) fn build(base: &str, token: Option<String>) -> Result<Self, Error> {
+    pub fn build(base: &str, token: Option<String>) -> Result<Self, Error> {
         if token
             .as_ref()
             .is_some_and(|value| !value.bytes().all(|byte| byte.is_ascii_graphic()))
@@ -279,7 +279,7 @@ impl Github {
         self.request("GET", route, None).await
     }
 
-    pub(crate) async fn api(
+    pub async fn api(
         &self,
         method: &str,
         route: &str,

@@ -3150,6 +3150,7 @@ dependencies = [
  "ice-provider-codex",
  "ice-provider-opencode",
  "ice-provider-pi",
+ "ice-workspace",
  "if-addrs",
  "image",
  "jsonschema",
@@ -3158,7 +3159,6 @@ dependencies = [
  "mime_guess",
  "open",
  "portable-pty",
- "pulldown-cmark",
  "ring",
  "rmcp",
  "rmcp-actix-web",
@@ -3398,6 +3398,24 @@ dependencies = [
  "shadcn-iced",
  "tokio",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "ice-workspace"
+version = "0.5.0"
+dependencies = [
+ "base64 0.22.1",
+ "git2",
+ "ice",
+ "pulldown-cmark",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

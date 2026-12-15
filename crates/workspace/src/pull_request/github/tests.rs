@@ -11,15 +11,15 @@ use super::*;
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const BASE_SHA: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
-fn checkout() -> Checkout {
-    Checkout {
+fn checkout() -> Result<Checkout, &'static str> {
+    Ok(Checkout {
         local_ref: "refs/heads/topic".into(),
         local_sha: SHA.into(),
         published_sha: SHA.into(),
-        base: Repository::parse("upstream/project").unwrap(),
-        head: Repository::parse("fork/project").unwrap(),
+        base: Repository::parse("upstream/project").ok_or("fixture repository name")?,
+        head: Repository::parse("fork/project").ok_or("fixture repository name")?,
         published_ref: "published/sub#topic".into(),
-    }
+    })
 }
 
 fn pull(head_repo: &str, sha: &str) -> Value {
@@ -50,33 +50,34 @@ impl Reply {
     }
 }
 
-fn fixture(replies: Vec<Reply>, token: Option<&'static str>) -> (Github, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+type FixtureServer = thread::JoinHandle<std::io::Result<()>>;
+
+fn fixture(
+    replies: Vec<Reply>,
+    token: Option<&'static str>,
+) -> Result<(Github, FixtureServer), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let base = format!("http://{}", listener.local_addr()?);
     let server = thread::spawn(move || {
         for reply in replies {
-            let (stream, _) = listener.accept().unwrap();
-            serve(stream, reply, token);
+            let (stream, _) = listener.accept()?;
+            serve(stream, reply, token)?;
         }
+        Ok(())
     });
-    (
-        Github::build(&base, token.map(str::to_owned)).unwrap(),
-        server,
-    )
+    Ok((Github::build(&base, token.map(str::to_owned))?, server))
 }
 
-fn serve(mut stream: TcpStream, reply: Reply, token: Option<&str>) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+fn serve(mut stream: TcpStream, reply: Reply, token: Option<&str>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(&mut stream);
     let mut main = String::new();
-    reader.read_line(&mut main).unwrap();
+    reader.read_line(&mut main)?;
     assert_eq!(main.trim_end(), format!("GET {} HTTP/1.1", reply.path));
     let mut headers = String::new();
     loop {
         let mut line = String::new();
-        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        assert_ne!(reader.read_line(&mut line)?, 0);
         if line == "\r\n" {
             break;
         }
@@ -95,12 +96,16 @@ fn serve(mut stream: TcpStream, reply: Reply, token: Option<&str>) {
     write!(
         stream,
         "HTTP/1.1 {} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{body}",
-        reply.status, body.len(), reply.headers,
-    ).unwrap();
+        reply.status,
+        body.len(),
+        reply.headers,
+    )?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn filters_fork_candidates_and_rebuilds_bounded_page_routes() {
+async fn filters_fork_candidates_and_rebuilds_bounded_page_routes()
+-> Result<(), Box<dyn std::error::Error>> {
     let route = |page| {
         format!(
             "/repos/upstream/project/pulls?state=open&head=fork%3Apublished%2Fsub%23topic&page={page}&per_page=20"
@@ -115,30 +120,31 @@ async fn filters_fork_candidates_and_rebuilds_bounded_page_routes() {
     let mut last = Reply::new(route(5), json!([]));
     last.headers = "Link: <https://api.github.com/pulls?page=6>; rel=\"next\"\r\n";
     let second = Reply::new(route(2), json!([]));
-    let (github, server) = fixture(vec![first, second, last], Some("synthetic-fixture-token"));
-    let checkout = checkout();
+    let (github, server) = fixture(vec![first, second, last], Some("synthetic-fixture-token"))?;
+    let checkout = checkout()?;
 
-    let page = github.candidates(&checkout, 1).await.unwrap();
+    let page = github.candidates(&checkout, 1).await?;
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].number, 42);
     assert_eq!(page.end, PageEnd::More(2));
     assert_eq!(
-        github.candidates(&checkout, 2).await.unwrap().end,
+        github.candidates(&checkout, 2).await?.end,
         PageEnd::Complete
     );
-    assert_eq!(
-        github.candidates(&checkout, 5).await.unwrap().end,
-        PageEnd::Limited
-    );
+    assert_eq!(github.candidates(&checkout, 5).await?.end, PageEnd::Limited);
     assert!(matches!(
         github.candidates(&checkout, 6).await,
         Err(Error::Limit)
     ));
-    server.join().unwrap();
+    server
+        .join()
+        .map_err(|_| "fixture HTTP server panicked")??;
+    Ok(())
 }
 
 #[tokio::test]
-async fn keeps_comment_checks_status_and_file_failures_independent() {
+async fn keeps_comment_checks_status_and_file_failures_independent()
+-> Result<(), Box<dyn std::error::Error>> {
     let files_route = "/repos/upstream/project/pulls/42/files?page=1&per_page=20";
     let summary_route = "/repos/upstream/project/pulls/42";
     let comments_route = "/repos/upstream/project/issues/42/comments?page=1&per_page=20";
@@ -178,9 +184,9 @@ async fn keeps_comment_checks_status_and_file_failures_independent() {
             Reply::new(summary_route, pull("fork/project", SHA)),
         ],
         None,
-    );
-    let checkout = checkout();
-    let summary = github.summary(&checkout, 42).await.unwrap();
+    )?;
+    let checkout = checkout()?;
+    let summary = github.summary(&checkout, 42).await?;
     assert!(summary.draft);
     assert_eq!(
         summary.url(&checkout),
@@ -191,23 +197,27 @@ async fn keeps_comment_checks_status_and_file_failures_independent() {
         Err(Error::Permission(403))
     ));
     assert_eq!(
-        github.statuses(&checkout, &summary, 1).await.unwrap().items[0].state,
+        github.statuses(&checkout, &summary, 1).await?.items[0].state,
         "pending"
     );
     assert_eq!(
-        github.comments(&checkout, 42, 1).await.unwrap().items[0].body,
+        github.comments(&checkout, 42, 1).await?.items[0].body,
         "Fixture comment"
     );
-    let files = github.files(&checkout, &summary, 1).await.unwrap();
+    let files = github.files(&checkout, &summary, 1).await?;
     assert_eq!(files.end, PageEnd::Complete);
     assert!(files.items[0].0.has_patch);
     assert_eq!(files.items[0].0.previous_path.as_deref(), Some("old.rs"));
     assert!(!files.items[1].0.has_patch);
-    server.join().unwrap();
+    server
+        .join()
+        .map_err(|_| "fixture HTTP server panicked")??;
+    Ok(())
 }
 
 #[tokio::test]
-async fn rejects_mismatched_head_sha_and_reports_rate_limit() {
+async fn rejects_mismatched_head_sha_and_reports_rate_limit()
+-> Result<(), Box<dyn std::error::Error>> {
     let commits_route = format!("/repos/upstream/project/commits/{SHA}");
     let mut limited = Reply::new(
         format!("{commits_route}/status?page=1&per_page=20"),
@@ -230,9 +240,9 @@ async fn rejects_mismatched_head_sha_and_reports_rate_limit() {
             limited,
         ],
         None,
-    );
-    let checkout = checkout();
-    let summary = github.summary(&checkout, 42).await.unwrap();
+    )?;
+    let checkout = checkout()?;
+    let summary = github.summary(&checkout, 42).await?;
     assert!(matches!(
         github.checks(&checkout, &summary, 1).await,
         Err(Error::InvalidResponse)
@@ -244,5 +254,8 @@ async fn rejects_mismatched_head_sha_and_reports_rate_limit() {
             ..
         })
     ));
-    server.join().unwrap();
+    server
+        .join()
+        .map_err(|_| "fixture HTTP server panicked")??;
+    Ok(())
 }
