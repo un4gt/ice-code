@@ -2,19 +2,20 @@
 //! worker, then let Iced request the prepared spans as lines become visible.
 
 use std::{
+    io,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use iced::{
+use iced_core::{
     Color, Font, Theme,
-    advanced::text::{Highlighter as IcedHighlighter, highlighter::Format},
+    text::{Highlighter as IcedHighlighter, highlighter::Format},
 };
 use tree_sitter::Language;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
-pub(crate) fn check_grammars() -> std::io::Result<()> {
+pub fn check_grammars() -> std::io::Result<()> {
     for grammar in builtin::LANGUAGES.iter().chain([&builtin::MARKDOWN_INLINE]) {
         if grammar.configuration().is_none() {
             return Err(std::io::Error::other(format!(
@@ -27,22 +28,72 @@ pub(crate) fn check_grammars() -> std::io::Result<()> {
 }
 
 mod builtin;
+#[cfg(feature = "wasm-grammars")]
 mod pack;
 #[cfg(test)]
 mod tests;
 
-pub(super) use pack::{PACKAGES, package_for_path};
+#[cfg(feature = "wasm-grammars")]
+pub use pack::PACKAGES;
 
-pub(super) fn directory(userdata: &Path) -> PathBuf {
+pub struct Package {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub extensions: &'static [&'static str],
+    pub version: &'static str,
+    #[cfg(feature = "wasm-grammars")]
+    npm: &'static str,
+    #[cfg(feature = "wasm-grammars")]
+    sha256: &'static str,
+    #[cfg(feature = "wasm-grammars")]
+    compiled: std::sync::OnceLock<HighlightConfiguration>,
+}
+
+#[cfg(not(feature = "wasm-grammars"))]
+pub static PACKAGES: [Package; 0] = [];
+
+impl Package {
+    #[cfg(not(feature = "wasm-grammars"))]
+    pub async fn install(&'static self, _directory: PathBuf) -> Result<(), String> {
+        Err("Wasm grammars are disabled in this build".into())
+    }
+
+    pub fn installed(&self, directory: &Path) -> bool {
+        self.path(directory).is_file()
+    }
+
+    pub fn remove(&self, directory: &Path) -> io::Result<()> {
+        match std::fs::remove_file(self.path(directory)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    fn path(&self, directory: &Path) -> PathBuf {
+        directory.join(format!("{}-{}.tgz", self.id, self.version))
+    }
+}
+
+pub fn package_for_path(path: &Path) -> Option<&'static Package> {
+    let extension = path.extension()?.to_str()?;
+    PACKAGES.iter().find(|package| {
+        package
+            .extensions
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(extension))
+    })
+}
+
+pub fn directory(userdata: &Path) -> PathBuf {
     userdata.join("languages")
 }
 
-pub(super) fn builtin_names() -> impl Iterator<Item = &'static str> {
+pub fn builtin_names() -> impl Iterator<Item = &'static str> {
     builtin::LANGUAGES.iter().map(|language| language.label)
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Highlighting(Arc<[Vec<Span>]>);
+pub struct Highlighting(Arc<[Vec<Span>]>);
 
 impl PartialEq for Highlighting {
     fn eq(&self, other: &Self) -> bool {
@@ -56,18 +107,26 @@ struct Span {
     token: Token,
 }
 
-pub(super) fn highlight(path: &Path, source: &str, directory: &Path) -> Option<Highlighting> {
+pub fn highlight(path: &Path, source: &str, directory: &Path) -> Option<Highlighting> {
     let mut highlighter = Highlighter::new();
     let config = if let Some(builtin) = builtin::for_file(path) {
         builtin.configuration()?
     } else {
-        let package = package_for_path(path)?;
-        let config = package.configuration(directory).ok()?;
-        highlighter
-            .parser()
-            .set_wasm_store(pack::store().ok()?)
-            .ok()?;
-        config
+        #[cfg(not(feature = "wasm-grammars"))]
+        {
+            let _ = directory;
+            return None;
+        }
+        #[cfg(feature = "wasm-grammars")]
+        {
+            let package = package_for_path(path)?;
+            let config = package.configuration(directory).ok()?;
+            highlighter
+                .parser()
+                .set_wasm_store(pack::store().ok()?)
+                .ok()?;
+            config
+        }
     };
     highlight_document(source, config, &mut highlighter).ok()
 }
@@ -145,17 +204,17 @@ fn configuration(
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) struct EditorSettings {
-    pub(super) highlighting: Highlighting,
-    pub(super) dark: bool,
+pub struct EditorSettings {
+    pub highlighting: Highlighting,
+    pub dark: bool,
 }
 
-pub(super) struct EditorHighlighter {
+pub struct EditorHighlighter {
     settings: EditorSettings,
     line: usize,
 }
 
-pub(super) struct StyledLine<'a> {
+pub struct StyledLine<'a> {
     spans: std::slice::Iter<'a, Span>,
     length: usize,
     dark: bool,
@@ -213,7 +272,7 @@ impl IcedHighlighter for EditorHighlighter {
     }
 }
 
-pub(super) fn format(color: &Color, _: &Theme) -> Format<Font> {
+pub fn format(color: &Color, _: &Theme) -> Format<Font> {
     Format {
         color: Some(*color),
         font: None,

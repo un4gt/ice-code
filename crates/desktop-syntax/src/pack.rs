@@ -12,22 +12,11 @@ use sha2::{Digest, Sha256};
 use tree_sitter::{Parser, WasmStore, wasmtime};
 use tree_sitter_highlight::HighlightConfiguration;
 
-use super::configuration;
-use crate::app::backend;
+use super::{Package, configuration};
 
 const MAX_ARCHIVE: usize = 12 * 1024 * 1024;
 const MAX_GRAMMAR: usize = 10 * 1024 * 1024;
 const MAX_QUERY: usize = 256 * 1024;
-
-pub(in crate::app) struct Package {
-    pub(in crate::app) id: &'static str,
-    pub(in crate::app) label: &'static str,
-    pub(in crate::app) extensions: &'static [&'static str],
-    pub(in crate::app) version: &'static str,
-    npm: &'static str,
-    sha256: &'static str,
-    compiled: OnceLock<HighlightConfiguration>,
-}
 
 impl Package {
     const fn new(
@@ -49,24 +38,12 @@ impl Package {
         }
     }
 
-    pub(in crate::app) fn installed(&self, directory: &Path) -> bool {
-        self.path(directory).is_file()
-    }
-
-    pub(in crate::app) async fn install(&'static self, directory: PathBuf) -> Result<(), String> {
+    pub async fn install(&'static self, directory: PathBuf) -> Result<(), String> {
         let archive = self.download().await.map_err(|error| error.to_string())?;
-        backend::blocking(move || self.install_archive(&directory, &archive)).await
-    }
-
-    pub(in crate::app) fn remove(&self, directory: &Path) -> io::Result<()> {
-        match fs::remove_file(self.path(directory)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
-    }
-
-    fn path(&self, directory: &Path) -> PathBuf {
-        directory.join(format!("{}-{}.tgz", self.id, self.version))
+        tokio::task::spawn_blocking(move || self.install_archive(&directory, &archive))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
     }
 
     fn url(&self) -> String {
@@ -193,7 +170,7 @@ impl Package {
     }
 }
 
-pub(in crate::app) static PACKAGES: [Package; 7] = [
+pub static PACKAGES: [Package; 7] = [
     Package::new(
         "c_sharp",
         "C#",
@@ -251,16 +228,6 @@ pub(in crate::app) static PACKAGES: [Package; 7] = [
         "2512a88611e400dbafb9cb79b247c7f2671ed034e1714b33df29712ee93e534c",
     ),
 ];
-
-pub(in crate::app) fn package_for_path(path: &Path) -> Option<&'static Package> {
-    let extension = path.extension()?.to_str()?;
-    PACKAGES.iter().find(|package| {
-        package
-            .extensions
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(extension))
-    })
-}
 
 pub(super) fn store() -> io::Result<WasmStore> {
     static ENGINE: OnceLock<Result<wasmtime::Engine, String>> = OnceLock::new();

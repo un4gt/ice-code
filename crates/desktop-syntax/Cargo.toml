@@ -1,0 +1,29 @@
+[package]
+name = "ice-desktop-syntax"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-support = []
+default = ["wasm-grammars"]
+wasm-grammars = [
+    "tree-sitter/wasm", "dep:ice", "dep:flate2", "dep:sha2",
+    "dep:tar", "dep:tempfile", "dep:tokio",
+]
+
+[dependencies]
+flate2 = { version = "1", optional = true }
+ice = { path = "../core", optional = true }
+ice-grammar-api = { path = "../grammar-api" }
+iced_core = "0.14"
+libloading = "0.8.9"
+sha2 = { version = "0.11", optional = true }
+tar = { version = "0.4", optional = true }
+tempfile = { version = "3", optional = true }
+tokio = { workspace = true, features = ["rt"], optional = true }
+tree-sitter = "0.27.2"
+tree-sitter-highlight = "0.27.2"
+tree-sitter-language = "0.1.9"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

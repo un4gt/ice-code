@@ -100,6 +100,7 @@ fn toml_color_spans_cover_unicode_and_multiline_values() {
     }));
 }
 
+#[cfg(feature = "wasm-grammars")]
 #[tokio::test]
 #[ignore = "fetches pinned npm grammar archives"]
 async fn downloading_grammar_packages_enables_and_removes_highlighting()

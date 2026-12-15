@@ -20,7 +20,7 @@ mod notifications;
 mod scrolling;
 mod settings;
 mod style;
-mod syntax;
+use ice_desktop_syntax as syntax;
 pub(crate) use syntax::check_grammars;
 
 #[cfg(target_os = "windows")]

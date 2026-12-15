@@ -3190,16 +3190,14 @@ dependencies = [
  "clipboard-win",
  "cosmic-text",
  "embed-resource",
- "flate2",
  "ice",
  "ice-code-server",
- "ice-grammar-api",
+ "ice-desktop-syntax",
  "ice-ui",
  "iced",
  "iced_renderer",
  "iced_runtime",
  "image",
- "libloading",
  "mime_guess",
  "notify",
  "open",
@@ -3212,17 +3210,12 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "shadcn-iced",
  "sys-locale",
- "tar",
  "tempfile",
  "time",
  "tokio",
  "tokio-tungstenite",
- "tree-sitter",
- "tree-sitter-highlight",
- "tree-sitter-language",
  "unicode-segmentation",
  "url",
  "uuid",
@@ -3231,6 +3224,24 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg 0.56.0",
  "zbus",
+]
+
+[[package]]
+name = "ice-desktop-syntax"
+version = "0.5.0"
+dependencies = [
+ "flate2",
+ "ice",
+ "ice-grammar-api",
+ "iced_core",
+ "libloading",
+ "sha2 0.11.1",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tree-sitter",
+ "tree-sitter-highlight",
+ "tree-sitter-language",
 ]
 
 [[package]]

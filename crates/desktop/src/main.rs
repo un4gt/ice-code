@@ -17,8 +17,6 @@ use windows_sys::Win32::{
 mod activation;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod app;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-use ice_grammar_api as grammar_api;
 
 #[derive(Parser)]
 #[command(version, about = "Open the ice code desktop.")]

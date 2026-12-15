@@ -1,6 +1,6 @@
 use std::{path::Path, sync::OnceLock};
 
-use crate::grammar_api::{GrammarAsset, GrammarId, QueryText};
+use ice_grammar_api::{GrammarAsset, GrammarId, QueryText};
 use libloading::Library;
 use tree_sitter_highlight::HighlightConfiguration;
 
@@ -47,17 +47,23 @@ impl Builtin {
                             root.join(&name)
                         };
                         // Cargo test harnesses run inside the profile's build tree.
-                        #[cfg(test)]
-                        let installed = root
-                            .ancestors()
-                            .find(|path| {
-                                path.file_name()
-                                    .is_some_and(|n| n == "build" || n == "deps")
+                        #[cfg(any(test, feature = "test-support"))]
+                        let installed = if !installed.is_file()
+                            && exe.file_stem().is_some_and(|stem| {
+                                stem.to_string_lossy().starts_with("ice_desktop_")
                             })
-                            .and_then(Path::parent)
-                            .map(|profile| profile.join(&name))
-                            .filter(|candidate| candidate.is_file())
-                            .unwrap_or(installed);
+                            && let Some(profile) = root
+                                .ancestors()
+                                .find(|path| {
+                                    path.file_name()
+                                        .is_some_and(|n| n == "build" || n == "deps")
+                                })
+                                .and_then(Path::parent)
+                        {
+                            profile.join(&name)
+                        } else {
+                            installed
+                        };
                         // Only load the library at an absolute installation path. Keep it loaded
                         // for the lifetime of every Tree-sitter language and borrowed query.
                         unsafe { Library::new(installed).ok() }

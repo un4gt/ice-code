@@ -11,6 +11,7 @@ Tiny Skia 模式下，弹窗保留边框和背景遮罩，省略大面积阴影�
 环境变量 `ICED_BACKEND` 优先于界面设置，不会更改已保存的偏好。要单独验证 CPUI 且禁用自动回退，可以在仓库根目录用 PowerShell 运行以下命令。
 
 ```powershell
+cargo build --locked -p ice-grammars
 $env:ICED_BACKEND = "cpui"
 cargo run --locked -p ice-desktop
 ```
@@ -18,6 +19,7 @@ cargo run --locked -p ice-desktop
 退出桌面端后，用 `Remove-Item Env:ICED_BACKEND` 清除环境变量，下次启动时将使用界面中保存的偏好。Linux 下可以只给本次启动设置环境变量。
 
 ```sh
+cargo build --locked -p ice-grammars
 ICED_BACKEND=cpui cargo run --locked -p ice-desktop
 ```
 
