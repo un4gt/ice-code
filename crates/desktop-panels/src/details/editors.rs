@@ -7,14 +7,14 @@ use ice::editors::{Editor, installed_editors};
 use ice_ui::Element;
 use iced::{
     Center, Fill, Task,
-    widget::{Space, column, image, row},
+    widget::{column, image, row},
 };
 use shadcn_iced::{icon::lucide, popover::popover_with_width, primitive::Align};
 
-use super::{control, error_text, label};
+use super::{control, error_text, label, menu_trigger, split_control};
 use crate::{
     brand, i18n, scrolling,
-    style::{self, ButtonStyle, Colors},
+    style::{self, Colors},
 };
 
 #[derive(Clone, Debug)]
@@ -118,14 +118,14 @@ impl Pane {
         };
         let launch = control(row![icon, label(&title, 31)].spacing(8).align_y(Center))
             .on_press_maybe(preferred.map(|editor| Message::Open(editor.id)));
-        let chevron = style::icon_control(lucide::CHEVRON_DOWN, ButtonStyle::Quiet, None);
+        let chevron = menu_trigger(cs);
         let choose: Element<'_, Message> = if available.is_empty() {
             let label = if self.loading {
                 pt.finding_local_editors
             } else {
                 pt.no_supported_local_editors
             };
-            ice_ui::tooltip::tooltip(chevron, label).into()
+            ice_ui::tooltip::tooltip(chevron.disabled(true), label).into()
         } else {
             let options = column(available.iter().map(|editor| {
                 let selected = preferred.is_some_and(|current| current.id == editor.id);
@@ -144,11 +144,7 @@ impl Pane {
                 .into()
             }));
             popover_with_width(
-                style::control_with(
-                    lucide::CHEVRON_DOWN.sized(14).color(cs.muted),
-                    ButtonStyle::Plain,
-                )
-                .size(shadcn_iced::button::Size::IconSm),
+                chevron,
                 scrolling::vertical(options, |scroll| {
                     scroll.height(
                         (available.len() as f32 * style::scaled(28.0)).min(style::scaled(252.0)),
@@ -162,7 +158,7 @@ impl Pane {
             .into()
         };
         column![
-            row![launch, choose, Space::new().width(4)].align_y(Center),
+            split_control(launch, choose),
             self.error.as_deref().map(|error| error_text(error, cs)),
         ]
         .into()

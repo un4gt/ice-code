@@ -43,6 +43,7 @@ pub struct Button<'a, Message> {
     vertical: bool,
     rounded: bool,
     expanded: bool,
+    draw_background: bool,
 }
 
 /// Creates a [`Button`] with a text label.
@@ -78,6 +79,7 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
             vertical: false,
             rounded: false,
             expanded: false,
+            draw_background: true,
         }
     }
 
@@ -162,6 +164,12 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
     /// Marks the button as triggering an open panel or popup.
     pub fn expanded(mut self, expanded: bool) -> Self {
         self.expanded = expanded;
+        self
+    }
+
+    /// Let a containing row paint the background, keeping this button's focus and press feedback.
+    pub fn without_background(mut self) -> Self {
+        self.draw_background = false;
         self
     }
 
@@ -334,6 +342,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
         let vertical = button.vertical;
         let rounded = button.rounded;
         let expanded = button.expanded;
+        let draw_background = button.draw_background;
         let text_color = button.text_color;
         let radius = move |t: &Tokens| {
             if rounded {
@@ -371,6 +380,10 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 {
                     button_style.background = Some(Background::Color(t.palette.muted));
                     button_style.text_color = t.palette.foreground;
+                }
+
+                if !draw_background {
+                    button_style.background = None;
                 }
 
                 if focused {

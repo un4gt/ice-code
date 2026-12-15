@@ -7,14 +7,18 @@ use ice::{
 };
 use ice_ui::Element;
 use ice_ui::{
-    button::{Size as UiButtonSize, Variant, button},
+    button::{Button, Size as UiButtonSize, Variant, button},
     tooltip,
 };
 use iced::{
     Center, Fill, Task, clipboard,
     widget::{Space, column, container, mouse_area, row},
 };
-use shadcn_iced::{dialog::dialog, icon::lucide, primitive::Side};
+use shadcn_iced::{
+    dialog::dialog,
+    icon::lucide,
+    primitive::{Pressable, Side},
+};
 
 use crate::{
     i18n,
@@ -397,11 +401,37 @@ fn label<'a, M: 'a>(value: &str, chars: usize) -> Element<'a, M> {
     .into()
 }
 
-fn control<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> ice_ui::button::Button<'a, M> {
+fn row_button<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
     style::control_with(content, ButtonStyle::Plain)
-        .width(Fill)
-        .size(ice_ui::button::Size::Sm)
+        .size(UiButtonSize::Sm)
         .padding_x(8.0)
+}
+
+fn control<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>) -> Button<'a, M> {
+    row_button(content).width(Fill)
+}
+
+fn menu_trigger<'a, M: Clone + 'a>(cs: Colors) -> Button<'a, M> {
+    row_button(lucide::CHEVRON_DOWN.sized(13).color(cs.muted)).without_background()
+}
+
+fn split_control<'a, M: Clone + 'a>(
+    primary: Button<'a, M>,
+    menu: impl Into<Element<'a, M>>,
+) -> Element<'a, M> {
+    // A single hover transition spans both independently focusable actions.
+    let actions = row![primary.without_background()]
+        .push(menu)
+        .align_y(Center);
+    Pressable::new(actions)
+        .width(Fill)
+        .clip_background(true)
+        .style(|theme, status| {
+            let mut style = ice_ui::button::style(theme, status, Variant::Ghost);
+            style.border.radius = UiButtonSize::Sm.radius(&shadcn_iced::tokens(theme)).into();
+            style
+        })
+        .into()
 }
 
 fn error_text<'a, M: 'a>(error: &str, cs: Colors) -> Element<'a, M> {

@@ -25,7 +25,7 @@ use shadcn_iced::{
     primitive::Align,
 };
 
-use super::{control, error_text, label};
+use super::{control, error_text, label, menu_trigger, split_control};
 use crate::{
     i18n, scrolling,
     style::{self, ButtonStyle, Colors},
@@ -379,23 +379,15 @@ impl Pane {
             .spacing(8),
         )
         .on_press_maybe((repo.dirty && !busy).then_some(Message::Commit(CommitMessage::Open)));
-        let trigger = style::control_with(
-            lucide::CHEVRON_DOWN.sized(14).color(cs.muted),
-            ButtonStyle::Plain,
-        )
-        .size(Size::IconSm);
         let mut push = item(pt.push_repository).icon(lucide::UPLOAD);
         if repo.can_push && !busy {
             push = push.on_select(Message::Push);
         }
         let options = menu().item(push).width(style::scaled(180.0).min(240.0));
-        row![
+        split_control(
             commit,
-            dropdown_menu(trigger, options).align(Align::End),
-            iced::widget::Space::new().width(4)
-        ]
-        .align_y(Center)
-        .into()
+            dropdown_menu(menu_trigger(cs), options).align(Align::End),
+        )
     }
 
     fn commit_dialog<'a>(&'a self, base: Element<'a, Message>, cs: Colors) -> Element<'a, Message> {
@@ -565,6 +557,84 @@ mod tests {
             can_push: false,
             comparison: Comparison::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn commit_row_shares_hover_but_keeps_menu_clicks_separate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice_ui::test_interface::Interface;
+        use iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{
+                layout::{Layout, Limits},
+                renderer::{self, Headless},
+            },
+            mouse,
+        };
+
+        let mut repo = sample_repo("master");
+        repo.dirty = true;
+        repo.can_push = true;
+        let pane = Pane::default();
+        let dimensions = Size::new(248, 180);
+        let viewport = Size::new(dimensions.width as f32, dimensions.height as f32);
+        let mut ui = Interface::new(viewport).await?;
+        let view = || pane.commit_row(&repo, style::Appearance::Light.colors());
+        let (labels, _) = ui.prepare(view(), None);
+        let commit = labels.at(i18n::panels().commit).ok_or("missing Commit")?;
+        // The far edge used to be an inert spacer outside the dropdown.
+        let arrow = Point::new(viewport.width - 2.0, commit.y);
+
+        for appearance in [style::Appearance::Light, style::Appearance::Graphite] {
+            let colors = appearance.colors();
+            let mut element = pane.commit_row(&repo, colors);
+            let widget = element.as_widget_mut();
+            let viewport = Rectangle::with_size(ui.viewport);
+            let node = widget.layout(
+                &mut ui.tree,
+                &ui.renderer,
+                &Limits::new(Size::ZERO, ui.viewport),
+            );
+            let mut render = |cursor| {
+                iced::advanced::Renderer::reset(&mut ui.renderer, viewport);
+                widget.draw(
+                    &ui.tree,
+                    &mut ui.renderer,
+                    &appearance.theme(),
+                    &renderer::Style {
+                        text_color: colors.text,
+                    },
+                    Layout::new(&node),
+                    cursor,
+                    &viewport,
+                );
+                ui.renderer.screenshot(dimensions, 1.0, colors.elevated)
+            };
+            let idle = render(mouse::Cursor::Unavailable);
+            let hovered = render(mouse::Cursor::Available(commit));
+            assert!(hovered == render(mouse::Cursor::Available(arrow)));
+            let edge = (arrow.y as usize * dimensions.width as usize + arrow.x as usize) * 4;
+            assert_ne!(&idle[edge..edge + 4], &hovered[edge..edge + 4]);
+        }
+
+        let mut click = |point| {
+            let mut messages = Vec::new();
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                messages.extend(ui.prepare(view(), Some((Event::Mouse(event), point))).1);
+            }
+            messages
+        };
+        assert!(matches!(
+            click(commit).as_slice(),
+            [Message::Commit(CommitMessage::Open)]
+        ));
+        assert!(click(arrow).is_empty());
+        let (labels, _) = ui.prepare(view(), None);
+        assert!(labels.at(i18n::panels().push_repository).is_some());
+        Ok(())
     }
 
     #[test]
