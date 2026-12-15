@@ -117,7 +117,7 @@ jobs:
             --web-dist web-source/apps/web/dist \
             --standalone-server "upload/ice-server-$TARGET.tar.gz"
           python scripts/ci/check_glibc.py desktop-stage/{ice-desktop,ice,libice_grammars.so,ice-server} \
-            "target/$TARGET/desktop-release/ice-server"
+            "target/$TARGET/desktop-packaging/ice-server"
           python scripts/ci/smoke.py "upload/ice-server-$TARGET.tar.gz" "$VERSION"
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}

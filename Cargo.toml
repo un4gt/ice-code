@@ -89,11 +89,17 @@ opt-level = 2
 codegen-units = 16
 debug = false
 
-# On Windows x64, `cargo desktop-release -p ice-desktop` also caches ThinLTO
-# objects with rust-lld. See the local build alias in .cargo/config.toml.
+# Keep reusable native objects in the rlibs for everyday desktop builds.
 [profile.desktop-release]
 inherits = "release"
 opt-level = "z"
+lto = "off"
+codegen-units = 16
+panic = "abort"
+strip = "symbols"
+
+# Only the release pipeline optimizes across the complete dependency graph.
+[profile.desktop-packaging]
+inherits = "desktop-release"
 lto = "thin"
 codegen-units = 1
-strip = "symbols"

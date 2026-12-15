@@ -1,4 +1,4 @@
-"""Build Ice Code release binaries under the unified desktop-release profile."""
+"""Build Ice Code release binaries under the desktop-packaging profile."""
 import argparse
 import os
 from pathlib import Path
@@ -8,6 +8,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
+PROFILE = "desktop-packaging"
 FORBIDDEN_WEB_SEGMENTS = frozenset(
     {
         "node_modules",
@@ -83,7 +84,14 @@ def configure_build_env(target, web_dist=None):
             if env.get(compiler) in {"cl", "cl.exe"}:
                 env.pop(compiler)
         # Keep the executables and grammar DLL free of an external MSVC redistributable dependency.
-        env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"] = "-Ctarget-feature=+crt-static"
+        # Cargo uses the first matching source. Preserve existing flags in that source.
+        target_flags = "CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUSTFLAGS"
+        key = next((k for k in ("CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS") if k in env), target_flags)
+        separator = "\x1f" if key == "CARGO_ENCODED_RUSTFLAGS" else " "
+        flags = env.get(key, "")
+        static_crt = "-Ctarget-feature=+crt-static"
+        if static_crt not in flags.split(separator):
+            env[key] = separator.join(filter(None, (flags, static_crt)))
         if not env.get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"):
             rust_lld = find_rust_lld(target)
             if rust_lld is not None:
@@ -99,7 +107,7 @@ def build_standalone_server(target, web_dist: Path, output_archive: Path):
         raise ValueError("Standalone server packaging is only supported for Linux targets")
     validate_web_dist(web_dist)
     env = configure_build_env(target, web_dist=web_dist)
-    # Reuse the same desktop-release profile and target dir so only ice-code-server rebuilds
+    # Reuse the same desktop-packaging profile and target dir so only ice-code-server rebuilds
     # with embedded web assets while all shared dependencies stay warm.
     subprocess.run(
         [
@@ -107,7 +115,7 @@ def build_standalone_server(target, web_dist: Path, output_archive: Path):
             "build",
             "--locked",
             "--profile",
-            "desktop-release",
+            PROFILE,
             "--target",
             target,
             "--target-dir",
@@ -121,7 +129,7 @@ def build_standalone_server(target, web_dist: Path, output_archive: Path):
         env=env,
         check=True,
     )
-    server_bin = ROOT / "target" / target / "desktop-release" / "ice-server"
+    server_bin = ROOT / "target" / target / PROFILE / "ice-server"
     if not server_bin.is_file():
         raise FileNotFoundError(f"Missing built standalone server binary: {server_bin}")
     output_archive.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +163,7 @@ def build(target, out_dir, web_dist=None, include_web=True, standalone_server=No
         "build",
         "--locked",
         "--profile",
-        "desktop-release",
+        PROFILE,
         "--target",
         target,
         "--target-dir",
@@ -176,7 +184,7 @@ def build(target, out_dir, web_dist=None, include_web=True, standalone_server=No
         env=env,
         check=True,
     )
-    built = ROOT / "target" / target / "desktop-release"
+    built = ROOT / "target" / target / PROFILE
     out_dir.mkdir(parents=True, exist_ok=True)
     for name in (
         ("ice-desktop.exe", "ice_grammars.dll", "ice.exe", "ice-setup.exe")
