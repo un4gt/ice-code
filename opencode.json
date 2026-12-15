@@ -1,0 +1,11 @@
+{
+  "mcp": {
+    "contextya": {
+      "type": "local",
+      "command": [
+        "contextya",
+        "mcp"
+      ]
+    }
+  }
+}
