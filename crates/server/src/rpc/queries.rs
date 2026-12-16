@@ -391,7 +391,7 @@ pub(super) fn search_threads(state: &ServerState, payload: Value) -> io::Result<
                 if header_hit || best_message.is_some() {
                     older_threads.push((
                         header_hit,
-                        thread.updated_at.as_str(),
+                        OffsetDateTime::parse(&thread.updated_at, &Rfc3339).ok(),
                         thread.id.as_str(),
                         thread,
                     ));
@@ -406,7 +406,7 @@ pub(super) fn search_threads(state: &ServerState, payload: Value) -> io::Result<
         matches.sort_by(|a, b| {
             b.quality
                 .total_cmp(&a.quality)
-                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
                 .then_with(|| a.thread_id.cmp(&b.thread_id))
         });
         matches.truncate(limit);
@@ -434,7 +434,7 @@ pub(super) fn search_threads(state: &ServerState, payload: Value) -> io::Result<
         if older_before.is_some() {
             older_threads.sort_by(|a, b| {
                 b.0.cmp(&a.0)
-                    .then_with(|| b.1.cmp(a.1))
+                    .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| a.2.cmp(b.2))
             });
             let shells: Vec<_> = older_threads
@@ -457,7 +457,8 @@ struct ThreadSearchHit {
     project_id: String,
     source: &'static str,
     snippet: String,
-    created_at: Option<String>,
+    created_at: String,
+    timestamp: Option<OffsetDateTime>,
     message_id: String,
     quality: f64,
     hits: usize,
@@ -512,19 +513,19 @@ fn best_thread_message_match(thread: &Thread, folded_query: &str) -> Option<Thre
             };
             total_hits += 1;
             let quality = match_quality(&folded, pos, folded_query.len());
-            let snippet = build_snippet(body, folded_query);
+            let timestamp = OffsetDateTime::parse(created_at, &Rfc3339).ok();
             let replace = best.as_ref().is_none_or(|current| {
                 quality > current.quality
-                    || (quality == current.quality
-                        && current.created_at.as_deref().unwrap_or_default() <= created_at)
+                    || (quality == current.quality && timestamp >= current.timestamp)
             });
             if replace {
                 best = Some(ThreadSearchHit {
                     thread_id: thread.id.clone(),
                     project_id: thread.project_id.clone(),
                     source,
-                    snippet,
-                    created_at: Some(created_at.to_owned()),
+                    snippet: build_snippet(body, folded_query),
+                    created_at: created_at.to_owned(),
+                    timestamp,
                     message_id,
                     quality,
                     hits: 0,

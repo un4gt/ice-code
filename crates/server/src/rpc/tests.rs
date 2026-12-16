@@ -174,6 +174,9 @@ async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()>
         );
         r1.start();
         r1.update_reply("n1".into(), "Authentication flow looks healthy.", false);
+        // RFC 3339 omits trailing fractional zeros, so lexical order reverses these hits.
+        r1.requested_at = "2026-01-01T00:00:00.123Z".into();
+        r1.replies[0].created_at = "2026-01-01T00:00:00.1234Z".into();
         r1.diff = Some("diff --git a/a.rs b/a.rs\n+hello\n".into());
         r1.finish(RunStatus::Completed, None);
         ws.thread_mut("t1")?.runs.push(r1);
