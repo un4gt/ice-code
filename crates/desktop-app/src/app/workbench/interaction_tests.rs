@@ -5175,7 +5175,7 @@ async fn side_chat_multi_tab_details_promotion_and_waiting_banner()
         .environment()
         .thread_markdown_link("side-used", "Inspect retry bug");
     let _ = wb.composer.append_text(link);
-    assert!(wb.composer.text().contains("side-used"));
+    assert!(wb.composer.draft_prompt().contains("side-used"));
 
     // Promote side chat to main view: closes right panel tab without deleting, opens in main view, highlights parent in sidebar.
     let _ = wb.update(
