@@ -44,6 +44,8 @@ pub struct Text {
     pub regenerating: &'static str,
     pub regenerating_title: &'static str,
     pub pending_approval: &'static str,
+    pub subagent_approval: &'static str,
+    pub side_chat_approval: &'static str,
     pub awaiting_input: &'static str,
 
     // Sidebar sections & empty states
@@ -148,6 +150,8 @@ const EN: Text = Text {
     regenerating: "Regenerating…",
     regenerating_title: "Regenerating title…",
     pending_approval: "Pending Approval",
+    subagent_approval: "Subagent Approval",
+    side_chat_approval: "Side Chat Approval",
     awaiting_input: "Awaiting Input",
 
     section_drafts: "Drafts",
@@ -250,6 +254,8 @@ const ZH_CN: Text = Text {
     regenerating: "正在重新生成…",
     regenerating_title: "正在重新生成标题…",
     pending_approval: "等待审批",
+    subagent_approval: "子智能体待审批",
+    side_chat_approval: "旁路对话待审批",
     awaiting_input: "等待输入",
 
     section_drafts: "草稿",

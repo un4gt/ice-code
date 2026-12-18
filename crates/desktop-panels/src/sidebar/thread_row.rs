@@ -1,5 +1,4 @@
 use ice::orchestration::{Project, RunStatus, ThreadMutation, ThreadSection};
-use ice::provider::ProviderDriver;
 use ice_desktop_platform::notifications::RequestKind;
 use ice_ui::Element;
 use ice_ui::tooltip::tooltip;
@@ -742,7 +741,7 @@ pub(super) fn view<'a>(
     let settled = section == ThreadSection::Settled || thread.metadata.settled_at.is_some();
     let archived = section == ThreadSection::Archived;
 
-    // Line 1: deterministic colored project badge + project directory + trailing timestamp/actions
+    // Line 1: project badge + project directory + trailing timestamp/actions
     let directory = project
         .root
         .file_name()
@@ -750,7 +749,7 @@ pub(super) fn view<'a>(
         .unwrap_or(&project.title);
 
     let header_left = row![
-        style::project_icon(&project.title),
+        context.project_icon(project),
         ellipsized_label(directory, style::text_xs(), style::ui_font(), cs.muted),
     ]
     .align_y(Center)
@@ -762,19 +761,7 @@ pub(super) fn view<'a>(
     let idle_trailing: Element<'a, Message> = match shortcut {
         Some(label) => shortcut_badge(label),
         None => {
-            let (hint, color, dot) = match entry.request {
-                Some(RequestKind::Approval) => {
-                    let color = if cs.dark {
-                        cs.warning
-                    } else {
-                        iced::color!(0x92400e).scale_alpha(cs.opacity)
-                    };
-                    (
-                        wt.pending_approval.to_owned(),
-                        color,
-                        Some(status_dot(cs.warning)),
-                    )
-                }
+            let (hint, color, dot) = match &entry.request {
                 Some(RequestKind::Input) => {
                     let indigo = if cs.dark {
                         iced::color!(0xa5b4fc)
@@ -783,6 +770,19 @@ pub(super) fn view<'a>(
                     };
                     let color = indigo.scale_alpha(cs.opacity);
                     (wt.awaiting_input.to_owned(), color, Some(status_dot(color)))
+                }
+                Some(request) => {
+                    let color = if cs.dark {
+                        cs.warning
+                    } else {
+                        iced::color!(0x92400e).scale_alpha(cs.opacity)
+                    };
+                    let label = match request {
+                        RequestKind::SubagentApproval(_) => wt.subagent_approval,
+                        RequestKind::SideChatApproval => wt.side_chat_approval,
+                        _ => wt.pending_approval,
+                    };
+                    (label.to_owned(), color, Some(status_dot(cs.warning)))
                 }
                 None if is_busy => {
                     let hint = match working {
@@ -818,7 +818,9 @@ pub(super) fn view<'a>(
             .is_some_and(|run| run.status == RunStatus::Starting || !run.approvals.is_empty());
         let snooze_button: Option<Element<'a, Message>> = if section == ThreadSection::Snoozed {
             Some(inline_action_button(
-                lucide::CLOCK.sized(style::scaled(style::rem(0.75))).into(),
+                lucide::ALARM_CLOCK_OFF
+                    .sized(style::scaled(style::rem(0.75)))
+                    .into(),
                 wt.menu_wake_thread,
                 false,
                 cs,
@@ -829,7 +831,9 @@ pub(super) fn view<'a>(
             ))
         } else if !snooze_blocked {
             let trigger = inline_action_button(
-                lucide::CLOCK.sized(style::scaled(style::rem(0.75))).into(),
+                lucide::ALARM_CLOCK
+                    .sized(style::scaled(style::rem(0.75)))
+                    .into(),
                 wt.menu_snooze,
                 row_state.snooze_open,
                 cs,
@@ -852,7 +856,7 @@ pub(super) fn view<'a>(
         let action_icon_size = style::scaled(style::rem(0.875));
         let (settle_icon, settle_text, settle_tip, settle_mutation) = if settled {
             (
-                lucide::ROTATE_CCW.sized(action_icon_size),
+                lucide::UNDO_2.sized(action_icon_size),
                 wt.quick_activate,
                 wt.menu_activate_thread,
                 ThreadMutation::Activate,
@@ -915,7 +919,11 @@ pub(super) fn view<'a>(
             style::ui_font(),
             cs.muted
         ),
-        provider_icon(&provider.instance_id, cs),
+        brand::provider_icon(
+            brand::driver_for(&provider.instance_id, context.providers),
+            cs.text.scale_alpha(0.6),
+            style::scaled(style::rem(0.875)).round().max(10.0) as u32,
+        ),
     ]
     .align_y(Center)
     .spacing(HEADER_GAP)
@@ -969,7 +977,7 @@ pub(super) fn draft<'a>(
         .and_then(|name| name.to_str())
         .unwrap_or(&project.title);
     let header_left = row![
-        style::project_icon(&project.title),
+        context.project_icon(project),
         ellipsized_label(directory, style::text_xs(), style::ui_font(), cs.muted),
     ]
     .align_y(Center)
@@ -1135,17 +1143,4 @@ fn pressable<'a>(
             })
             .on_press(message),
     )
-}
-
-fn provider_icon(instance_id: &str, cs: Colors) -> Element<'static, Message> {
-    let driver = match instance_id {
-        "codex" => Some(ProviderDriver::Codex),
-        "claude" => Some(ProviderDriver::Claude),
-        "opencode" => Some(ProviderDriver::OpenCode),
-        "pi" => Some(ProviderDriver::Pi),
-        "antigravity" => Some(ProviderDriver::Antigravity),
-        _ => None,
-    };
-    let size = style::scaled(style::rem(0.875)).round().max(10.0) as u32;
-    brand::provider_icon(driver, cs.muted, size)
 }

@@ -5,7 +5,7 @@ use ice::{
         DelegatedTask, Run, RunStatus, Subagent, SubagentStatus, Thread, Workspace,
         record_subagents,
     },
-    provider::{ProviderCatalogs, ProviderDriver},
+    provider::ProviderCatalogs,
 };
 use ice_ui::Element;
 use ice_ui::button::{self, Variant};
@@ -38,7 +38,7 @@ pub enum Message {
 
 pub(super) struct Pane {
     thread: Option<String>,
-    has_native_history: bool,
+    native_id: Option<String>,
     had_active_run: bool,
     selection: u64,
     open: bool,
@@ -52,7 +52,7 @@ impl Default for Pane {
     fn default() -> Self {
         Self {
             thread: None,
-            has_native_history: false,
+            native_id: None,
             had_active_run: false,
             selection: 0,
             open: false,
@@ -73,14 +73,19 @@ impl Pane {
         self.open_spring.step(dt);
     }
 
+    fn matches_conversation(&self, thread: Option<&Thread>) -> bool {
+        self.thread.as_deref() == thread.map(|thread| thread.id.as_str())
+            && self.native_id.as_deref() == thread.and_then(|thread| thread.native_id.as_deref())
+    }
+
     pub(super) fn sync(
         &mut self,
         thread: Option<&Thread>,
         session: Option<&dyn ice::client::ProjectService>,
     ) -> Task<Message> {
-        let id = thread.map(|thread| thread.id.as_str());
-        if self.thread.as_deref() != id {
-            self.thread = id.map(ToOwned::to_owned);
+        if !self.matches_conversation(thread) {
+            self.thread = thread.map(|thread| thread.id.clone());
+            self.native_id = thread.and_then(|thread| thread.native_id.clone());
             self.selection += 1;
             self.open = false;
             self.open_spring.snap_to(0.0);
@@ -89,7 +94,6 @@ impl Pane {
             self.error = None;
             self.had_active_run = false;
         }
-        self.has_native_history = thread.is_some_and(|thread| thread.native_id.is_some());
         let active_run = thread
             .is_some_and(|thread| thread.runs.last().is_some_and(|run| run.status.is_active()));
         let run_settled = self.had_active_run && !active_run;
@@ -125,7 +129,7 @@ impl Pane {
         ) else {
             return Task::none();
         };
-        if !self.has_native_history || (!force && self.history.is_some()) || self.loading {
+        if self.native_id.is_none() || (!force && self.history.is_some()) || self.loading {
             return Task::none();
         }
         self.loading = true;
@@ -174,12 +178,12 @@ impl Pane {
             return Cow::Borrowed(&[]);
         };
         let mut agents = match &self.history {
-            Some(history) => {
+            Some(history) if self.matches_conversation(Some(thread)) => {
                 let mut agents = thread.subagents.clone();
                 record_subagents(&mut agents, history.clone(), true);
                 Cow::Owned(agents)
             }
-            None => Cow::Borrowed(thread.subagents.as_slice()),
+            _ => Cow::Borrowed(thread.subagents.as_slice()),
         };
         let is_main = |agent: &Subagent| {
             agent.id == thread.id
@@ -415,20 +419,13 @@ fn delegated_row<'a>(
         None if !child.model.model.is_empty() => format!("{status_label} · {}", child.model.model),
         None => status_label.to_owned(),
     };
-    let driver = providers
-        .and_then(|catalogs| catalogs.get(&child.model.instance_id))
-        .map(|catalog| catalog.driver)
-        .or_else(|| driver_for(&child.model.instance_id));
+    let driver = brand::driver_for(&child.model.instance_id, providers);
     let icon_color = match status {
         SubagentStatus::Running => cs.accent,
         SubagentStatus::Failed => cs.danger,
         _ => cs.muted,
     };
-    let icon: Element<'_, Message> = if driver.is_some() {
-        brand::provider_icon(driver, icon_color, 14)
-    } else {
-        lucide::BOT.sized(14).color(icon_color).into()
-    };
+    let icon: Element<'_, Message> = brand::provider_icon(driver, icon_color, 14);
     Pressable::new(
         row![
             icon,
@@ -518,19 +515,58 @@ fn run_elapsed(run: &Run) -> Option<String> {
     Some(i18n::current().duration_text(seconds))
 }
 
-fn driver_for(instance_id: &str) -> Option<ProviderDriver> {
-    let lower = instance_id.to_ascii_lowercase();
-    if lower == "codex" || lower.starts_with("codex") {
-        Some(ProviderDriver::Codex)
-    } else if lower == "claude" || lower.starts_with("claude") {
-        Some(ProviderDriver::Claude)
-    } else if lower == "pi" || lower.starts_with("pi") {
-        Some(ProviderDriver::Pi)
-    } else if lower == "opencode" || lower.starts_with("opencode") {
-        Some(ProviderDriver::OpenCode)
-    } else if lower == "antigravity" || lower.starts_with("antigravity") {
-        Some(ProviderDriver::Antigravity)
-    } else {
-        None
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ice::orchestration::ModelSelection;
+
+    #[test]
+    fn history_belongs_to_one_thread_and_native_session() -> std::io::Result<()> {
+        let mut workspace = Workspace::default();
+        workspace.add_project("p".into(), "workspace".into(), "Project".into(), None)?;
+        for id in ["first", "second"] {
+            workspace.open_thread(
+                id.into(),
+                "p".into(),
+                id.into(),
+                ModelSelection {
+                    instance_id: "codex".into(),
+                    model: "test".into(),
+                },
+            )?;
+            workspace.thread_mut(id)?.native_id = Some(format!("native-{id}"));
+        }
+        let mut pane = Pane::default();
+        let first = &workspace.threads["first"];
+        let _ = pane.sync(Some(first), None);
+        let loaded = Message::Loaded {
+            selection: pane.selection,
+            result: Ok(vec![Subagent {
+                id: "worker".into(),
+                title: None,
+                path: None,
+                parent: first.native_id.clone(),
+                model: None,
+                status: SubagentStatus::Completed,
+            }]),
+        };
+        let _ = pane.update(loaded.clone(), None);
+        assert_eq!(pane.known(Some(first)).len(), 1);
+
+        // A view can receive the next workspace snapshot before the pane syncs.
+        let second = &workspace.threads["second"];
+        assert!(pane.known(Some(second)).is_empty());
+        let first = workspace.thread_mut("first")?;
+        first.native_id = Some("fresh".into());
+        let _ = pane.sync(Some(first), None);
+        assert!(pane.known(Some(first)).is_empty());
+        let _ = pane.update(loaded.clone(), None);
+        assert!(pane.known(Some(first)).is_empty());
+
+        let second = &workspace.threads["second"];
+        let _ = pane.sync(Some(second), None);
+        let _ = pane.update(loaded, None);
+        assert!(pane.known(Some(second)).is_empty());
+        Ok(())
     }
 }

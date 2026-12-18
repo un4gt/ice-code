@@ -114,6 +114,8 @@ pub struct View<'a> {
     pub jump_enabled: bool,
     pub keybindings: &'a ice_desktop_client::keybindings::Keybindings,
     pub workspace: &'a Workspace,
+    pub providers: Option<&'a ice::provider::ProviderCatalogs>,
+    pub project_icons: &'a BTreeMap<String, iced::widget::image::Handle>,
     pub project: Option<&'a str>,
     pub thread: Option<&'a str>,
     pub drafts: Vec<DraftRow<'a>>,
@@ -128,6 +130,12 @@ pub struct View<'a> {
     pub auto_settle: bool,
     pub branches: &'a BTreeMap<String, Option<String>>,
     pub regenerating: &'a BTreeSet<String>,
+}
+
+impl View<'_> {
+    pub fn project_icon<M: 'static>(&self, project: &Project) -> Element<'static, M> {
+        style::project_icon_for(project, self.project_icons.get(&project.id)).into()
+    }
 }
 
 pub struct Sidebar {
@@ -216,24 +224,38 @@ impl Sidebar {
             if thread.metadata.archived_at.is_some() {
                 return None;
             }
-            let kind = if pending_approval(thread).is_some() {
-                RequestKind::Approval
+            let approval = pending_approval(thread).is_some();
+            if !approval && pending_input(thread).is_none() {
+                return None;
+            }
+            let listed = listed_ancestor(workspace, &thread.id);
+            let kind = if approval {
+                RequestKind::approval(&thread.id, listed, thread.is_side_chat())
             } else {
-                pending_input(thread)?;
                 RequestKind::Input
             };
-            Some((listed_ancestor(workspace, &thread.id), kind))
+            Some((listed, kind))
         }));
     }
 
     pub fn sync_requests<'a>(&mut self, requests: impl Iterator<Item = (&'a str, RequestKind)>) {
         self.requests.clear();
         for (thread, kind) in requests {
-            // A hidden child and its parent may both need a response.
-            let current = self.requests.entry(thread.to_owned()).or_insert(kind);
-            if kind == RequestKind::Approval {
+            // Show the parent's own approval first. Never let a child mask it.
+            let current = self
+                .requests
+                .entry(thread.to_owned())
+                .or_insert(RequestKind::Input);
+            if *current == RequestKind::Input || kind == RequestKind::Approval {
                 *current = kind;
             }
+        }
+    }
+
+    pub fn waiting_subagent(&self, thread: &str) -> Option<&str> {
+        match self.requests.get(thread) {
+            Some(RequestKind::SubagentApproval(id)) => Some(id),
+            _ => None,
         }
     }
 
@@ -668,13 +690,18 @@ impl Sidebar {
                 .align_y(Center);
             let brand = row![
                 brand::titlebar_icon(dark).opacity(brand_alpha),
-                text("ice code")
-                    .size(style::text_base())
+                text("Ice")
+                    .size(style::text_sm())
                     .font(shadcn_iced::font::semibold())
                     .color(cs.text.scale_alpha(brand_alpha))
                     .wrapping(text::Wrapping::None),
+                text("Code")
+                    .size(style::text_sm())
+                    .font(style::ui_font_medium())
+                    .color(cs.muted.scale_alpha(brand_alpha))
+                    .wrapping(text::Wrapping::None),
             ]
-            .spacing(6)
+            .spacing(style::rem(0.25))
             .align_y(Center);
             let mut right_controls = iced::widget::Row::new().spacing(2).align_y(Center);
             if can_go_back || can_go_forward {

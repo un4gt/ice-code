@@ -93,6 +93,6 @@ pub(super) async fn sound(completion: bool) {
     }
     .await;
     if let Err(e) = result {
-        eprintln!("ice code: {e}")
+        tracing::warn!(kind = ?e.kind(), "could not play notification sound");
     }
 }

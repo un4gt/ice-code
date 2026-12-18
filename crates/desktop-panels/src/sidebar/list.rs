@@ -165,7 +165,7 @@ impl Sidebar {
                     && (hit.is_some() || matches(&thread.title) || project_matches(project))
             };
             if found {
-                let request = self.requests.get(&thread.id).copied();
+                let request = self.requests.get(&thread.id).cloned();
                 // Waiting for a person returns the thread to Active, including when
                 // Working is collapsed. Preserve explicit pin, settle and snooze choices.
                 let section = thread.section(now, view.auto_settle && request.is_none());
@@ -779,7 +779,7 @@ pub(super) fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<
             style::ui_font()
         });
     style::control_with(
-        row![style::project_icon(&project.title), name]
+        row![view.project_icon(project), name]
             .align_y(Center)
             .spacing(7)
             .width(Fill),

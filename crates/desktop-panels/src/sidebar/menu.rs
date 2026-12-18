@@ -232,7 +232,11 @@ pub(super) fn actions<'a>(
             } else {
                 wt.menu_settle_thread
             })
-            .icon(lucide::CIRCLE_CHECK)
+            .icon(if settled {
+                lucide::UNDO_2
+            } else {
+                lucide::CIRCLE_CHECK
+            })
             .on_select(mutate(if settled {
                 ThreadMutation::Activate
             } else {
@@ -242,16 +246,16 @@ pub(super) fn actions<'a>(
     if section == ThreadSection::Snoozed {
         actions = actions.item(
             item(wt.menu_wake_thread)
-                .icon(lucide::CLOCK)
+                .icon(lucide::ALARM_CLOCK_OFF)
                 .on_select(mutate(ThreadMutation::Wake)),
         );
     } else if active
         .is_some_and(|run| run.status == RunStatus::Starting || !run.approvals.is_empty())
     {
-        actions = actions.item(item(wt.menu_snooze).icon(lucide::CLOCK));
+        actions = actions.item(item(wt.menu_snooze).icon(lucide::ALARM_CLOCK));
     } else {
         actions = actions.sub_with_icon(
-            lucide::CLOCK,
+            lucide::ALARM_CLOCK,
             wt.menu_snooze,
             snooze_actions(&thread.id, now),
         );

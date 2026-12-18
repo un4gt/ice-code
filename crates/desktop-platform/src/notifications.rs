@@ -96,16 +96,31 @@ struct Signal {
     id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestKind {
     Approval,
+    SubagentApproval(String),
+    SideChatApproval,
     Input,
+}
+
+impl RequestKind {
+    pub fn approval(thread: &str, listed: &str, side_chat: bool) -> Self {
+        if listed == thread {
+            Self::Approval
+        } else if side_chat {
+            Self::SideChatApproval
+        } else {
+            Self::SubagentApproval(thread.to_owned())
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct Observation {
     title: String,
     parent: Option<String>,
+    side_chat: bool,
     signal: Option<Signal>,
     archived: bool,
     wake: bool,
@@ -139,12 +154,13 @@ impl Observation {
         if self.archived {
             return None;
         }
+        let listed = self.parent.as_deref().unwrap_or(thread);
         let kind = match self.signal.as_ref()?.kind {
-            Kind::Approval => RequestKind::Approval,
+            Kind::Approval => RequestKind::approval(thread, listed, self.side_chat),
             Kind::Input => RequestKind::Input,
             _ => return None,
         };
-        Some((self.parent.as_deref().unwrap_or(thread), kind))
+        Some((listed, kind))
     }
 
     fn local(t: &Thread) -> Self {
@@ -178,6 +194,7 @@ impl Observation {
         Self {
             title: t.title.clone(),
             parent,
+            side_chat: t.is_side_chat(),
             signal: next,
             archived: t.metadata.archived_at.is_some(),
             wake: false,
@@ -227,6 +244,7 @@ impl Observation {
         Self {
             title: t["title"].as_str().unwrap_or_default().into(),
             parent,
+            side_chat: lineage["sideChat"] == true,
             signal: next,
             archived: !t["archivedAt"].is_null(),
             wake,
@@ -463,7 +481,7 @@ mod tests {
         let mut child = json!({"lineage":{"relationshipToParent":"subagent","parentThreadId":"t"},"pendingRuntimeRequest":{"kind":"command","id":"a"}});
         assert_eq!(
             Observation::shell(&child).pending_request("child"),
-            Some(("t", RequestKind::Approval))
+            Some(("t", RequestKind::SubagentApproval("child".into())))
         );
         update(&mut watcher, &header, Some(child.clone()));
         let first = watcher.active[&key].0;
