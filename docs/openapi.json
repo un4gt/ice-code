@@ -2706,7 +2706,12 @@
               "threadId": "string",
               "commandId": "string",
               "title": "optional string",
-              "regenerateTitle": "optional boolean"
+              "regenerateTitle": "optional boolean",
+              "branch": "optional non-empty string | null (record or clear branch separately from title)",
+              "worktreePath": "optional string | null (must match current checkout)",
+              "expectedBranch": "optional string | null",
+              "expectedWorktreePath": "optional string | null",
+              "expectedEmpty": "optional boolean (require no runs or queued messages)"
             },
             "thread.fork": {
               "sourceThreadId": "string",

@@ -425,12 +425,52 @@ pub(super) async fn dispatch(
             command_id,
             title,
             regenerate_title,
+            branch,
+            worktree_path,
+            expected_branch,
+            expected_worktree_path,
+            expected_empty,
         } => {
-            if title.is_some() == regenerate_title {
-                return Err(unsupported("Select either rename or regenerate title"));
+            if let Some(branch) = branch {
+                if title.is_some() || regenerate_title {
+                    return Err(invalid("Update the branch and title separately"));
+                }
+                let branch = branch
+                    .as_deref()
+                    .map(|name| require_non_empty(name, "branch"))
+                    .transpose()?;
+                service
+                    .edit(|workspace| {
+                        let thread = workspace.thread_mut(&thread_id)?;
+                        if expected_empty && (!thread.runs.is_empty() || !thread.queued.is_empty())
+                        {
+                            return Err(invalid("Thread is no longer empty"));
+                        }
+                        if expected_branch.is_some_and(|expected| expected != thread.branch)
+                            || expected_worktree_path
+                                .is_some_and(|expected| expected != thread.metadata.worktree_path)
+                        {
+                            return Err(invalid("Thread checkout has changed"));
+                        }
+                        // Web echoes the checkout when recording a branch change before send.
+                        // Only a worktree handoff can move the session to another directory.
+                        if worktree_path.is_some_and(|path| path != thread.metadata.worktree_path) {
+                            return Err(unsupported("Cannot change worktrees via branch metadata"));
+                        }
+                        if thread.branch != branch {
+                            thread.branch = branch;
+                            thread.updated_at = timestamp();
+                        }
+                        Ok(())
+                    })?
+                    .1
+            } else {
+                if title.is_some() == regenerate_title {
+                    return Err(unsupported("Select either rename or regenerate title"));
+                }
+                let result = service.update_title(&thread_id, &command_id, title, |_| Ok(()))?;
+                return Ok(json!({"sequence": result["sequence"]}));
             }
-            let result = service.update_title(&thread_id, &command_id, title, |_| Ok(()))?;
-            return Ok(json!({"sequence": result["sequence"]}));
         }
         ThreadCommand::Fork {
             source_thread_id,
@@ -620,7 +660,7 @@ pub(super) async fn dispatch(
                 })?
                 .1;
             if let Err(error) = service.terminals.settle(&thread_id) {
-                eprintln!("ice code: could not settle terminal for {thread_id}: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not settle terminal");
             }
             sequence
         }
@@ -914,6 +954,16 @@ enum ThreadCommand {
         title: Option<String>,
         #[serde(default)]
         regenerate_title: bool,
+        #[serde(default, deserialize_with = "present")]
+        branch: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present")]
+        worktree_path: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "present")]
+        expected_branch: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present")]
+        expected_worktree_path: Option<Option<PathBuf>>,
+        #[serde(default)]
+        expected_empty: bool,
     },
     #[serde(rename = "thread.fork")]
     Fork {

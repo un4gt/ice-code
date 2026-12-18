@@ -179,7 +179,9 @@ async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()>
         r1.replies[0].created_at = "2026-01-01T00:00:00.1234Z".into();
         r1.diff = Some("diff --git a/a.rs b/a.rs\n+hello\n".into());
         r1.finish(RunStatus::Completed, None);
-        ws.thread_mut("t1")?.runs.push(r1);
+        let thread = ws.thread_mut("t1")?;
+        thread.branch = Some("main".into());
+        thread.runs.push(r1);
 
         ws.open_thread(
             "t1-child".into(),
@@ -200,6 +202,51 @@ async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()>
         ws.thread_mut("t2")?.metadata.settled_at = Some("2025-01-01T00:00:00Z".into());
         Ok(())
     })?;
+
+    // Before sending again, Web records a checkout changed by the preceding turn.
+    let branch_update = json!({
+        "type": "thread.metadata.update",
+        "commandId": "sync-checkout",
+        "threadId": "t1",
+        "branch": "feat/batch",
+        "worktreePath": null,
+    });
+    let updated = commands::dispatch(&state, branch_update.clone(), &client.id).await?;
+    let shell = service.read(|ws| {
+        assert_eq!(updated["sequence"], ws.sequence);
+        projection::thread_shell(&ws.threads["t1"], &service.catalog.borrow())
+    })?;
+    assert_eq!(shell["branch"], "feat/batch");
+    assert_eq!(shell["title"], "Alpha thread");
+    assert!(shell["worktreePath"].is_null());
+
+    let mut stale = branch_update.clone();
+    stale["commandId"] = json!("stale");
+    stale["expectedEmpty"] = json!(true);
+    stale["branch"] = json!("main");
+    assert!(
+        commands::dispatch(&state, stale.clone(), &client.id)
+            .await
+            .is_err()
+    );
+    stale["expectedEmpty"] = json!(false);
+    stale["expectedBranch"] = json!("main");
+    assert!(commands::dispatch(&state, stale, &client.id).await.is_err());
+    let mut redirected = branch_update.clone();
+    redirected["commandId"] = json!("redirect");
+    redirected["worktreePath"] = json!(root);
+    assert!(
+        commands::dispatch(&state, redirected, &client.id)
+            .await
+            .is_err()
+    );
+
+    let mut detached = branch_update;
+    detached["commandId"] = json!("detached");
+    detached["expectedBranch"] = json!("feat/batch");
+    detached["branch"] = Value::Null;
+    commands::dispatch(&state, detached, &client.id).await?;
+    assert!(service.read(|ws| ws.threads["t1"].branch.is_none())?);
 
     // Thread mutations: pin + reorder + active reorder + interaction/runtime mode + settle/unsettle + snooze/unsnooze + visit + mark-unread + archive/unarchive
     commands::dispatch(

@@ -1326,7 +1326,14 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
                 "discriminator": "type",
                 "variants": {
                     "thread.create": { "threadId": "string", "projectId": "string", "title": "string", "modelSelection": "ModelSelection" },
-                    "thread.metadata.update": { "threadId": "string", "commandId": "string", "title": "optional string", "regenerateTitle": "optional boolean" },
+                    "thread.metadata.update": {
+                        "threadId": "string", "commandId": "string", "title": "optional string", "regenerateTitle": "optional boolean",
+                        "branch": "optional non-empty string | null (record or clear branch separately from title)",
+                        "worktreePath": "optional string | null (must match current checkout)",
+                        "expectedBranch": "optional string | null",
+                        "expectedWorktreePath": "optional string | null",
+                        "expectedEmpty": "optional boolean (require no runs or queued messages)"
+                    },
                     "thread.fork": { "sourceThreadId": "string", "targetThreadId": "uuid", "sideChat": true, "sourcePoint": "{ type: 'latest_stable' }" },
                     "thread.runtime-mode.set": { "threadId": "string", "runtimeMode": "PermissionMode (required for normal threads; optional no-op for side chats)" },
                     "thread.interaction-mode.set": { "threadId": "string", "interactionMode": "InteractionMode ('default' | 'plan')" },
