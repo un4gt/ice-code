@@ -55,6 +55,9 @@ clap_complete = "4.6.12"
 iced = { version = "=0.14.0", default-features = false, features = ["advanced", "tiny-skia", "wgpu"] }
 shadcn-iced = { version = "0.3.1", default-features = false, features = ["geist", "lucide"] }
 tokio = "1"
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
+tracing-appender = { version = "0.2.5", default-features = false }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "tracing-log"] }
 url = "2.5.9"
 
 [profile.dev]

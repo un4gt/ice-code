@@ -9,7 +9,7 @@ wasm-grammars = ["ice-desktop-app/wasm-grammars"]
 
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
-ice = { path = "../core" }
+ice = { path = "../core", features = ["logging"] }
 
 [build-dependencies]
 embed-resource = "3"

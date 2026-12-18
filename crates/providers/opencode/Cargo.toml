@@ -7,6 +7,7 @@ edition.workspace = true
 base64 = "0.22"
 futures-util = "0.3"
 ice = { path = "../../core" }
+tracing.workspace = true
 ice-provider = { path = "../common" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

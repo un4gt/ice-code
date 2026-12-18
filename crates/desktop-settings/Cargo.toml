@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-ice = { path = "../core" }
+ice = { path = "../core", features = ["logging"] }
 ice-desktop-client = { path = "../desktop-client" }
 ice-desktop-i18n = { path = "../desktop-i18n" }
 ice-desktop-platform = { path = "../desktop-platform" }

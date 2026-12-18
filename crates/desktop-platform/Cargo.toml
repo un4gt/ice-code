@@ -5,6 +5,7 @@ edition.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 ice = { path = "../core" }
+tracing.workspace = true
 ice-desktop-i18n = { path = "../desktop-i18n" }
 iced_core = "0.14"
 iced_futures = { version = "0.14", features = ["tokio"] }

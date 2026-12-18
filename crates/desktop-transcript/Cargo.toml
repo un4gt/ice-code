@@ -11,10 +11,21 @@ ice-code-mcp = { path = "../mcp" }
 ice-desktop-client = { path = "../desktop-client" }
 ice-desktop-i18n = { path = "../desktop-i18n" }
 ice-desktop-platform = { path = "../desktop-platform" }
+ice-desktop-syntax = { path = "../desktop-syntax", default-features = false }
 ice-ui = { path = "../ui" }
 ice-workspace = { path = "../workspace" }
 iced = { workspace = true, features = ["tokio", "advanced-shaping", "markdown", "image"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+merman = { version = "=0.12.5", default-features = false, features = [
+    "all-diagrams",
+    "svg",
+    "layout-dagre",
+    "layout-cytoscape",
+    "layout-grid",
+    "layout-layered",
+    "layout-shoal",
+    "math",
+] }
 open = "5"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.12", default-features = false }
@@ -31,5 +42,6 @@ uuid = { version = "1", features = ["serde", "v4", "v5"] }
 
 [dev-dependencies]
 ice-desktop-i18n = { path = "../desktop-i18n", features = ["test-locale"] }
+ice-desktop-syntax = { path = "../desktop-syntax", default-features = false, features = ["test-support"] }
 ice-ui = { path = "../ui", features = ["test-motion", "test-interface"] }
 iced_runtime = "0.14"

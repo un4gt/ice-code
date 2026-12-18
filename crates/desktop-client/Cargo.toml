@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 cosmic-text = "0.15"
-ice = { path = "../core" }
+ice = { path = "../core", features = ["logging"] }
 ice-desktop-i18n = { path = "../desktop-i18n" }
 ice-desktop-platform = { path = "../desktop-platform" }
 ice-ui = { path = "../ui" }
@@ -14,7 +14,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 mime_guess = "2"
 percent-encoding = "2"
 regex = "1"
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.45", default-features = false, features = ["text"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shadcn-iced.workspace = true
