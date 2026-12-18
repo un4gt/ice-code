@@ -758,9 +758,14 @@ fn preview_content<'a>(
         if let (Some(editor), Some(highlighting)) = (editor, &preview.highlighting) {
             let background = colors.background;
             let dark = background.r * 0.2126 + background.g * 0.7152 + background.b * 0.0722 < 0.5;
+            let size = iced::Pixels(style::scaled(12.0));
+            // Iced counts visible lines by division, while cosmic-text adds their
+            // heights. Whole logical pixels keep both counts in sync on redraw.
+            let line_height = text::LineHeight::default().to_absolute(size);
             text_editor(editor)
                 .font(Font::MONOSPACE)
-                .size(style::scaled(12.0))
+                .size(size)
+                .line_height(iced::Pixels(line_height.0.round()))
                 .padding([4, 2])
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .height(Fill)
@@ -883,6 +888,58 @@ mod tests {
             "{messages:?}"
         );
         assert!(panel.selection.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn highlighted_preview_redraws_at_a_fractional_line_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice_ui::test_interface::Interface;
+        use iced::{
+            Rectangle, Size,
+            advanced::{
+                layout::{Layout, Limits},
+                mouse, renderer,
+            },
+        };
+
+        let source = "<p>hello</p>\n".repeat(40);
+        let preview = PreparedPreview::new(
+            Preview {
+                byte_len: source.len() as u64,
+                text: Some(source),
+                truncated: false,
+            },
+            Path::new("report.html"),
+            Path::new(""),
+        );
+        let editor = preview.editor().ok_or("expected highlighted HTML")?;
+        let appearance = style::Appearance::Light;
+        let colors = appearance.colors();
+
+        // The editor gets 405.6 px after padding. At 15.6 px per line, Iced
+        // requested line 27 after the first highlight had reshaped only 26.
+        let viewport = Size::new(550.0, 413.6);
+        let bounds = Rectangle::with_size(viewport);
+        let mut ui = Interface::new(viewport).await?;
+        for _ in 0..2 {
+            let mut view = preview_content(&preview, Some(&editor), 1, colors);
+            ui.tree.diff(view.as_widget());
+            let widget = view.as_widget_mut();
+            let node = widget.layout(&mut ui.tree, &ui.renderer, &Limits::new(viewport, viewport));
+            iced::advanced::Renderer::reset(&mut ui.renderer, bounds);
+            widget.draw(
+                &ui.tree,
+                &mut ui.renderer,
+                &appearance.theme(),
+                &renderer::Style {
+                    text_color: colors.text,
+                },
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &bounds,
+            );
+        }
         Ok(())
     }
 
