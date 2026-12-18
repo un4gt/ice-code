@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ice Code · Desktop 与 Web 界面对照</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.6 "Segoe UI", "Microsoft YaHei UI", sans-serif; color: #e2edf1; background: #0c131a; }
+  * { box-sizing: border-box; }
+  body { max-width: 1504px; margin: 0 auto; padding: 24px clamp(12px, 3vw, 32px); }
+  header, nav, footer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+  header { justify-content: space-between; }
+  h1 { margin: 0; font-size: clamp(18px, 2vw, 25px); }
+  small, p { color: #a8becb; }
+  p { margin: 10px 0 16px; }
+  button { font: inherit; color: inherit; border: 1px solid #334654; background: #15212b; border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+  button:hover, button[aria-pressed=true] { color: #90e7f4; border-color: #55b2c6; background: #163542; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #8deafa; outline-offset: 3px; }
+  section { position: relative; aspect-ratio: 8 / 5; border-radius: 9px; overflow: hidden; outline: 1px solid #334654; --divider: 50%; }
+  img { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
+  #desktop { clip-path: inset(0 calc(100% - var(--divider)) 0 0); }
+  section::after { content: ""; position: absolute; left: var(--divider); width: 2px; background: #4cdaed; top: 0; bottom: 0; pointer-events: none; }
+  section input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: ew-resize; }
+  section:focus-within { outline: 2px solid #4cdaed; }
+  footer { margin: 14px 0; }
+  input { flex: 1; min-width: 90px; accent-color: #4cdaed; }
+  output { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+  .controls { margin: 12px 0 8px; justify-content: space-between; }
+  .controls span { font-size: 13px; color: #acd1df; }
+</style>
+<header>
+  <h1>Ice Code · 界面对照</h1>
+  <nav aria-label="场景">
+    <button id="empty" aria-pressed="true">浅色 · 空项目</button>
+    <button id="appearance" aria-pressed="false">深色 · 外观设置</button>
+  </nav>
+</header>
+<p id="note"></p>
+<nav class="controls" aria-label="切换视图">
+  <button id="show-desktop">仅看 Desktop</button>
+  <button id="both">左右对照</button>
+  <button id="show-web">仅看 Web</button>
+</nav>
+<footer>
+  <span>左侧 Desktop</span>
+  <input type="range" min="0" max="100" value="50" aria-label="Desktop 显示比例" id="slider">
+  <output for="slider" id="percent">50%</output>
+  <span>右侧 Web</span>
+</footer>
+<section aria-label="同尺寸截图叠加对照">
+  <img id="web" src="web-empty.png" alt="Web 截图">
+  <img id="desktop" src="desktop-empty.png" alt="Desktop 截图">
+  <input id="drag" type="range" min="0" max="100" value="50" aria-label="拖动分界线" tabindex="-1">
+</section>
+<p>拖动图片或滑杆，查看同一坐标的控件。也可选中滑杆后按方向键微调。两张截图原始尺寸均为 1440 × 900。</p>
+<small>2026-12-18 · Desktop 使用测试场景，Web 使用临时项目环境。外观设置只比较弹窗内部。系统窗口按钮、弹窗后的内容和连接状态不参与比较。</small>
+<script>
+  const byId = id => document.getElementById(id);
+  const notes = {
+    empty: "观察侧栏宽度、搜索入口、底部图标和添加项目按钮。Desktop 侧栏约 208 px，Web 约 256 px。",
+    appearance: "观察导航行高、颜色模式顺序、主题预览、创建和添加按钮。两端均选用 Ice Code 深色主题。"
+  };
+  function changeScene(name) {
+    for (const key of Object.keys(notes)) {
+      byId(key).setAttribute("aria-pressed", String(key === name));
+    }
+    for (const side of ["desktop", "web"]) byId(side).src = side + "-" + name + ".png";
+    byId("note").textContent = notes[name];
+  }
+  function reveal(value) {
+    document.querySelector("section").style.setProperty("--divider", value + "%");
+    byId("percent").textContent = value + "%";
+    byId("slider").value = value;
+    byId("drag").value = value;
+  }
+  for (const key of Object.keys(notes)) byId(key).onclick = () => changeScene(key);
+  for (const id of ["slider", "drag"]) byId(id).oninput = event => reveal(event.target.value);
+  byId("show-desktop").onclick = () => reveal(100);
+  byId("both").onclick = () => reveal(50);
+  byId("show-web").onclick = () => reveal(0);
+  changeScene("empty");
+</script>
+</html>
