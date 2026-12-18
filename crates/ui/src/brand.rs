@@ -3,7 +3,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-use ice::provider::ProviderDriver;
+use ice::provider::{ProviderCatalogs, ProviderDriver};
 use iced::{Color, Element, widget::image, window};
 use resvg::{tiny_skia, usvg};
 use shadcn_iced::icon::lucide;
@@ -94,6 +94,30 @@ impl SvgMask {
     }
 }
 
+pub fn driver_for(
+    instance_id: &str,
+    providers: Option<&ProviderCatalogs>,
+) -> Option<ProviderDriver> {
+    if let Some(catalog) = providers.and_then(|catalogs| catalogs.get(instance_id)) {
+        return Some(catalog.driver);
+    }
+    // A saved thread can arrive before its environment's catalog.
+    let id = instance_id.to_ascii_lowercase();
+    if id.starts_with("codex") {
+        Some(ProviderDriver::Codex)
+    } else if id.starts_with("claude") {
+        Some(ProviderDriver::Claude)
+    } else if id.starts_with("pi") {
+        Some(ProviderDriver::Pi)
+    } else if id.starts_with("opencode") {
+        Some(ProviderDriver::OpenCode)
+    } else if id.starts_with("antigravity") {
+        Some(ProviderDriver::Antigravity)
+    } else {
+        None
+    }
+}
+
 pub fn provider_icon<M: 'static>(
     driver: Option<ProviderDriver>,
     color: Color,
@@ -112,8 +136,28 @@ pub fn provider_icon<M: 'static>(
     }
     let handle = match driver {
         Some(ProviderDriver::Codex) => provider_mark!("codex"),
-        Some(ProviderDriver::Claude) => provider_mark!("claude"),
-        Some(ProviderDriver::OpenCode) => provider_mark!("opencode"),
+        Some(ProviderDriver::Claude) => {
+            static ICON: LazyLock<image::Handle> = LazyLock::new(|| {
+                svg_rgba(include_bytes!("../../../assets/providers/claude.svg"), 48)
+            });
+            ICON.clone()
+        }
+        Some(ProviderDriver::OpenCode) => {
+            static LIGHT: LazyLock<image::Handle> = LazyLock::new(|| {
+                svg_rgba(include_bytes!("../../../assets/providers/opencode.svg"), 48)
+            });
+            static DARK: LazyLock<image::Handle> = LazyLock::new(|| {
+                svg_rgba(
+                    include_bytes!("../../../assets/providers/opencode-dark.svg"),
+                    48,
+                )
+            });
+            if crate::style::is_dark(color) {
+                LIGHT.clone()
+            } else {
+                DARK.clone()
+            }
+        }
         Some(ProviderDriver::Pi) => provider_mark!("pi"),
         Some(ProviderDriver::Antigravity) => return antigravity_icon(size, color.a),
         Some(ProviderDriver::Acp) | None => {

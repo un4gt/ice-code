@@ -11,7 +11,7 @@ use crate::{
 use ice::environment::{Appearance as EnvironmentAppearance, ThemePreferences, normalize_theme_id};
 use iced::{
     Color, Element, Fill, Font, Padding, Shadow, Theme, Vector, border, color,
-    widget::{Container, Space, container, text},
+    widget::{Container, Space, container},
 };
 use serde::{Deserialize, Serialize};
 use shadcn_iced::{
@@ -1252,114 +1252,8 @@ pub fn icon_control<'a, M: Clone + 'a>(
         .on_press_maybe(on_press)
 }
 
-pub fn project_icon<'a, M: 'a>(name: &str) -> Container<'a, M> {
-    project_icon_with(name, scaled(rem(1.0)))
-}
-
-fn project_initials(name: &str) -> String {
-    let mut parts = name
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|part| !part.is_empty());
-    let initials: String = match (parts.next(), parts.next_back()) {
-        (Some(first), Some(last)) => first
-            .chars()
-            .next()
-            .into_iter()
-            .chain(last.chars().next())
-            .flat_map(char::to_uppercase)
-            .collect(),
-        (Some(only), None) => only.chars().take(2).flat_map(char::to_uppercase).collect(),
-        _ => String::new(),
-    };
-    if initials.is_empty() {
-        "•".to_owned()
-    } else {
-        initials
-    }
-}
-
-fn project_badge_index(name: &str) -> usize {
-    let mut hash: u32 = 2_166_136_261;
-    for byte in name.trim().to_ascii_lowercase().bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    (hash as usize) % 8
-}
-
-fn project_badge_colors(index: usize, dark: bool) -> (Color, Color) {
-    const LIGHT: [(u8, u8, u8, f32); 8] = [
-        (109, 72, 216, 0.14), // Violet
-        (196, 91, 42, 0.15),  // Peach / Terracotta
-        (26, 117, 188, 0.14), // Sky Blue
-        (22, 134, 82, 0.14),  // Emerald
-        (96, 125, 24, 0.15),  // Olive
-        (190, 58, 102, 0.14), // Rose
-        (67, 86, 214, 0.14),  // Indigo
-        (168, 108, 14, 0.15), // Amber
-    ];
-    const DARK_FG: [(u8, u8, u8); 8] = [
-        (196, 174, 255),
-        (253, 186, 140),
-        (147, 213, 255),
-        (134, 239, 172),
-        (206, 232, 126),
-        (253, 164, 195),
-        (165, 180, 252),
-        (252, 211, 110),
-    ];
-    const DARK_BG: [(u8, u8, u8, f32); 8] = [
-        (167, 139, 250, 0.22),
-        (249, 115, 22, 0.22),
-        (56, 189, 248, 0.22),
-        (52, 211, 153, 0.22),
-        (163, 230, 53, 0.20),
-        (244, 63, 94, 0.22),
-        (129, 140, 248, 0.22),
-        (245, 158, 11, 0.22),
-    ];
-    let slot = index % 8;
-    if dark {
-        let (br, bg, bb, ba) = DARK_BG[slot];
-        let (fr, fg, fb) = DARK_FG[slot];
-        (
-            Color::from_rgba8(br, bg, bb, ba),
-            Color::from_rgb8(fr, fg, fb),
-        )
-    } else {
-        let (r, g, b, alpha) = LIGHT[slot];
-        (Color::from_rgba8(r, g, b, alpha), Color::from_rgb8(r, g, b))
-    }
-}
-
-fn project_icon_with<'a, M: 'a>(name: &str, size: f32) -> Container<'a, M> {
-    let initials = project_initials(name);
-    let badge_index = project_badge_index(name);
-    let label_size = if initials.is_ascii() {
-        (size * 0.54).max(6.8)
-    } else {
-        (size * 0.48).max(6.5)
-    };
-    let radius = (size * 0.25).clamp(3.0, Radius::SM);
-    container(
-        text(initials)
-            .size(label_size)
-            .font(font::weight(font::mono(), iced::font::Weight::Bold))
-            .wrapping(text::Wrapping::None),
-    )
-    .center(size)
-    .clip(true)
-    .style(move |theme| {
-        let palette = tokens(theme).palette;
-        let (bg, fg) = project_badge_colors(badge_index, is_dark(palette.sidebar));
-        container::Style {
-            background: Some(bg.into()),
-            text_color: Some(fg),
-            border: border::rounded(radius),
-            ..Default::default()
-        }
-    })
-}
+mod project_icon;
+pub use project_icon::{project_icon, project_icon_for};
 
 #[cfg(test)]
 mod tests {
