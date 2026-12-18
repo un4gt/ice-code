@@ -69,8 +69,6 @@ impl Composer {
         let send_shortcut = settings.preferences.send_shortcut;
         let picker_context =
             model_picker::Context::available(providers, thread, settings.favorite_models, defaults);
-        let permission_error =
-            picker_context.and_then(|context| draft.selection.permission_error(context));
         let active = active_run(thread);
         let controls = row![
             container(style::icon_button(
@@ -95,17 +93,12 @@ impl Composer {
                     cs,
                 )
                 .map(Message::ModelPicker),
-            self.primary_button(
-                active,
-                picker_context,
-                permission_error.is_none(),
-                settings.preferences
-            ),
+            self.primary_button(active, picker_context, settings.preferences),
         ]
         .align_y(Center)
         .spacing((input_size * 0.35).clamp(3.0, 7.0));
 
-        let mut body = column![].spacing(5);
+        let mut header = Vec::new();
         if let Some(thread) = thread {
             for (index, queued) in thread
                 .queued
@@ -118,10 +111,11 @@ impl Composer {
                 } else {
                     &queued.run.prompt
                 };
-                body = body.push(
+                header.push(
                     text(locale.queued_message(index + 1, &ice_desktop_client::short(prompt, 72)))
                         .size(input_size)
-                        .color(cs.muted),
+                        .color(cs.muted)
+                        .into(),
                 );
             }
         }
@@ -199,19 +193,24 @@ impl Composer {
                 .spacing(5);
                 files = files.push(style::surface(chip, cs.selected, 8.0).padding([0, 5]));
             }
-            body = body.push(container(files.wrap().vertical_spacing(5)).padding([2, 7]));
-        }
-        if let Some(notice) = &draft.command_notice {
-            body = body.push(text(notice).size(style::TEXT_SIZE).color(cs.muted));
-        }
-        if draft.fresh_context {
-            body = body.push(
-                text(ct.fresh_session_notice)
-                    .size(style::TEXT_SIZE)
-                    .color(cs.muted),
+            header.push(
+                container(files.wrap().vertical_spacing(5))
+                    .padding([2, 7])
+                    .into(),
             );
         }
-        body = body.push(editor(
+        if let Some(notice) = &draft.command_notice {
+            header.push(text(notice).size(style::TEXT_SIZE).color(cs.muted).into());
+        }
+        if draft.fresh_context {
+            header.push(
+                text(ct.fresh_session_notice)
+                    .size(style::TEXT_SIZE)
+                    .color(cs.muted)
+                    .into(),
+            );
+        }
+        let editor = editor(
             self.widget_id(EDITOR),
             draft,
             self.suggestions
@@ -222,22 +221,16 @@ impl Composer {
             settings.keybindings,
             settings.preferences.typography,
             viewport.height,
-        ));
-        let error = draft.error.as_deref().or(permission_error).or_else(|| {
-            let catalogs = providers?;
-            if picker_context.is_some() {
-                return None;
-            }
-            let catalog = thread
-                .and_then(|thread| catalogs.get(&thread.model.instance_id))
-                .or_else(|| catalogs.get("codex"))?;
-            catalog.error.as_deref()
-        });
-        if let Some(error) = error {
-            body = body.push(container(text(error).size(12).color(cs.danger)).padding([0, 8]));
-        }
-
-        let shell = focus::FocusWithin::new(body.push(controls), shell_style)
+        );
+        // Iced tracks children by position. Keep the editor in the same slot when
+        // the first attachment appears or the last one disappears.
+        let spacing = if header.is_empty() { 0 } else { 5 };
+        let body = column![
+            column(header).spacing(5),
+            column![editor, controls].spacing(5)
+        ]
+        .spacing(spacing);
+        let shell = focus::FocusWithin::new(body, shell_style)
             .padding([input_size * 0.45, input_size * 0.65])
             .width(Fill);
         let mut layers = iced::widget::stack![

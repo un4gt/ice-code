@@ -3,7 +3,7 @@ use std::time::Duration;
 use iced::Element;
 use shadcn_iced::sonner::{Kind, Position, Toast, toaster};
 
-use super::Message;
+use super::{Message, composer::Notice};
 
 #[derive(Default)]
 pub(super) struct Notifications {
@@ -12,6 +12,18 @@ pub(super) struct Notifications {
 }
 
 impl Notifications {
+    pub(super) fn show_composer_notice(&mut self, notice: Notice) {
+        match notice {
+            Notice::Warning(message) => self.show_warning_message(&message),
+            Notice::Error { title, detail } => self.show_error_message(title, detail),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_toast(&self) -> Option<&Toast<Message>> {
+        self.toasts.last()
+    }
+
     pub(super) fn show_error_message(&mut self, title: &str, detail: String) {
         self.show(Kind::Error, title, Some(detail), Duration::from_secs(12));
     }

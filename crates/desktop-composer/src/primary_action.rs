@@ -88,7 +88,6 @@ impl Composer {
         &self,
         active: Option<&Run>,
         picker: Option<model_picker::Context<'_>>,
-        permissions_ok: bool,
         preferences: Preferences,
     ) -> Element<'static, Message> {
         let locale = i18n::current();
@@ -112,12 +111,8 @@ impl Composer {
         if active.is_some() && !has_content {
             return stop_button().into();
         }
-        let enabled = has_content
-            && picker.and_then(|p| draft.selection.request(p)).is_some()
-            && permissions_ok
-            && !draft.choosing
-            && !draft.sending
-            && draft.pending.is_none();
+        // Click and Enter share send-time validation and feedback.
+        let enabled = has_content && !draft.choosing && !draft.sending && draft.pending.is_none();
         let shortcut = preferences.send_shortcut;
         let (kind, label) = if draft.pending.is_some() {
             (PrimaryAction::Send, ct.starting.into())
@@ -127,7 +122,7 @@ impl Composer {
             let model = picker.and_then(|p| draft.selection.request(p));
             let can_steer = draft.can_steer(
                 run,
-                model.as_ref().map(|(m, _)| m),
+                model.as_ref().map(|(model, options)| (model, options)),
                 picker.map(|p| p.catalogs),
                 &prompt,
             );

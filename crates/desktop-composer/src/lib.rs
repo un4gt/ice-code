@@ -85,6 +85,7 @@ pub enum Message {
 pub enum Action {
     None,
     Task(Task<Message>),
+    Notify(Notice, Task<Message>),
     Submitting(String, Task<Message>),
     Sent(String),
     SideChat {
@@ -93,6 +94,21 @@ pub enum Action {
     },
     Preview(gallery::Selection),
     ToggleFavorite(ModelSelection),
+}
+
+pub enum Notice {
+    Warning(String),
+    Error { title: &'static str, detail: String },
+}
+
+impl Action {
+    fn warning(message: impl Into<String>) -> Self {
+        Self::Notify(Notice::Warning(message.into()), Task::none())
+    }
+
+    fn error(title: &'static str, detail: String) -> Self {
+        Self::Notify(Notice::Error { title, detail }, Task::none())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -156,7 +172,6 @@ struct Draft {
     sending: bool,
     pending: Option<PendingSubmission>,
     stopping: Option<Uuid>,
-    error: Option<String>,
 }
 
 use ice_desktop_client::PendingMessage;
@@ -178,17 +193,25 @@ impl Draft {
     fn can_steer(
         &self,
         run: &ice::orchestration::Run,
-        model: Option<&ModelSelection>,
+        selection: Option<(&ModelSelection, &ice::orchestration::TurnOptions)>,
         catalogs: Option<&ProviderCatalogs>,
         prompt: &str,
     ) -> bool {
+        let Some((model, options)) = selection else {
+            return false;
+        };
         !self.fresh_context
             && !(run.attachments.is_empty() && compact_command(&run.prompt))
             && !(self.files.is_empty() && compact_command(prompt))
-            && model == Some(&run.model)
+            && model == &run.model
             && catalogs
                 .and_then(|catalog| catalog.get(&run.model.instance_id))
-                .is_some_and(|provider| provider.driver.supports_steer())
+                .is_some_and(|provider| {
+                    provider.driver.supports_steer()
+                        && !provider
+                            .driver
+                            .permission_change_requires_new_turn(&run.options, options)
+                })
             && (run.status == ice::orchestration::RunStatus::Starting
                 || run.provider_turn_id.is_some())
     }
@@ -583,7 +606,9 @@ impl Composer {
                             }
                             draft.command_notice = Some(i18n::current().feedback_sent(&id));
                         }
-                        Err(error) => draft.error = Some(error),
+                        Err(error) => {
+                            return Action::error(i18n::composer().feedback_failed, error);
+                        }
                     }
                 }
             }
@@ -633,11 +658,10 @@ impl Composer {
                 };
                 let draft = self.drafts.entry(target.clone()).or_default();
                 if context.is_none() {
-                    draft.error = Some(i18n::composer().connect_env_to_paste.into());
+                    return Action::warning(i18n::composer().connect_env_to_paste);
                 } else if draft.files.len() >= MAX_ATTACHMENTS {
-                    draft.error = Some(i18n::current().max_attachments_error(MAX_ATTACHMENTS));
+                    return Action::warning(i18n::current().max_attachments_error(MAX_ATTACHMENTS));
                 } else if !draft.sending && !draft.choosing {
-                    draft.error = None;
                     draft.choosing = true;
                     return Action::Task(Task::perform(
                         ice_desktop_platform::blocking(move || source.read()),
@@ -660,10 +684,12 @@ impl Composer {
                                     continue;
                                 }
                                 if draft.files.len() == MAX_ATTACHMENTS {
-                                    draft.error = Some(
-                                        i18n::current().max_attachments_error(MAX_ATTACHMENTS),
+                                    let warning =
+                                        i18n::current().max_attachments_error(MAX_ATTACHMENTS);
+                                    return Action::Notify(
+                                        Notice::Warning(warning),
+                                        Task::batch(loads),
                                     );
-                                    break;
                                 }
                                 if file.is_image() {
                                     let path = file.path().to_path_buf();
@@ -691,7 +717,7 @@ impl Composer {
                                 draft.files.push(file);
                             }
                         }
-                        Err(error) => draft.error = Some(error),
+                        Err(error) => return Action::error(i18n::composer().attach_failed, error),
                     }
                 }
                 if !loads.is_empty() {
@@ -743,14 +769,14 @@ impl Composer {
                     && index < draft.files.len()
                 {
                     draft.files.remove(index);
-                    draft.error = None;
                     self.prune_thumbnails();
                 }
             }
             Message::Send | Message::SendAlternate => {
-                return context.map_or(Action::None, |context| {
-                    self.send(context, matches!(message, Message::SendAlternate))
-                });
+                return context.map_or_else(
+                    || Action::warning(i18n::composer().workspace_unavailable),
+                    |context| self.send(context, matches!(message, Message::SendAlternate)),
+                );
             }
             Message::Stop => return context.map_or(Action::None, |context| self.stop(context)),
             Message::Sent {
@@ -767,7 +793,7 @@ impl Composer {
                     && draft.stopping == Some(run)
                 {
                     draft.stopping = None;
-                    draft.error = Some(error);
+                    return Action::error(i18n::composer().stop_failed, error);
                 }
             }
             Message::Stopped { .. } => {}
@@ -784,7 +810,6 @@ impl Composer {
             return Action::None;
         }
         draft.choosing = true;
-        draft.error = None;
         let directory = directory.map(Path::to_owned);
         let title = i18n::composer().attach_files;
         Action::Task(Task::perform(
@@ -819,8 +844,7 @@ impl Composer {
                     pending.preview.files.append(&mut draft.files);
                     draft.files = pending.preview.files;
                 }
-                draft.error = Some(error);
-                return Action::None;
+                return Action::error(i18n::composer().send_failed, error);
             }
         };
         if let Some(pending) = &mut draft.pending {
@@ -912,13 +936,11 @@ impl Composer {
                                 .and_then(|c| c.get(&t.model.instance_id))
                                 .is_some_and(|p| p.driver == ice::provider::ProviderDriver::Codex)
                     }) else {
-                        draft.error = Some(i18n::composer().feedback_needs_message.into());
-                        return Action::None;
+                        return Action::warning(i18n::composer().feedback_needs_message);
                     };
                     let id = thread.id.clone();
                     let reason = (!argument.trim().is_empty()).then(|| argument.trim().to_owned());
                     draft.sending = true;
-                    draft.error = None;
                     let task = match context.service {
                         Service::Local(session) => {
                             let session = session.to_owned_service();
@@ -976,17 +998,27 @@ impl Composer {
                 _ => {}
             }
         }
+        let ct = i18n::composer();
         let Some(picker) = context.picker() else {
-            return Action::None;
+            let provider = context
+                .thread
+                .map_or("codex", |thread| thread.model.instance_id.as_str());
+            if let Some(error) = context
+                .catalog
+                .and_then(|catalogs| catalogs.get(provider))
+                .and_then(|catalog| catalog.error.as_ref())
+            {
+                return Action::error(ct.provider_models_unavailable, error.clone());
+            }
+            return Action::warning(ct.provider_models_unavailable);
         };
-        if draft.selection.permission_error(picker).is_some() {
-            return Action::None;
+        if let Some(error) = draft.selection.permission_error(picker) {
+            return Action::warning(error);
         }
         let Some((model, options)) = draft.selection.request(picker) else {
-            return Action::None;
+            return Action::warning(ct.provider_models_unavailable);
         };
         draft.sending = true;
-        draft.error = None;
         let title_model = context.title_model.map(str::to_owned);
         let request = MessageTarget {
             project_id: target.project.clone(),
@@ -996,7 +1028,8 @@ impl Composer {
         let files = draft.files.clone();
         let active = active_run(context.thread);
         let dispatch = active.map_or(DispatchMode::StartImmediately, |run| {
-            let can_steer = draft.can_steer(run, Some(&model), context.catalog, &prompt);
+            let can_steer =
+                draft.can_steer(run, Some((&model, &options)), context.catalog, &prompt);
             match context.follow_up_behavior.resolve(can_steer, alternate) {
                 FollowUpBehavior::Steer => DispatchMode::SteerActive {
                     target_run_id: run.id,
@@ -1210,6 +1243,73 @@ mod attachment_tests {
     use super::*;
 
     #[tokio::test]
+    async fn pasting_first_image_keeps_editor_ready_for_typing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice_ui::{style::Appearance, test_interface::Interface};
+        use iced::{Event, Size, advanced::input_method::Event as Ime, mouse};
+
+        let mut composer = Composer::default();
+        composer.select(Some("project"), None);
+        let workspace = Workspace::default();
+        let bindings = ice_desktop_client::keybindings::Keybindings::default();
+        let settings = ViewSettings {
+            preferences: Default::default(),
+            favorite_models: &[],
+            keybindings: &bindings,
+        };
+        let size = Size::new(500., 280.);
+        let mut ui = Interface::new(size).await?;
+        let mut frame = |composer: &Composer, input| {
+            let view = composer.view(
+                None,
+                None,
+                settings,
+                Defaults::new(&workspace, None),
+                size,
+                Appearance::Light.colors(),
+            );
+            ui.prepare(view, input)
+        };
+        let point = frame(&composer, None)
+            .0
+            .composer_editor
+            .ok_or("editor")?
+            .center();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            frame(&composer, Some((Event::Mouse(event), point)));
+        }
+        let editor = composer.widget_id(view::EDITOR);
+        assert!(frame(&composer, None).0.focused.contains(&editor));
+
+        let path = PathBuf::from("pasted.png");
+        let picked = Message::Picked {
+            target: composer.active.clone().ok_or("target")?,
+            files: Ok(vec![DraftFile::Selected(path.clone())]),
+        };
+        let _ = composer.update(picked, None);
+        assert!(frame(&composer, None).0.focused.contains(&editor));
+        let _ = composer.update(
+            Message::ThumbnailLoaded {
+                path,
+                result: Ok(ImageHandle::from_rgba(1, 1, vec![255; 4])),
+            },
+            None,
+        );
+        let commit = Event::InputMethod(Ime::Commit("继续".into()));
+        let (_, messages) = frame(&composer, Some((commit, point)));
+        for message in messages {
+            let _ = composer.update(message, None);
+        }
+        assert_eq!(composer.text(), "继续");
+        let _ = composer.update(Message::RemoveAttachment(0), None);
+        assert!(frame(&composer, None).0.focused.contains(&editor));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn wide_draft_image_is_cropped_to_its_square_tile()
     -> Result<(), Box<dyn std::error::Error>> {
         use ice_ui::style::Appearance;
@@ -1362,9 +1462,6 @@ impl Composer {
     }
     pub fn draft_files(&self) -> &[DraftFile] {
         &self.current().files
-    }
-    pub fn draft_error(&self) -> Option<&str> {
-        self.current().error.as_deref()
     }
     pub fn attach_for_test(&mut self, file: DraftFile) -> Result<(), &'static str> {
         self.edit().ok_or("draft")?.files.push(file);

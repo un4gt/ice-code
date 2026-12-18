@@ -118,6 +118,23 @@ async fn message_appears_before_dispatch_and_survives_either_confirmation_order(
 
     assert_eq!(wb.composer.draft_prompt(), "retry this\nnew edit");
     assert_eq!(wb.composer.draft_files().len(), 1);
-    assert_eq!(wb.composer.draft_error(), Some("send failed"));
+    let toast = wb.notifications.last_toast().ok_or("missing send error")?;
+    assert!(matches!(toast.kind, shadcn_iced::sonner::Kind::Error));
+    assert_eq!(toast.description.as_deref(), Some("send failed"));
+    let error_id = toast.id;
+
+    state.providers = None;
+    let _ = wb.update_composer(Message::Send, &state, &settings);
+    let _ = render(&mut ui, &wb, &state);
+    let _ = render(&mut ui, &wb, &state);
+    let warning = wb
+        .notifications
+        .last_toast()
+        .ok_or("missing provider warning")?;
+    assert!(matches!(warning.kind, shadcn_iced::sonner::Kind::Warning));
+    assert_eq!(warning.id, error_id + 1);
+    assert!(wb.composer.pending().is_none());
+    assert_eq!(wb.composer.draft_prompt(), "retry this\nnew edit");
+    assert_eq!(wb.composer.draft_files().len(), 1);
     Ok(())
 }

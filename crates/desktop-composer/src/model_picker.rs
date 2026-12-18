@@ -251,17 +251,7 @@ impl Selection {
         if catalog.is_none() && context.is_checking("codex") {
             return None;
         }
-        let catalog = catalog.or_else(|| {
-            context
-                .providers()
-                .find(|catalog| {
-                    catalog
-                        .driver
-                        .permissions()
-                        .contains(&catalog.driver.default_permission())
-                })
-                .or_else(|| context.providers().next())
-        })?;
+        let catalog = catalog.or_else(|| context.providers().next())?;
         let entry = catalog
             .models
             .iter()
@@ -287,15 +277,10 @@ impl Selection {
     pub(super) fn permission_error(&self, context: Context<'_>) -> Option<&'static str> {
         let model = self.model(context)?;
         let driver = model.catalog.driver;
-        let ct = i18n::composer();
         (!driver
             .permissions()
             .contains(&self.permission_mode(model, context)))
-        .then_some(if driver == ProviderDriver::Pi {
-            ct.pi_requires_full_access
-        } else {
-            ct.choose_supported_permission
-        })
+        .then_some(i18n::composer().choose_supported_permission)
     }
 
     fn options_for(&self, model: Model<'_>, context: Context<'_>) -> TurnOptions {
@@ -353,17 +338,11 @@ impl Selection {
         self.options
             .permissions
             .or_else(|| {
-                let run = context.thread.and_then(|thread| thread.runs.last())?;
-                let inherited = run.options.permissions?;
-                (run.model.instance_id == model.catalog.instance_id
-                    || supported.contains(&inherited))
-                .then_some(inherited)
-            })
-            .or_else(|| {
-                if context.thread.is_some() {
-                    return None;
-                }
-                context.defaults.options(model)?.permissions
+                let saved = match context.thread {
+                    Some(thread) => &thread.runs.last()?.options,
+                    None => context.defaults.options(model)?,
+                };
+                saved.permissions.filter(|mode| supported.contains(mode))
             })
             .unwrap_or_else(|| model.catalog.driver.default_permission())
     }
@@ -823,7 +802,7 @@ mod tests {
         let (_, options) = selection.request(context).ok_or("acp request")?;
         assert_eq!(options.permissions, Some(PermissionMode::Supervised));
 
-        // Switching to Pi still requires explicit FullAccess opt-in.
+        // Pi inherits supported modes, and a fresh conversation defaults to supervision.
         let _ = picker.update(
             Message::Select(ModelSelection {
                 instance_id: "pi".into(),
@@ -833,13 +812,15 @@ mod tests {
             Some(context),
         );
         let ct = i18n::composer();
-        assert_eq!(
-            selection.permission_error(context),
-            Some(ct.pi_requires_full_access)
-        );
-
-        // Both permission menus must name the available action before it is
-        // selected, without presenting Supervised as a usable Pi mode.
+        assert!(selection.permission_error(context).is_none());
+        let (_, options) = selection.request(context).ok_or("pi request")?;
+        assert_eq!(options.permissions, Some(PermissionMode::AutoAcceptEdits));
+        let context = Context {
+            thread: None,
+            ..context
+        };
+        let (_, options) = selection.request(context).ok_or("new pi request")?;
+        assert_eq!(options.permissions, Some(PermissionMode::Supervised));
         let size = Size::new(830.0, 600.0);
         let colors = Appearance::Light.colors();
         let mut ui = Interface::new(size).await?;
@@ -865,29 +846,32 @@ mod tests {
                 };
                 ui.prepare(control, input)
             };
-            for label in [ct.choose_permissions, ct.perm_full_access] {
-                let (labels, _) = render(&picker, &selection, None);
-                assert!(labels.at(ct.perm_supervised).is_none());
-                assert!(labels.at(ct.perm_supervised_desc).is_none());
-                if label == ct.perm_full_access {
-                    assert!(labels.at(ct.perm_full_access_desc).is_some());
-                }
-                assert!(selection.permission_error(context).is_some());
-                let point = labels.at(label).ok_or("missing Pi permission control")?;
-                for event in [
-                    mouse::Event::ButtonPressed(mouse::Button::Left),
-                    mouse::Event::ButtonReleased(mouse::Button::Left),
-                ] {
-                    let (_, messages) =
-                        render(&picker, &selection, Some((Event::Mouse(event), point)));
-                    for message in messages {
-                        let _ = picker.update(message, &mut selection, Some(context));
-                    }
+            let (labels, _) = render(&picker, &selection, None);
+            assert!(labels.at(ct.choose_permissions).is_none());
+            let point = labels
+                .at(ct.perm_supervised)
+                .ok_or("missing Pi permission control")?;
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                let (_, messages) = render(&picker, &selection, Some((Event::Mouse(event), point)));
+                for message in messages {
+                    let _ = picker.update(message, &mut selection, Some(context));
                 }
             }
-            assert!(selection.permission_error(context).is_none());
-            let (_, options) = selection.request(context).ok_or("pi request")?;
-            assert_eq!(options.permissions, Some(PermissionMode::FullAccess));
+            let (labels, _) = render(&picker, &selection, None);
+            assert!(labels.at(ct.perm_supervised_desc).is_some());
+            for &mode in ProviderDriver::Pi.permissions() {
+                let _ = picker.update(
+                    Message::Permissions(permissions::Message::Select(mode)),
+                    &mut selection,
+                    Some(context),
+                );
+                assert!(selection.permission_error(context).is_none());
+                let (_, options) = selection.request(context).ok_or("pi request")?;
+                assert_eq!(options.permissions, Some(mode));
+            }
         }
         Ok(())
     }
@@ -926,7 +910,7 @@ mod tests {
         let thread = workspace.threads.get("t").ok_or("missing thread")?;
         let selection = Selection::default();
 
-        // While Codex is still probing on startup, do not flash Pi default or its permission error.
+        // Wait for Codex to finish probing before choosing another provider.
         let thread_ctx = Context::available(
             Some(&catalogs),
             Some(thread),

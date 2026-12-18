@@ -42,6 +42,7 @@ pub(in crate::app) enum Message {
 pub(super) enum Action {
     None,
     Task(Task<Message>),
+    Notify(composer::Notice, Task<Message>),
     AddToChat(String),
     Close(String),
     Deleted(String),
@@ -243,6 +244,11 @@ impl Panel {
         let mut tasks = vec![sync_task, focus_task];
         match send_action {
             composer::Action::None | composer::Action::Sent(_) => Action::Task(Task::batch(tasks)),
+            composer::Action::Notify(notice, task) => {
+                let id = thread_id.to_owned();
+                tasks.push(task.map(move |message| Message::Composer(id.clone(), message)));
+                Action::Notify(notice, Task::batch(tasks))
+            }
             composer::Action::Task(task) => {
                 let id = thread_id.to_owned();
                 tasks.push(task.map(move |message| Message::Composer(id.clone(), message)));
@@ -316,6 +322,10 @@ impl Panel {
                 let context = build_composer_context(project_id, thread, backend, settings);
                 match pane.composer.update(msg, context) {
                     composer::Action::None | composer::Action::Sent(_) => Action::None,
+                    composer::Action::Notify(notice, task) => Action::Notify(
+                        notice,
+                        task.map(move |message| Message::Composer(id.clone(), message)),
+                    ),
                     composer::Action::Task(task) => {
                         let map_id = id.clone();
                         Action::Task(

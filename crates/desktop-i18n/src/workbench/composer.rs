@@ -11,6 +11,10 @@ pub struct Text {
     #[cfg(windows)]
     pub connect_env_to_paste: &'static str,
     pub feedback_needs_message: &'static str,
+    pub feedback_failed: &'static str,
+    pub attach_failed: &'static str,
+    pub send_failed: &'static str,
+    pub stop_failed: &'static str,
 
     // Primary action
     pub stopping: &'static str,
@@ -56,7 +60,6 @@ pub struct Text {
     pub default_badge: &'static str,
     pub speed_standard: &'static str,
     pub speed_fast: &'static str,
-    pub pi_requires_full_access: &'static str,
     pub choose_permissions: &'static str,
     pub choose_supported_permission: &'static str,
     pub workspace_access: &'static str,
@@ -101,6 +104,10 @@ const EN: Text = Text {
     #[cfg(windows)]
     connect_env_to_paste: "Connect to an environment to paste attachments.",
     feedback_needs_message: "Send a message before submitting Codex feedback.",
+    feedback_failed: "Could not submit feedback",
+    attach_failed: "Could not add attachments",
+    send_failed: "Could not send message",
+    stop_failed: "Could not stop generation",
 
     stopping: "Stopping…",
     stop_generation: "Stop generation",
@@ -143,7 +150,6 @@ const EN: Text = Text {
     default_badge: "Default",
     speed_standard: "Standard",
     speed_fast: "Fast",
-    pi_requires_full_access: "To use Pi, open “Choose permissions” and select “Full access”.",
     choose_permissions: "Choose permissions",
     choose_supported_permission: "Choose a permission mode supported by this provider.",
     workspace_access: "Workspace access",
@@ -187,6 +193,10 @@ const ZH_CN: Text = Text {
     #[cfg(windows)]
     connect_env_to_paste: "请先连接到运行环境后再粘贴附件。",
     feedback_needs_message: "提交 Codex 反馈前请先发送一条消息。",
+    feedback_failed: "反馈提交失败",
+    attach_failed: "添加附件失败",
+    send_failed: "消息发送失败",
+    stop_failed: "停止生成失败",
 
     stopping: "正在停止…",
     stop_generation: "停止生成",
@@ -229,7 +239,6 @@ const ZH_CN: Text = Text {
     default_badge: "默认",
     speed_standard: "标准",
     speed_fast: "快速",
-    pi_requires_full_access: "使用 Pi 前，请在“选择权限”中选择“完全权限”。",
     choose_permissions: "选择权限",
     choose_supported_permission: "请选择此 Provider 支持的权限模式。",
     workspace_access: "工作区权限",
