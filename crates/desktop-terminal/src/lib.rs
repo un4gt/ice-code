@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
 };
@@ -9,9 +10,9 @@ use ice_ui::Element;
 use ice_ui::tooltip::tooltip;
 use iced::{
     Center, Fill, Task,
-    widget::{Space, column, container, row, scrollable, text},
+    widget::{Space, column, container, hover, row, scrollable, stack, text},
 };
-use shadcn_iced::icon::lucide;
+use shadcn_iced::{button::Size as ButtonSize, icon::lucide};
 use tokio::sync::mpsc;
 
 use ice_ui::{
@@ -60,6 +61,7 @@ pub struct Panel {
     closing_active: Option<Active>,
     view: u64,
     size: Size,
+    metrics: Cell<Option<Metrics>>,
     split: Option<f32>,
     bottom_spring: Spring,
     driver: Option<mpsc::UnboundedSender<Command>>,
@@ -74,6 +76,7 @@ impl Default for Panel {
             closing_active: None,
             view: 0,
             size: Size::default(),
+            metrics: Cell::new(None),
             split: None,
             bottom_spring: Spring::settled(0.0, SpringParams::SMOOTH),
             driver: None,
@@ -88,9 +91,9 @@ struct Tabs {
     entries: Vec<Tab>,
 }
 
-struct Tab {
-    number: u32,
-    closing: bool,
+pub struct Tab {
+    pub number: u32,
+    pub closing: bool,
 }
 
 struct Active {
@@ -156,6 +159,36 @@ impl Panel {
         self.current_tabs().and_then(|tabs| tabs.dock)
     }
 
+    pub fn right_tabs(&self) -> Option<(&[Tab], u32)> {
+        let tabs = self.current_tabs()?;
+        (tabs.dock == Some(Dock::Right)).then_some((&tabs.entries, tabs.selected))
+    }
+
+    pub fn selected_status(&self) -> String {
+        let locale = i18n::current();
+        let pt = locale.panels();
+        if self
+            .current_tabs()
+            .and_then(Tabs::selected)
+            .is_some_and(|tab| tab.closing)
+        {
+            return pt.terminal_closing.into();
+        }
+        let Some(active) = self.active.as_ref().or(self.closing_active.as_ref()) else {
+            return pt.terminal_connecting.into();
+        };
+        match active.status {
+            Status::Starting => pt.terminal_starting.into(),
+            Status::Running if active.awaiting_output => pt.terminal_starting.into(),
+            Status::Running => active.label.clone(),
+            Status::Exited => active.exit_code.map_or_else(
+                || pt.terminal_exited.into(),
+                |code| locale.terminal_exited_code(code),
+            ),
+            Status::Error => pt.terminal_error.into(),
+        }
+    }
+
     pub fn available(&self) -> bool {
         self.project_thread.is_some()
     }
@@ -211,12 +244,14 @@ impl Panel {
             }
             Message::Select(number) => {
                 if let Some(tabs) = self.current_tabs_mut()
-                    && tabs.selected != number
                     && tabs
                         .entries
                         .iter()
                         .any(|tab| tab.number == number && !tab.closing)
                 {
+                    if tabs.selected == number {
+                        return viewport::focus();
+                    }
                     tabs.selected = number;
                     return self.connect(connect_driver, false);
                 }
@@ -480,8 +515,8 @@ impl Panel {
         match &event.kind {
             EventKind::Output(text) => {
                 if let Some(grid) = &mut active.grid {
-                    let replies =
-                        grid.feed(text, Palette::new(appearance, colors), Metrics::measure());
+                    let metrics = self.metrics.get().unwrap_or_else(|| Metrics::measure(None));
+                    let replies = grid.feed(text, Palette::new(appearance, colors), metrics);
                     if active.awaiting_output && grid.has_visible_content() {
                         active.awaiting_output = false;
                     }
@@ -578,7 +613,13 @@ impl Panel {
         }
     }
 
-    pub fn view(&self, appearance: Appearance, cs: Colors) -> Element<'_, Message> {
+    pub fn view(
+        &self,
+        appearance: Appearance,
+        cs: Colors,
+        layout_animating: bool,
+        font: Option<&'static str>,
+    ) -> Element<'_, Message> {
         let locale = i18n::current();
         let pt = locale.panels();
         let active = self.active.as_ref().or(self.closing_active.as_ref());
@@ -590,6 +631,101 @@ impl Panel {
                 .center(Fill)
                 .into();
         };
+        let closing = tabs.selected().is_some_and(|tab| tab.closing);
+        let running = self.active.is_some() && active.status == Status::Running && !closing;
+        let restart = matches!(active.status, Status::Exited | Status::Error) && !closing;
+        let on_right = tabs.dock == Some(Dock::Right);
+        let tool = |icon, label: &'static str, message| {
+            let button = style::icon_control(icon, ButtonStyle::Quiet, message);
+            let button = if on_right {
+                button.size(ButtonSize::IconXs)
+            } else {
+                button
+            };
+            tooltip(button, label)
+        };
+        let tools = row![
+            tool(lucide::PLUS, pt.terminal_new, Some(Message::Add)),
+            (!on_right || restart).then(|| tool(
+                lucide::ROTATE_CW,
+                pt.terminal_restart,
+                restart.then_some(Message::Restart)
+            )),
+            tool(
+                lucide::ERASER,
+                pt.terminal_clear,
+                active.grid.is_some().then_some(Message::Clear)
+            ),
+            tool(
+                lucide::TRASH_2,
+                pt.terminal_close,
+                (!closing).then_some(Message::Close)
+            ),
+            tool(
+                if on_right {
+                    lucide::CHEVRON_LEFT
+                } else {
+                    lucide::CHEVRON_DOWN
+                },
+                if on_right {
+                    pt.terminal_back_to_surfaces
+                } else {
+                    locale.workbench().hide_terminal
+                },
+                Some(Message::Hide)
+            ),
+        ]
+        .spacing(if on_right { 1 } else { 3 })
+        .align_y(Center);
+        let metrics = match self.metrics.get() {
+            Some(metrics) if metrics.font == font => metrics,
+            _ => {
+                let metrics = Metrics::measure(font);
+                self.metrics.set(Some(metrics));
+                metrics
+            }
+        };
+        let viewport = viewport::view(
+            active.grid.as_ref(),
+            Palette::new(appearance, cs),
+            metrics,
+            running,
+            (!layout_animating).then_some(self.size),
+        )
+        .map(Message::Viewport);
+        let error = active
+            .error
+            .as_deref()
+            .map(|error| container(text(error).size(12).color(cs.danger)).padding([2, 8]));
+        if on_right {
+            let tools = container(tools)
+                .padding(1)
+                .style(move |theme| container::Style {
+                    background: Some(cs.background.into()),
+                    border: iced::border::rounded(6).width(1).color(cs.border_subtle),
+                    shadow: ice_ui::subtle_shadow(theme),
+                    ..Default::default()
+                });
+            let toolbar = container(tools).padding(8).align_right(Fill);
+            // Keep long prompts and the cursor readable. The same corner still
+            // reveals the controls on hover without taking a row from the PTY.
+            let width = if restart { 144.0 } else { 120.0 };
+            let height = 44.0;
+            let toolbar: Element<'_, Message> = if active
+                .grid
+                .as_ref()
+                .is_some_and(|grid| grid.occupied_top_right(width, height, metrics))
+            {
+                let target = Space::new().width(width).height(height);
+                container(hover(target, toolbar)).align_right(Fill).into()
+            } else {
+                toolbar.into()
+            };
+            return column![error, stack![viewport, toolbar]]
+                .height(Fill)
+                .into();
+        }
+
         let mut tab_strip = row![].spacing(2).align_y(Center);
         for tab in &tabs.entries {
             let selected = tabs.selected == tab.number;
@@ -606,87 +742,22 @@ impl Panel {
                     ),
             );
         }
-        let closing = tabs.selected().is_some_and(|tab| tab.closing);
-        let running = self.active.is_some() && active.status == Status::Running && !closing;
-        let status = if closing {
-            pt.terminal_closing.into()
-        } else {
-            match active.status {
-                Status::Starting => pt.terminal_starting.into(),
-                Status::Running if active.awaiting_output => pt.terminal_starting.into(),
-                Status::Running => active.label.clone(),
-                Status::Exited => active.exit_code.map_or_else(
-                    || pt.terminal_exited.into(),
-                    |code| locale.terminal_exited_code(code),
-                ),
-                Status::Error => pt.terminal_error.into(),
-            }
-        };
-        let restart = matches!(active.status, Status::Exited | Status::Error) && !closing;
-        let on_right = tabs.dock == Some(Dock::Right);
-        let terminal_icon = tooltip(lucide::TERMINAL.sized(15).color(cs.muted), status.clone());
-        let tools = row![
-            (!on_right).then(|| text(status).size(12).color(cs.muted)),
-            style::icon_button(
-                lucide::PLUS,
-                pt.terminal_new,
-                ButtonStyle::Quiet,
-                Some(Message::Add)
-            ),
-            style::icon_button(
-                lucide::ROTATE_CW,
-                pt.terminal_restart,
-                ButtonStyle::Quiet,
-                restart.then_some(Message::Restart)
-            ),
-            style::icon_button(
-                lucide::ERASER,
-                pt.terminal_clear,
-                ButtonStyle::Quiet,
-                active.grid.is_some().then_some(Message::Clear)
-            ),
-            style::icon_button(
-                lucide::TRASH_2,
-                pt.terminal_close,
-                ButtonStyle::Quiet,
-                (!closing).then_some(Message::Close)
-            ),
-            style::icon_button(
-                if on_right {
-                    lucide::CHEVRON_LEFT
-                } else {
-                    lucide::CHEVRON_DOWN
-                },
-                if on_right {
-                    pt.terminal_back_to_surfaces
-                } else {
-                    locale.workbench().hide_terminal
-                },
-                ButtonStyle::Quiet,
-                Some(Message::Hide)
-            ),
-        ]
-        .spacing(3)
-        .align_y(Center);
         let tabs = scrollable(tab_strip).direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new().width(0).scroller_width(0),
         ));
-        let mut panel = column![
-            row![terminal_icon, tabs, Space::new().width(Fill), tools]
-                .padding([2, 8])
-                .spacing(7)
-                .align_y(Center)
-        ];
-        if let Some(error) = active.error.as_deref() {
-            panel = panel.push(container(text(error).size(12).color(cs.danger)).padding([2, 8]));
-        }
-        panel
-            .push(
-                viewport::view(active.grid.as_ref(), Palette::new(appearance, cs), running)
-                    .map(Message::Viewport),
-            )
-            .height(Fill)
-            .into()
+        let status = self.selected_status();
+        let terminal_icon = tooltip(lucide::TERMINAL.sized(15).color(cs.muted), status.clone());
+        let header = row![
+            terminal_icon,
+            tabs,
+            Space::new().width(Fill),
+            text(status).size(12).color(cs.muted),
+            tools
+        ]
+        .padding([2, 8])
+        .spacing(7)
+        .align_y(Center);
+        column![header, error, viewport].height(Fill).into()
     }
 }
 

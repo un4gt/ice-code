@@ -72,7 +72,8 @@ const CONTENT_GUTTER: f32 = 24.0;
 const DETAILS_INSET: f32 = 12.0;
 const DETAILS_RIGHT_INSET: f32 = 18.0;
 const DETAILS_GAP: f32 = 16.0;
-const RIGHT_HEADER_MIN_WIDTH: f32 = 280.0;
+const RIGHT_HEADER_CONTROLS_WIDTH: f32 = 280.0;
+const RIGHT_HEADER_MIN_WIDTH: f32 = RIGHT_HEADER_CONTROLS_WIDTH + 184.0;
 const DOCK_TOP_PAD: f32 = 8.0;
 const DOCK_BOTTOM_PAD: f32 = 14.0;
 const DRAFT_DOCK_FORWARD_MS: f32 = 220.0;
@@ -307,11 +308,15 @@ impl Workbench {
             || self.draft_dock.is_animating()
     }
 
-    pub(super) fn advance_motion(&mut self, dt: f32) -> Task<Message> {
-        let layout_was_animating = self.right_panel.is_layout_animating()
+    fn is_layout_animating(&self) -> bool {
+        self.right_panel.is_layout_animating()
             || self.terminal.is_animating()
             || self.sidebar.is_animating()
-            || self.details.is_animating();
+            || self.details.is_animating()
+    }
+
+    pub(super) fn advance_motion(&mut self, dt: f32) -> Task<Message> {
+        let layout_was_animating = self.is_layout_animating();
         self.sidebar.advance_motion(dt);
         self.composer.advance_motion(dt);
         self.transcript.advance_motion(dt);
@@ -325,12 +330,8 @@ impl Workbench {
         if had_exiting_thread && self.draft_dock.exiting_thread.is_none() && self.thread.is_none() {
             self.transcript.reset();
         }
-        let layout_is_animating = self.right_panel.is_layout_animating()
-            || self.terminal.is_animating()
-            || self.sidebar.is_animating()
-            || self.details.is_animating();
         if layout_was_animating
-            && !layout_is_animating
+            && !self.is_layout_animating()
             && self.right_panel.layout() != right_panel::Layout::Expanded
         {
             self.transcript.resume().map(Message::Transcript)
@@ -1534,8 +1535,12 @@ impl Workbench {
         let dock = self.terminal.dock();
         let right = Some(terminal::Dock::Right);
         let action = match terminal {
-            Some(right_panel::TerminalAction::Show) if dock != right => {
+            Some(right_panel::TerminalAction::Add) if dock == right => Some(terminal::Message::Add),
+            Some(right_panel::TerminalAction::Show | right_panel::TerminalAction::Add) => {
                 Some(terminal::Message::OpenRight)
+            }
+            Some(right_panel::TerminalAction::Select(number)) if dock == right => {
+                Some(terminal::Message::Select(number))
             }
             Some(right_panel::TerminalAction::Hide) if dock == right => {
                 Some(terminal::Message::Hide)
@@ -1567,6 +1572,8 @@ impl Workbench {
             message,
             right_panel::Message::Open(_)
                 | right_panel::Message::Select(_)
+                | right_panel::Message::SelectTerminal(_)
+                | right_panel::Message::NewTerminal
                 | right_panel::Message::NewSideChat
         ) {
             self.composer.close_picker();
@@ -1633,6 +1640,10 @@ impl Workbench {
                 transcript::Message::OpenThread(id) => self.open_thread_by_id(id, state),
                 _ => Task::none(),
             },
+            right_panel::Effect::ComposerNotice(notice) => {
+                self.notifications.show_composer_notice(notice);
+                Task::none()
+            }
             right_panel::Effect::Error(error) => {
                 self.notifications
                     .show_error_message(i18n::panels().surface_side_chat, error);
@@ -1912,6 +1923,10 @@ impl Workbench {
             }
             composer::Action::None => Action::Task(Task::none()),
             composer::Action::Task(task) => Action::Task(task.map(Message::Composer)),
+            composer::Action::Notify(notice, task) => {
+                self.notifications.show_composer_notice(notice);
+                Action::Task(task.map(Message::Composer))
+            }
             composer::Action::Submitting(thread, task) => Action::Task(Task::batch([
                 self.transcript
                     .follow_latest(&thread)
@@ -1935,6 +1950,8 @@ impl Workbench {
                 && !settings.desktop_updates.confirming(),
             keybindings: &settings.keybindings,
             workspace: &state.workspace,
+            providers: state.providers.as_ref(),
+            project_icons: &state.project_icons,
             project: self.project.as_ref().map(|project| project.id.as_str()),
             thread: self
                 .thread
@@ -2043,10 +2060,13 @@ impl Workbench {
         } else {
             0.0
         };
+        let right_header = |header_width| {
+            self.right_header(&state.workspace, maximized, surfaces, header_width, cs)
+        };
         let (header, body): (Element<'a, Message>, Element<'a, Message>) =
             if layout == right_panel::Layout::Expanded && !right_animating {
                 (
-                    self.right_header(maximized, surfaces, cs),
+                    right_header(width),
                     split_slot::second_only(self.with_bottom_terminal(
                         self.right_surface(
                             state,
@@ -2057,6 +2077,7 @@ impl Workbench {
                             viewport,
                             cs,
                         ),
+                        settings,
                         appearance,
                         cs,
                     ))
@@ -2097,24 +2118,24 @@ impl Workbench {
                     row![sidebar, body].width(Fill).height(Fill),
                 );
                 if show_split {
+                    let left_header_width =
+                        workspace_width.min((width - RIGHT_HEADER_MIN_WIDTH).max(0.0));
                     let header = if layout == right_panel::Layout::Closed {
                         header
                     } else if right_animating {
-                        let left_header_width =
-                            workspace_width.min((width - RIGHT_HEADER_MIN_WIDTH).max(0.0));
                         let layout_width = (width * split_ratio).max(sidebar_width);
                         row![
                             motion::clipped_width(left_header_width, layout_width, header)
                                 .height(titlebar::HEIGHT)
                                 .interactive(layout != right_panel::Layout::Expanded),
-                            self.right_header(maximized, surfaces, cs),
+                            right_header(width - left_header_width),
                         ]
                         .width(Fill)
                         .into()
                     } else {
                         row![
-                            container(header).width(workspace_width),
-                            self.right_header(maximized, surfaces, cs),
+                            container(header).width(left_header_width),
+                            right_header(width - left_header_width),
                         ]
                         .width(Fill)
                         .into()
@@ -2246,8 +2267,12 @@ impl Workbench {
         let compact = width < 640.0;
         let mut trail = breadcrumb().text_size(style::text_size()).spacing(4.0);
         if let Some(name) = name {
+            let icon = match project {
+                Some(project) => sidebar_view.project_icon(project),
+                None => style::project_icon(name).into(),
+            };
             let label = row![
-                style::project_icon(name),
+                icon,
                 container(
                     style::ui_text(sidebar::short(name, if compact { 7 } else { 30 }))
                         .size(style::text_size())
@@ -2431,12 +2456,14 @@ impl Workbench {
         .into()
     }
 
-    fn right_header(
-        &self,
+    fn right_header<'a>(
+        &'a self,
+        workspace: &'a Workspace,
         maximized: bool,
         available: right_panel::Availability,
+        width: f32,
         cs: Colors,
-    ) -> Element<'static, Message> {
+    ) -> Element<'a, Message> {
         let wt = i18n::workbench();
         let expanded = self.right_panel.layout() == right_panel::Layout::Expanded;
         let (expand_icon, expand_label) = if expanded {
@@ -2459,7 +2486,15 @@ impl Workbench {
         .padding([0, 8]);
         let filler =
             titlebar::drag_region(Space::new().width(Fill).height(Fill), Message::Titlebar);
+        let tabs = self
+            .right_panel
+            .tabs(workspace, &self.terminal, cs)
+            .map(|tabs| {
+                container(tabs.map(Message::RightPanel))
+                    .max_width((width - RIGHT_HEADER_CONTROLS_WIDTH).max(0.0))
+            });
         let bar = row![
+            tabs,
             container(right_panel::add_button(available).map(Message::RightPanel)).padding([0, 4]),
             filler,
             panels,
@@ -2488,11 +2523,16 @@ impl Workbench {
         colors: Colors,
     ) -> Element<'a, Message> {
         let appearance = preferences.appearance;
-        let active = if self.right_panel.active() == Some(&Surface::Terminal)
+        if self.right_panel.active() == Some(&Surface::Terminal)
             && self.terminal.dock() == Some(terminal::Dock::Right)
         {
             self.terminal
-                .view(appearance, colors)
+                .view(
+                    appearance,
+                    colors,
+                    self.is_layout_animating(),
+                    settings.terminal_font(),
+                )
                 .map(Message::Terminal)
         } else {
             self.right_panel
@@ -2506,16 +2546,7 @@ impl Workbench {
                     colors,
                 )
                 .map(Message::RightPanel)
-        };
-        column![
-            self.right_panel
-                .tabs(&state.workspace, colors)
-                .map(|tabs| tabs.map(Message::RightPanel)),
-            container(active).width(Fill).height(Fill),
-        ]
-        .width(Fill)
-        .height(Fill)
-        .into()
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2677,10 +2708,18 @@ impl Workbench {
             if !project_draft
                 && let Some(thread) = thread
                 && !thread.is_side_chat()
-                && let Some((child, has_approval)) =
-                    waiting_side_chat(&state.workspace, &thread.id, &self.right_panel)
             {
-                dock = dock.push(side_chat_waiting_banner(child, has_approval, cs));
+                if let Some(child) = self
+                    .sidebar
+                    .waiting_subagent(&thread.id)
+                    .and_then(|id| state.workspace.threads.get(id))
+                {
+                    dock = dock.push(child_waiting_banner(child, true, cs));
+                } else if let Some((child, has_approval)) =
+                    waiting_side_chat(&state.workspace, &thread.id, &self.right_panel)
+                {
+                    dock = dock.push(child_waiting_banner(child, has_approval, cs));
+                }
             }
             dock = dock.push(composer);
             if !project_draft
@@ -2873,7 +2912,7 @@ impl Workbench {
                     .align_right(Fill),
             );
         }
-        self.with_bottom_terminal(conversation.into(), appearance, cs)
+        self.with_bottom_terminal(conversation.into(), settings, appearance, cs)
     }
 
     fn execution_context(
@@ -2931,6 +2970,7 @@ impl Workbench {
     fn with_bottom_terminal<'a>(
         &'a self,
         content: Element<'a, Message>,
+        settings: &Settings,
         appearance: Appearance,
         cs: Colors,
     ) -> Element<'a, Message> {
@@ -2947,7 +2987,14 @@ impl Workbench {
             };
             let pane = motion::inert(
                 self.terminal.dock() == Some(terminal::Dock::Bottom),
-                self.terminal.view(appearance, cs).map(Message::Terminal),
+                self.terminal
+                    .view(
+                        appearance,
+                        cs,
+                        self.is_layout_animating(),
+                        settings.terminal_font(),
+                    )
+                    .map(Message::Terminal),
             );
             split_slot::split(
                 resizable(content, pane)
@@ -3009,13 +3056,26 @@ fn waiting_side_chat<'a>(
         })
 }
 
-fn side_chat_waiting_banner<'a>(
+fn child_waiting_banner<'a>(
     child: &'a Thread,
     has_approval: bool,
     cs: Colors,
 ) -> Element<'a, Message> {
     let pt = i18n::panels();
-    let title = if child.title.trim().is_empty() {
+    let (icon, heading, open) = if child.is_side_chat() {
+        (
+            lucide::MESSAGES_SQUARE,
+            pt.side_chat_waiting,
+            Message::OpenSideChatInPanel(child.id.clone()),
+        )
+    } else {
+        (
+            lucide::BOT,
+            i18n::workbench().subagent_approval,
+            Message::Sidebar(sidebar::Message::Thread(child.id.clone())),
+        )
+    };
+    let title = if child.title.trim().is_empty() && child.is_side_chat() {
         pt.surface_side_chat
     } else {
         child.title.as_str()
@@ -3026,10 +3086,9 @@ fn side_chat_waiting_banner<'a>(
         pt.side_chat_open_question
     };
     let content = row![
-        lucide::MESSAGES_SQUARE
-            .sized(style::scaled(style::rem(0.875)))
+        icon.sized(style::scaled(style::rem(0.875)))
             .color(cs.warning),
-        style::ui_text(pt.side_chat_waiting)
+        style::ui_text(heading)
             .size(style::text_xs())
             .font(style::ui_font_medium())
             .color(cs.text),
@@ -3045,7 +3104,7 @@ fn side_chat_waiting_banner<'a>(
         style::control(action_label, ButtonStyle::Quiet)
             .size(Size::Xs)
             .padding_x(8.0)
-            .on_press(Message::OpenSideChatInPanel(child.id.clone())),
+            .on_press(open),
     ]
     .spacing(6)
     .align_y(Center)

@@ -23,6 +23,10 @@ struct Options {
     #[arg(long, value_hint = ValueHint::DirPath)]
     base_dir: Option<PathBuf>,
 
+    /// Override the RUST_LOG filter.
+    #[arg(long, value_enum)]
+    log_level: Option<ice::logging::LogLevel>,
+
     /// Check that the installed language resources can be loaded.
     #[arg(long)]
     check_grammars: bool,
@@ -97,16 +101,24 @@ fn start(options: Options) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    launch(paths, workspace)
+    launch(paths, workspace, options.log_level)
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-fn launch(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
-    app::run(paths, workspace)
+fn launch(
+    paths: RuntimePaths,
+    workspace: Option<PathBuf>,
+    level: Option<ice::logging::LogLevel>,
+) -> Result<(), Box<dyn Error>> {
+    app::run_with_log_level(paths, workspace, level)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn launch(_paths: RuntimePaths, _workspace: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+fn launch(
+    _paths: RuntimePaths,
+    _workspace: Option<PathBuf>,
+    _level: Option<ice::logging::LogLevel>,
+) -> Result<(), Box<dyn Error>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Desktop startup is not supported on this platform yet",

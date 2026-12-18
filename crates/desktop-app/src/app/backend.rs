@@ -1,6 +1,6 @@
 use super::settings::{self, providers::Change};
 use ice_desktop_usage as usage;
-use std::io;
+use std::{collections::BTreeMap, io};
 use std::{path::PathBuf, time::Duration};
 
 use ice::orchestration::{RunStatus, Workspace};
@@ -11,6 +11,7 @@ use iced::{
     Task,
     futures::{SinkExt, Stream},
     stream,
+    widget::image,
 };
 
 #[derive(Debug)]
@@ -25,13 +26,14 @@ pub(super) enum Message {
     Connected(Result<Box<Connection>, String>),
     AccessChanged,
     Workspace(Result<Box<Workspace>, String>),
+    ProjectIcon(String, PathBuf, String, Option<image::Handle>),
     Providers(ProviderCatalogs),
 }
 
 pub(super) enum Action {
     None,
     Connected(Task<Message>),
-    WorkspaceChanged(Vec<String>),
+    WorkspaceChanged(Vec<String>, Task<Message>),
 }
 
 #[derive(Default)]
@@ -42,6 +44,7 @@ pub(super) struct Backend {
     pub clients: Vec<ice::sharing::Client>,
     pub remote: Option<super::settings::providers::remote::Remote>,
     pub workspace: Workspace,
+    pub project_icons: BTreeMap<String, image::Handle>,
     pub providers: Option<ProviderCatalogs>,
     pub error: Option<String>,
     connecting: bool,
@@ -64,6 +67,7 @@ impl Backend {
         }
         self.error = None;
         self.connecting = true;
+        tracing::debug!("opening local session");
         Task::perform(
             blocking(move || {
                 let session = Session::open(&userdata)?;
@@ -87,11 +91,14 @@ impl Backend {
                     workspace,
                     sharing,
                 } = *connection;
+                tracing::info!(sharing = sharing.is_ok(), "local session connected");
                 self.connecting = false;
                 self.session = Some(session.clone());
                 let initial_sequence = workspace.sequence;
-                self.workspace = workspace;
-                let mut updates = Task::run(events(session, initial_sequence), |message| message);
+                let mut updates = Task::batch([
+                    self.set_workspace(workspace),
+                    Task::run(events(session, initial_sequence), |message| message),
+                ]);
                 match sharing {
                     Ok(sharing) => {
                         let mut changes = sharing.changes();
@@ -114,6 +121,7 @@ impl Backend {
                 Action::Connected(updates)
             }
             Message::Connected(Err(error)) => {
+                tracing::error!("local session connection failed");
                 self.connecting = false;
                 self.error = Some(error);
                 Action::None
@@ -131,7 +139,7 @@ impl Backend {
                 Action::None
             }
             Message::Workspace(result) => {
-                let completed = match result {
+                let (completed, icons) = match result {
                     Ok(workspace) => {
                         let completed = workspace
                             .threads
@@ -154,21 +162,76 @@ impl Backend {
                             .map(|thread| thread.title.clone())
                             .collect();
                         self.error = None;
-                        self.workspace = *workspace;
-                        completed
+                        (completed, self.set_workspace(*workspace))
                     }
                     Err(error) => {
+                        tracing::warn!("workspace snapshot failed");
                         self.error = Some(error);
-                        Vec::new()
+                        (Vec::new(), Task::none())
                     }
                 };
-                Action::WorkspaceChanged(completed)
+                Action::WorkspaceChanged(completed, icons)
+            }
+            Message::ProjectIcon(id, root, path, handle) => {
+                if let Some(icon) = handle
+                    && let Some(project) = self.workspace.projects.get(&id)
+                    && project.root == root
+                    && project.favicon_path.as_ref() == Some(&path)
+                    && project.project_icon.is_none()
+                {
+                    self.project_icons.insert(id, icon);
+                }
+                Action::None
             }
             Message::Providers(catalog) => {
                 self.providers = Some(catalog);
                 Action::None
             }
         }
+    }
+
+    // Local workspace snapshots arrive during streaming. Only read a favicon when
+    // its source changes, and keep all filesystem access off the UI thread.
+    fn set_workspace(&mut self, workspace: Workspace) -> Task<Message> {
+        let previous = std::mem::replace(&mut self.workspace, workspace);
+        self.project_icons
+            .retain(|id, _| self.workspace.projects.contains_key(id));
+        let mut tasks = Vec::new();
+        for (id, project) in &self.workspace.projects {
+            if previous.projects.get(id).is_some_and(|old| {
+                old.root == project.root
+                    && old.favicon_path == project.favicon_path
+                    && old.project_icon == project.project_icon
+            }) {
+                continue;
+            }
+            self.project_icons.remove(id);
+            let Some(path) = project.favicon_path.clone() else {
+                continue;
+            };
+            if project.project_icon.is_some() || self.remote.is_some() {
+                continue;
+            }
+            let root = project.root.clone();
+            let id = id.clone();
+            tasks.push(Task::future(async move {
+                let folder = root.clone();
+                let relative = path.clone();
+                let handle = blocking(move || {
+                    let folder = folder.canonicalize()?;
+                    let file = folder.join(relative.trim()).canonicalize()?;
+                    if !file.starts_with(&folder) {
+                        return Err(io::Error::other("Project icon outside project"));
+                    }
+                    ice_desktop_client::images::decode_thumbnail(&file, 48, 48, false)
+                        .map_err(io::Error::other)
+                })
+                .await
+                .ok();
+                Message::ProjectIcon(id, root, path, handle)
+            }));
+        }
+        Task::batch(tasks)
     }
 
     pub(super) fn refresh_providers(&self) -> Task<Message> {
@@ -338,6 +401,7 @@ impl Backend {
                     label: service.label(),
                     local_address: service.local_address(),
                     address: service.address(),
+                    public_origin: service.public_origin(),
                     network: service.network(),
                     endpoints: service.network_endpoints(),
                     restore_error: service.restore_error(),
@@ -359,6 +423,9 @@ impl Backend {
                 Operation::Network(on) => return service.set_network(on).map(|()| None),
                 Operation::Primary(address) => {
                     return service.set_primary_network_address(address).map(|()| None);
+                }
+                Operation::PublicOrigin(origin) => {
+                    return service.set_public_origin(origin).map(|()| None);
                 }
                 Operation::Create(label, scopes) => Some(service.create(label, scopes)?),
                 Operation::Revoke(id) => {

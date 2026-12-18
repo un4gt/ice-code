@@ -106,14 +106,10 @@ impl Workbench {
                 Control::new(Role::Document, pt.accessible_conversation),
             );
             for run in &thread.runs {
-                add(
-                    message_id(&thread.id, &run.message_id),
-                    Control::new(Role::Paragraph, &run.prompt),
-                );
-                for reply in &run.replies {
+                for message in run.chat_messages() {
                     add(
-                        message_id(&thread.id, &reply.id.to_string()),
-                        Control::new(Role::Paragraph, &reply.text),
+                        message_id(&thread.id, &message.id),
+                        Control::new(Role::Paragraph, message.text),
                     );
                 }
             }

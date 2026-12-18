@@ -87,6 +87,23 @@ impl Grid {
             .any(|cell| !cell.c.is_whitespace() && cell.c != '\0')
     }
 
+    pub(super) fn occupied_top_right(&self, width: f32, height: f32, metrics: Metrics) -> bool {
+        let cols = usize::from(self.size.cols);
+        let start = cols.saturating_sub((width / metrics.width).ceil() as usize);
+        let rows = usize::from(self.size.rows).min((height / metrics.height).ceil() as usize);
+        let cursor = self.term.renderable_content().cursor.point;
+        for row in 0..rows {
+            for col in start..cols {
+                let point = self.point(col, row);
+                let cell = &self.term.grid()[point.line][point.column];
+                if point == cursor || !cell.c.is_whitespace() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn feed(&mut self, text: &str, palette: Palette, pixels: Metrics) -> Vec<Vec<u8>> {
         self.parser.advance(&mut self.term, text.as_bytes());
         self.damage();
@@ -188,6 +205,7 @@ mod tests {
     fn color_queries_follow_the_current_theme_and_respect_overrides() {
         let mut grid = Grid::new(Size::default());
         let metrics = Metrics {
+            font: None,
             width: 8.0,
             height: 20.0,
         };

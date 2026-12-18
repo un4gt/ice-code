@@ -103,28 +103,30 @@ struct Desktop {
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
-struct StartupLocale {
+struct StartupSettings {
     language: i18n::Language,
-}
-
-fn initial_locale(config: &ConfigFile) -> i18n::Locale {
-    let system = i18n::detect_system_locale();
-    let language = config
-        .read_section::<StartupLocale>("desktop")
-        .ok()
-        .flatten()
-        .map_or(i18n::Language::System, |device| device.language);
-    language.resolve(system)
+    log_level: ice::logging::LogLevel,
 }
 
 pub fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+    run_with_log_level(paths, workspace, None)
+}
+
+pub fn run_with_log_level(
+    paths: RuntimePaths,
+    workspace: Option<PathBuf>,
+    level: Option<ice::logging::LogLevel>,
+) -> Result<(), Box<dyn Error>> {
     let (activation_errors, errors) = mpsc::channel();
     let config = ConfigFile::user()?;
-    let startup_locale = initial_locale(&config);
-    println!(
-        "ice code desktop userdata {}",
-        paths.userdata_dir().display()
-    );
+    let startup = config
+        .read_section::<StartupSettings>("desktop")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let component = ice::logging::Component::Desktop(startup.log_level);
+    let _logs = ice::logging::init(&paths.userdata_dir(), component, level);
+    let startup_locale = startup.language.resolve(i18n::detect_system_locale());
     let boot = move || {
         let userdata = paths.userdata_dir();
         #[cfg(windows)]
@@ -248,10 +250,13 @@ pub fn run(paths: RuntimePaths, workspace: Option<PathBuf>) -> Result<(), Box<dy
         })
         .shadcn_iced()
         .default_font(style::default_font(startup_locale))
-        .run()?;
+        .run()
+        .inspect_err(|_| tracing::error!("desktop event loop failed"))?;
     if let Ok(error) = errors.try_recv() {
+        tracing::error!("desktop activation failed");
         return Err(error.into());
     }
+    tracing::info!("desktop stopped");
     Ok(())
 }
 
@@ -517,11 +522,12 @@ impl Desktop {
                             .map(Message::Workbench),
                     ])
                 }
-                backend::Action::WorkspaceChanged(completed) => {
+                backend::Action::WorkspaceChanged(completed, icons) => {
                     if self.settings.preferences.in_app_notifications {
                         self.workbench.notify_completed_turns(&completed);
                     }
                     Task::batch([
+                        icons.map(Message::Backend),
                         self.notifications
                             .local(
                                 &self.backend.workspace,
@@ -890,6 +896,7 @@ impl Desktop {
         if let windows::Message::Focus(id, focused) = &message
             && self.windows.is_main(*id)
         {
+            tracing::debug!(focused, "main window focus changed");
             self.notifications.focused = *focused;
             if *focused {
                 self.notifications.clear()
@@ -981,16 +988,17 @@ impl Desktop {
     }
 
     fn shutdown(&mut self) -> Task<Message> {
+        tracing::info!("desktop shutting down");
         html_render::shutdown();
         self.closing = true;
         self.notifications.clear();
         if let Err(error) = self.settings.save_window(self.windows.saved_state()) {
-            eprintln!("ice code: could not save window bounds: {error}");
+            tracing::warn!(kind = ?error.kind(), "could not save window bounds");
         }
         if self.backend.session.is_some() {
             let tabs = self.workbench.saved_right_panel(&self.backend.workspace);
             if let Err(error) = self.settings.save_right_panel_tabs(tabs) {
-                eprintln!("ice code: could not save right panel tabs: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not save right panel tabs");
             }
         }
         self.backend.shutdown().map(Message::Backend)

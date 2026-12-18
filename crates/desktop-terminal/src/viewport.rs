@@ -42,12 +42,19 @@ pub(super) fn focus<T>() -> Task<T> {
     iced::widget::operation::focus(ID)
 }
 
-pub(super) fn view(grid: Option<&Grid>, palette: Palette, running: bool) -> Element<'_, Message> {
+pub(super) fn view(
+    grid: Option<&Grid>,
+    palette: Palette,
+    metrics: Metrics,
+    running: bool,
+    resize_from: Option<GridSize>,
+) -> Element<'_, Message> {
     Element::new(Viewport {
         grid,
         palette,
         running,
-        metrics: Metrics::measure(),
+        resize_from,
+        metrics,
     })
 }
 
@@ -55,6 +62,7 @@ struct Viewport<'a> {
     grid: Option<&'a Grid>,
     palette: Palette,
     running: bool,
+    resize_from: Option<GridSize>,
     metrics: Metrics,
 }
 
@@ -62,7 +70,6 @@ struct State {
     cache: RefCell<Cache>,
     focused: bool,
     window_focused: bool,
-    size: Option<GridSize>,
     selecting: bool,
     modifiers: Modifiers,
     preedit: input_method::Preedit,
@@ -77,7 +84,6 @@ impl Default for State {
             cache: RefCell::default(),
             focused: false,
             window_focused: true,
-            size: None,
             selecting: false,
             modifiers: Modifiers::default(),
             preedit: input_method::Preedit::default(),
@@ -181,10 +187,13 @@ impl Widget<Message, Theme, Renderer> for Viewport<'_> {
         let state = tree.state.downcast_mut::<State>();
         match event {
             Event::Window(window::Event::RedrawRequested(_)) => {
-                let size = self.metrics.grid(bounds);
-                if state.size != Some(size) {
-                    state.size = Some(size);
-                    shell.publish(Message::Resize(size));
+                // A transient pane can be just one column wide. Resizing the PTY
+                // to that width would reflow its history even after it reopens.
+                if let Some(previous) = self.resize_from {
+                    let size = self.metrics.grid(bounds);
+                    if size != previous {
+                        shell.publish(Message::Resize(size));
+                    }
                 }
                 if self.running && state.focused && state.window_focused {
                     let caret = self

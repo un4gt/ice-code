@@ -1,4 +1,4 @@
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::{
     term::{cell::Flags, color::Colors},
@@ -21,7 +21,10 @@ use ice_ui::style::{Appearance, Colors as ThemeColors};
 pub(super) const FONT_SIZE: f32 = 14.0;
 pub(super) const INSET: f32 = 8.0;
 
-fn terminal_font_family(fonts: &FontSystem) -> Family<'static> {
+fn terminal_font_family(fonts: &FontSystem, preferred: Option<&'static str>) -> Family<'static> {
+    if let Some(name) = preferred {
+        return Family::Name(name);
+    }
     static FAMILY: OnceLock<Family<'static>> = OnceLock::new();
     *FAMILY.get_or_init(|| {
         // Resolve a concrete installed monospace font once so cosmic-text never
@@ -72,37 +75,100 @@ fn terminal_font_family(fonts: &FontSystem) -> Family<'static> {
     })
 }
 
-#[derive(Clone, Copy)]
+struct Symbol {
+    family: Family<'static>,
+    size: f32,
+    offset: f32,
+}
+
+// Private-use code points are shared by unrelated symbol sets on Windows.
+// Only bypass normal fallback when an installed Nerd Font has the glyph.
+fn terminal_symbol(fonts: &mut FontSystem, c: char, available: f32) -> Option<Symbol> {
+    if !matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}') {
+        return None;
+    }
+    static FACES: OnceLock<Vec<(String, cosmic_text::fontdb::ID)>> = OnceLock::new();
+    let faces = FACES.get_or_init(|| {
+        let mut faces: Vec<_> = fonts
+            .db()
+            .faces()
+            .filter(|face| face.weight == Weight::NORMAL && face.style == Style::Normal)
+            .filter_map(|face| {
+                let name = &face.families.first()?.0;
+                let nerd =
+                    name.contains("Nerd Font") || name.split_whitespace().any(|word| word == "NF");
+                (nerd && (face.monospaced || name == "Symbols Nerd Font"))
+                    .then(|| (name.clone(), face.id))
+            })
+            .collect();
+        faces.sort_by_key(|(name, _)| match name.as_str() {
+            "Symbols Nerd Font Mono" => 0,
+            "Symbols Nerd Font" => 1,
+            _ => 2,
+        });
+        faces
+    });
+    for (name, id) in faces {
+        let Some(font) = fonts.get_font(*id, Weight::NORMAL) else {
+            continue;
+        };
+        let face = font.as_swash();
+        let glyph = face.charmap().map(c);
+        if glyph == 0 {
+            continue;
+        }
+        let metrics = face.glyph_metrics(&[]).scale(FONT_SIZE);
+        let advance = metrics.advance_width(glyph);
+        // Symbols Nerd Font Mono centers even narrow glyphs in a full em.
+        // Reclaim that padding before shrinking a branch icon next to text.
+        let padding = if name == "Symbols Nerd Font Mono" {
+            metrics.lsb(glyph).max(0.0)
+        } else {
+            0.0
+        };
+        let scale = (available / (advance - 2.0 * padding).max(1.0)).min(1.0);
+        return Some(Symbol {
+            family: Family::Name(name),
+            size: FONT_SIZE * scale,
+            offset: ((available - advance * scale) / 2.0).min(0.0),
+        });
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Metrics {
+    pub font: Option<&'static str>,
     pub width: f32,
     pub height: f32,
 }
 
 impl Metrics {
-    pub(super) fn measure() -> Self {
-        static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
-            let height = 20.0;
-            let mut font = font_system()
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            let font = font.raw();
-            let family = terminal_font_family(font);
-            let mut buffer = Buffer::new(font, TextMetrics::new(FONT_SIZE, height));
-            buffer.set_text(
-                font,
-                "0",
-                &Attrs::new().family(family),
-                Shaping::Basic,
-                None,
-            );
-            let width = buffer
-                .layout_runs()
-                .next()
-                .map_or(8.0, |line| line.line_w)
-                .max(1.0);
-            Metrics { width, height }
-        });
-        *METRICS
+    pub(super) fn measure(font: Option<&'static str>) -> Self {
+        let height = 20.0;
+        let mut fonts = font_system()
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let fonts = fonts.raw();
+        let family = terminal_font_family(fonts, font);
+        let mut buffer = Buffer::new(fonts, TextMetrics::new(FONT_SIZE, height));
+        buffer.set_text(
+            fonts,
+            "0",
+            &Attrs::new().family(family),
+            Shaping::Basic,
+            None,
+        );
+        let width = buffer
+            .layout_runs()
+            .next()
+            .map_or(8.0, |line| line.line_w)
+            .max(1.0);
+        Metrics {
+            font,
+            width,
+            height,
+        }
     }
 
     pub(super) fn grid(self, bounds: Rectangle) -> ice::terminal::Size {
@@ -200,6 +266,7 @@ impl Palette {
 pub(super) struct Cache {
     generation: u64,
     palette: Option<Palette>,
+    metrics: Option<Metrics>,
     rows: Vec<Row>,
 }
 
@@ -213,7 +280,7 @@ struct Row {
 }
 
 struct TextRun {
-    col: usize,
+    x: f32,
     buffer: Arc<Buffer>,
 }
 
@@ -257,10 +324,14 @@ impl Cache {
             metrics,
             focused,
         } = view;
-        if self.generation != grid.generation || self.palette != Some(palette) {
+        if self.generation != grid.generation
+            || self.palette != Some(palette)
+            || self.metrics != Some(metrics)
+        {
             self.rows.clear();
             self.generation = grid.generation;
             self.palette = Some(palette);
+            self.metrics = Some(metrics);
         }
         self.rows.resize_with(grid.lines.len(), Row::default);
         let display = grid.term.renderable_content();
@@ -298,7 +369,7 @@ impl Cache {
                 for run in &row.text {
                     renderer.fill_raw(Raw {
                         buffer: Arc::downgrade(&run.buffer),
-                        position: Point::new(top.x + run.col as f32 * metrics.width, top.y),
+                        position: Point::new(top.x + run.x, top.y),
                         color: palette.foreground,
                         clip_bounds: clip,
                     });
@@ -371,7 +442,8 @@ impl Row {
         let display = grid.term.renderable_content();
         let base = palette.color(display.colors, Ansi::Named(NamedColor::Background));
         let mut spans: Vec<(String, Attrs<'static>)> = Vec::new();
-        let mut start = 0;
+        let family = terminal_font_family(fonts, metrics.font);
+        let mut start = 0.0;
         for col in 0..usize::from(grid.size.cols) {
             let point = grid.point(col, line);
             let cell = &grid.term.grid()[point.line][point.column];
@@ -408,7 +480,7 @@ impl Row {
             }
             let [r, g, b, a] = fg.into_rgba8();
             let attrs = Attrs::new()
-                .family(terminal_font_family(fonts))
+                .family(family)
                 .color(cosmic_text::Color::rgba(r, g, b, a))
                 .weight(if cell.flags.contains(Flags::BOLD) {
                     Weight::BOLD
@@ -424,12 +496,38 @@ impl Row {
             let extra = cell.zerowidth().unwrap_or_default();
             if !hidden && (!cell.c.is_ascii() || !extra.is_empty()) {
                 // Fallback fonts can have different advances. Pin their glyphs to VT cell boundaries.
-                row.shape_run(start, &mut spans, metrics, fonts);
+                row.shape_run(start, &mut spans, metrics, fonts, Shaping::Basic);
                 if !cell.c.is_whitespace() {
                     let mut text = String::from(cell.c);
                     text.extend(extra);
-                    spans.push((text, attrs));
-                    row.shape_run(col, &mut spans, metrics, fonts);
+                    let x = col as f32 * metrics.width;
+                    let space = col + 1 < usize::from(grid.size.cols)
+                        && grid.term.grid()[point.line][point.column + 1].c == ' ';
+                    let available = if space {
+                        2.0 * metrics.width
+                    } else {
+                        metrics.width
+                    };
+                    if extra.is_empty()
+                        && let Some(symbol) = terminal_symbol(fonts, cell.c, available)
+                    {
+                        let attrs = attrs
+                            .family(symbol.family)
+                            .weight(Weight::NORMAL)
+                            .style(Style::Normal)
+                            .metrics(TextMetrics::new(symbol.size, metrics.height));
+                        spans.push((text, attrs));
+                        row.shape_run(
+                            x + symbol.offset,
+                            &mut spans,
+                            metrics,
+                            fonts,
+                            Shaping::Basic,
+                        );
+                    } else {
+                        spans.push((text, attrs));
+                        row.shape_run(x, &mut spans, metrics, fonts, Shaping::Advanced);
+                    }
                 }
                 continue;
             }
@@ -442,7 +540,7 @@ impl Row {
                 if character == ' ' {
                     continue;
                 }
-                start = col;
+                start = col as f32 * metrics.width;
             }
             if spans.last().is_none_or(|(_, last)| *last != attrs) {
                 spans.push((String::new(), attrs));
@@ -453,16 +551,17 @@ impl Row {
                 text.push(' ');
             }
         }
-        row.shape_run(start, &mut spans, metrics, fonts);
+        row.shape_run(start, &mut spans, metrics, fonts, Shaping::Basic);
         row
     }
 
     fn shape_run(
         &mut self,
-        col: usize,
+        x: f32,
         spans: &mut Vec<(String, Attrs<'static>)>,
         metrics: Metrics,
         fonts: &mut FontSystem,
+        shaping: Shaping,
     ) {
         for (text, _) in spans.iter_mut().rev() {
             text.truncate(text.trim_end().len());
@@ -470,27 +569,24 @@ impl Row {
                 break;
             }
         }
-        if spans.iter().any(|(text, _)| !text.is_empty()) {
-            let family = terminal_font_family(fonts);
-            let shaping = if spans.iter().all(|(text, _)| text.is_ascii()) {
-                Shaping::Basic
-            } else {
-                Shaping::Advanced
-            };
+        if let Some((_, attrs)) = spans.iter().find(|(text, _)| !text.is_empty()) {
             let mut buffer = Buffer::new(fonts, TextMetrics::new(FONT_SIZE, metrics.height));
             buffer.set_wrap(fonts, Wrap::None);
-            buffer.set_monospace_width(fonts, Some(metrics.width));
+            // A symbol already fitted to the available cells must keep that size.
+            if attrs.metrics_opt.is_none() {
+                buffer.set_monospace_width(fonts, Some(metrics.width));
+            }
             buffer.set_rich_text(
                 fonts,
                 spans
                     .iter()
                     .map(|(text, attrs)| (text.as_str(), attrs.clone())),
-                &Attrs::new().family(family),
+                &Attrs::new().family(attrs.family),
                 shaping,
                 Some(Align::Left),
             );
             self.text.push(TextRun {
-                col,
+                x,
                 buffer: Arc::new(buffer),
             });
         }

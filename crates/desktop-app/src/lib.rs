@@ -5,5 +5,5 @@ mod app;
 
 #[cfg(windows)]
 pub use app::cleanup_cli_on_uninstall;
-pub use app::run;
+pub use app::{run, run_with_log_level};
 pub use ice_desktop_syntax::check_grammars;

@@ -11,17 +11,15 @@ use ice_ui::{
 };
 use iced::{
     Center, Element, Fill, Size as Viewport, Task,
-    widget::{Space, Stack, column, container, mouse_area, row, scrollable},
+    widget::{Space, Stack, column, container, hover, mouse_area, row, scrollable},
 };
 
-use shadcn_iced::{
-    Icon, button::Size, icon::lucide, kbd::kbd, primitive::Align, separator::separator,
-};
+use shadcn_iced::{Icon, button::Size, icon::lucide, kbd::kbd, primitive::Align};
 use uuid::Uuid;
 
 use super::{
-    composer::DraftFile,
-    gallery, sidebar,
+    composer::{DraftFile, Notice},
+    gallery, sidebar, terminal,
     transcript::{self, media::ImageState},
 };
 use crate::app::{
@@ -59,7 +57,7 @@ fn presentation(kind: SurfaceKind) -> (&'static str, Icon) {
 
 fn open_message(kind: SurfaceKind) -> Message {
     match kind {
-        SurfaceKind::Terminal => Message::Open(Surface::Terminal),
+        SurfaceKind::Terminal => Message::NewTerminal,
         SurfaceKind::Files => Message::Open(Surface::Files),
         SurfaceKind::Diff => Message::Open(Surface::Diff),
         SurfaceKind::PullRequest => Message::Open(Surface::PullRequest),
@@ -73,8 +71,10 @@ pub(in crate::app) enum Message {
     Expand,
     Resize(f32),
     NewSideChat,
+    NewTerminal,
     Open(Surface),
     Select(Surface),
+    SelectTerminal(u32),
     Close(Surface),
     CloseOthers(Surface),
     CloseAll,
@@ -122,10 +122,13 @@ impl Availability {
 
 pub(super) enum TerminalAction {
     Show,
+    Add,
+    Select(u32),
     Hide,
 }
 
 pub(super) enum Effect {
+    ComposerNotice(Notice),
     AddFileToChat(String),
     AddSideChatToChat(String),
     PromoteSideChat(String),
@@ -788,6 +791,25 @@ impl Panel {
                     return Update::from_pair(self.load_active(session, workspace));
                 }
             }
+            Message::NewTerminal => {
+                if let Some(view) = self.current_mut() {
+                    let action = if view.tabs.opened.contains(&Surface::Terminal) {
+                        TerminalAction::Add
+                    } else {
+                        TerminalAction::Show
+                    };
+                    view.tabs.activate(Surface::Terminal);
+                    return Update::from_pair((Task::none(), Some(action)));
+                }
+            }
+            Message::SelectTerminal(number) => {
+                if let Some(view) = self.current_mut()
+                    && view.tabs.opened.contains(&Surface::Terminal)
+                {
+                    view.tabs.active = Some(Surface::Terminal);
+                    return Update::from_pair((Task::none(), Some(TerminalAction::Select(number))));
+                }
+            }
             Message::Select(surface) => {
                 if let Some(view) = self
                     .scope
@@ -1133,6 +1155,12 @@ impl Panel {
             side_chat::Action::Task(task) => Update::task(task.map(move |message| {
                 Message::surface(scope.clone(), SurfaceMessage::SideChat(message))
             })),
+            side_chat::Action::Notify(notice, task) => Update {
+                task: task.map(move |message| {
+                    Message::surface(scope.clone(), SurfaceMessage::SideChat(message))
+                }),
+                ..Update::effect(Effect::ComposerNotice(notice))
+            },
             side_chat::Action::AddToChat(id) => Update::effect(Effect::AddSideChatToChat(id)),
             side_chat::Action::Close(id) => Update::from_pair(self.close_surface(
                 &Surface::SideChat(id),
@@ -1159,6 +1187,7 @@ impl Panel {
     pub(super) fn tabs<'a>(
         &'a self,
         workspace: &'a Workspace,
+        terminal: &'a terminal::Panel,
         colors: Colors,
     ) -> Option<Element<'a, Message>> {
         let view = self.current()?;
@@ -1167,18 +1196,35 @@ impl Panel {
         }
         let locale = i18n::current();
         let pt = locale.panels();
-        let active_index = view
-            .tabs
-            .active
-            .as_ref()
-            .and_then(|active| view.tabs.opened.iter().position(|s| s == active));
+        // Keep the saved terminal surface independent of its live session tabs.
+        let terminal_tabs = terminal.right_tabs();
+        let multiple_terminals = terminal_tabs.is_some_and(|(tabs, _)| tabs.len() > 1);
+        let mut entries = Vec::new();
+        let mut active_index = None;
+        for surface in &view.tabs.opened {
+            let active = view.tabs.active.as_ref() == Some(surface);
+            if *surface == Surface::Terminal
+                && let Some((tabs, selected)) = terminal_tabs
+            {
+                for tab in tabs {
+                    if active && tab.number == selected {
+                        active_index = Some(entries.len());
+                    }
+                    entries.push((surface, Some(tab)));
+                }
+            } else {
+                if active {
+                    active_index = Some(entries.len());
+                }
+                entries.push((surface, None));
+            }
+        }
         let multiple = view.tabs.opened.len() > 1;
-        let tab_items: Vec<Element<'a, Message>> = view
-            .tabs
-            .opened
-            .iter()
-            .map(|surface| {
-                let selected = view.tabs.active.as_ref() == Some(surface);
+        let tab_items: Vec<Element<'a, Message>> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (surface, session))| {
+                let selected = active_index == Some(index);
                 let variant = if selected {
                     ButtonStyle::Plain
                 } else {
@@ -1201,6 +1247,13 @@ impl Panel {
                             (name.to_owned(), name.to_owned(), icon.sized(13).into())
                         }
                     };
+                let (display_name, select) = match session {
+                    Some(tab) => (
+                        locale.terminal_tab(tab.number),
+                        (!tab.closing).then_some(Message::SelectTerminal(tab.number)),
+                    ),
+                    None => (display_name, Some(Message::Select(surface.clone()))),
+                };
                 let title_button = style::control_with(
                     row![
                         icon_el,
@@ -1210,28 +1263,38 @@ impl Panel {
                     .align_y(Center),
                     variant,
                 )
-                .size(Size::Sm)
+                .size(Size::Xs)
                 .padding_x(7.0)
-                .on_press(Message::Select(surface.clone()));
+                .on_press_maybe(select);
                 let title: Element<'a, Message> = if matches!(surface, Surface::SideChat(_)) {
                     ice_ui::tooltip::tooltip(title_button, full_name.clone()).into()
+                } else if session.is_some() && selected {
+                    ice_ui::tooltip::tooltip(title_button, terminal.selected_status()).into()
                 } else {
                     title_button.into()
                 };
-                let close = style::icon_control(
-                    lucide::X,
-                    ButtonStyle::Quiet,
-                    Some(Message::Close(surface.clone())),
-                );
-                let tab_row = row![
-                    title,
-                    container(ice_ui::tooltip::tooltip(
+                let tab_row = if session.is_some() && multiple_terminals {
+                    title
+                } else {
+                    let close = style::icon_control(
+                        lucide::X,
+                        ButtonStyle::Quiet,
+                        Some(Message::Close(surface.clone())),
+                    )
+                    .size(Size::IconXs);
+                    let background = if selected {
+                        colors.selected
+                    } else {
+                        colors.background
+                    };
+                    let close = container(ice_ui::tooltip::tooltip(
                         close,
-                        locale.close_surface(&full_name)
+                        locale.close_surface(&full_name),
                     ))
-                    .id(format!("close-{}", surface.close_id())),
-                ]
-                .align_y(Center);
+                    .id(format!("close-{}", surface.close_id()))
+                    .style(move |_| container::Style::default().background(background));
+                    hover(title, container(close).padding([0, 4]).center_y(Fill))
+                };
                 let tab_row = mouse_area(tab_row).on_middle_press(Message::Close(surface.clone()));
                 let mut tab_menu = menu().min_width(style::scaled(168.0));
                 if let Surface::SideChat(id) = surface {
@@ -1259,30 +1322,27 @@ impl Panel {
                 context_menu(tab_row, tab_menu).into()
             })
             .collect();
+        let anchor = if active_index == tab_items.len().checked_sub(1) {
+            scrollable::Anchor::End
+        } else {
+            scrollable::Anchor::Start
+        };
         let indicator = motion::tab_indicator(tab_items, active_index, colors.selected)
             .pill(true)
             .spacing(5.0)
-            .padding([3.0, 7.0])
+            .padding([2.0, 7.0])
             .radius(6.0);
         let strip = scrollable(indicator)
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new()
+                    .anchor(anchor)
                     .width(4)
                     .scroller_width(3)
                     .spacing(3),
             ))
             .style(scrolling::style)
-            .width(Fill);
-        Some(
-            column![
-                container(strip).style(move |_| container::Style {
-                    background: Some(colors.background.into()),
-                    ..Default::default()
-                }),
-                separator()
-            ]
-            .into(),
-        )
+            .width(iced::Shrink);
+        Some(strip.into())
     }
 
     #[allow(clippy::too_many_arguments)]

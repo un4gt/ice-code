@@ -13,6 +13,21 @@ use super::*;
 
 pub(super) use ice_ui::test_interface::{Interface, Labels};
 
+// Iced shares a font database across renderers. Finish loading it before
+// comparing frames so another test cannot change glyph metrics mid-test.
+fn load_desktop_fonts() -> Result<(), &'static str> {
+    static LOADED: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
+    *LOADED.get_or_init(|| {
+        let mut fonts = iced::advanced::graphics::text::font_system()
+            .write()
+            .map_err(|_| "Could not load desktop fonts")?;
+        for font in shadcn_iced::font::all() {
+            fonts.load_font(font);
+        }
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn late_command_updates_keep_the_live_indicator_after_the_reply()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -675,6 +690,44 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
 }
 
 #[tokio::test]
+async fn desktop_log_level_is_searchable_and_editable_without_a_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::settings::Message as SettingsMessage;
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.show(None);
+    settings.update(SettingsMessage::Search("日志级别".into()));
+    settings.update(SettingsMessage::SubmitSearch);
+    let backend = Backend::default();
+    let mut workbench = Workbench::default();
+    let mut ui = Interface::new(Size::new(1100.0, 800.0)).await?;
+    for label in ["Info (default)", "Debug"] {
+        let (layout, _) = ui.prepare(
+            workbench.view(&backend, &settings, ui.viewport, false),
+            None,
+        );
+        let position = layout.at(label).ok_or(label)?;
+        for event in [
+            mouse::Event::CursorMoved { position },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            let (_, messages) = ui.prepare(
+                workbench.view(&backend, &settings, ui.viewport, false),
+                Some((Event::Mouse(event), position)),
+            );
+            for message in messages {
+                let _ = workbench.update(message, &backend, &mut settings);
+            }
+        }
+    }
+    let saved = Settings::load_for_test(directory.path());
+    assert_eq!(saved.preferences.log_level, ice::logging::LogLevel::Debug);
+    Ok(())
+}
+
+#[tokio::test]
 async fn settings_selects_share_density_and_fit_the_available_width() -> Result<(), &'static str> {
     use crate::app::style::{TEXT_SM, rem};
     use ice_ui::select::select;
@@ -938,8 +991,12 @@ async fn collapsed_sidebar_keeps_the_icon_rail_actions() -> Result<(), Box<dyn s
     let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
     let (expanded_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
     let brand_bounds = expanded_labels
-        .text_bounds("ice code")
-        .ok_or("missing expanded brand text")?;
+        .text_bounds("Ice")
+        .ok_or("missing expanded Ice label")?;
+    let code_bounds = expanded_labels
+        .text_bounds("Code")
+        .ok_or("missing expanded Code label")?;
+    assert!(code_bounds.x >= brand_bounds.x + brand_bounds.width);
     assert!(
         brand_bounds.x < 90.0,
         "expanded brand must sit right after the 45px toggle slot, got x={}",
@@ -954,7 +1011,8 @@ async fn collapsed_sidebar_keeps_the_icon_rail_actions() -> Result<(), Box<dyn s
     assert_eq!(wb.sidebar.width(1440.0), 46.0);
 
     let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
-    assert!(labels.at("ice code").is_none());
+    assert!(labels.at("Ice").is_none());
+    assert!(labels.at("Code").is_none());
 
     let mut rail_buttons: Vec<Point> = labels
         .focusable
@@ -1518,6 +1576,7 @@ async fn network_access_row_label_click_does_not_toggle_switch_and_confirm_dialo
     };
     let (labels, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
     assert!(labels.at(&local_mcp_desc).is_some());
+    assert!(labels.at("Trusted public address").is_some());
     // Clicking the Network access title or description must not trigger the switch.
     for target in ["Network access", "Limited to this machine."] {
         let point = labels
@@ -1556,6 +1615,53 @@ async fn network_access_row_label_click_does_not_toggle_switch_and_confirm_dialo
             .as_ref()
             .is_some_and(|sharing| !sharing.network())
     );
+
+    let address = "https://ice.example.org:8443";
+    let _ = backend.update_sharing(&mut settings.sharing, Message::PublicOriginForm(true));
+    let _ = backend.update_sharing(
+        &mut settings.sharing,
+        Message::PublicAddress(address.into()),
+    );
+    let (warning, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(warning.at("Trust a public address?").is_some());
+    assert!(warning.at(address).is_some());
+    let _ = backend.update_sharing(
+        &mut settings.sharing,
+        Message::RepeatAddress(address.into()),
+    );
+    let _ = backend.update_sharing(&mut settings.sharing, Message::TrustPublicOrigin);
+    let _ = backend.update_sharing(&mut settings.sharing, Message::AcceptPublicRisk(true));
+    let _ = backend.update_sharing(
+        &mut settings.sharing,
+        Message::PublicAddress("https://other.example.org".into()),
+    );
+    let _ = backend.update_sharing(&mut settings.sharing, Message::TrustPublicOrigin);
+    assert!(
+        backend
+            .sharing
+            .as_ref()
+            .and_then(Sharing::public_origin)
+            .is_none()
+    );
+    let _ = settings.dismiss();
+    for action in [
+        Message::PublicOriginForm(true),
+        Message::PublicAddress(address.into()),
+        Message::RepeatAddress(address.into()),
+        Message::AcceptPublicRisk(true),
+        Message::TrustPublicOrigin,
+        Message::Form(true),
+        Message::Create,
+    ] {
+        let _ = backend.update_sharing(&mut settings.sharing, action);
+    }
+    let (enabled, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(enabled.at("Copy public link").is_some());
+    assert!(enabled.at("Copy link").is_some());
+    let _ = backend.update_sharing(&mut settings.sharing, Message::RemovePublicOrigin);
+    let (disabled, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(disabled.at("Copy public link").is_none());
+    assert!(disabled.at("Copy link").is_some());
     Ok(())
 }
 
@@ -1660,14 +1766,7 @@ async fn message_copy_buttons_only_paint_while_hovering_their_message_region()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::orchestration::RunStatus;
 
-    {
-        let mut fonts = iced::advanced::graphics::text::font_system()
-            .write()
-            .map_err(|_| "Could not load desktop fonts")?;
-        for font in shadcn_iced::font::all() {
-            fonts.load_font(font);
-        }
-    }
+    load_desktop_fonts()?;
 
     let mut workspace = Workspace::default();
     workspace.add_project("project".into(), PathBuf::new(), "Project".into(), None)?;
@@ -1982,6 +2081,148 @@ async fn previous_agents_excludes_the_main_agent_and_leaves_its_breadcrumb_alone
 }
 
 #[tokio::test]
+async fn delegated_history_hides_automatic_reviews_but_preserves_real_steers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{DelegatedTask, Run, RunStatus, SteeredMessage};
+    let mut workspace = Workspace::default();
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "test".into(),
+    };
+    workspace.add_project("p".into(), PathBuf::new(), "Project".into(), None)?;
+    workspace.open_thread("t".into(), "p".into(), "Thread".into(), model.clone())?;
+    let mut main = Run::new(
+        model.clone(),
+        Default::default(),
+        "main".into(),
+        "Check the changes".into(),
+        vec![],
+    );
+    main.start();
+    main.update_reply("summary".into(), "All four checks passed.", true);
+    main.finish(RunStatus::Completed, None);
+    let main_reply = main.replies[0].id.to_string();
+    let origin = main.id;
+    workspace.thread_mut("t")?.runs.push(main);
+    let mut automatic_replies = Vec::new();
+    for (seconds, title) in [
+        (6, "Review changes"),
+        (2, "Check queue"),
+        (1, "Verify history"),
+        (1, "Run tests"),
+    ] {
+        let id = uuid::Uuid::new_v4();
+        let child = id.to_string();
+        workspace.open_thread(child.clone(), "p".into(), title.into(), model.clone())?;
+        let worker = workspace.thread_mut(&child)?;
+        worker.begin("task".into(), title.into(), None)?;
+        worker.start_run()?;
+        worker.runs[0].finish(RunStatus::Completed, None);
+        workspace.delegated_tasks.insert(
+            id,
+            DelegatedTask {
+                id,
+                parent_run: origin,
+                parent_thread: "t".into(),
+                child_thread: child,
+                wake_parent: true,
+                cancelled: false,
+                acknowledged: false,
+                delivered: true,
+            },
+        );
+        let mut wake = Run::new(
+            model.clone(),
+            Default::default(),
+            format!("ice-task-completion:{id}"),
+            "private payload".into(),
+            vec![],
+        );
+        if seconds != 2 {
+            wake.update_reply("review".into(), "Automatic review of a child task", true);
+            automatic_replies.push(wake.replies[0].id.to_string());
+        }
+        if seconds == 6 {
+            wake.record_steering(SteeredMessage {
+                id: "real-message".into(),
+                text: "Keep this follow-up".into(),
+                attachments: vec![],
+                created_at: wake.requested_at.clone(),
+            });
+        }
+        wake.finish(
+            if seconds == 1 {
+                RunStatus::Completed
+            } else {
+                RunStatus::Interrupted
+            },
+            None,
+        );
+        wake.started_at = Some("2026-12-18T12:14:00Z".into());
+        wake.completed_at = Some(format!("2026-12-18T12:14:0{seconds}Z"));
+        workspace.thread_mut("t")?.runs.push(wake);
+    }
+    let thread = workspace.thread_mut("t")?;
+    let mut ordinary = Run::new(
+        model,
+        Default::default(),
+        "prompt".into(),
+        "User turn".into(),
+        vec![],
+    );
+    ordinary.finish(RunStatus::Interrupted, None);
+    ordinary.started_at = Some("2026-12-18T12:15:00Z".into());
+    ordinary.completed_at = Some("2026-12-18T12:15:09Z".into());
+    thread.runs.push(ordinary);
+    let mut transcript = transcript::Transcript::default();
+    let _ = transcript.sync(Some(thread), None, None);
+    let mut ui = Interface::new(Size::new(800., 800.)).await?;
+    let view = transcript.view(
+        transcript::Conversation {
+            workspace: &workspace,
+            providers: None,
+            thread: workspace.threads.get("t").map(AsRef::as_ref),
+            pending: None,
+            cached_skills: Vec::new(),
+            side_chat_embedded: false,
+        },
+        None,
+        Appearance::Graphite.colors(),
+        Default::default(),
+        transcript::MessageColumn {
+            left: 0.0,
+            width: 760.,
+        },
+        transcript::ForkButton::Hidden,
+    );
+    let (labels, _) = ui.prepare(view, None);
+    assert!(
+        labels
+            .containers
+            .contains_key(&transcript::navigation::message_id("t", "real-message"))
+    );
+    assert!(labels.at("Stopped after 9s").is_some());
+    for seconds in [1, 2, 6] {
+        assert!(labels.at(&format!("Stopped after {seconds}s")).is_none());
+    }
+    assert!(
+        labels
+            .containers
+            .contains_key(&transcript::navigation::message_id("t", &main_reply))
+    );
+    for id in automatic_replies {
+        assert!(
+            !labels
+                .containers
+                .contains_key(&transcript::navigation::message_id("t", &id))
+        );
+    }
+    assert!(labels.at("Delegated task completed").is_none());
+    assert!(labels.at("Delegated task stopped").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn delegated_subagents_appear_in_thread_details_and_system_wakeups_stay_out_of_composer()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::orchestration::{DelegatedTask, QueuedRun, Run, RunStatus};
@@ -2149,12 +2390,35 @@ async fn delegated_subagents_appear_in_thread_details_and_system_wakeups_stay_ou
     let (child_labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
     assert!(child_labels.at("Lineage").is_some());
     assert!(child_labels.at("Main thread").is_some());
+
+    // A new conversation in the same directory has neither of the parent's workers.
+    let _ = workbench.update(
+        Message::Sidebar(sidebar::Message::NewThread),
+        &state,
+        &mut settings,
+    );
+    state.workspace.open_thread(
+        "other".into(),
+        "project".into(),
+        "Other conversation".into(),
+        state.workspace.threads["parent"].model.clone(),
+    )?;
+    let _ = workbench.open_thread_by_id("other".into(), &state);
+    let (other, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+    assert!(other.at("Local environment").is_some());
+    assert!(other.at("Lineage · 1 running").is_none());
+    assert!(other.at("Previous agents").is_none());
+    let _ = workbench.open_thread_by_id("parent".into(), &state);
+    let (restored, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+    assert!(restored.at("Active worker").is_some());
+    assert!(restored.at("Previous agents").is_some());
     Ok(())
 }
 
 #[tokio::test]
 async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
 -> Result<(), Box<dyn std::error::Error>> {
+    load_desktop_fonts()?;
     let mut workspace = Workspace::default();
     workspace.add_project("project".into(), PathBuf::new(), "Project".into(), None)?;
     workspace.open_thread(
@@ -2322,6 +2586,131 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
     let (without_details, _) = frame(&mut ui, &settings, None);
     assert_eq!(without_details.vertical_scroll, labels.vertical_scroll);
     assert!(without_details.at("Local environment").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reopening_right_terminal_only_reports_settled_grid_sizes()
+-> Result<(), Box<dyn std::error::Error>> {
+    load_desktop_fonts()?;
+    let directory = tempfile::tempdir()?;
+    let session = Session::open_with_config(
+        &directory.path().join("state"),
+        ice::config::ConfigFile::new(directory.path().join("config.toml")),
+    )?;
+    let root = directory.path().join("workspace");
+    std::fs::create_dir_all(&root)?;
+    session.open_project(&root, directory.path())?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace = session.snapshot()?;
+    state.session = Some(session.clone());
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
+    let mut redraw = |wb: &mut Workbench, settings: &mut Settings| {
+        let event = Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        let (_, messages) = ui.prepare(
+            wb.view(&state, settings, ui.viewport, false),
+            Some((event, Point::ORIGIN)),
+        );
+        let mut sizes = Vec::new();
+        for message in messages {
+            if let Message::Terminal(terminal::Message::Viewport(ref viewport)) = message {
+                sizes.push(viewport.clone());
+            }
+            let _ = wb.update(message, &state, settings);
+        }
+        sizes
+    };
+
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Open(Surface::Files)),
+        &state,
+        &mut settings,
+    );
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Open(Surface::Terminal)),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(wb.terminal.dock(), Some(terminal::Dock::Right));
+    assert_eq!(redraw(&mut wb, &mut settings).len(), 1);
+    motion::with_enabled_for_test(true, || {
+        for (action, expected_resizes) in [
+            (right_panel::Message::Toggle, 0),
+            (right_panel::Message::Toggle, 0),
+            (right_panel::Message::Expand, 1),
+            (right_panel::Message::Expand, 1),
+        ] {
+            let _ = wb.update(Message::RightPanel(action), &state, &mut settings);
+            assert!(wb.right_panel.is_layout_animating());
+            for _ in 0..30 {
+                if !wb.right_panel.is_layout_animating() {
+                    break;
+                }
+                let sizes = redraw(&mut wb, &mut settings);
+                assert!(sizes.is_empty(), "transient terminal resize: {sizes:?}");
+                let _ = wb.advance_motion(1.0 / 60.0);
+            }
+            assert!(!wb.right_panel.is_layout_animating());
+            assert_eq!(redraw(&mut wb, &mut settings).len(), expected_resizes);
+            assert!(redraw(&mut wb, &mut settings).is_empty());
+        }
+    });
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Resize(0.55)),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(redraw(&mut wb, &mut settings).len(), 1);
+    assert!(redraw(&mut wb, &mut settings).is_empty());
+
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::NewTerminal),
+        &state,
+        &mut settings,
+    );
+    let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let locale = i18n::current();
+    let files = labels
+        .at(locale.panels().surface_files)
+        .ok_or("files tab")?;
+    let first = labels.at(&locale.terminal_tab(1)).ok_or("terminal 1 tab")?;
+    let second = labels.at(&locale.terminal_tab(2)).ok_or("terminal 2 tab")?;
+    assert!(files.x < first.x && first.x < second.x);
+    for point in [files, first, second] {
+        assert!(
+            point.y < titlebar::HEIGHT,
+            "tab outside title bar: {point:?}"
+        );
+    }
+    assert!(!labels.text.iter().any(|(text, bounds)| {
+        text == locale.panels().surface_terminal && bounds.y < titlebar::HEIGHT
+    }));
+    for (point, expected) in [(files, Surface::Files), (first, Surface::Terminal)] {
+        for event in [
+            mouse::Event::CursorMoved { position: point },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            let (_, messages) = ui.prepare(
+                wb.view(&state, &settings, ui.viewport, false),
+                Some((Event::Mouse(event), point)),
+            );
+            for message in messages {
+                let _ = wb.update(message, &state, &mut settings);
+            }
+        }
+        assert_eq!(wb.right_panel.active(), Some(&expected));
+    }
+    assert_eq!(
+        wb.terminal.right_tabs().map(|(_, selected)| selected),
+        Some(1)
+    );
+    session.shutdown().await;
     Ok(())
 }
 
@@ -3139,6 +3528,67 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
 }
 
 #[tokio::test]
+async fn steer_with_code_uses_the_message_column_instead_of_the_marker_width()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = Workspace::default();
+    workspace.add_project("p".into(), PathBuf::new(), "Project".into(), None)?;
+    workspace.open_thread(
+        "t".into(),
+        "p".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = workspace.thread_mut("t")?;
+    let intro = "请在目标电脑上运行下面的命令，然后把终端输出粘贴回来，检查目录和版本信息。";
+    let message = format!("{intro}\n```powershell\nGet-Location\n```\nPath\n----\nC:\\example");
+    thread.begin("prompt".into(), message.clone(), None)?;
+    let run = thread.runs.last_mut().ok_or("missing run")?;
+    run.record_steering(ice::orchestration::SteeredMessage {
+        id: "steer".into(),
+        text: message,
+        attachments: Vec::new(),
+        created_at: run.requested_at.clone(),
+    });
+    let mut transcript = transcript::Transcript::default();
+    let _ = transcript.sync(Some(thread), None, None);
+    let mut ui = Interface::new(Size::new(800.0, 900.0)).await?;
+    for width in [760.0, 320.0] {
+        let view = transcript.view(
+            transcript::Conversation {
+                workspace: &workspace,
+                providers: None,
+                thread: workspace.threads.get("t").map(AsRef::as_ref),
+                pending: None,
+                cached_skills: Vec::new(),
+                side_chat_embedded: false,
+            },
+            None,
+            Appearance::Light.colors(),
+            Default::default(),
+            transcript::MessageColumn { left: 0.0, width },
+            transcript::ForkButton::Hidden,
+        );
+        let labels = ui.prepare(view, None).0;
+        let commands: Vec<_> = labels
+            .text
+            .iter()
+            .filter(|(text, _)| text == "Get-Location")
+            .map(|(_, bounds)| bounds)
+            .collect();
+        let [prompt, steer] = commands.as_slice() else {
+            return Err("expected a code block in both the prompt and the steer".into());
+        };
+        assert!(prompt.width > width * 0.5 && prompt.width <= width * 0.8);
+        assert_eq!(steer.width, prompt.width);
+        assert_eq!(steer.x, prompt.x);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn multiline_command_stays_single_line_until_expanded()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};
@@ -3352,6 +3802,8 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
         jump_enabled: false,
         keybindings: &settings.keybindings,
         workspace: &workspace,
+        providers: None,
+        project_icons: &Default::default(),
         project: Some("project"),
         thread: Some("main"),
         drafts: Vec::new(),
@@ -4238,6 +4690,7 @@ fn draft_dock_transition_triggers_and_guards_correctly() -> Result<(), Box<dyn s
 #[tokio::test]
 async fn draft_dock_endpoints_align_pixel_for_pixel_without_jump()
 -> Result<(), Box<dyn std::error::Error>> {
+    load_desktop_fonts()?;
     let directory = tempfile::tempdir()?;
     let mut settings = Settings::load_for_test(directory.path());
     settings.preferences.show_details = false;
@@ -4385,14 +4838,7 @@ async fn draft_dock_endpoints_align_pixel_for_pixel_without_jump()
 async fn capture_draft_dock_transition() -> Result<(), Box<dyn std::error::Error>> {
     use crate::app::i18n::{Language, Locale, LocaleGuard};
 
-    {
-        let mut fonts = iced::advanced::graphics::text::font_system()
-            .write()
-            .map_err(|_| "could not lock font system")?;
-        for font in shadcn_iced::font::all() {
-            fonts.load_font(font);
-        }
-    }
+    load_desktop_fonts()?;
 
     let out_dir = std::env::var("ICE_CAPTURE_DIR")
         .map(std::path::PathBuf::from)
@@ -4534,6 +4980,95 @@ fn active_prompt_backend(directory: &Path) -> Result<Backend, Box<dyn std::error
     let thread = state.workspace.thread_mut("thread")?;
     thread.begin("prompt".into(), "Run tool".into(), None)?;
     Ok(state)
+}
+
+#[tokio::test]
+async fn approving_the_parent_leaves_a_distinct_action_for_a_waiting_subagent()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{ApprovalKind, ApprovalPrompt, PendingApproval};
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = active_prompt_backend(directory.path())?;
+    state.workspace.open_thread(
+        "child".into(),
+        "project".into(),
+        "Review edits".into(),
+        state.workspace.threads["thread"].model.clone(),
+    )?;
+    let child = state.workspace.thread_mut("child")?;
+    child.metadata.parent_thread = Some("thread".into());
+    child.metadata.delegated_task = Some(uuid::Uuid::new_v4());
+    child.begin("child-prompt".into(), "Check patch".into(), None)?;
+    for id in ["child", "thread"] {
+        let run = &mut state.workspace.thread_mut(id)?.runs[0];
+        run.start();
+        run.approvals.push(PendingApproval {
+            id: uuid::Uuid::new_v4(),
+            created_at: String::new(),
+            prompt: ApprovalPrompt {
+                kind: ApprovalKind::Command,
+                detail: Some("git status".into()),
+                directory: None,
+                reason: None,
+                can_approve: true,
+            },
+        });
+    }
+    let mut wb = Workbench::default();
+    let mut ui = Interface::new(Size::new(1100.0, 560.0)).await?;
+    let render = |ui: &mut Interface, wb: &mut Workbench, state: &Backend, settings: &Settings| {
+        let _ = wb.sync(state);
+        ui.prepare(wb.view(state, settings, ui.viewport, false), None)
+            .0
+    };
+    let both = render(&mut ui, &mut wb, &state, &settings);
+    assert!(both.at("Pending Approval").is_some());
+    state.workspace.thread_mut("thread")?.runs[0]
+        .approvals
+        .clear();
+    let child_only = render(&mut ui, &mut wb, &state, &settings);
+    assert!(child_only.at("Pending Approval").is_none());
+    let row = &child_only.containers[&Id::from("thread-row/thread")];
+    assert!(
+        child_only.text.iter().any(|(label, bounds)| {
+            label == "Subagent Approval" && row.contains(bounds.center())
+        })
+    );
+    assert!(child_only.at("Review edits").is_some());
+    let point = child_only
+        .at("Open approval")
+        .ok_or("missing approval action")?;
+    for event in [
+        mouse::Event::CursorMoved { position: point },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        let (_, messages) = ui.prepare(
+            wb.view(&state, &settings, ui.viewport, false),
+            Some((Event::Mouse(event), point)),
+        );
+        for message in messages {
+            let _ = wb.update(message, &state, &mut settings);
+        }
+    }
+    assert_eq!(wb.thread.as_deref(), Some("child"));
+    let child = render(&mut ui, &mut wb, &state, &settings);
+    assert!(child.at("Allow once").is_some());
+    let _ = wb.open_thread_by_id("thread".into(), &state);
+    state.workspace.thread_mut("child")?.runs[0]
+        .approvals
+        .clear();
+    let running = render(&mut ui, &mut wb, &state, &settings);
+    assert!(running.at("Subagent Approval").is_none());
+    assert!(running.at("Open approval").is_none());
+    assert!(
+        running
+            .text
+            .iter()
+            .any(|(label, _)| label.starts_with("Working "))
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -5146,6 +5681,7 @@ async fn side_chat_multi_tab_details_promotion_and_waiting_banner()
     }
     let _ = wb.sync(&state);
     let (main_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(main_labels.at("Side Chat Approval").is_some());
     assert!(
         main_labels.at("Side chat waiting").is_some(),
         "main thread must show waiting banner when hidden side chat needs approval"
