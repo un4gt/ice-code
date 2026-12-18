@@ -67,6 +67,13 @@ impl Definition {
     }
 }
 
+// On Windows, MSYS2 can provide a separate Zed installation as zeditor.exe.
+const ZED_CLI: &[&str] = if cfg!(windows) {
+    &["zed", "zeditor"]
+} else {
+    &["zeditor", "zed"]
+};
+
 const EDITORS: &[Definition] = &[
     Definition::program(
         "vscode",
@@ -100,7 +107,7 @@ const EDITORS: &[Definition] = &[
         "VSCodium.exe",
         &["--reuse-window"],
     ),
-    Definition::program("zed", "Zed", &["zeditor", "zed"], "Zed", "zed.exe", &[]),
+    Definition::program("zed", "Zed", ZED_CLI, "Zed", "zed.exe", &[]),
     Definition::program(
         "antigravity",
         "Antigravity",
@@ -338,5 +345,29 @@ impl Editor {
                 }
             })?;
         reply.recv().map_err(io::Error::other)?
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zed_prefers_windows_cli_even_when_zeditor_is_first_on_path() -> io::Result<()> {
+        let zed = EDITORS
+            .iter()
+            .find(|editor| editor.id == "zed")
+            .ok_or_else(|| io::Error::other("missing Zed definition"))?;
+        let msys = tempfile::tempdir()?;
+        let native = tempfile::tempdir()?;
+        let directories = [msys.path().to_owned(), native.path().to_owned()];
+        let fallback = msys.path().join("zeditor.exe");
+        let preferred = native.path().join("zed.exe");
+
+        fs::write(&fallback, [])?;
+        assert_eq!(find_command(zed, &directories), Some(fallback));
+        fs::write(&preferred, [])?;
+        assert_eq!(find_command(zed, &directories), Some(preferred));
+        Ok(())
     }
 }
