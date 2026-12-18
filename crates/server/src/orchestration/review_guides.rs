@@ -207,7 +207,7 @@ impl Orchestration {
                     Ok(())
                 });
                 if let Err(error) = persisted {
-                    eprintln!("Could not persist the pull request guide: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not persist the pull request guide");
                 }
             }
         });

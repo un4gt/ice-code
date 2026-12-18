@@ -10,6 +10,10 @@ pub struct Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    pub fn error_code(&self) -> &'static str {
+        self.code
+    }
+
     pub fn invalid(message: impl Into<String>) -> Self {
         Self {
             code: "invalid_request",

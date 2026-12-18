@@ -5,6 +5,8 @@ pub mod desktop_activation;
 pub mod desktop_ipc;
 pub mod environment;
 pub mod http;
+#[cfg(feature = "logging")]
+pub mod logging;
 pub mod orchestration;
 pub mod provider;
 pub mod runtime;

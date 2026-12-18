@@ -41,7 +41,7 @@ impl Orchestration {
                     _ => 60,
                 });
                 if let Err(error) = service.refresh_linked_pull_requests().await {
-                    eprintln!("Could not refresh linked pull requests: {error}");
+                    tracing::warn!(kind = ?error.kind(), "could not refresh linked pull requests");
                 }
             }
         });
@@ -185,7 +185,7 @@ impl Orchestration {
         for thread in wakeups {
             self.advance_queue(&mut store, &thread)?;
         }
-        self.deliver_completed_tasks(&mut store)?;
+        self.deliver_completed_tasks(&store);
         Ok(())
     }
 }

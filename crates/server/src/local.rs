@@ -776,7 +776,7 @@ impl Session {
             if let Err(error) = fs::remove_dir_all(root.join(file.to_string()))
                 && error.kind() != io::ErrorKind::NotFound
             {
-                eprintln!("ice code: could not remove attachment {file}: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not remove attachment");
             }
         }
         let cleanup = if close {
@@ -787,7 +787,7 @@ impl Session {
             Ok(())
         };
         if let Err(error) = cleanup {
-            eprintln!("ice code: could not close terminal for {thread_id}: {error}");
+            tracing::warn!(kind = ?error.kind(), "could not close terminal");
         }
         Ok(())
     }

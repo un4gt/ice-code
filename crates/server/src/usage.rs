@@ -50,10 +50,17 @@ impl Service {
         include_other: bool,
         refresh: bool,
     ) -> io::Result<Snapshot> {
+        let started = std::time::Instant::now();
+        tracing::debug!(refresh, include_other, "usage snapshot requested");
         let mut state = self
             .cache
             .lock()
             .map_err(|_| io::Error::other("Usage cache lock was poisoned"))?;
+        tracing::trace!(
+            wait_ms = started.elapsed().as_millis(),
+            loaded = state.is_some(),
+            "usage cache locked"
+        );
         if state.is_none() {
             *state = Some(cache::Cache::open(userdata)?);
         }
@@ -62,6 +69,11 @@ impl Service {
             .ok_or_else(|| io::Error::other("Usage cache unavailable"))?;
         let now = chrono::Utc::now().timestamp_millis();
         let discovered = sources::discover(userdata, config, used, include_other)?;
+        tracing::trace!(
+            sources = discovered.sources.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "usage sources discovered"
+        );
         if refresh {
             cache.refresh(discovered.sources, now)?;
         } else {
@@ -75,6 +87,11 @@ impl Service {
             }
         }
         snapshot.providers = providers;
+        tracing::debug!(
+            providers = snapshot.providers.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "usage snapshot ready"
+        );
         Ok(snapshot)
     }
 

@@ -69,8 +69,8 @@ fn main() -> ExitCode {
         Some(Commands::Serve(args)) => args
             .launch_options(true, false, log_level)
             .and_then(launch::run),
-        Some(Commands::Desktop(args)) => args.run(),
-        Some(Commands::App(args)) => args.run(),
+        Some(Commands::Desktop(args)) => args.run(log_level),
+        Some(Commands::App(args)) => args.run(log_level),
         Some(Commands::Update) => {
             ice::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
         }

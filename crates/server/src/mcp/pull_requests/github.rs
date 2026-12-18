@@ -46,7 +46,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, args: Value) -> Resu
                 }
                 Ok(())
             }) {
-                eprintln!("Could not update the pull request watch after a CI rerun: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not update the pull request watch after a CI rerun");
             }
         }
         return Ok(forge::object_with(id, json!({"checks":checks})));

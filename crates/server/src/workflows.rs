@@ -389,7 +389,7 @@ impl Workflows {
                 .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(60))
             {
                 if let Err(e) = engine.refresh_triggers().await {
-                    eprintln!("Workflow definitions: {e}");
+                    tracing::warn!(kind = ?e.kind(), "workflow definition refresh failed");
                 }
                 last_scan = Some(std::time::Instant::now());
             }
@@ -427,12 +427,12 @@ impl Workflows {
                 Ok(ids) if !ids.is_empty() => {
                     for id in ids {
                         if let Err(e) = engine.advance(&id).await {
-                            eprintln!("Workflow {id}: {e}");
+                            tracing::warn!(kind = ?e.kind(), "workflow advance failed");
                         }
                     }
                     continue;
                 }
-                Err(e) => eprintln!("Workflow recovery: {e}"),
+                Err(e) => tracing::warn!(kind = ?e.kind(), "workflow recovery failed"),
                 _ => {}
             }
             drop(engine);

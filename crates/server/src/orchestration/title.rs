@@ -111,7 +111,7 @@ impl Orchestration {
             self.runtime.spawn(async move {
                 let result = service.generate_title_text(&request, None).await;
                 if let Err(error) = service.finish_requested_title(&thread_id, &request, result) {
-                    eprintln!("Could not persist the thread title: {error}");
+                    tracing::warn!(kind = ?error.kind(), "could not persist the thread title");
                 }
             });
         }

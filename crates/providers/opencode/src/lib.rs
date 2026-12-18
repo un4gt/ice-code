@@ -159,7 +159,7 @@ impl OpenCode {
             if let Err(error) = Api::empty(request).await
                 && error.kind() != io::ErrorKind::NotFound
             {
-                eprintln!("Could not disconnect OpenCode MCP server {name}: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not disconnect OpenCode MCP server");
             }
         }
         self.session = None;

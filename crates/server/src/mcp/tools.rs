@@ -357,6 +357,7 @@ fn remote_environment_target(name: &str, arguments: &Value, local_id: Uuid) -> O
     Some(env_id)
 }
 
+#[tracing::instrument(name = "mcp", skip_all, fields(run_id = %caller.run_id))]
 pub(super) async fn call(
     service: &Arc<Orchestration>,
     caller: &Caller,
@@ -411,6 +412,26 @@ pub(super) async fn call(
     let reference = ice_code_mcp::reference_name(name);
     ice_code_mcp::validate_arguments(&reference, &arguments)
         .map_err(|error| Error::invalid(error.message.to_string()))?;
+    // Only built-in names that passed schema validation may enter the log.
+    let started = std::time::Instant::now();
+    tracing::debug!(tool = name, peer = caller.is_peer(), "MCP call started");
+    let result = dispatch(context, name, arguments).await;
+    let elapsed_ms = started.elapsed().as_millis();
+    match &result {
+        Ok(_) => tracing::debug!(tool = name, elapsed_ms, "MCP call completed"),
+        Err(error) => tracing::warn!(
+            tool = name,
+            elapsed_ms,
+            code = error.error_code(),
+            "MCP call failed"
+        ),
+    }
+    result
+}
+
+async fn dispatch(context: Context<'_>, name: &str, arguments: Value) -> Result<Value> {
+    let service = context.service;
+    let caller = context.caller;
     if let Some(env_id) = remote_environment_target(name, &arguments, service.environment().id) {
         if caller.is_peer() {
             return Err(Error::denied(

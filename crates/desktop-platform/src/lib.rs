@@ -37,8 +37,25 @@ impl DraftFile {
 pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    let task = std::any::type_name_of_val(&work);
+    let queued = std::time::Instant::now();
+    let span = tracing::debug_span!("blocking", task).or_current();
+    let worker = span.clone();
+    tracing::trace!(parent: &span, "task queued");
+    let result = tokio::task::spawn_blocking(move || {
+        let _entered = worker.enter();
+        let started = std::time::Instant::now();
+        tracing::debug!(queue_ms = queued.elapsed().as_millis(), "task started");
+        let result = work();
+        let elapsed_ms = started.elapsed().as_millis();
+        match &result {
+            Ok(_) => tracing::debug!(elapsed_ms, "task completed"),
+            Err(error) => tracing::debug!(elapsed_ms, kind = ?error.kind(), "task failed"),
+        }
+        result
+    }).await.map_err(|error| {
+        tracing::error!(parent: &span, task, panic = error.is_panic(), "could not join desktop task");
+        error.to_string()
+    })?;
+    result.map_err(|error| error.to_string())
 }

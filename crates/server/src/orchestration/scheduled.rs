@@ -236,7 +236,7 @@ impl Orchestration {
                     break;
                 }
                 if let Err(error) = service.schedule_due() {
-                    eprintln!("Could not run a scheduled task: {error}");
+                    tracing::warn!(kind = ?error.kind(), "could not run a scheduled task");
                 }
             }
         });

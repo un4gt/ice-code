@@ -10,6 +10,7 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint, builder::BoolishValueParser};
 use ice::{
     desktop_activation,
+    logging::{self, LogLevel},
     runtime::{RuntimeMode, RuntimePaths, resolve_path},
 };
 use ice_code_server::launch::LaunchOptions;
@@ -148,7 +149,7 @@ impl ServerArgs {
         let log_websocket_events = self.log_websocket_events
             && matches!(
                 log_level.unwrap_or(LogLevel::Info),
-                LogLevel::All | LogLevel::Trace | LogLevel::Debug | LogLevel::Info
+                LogLevel::Trace | LogLevel::Debug | LogLevel::Info
             );
         Ok(LaunchOptions {
             mode,
@@ -160,6 +161,7 @@ impl ServerArgs {
             dev_url: self.dev_url,
             open_browser: mode == RuntimeMode::Web && !headless && !self.no_browser,
             log_websocket_events,
+            log_level,
             ..LaunchOptions::default()
         })
     }
@@ -191,13 +193,18 @@ pub(crate) struct AppArgs {
 }
 
 impl AppArgs {
-    pub(crate) fn run(self) -> io::Result<()> {
+    pub(crate) fn run(self, level: Option<LogLevel>) -> io::Result<()> {
         let workspace = resolve_path(self.path.as_deref().unwrap_or(Path::new(".")))?;
         let paths = RuntimePaths::resolve(self.data.base_dir)?;
+        let _logs = logging::init(&paths.userdata_dir(), logging::Component::Cli, level);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(desktop_activation::open_workspace(&paths, &workspace))?;
+            .block_on(desktop_activation::open_workspace(&paths, &workspace))
+            .inspect_err(
+                |error| tracing::error!(kind = ?error.kind(), "desktop activation failed"),
+            )?;
+        tracing::info!("desktop workspace activation sent");
         println!("Opened {} in ice code.", workspace.display());
         Ok(())
     }
@@ -214,7 +221,7 @@ pub(crate) struct DesktopArgs {
 }
 
 impl DesktopArgs {
-    pub(crate) fn run(self) -> io::Result<()> {
+    pub(crate) fn run(self, level: Option<LogLevel>) -> io::Result<()> {
         let executable = match env::var_os("ICE_DESKTOP_EXE").filter(|value| !value.is_empty()) {
             Some(path) => PathBuf::from(path),
             None => env::current_exe()?
@@ -231,6 +238,9 @@ impl DesktopArgs {
         }
 
         let mut command = Command::new(executable);
+        if let Some(level) = level {
+            command.arg("--log-level").arg(level.directive());
+        }
         if let Some(base_dir) = self.data.base_dir {
             let mut option = OsString::from("--base-dir=");
             option.push(base_dir);
@@ -333,19 +343,6 @@ pub(crate) enum Commands {
 enum RuntimeModeArg {
     Web,
     Desktop,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum LogLevel {
-    All,
-    Trace,
-    Debug,
-    Info,
-    #[value(alias = "warning")]
-    Warn,
-    Error,
-    Fatal,
-    None,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
