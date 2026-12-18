@@ -1,10 +1,11 @@
-use ice::sharing::{Client, PairingLink};
+use ice::sharing::{Client, PairingLink, PublicOrigin};
 use std::net::SocketAddr;
 
 pub struct Info<'a> {
     pub label: &'a str,
     pub local_address: SocketAddr,
     pub address: SocketAddr,
+    pub public_origin: Option<PublicOrigin>,
     pub network: bool,
     pub endpoints: Vec<NetworkEndpoint>,
     pub restore_error: Option<&'a str>,
@@ -13,6 +14,7 @@ pub struct Info<'a> {
 pub enum Operation<'a> {
     Network(bool),
     Primary(SocketAddr),
+    PublicOrigin(Option<PublicOrigin>),
     Create(&'a str, &'a [String]),
     Revoke(Option<&'a str>),
 }
@@ -54,6 +56,12 @@ pub enum Message {
     RequestNetwork(bool),
     CancelNetwork,
     ConfirmNetwork,
+    PublicOriginForm(bool),
+    PublicAddress(String),
+    RepeatAddress(String),
+    AcceptPublicRisk(bool),
+    TrustPublicOrigin,
+    RemovePublicOrigin,
     ToggleEndpoints,
     SetDefaultEndpoint(std::net::SocketAddr),
     Permissions,
@@ -66,6 +74,20 @@ pub enum Message {
     Copy(String),
     Confirm(bool),
     Revoke(Option<String>),
+}
+
+#[derive(Default)]
+struct PublicOriginForm {
+    address: String,
+    repeated: String,
+    accepted: bool,
+}
+
+impl PublicOriginForm {
+    fn confirmed(&self) -> Option<PublicOrigin> {
+        PublicOrigin::parse(&self.address)
+            .filter(|origin| self.accepted && self.repeated == origin.as_str())
+    }
 }
 
 pub struct State {
@@ -82,6 +104,7 @@ pub struct State {
     permissions: bool,
     endpoints_expanded: bool,
     pending_network: Option<bool>,
+    public_origin_form: Option<PublicOriginForm>,
     permissions_spring: Spring,
     collapsed: bool,
     clients_spring: Spring,
@@ -111,6 +134,7 @@ impl Default for State {
             permissions: false,
             endpoints_expanded: false,
             pending_network: None,
+            public_origin_form: None,
             permissions_spring: Spring::settled(0.0, SpringParams::SNAPPY),
             collapsed: true,
             clients_spring: Spring::settled(0.0, SpringParams::SNAPPY),
@@ -229,7 +253,12 @@ impl State {
     }
 
     pub(super) fn dismiss(&mut self) -> bool {
-        let open = self.form || self.confirm || self.mcp_dialog || self.pending_network.is_some();
+        let open = self.form
+            || self.confirm
+            || self.mcp_dialog
+            || self.pending_network.is_some()
+            || self.public_origin_form.is_some();
+        self.public_origin_form = None;
         self.form = false;
         self.confirm = false;
         self.mcp_dialog = false;
@@ -307,6 +336,45 @@ impl State {
                     }
                 }
                 Ok(())
+            }
+            Message::PublicOriginForm(open) => {
+                self.public_origin_form = open.then(PublicOriginForm::default);
+                Ok(())
+            }
+            Message::PublicAddress(address) => {
+                if let Some(form) = &mut self.public_origin_form {
+                    form.address = address;
+                    form.repeated.clear();
+                    form.accepted = false;
+                }
+                Ok(())
+            }
+            Message::RepeatAddress(value) => {
+                if let Some(form) = &mut self.public_origin_form {
+                    form.repeated = value;
+                }
+                Ok(())
+            }
+            Message::AcceptPublicRisk(accepted) => {
+                if let Some(form) = &mut self.public_origin_form {
+                    form.accepted = accepted;
+                }
+                Ok(())
+            }
+            Message::TrustPublicOrigin => {
+                let Some(origin) = self
+                    .public_origin_form
+                    .as_ref()
+                    .and_then(PublicOriginForm::confirmed)
+                else {
+                    return Task::none();
+                };
+                apply(Operation::PublicOrigin(Some(origin)), clients).map(|_| {
+                    self.public_origin_form = None;
+                })
+            }
+            Message::RemovePublicOrigin => {
+                apply(Operation::PublicOrigin(None), clients).map(|_| ())
             }
             Message::ToggleEndpoints => {
                 self.endpoints_expanded = !self.endpoints_expanded;
@@ -452,11 +520,15 @@ impl State {
                     .into()
             }
         } else {
-            ui_text(t.network_limited_this_machine)
-                .size(text_xs())
-                .line_height(1.5)
-                .color(cs.muted)
-                .into()
+            ui_text(if sharing.public_origin.is_some() {
+                t.public_origin_lan_off
+            } else {
+                t.network_limited_this_machine
+            })
+            .size(text_xs())
+            .line_height(1.5)
+            .color(cs.muted)
+            .into()
         };
         let mut network = column![
             setting(
@@ -490,6 +562,22 @@ impl State {
                     .padding([rem(0.25), rem(1.0)]),
             );
         }
+        let (description, action) = match &sharing.public_origin {
+            Some(origin) => (
+                origin.as_str(),
+                outline_button(common.remove, Message::RemovePublicOrigin),
+            ),
+            None => (
+                t.public_origin_desc,
+                outline_button(common.add, Message::PublicOriginForm(true)),
+            ),
+        };
+        network = network.push(separator()).push(setting_keyed(
+            "Trusted public address",
+            t.public_origin_title,
+            description,
+            action,
+        ));
         #[cfg(windows)]
         {
             let mut target_select = select(Some(self.target.clone()), |target| {
@@ -691,6 +779,14 @@ impl State {
                             t.copy_link,
                             Message::Copy(link.url(sharing.address))
                         )),
+                        matching_link
+                            .zip(sharing.public_origin.as_ref())
+                            .map(|(link, origin)| {
+                                outline_button(
+                                    t.copy_public_link,
+                                    Message::Copy(link.public_url(origin)),
+                                )
+                            }),
                         outline_button(t.revoke, Message::Revoke(Some(client.id.clone())))
                     ]
                     .spacing(6),
@@ -724,6 +820,69 @@ impl State {
         let locale = i18n::current();
         let t = locale.settings();
         let common = locale.common();
+        if let Some(form) = &self.public_origin_form
+            && let Some(sharing) = &backend.sharing
+        {
+            let mut fields = column![
+                ui_text(t.public_origin_warning)
+                    .size(text_sm())
+                    .color(cs.danger),
+                ui_text(t.public_origin_proxy)
+                    .size(text_xs())
+                    .color(cs.muted),
+                text(format!("http://{}", sharing.local_address))
+                    .font(font::mono())
+                    .size(text_sm()),
+                ui_text(t.public_origin_title).size(text_sm()),
+                input("https://ice.example.com:8443", &form.address)
+                    .on_input(|v| msg(Message::PublicAddress(v))),
+            ]
+            .spacing(8)
+            .width(Fill);
+            if let Some(origin) = PublicOrigin::parse(&form.address) {
+                fields = fields
+                    .push(ui_text(t.public_origin_repeat).size(text_sm()))
+                    .push(
+                        text(origin.as_str().to_owned())
+                            .font(font::mono())
+                            .size(text_sm()),
+                    )
+                    .push(input("", &form.repeated).on_input(|v| msg(Message::RepeatAddress(v))))
+                    .push(
+                        checkbox(form.accepted)
+                            .label(t.public_origin_accept)
+                            .on_toggle(|on| msg(Message::AcceptPublicRisk(on))),
+                    );
+            } else if !form.address.is_empty() {
+                fields = fields.push(
+                    ui_text(t.public_origin_invalid)
+                        .size(text_xs())
+                        .color(cs.danger),
+                );
+            }
+            if let Some(error) = &self.error {
+                fields = fields.push(ui_text(error).size(text_xs()).color(cs.danger));
+            }
+            let ready = form.confirmed().is_some();
+            return dialog(base, true)
+                .title(t.public_origin_prompt)
+                .width(520.0)
+                .on_close(msg(Message::PublicOriginForm(false)))
+                .content(crate::scrolling::vertical(fields, |scroll| {
+                    scroll.height((height - 190.0).clamp(90.0, 410.0))
+                }))
+                .footer(
+                    row![
+                        outline_button(common.cancel, Message::PublicOriginForm(false)),
+                        style::control(t.public_origin_confirm, ButtonStyle::Destructive)
+                            .size(Size::Sm)
+                            .disabled(!ready)
+                            .on_press_maybe(ready.then(|| msg(Message::TrustPublicOrigin))),
+                    ]
+                    .spacing(8),
+                )
+                .into();
+        }
         if let Some(enabling) = self.pending_network {
             let (title, description, confirm_label, confirm_style) = if enabling {
                 (

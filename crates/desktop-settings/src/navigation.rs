@@ -188,6 +188,11 @@ const ROWS: &[(Page, &[Row])] = &[
             row_entry("Chat font size", |l| l.settings().chat_font_size_title),
             row_entry("Input font", |l| l.settings().input_font_title),
             row_entry("Input font size", |l| l.settings().input_font_size_title),
+            row_with_keywords(
+                "Terminal font",
+                |l| l.settings().terminal_font_title,
+                "terminal monospace nerd font shell 终端 等宽 字体 图标",
+            ),
             row_entry("Word wrap", |l| l.settings().word_wrap_title),
         ],
     ),
@@ -283,6 +288,11 @@ const ROWS: &[(Page, &[Row])] = &[
                 |l| l.settings().network_access_title,
                 "network access lan sharing remote port host 局域网 网络 访问 共享 端口",
             ),
+            row_with_keywords(
+                "Trusted public address",
+                |l| l.settings().public_origin_title,
+                "https origin reverse proxy tunnel frp 公网 域名 隧道 反向代理",
+            ),
             #[cfg(windows)]
             row_with_keywords(
                 "WSL backend",
@@ -318,6 +328,16 @@ const ROWS: &[(Page, &[Row])] = &[
             row_entry("Background activity", |l| {
                 l.settings().background_activity_title
             }),
+            row_with_keywords(
+                "Desktop log level",
+                |l| l.settings().log_level_title,
+                "diagnostics log level trace debug rust_log 日志 级别 诊断 调试 跟踪",
+            ),
+            row_with_keywords(
+                "Desktop logs",
+                |l| l.settings().log_folder_title,
+                "logs folder 日志 文件夹",
+            ),
             row_entry("Configuration file", |l| l.settings().config_file_title),
         ],
     ),

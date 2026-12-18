@@ -266,6 +266,11 @@ impl Windows {
                 Action::Task(Task::none())
             }
             Message::MainShown(maximized) => {
+                tracing::info!(
+                    renderer = iced_renderer::active_backend(),
+                    maximized,
+                    "main window shown"
+                );
                 self.main_maximized = maximized;
                 #[cfg(windows)]
                 if self.startup_reveal == StartupReveal::WaitingForShow {

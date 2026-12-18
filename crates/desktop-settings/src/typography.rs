@@ -1,12 +1,53 @@
+use std::sync::LazyLock;
+
 use ice_ui::select::select;
 use iced::{Element, widget::column};
 use shadcn_iced::switch::switch;
 
-use super::{Message, group, separator, setting_keyed};
+use super::{Message, Settings, group, separator, setting_keyed};
 use crate::i18n;
 pub use ice_desktop_client::typography::*;
-pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
+
+// Use the same database as the renderer, including per-user and bundled fonts.
+static MONOSPACE_FONTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut fonts = iced::advanced::graphics::text::font_system()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut families: Vec<_> = fonts
+        .raw()
+        .db()
+        .faces()
+        .filter(|face| face.monospaced)
+        .filter_map(|face| face.families.first())
+        .filter(|(name, _)| !name.starts_with("Symbols Nerd Font"))
+        .map(|(name, _)| name.clone())
+        .collect();
+    families.sort_unstable();
+    families.dedup();
+    families
+});
+
+impl Settings {
+    pub fn terminal_font(&self) -> Option<&'static str> {
+        let saved = self.terminal_font.as_ref()?;
+        let index = MONOSPACE_FONTS.binary_search(saved).ok()?;
+        Some(&MONOSPACE_FONTS[index])
+    }
+}
+
+pub(super) fn view(
+    preferences: Typography,
+    terminal_font: Option<&'static str>,
+) -> Element<'static, Message> {
     let t = i18n::settings();
+    let mut terminal_fonts = select(Some(terminal_font), |font| {
+        Message::TerminalFont(font.map(str::to_owned))
+    })
+    .option(None, t.font_default)
+    .wide();
+    for family in MONOSPACE_FONTS.iter() {
+        terminal_fonts = terminal_fonts.option(Some(family.as_str()), family.as_str());
+    }
     group(
         t.typography_group,
         column![
@@ -56,6 +97,13 @@ pub(super) fn view(preferences: Typography) -> Element<'static, Message> {
                 select(Some(preferences.input_size), Message::InputFontSize)
                     .options(Typography::MIN_SIZE..=Typography::MAX_SIZE)
                     .compact()
+            ),
+            separator(),
+            setting_keyed(
+                "Terminal font",
+                t.terminal_font_title,
+                t.terminal_font_desc,
+                terminal_fonts
             ),
             separator(),
             setting_keyed(

@@ -10,8 +10,9 @@ use ::windows::{
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                GetClientRect, IsIconic, IsZoomed, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
-                SW_RESTORE, ShowWindow, WM_NCDESTROY, WM_PAINT, WM_SIZE,
+                GetClientRect, IsIconic, IsZoomed, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+                PBT_APMSUSPEND, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_RESTORE,
+                ShowWindow, WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST, WM_SIZE,
             },
         },
     },
@@ -48,7 +49,7 @@ pub fn install<M: Send + 'static, A: Send + 'static>(
             );
             MINIMIZED.set(false);
             if !SetWindowSubclass(hwnd, Some(window_proc), 0, 0).as_bool() {
-                eprintln!("Could not install the main window resize handler");
+                tracing::warn!("could not install the main window handler");
             }
             // Keep the HWND cloaked in DWM while ShowWindow/maximize and the first
             // DX12 swap-chain frame complete, preventing an unrendered black/white flash.
@@ -118,6 +119,12 @@ unsafe extern "system" fn window_proc(
     _: usize,
 ) -> LRESULT {
     match message {
+        WM_POWERBROADCAST => match wparam.0 as u32 {
+            PBT_APMSUSPEND => tracing::info!("system suspending"),
+            PBT_APMRESUMEAUTOMATIC => tracing::info!("system resumed"),
+            PBT_APMRESUMESUSPEND => tracing::info!("user resumed session"),
+            _ => {}
+        },
         WM_SIZE if wparam.0 == SIZE_MINIMIZED as usize => {
             // Keep Iced's last drawable surface while Windows displays its thumbnail.
             MINIMIZED.set(true);

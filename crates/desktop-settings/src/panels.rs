@@ -377,7 +377,25 @@ fn advanced(settings: &Settings) -> Element<'_, Message> {
 }
 
 fn maintenance<'a>(settings: &'a Settings, backend: &Context<'a>) -> Element<'a, Message> {
+    use ice::logging::{self, LogLevel, Override};
     let t = i18n::settings();
+    let log_description = match logging::override_source() {
+        Some(Override::CommandLine) => t.log_level_cli,
+        Some(Override::Environment) => t.log_level_env,
+        None => t.log_level_desc,
+    };
+    let levels = [
+        LogLevel::None,
+        LogLevel::Error,
+        LogLevel::Warn,
+        LogLevel::Info,
+        LogLevel::Debug,
+        LogLevel::Trace,
+    ];
+    let mut log_level = select(Some(settings.preferences.log_level), Message::LogLevel);
+    for (level, label) in levels.into_iter().zip(t.log_level_options) {
+        log_level = log_level.option(level, label);
+    }
     let open_config = style::control(t.open_file, ButtonStyle::Quiet)
         .size(ButtonSize::Sm)
         .on_press_maybe(
@@ -418,6 +436,24 @@ fn maintenance<'a>(settings: &'a Settings, backend: &Context<'a>) -> Element<'a,
         group(
             t.diagnostics_group,
             column![
+                setting_keyed(
+                    "Desktop log level",
+                    t.log_level_title,
+                    log_description,
+                    log_level.wide()
+                ),
+                settings.state_file.parent().map(|directory| {
+                    let logs = logging::Component::Desktop(settings.preferences.log_level)
+                        .directory(directory);
+                    setting_keyed(
+                        "Desktop logs",
+                        t.log_folder_title,
+                        logs.display().to_string(),
+                        style::control(t.open_folder, ButtonStyle::Quiet)
+                            .size(ButtonSize::Sm)
+                            .on_press_maybe(logs.is_dir().then_some(Message::OpenPath(logs))),
+                    )
+                }),
                 setting_keyed(
                     "Configuration file",
                     t.config_file_title,

@@ -174,6 +174,7 @@ pub enum Message {
     ShowDetails(bool),
     Animations(bool),
     RenderEngine(RenderEngine),
+    LogLevel(ice::logging::LogLevel),
     DisplayLanguage(Language),
     InAppNotifications(bool),
     NotificationMode(notifications::Mode),
@@ -197,6 +198,7 @@ pub enum Message {
     ChatFontSize(u8),
     InputFont(typography::TextFont),
     InputFontSize(u8),
+    TerminalFont(Option<String>),
     WrapCode(bool),
     ThreadScope(Option<String>),
     ThreadDefaults(threads::Change),
@@ -302,6 +304,7 @@ pub struct Settings {
     pub favorite_models: Vec<ModelSelection>,
     pub title_model: Option<String>,
     pub default_projects_dir: Option<String>,
+    terminal_font: Option<String>,
     pub keybindings: keybindings::Keybindings,
     state: SavedState,
     page: Page,
@@ -355,6 +358,8 @@ struct DeviceSettings {
     title_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default_projects_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_font: Option<String>,
     keybindings: keybindings::Keybindings,
 }
 
@@ -582,6 +587,7 @@ impl Settings {
             favorite_models: saved.favorite_models,
             title_model: saved.title_model,
             default_projects_dir: saved.default_projects_dir,
+            terminal_font: saved.terminal_font,
             keybindings: saved.keybindings,
             state: state.unwrap_or(legacy.state),
             page: Page::General,
@@ -965,6 +971,7 @@ impl Settings {
             Message::RenderEngine(engine) => {
                 self.change(|device| device.preferences.render_engine = engine)
             }
+            Message::LogLevel(level) => self.change(|device| device.preferences.log_level = level),
             Message::DisplayLanguage(language) => {
                 self.change(|device| device.preferences.language = language)
             }
@@ -1044,6 +1051,7 @@ impl Settings {
             Message::InputFontSize(size) => {
                 self.change(|device| device.preferences.typography.input_size = size)
             }
+            Message::TerminalFont(font) => self.change(|device| device.terminal_font = font),
             Message::WrapCode(wrap) => {
                 self.change(|device| device.preferences.typography.wrap_code = wrap)
             }
@@ -1053,6 +1061,7 @@ impl Settings {
                 device.title_model = None;
                 device.keybindings.0.clear();
                 device.default_projects_dir = None;
+                device.terminal_font = None;
             }),
         }
     }
@@ -1073,20 +1082,26 @@ impl Settings {
             title_model: self.title_model.clone(),
             keybindings: self.keybindings.clone(),
             default_projects_dir: self.default_projects_dir.clone(),
+            terminal_font: self.terminal_font.clone(),
         };
         let (device, ()) = self.config.update_section("desktop", initial, |device| {
             device.typography_scale_version = TYPOGRAPHY_SCALE_VERSION;
             edit(device);
             Ok(())
         })?;
+        let previous_level = self.preferences.log_level;
         self.preferences = device.preferences;
         self.favorite_models = device.favorite_models;
         self.title_model = device.title_model;
         self.keybindings = device.keybindings;
         self.default_projects_dir = device.default_projects_dir;
+        self.terminal_font = device.terminal_font;
         i18n::set_active_locale(self.locale());
         self.preferences.typography.apply_ui();
         motion::set_enabled(self.preferences.animations);
+        if previous_level != self.preferences.log_level {
+            ice::logging::set_desktop_level(self.preferences.log_level)?;
+        }
         Ok(())
     }
 
@@ -1403,7 +1418,10 @@ impl Settings {
                             ),
                         ],
                     ))
-                    .push(typography::view(self.preferences.typography));
+                    .push(typography::view(
+                        self.preferences.typography,
+                        self.terminal_font(),
+                    ));
             }
             Page::Chat => {
                 let behavior = self.preferences.follow_up_behavior;
@@ -1941,6 +1959,7 @@ mod tests {
 
     #[test]
     fn new_preferences_round_trip_with_existing_favorites() -> io::Result<()> {
+        use ice::logging::LogLevel;
         let directory = tempfile::tempdir()?;
         std::fs::write(
             directory.path().join("desktop-settings.json"),
@@ -1963,10 +1982,15 @@ mod tests {
         assert_eq!(settings.usage_preferences(), &usage::Preferences::default());
 
         settings.update(Message::TitleModel(Some("title-model".into())));
+        assert_eq!(settings.preferences.log_level, LogLevel::Info);
+        settings.update(Message::LogLevel(LogLevel::Debug));
         settings.update(Message::RenderEngine(RenderEngine::Cpui));
         settings.update(Message::AutoSettleThreads(false));
         settings.update(Message::TimeFormat(TimeFormat::TwelveHour));
         settings.update(Message::ChatFontSize(16));
+        settings.update(Message::TerminalFont(Some(
+            "Maple Mono Normal NF CN".into(),
+        )));
         settings.update(Message::ConfirmArchive(true));
         let usage = usage::Preferences {
             metric: usage::Metric::Tokens,
@@ -1982,6 +2006,7 @@ mod tests {
         let mut saved = Settings::load_for_test(directory.path());
         assert!(saved.error.is_none());
         assert_eq!(saved.preferences.render_engine, RenderEngine::Cpui);
+        assert_eq!(saved.preferences.log_level, LogLevel::Debug);
         assert_eq!(saved.preferences.send_shortcut, SendShortcut::ModEnter);
         assert_eq!(
             saved.preferences.follow_up_behavior,
@@ -1992,6 +2017,10 @@ mod tests {
         assert_eq!(saved.preferences.typography.chat_size, 16);
         assert!(saved.preferences.confirm_archive);
         assert_eq!(saved.title_model.as_deref(), Some("title-model"));
+        assert_eq!(
+            saved.terminal_font.as_deref(),
+            Some("Maple Mono Normal NF CN")
+        );
         assert_eq!(saved.usage_preferences(), &usage);
         assert_eq!(saved.favorite_models, settings.favorite_models);
         assert_eq!(saved.favorite_models[0].model, "favorite");
@@ -2000,6 +2029,8 @@ mod tests {
         saved.update(Message::RestoreDefaults);
         let reset = Settings::load_for_test(directory.path());
         assert_eq!(reset.preferences.render_engine, RenderEngine::Auto);
+        assert_eq!(reset.preferences.log_level, LogLevel::Info);
+        assert!(reset.terminal_font.is_none());
         assert_eq!(reset.favorite_models, saved.favorite_models);
         Ok(())
     }

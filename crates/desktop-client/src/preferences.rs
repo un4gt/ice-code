@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub struct Preferences {
     pub language: Language,
     pub render_engine: RenderEngine,
+    pub log_level: ice::logging::LogLevel,
     pub appearance: Appearance,
     pub in_app_notifications: bool,
     pub notification_mode: notifications::Mode,
@@ -37,6 +38,7 @@ impl Preferences {
     pub const DEFAULTS: Self = Self {
         language: Language::System,
         render_engine: RenderEngine::Auto,
+        log_level: ice::logging::LogLevel::Info,
         appearance: Appearance::Light,
         in_app_notifications: false,
         notification_mode: notifications::Mode::Off,
