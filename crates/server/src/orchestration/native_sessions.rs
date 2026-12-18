@@ -17,7 +17,7 @@ use crate::provider::{
 #[cfg(test)]
 mod tests;
 
-const IDLE_ACP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const IDLE_ACP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_IDLE_ACP: usize = 4;
 
 struct TimerGuard(AbortHandle);
@@ -254,10 +254,7 @@ impl Orchestration {
             }
         }
         if let Err(error) = connection.close().await {
-            eprintln!(
-                "Could not close provider instance {}: {error}",
-                job.instance_id
-            );
+            tracing::warn!(kind = ?error.kind(), "could not close provider instance");
         }
         outcome
     }

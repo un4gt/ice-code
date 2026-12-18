@@ -46,7 +46,8 @@ pub struct Pi {
     config: Config,
     skills: Option<Vec<ice::provider::inventory::Skill>>,
     rpc: Rpc,
-    _extension_dir: tempfile::TempDir,
+    extension_dir: tempfile::TempDir,
+    tool_prefix: String,
     tier_may_be_set: bool,
     cwd: PathBuf,
     session_dir: PathBuf,
@@ -70,23 +71,22 @@ impl Pi {
         let canonical_cwd = fs::canonicalize(&cwd)?;
         let canonical_sessions = fs::canonicalize(&session_dir)?;
         let extension_dir = tempfile::tempdir()?;
-        let extension = extension_dir.path().join("ice-service-tier.js");
-        fs::write(&extension, include_bytes!("service-tier.js"))?;
+        let extension = extension_dir.path().join("ice-mcp.mjs");
+        let tool_prefix = format!("ice-tool-{}:", Uuid::new_v4());
+        fs::write(&extension, include_bytes!("mcp.mjs"))?;
+        fs::write(
+            extension_dir.path().join("ice-service-tier.mjs"),
+            include_bytes!("service-tier.js"),
+        )?;
+        fs::write(
+            extension_dir.path().join("servers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "servers": config.mcp_servers,
+                "orchestrationInstructions": config.orchestration_instructions,
+                "toolPrefix": tool_prefix,
+            }))?,
+        )?;
         let mut launch = config.clone();
-        if !config.mcp_servers.is_empty() || config.orchestration_instructions.is_some() {
-            let path = extension_dir.path().join("ice-mcp.mjs");
-            fs::write(&path, include_str!("mcp.mjs"))?;
-            fs::write(
-                extension_dir.path().join("servers.json"),
-                serde_json::to_vec(&serde_json::json!({
-                    "servers": config.mcp_servers,
-                    "orchestrationInstructions": config.orchestration_instructions,
-                }))?,
-            )?;
-            launch
-                .launch_args
-                .extend(["--extension".into(), path.to_string_lossy().into_owned()]);
-        }
         launch.launch_args.extend([
             "--extension".into(),
             extension
@@ -109,7 +109,8 @@ impl Pi {
             config: config.clone(),
             skills: None,
             rpc,
-            _extension_dir: extension_dir,
+            extension_dir,
+            tool_prefix,
             tier_may_be_set: false,
             cwd: canonical_cwd,
             session_dir: canonical_sessions,
@@ -251,10 +252,11 @@ impl Pi {
         self.rpc.shutdown().await
     }
 
-    async fn set_speed(
+    async fn configure_extension(
         &mut self,
         model: &catalog::Model,
         speed: Option<ModelSpeed>,
+        permission: PermissionMode,
     ) -> io::Result<()> {
         let tier = if speed == Some(ModelSpeed::Fast) {
             Some(model.fast_tier().ok_or_else(|| {
@@ -266,21 +268,31 @@ impl Pi {
         } else {
             None
         };
-        if tier.is_none() && !self.tier_may_be_set {
+        let change_tier = tier.is_some() || self.tier_may_be_set;
+        if !change_tier && permission == PermissionMode::FullAccess {
             return Ok(());
         }
-        // Pi sends unknown slash commands to the model as ordinary prompts.
+        // The bridge registers this command only after installing the blocking tool hook.
+        // Check its origin before every restricted turn, including after a session reload.
         let commands = self
             .rpc
             .call(serde_json::json!({"type":"get_commands"}))
             .await?
             .data("get_commands")?;
+        let extension = self.extension_dir.path().join("ice-mcp.mjs");
         if !commands["commands"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["name"] == "ice-service-tier" && item["source"] == "extension")
+            items.iter().any(|item| {
+                item["name"] == "ice-service-tier"
+                    && item["source"] == "extension"
+                    && item["sourceInfo"]["path"].as_str().map(Path::new) == Some(&extension)
+            })
         }) {
-            return Err(invalid("Pi did not load the Ice service tier extension"));
+            return Err(invalid(
+                "Pi did not load the Ice Code permissions extension",
+            ));
+        }
+        if !change_tier {
+            return Ok(());
         }
         let message = match &tier {
             Some(tier) => format!("/ice-service-tier {}", tier.id),
@@ -407,6 +419,16 @@ impl Pi {
         }
     }
 
+    fn respond(&mut self, id: &RequestId, response: ui::Response<'_>) -> io::Result<()> {
+        if let (Some(run), RequestId::String(id)) = (&mut self.active, id)
+            && !run.is_stopping()
+            && self.retiring.is_none()
+        {
+            run.answer(&mut self.rpc, id, response)?;
+        }
+        Ok(())
+    }
+
     async fn next(&mut self) -> io::Result<ProviderEvent> {
         loop {
             if let Some(event) = self.events.pop_front() {
@@ -436,8 +458,9 @@ impl Pi {
                 self.rpc.next().await
             };
             if let Some(run) = &mut self.active {
-                let progress =
-                    frame.and_then(|frame| run.observe(&self.rpc, frame, &mut self.events));
+                let progress = frame.and_then(|frame| {
+                    run.observe(&self.rpc, frame, &self.tool_prefix, &mut self.events)
+                });
                 self.progress(progress);
             } else {
                 let frame = frame?;
@@ -461,10 +484,15 @@ impl Provider for Pi {
 
     fn start_turn<'a>(&'a mut self, request: TurnRequest<'a>) -> BoxFuture<'a, io::Result<Turn>> {
         Box::pin(async move {
-            if request.options.permissions != Some(PermissionMode::FullAccess) {
+            let driver = ice::provider::ProviderDriver::Pi;
+            let permission = request
+                .options
+                .permissions
+                .unwrap_or_else(|| driver.default_permission());
+            if !driver.permissions().contains(&permission) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "Pi requires explicit full access",
+                    "Pi does not support the selected permissions",
                 ));
             }
             if request.options.interaction_mode != InteractionMode::Default
@@ -500,7 +528,8 @@ impl Provider for Pi {
                 request.options.reasoning_effort.as_deref(),
             )
             .await?;
-            self.set_speed(&model, request.options.speed).await?;
+            self.configure_extension(&model, request.options.speed, permission)
+                .await?;
             let (command, args) = request
                 .text
                 .trim()
@@ -515,7 +544,7 @@ impl Provider for Pi {
                     thread_id: request.thread_id.to_owned(),
                     turn_id: Uuid::new_v4().to_string(),
                 };
-                let mut run = Run::start(turn.clone(), false, &mut self.rpc, params)?;
+                let mut run = Run::start(turn.clone(), false, permission, &mut self.rpc, params)?;
                 run.start_compaction(&mut self.events);
                 self.active = Some(run);
                 return Ok(turn);
@@ -537,6 +566,7 @@ impl Provider for Pi {
             self.active = Some(Run::start(
                 turn.clone(),
                 accepts_images,
+                permission,
                 &mut self.rpc,
                 prompt,
             )?);
@@ -587,15 +617,10 @@ impl Provider for Pi {
 
     fn respond_to_approval<'a>(
         &'a mut self,
-        _id: &'a RequestId,
-        _approved: bool,
+        id: &'a RequestId,
+        approved: bool,
     ) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(async {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Pi provides extension questions without host tool approvals",
-            ))
-        })
+        Box::pin(async move { self.respond(id, ui::Response::Approval(approved)) })
     }
 
     fn answer_questions<'a>(
@@ -603,15 +628,7 @@ impl Provider for Pi {
         id: &'a RequestId,
         answers: Value,
     ) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(async move {
-            if let (Some(run), RequestId::String(id)) = (&mut self.active, id)
-                && !run.is_stopping()
-                && self.retiring.is_none()
-            {
-                run.answer(&mut self.rpc, id, &answers)?;
-            }
-            Ok(())
-        })
+        Box::pin(async move { self.respond(id, ui::Response::Answers(&answers)) })
     }
 
     fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>> {

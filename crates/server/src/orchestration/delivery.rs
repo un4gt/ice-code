@@ -158,8 +158,9 @@ impl Orchestration {
             {
                 return Err(invalid("The thread has no steerable run."));
             }
-            if let Some(run) =
-                steerable.filter(|_| matches!(mode, DeliveryMode::Steer | DeliveryMode::Auto))
+            if let Some(run) = steerable
+                && matches!(mode, DeliveryMode::Steer | DeliveryMode::Auto)
+                && !self.requires_permission_change(run, &prompt.options)
             {
                 let id = run.id;
                 let message = SteeredMessage {
@@ -246,6 +247,7 @@ impl Orchestration {
                 run.id == target_id
                     && run.status == RunStatus::Running
                     && run.model == queued.run.model
+                    && !self.requires_permission_change(run, &queued.run.options)
             }) {
                 return Err(invalid("The target run is no longer steerable."));
             }
@@ -260,6 +262,17 @@ impl Orchestration {
         response
             .await
             .map_err(|_| invalid("The active turn ended before it could be steered."))?
+    }
+
+    fn requires_permission_change(&self, run: &Run, next: &TurnOptions) -> bool {
+        self.catalog
+            .borrow()
+            .get(&run.model.instance_id)
+            .is_some_and(|catalog| {
+                catalog
+                    .driver
+                    .permission_change_requires_new_turn(&run.options, next)
+            })
     }
 
     fn request_steer(

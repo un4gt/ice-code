@@ -698,7 +698,10 @@ async fn cross_provider_targets_use_the_pi_catalog_and_respect_parent_permission
         .and_then(|v| v.iter().find(|p| p["providerInstanceId"] == "pi"))
         .expect("Pi capabilities");
     assert_eq!(pi["canRunCrossProviderChildTask"], true);
-    assert_eq!(pi["runtimeModes"], json!(["full-access"]));
+    assert_eq!(
+        pi["runtimeModes"],
+        json!(["approval-required", "auto-accept-edits", "full-access"])
+    );
     assert_eq!(
         pi["models"][0]["options"][0],
         json!({"id":"thinking","values":["max"]})
@@ -724,9 +727,9 @@ async fn cross_provider_targets_use_the_pi_catalog_and_respect_parent_permission
         .iter()
         .find(|provider| provider["providerInstanceId"] == "pi")
         .expect("Pi");
-    assert_eq!(pi["canRunChildTask"], false);
+    assert_eq!(pi["canRunChildTask"], true);
     let rejected: Value = test::call_and_read_body_json(&app, request(&restricted, "tools/call",
-        json!({"name":"delegate_task","arguments":{"task":"Must not start","target":{"driverKind":"pi"}}})).to_request()).await;
+        json!({"name":"delegate_task","arguments":{"task":"Must not start","runtimeMode":"full-access","target":{"driverKind":"pi"}}})).to_request()).await;
     assert_eq!(
         rejected["result"]["structuredContent"]["code"],
         "runtime_mode_escalation_denied"

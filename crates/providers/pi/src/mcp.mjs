@@ -1,4 +1,8 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import serviceTier from "./ice-service-tier.mjs";
 
 const PROTOCOL = "2025-06-18";
 const DIRECT_TOOLS = new Set([
@@ -10,6 +14,15 @@ const BUILTIN_TOOL_SEARCH_PATHS = new Set([
   "builtin:tool-search",
   "<builtin:tool-search>",
 ]);
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
+function inputSummary(input) {
+  const text = JSON.stringify(input ?? {}, null, 2);
+  if (text.length <= 4000) return text;
+  const hash = createHash("sha256").update(text, "utf16le").digest("hex");
+  const preview = text.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "");
+  return `${preview}\n… ${text.length - preview.length} more characters (sha256 ${hash})`;
+}
 
 function parseSseOrJson(body, contentType) {
   if (contentType.includes("text/event-stream")) {
@@ -200,6 +213,32 @@ export default async function iceMcp(pi) {
   let catalog = [];
   let deferOptionalTools = supportsExposure;
   let bridgeReady = false;
+  const extensionPath = fileURLToPath(import.meta.url);
+  const readOnlyMcpTools = new Set();
+
+  // The host owns the current turn's mode. Only our confirmations carry the
+  // per-process prefix, so another extension's own prompts still reach the user.
+  pi.on("tool_call", async (event, ctx) => {
+    const name = event.toolName;
+    try {
+      const source = pi.getAllTools?.().find((tool) => tool.name === name)?.sourceInfo?.path;
+      const builtin = source === `builtin:${name}` || source === `<builtin:${name}>`;
+      if (builtin && READ_ONLY_TOOLS.has(name)) return;
+      if (name === "tool_search" && BUILTIN_TOOL_SEARCH_PATHS.has(source)) return;
+      if (bridgeReady && readOnlyMcpTools.has(name) && source && resolve(source) === extensionPath) return;
+
+      // A replacement named "edit" or "write" must not inherit the built-in exemption.
+      const tool = !builtin && (name === "edit" || name === "write") ? `extension/${name}` : name;
+      const approved = await ctx.ui.confirm(raw.toolPrefix + tool, inputSummary(event.input), {
+        signal: ctx.signal,
+      });
+      if (approved === true && !ctx.signal?.aborted) return;
+    } catch {
+      return { block: true, reason: `Could not obtain approval for ${name} from Ice Code.` };
+    }
+    return { block: true, reason: `${name} was declined in Ice Code.` };
+  });
+  serviceTier(pi);
 
   if (iceConfig && typeof iceConfig.url === "string") {
     const typebox = await import("typebox").catch(() => null);
@@ -217,6 +256,7 @@ export default async function iceMcp(pi) {
       for (const tool of catalog) {
         const name = tool.name;
         const toolName = `mcp__ice-code__${name}`;
+        if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
         pi.registerTool({
           name: toolName,
           label: name,

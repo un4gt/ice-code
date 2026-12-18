@@ -5,6 +5,7 @@ const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
+const { pathToFileURL } = require("node:url");
 
 const [, , ...args] = process.argv;
 if (args.includes("--version")) {
@@ -27,12 +28,15 @@ if (probing) assert.ok(args.includes("--offline"));
 
 const commands = new Map();
 const hooks = new Map();
+let tools = [];
+let confirmTool;
 const extensionPath = args.lastIndexOf("--extension");
-const extensionReady = extensionPath < 0 ? Promise.resolve() :
-  import("data:text/javascript;base64," + fs.readFileSync(args[extensionPath + 1]).toString("base64"))
+const extensionReady = extensionPath < 0 || process.env.ICE_PI_FIXTURE_SKIP_EXTENSION ? Promise.resolve() :
+  import(pathToFileURL(args[extensionPath + 1]).href)
     .then(({ default: load }) => load({
       registerCommand: (name, command) => commands.set(name, command),
       on: (name, hook) => hooks.set(name, hook),
+      getAllTools: () => tools,
     }));
 
 let sessionId = randomUUID();
@@ -112,7 +116,7 @@ input.on("line", async (line) => {
   switch (request.type) {
     case "get_commands":
       reply(request, { commands: [
-        ...Array.from(commands.keys(), name => ({ name, source: "extension" })),
+        ...Array.from(commands.keys(), name => ({ name, source: "extension", sourceInfo: {path: args[extensionPath + 1]} })),
         { name: "review", source: "extension" },
         { name: "skill:guide", source: "skill", sourceInfo: { path: path.join(process.cwd(), "SKILL.md") } },
       ] });
@@ -153,6 +157,23 @@ input.on("line", async (line) => {
       break;
     }
     case "prompt":
+      if (request.message.startsWith("tool:")) {
+        const [, name, source] = request.message.split(":");
+        const builtin = name === "tool_search" ? "builtin:tool-search" : `builtin:${name}`;
+        tools = [{ name, sourceInfo: { path: source === "extension" ? "custom.js" : builtin } }];
+        const input = { command: "echo fixture" };
+        const ui = {
+          confirm: (title, message) => new Promise(resolve => {
+            confirmTool = resolve;
+            dialog("tool", "confirm", { title, message });
+          }),
+        };
+        const result = await hooks.get("tool_call")({ toolName: name, input }, { ui });
+        log({ type: "tool_decision", name, blocked: result?.block === true });
+        writeSession({ role: "user", content: request.message });
+        reply(request, { disposition: "handled" });
+        break;
+      }
       if (request.message.startsWith("/ice-service-tier")) {
         const [name, tier = ""] = request.message.slice(1).split(" ");
         await commands.get(name).handler(tier, { model });
@@ -211,7 +232,9 @@ input.on("line", async (line) => {
       }
       break;
     case "extension_ui_response":
-      if (request.id === "input") {
+      if (request.id === "tool") {
+        confirmTool(request.confirmed);
+      } else if (request.id === "input") {
         assert.equal(request.value, "");
         dialog("confirm", "confirm", { message: "确认回答" });
       } else if (request.id === "confirm") {

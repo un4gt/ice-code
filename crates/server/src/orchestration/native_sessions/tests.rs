@@ -334,6 +334,83 @@ async fn installed_pi_catalog() -> io::Result<()> {
 }
 
 #[tokio::test]
+async fn pi_permission_changes_queue_a_new_turn_and_require_new_approvals() -> io::Result<()> {
+    use super::super::delivery::DeliveryMode;
+    use ice::orchestration::{ApprovalKind, MessageDelivery};
+    let fixture = PiFixture::new()?;
+    let config = ConfigFile::new(fixture.root().join("config.toml"));
+    config.update_section("providers", json!({
+        "pi":{"driver":"pi", "enabled":false, "binary_path":fixture.binary_path, "env":fixture.env}
+    }), |_| Ok(()))?;
+    let service = Orchestration::open_with_config(fixture.root(), config)?;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        service.set_provider_enabled("pi", true).await?;
+        service.edit(|ws| ws.add_project("p".into(), fixture.root().into(), "Pi".into(), None))?;
+        let mut changes = service.subscribe();
+        let mut first = prompt("tool:bash");
+        first.options.permissions = Some(PermissionMode::AutoAcceptEdits);
+        service.open_thread(
+            NewThread {
+                id: "t".into(),
+                project_id: "p".into(),
+                title: "Tool approval".into(),
+                model: ModelSelection {
+                    instance_id: "pi".into(),
+                    model: PI_IMAGE_MODEL.into(),
+                },
+                branch: None,
+            },
+            Some(first),
+        )?;
+        loop {
+            let runs = service.read(|ws| ws.threads["t"].runs.clone())?;
+            let run = runs
+                .last()
+                .ok_or_else(|| io::Error::other("Missing Pi turn"))?;
+            if let Some(error) = &run.error {
+                return Err(io::Error::other(error.clone()));
+            }
+            if let Some(approval) = run.approvals.first() {
+                if runs.len() == 1 {
+                    assert_eq!(approval.prompt.kind, ApprovalKind::Command);
+                    let queued = service
+                        .deliver("t", prompt("tool:edit"), DeliveryMode::Steer, false, |_| {
+                            Ok(())
+                        })
+                        .await?;
+                    assert_eq!(queued.delivery, MessageDelivery::Queued);
+                    assert!(
+                        service
+                            .promote_to_steer("t", queued.run_id, run.id, |_| Ok(()))
+                            .await
+                            .is_err()
+                    );
+                    service.respond_to_approval("t", run.id, approval.id, false)?;
+                } else {
+                    assert_eq!(approval.prompt.kind, ApprovalKind::FileChange);
+                    service.respond_to_approval("t", run.id, approval.id, true)?;
+                }
+            }
+            if runs.len() == 2 && run.status == RunStatus::Completed {
+                let decisions = fixture
+                    .wire()?
+                    .into_iter()
+                    .filter(|entry| entry["type"] == "tool_decision")
+                    .map(|entry| entry["blocked"].clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(decisions, [true, false]);
+                break;
+            }
+            changes.changed().await.map_err(io::Error::other)?;
+        }
+        Ok(())
+    })
+    .await;
+    service.shutdown().await;
+    result.map_err(io::Error::other)?
+}
+
+#[tokio::test]
 async fn saved_pi_launch_settings_reach_the_rpc_process() -> io::Result<()> {
     use crate::provider::{native::NativeProviders, registry};
     use ice::provider::{

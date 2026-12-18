@@ -13,6 +13,7 @@ use super::{
     session::State,
     ui::{self, Dialogs},
 };
+use ice::orchestration::PermissionMode;
 use ice_provider::{ProviderEvent, Turn, TurnStatus};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -21,6 +22,7 @@ const IDLE_RECHECK: Duration = Duration::from_millis(100);
 pub(super) struct Run {
     pub(super) turn: Turn,
     pub(super) accepts_images: bool,
+    permission: PermissionMode,
     transcript: Transcript,
     dialogs: Dialogs,
     requests: HashMap<String, Pending>,
@@ -47,12 +49,14 @@ impl Run {
     pub(super) fn start(
         turn: Turn,
         accepts_images: bool,
+        permission: PermissionMode,
         rpc: &mut Rpc,
         prompt: Value,
     ) -> io::Result<Self> {
         let mut run = Self {
             turn,
             accepts_images,
+            permission,
             transcript: Transcript::default(),
             dialogs: Dialogs::default(),
             requests: HashMap::new(),
@@ -142,7 +146,7 @@ impl Run {
         &mut self,
         rpc: &mut Rpc,
         scoped_id: &str,
-        answers: &Value,
+        response: ui::Response<'_>,
     ) -> io::Result<()> {
         let Some((turn_id, id)) = scoped_id.split_once(':') else {
             return Ok(());
@@ -150,7 +154,7 @@ impl Run {
         if turn_id != self.turn.turn_id {
             return Ok(());
         }
-        let frame = match self.dialogs.response(id, answers) {
+        let frame = match self.dialogs.response(id, response) {
             Ok(frame) => frame,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
@@ -232,6 +236,7 @@ impl Run {
         &mut self,
         rpc: &Rpc,
         frame: Value,
+        tool_prefix: &str,
         events: &mut VecDeque<ProviderEvent>,
     ) -> io::Result<Progress> {
         match frame["type"].as_str() {
@@ -247,12 +252,23 @@ impl Run {
                 self.native_aborted = frame["aborted"] == true;
             }
             Some("extension_ui_request") if ui::is_dialog(&frame) => {
+                let id = frame["id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Missing Pi dialog id"))?;
+                let tool = frame["title"]
+                    .as_str()
+                    .and_then(|title| title.strip_prefix(tool_prefix))
+                    .filter(|_| frame["method"] == "confirm");
                 if self.is_stopping() {
-                    if let Some(id) = frame["id"].as_str() {
-                        rpc.send(ui::cancel(id))?;
-                    }
-                } else if let Some(question) = self.dialogs.question(&self.turn, &frame) {
-                    events.push_back(question);
+                    rpc.send(ui::cancel(id))?;
+                } else if tool.is_some()
+                    && (self.permission == PermissionMode::FullAccess
+                        || self.permission == PermissionMode::AutoAcceptEdits
+                            && matches!(tool, Some("edit" | "write")))
+                {
+                    rpc.send(ui::confirm(id, true))?;
+                } else if let Some(event) = self.dialogs.request(&self.turn, &frame, tool) {
+                    events.push_back(event);
                 }
             }
             _ => {}

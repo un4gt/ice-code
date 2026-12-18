@@ -190,6 +190,21 @@ impl ProviderDriver {
         )
     }
 
+    pub fn permission_change_requires_new_turn(
+        self,
+        active: &TurnOptions,
+        next: &TurnOptions,
+    ) -> bool {
+        // Pi's steer RPC carries only text and files. Its tool policy belongs to the running turn.
+        self == Self::Pi
+            && active
+                .permissions
+                .unwrap_or_else(|| self.default_permission())
+                != next
+                    .permissions
+                    .unwrap_or_else(|| self.default_permission())
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
@@ -222,8 +237,7 @@ impl ProviderDriver {
             Self::Codex | Self::Claude | Self::Antigravity => {
                 &[Supervised, AutoAcceptEdits, Auto, FullAccess]
             }
-            Self::OpenCode => &[Supervised, AutoAcceptEdits, FullAccess],
-            Self::Pi => &[FullAccess],
+            Self::OpenCode | Self::Pi => &[Supervised, AutoAcceptEdits, FullAccess],
             Self::Acp => &[Supervised],
         }
     }

@@ -95,7 +95,19 @@ fn full_access() -> TurnOptions {
 }
 
 async fn start(pi: &mut Pi, id: &str, text: &str) -> io::Result<Turn> {
-    let options = full_access();
+    start_with(pi, id, text, Some(PermissionMode::FullAccess)).await
+}
+
+async fn start_with(
+    pi: &mut Pi,
+    id: &str,
+    text: &str,
+    permissions: Option<PermissionMode>,
+) -> io::Result<Turn> {
+    let options = TurnOptions {
+        permissions,
+        ..Default::default()
+    };
     pi.start_turn(TurnRequest {
         thread_id: id,
         text,
@@ -129,6 +141,84 @@ async fn terminal(pi: &mut Pi, turn: &Turn) -> io::Result<(Vec<ProviderEvent>, T
         }
         events.push(event);
     }
+}
+
+#[tokio::test]
+async fn tool_policy_checks_origin_and_scopes_decisions_to_one_turn() -> io::Result<()> {
+    use PermissionMode::{AutoAcceptEdits, FullAccess, Supervised};
+    let fixture = Fixture::new()?;
+    let (mut pi, thread) = fixture.fresh().await?;
+    let mut previous = None;
+    for (mode, command, decision) in [
+        (Supervised, "tool:read", None),
+        (Supervised, "tool:tool_search", None),
+        (Supervised, "tool:tool_search:extension", Some(false)),
+        (Supervised, "tool:edit", Some(true)),
+        (AutoAcceptEdits, "tool:edit", None),
+        (AutoAcceptEdits, "tool:write:extension", Some(false)),
+        (AutoAcceptEdits, "tool:bash", Some(false)),
+        (FullAccess, "tool:bash", None),
+        (Supervised, "tool:bash", Some(false)),
+    ] {
+        let turn = start_with(&mut pi, &thread, command, Some(mode)).await?;
+        if let Some(approved) = decision {
+            let ProviderEvent::ApprovalRequested { id, prompt, .. } = next(&mut pi).await? else {
+                return Err(io::Error::other(format!("Missing approval for {command}")));
+            };
+            assert!(
+                prompt
+                    .reason
+                    .as_deref()
+                    .is_some_and(|text| text.contains("echo fixture"))
+            );
+            if let Some(previous) = previous.as_ref() {
+                pi.respond_to_approval(previous, true).await?;
+            }
+            assert!(
+                pi.answer_questions(&id, json!({"answer":{"answers":["Yes"]}}))
+                    .await
+                    .is_err()
+            );
+            pi.respond_to_approval(&id, approved).await?;
+            previous = Some(id);
+        }
+        assert_eq!(terminal(&mut pi, &turn).await?.1, TurnStatus::Completed);
+        let wire = fixture.wire()?;
+        let event = wire
+            .iter()
+            .rev()
+            .find(|entry| entry["type"] == "tool_decision")
+            .ok_or_else(|| io::Error::other("No tool decision"))?;
+        assert_eq!(event["blocked"], decision == Some(false), "{command}");
+    }
+    pi.shutdown().await
+}
+
+#[tokio::test]
+async fn restricted_turns_do_not_send_prompts_without_the_permission_hook() -> io::Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture
+        .config
+        .env
+        .insert("ICE_PI_FIXTURE_SKIP_EXTENSION".into(), "1".into());
+    let (mut pi, id) = fixture.fresh().await?;
+    for mode in [
+        None,
+        Some(PermissionMode::Supervised),
+        Some(PermissionMode::AutoAcceptEdits),
+    ] {
+        let error = start_with(&mut pi, &id, "blocked", mode)
+            .await
+            .expect_err("missing hook");
+        assert!(error.to_string().contains("permissions extension"));
+    }
+    assert!(
+        !fixture
+            .wire()?
+            .iter()
+            .any(|frame| frame["type"] == "prompt")
+    );
+    pi.shutdown().await
 }
 
 #[tokio::test]
@@ -314,13 +404,16 @@ async fn delivers_questions_before_prompt_ack_and_reconciles_streamed_items() ->
         context: &[],
     };
     let denied = TurnRequest {
-        options: &TurnOptions::default(),
+        options: &TurnOptions {
+            permissions: Some(PermissionMode::Auto),
+            ..TurnOptions::default()
+        },
         ..request
     };
     assert_eq!(
         pi.start_turn(denied)
             .await
-            .expect_err("explicit permissions required")
+            .expect_err("unsupported permission")
             .kind(),
         io::ErrorKind::PermissionDenied
     );
@@ -341,7 +434,6 @@ async fn delivers_questions_before_prompt_ack_and_reconciles_streamed_items() ->
         .map_err(io::Error::other)??;
     for (native, answer) in [
         ("input", ""),
-        ("confirm", "No"),
         ("select", "乙"),
         ("editor", "第一行\n第二行"),
     ] {
@@ -361,6 +453,14 @@ async fn delivers_questions_before_prompt_ack_and_reconciles_streamed_items() ->
         let answers = json!({"answer":{"answers":[answer]}});
         pi.answer_questions(&id, answers.clone()).await?;
         pi.answer_questions(&id, answers).await?;
+        if native == "input" {
+            let ProviderEvent::ApprovalRequested { id, prompt, .. } = next(&mut pi).await? else {
+                return Err(io::Error::other("Expected a Pi extension confirmation"));
+            };
+            assert_eq!(id, ui::scoped_id(&turn, "confirm"));
+            assert_eq!(prompt.reason.as_deref(), Some("确认回答"));
+            pi.respond_to_approval(&id, false).await?;
+        }
     }
     assert!(
         matches!(next(&mut pi).await?, ProviderEvent::Questions { id, .. } if id == ui::scoped_id(&turn, "timeout"))
@@ -485,10 +585,19 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
                 "id":"pi-fixture", "object":"chat.completion.chunk", "created":0, "model":"smoke",
                 "choices":[{"index":0, "delta":delta, "finish_reason":stop}],
             });
+            let last = body["messages"].as_array().and_then(|messages| messages.last());
+            let prompt = last.filter(|m| m["role"] == "user").map(|m| m["content"].to_string()).unwrap_or_default();
+            let (delta, stop) = if prompt.contains("native-write") {
+                let args = json!({"path":"approval.txt", "content":"approved"});
+                (json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_write","type":"function",
+                    "function":{"name":"write","arguments":args.to_string()}}]}), "tool_calls")
+            } else {
+                (json!({"role":"assistant","content":text}), "stop")
+            };
             HttpResponse::Ok().content_type("text/event-stream").body(format!(
                 "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                chunk(json!({"role":"assistant","content":text}), Value::Null),
-                chunk(json!({}), json!("stop")),
+                chunk(delta, Value::Null),
+                chunk(json!({}), json!(stop)),
             ))
         }))
     }).workers(1).listen(listener)?.run();
@@ -515,7 +624,8 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
             "smoke",
             "--no-extensions",
             "--no-mcp",
-            "--no-tools",
+            "--tools",
+            "write",
             "--no-approve",
             "--offline",
         ]
@@ -574,6 +684,50 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
         assert!(events.iter().any(
             |event| matches!(event, ProviderEvent::TextCompleted { text, .. } if text == "真正恢复")
         ));
+        let file = cwd.join("approval.txt");
+        for (mode, decision) in [
+            (None, Some(false)),
+            (Some(PermissionMode::AutoAcceptEdits), None),
+            (Some(PermissionMode::FullAccess), None),
+            (Some(PermissionMode::Supervised), Some(true)),
+        ] {
+            let turn = start_with(&mut resumed, &thread, "native-write", mode).await?;
+            let mut asked = false;
+            loop {
+                match next(&mut resumed).await? {
+                    ProviderEvent::ApprovalRequested { id, prompt, .. } => {
+                        assert!(!asked && !file.exists());
+                        assert_eq!(prompt.kind, ice::orchestration::ApprovalKind::FileChange);
+                        assert!(
+                            prompt
+                                .reason
+                                .as_deref()
+                                .is_some_and(|reason| reason.contains("approval.txt"))
+                        );
+                        let approved = decision
+                            .ok_or_else(|| io::Error::other("Unexpected write approval"))?;
+                        resumed.respond_to_approval(&id, approved).await?;
+                        asked = true;
+                    }
+                    ProviderEvent::TurnFinished {
+                        turn: current,
+                        status,
+                    } => {
+                        assert_eq!(current, turn);
+                        assert_eq!(status, TurnStatus::Completed);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(asked, decision.is_some());
+            if decision == Some(false) {
+                assert!(!file.exists());
+            } else {
+                assert_eq!(fs::read_to_string(&file)?, "approved");
+                fs::remove_file(&file)?;
+            }
+        }
         resumed.shutdown().await
     }
     .await;
@@ -600,7 +754,7 @@ async fn cancels_a_hung_process_tree_and_recovers_the_native_file() -> io::Resul
     let turn = start(&mut pi, &id, "hang").await?;
     assert!(matches!(
         next(&mut pi).await?,
-        ProviderEvent::Questions { .. }
+        ProviderEvent::ApprovalRequested { .. }
     ));
     assert!(
         timeout(Duration::from_millis(30), pi.next_event())
