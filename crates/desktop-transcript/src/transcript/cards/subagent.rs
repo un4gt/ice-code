@@ -26,7 +26,7 @@ pub(super) fn card<'a>(
     let (status_label, status_color, is_error) = status_meta(task, latest_run, cs);
     let preview = preview_line(latest_run, child);
     let elapsed = latest_run.and_then(run_elapsed);
-    let driver = driver_for(&child.model.instance_id);
+    let driver = brand::driver_for(&child.model.instance_id, None);
 
     let icon_badge = provider_badge(driver, status_color, cs);
     let title_size = chat_size;
@@ -198,23 +198,6 @@ fn run_elapsed(run: &Run) -> Option<String> {
     };
     let seconds = (end - start).whole_seconds().max(1);
     Some(i18n::current().duration_text(seconds))
-}
-
-fn driver_for(instance_id: &str) -> Option<ProviderDriver> {
-    let lower = instance_id.to_ascii_lowercase();
-    if lower == "codex" || lower.starts_with("codex") {
-        Some(ProviderDriver::Codex)
-    } else if lower == "claude" || lower.starts_with("claude") {
-        Some(ProviderDriver::Claude)
-    } else if lower == "pi" || lower.starts_with("pi") {
-        Some(ProviderDriver::Pi)
-    } else if lower == "opencode" || lower.starts_with("opencode") {
-        Some(ProviderDriver::OpenCode)
-    } else if lower == "antigravity" || lower.starts_with("antigravity") {
-        Some(ProviderDriver::Antigravity)
-    } else {
-        None
-    }
 }
 
 fn single_line(text: &str) -> String {

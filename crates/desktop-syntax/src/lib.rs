@@ -1,5 +1,5 @@
-//! Highlighting for the native file preview. Parse the document on a blocking
-//! worker, then let Iced request the prepared spans as lines become visible.
+//! Tree-sitter highlighting shared by file previews and Markdown code blocks.
+//! Parse the document on a blocking worker and let Iced draw the prepared spans.
 
 use std::{
     io,
@@ -76,6 +76,10 @@ impl Package {
 
 pub fn package_for_path(path: &Path) -> Option<&'static Package> {
     let extension = path.extension()?.to_str()?;
+    package_for_extension(extension)
+}
+
+fn package_for_extension(extension: &str) -> Option<&'static Package> {
     PACKAGES.iter().find(|package| {
         package
             .extensions
@@ -107,19 +111,54 @@ struct Span {
     token: Token,
 }
 
+/// Resolve a Markdown fence tag without loading a grammar or touching the filesystem.
+pub fn fence_language(tag: &str) -> Option<&'static str> {
+    let name = match tag.to_ascii_lowercase().as_str() {
+        "shell" | "shellscript" | "zsh" => "bash",
+        "csharp" | "c#" => "c_sharp",
+        _ => tag,
+    };
+    if let Some(grammar) = builtin::by_name(name) {
+        return Some(grammar.id);
+    }
+    PACKAGES
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(name))
+        .or_else(|| package_for_extension(name))
+        .map(|package| package.id)
+}
+
+pub fn highlight_fence(
+    language: &str,
+    source: &str,
+    directory: Option<&Path>,
+) -> Option<Highlighting> {
+    let package = PACKAGES.iter().find(|p| p.id == language);
+    highlight_source(builtin::by_name(language), source, package.zip(directory))
+}
+
 pub fn highlight(path: &Path, source: &str, directory: &Path) -> Option<Highlighting> {
+    let package = package_for_path(path).map(|package| (package, directory));
+    highlight_source(builtin::for_file(path), source, package)
+}
+
+fn highlight_source(
+    builtin: Option<&builtin::Builtin>,
+    source: &str,
+    package: Option<(&'static Package, &Path)>,
+) -> Option<Highlighting> {
     let mut highlighter = Highlighter::new();
-    let config = if let Some(builtin) = builtin::for_file(path) {
+    let config = if let Some(builtin) = builtin {
         builtin.configuration()?
     } else {
         #[cfg(not(feature = "wasm-grammars"))]
         {
-            let _ = directory;
+            let _ = package;
             return None;
         }
         #[cfg(feature = "wasm-grammars")]
         {
-            let package = package_for_path(path)?;
+            let (package, directory) = package?;
             let config = package.configuration(directory).ok()?;
             highlighter
                 .parser()

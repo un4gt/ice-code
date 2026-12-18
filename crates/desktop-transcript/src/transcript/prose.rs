@@ -22,7 +22,7 @@ use shadcn_iced::{
 };
 use uuid::Uuid;
 
-use super::{Message, media};
+use super::{Message, media, mermaid};
 use crate::gallery;
 use crate::{
     i18n,
@@ -46,6 +46,7 @@ pub(super) struct Context<'a, 's> {
     pub(super) typography: Typography,
     pub(super) wrap_overrides: &'a HashSet<CodeKey>,
     pub(super) images: &'a media::Images,
+    pub(super) streaming_source: Option<&'a str>,
     pub(super) selection: &'s super::selection::Document,
     pub(super) workspace: &'a Workspace,
     pub(super) environment_id: Option<Uuid>,
@@ -86,6 +87,7 @@ pub(super) fn view<'a>(
         typography,
         wrap_overrides,
         images,
+        streaming_source,
         selection,
         workspace,
         environment_id,
@@ -135,6 +137,7 @@ pub(super) fn view<'a>(
             wrap_overrides,
             wrap_code: typography.wrap_code,
             images,
+            streaming_source,
             gallery_items: gallery_items.clone(),
             prompt_skills,
             in_table: false,
@@ -164,11 +167,38 @@ struct Viewer<'a> {
     wrap_overrides: &'a HashSet<CodeKey>,
     wrap_code: bool,
     images: &'a media::Images,
+    streaming_source: Option<&'a str>,
     prompt_skills: Option<Rc<HashMap<&'a str, &'a Skill>>>,
     in_table: bool,
 }
 
 impl<'a> Viewer<'a> {
+    fn diagram(&self, key: mermaid::Key, code: &'a str, label: &str) -> Element<'a, Message> {
+        if let Some(mermaid::State::Ready(handle)) = self.images.diagrams.get(key) {
+            let mut items = self.gallery_items.borrow_mut();
+            let inspect = Message::InlineImage(items.len());
+            items.push(gallery::Item {
+                name: label.to_owned(),
+                source: gallery::Source::Diagram(handle.clone()),
+            });
+            return container(gallery::thumbnail(
+                media::picture(handle, 560.0, 360.0),
+                inspect,
+            ))
+            .center_x(Fill)
+            .into();
+        }
+        iced::widget::sensor(
+            container(text(i18n::transcript().loading_visualization).color(self.colors.muted))
+                .center_x(Fill)
+                .center_y(100),
+        )
+        .key(key)
+        .anticipate(80.0)
+        .on_show(move |_| Message::LoadDiagram(key, code.to_owned()))
+        .into()
+    }
+
     fn links(&self, paragraph: Element<'a, String>, has_links: bool) -> Element<'a, Message> {
         let root = self.images.directory.as_deref().filter(|_| has_links);
         super::link_menu::wrap(
@@ -616,9 +646,10 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     ) -> Element<'a, Message> {
         let mut hasher = DefaultHasher::new();
         code.hash(&mut hasher);
+        let code_hash = hasher.finish();
         let key = CodeKey {
             message: self.message,
-            code: hasher.finish(),
+            code: code_hash,
         };
         let wrap = self.wrap_code ^ self.wrap_overrides.contains(&key);
         let mut parts = language.unwrap_or("").splitn(2, char::is_whitespace);
@@ -628,11 +659,25 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .unwrap_or(if syntax.is_empty() { "text" } else { syntax });
-        let block = code_block(code)
-            .language(syntax)
-            .size(Size::Sm)
-            .wrap(wrap)
-            .max_height(420.0);
+        let diagram = mermaid::Key {
+            code: code_hash,
+            dark: self.colors.dark,
+        };
+        // Iced also emits the unfinished fence at the end of a streaming reply.
+        let unfinished = self
+            .streaming_source
+            .is_some_and(|source| source.trim_end().ends_with(code.trim_end()));
+        let is_diagram = !unfinished
+            && (syntax.eq_ignore_ascii_case("mermaid") || syntax.eq_ignore_ascii_case("mmd"))
+            && !code.trim().is_empty();
+        let failed = is_diagram
+            && (code.len() > mermaid::MAX_SOURCE_BYTES
+                || matches!(
+                    self.images.diagrams.get(diagram),
+                    Some(mermaid::State::Failed)
+                ));
+        let can_preview = is_diagram && !failed;
+        let preview = can_preview && !self.images.diagrams.shows_source(&key);
         let copy_text = code.strip_suffix('\n').unwrap_or(code).to_owned();
         let tt = i18n::transcript();
         let header = row![
@@ -642,7 +687,21 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
                 .font(font::mono())
                 .color(self.colors.muted),
             Space::new().width(Fill),
-            style::icon_button(
+            can_preview.then(|| style::icon_button(
+                if preview {
+                    lucide::CODE_2
+                } else {
+                    lucide::IMAGE
+                },
+                if preview {
+                    tt.show_source
+                } else {
+                    tt.show_diagram
+                },
+                ButtonStyle::Quiet,
+                Some(Message::ToggleDiagram(key.clone())),
+            )),
+            (!preview).then(|| style::icon_button(
                 lucide::WRAP_TEXT,
                 if wrap {
                     tt.disable_line_wrap
@@ -655,7 +714,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
                     ButtonStyle::Quiet
                 },
                 Some(Message::WrapCode(key)),
-            ),
+            )),
             style::icon_button(
                 lucide::COPY,
                 tt.copy_output,
@@ -666,12 +725,46 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         .align_y(Center)
         .spacing(6)
         .padding([6, 12]);
-        let body = container(
-            self.selection
-                .code(code, shadcn_iced::style::text::XS, block.into()),
-        )
-        .padding(Padding::new(8.0).top(2.0))
-        .width(Fill);
+        let body = if preview {
+            self.diagram(diagram, code, label)
+        } else {
+            let highlighted = if unfinished {
+                None
+            } else {
+                self.images.highlights.view(
+                    code.trim_end_matches('\n'),
+                    syntax,
+                    code_hash,
+                    self.colors.dark,
+                    wrap,
+                    &self.selection,
+                )
+            };
+            let source = highlighted.unwrap_or_else(|| {
+                let block = code_block(code)
+                    .language(syntax)
+                    .size(Size::Sm)
+                    .wrap(wrap)
+                    .max_height(420.0);
+                self.selection
+                    .code(code, shadcn_iced::style::text::XS, block.into())
+            });
+            if failed {
+                column![
+                    text(tt.diagram_unavailable)
+                        .size(style::text_xs())
+                        .color(self.colors.muted),
+                    source,
+                ]
+                .spacing(6)
+                .into()
+            } else {
+                source
+            }
+        };
+        let body = container(body)
+            .padding(Padding::new(8.0).top(2.0))
+            .width(Fill);
         style::surface(
             column![header, body].width(Fill),
             self.colors.surface_subtle,

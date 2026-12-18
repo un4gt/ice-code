@@ -37,7 +37,7 @@ pub(super) enum Block {
 #[derive(Default)]
 pub(super) struct Reply {
     fingerprint: (usize, u64),
-    streaming_source: Option<String>,
+    pub(super) streaming_source: Option<String>,
     pub(super) blocks: Vec<Block>,
 }
 

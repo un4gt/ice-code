@@ -32,10 +32,14 @@ pub(super) fn rail<'a>(
     active: Option<&str>,
     cs: Colors,
 ) -> Element<'a, Message> {
-    let total = thread.runs.len();
-    let rows = column(thread.runs.iter().enumerate().map(|(index, run)| {
+    let runs = thread
+        .runs
+        .iter()
+        .filter_map(|run| Some((run, run.chat_message_id()?)));
+    let total = runs.clone().count();
+    let rows = column(runs.enumerate().map(|(index, (run, message_id))| {
         let age = index as f32 / total.saturating_sub(1).max(1) as f32;
-        let is_active = active == Some(run.message_id.as_str());
+        let is_active = active == Some(message_id);
         let marker = Element::new(Marker {
             ink: if is_active { cs.accent } else { cs.muted },
             opacity: if is_active {
@@ -62,10 +66,13 @@ pub(super) fn rail<'a>(
                     })
                 })
                 .style(|_, _| widget::button::Style::default())
-                .on_press(Message::Jump(run.message_id.clone())),
+                .on_press(Message::Jump(message_id.to_owned())),
         );
         let summary = if run.is_system_delivery() {
-            i18n::transcript().delegated_task_completed.to_owned()
+            run.steering
+                .first()
+                .map(|message| message.text.clone())
+                .unwrap_or_default()
         } else if run.prompt.trim().is_empty() {
             run.attachments
                 .iter()

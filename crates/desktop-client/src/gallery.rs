@@ -15,6 +15,7 @@ pub enum Source {
     Attachment(PathBuf),
     Markdown(String),
     Html(String),
+    Diagram(iced::widget::image::Handle),
 }
 
 impl Source {
@@ -22,7 +23,7 @@ impl Source {
         match self {
             Self::Draft(file) => Some(file.path()),
             Self::Attachment(path) => Some(path),
-            Self::Markdown(_) | Self::Html(_) => None,
+            Self::Markdown(_) | Self::Html(_) | Self::Diagram(_) => None,
         }
     }
 }

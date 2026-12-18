@@ -207,9 +207,18 @@ impl Cards<'_> {
                 self.selection
                     .plain(message.text, size, typography.chat_font.font(), None)
             });
+            // In a shrink-wrapped column, Iced would size a fill-width code block
+            // from its siblings (the Steer label, or nothing for a regular prompt).
+            let max_width = width * 0.8;
+            let bubble_width = if body.as_widget().size_hint().width.is_fill() {
+                Length::Fixed(max_width)
+            } else {
+                Length::Shrink
+            };
             card = card.push(
                 container(body)
-                    .max_width(width * 0.8)
+                    .width(bubble_width)
+                    .max_width(max_width)
                     .padding([size * 0.5, size * 0.8])
                     .style(|theme| {
                         bubble::style(

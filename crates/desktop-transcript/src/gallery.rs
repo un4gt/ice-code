@@ -105,7 +105,9 @@ impl Gallery {
         let pt = i18n::panels();
         let item = self.selection.current()?;
         let multiple = self.selection.items.len() > 1;
-        let handle = if let Some(ImageState::Ready(handle)) = markdown {
+        let handle = if let Source::Diagram(handle) = &item.source {
+            Some(handle.clone())
+        } else if let Some(ImageState::Ready(handle)) = markdown {
             Some(handle.clone())
         } else {
             item.source

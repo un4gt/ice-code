@@ -2,6 +2,11 @@ use super::*;
 
 #[test]
 fn bundled_grammars_highlight_source_and_embedded_languages() {
+    for alias in ["cpp", "C++", "cxx", "CC", "hpp"] {
+        assert_eq!(fence_language(alias), Some("cpp"));
+    }
+    assert_eq!(fence_language("mermaid"), None);
+    assert_eq!(fence_language(""), None);
     for (name, source) in [
         ("demo.sh", "echo 'hello' # comment"),
         ("demo.c", "int main(void) { return 0; }"),

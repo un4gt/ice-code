@@ -29,7 +29,9 @@ const MAX_CACHE_ENTRIES: usize = 128;
 #[derive(Default)]
 pub struct Images {
     pub(super) directory: Option<PathBuf>,
-    userdata: Option<PathBuf>,
+    pub(super) diagrams: super::mermaid::Diagrams,
+    pub(super) highlights: super::code::Highlights,
+    pub(super) userdata: Option<PathBuf>,
     entries: HashMap<String, ImageState>,
     order: VecDeque<String>,
     cached_bytes: usize,
@@ -66,6 +68,8 @@ impl Images {
         self.directory = directory.map(Path::to_path_buf);
         self.userdata = userdata.map(Path::to_path_buf);
         self.entries.clear();
+        self.diagrams = Default::default();
+        self.highlights = Default::default();
         self.order.clear();
         self.cached_bytes = 0;
         true
@@ -121,7 +125,15 @@ impl Images {
         };
         self.entries.insert(source.clone(), state);
         self.touch(&source);
-        self.evict_over_budget(&source);
+        self.evict_over_budget(Some(&source));
+        true
+    }
+
+    pub(super) fn finish_diagram(&mut self, request: Uuid, image: Option<Handle>) -> bool {
+        if !self.diagrams.finish(request, image) {
+            return false;
+        }
+        self.evict_over_budget(None);
         true
     }
 
@@ -141,14 +153,13 @@ impl Images {
         }
     }
 
-    fn evict_over_budget(&mut self, pinned: &str) {
-        while (self.cached_bytes > CACHE_BYTE_BUDGET || self.entries.len() > MAX_CACHE_ENTRIES)
-            && self.order.len() > 1
-        {
+    fn evict_over_budget(&mut self, pinned: Option<&str>) {
+        let budget = CACHE_BYTE_BUDGET.saturating_sub(self.diagrams.bytes());
+        while self.cached_bytes > budget || self.entries.len() > MAX_CACHE_ENTRIES {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if oldest == pinned {
+            if Some(oldest.as_str()) == pinned {
                 self.order.push_back(oldest);
                 break;
             }
@@ -404,6 +415,7 @@ mod tests {
                 workspace: &workspace,
                 environment_id: None,
                 prompt_skills: None,
+                streaming_source: None,
             },
         );
         let mut renderer =

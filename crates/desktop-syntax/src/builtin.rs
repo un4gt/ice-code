@@ -5,7 +5,7 @@ use libloading::Library;
 use tree_sitter_highlight::HighlightConfiguration;
 
 pub(super) struct Builtin {
-    id: &'static str,
+    pub(super) id: &'static str,
     pub(super) label: &'static str,
     extensions: &'static [&'static str],
     grammar: GrammarId,
@@ -157,7 +157,7 @@ pub(super) fn for_file(path: &Path) -> Option<&'static Builtin> {
     by_name(syntax)
 }
 
-fn by_name(name: &str) -> Option<&'static Builtin> {
+pub(super) fn by_name(name: &str) -> Option<&'static Builtin> {
     LANGUAGES.iter().find(|language| {
         language.id.eq_ignore_ascii_case(name)
             || language

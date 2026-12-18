@@ -38,9 +38,11 @@ use crate::{
 use ice_desktop_client::{PendingMessage, patch};
 
 mod cards;
+mod code;
 mod hover_reveal;
 mod link_menu;
 pub mod media;
+mod mermaid;
 pub mod navigation;
 mod prose;
 mod selection;
@@ -112,6 +114,18 @@ pub enum Message {
     RevealFile(std::path::PathBuf),
     Toggle(Disclosure),
     WrapCode(prose::CodeKey),
+    HighlightCode(code::Key, String),
+    CodeHidden,
+    CodeHighlighted {
+        request: Uuid,
+        spans: Option<code::Spans>,
+    },
+    ToggleDiagram(prose::CodeKey),
+    LoadDiagram(mermaid::Key, String),
+    DiagramLoaded {
+        request: Uuid,
+        image: Option<image::Handle>,
+    },
     Inspect(gallery::Selection),
     InlineImage(usize),
     Html(crate::html_render::dialog::Event),
@@ -422,6 +436,9 @@ impl Transcript {
         let load_images = remote.is_none();
         let mut attachment_loads = Vec::new();
         for run in &thread.runs {
+            if run.chat_message_id().is_none() {
+                continue;
+            }
             if !run.is_system_delivery() {
                 self.prompts
                     .entry(run.message_id.clone())
@@ -678,6 +695,27 @@ impl Transcript {
                     self.wrap_overrides.insert(key);
                 }
             }
+            Message::HighlightCode(key, source) => {
+                return self
+                    .images
+                    .highlights
+                    .load(key, source, self.images.userdata.as_deref());
+            }
+            // Sensor needs an on_hide event to re-arm on the next scroll into view.
+            Message::CodeHidden => {}
+            Message::CodeHighlighted { request, spans } => {
+                self.images.highlights.finish(request, spans);
+            }
+            Message::ToggleDiagram(key) => self.images.diagrams.toggle(key),
+            Message::LoadDiagram(key, source) => return self.images.diagrams.load(key, source),
+            Message::DiagramLoaded { request, image } => {
+                if self.images.finish_diagram(request, image)
+                    && self.follow
+                    && let Some(thread) = &self.thread
+                {
+                    return latest(thread);
+                }
+            }
             // The workbench opens image galleries over the whole window.
             Message::Inspect(_) | Message::InlineImage(_) => {}
             Message::Html(_) => {}
@@ -779,7 +817,7 @@ impl Transcript {
 
     fn active_run_message_id<'a>(&self, thread: &'a Thread) -> Option<&'a str> {
         if self.follow {
-            return thread.runs.last().map(|run| run.message_id.as_str());
+            return thread.runs.iter().rev().find_map(Run::chat_message_id);
         }
         let (anchor_id, _) = self.anchor.as_ref()?;
         thread
@@ -795,7 +833,7 @@ impl Transcript {
                         .iter()
                         .any(|steer| navigation::message_id(&thread.id, &steer.id) == *anchor_id)
             })
-            .map(|run| run.message_id.as_str())
+            .and_then(Run::chat_message_id)
     }
 
     pub fn view<'a>(
@@ -887,29 +925,16 @@ impl Transcript {
                         workspace,
                         environment_id,
                         prompt_skills: prompt_skills.clone(),
+                        streaming_source: None,
                     },
                 )
             })
         };
         let mut previous_run: Option<&Run> = None;
         for run in runs {
-            let prompt: Element<'_, Message> =
-                if let Some(task_id) = run.delegated_task_completion_id() {
-                    delegated_completion_notice(task_id, workspace, cs)
-                } else {
-                    cards.prompt(
-                        thread_id,
-                        cards::UserMessage {
-                            id: &run.message_id,
-                            text: &run.prompt,
-                            time: &run.requested_at,
-                            attachments: &run.attachments,
-                            show_steer_marker: false,
-                        },
-                        formatted(&run.message_id),
-                        session,
-                    )
-                };
+            if run.chat_message_id().is_none() {
+                continue;
+            }
             let gap = preferences.typography.chat_size() * 0.8;
             let mut content = column![].spacing(gap).width(Fill);
             if let Some(previous) = previous_run
@@ -918,7 +943,20 @@ impl Transcript {
                 content = content.push(divider);
             }
             previous_run = Some(run);
-            content = content.push(prompt);
+            if !run.is_system_delivery() {
+                content = content.push(cards.prompt(
+                    thread_id,
+                    cards::UserMessage {
+                        id: &run.message_id,
+                        text: &run.prompt,
+                        time: &run.requested_at,
+                        attachments: &run.attachments,
+                        show_steer_marker: false,
+                    },
+                    formatted(&run.message_id),
+                    session,
+                ));
+            }
 
             let entries = build_run_items(run, workspace);
             let assistant_start = entries
@@ -1008,6 +1046,18 @@ impl Transcript {
                 }
             };
 
+            // No work or stop footer belongs to a legacy wake with only a user follow-up.
+            if run.is_system_delivery()
+                && entries
+                    .iter()
+                    .all(|entry| matches!(entry, RunItemView::Steer(..)))
+            {
+                for (index, entry) in entries.into_iter().enumerate() {
+                    content = content.push(render_entry(index, entry));
+                }
+                turns = turns.push(content);
+                continue;
+            }
             if can_collapse_turn && let Some(split) = final_reply_index {
                 let turn_key = Disclosure::TurnWork(run.id);
                 let opened = self.expanded.contains(&turn_key);
@@ -1171,6 +1221,7 @@ impl Transcript {
                         workspace,
                         environment_id,
                         prompt_skills: prompt_skills.clone(),
+                        streaming_source: None,
                     },
                 )
             });
@@ -1274,6 +1325,7 @@ impl Transcript {
                                 workspace,
                                 environment_id,
                                 prompt_skills: None,
+                                streaming_source: cached.streaming_source.as_deref(),
                             },
                         ),
                         Block::Chart {
@@ -1439,14 +1491,15 @@ fn build_run_items<'a>(run: &'a Run, workspace: &'a Workspace) -> Vec<RunItemVie
         }
     };
 
-    for item in run.timeline().into_iter().filter(|entry| {
+    for item in run.chat_timeline().into_iter().filter(|entry| {
         !matches!(entry, TimelineEntry::Activity(item) if
             item.kind == ice::orchestration::ActivityKind::Reasoning &&
             item.status == ActivityStatus::Completed &&
             item.detail.as_deref().is_none_or(|s| s.trim().is_empty()))
     }) {
         let is_steer = matches!(item, TimelineEntry::Steer(_));
-        let show_steer_marker = is_steer && !previous_was_steer;
+        let show_steer_marker =
+            is_steer && !previous_was_steer && !(run.is_system_delivery() && entries.is_empty());
         previous_was_steer = is_steer;
 
         match item {
@@ -1516,55 +1569,6 @@ fn build_run_items<'a>(run: &'a Run, workspace: &'a Workspace) -> Vec<RunItemVie
         }
     }
     entries
-}
-
-fn delegated_completion_notice<'a>(
-    task_id: &str,
-    workspace: &'a Workspace,
-    cs: Colors,
-) -> Element<'a, Message> {
-    use ice::orchestration::RunStatus;
-
-    let tr = i18n::transcript();
-    let task = Uuid::parse_str(task_id)
-        .ok()
-        .and_then(|id| workspace.delegated_tasks.get(&id));
-    let child = task.and_then(|task| workspace.threads.get(&task.child_thread));
-    let status = child
-        .and_then(|thread| thread.local_runs().last())
-        .map(|run| run.status);
-    let (icon, icon_color, label) =
-        if task.is_some_and(|t| t.cancelled) || matches!(status, Some(RunStatus::Interrupted)) {
-            (lucide::CIRCLE_SLASH, cs.muted, tr.delegated_task_stopped)
-        } else if matches!(status, Some(RunStatus::Failed)) {
-            (lucide::CIRCLE_ALERT, cs.danger, tr.delegated_task_failed)
-        } else {
-            (
-                lucide::CHECK_CIRCLE_2,
-                cs.accent,
-                tr.delegated_task_completed,
-            )
-        };
-    let mut header = row![
-        icon.sized(13).color(icon_color),
-        style::ui_text(label)
-            .size(style::scaled(12.0))
-            .color(cs.muted),
-    ]
-    .spacing(6)
-    .align_y(iced::Center);
-    if let Some(child) = child {
-        let target = child.id.clone();
-        header = header.push(
-            style::control(
-                ice_desktop_client::short(&child.title, 48),
-                ButtonStyle::Quiet,
-            )
-            .size(shadcn_iced::button::Size::Xs)
-            .on_press(Message::OpenThread(target)),
-        );
-    }
-    container(header).padding([4, 2]).width(Fill).into()
 }
 
 fn find_final_reply(entries: &[RunItemView<'_>]) -> Option<usize> {
