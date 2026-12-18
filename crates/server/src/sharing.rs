@@ -16,7 +16,8 @@ use crate::{ServerState, auth::BrowserAuth, launch, local::Session};
 
 const PORT_SCAN_SPAN: u16 = 100;
 const PRIMARY_NETWORK_IP_KEY: &str = "primary_network_ip";
-pub use ice::sharing::{NetworkEndpoint, PairingLink};
+const PUBLIC_ORIGIN_KEY: &str = "trusted_public_origin";
+pub use ice::sharing::{NetworkEndpoint, PairingLink, PublicOrigin};
 struct Listener {
     label: String,
     address: SocketAddr,
@@ -56,7 +57,7 @@ impl std::fmt::Debug for Sharing {
 
 impl Sharing {
     pub fn start(session: &Session, directory: &Path) -> io::Result<Self> {
-        let (lan, primary_network) = {
+        let (lan, primary_network, public_origin) = {
             let settings = rusqlite::Connection::open(directory.join("sharing.sqlite3"))
                 .map_err(io::Error::other)?;
             settings
@@ -78,15 +79,25 @@ impl Sharing {
                 .optional()
                 .map_err(io::Error::other)?
                 .and_then(|value| value.parse::<Ipv4Addr>().ok());
+            let public_origin = settings
+                .query_row(
+                    "SELECT value FROM preferences WHERE key=?1",
+                    [PUBLIC_ORIGIN_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(io::Error::other)?
+                .and_then(|value| PublicOrigin::parse(&value));
             // Always clear legacy persisted ephemeral ports so startups prefer DEFAULT_PORT again.
             settings
                 .execute("UPDATE listener SET port=0 WHERE id=1", [])
                 .map_err(io::Error::other)?;
-            (lan, primary_network)
+            (lan, primary_network, public_origin)
         };
         let socket = bind_local_listener()?;
         let address = socket.local_addr()?;
         let auth = BrowserAuth::open(directory, address.port(), None)?;
+        auth.public_origin.send_replace(public_origin);
         let mut state = launch::state_for(
             address,
             session.0.clone(),
@@ -167,6 +178,21 @@ impl Sharing {
     }
     pub fn local_address(&self) -> SocketAddr {
         self.local.address
+    }
+    pub fn public_origin(&self) -> Option<PublicOrigin> {
+        self.state.auth.public_origin.borrow().clone()
+    }
+    pub fn set_public_origin(&mut self, origin: Option<PublicOrigin>) -> io::Result<()> {
+        if self.public_origin() == origin {
+            return Ok(());
+        }
+        let auth = &self.state.auth;
+        auth.set_preference(
+            PUBLIC_ORIGIN_KEY,
+            origin.as_ref().map_or("", PublicOrigin::as_str),
+        )?;
+        auth.public_origin.send_replace(origin);
+        Ok(())
     }
     pub fn address(&self) -> SocketAddr {
         if self.network.is_empty() {
@@ -533,6 +559,118 @@ mod tests {
             .send()
             .await?;
         assert_eq!(rejected.status(), 403);
+        Ok(())
+    }
+
+    #[actix_web::test]
+    async fn public_origin_is_exact_persistent_and_revocable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir()?;
+        let session = Session::open(home.path())?;
+        let mut sharing = Sharing::start(&session, home.path())?;
+        let origin =
+            PublicOrigin::parse("https://ice.example.org:8443").ok_or("invalid test origin")?;
+        let http = Client::new(Options {
+            timeout: Some(Duration::from_secs(5)),
+            ..Options::default()
+        })?;
+        let health = format!("http://{}/health", sharing.local_address());
+        let public_request = || http.get(&health).header("Host", origin.authority());
+        assert_eq!(public_request().send().await?.status(), 403);
+        sharing.set_public_origin(Some(origin.clone()))?;
+        assert!(!sharing.network());
+        assert_eq!(public_request().send().await?.status(), 200);
+        for invalid in [
+            "http://ice.example.org:8443",
+            "https://ice.example.org",
+            "null",
+        ] {
+            assert_eq!(
+                public_request()
+                    .header("Origin", invalid)
+                    .send()
+                    .await?
+                    .status(),
+                403
+            );
+        }
+        assert_eq!(
+            http.get(&health)
+                .header("Host", "ice.example.org")
+                .header("X-Forwarded-Host", origin.authority())
+                .send()
+                .await?
+                .status(),
+            403
+        );
+        assert_eq!(
+            http.get(&health)
+                .header("Origin", origin.as_str())
+                .send()
+                .await?
+                .status(),
+            403
+        );
+        drop(sharing);
+        let mut sharing = Sharing::start(&session, home.path())?;
+        assert_eq!(sharing.public_origin().as_ref(), Some(&origin));
+        let local = sharing.local_address();
+        let link = sharing.create("Reader", &["orchestration:read".into()])?;
+        let public_link = link.public_url(&origin);
+        let token = public_link
+            .strip_prefix("https://ice.example.org:8443/pair#token=")
+            .ok_or("missing public link")?;
+        let exchange = http
+            .request(
+                Method::POST,
+                format!("http://{local}/api/auth/browser-session"),
+            )
+            .header("Host", origin.authority())
+            .header("Origin", origin.as_str())
+            .json(&serde_json::json!({"credential": token}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let cookie = exchange.headers()["set-cookie"].to_str()?;
+        assert!(cookie.contains("Secure") && cookie.contains("HttpOnly"));
+        let (session_cookie, _) = cookie.split_once(';').ok_or("missing cookie attributes")?;
+
+        // Exercise the real upgrade. Removing the address must also stop existing sockets.
+        let mut stream = BufReader::new(tokio::net::TcpStream::connect(local).await?);
+        let handshake = format!(
+            "GET /ws HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nCookie: {session_cookie}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            origin.authority(),
+            origin.as_str(),
+        );
+        stream.write_all(handshake.as_bytes()).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut lines = (&mut stream).lines();
+            assert!(
+                lines
+                    .next_line()
+                    .await?
+                    .is_some_and(|s| s.starts_with("HTTP/1.1 101 "))
+            );
+            while lines.next_line().await?.is_some_and(|s| !s.is_empty()) {}
+            sharing.set_public_origin(None)?;
+            assert_eq!(stream.read_u8().await?, 0x88);
+            Ok::<_, io::Error>(())
+        })
+        .await??;
+        let health = format!("http://{local}/health");
+        assert_eq!(
+            http.get(&health)
+                .header("Host", origin.authority())
+                .send()
+                .await?
+                .status(),
+            403
+        );
+        assert_eq!(http.get(&health).send().await?.status(), 200);
         Ok(())
     }
 

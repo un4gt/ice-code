@@ -7,7 +7,7 @@ use std::{
 };
 
 use actix_web::{
-    App, Error, HttpResponse, HttpServer,
+    App, Error, HttpMessage, HttpResponse, HttpServer,
     body::MessageBody,
     dev::{ServiceRequest, ServiceResponse},
     http::header,
@@ -94,14 +94,27 @@ pub struct LaunchOptions {
     pub cwd: Option<PathBuf>,
     pub open_browser: bool,
     pub log_websocket_events: bool,
+    pub log_level: Option<ice::logging::LogLevel>,
 }
 
 /// Run the local HTTP/WebSocket service on the calling thread until shutdown.
 pub fn run(options: LaunchOptions) -> io::Result<()> {
-    actix_web::rt::System::new().block_on(run_server(options))
+    let state_dir = RuntimePaths::resolve(options.base_dir.clone())?.userdata_dir();
+    fs::create_dir_all(&state_dir)?;
+    let _logs = ice::logging::init(
+        &state_dir,
+        ice::logging::Component::Server,
+        options.log_level,
+    );
+    let result = actix_web::rt::System::new().block_on(run_server(options, state_dir));
+    match &result {
+        Ok(()) => tracing::info!("server stopped"),
+        Err(error) => tracing::error!(kind = ?error.kind(), "server failed"),
+    }
+    result
 }
 
-async fn run_server(options: LaunchOptions) -> io::Result<()> {
+async fn run_server(options: LaunchOptions, state_dir: PathBuf) -> io::Result<()> {
     let binding = if options.lan && options.host.is_none() {
         RuntimeBinding::resolve_lan(options.mode, options.port)?
     } else {
@@ -123,15 +136,13 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
         None => env::current_dir()?,
     };
 
-    let state_dir = RuntimePaths::resolve(options.base_dir)?.userdata_dir();
     let listener = bind_listener(binding)?;
     let address = listener.local_addr()?;
 
     fs::create_dir_all(&cwd)?;
-    let logs_dir = state_dir.join("logs");
-    fs::create_dir_all(&logs_dir)?;
     let orchestration = Orchestration::open_with_config(&state_dir, ConfigFile::user()?)?;
     if let Some(error) = &orchestration.configuration_error {
+        tracing::warn!("server configuration could not be loaded");
         eprintln!("{error}");
     }
     let startup_credential = Uuid::new_v4();
@@ -175,6 +186,11 @@ async fn run_server(options: LaunchOptions) -> io::Result<()> {
         |url| url.origin().ascii_serialization(),
     );
     let pairing_url = format!("{browser_origin}/pair#token={startup_credential}");
+    tracing::info!(
+        port = address.port(),
+        loopback = address.ip().is_loopback(),
+        "server listening"
+    );
     println!("ice code listening on http://{address}");
     if address.ip().is_unspecified()
         && let Some(lan_ip) = crate::sharing::preferred_lan_ip()
@@ -440,28 +456,45 @@ pub(crate) async fn check_origin(
         .app_data::<web::Data<ServerState>>()
         .ok_or_else(|| actix_web::error::ErrorInternalServerError("Server state is unavailable"))?;
     let headers = request.headers();
+    if headers.get_all(header::HOST).count() != 1 || headers.get_all(header::ORIGIN).count() > 1 {
+        return Err(actix_web::error::ErrorForbidden("Invalid Host or Origin"));
+    }
     let host = headers
         .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    let allowed_host = host.filter(|host| is_allowed_host(host, state));
-    let same_origin = allowed_host.is_some_and(|host| {
-        headers.get(header::ORIGIN).is_none_or(|origin| {
-            let Ok(origin_str) = origin.to_str() else {
-                return false;
-            };
-            origin_str.eq_ignore_ascii_case(&format!("http://{host}"))
-                || origin_str.eq_ignore_ascii_case(&format!("https://{host}"))
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| actix_web::error::ErrorForbidden("Invalid Host"))?;
+    let origin = headers
+        .get(header::ORIGIN)
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| actix_web::error::ErrorForbidden("Invalid Origin"))?;
+    if is_allowed_host(host, state) {
+        let same_origin = origin.is_none_or(|origin| {
+            origin.eq_ignore_ascii_case(&format!("http://{host}"))
+                || origin.eq_ignore_ascii_case(&format!("https://{host}"))
                 || state.dev_url.as_ref().is_some_and(|url| {
-                    origin_str.eq_ignore_ascii_case(&url.origin().ascii_serialization())
+                    origin.eq_ignore_ascii_case(&url.origin().ascii_serialization())
                 })
-        })
-    });
-    if !same_origin {
-        return Err(actix_web::error::ErrorForbidden(
-            "Only the local ice code origin is allowed",
-        ));
+        });
+        if same_origin {
+            return next.call(request).await;
+        }
+    } else if state.address.ip().is_loopback() {
+        // Only a local proxy preserving the public Host can use this path.
+        // Subscribe before checking so removal also closes an in-flight upgrade.
+        let access = state.auth.public_origin.subscribe();
+        let trusted = access.borrow().as_ref().is_some_and(|public| {
+            host.eq_ignore_ascii_case(public.authority())
+                && origin.is_none_or(|value| value.eq_ignore_ascii_case(public.as_str()))
+        });
+        if trusted {
+            request.extensions_mut().insert(auth::PublicAccess(access));
+            return next.call(request).await;
+        }
     }
-    next.call(request).await
+    Err(actix_web::error::ErrorForbidden(
+        "Only the local ice code origin is allowed",
+    ))
 }
 
 fn environment_os() -> &'static str {

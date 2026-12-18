@@ -1,6 +1,7 @@
 //! Shared permissions and network sharing descriptors.
 use serde::Serialize;
 use std::net::SocketAddr;
+use url::{Position, Url};
 use uuid::Uuid;
 
 pub const SCOPES: &[(&str, &str)] = &[
@@ -72,6 +73,56 @@ pub struct NetworkEndpoint {
     pub address: SocketAddr,
 }
 
+/// An exact HTTPS origin for a reverse proxy on the Desktop machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicOrigin(Url);
+
+impl PublicOrigin {
+    pub fn parse(input: &str) -> Option<Self> {
+        let input = input.trim();
+        let (scheme, authority) = input.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        // Reject credentials and paths before URL parsing can normalize them away.
+        if input
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+            || authority.contains(['/', '\\', '@', '?', '#', '%'])
+            || authority.ends_with(':')
+        {
+            return None;
+        }
+        let url = Url::parse(input).ok()?;
+        let domain = url.domain()?;
+        if url.port() == Some(0)
+            || !domain.contains('.')
+            || domain.ends_with(".localhost")
+            || domain.len() > 253
+            || !domain.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+        Some(Self(url))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0[..Position::BeforePath]
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.0[Position::BeforeHost..Position::AfterPort]
+    }
+}
+
 pub struct PairingLink {
     pub id: String,
     token: Uuid,
@@ -84,5 +135,37 @@ impl PairingLink {
 
     pub fn url(&self, address: SocketAddr) -> String {
         format!("http://{address}/pair#token={}", self.token)
+    }
+
+    pub fn public_url(&self, origin: &PublicOrigin) -> String {
+        format!("{}/pair#token={}", origin.as_str(), self.token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_origin_requires_an_exact_https_domain() {
+        let origin = PublicOrigin::parse("https://Ice.Example.org:443/");
+        assert_eq!(
+            origin.as_ref().map(PublicOrigin::as_str),
+            Some("https://ice.example.org")
+        );
+        for value in [
+            "http://ice.example.org",
+            "https://*.example.org",
+            "https://localhost",
+            "https://127.0.0.1",
+            "https://ice.example.org:0",
+            "https://alice@ice.example.org",
+            "https://ice.example.org/secret/..",
+            "https://ice.example.org?redirect=elsewhere",
+            "https:ice.example.org?redirect=https://other.example.org",
+            "https://ice.example.org/pair#token=secret",
+        ] {
+            assert!(PublicOrigin::parse(value).is_none(), "{value}");
+        }
     }
 }

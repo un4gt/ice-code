@@ -1,7 +1,8 @@
 use std::{collections::HashMap, io, path::PathBuf, time::Duration};
 
 use actix_web::{
-    Error, HttpRequest, HttpResponse, error::ErrorInternalServerError, http::header, web,
+    Error, HttpMessage, HttpRequest, HttpResponse, error::ErrorInternalServerError, http::header,
+    web,
 };
 use actix_ws::{AggregatedMessage, Session};
 use futures_util::StreamExt;
@@ -332,6 +333,7 @@ pub(super) async fn upgrade(
         return Ok(auth::unauthorized("missing_credential"));
     };
     let (response, mut session, input) = actix_ws::handle(&request, body)?;
+    let mut public_access = request.extensions_mut().remove::<auth::PublicAccess>();
     let connection = state
         .auth
         .connected(&client.id)
@@ -366,6 +368,11 @@ pub(super) async fn upgrade(
             let message = tokio::select! {
                 biased;
                 _ = &mut expiry => break,
+                _ = async {
+                    if let Some(access) = &mut public_access {
+                        let _ = access.0.changed().await;
+                    }
+                }, if public_access.is_some() => break,
                 _ = access_changes.changed() => {
                     if !state.auth.active(&client.id) { break; }
                     for (id, subscription) in &subscriptions {
@@ -573,10 +580,7 @@ fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Valu
 async fn send(session: &mut Session, state: &ServerState, reply: Value) -> bool {
     let text = reply.to_string();
     if state.log_websocket_events {
-        eprintln!(
-            "ice code: outbound WebSocket text frame ({} bytes)",
-            text.len()
-        );
+        tracing::info!(target: "ice_code_server::rpc::ws", bytes = text.len(), "outbound WebSocket text frame");
     }
     session.text(text).await.is_ok()
 }
@@ -798,6 +802,8 @@ async fn reply(
                 }
                 return Some(chunk(id, values));
             }
+            let started = std::time::Instant::now();
+            tracing::debug!(operation = %tag, "RPC accepted");
             let result = match tag.as_str() {
                 "vcs.refreshStatus"
                 | "vcs.refreshBranch"
@@ -891,9 +897,16 @@ async fn reply(
                     format!("This operation is not available on ice-server: {tag}"),
                 )),
             };
+            let elapsed_ms = started.elapsed().as_millis();
             Some(match result {
-                Ok(value) => success(id, value),
-                Err(error) => defect(id, error),
+                Ok(value) => {
+                    tracing::debug!(operation = %tag, elapsed_ms, "RPC completed");
+                    success(id, value)
+                }
+                Err(error) => {
+                    tracing::warn!(operation = %tag, elapsed_ms, kind = ?error.kind(), "RPC failed");
+                    defect(id, error)
+                }
             })
         }
     }

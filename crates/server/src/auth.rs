@@ -8,7 +8,7 @@ use std::{
 };
 
 use actix_web::{
-    Error, HttpRequest, HttpResponse,
+    Error, HttpMessage, HttpRequest, HttpResponse,
     cookie::{Cookie, SameSite},
     error::ErrorInternalServerError,
     http::header,
@@ -22,6 +22,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::ServerState;
+use ice::sharing::PublicOrigin;
 
 pub(super) mod access;
 
@@ -57,10 +58,14 @@ fn session_body(client: &Client) -> Result<Value, Error> {
     }))
 }
 
+/// Held by requests admitted through the configured Desktop reverse proxy.
+pub(super) struct PublicAccess(pub watch::Receiver<Option<PublicOrigin>>);
+
 pub(super) struct BrowserAuth {
     cookie_name: String,
     db: Mutex<Connection>,
     remote_reachable: AtomicBool,
+    pub(super) public_origin: watch::Sender<Option<PublicOrigin>>,
     pub(crate) changes: watch::Sender<u64>,
 }
 
@@ -86,6 +91,7 @@ impl BrowserAuth {
             cookie_name: format!("ice_session_{port}"),
             db: Mutex::new(db),
             remote_reachable: AtomicBool::new(false),
+            public_origin: watch::Sender::new(None),
             changes: watch::Sender::new(0),
         });
         if let Some(token) = startup {
@@ -145,7 +151,9 @@ impl BrowserAuth {
         self.remote_reachable.store(remote, Ordering::Relaxed);
     }
     pub(crate) fn descriptor(&self) -> Value {
-        let policy = if self.remote_reachable.load(Ordering::Relaxed) {
+        let policy = if self.remote_reachable.load(Ordering::Relaxed)
+            || self.public_origin.borrow().is_some()
+        {
             "remote-reachable"
         } else {
             "loopback-browser"
@@ -356,6 +364,7 @@ pub(super) async fn exchange(
     };
     let cookie = Cookie::build(state.auth.cookie_name.clone(), bearer.to_string())
         .path("/")
+        .secure(request.extensions().contains::<PublicAccess>())
         .http_only(true)
         .same_site(SameSite::Strict)
         .max_age(Duration::hours(12))
@@ -380,6 +389,7 @@ pub(super) async fn logout(
         > 0;
     let clear_cookie = Cookie::build(state.auth.cookie_name.clone(), "")
         .path("/")
+        .secure(request.extensions().contains::<PublicAccess>())
         .http_only(true)
         .same_site(SameSite::Strict)
         .max_age(Duration::ZERO)

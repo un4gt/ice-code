@@ -34,6 +34,10 @@ struct Options {
     #[arg(long)]
     base_dir: Option<PathBuf>,
 
+    /// Override the RUST_LOG filter.
+    #[arg(long, value_enum)]
+    log_level: Option<ice::logging::LogLevel>,
+
     /// Directory containing the built React frontend.
     #[arg(long)]
     web_dir: Option<PathBuf>,
@@ -59,6 +63,7 @@ fn main() -> io::Result<()> {
         host: Some(options.host),
         port: Some(options.port),
         base_dir: options.base_dir,
+        log_level: options.log_level,
         web_dir: options.web_dir.or_else(standalone_web_dir),
         dev_url: options.dev_url,
         cwd: options.cwd,
