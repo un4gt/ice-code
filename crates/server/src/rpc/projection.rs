@@ -206,10 +206,17 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
 
 pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
     let mut shell = thread_header(thread, catalogs);
-    let run = thread.local_runs().last();
+    let run = thread
+        .local_runs()
+        .iter()
+        .rev()
+        .find(|run| run.chat_message_id().is_some());
     let active = run.filter(|run| run.status.is_active());
     let status = run.map_or_else(|| json!("idle"), |run| json!(run.status));
     let latest = run.map(|run| {
+        if run.is_system_delivery() && let Some(message) = run.chat_messages().next_back() {
+            return json!({"id": message.id, "role": message.role, "text": message.text, "updatedAt": message.created_at});
+        }
         if let Some(reply) = run.replies.last() {
             json!({"id": reply.id, "role": "assistant", "text": reply.text, "updatedAt": reply.updated_at})
         } else {
@@ -232,6 +239,9 @@ pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Valu
         .runs
         .iter()
         .map(|run| {
+            if run.is_system_delivery() {
+                return run.chat_timeline().len();
+            }
             run.replies.len()
                 + run.activities.len()
                 + run.steering.len()
@@ -383,32 +393,41 @@ pub(super) fn thread_projection(
     let mut messages = Vec::new();
     let mut subagents = Vec::new();
     let mut seen_subagents = std::collections::HashSet::new();
-    let history = thread.runs.iter().map(|run| (run, None));
+    let history = thread
+        .runs
+        .iter()
+        .filter_map(|run| Some((run, run.chat_message_id()?, None)));
     let queue = thread
         .queued
         .iter()
         .enumerate()
-        .map(|(i, q)| (&q.run, Some(i + 1)));
-    for (index, (run, queue_position)) in history.chain(queue).enumerate() {
+        .map(|(i, q)| (&q.run, q.run.message_id.as_str(), Some(i + 1)));
+    for (index, (run, message_id, queue_position)) in history.chain(queue).enumerate() {
         runs.push(json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
             "providerInstanceId": run.model.instance_id,
             "modelSelection": ice::provider::catalog_model_config(catalogs,&run.model,&run.options),
             "runtimeMode":run.options.permissions, "interactionMode":run.options.interaction_mode, "error":run.error,
-            "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id, "userMessageId": run.message_id,
+            "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id, "userMessageId": message_id,
             "rootNodeId": null, "activeAttemptId": null, "status": if queue_position.is_some() {json!("queued")} else {json!(run.status)},
             "queuePosition":queue_position, "queueHeld":thread.metadata.queue_held,
             "icePendingQuestions":run.questions, "icePendingApprovals":run.approvals,
             "requestedAt": run.requested_at, "startedAt": run.started_at,
             "completedAt": run.completed_at, "checkpointId": null, "contextHandoffId": null,
         }));
-        for entry in run.timeline() {
+        let timeline = if queue_position.is_some() {
+            run.timeline()
+        } else {
+            run.chat_timeline()
+        };
+        for entry in timeline {
             let (message, intent, attachments) = match entry {
                 TimelineEntry::Prompt => (MessageView { id: run.message_id.clone(), text: &run.prompt,
                     created_at:&run.requested_at, updated_at:&run.requested_at, role:"user", streaming:false },
                     if queue_position.is_some() { "queued_turn" } else { "turn_start" }, run.attachments.as_slice()),
                 TimelineEntry::Steer(m) => (MessageView {id:m.id.clone(), text:&m.text, created_at:&m.created_at,
-                    updated_at:&m.created_at, role:"user", streaming:false}, "steer", m.attachments.as_slice()),
+                    updated_at:&m.created_at, role:"user", streaming:false},
+                    if m.id == message_id { "turn_start" } else { "steer" }, m.attachments.as_slice()),
                 TimelineEntry::Reply(m) => (MessageView {id:m.id.to_string(), text:&m.text, created_at:&m.created_at,
                     updated_at:&m.updated_at, role:"assistant", streaming:run.status.is_active() && run.items.last().is_some_and(|i| matches!(i,ice::orchestration::RunItem::Reply(id) if *id == m.id))}, "", &[][..]),
                 TimelineEntry::Activity(activity) => {
@@ -1126,6 +1145,45 @@ mod tests {
         assert_eq!(
             message["delegatedCompletion"]["taskIds"][0],
             task_id.to_string()
+        );
+        // Old clients ran each completion as a new turn. Keep the raw DB record
+        // while excluding the automatic prompt and its review from chat.
+        let parent = ws.thread_mut("parent")?;
+        parent.runs[0].finish(RunStatus::Completed, None);
+        let mut wake = parent.queued.remove(0).run;
+        wake.start();
+        wake.update_reply("auto".into(), "Automatic review", true);
+        wake.finish(RunStatus::Completed, None);
+        parent.runs.push(wake);
+        let view = thread_projection(parent, None, &Default::default());
+        assert_eq!(view["runs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(view["messages"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            thread_shell(parent, &Default::default())["latestRunId"],
+            parent_run_id.to_string()
+        );
+        let legacy = &mut parent.runs[1];
+        legacy.record_steering(SteeredMessage {
+            id: "actual-input".into(),
+            text: "User follow-up".into(),
+            created_at: legacy.requested_at.clone(),
+            attachments: vec![],
+        });
+        legacy.update_reply("answer".into(), "Answer to follow-up", true);
+        let view = thread_projection(parent, None, &Default::default());
+        assert_eq!(view["runs"][1]["userMessageId"], "actual-input");
+        assert_eq!(view["messages"].as_array().map(Vec::len), Some(3));
+        assert_eq!(view["messages"][1]["text"], "User follow-up");
+        assert_eq!(view["messages"][2]["text"], "Answer to follow-up");
+        assert_eq!(parent.runs[1].replies.len(), 2);
+        assert!(
+            ice::orchestration::message_matches(parent, "automatic review")
+                .next()
+                .is_none()
+        );
+        assert_eq!(
+            ice::orchestration::message_matches(parent, "follow-up").count(),
+            2
         );
         Ok(())
     }

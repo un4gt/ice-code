@@ -137,6 +137,7 @@ struct ActiveRun {
 }
 
 enum RunControl {
+    DeliverCompletion,
     Background(
         crate::provider::BackgroundCommand,
         crate::provider::BackgroundReply,
@@ -218,6 +219,8 @@ impl Orchestration {
         directory: &Path,
         config: ice::config::ConfigFile,
     ) -> io::Result<Arc<Self>> {
+        let started = Instant::now();
+        tracing::debug!("opening workspace");
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -261,6 +264,13 @@ impl Orchestration {
             }
         }
         let sequence = workspace.sequence;
+        tracing::info!(
+            projects = workspace.projects.len(),
+            threads = workspace.threads.len(),
+            providers = instances.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "workspace loaded"
+        );
         let result = Arc::new(Self {
             userdata: directory.to_owned(),
             config,
@@ -389,10 +399,9 @@ impl Orchestration {
             .collect::<Vec<_>>();
         for id in queued {
             if let Err(error) = self.advance_queue(&mut store, &id) {
-                eprintln!("Could not resume the queued message: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not resume the queued message");
             }
         }
-        let _ = self.deliver_completed_tasks(&mut store);
     }
 
     pub(super) async fn refresh_catalog(&self) {
@@ -407,13 +416,14 @@ impl Orchestration {
     }
 
     async fn refresh_instances(&self, only: Option<&str>) {
+        let started = Instant::now();
         // Claim revisions together with the settings snapshot. A slower probe cannot
         // overwrite a newer edit, even when a manual refresh and a toggle overlap.
         let mut revisions = self.probe_revisions.lock().await;
         let instances = match registry::instances(&self.config) {
             Ok(instances) => instances,
             Err(error) => {
-                eprintln!("Could not read provider configuration: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not read provider configuration");
                 return;
             }
         };
@@ -428,7 +438,7 @@ impl Orchestration {
         }) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                eprintln!("Could not read project provider settings: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not read project provider settings");
                 return;
             }
         };
@@ -519,10 +529,19 @@ impl Orchestration {
         }
         drop(revisions);
         let (primary, background) = partition_probe_jobs(jobs, &priority, |job| &job.id);
+        tracing::debug!(
+            primary = primary.len(),
+            background = background.len(),
+            "probing providers"
+        );
         self.run_probe_batch(primary, PRIMARY_PROBE_CONCURRENCY)
             .await;
         self.run_probe_batch(background, BACKGROUND_PROBE_CONCURRENCY)
             .await;
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "provider probes finished"
+        );
     }
 
     async fn run_probe_batch(&self, jobs: Vec<ProbeJob>, concurrency: usize) {
@@ -776,7 +795,7 @@ impl Orchestration {
             (true, sequence)
         };
         if deleted && let Err(error) = self.terminals.close(thread_id, None, true) {
-            eprintln!("ice code: could not close terminal for {thread_id}: {error}");
+            tracing::warn!(kind = ?error.kind(), "could not close terminal");
         }
         Ok((deleted, sequence))
     }
@@ -836,10 +855,7 @@ impl Orchestration {
         if !catalog.driver.permissions().contains(&permission) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                match catalog.driver {
-                    ProviderDriver::Pi => "Select Full access to run Pi",
-                    _ => "This provider does not support the selected permissions",
-                },
+                "This provider does not support the selected permissions",
             ));
         }
         let model = catalog
@@ -1125,17 +1141,30 @@ impl Orchestration {
             })
     }
 
+    #[tracing::instrument(name = "provider_run", skip_all, fields(run_id = %job.id))]
     async fn execute(
         self: &Arc<Self>,
-        job: Job,
+        mut job: Job,
         mut stop: watch::Receiver<bool>,
         mut commands: mpsc::UnboundedReceiver<RunControl>,
     ) {
-        let enabled = self
+        let started = Instant::now();
+        let (driver, enabled) = self
             .catalog
             .borrow()
             .get(&job.instance_id)
-            .is_some_and(|catalog| catalog.enabled_for(Some(&job.project_id)));
+            .map(|catalog| {
+                (
+                    Some(catalog.driver),
+                    catalog.enabled_for(Some(&job.project_id)),
+                )
+            })
+            .unwrap_or_default();
+        // Pass the same default to Pi and its MCP caller (including delegated tasks).
+        if driver == Some(ProviderDriver::Pi) && job.options.permissions.is_none() {
+            job.options.permissions = Some(ProviderDriver::Pi.default_permission());
+        }
+        tracing::info!(?driver, enabled, "provider run started");
         let outcome = if !enabled {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1158,8 +1187,22 @@ impl Orchestration {
                 RunStatus::Failed,
                 message.or_else(|| Some("The provider turn failed".into())),
             ),
-            Err(error) => (RunStatus::Failed, Some(error.to_string())),
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "provider execution error");
+                (RunStatus::Failed, Some(error.to_string()))
+            }
         };
+        let elapsed_ms = started.elapsed().as_millis();
+        if status == RunStatus::Failed {
+            tracing::warn!(
+                invalid_history,
+                usage_limit_reached,
+                elapsed_ms,
+                "provider run failed"
+            );
+        } else {
+            tracing::info!(?status, elapsed_ms, "provider run finished");
+        }
         if let Ok(mut store) = self.lock() {
             let mut draft = store.workspace.clone();
             if let Ok(thread) = draft.thread_mut(&job.thread_id)
@@ -1217,6 +1260,7 @@ impl Orchestration {
                 }
                 draft.sequence = store.workspace.sequence + 1;
                 if let Err(error) = store.database.save(&draft) {
+                    tracing::error!(kind = ?error.kind(), "could not save provider run");
                     draft
                         .thread_mut(&job.thread_id)
                         .expect("thread exists")
@@ -1231,11 +1275,9 @@ impl Orchestration {
                 self.publish(&mut store, draft);
             }
             store.active.remove(&job.id);
-            if let Err(error) = self.deliver_completed_tasks(&mut store) {
-                eprintln!("Could not deliver the delegated result: {error}");
-            }
+            self.deliver_completed_tasks(&store);
             if let Err(error) = self.advance_queue(&mut store, &job.thread_id) {
-                eprintln!("Could not deliver the queued message: {error}");
+                tracing::warn!(kind = ?error.kind(), "could not deliver the queued message");
             }
         }
     }
@@ -1348,6 +1390,11 @@ impl Orchestration {
                     }
                     Some(command) = commands.recv() => {
                         match command {
+                            RunControl::DeliverCompletion => {
+                                if let Err(error) = self.steer_completion(provider, &turn, job).await {
+                                    tracing::warn!(kind = ?error.kind(), "could not steer delegated results into the active turn");
+                                }
+                            }
                             RunControl::Background(command,response)=>provider.background(&turn,command,response),
                             RunControl::Approval { id, approved } => {
                                 if let Some(native_id) = pending_approvals.iter()

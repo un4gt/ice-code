@@ -680,7 +680,7 @@
   },
   "task_status": {
     "name": "task_status",
-    "description": "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. A finished turn with live child work is not done. `summary`: final result. Reading it marks it delivered.",
+    "description": "Read a delegated task you started. If you need the result in this turn, wait for the child thread before finishing. Completion cannot reopen the parent turn. `workState` can be working, waiting_for_children or result_available. Reading the final `summary` acknowledges it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1387,7 +1387,7 @@
   },
   "t3_thread_wait": {
     "name": "t3_thread_wait",
-    "description": "Wait for a thread's run. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
+    "description": "Wait for a thread's run. Omit `runId` for the latest run. Returns immediately when idle. On timeout, follow `next` or wait again if you need the result.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -389,6 +389,13 @@ fn search(context: &Context<'_>, input: Search) -> Result<Value> {
                     ("title", None, None)
                 } else {
                     let (kind, text, time) = thread.runs.iter().rev().find_map(|run| {
+                        if run.is_system_delivery() {
+                            return run
+                                .chat_messages()
+                                .rev()
+                                .find(|message| message.text.to_lowercase().contains(&query))
+                                .map(|message| (message.role, message.text, message.created_at));
+                        }
                         if run.prompt.to_lowercase().contains(&query) {
                             Some(("user", run.prompt.as_str(), run.requested_at.as_str()))
                         } else {

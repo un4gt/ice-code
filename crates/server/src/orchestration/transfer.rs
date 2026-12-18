@@ -246,6 +246,23 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 fn portable_run_entry(run: &Run) -> Value {
     let mut entry = Map::new();
+    if run.is_system_delivery() {
+        let inputs = run
+            .steering
+            .iter()
+            .map(|m| truncate_chars(&m.text, 1_500))
+            .collect::<Vec<_>>();
+        let replies = run
+            .chat_timeline()
+            .into_iter()
+            .filter_map(|item| match item {
+                ice::orchestration::TimelineEntry::Reply(reply) => Some(reply.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return json!({"followUps":inputs, "reply":truncate_chars(&replies,6_000)});
+    }
     entry.insert("prompt".into(), json!(truncate_chars(&run.prompt, 3_000)));
     if !run.steering.is_empty() {
         let follow_ups: Vec<_> = run
@@ -308,6 +325,7 @@ pub(crate) fn portable_context(thread: &Thread, runs: &[Run]) -> String {
     let bounded = runs_since_context_boundary(runs);
     let entries: Vec<(Value, usize)> = bounded
         .iter()
+        .filter(|run| run.chat_message_id().is_some())
         .map(|run| {
             let value = portable_run_entry(run);
             let cost = serde_json::to_string(&value).map_or(0, |s| s.len()) + 2;

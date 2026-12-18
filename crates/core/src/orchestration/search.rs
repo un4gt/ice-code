@@ -1,4 +1,4 @@
-use super::{RunItem, Thread};
+use super::Thread;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -17,31 +17,14 @@ pub fn message_matches<'a>(
         .iter()
         .filter(move |_| !folded_query.is_empty())
         .flat_map(move |run| {
-            let mut messages = vec![(run.message_id.clone(), "You", run.prompt.as_str())];
-            if run.items.is_empty() {
-                messages.extend(
-                    run.replies
-                        .iter()
-                        .map(|r| (r.id.to_string(), "Assistant", r.text.as_str())),
-                );
-            } else {
-                messages.extend(run.items.iter().filter_map(|item| {
-                    match item {
-                        RunItem::Reply(id) => run
-                            .replies
-                            .iter()
-                            .find(|r| r.id == *id)
-                            .map(|r| (id.to_string(), "Assistant", r.text.as_str())),
-                        RunItem::Steer(id) => run
-                            .steering
-                            .iter()
-                            .find(|s| s.id == *id)
-                            .map(|s| (id.clone(), "You", s.text.as_str())),
-                        RunItem::Activity(_) | RunItem::Subagent(_) => None,
-                    }
-                }));
-            }
-            messages.into_iter().flat_map(move |(message, role, body)| {
+            run.chat_messages().flat_map(move |item| {
+                let message = item.id;
+                let role = if item.role == "assistant" {
+                    "Assistant"
+                } else {
+                    "You"
+                };
+                let body = item.text;
                 let mut hits = Vec::new();
                 let folded = body.to_lowercase();
                 let mut source = body.char_indices().peekable();

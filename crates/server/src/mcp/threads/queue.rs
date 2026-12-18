@@ -39,12 +39,18 @@ pub(super) async fn call(context: &Context<'_>, input: Input) -> Result<Value> {
             let entries = thread
                 .queued
                 .iter()
+                .filter(|item| !item.run.is_system_delivery())
                 .skip(cursor)
                 .take(limit)
                 .map(|queued| entry(&queued.run, 1000))
                 .collect::<Vec<_>>();
             let end = cursor.saturating_add(entries.len());
-            Ok(json!({"items":entries,"nextCursor":(end < thread.queued.len()).then_some(end)}))
+            let count = thread
+                .queued
+                .iter()
+                .filter(|item| !item.run.is_system_delivery())
+                .count();
+            Ok(json!({"items":entries,"nextCursor":(end < count).then_some(end)}))
         })??;
         return Ok(value);
     }
@@ -56,7 +62,7 @@ pub(super) async fn call(context: &Context<'_>, input: Input) -> Result<Value> {
             tools::thread(workspace, id)?
                 .queued
                 .iter()
-                .find(|item| item.run.id == queued_id)
+                .find(|item| item.run.id == queued_id && !item.run.is_system_delivery())
                 .map(|queued| entry(&queued.run, 16000))
                 .ok_or_else(not_found)
         })??;
@@ -84,7 +90,7 @@ pub(super) async fn call(context: &Context<'_>, input: Input) -> Result<Value> {
         let index = thread
             .queued
             .iter()
-            .position(|item| item.run.id == queued_id)
+            .position(|item| item.run.id == queued_id && !item.run.is_system_delivery())
             .ok_or_else(not_found)?;
         match input.action {
             Action::Edit => {

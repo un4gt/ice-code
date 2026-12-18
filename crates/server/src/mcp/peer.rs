@@ -1783,6 +1783,14 @@ pub(crate) async fn resolve_thread_handoff(
 
                 let mut messages = Vec::new();
                 for run in thread.local_runs() {
+                    if run.is_system_delivery() {
+                        for message in run.chat_messages().filter(|msg| !msg.text.is_empty()) {
+                            messages.push(json!({
+                                "role": message.role, "text": message.text, "createdAt": message.created_at,
+                            }));
+                        }
+                        continue;
+                    }
                     if !run.prompt.is_empty() {
                         messages.push(json!({
                             "role": "user",

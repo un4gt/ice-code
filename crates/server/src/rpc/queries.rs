@@ -8,7 +8,7 @@ use std::{
     io,
 };
 
-use ice::orchestration::{RunItem, Thread, Workspace};
+use ice::orchestration::{Thread, Workspace};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -469,44 +469,11 @@ fn best_thread_message_match(thread: &Thread, folded_query: &str) -> Option<Thre
     let mut total_hits = 0usize;
 
     for run in &thread.runs {
-        let mut entries: Vec<(String, &'static str, &str, &str)> = vec![(
-            run.message_id.clone(),
-            "user",
-            run.prompt.as_str(),
-            run.requested_at.as_str(),
-        )];
-        if run.items.is_empty() {
-            entries.extend(run.replies.iter().map(|reply| {
-                (
-                    reply.id.to_string(),
-                    "assistant",
-                    reply.text.as_str(),
-                    reply.created_at.as_str(),
-                )
-            }));
-        } else {
-            entries.extend(run.items.iter().filter_map(|item| match item {
-                RunItem::Reply(id) => run.replies.iter().find(|r| r.id == *id).map(|reply| {
-                    (
-                        reply.id.to_string(),
-                        "assistant",
-                        reply.text.as_str(),
-                        reply.created_at.as_str(),
-                    )
-                }),
-                RunItem::Steer(id) => run.steering.iter().find(|s| s.id == *id).map(|steer| {
-                    (
-                        steer.id.clone(),
-                        "user",
-                        steer.text.as_str(),
-                        steer.created_at.as_str(),
-                    )
-                }),
-                RunItem::Activity(_) | RunItem::Subagent(_) => None,
-            }));
-        }
-
-        for (message_id, source, body, created_at) in entries {
+        for message in run.chat_messages() {
+            let source = message.role;
+            let message_id = message.id;
+            let body = message.text;
+            let created_at = message.created_at;
             let folded = body.to_lowercase();
             let Some(pos) = folded.find(folded_query) else {
                 continue;

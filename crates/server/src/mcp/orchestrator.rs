@@ -15,8 +15,7 @@ use crate::orchestration::{
     delegated_status, pending_delegated, task_result_run, task_result_summary,
 };
 
-pub(super) const COMPLETION_NEXT: &str =
-    "Completion wakes this thread. Continue other work and end your turn when none is left.";
+pub(super) const COMPLETION_NEXT: &str = "The child runs independently. If you need the result, wait for the child thread and read task_status before you finish. Completion cannot reopen a finished turn.";
 
 #[derive(Deserialize)]
 struct Capabilities {
@@ -499,12 +498,6 @@ fn result(
                 .filter(|task| task.parent_thread == owner)
             {
                 task.acknowledged = true;
-            }
-            if !context.caller.is_peer() {
-                let parent = workspace.thread_mut(&context.caller.thread_id)?;
-                parent.queued.retain(|queued| {
-                    queued.run.message_id != format!("ice-task-completion:{task_id}")
-                });
             }
             Ok(())
         })?;

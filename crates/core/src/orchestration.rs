@@ -299,10 +299,20 @@ impl Run {
     pub fn delegated_task_completion_id(&self) -> Option<&str> {
         self.message_id
             .strip_prefix(Self::DELEGATED_TASK_COMPLETION_PREFIX)
+            .filter(|id| Uuid::parse_str(id).is_ok())
     }
 
     pub fn is_system_delivery(&self) -> bool {
         self.delegated_task_completion_id().is_some()
+    }
+
+    /// A user could still send a real follow-up during an old automatic turn.
+    pub fn chat_message_id(&self) -> Option<&str> {
+        if self.is_system_delivery() {
+            self.steering.first().map(|message| message.id.as_str())
+        } else {
+            Some(&self.message_id)
+        }
     }
 }
 
@@ -546,6 +556,16 @@ impl Workspace {
     /// Recover a persisted conversation when no provider process survives a server restart.
     pub fn recover_runs(&mut self) {
         for thread in self.threads.values_mut() {
+            // A queued legacy completion must never start a new parent turn on restart.
+            if thread
+                .queued
+                .iter()
+                .any(|queued| queued.run.is_system_delivery())
+            {
+                Arc::make_mut(thread)
+                    .queued
+                    .retain(|queued| !queued.run.is_system_delivery());
+            }
             let needs_recovery = thread.metadata.title_regeneration.is_some()
                 || thread.runs.last().is_some_and(|run| run.status.is_active())
                 || thread.subagents.iter().any(|agent| {
@@ -670,7 +690,62 @@ pub enum TimelineEntry<'a> {
     Subagent(Uuid),
 }
 
+pub struct ChatMessage<'a> {
+    pub id: String,
+    pub role: &'static str,
+    pub text: &'a str,
+    pub created_at: &'a str,
+}
+
 impl Run {
+    /// Text and navigation targets must agree with the rendered timeline.
+    pub fn chat_messages(&self) -> impl DoubleEndedIterator<Item = ChatMessage<'_>> {
+        self.chat_timeline()
+            .into_iter()
+            .filter_map(|item| match item {
+                TimelineEntry::Prompt => Some(ChatMessage {
+                    id: self.message_id.clone(),
+                    role: "user",
+                    text: &self.prompt,
+                    created_at: &self.requested_at,
+                }),
+                TimelineEntry::Steer(message) => Some(ChatMessage {
+                    id: message.id.clone(),
+                    role: "user",
+                    text: &message.text,
+                    created_at: &message.created_at,
+                }),
+                TimelineEntry::Reply(reply) => Some(ChatMessage {
+                    id: reply.id.to_string(),
+                    role: "assistant",
+                    text: &reply.text,
+                    created_at: &reply.created_at,
+                }),
+                TimelineEntry::Activity(_) | TimelineEntry::Subagent(_) => None,
+            })
+    }
+
+    /// Keep legacy wake records in storage, but expose only the conversation
+    /// starting with the first actual user input and its subsequent work.
+    pub fn chat_timeline(&self) -> Vec<TimelineEntry<'_>> {
+        if !self.is_system_delivery() {
+            return self.timeline();
+        }
+        if self.steering.is_empty() {
+            return Vec::new();
+        }
+        let mut items = self.timeline();
+        if let Some(first) = items
+            .iter()
+            .position(|entry| matches!(entry, TimelineEntry::Steer(_)))
+        {
+            items.drain(..first);
+            items
+        } else {
+            self.steering.iter().map(TimelineEntry::Steer).collect()
+        }
+    }
+
     pub fn timeline(&self) -> Vec<TimelineEntry<'_>> {
         let mut items = vec![TimelineEntry::Prompt];
         if self.items.is_empty() {

@@ -55,7 +55,7 @@ fn items(thread: &Thread) -> impl Iterator<Item = Item<'_>> {
         .iter()
         .enumerate()
         .flat_map(move |(index, run)| {
-            run.timeline()
+            run.chat_timeline()
                 .into_iter()
                 .map(move |entry| (run, entry, index < thread.metadata.inherited_runs))
         })
@@ -73,6 +73,9 @@ pub(super) fn count(thread: &Thread) -> usize {
         .runs
         .iter()
         .map(|run| {
+            if run.is_system_delivery() {
+                return run.chat_timeline().len();
+            }
             1 + if run.items.is_empty() {
                 run.replies.len() + run.activities.len()
             } else {
@@ -95,14 +98,14 @@ pub(super) fn read(context: &Context<'_>, input: Read) -> Result<Value> {
     Ok(context.service.read(|workspace| -> io::Result<_> {
         let thread = tools::thread(workspace, &input.thread_id)?;
         let mut detail = summary(context, thread, OffsetDateTime::now_utc());
-        detail["runCount"] = json!(thread.local_runs().len());
+        detail["runCount"] = json!(thread.local_runs().iter().filter(|run| run.chat_message_id().is_some()).count());
         detail["activeRunId"] = json!(thread.runs.last().filter(|run| run.status.is_active()).map(|run| run.id));
         detail["archived"] = json!(thread.metadata.archived_at.is_some());
         detail["branch"] = json!(thread.branch);
         detail["worktreePath"] = json!(thread.metadata.worktree_path);
         detail["titleRegeneration"] = json!(thread.metadata.title_regeneration);
         detail["pendingRequestCount"] = json!(thread.runs.last().map_or(0, |run| run.approvals.len()+run.questions.len()));
-        let recent_runs = thread.local_runs().iter().enumerate().rev().take(run_limit).map(|(index, run)| {
+        let recent_runs = thread.local_runs().iter().enumerate().rev().filter(|(_, run)| run.chat_message_id().is_some()).take(run_limit).map(|(index, run)| {
             json!({"runId":run.id,"ordinal":index+1,"status":run_status(run),
                 "providerInstanceId":run.model.instance_id,"model":run.model.model,
                 "requestedAt":run.requested_at,"startedAt":run.started_at,"completedAt":run.completed_at})
