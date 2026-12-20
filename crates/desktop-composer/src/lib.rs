@@ -558,7 +558,7 @@ impl Composer {
         Some(Message::ModelPicker(message))
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, feature = "test-support"))]
     pub fn text(&self) -> String {
         self.current().text.text()
     }
