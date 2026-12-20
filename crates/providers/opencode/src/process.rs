@@ -3,7 +3,7 @@ use std::{
     io,
     path::Path,
     process::{ExitStatus, Stdio},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -28,7 +28,7 @@ type Exit = Result<ExitStatus, Arc<io::Error>>;
 type StartupLine = oneshot::Receiver<io::Result<String>>;
 
 pub(super) struct Process {
-    pub(super) pid: u32,
+    tree: Weak<ProcessTree>,
     stop: watch::Sender<()>,
     exit: watch::Receiver<Option<Exit>>,
 }
@@ -46,10 +46,9 @@ impl Process {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
-        let pid = child
-            .id()
-            .ok_or_else(|| io::Error::other("OpenCode process has no PID"))?;
-        let tree = ProcessTree::attach(&child);
+        let tree = ProcessTree::attach(&child).map(Arc::new);
+        // The supervisor must still be able to reap the tree while Process is alive.
+        let owner = tree.as_ref().map(Arc::downgrade).unwrap_or_default();
         let (stop, stopped) = watch::channel(());
         let (report_exit, exit) = watch::channel(None);
         let (report_line, line) = oneshot::channel();
@@ -59,7 +58,21 @@ impl Process {
             drop(instance_lock);
             report_exit.send_replace(Some(result.map_err(Arc::new)));
         });
-        Ok((Self { pid, stop, exit }, line))
+        Ok((
+            Self {
+                tree: owner,
+                stop,
+                exit,
+            },
+            line,
+        ))
+    }
+
+    pub(super) fn owns_pid(&self, pid: u32) -> io::Result<bool> {
+        match self.tree.upgrade() {
+            Some(tree) => tree.contains(pid),
+            None => Ok(false),
+        }
     }
 
     pub(super) fn exited(&self) -> bool {
@@ -124,7 +137,7 @@ pub(super) fn launch_command(
 
 async fn supervise(
     mut child: Child,
-    tree: io::Result<ProcessTree>,
+    tree: io::Result<Arc<ProcessTree>>,
     mut stop: watch::Receiver<()>,
     ready: oneshot::Sender<io::Result<String>>,
 ) -> io::Result<ExitStatus> {
@@ -219,6 +232,14 @@ impl ProcessTree {
             .and_then(rustix::process::Pid::from_raw)
             .map(Self)
             .ok_or_else(|| io::Error::other("OpenCode process group has no PID"))
+    }
+
+    fn contains(&self, pid: u32) -> io::Result<bool> {
+        let pid = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid OpenCode PID"))?;
+        Ok(rustix::process::getpgid(Some(pid))? == self.0)
     }
 }
 

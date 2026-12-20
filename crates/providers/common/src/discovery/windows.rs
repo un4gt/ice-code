@@ -164,6 +164,7 @@ pub(super) fn append_install_paths(paths: &mut Vec<PathBuf>) {
         ("LOCALAPPDATA", "pnpm"),
         ("LOCALAPPDATA", r"Microsoft\WinGet\Links"),
         ("USERPROFILE", r".local\bin"),
+        ("USERPROFILE", r".opencode\bin"),
         ("USERPROFILE", r".bun\bin"),
         ("USERPROFILE", r"scoop\shims"),
         ("ProgramFiles", "nodejs"),

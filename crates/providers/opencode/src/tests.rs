@@ -180,7 +180,10 @@ fn fixture_child() -> io::Result<()> {
         if std::env::var_os("ICE_TEST_OPENCODE_TREE_LEAF").is_some() {
             let file = File::create_new(&path)?;
             file.lock()?;
-            std::fs::write(PathBuf::from(path).with_extension("ready"), [])?;
+            let path = PathBuf::from(path);
+            let temp = path.with_extension("tmp");
+            std::fs::write(&temp, std::process::id().to_string())?;
+            std::fs::rename(temp, path.with_extension("ready"))?;
             loop {
                 std::thread::park();
             }
@@ -220,10 +223,16 @@ async fn forced_shutdown_reaps_the_process_tree() -> io::Result<()> {
         }
     })
     .await?;
+    let descendant = std::fs::read_to_string(&ready)?
+        .parse::<u32>()
+        .map_err(io::Error::other)?;
+    assert!(process.owns_pid(descendant)?);
+    assert!(!process.owns_pid(std::process::id())?);
     let file = File::options().read(true).write(true).open(&path)?;
     assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
     timeout(TEST_TIMEOUT, process.shutdown()).await??;
     assert!(!process.wait().await?.success());
+    assert!(!process.owns_pid(descendant)?);
     timeout(TEST_TIMEOUT, async {
         loop {
             match file.try_lock() {

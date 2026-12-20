@@ -67,59 +67,21 @@ impl Default for Config {
 
 impl Config {
     pub async fn executable(&self) -> io::Result<discovery::Executable> {
+        const EXTENSIONS: &[&str] = &["com", "exe", "bat", "cmd"];
+        let executable = discovery::resolve(&self.command, None, EXTENSIONS).await?;
+        // Explicit paths bypass PATHEXT in the shared resolver.
         #[cfg(windows)]
-        if self
-            .command
-            .extension()
-            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "OpenCode requires the native Windows executable (.exe)",
+        if !executable.program.extension().is_some_and(|extension| {
+            EXTENSIONS
+                .iter()
+                .any(|ext| extension.eq_ignore_ascii_case(ext))
+        }) {
+            return Err(invalid(
+                "Select an OpenCode .exe, .com, .bat or .cmd command",
             ));
-        }
-        let executable = discovery::resolve(&self.command, None, &["exe"]).await?;
-        #[cfg(windows)]
-        if let Some(native) = bun_native_binary(&executable.program).await {
-            let mut executable = executable;
-            executable.program = native;
-            return Ok(executable);
         }
         Ok(executable)
     }
-}
-
-// Bun's global shim creates a second process. Launch the package binary itself
-// so the PID returned by /info must still match the child we own.
-#[cfg(windows)]
-async fn bun_native_binary(launcher: &Path) -> Option<PathBuf> {
-    use tokio::io::AsyncReadExt;
-
-    const TARGET: &str = r"install\global\node_modules\@opencode\cli\bin\opencode.exe";
-    let bin = launcher.parent()?;
-    if !bin.file_name()?.eq_ignore_ascii_case("bin") {
-        return None;
-    }
-    // Match only this package's UTF-16LE shim target. Never run an arbitrary
-    // path read from a sidecar next to a user-selected executable.
-    let mut shim = tokio::fs::File::open(launcher.with_extension("bunx"))
-        .await
-        .ok()?;
-    let mut prefix = [0u8; (TARGET.len() + 2) * 2];
-    shim.read_exact(&mut prefix).await.ok()?;
-    let expected = TARGET
-        .encode_utf16()
-        .chain([b'"' as u16, 0])
-        .flat_map(u16::to_le_bytes);
-    if !prefix.into_iter().eq(expected) {
-        return None;
-    }
-    let native = bin.parent()?.join(TARGET);
-    tokio::fs::metadata(&native)
-        .await
-        .ok()?
-        .is_file()
-        .then_some(native)
 }
 
 pub struct OpenCode {

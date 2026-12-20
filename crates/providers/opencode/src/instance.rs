@@ -20,7 +20,6 @@ use super::{
     process::{self, Process, STARTUP_TIMEOUT},
 };
 
-const MIN_VERSION: Version = Version::new(2, 4, 2);
 const CATALOG_ATTEMPTS: usize = 8;
 
 /// The owner is shared by all checkouts of one provider instance.
@@ -72,7 +71,7 @@ impl Instance {
     pub(super) fn from_fixture(api: Api, process: Process) -> Arc<Self> {
         Arc::new(Self {
             api,
-            version: MIN_VERSION.to_string(),
+            version: "2.0.0".into(),
             process,
             sessions: Arc::default(),
         })
@@ -299,14 +298,15 @@ fn lock_instance(data: &Path) -> io::Result<File> {
 
 fn supported_version(line: &str) -> io::Result<String> {
     let value = line.trim();
-    let value = value.strip_prefix("opencode v").unwrap_or(value);
+    let value = value.strip_prefix("opencode ").unwrap_or(value);
+    let value = value.strip_prefix('v').unwrap_or(value);
     let version = Version::parse(value)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Unrecognized OpenCode version"))?;
-    if version.major != MIN_VERSION.major || version < MIN_VERSION {
+    if version.major != 2 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "Detected OpenCode {version}. Ice Code requires OpenCode 2.x from {MIN_VERSION} with the v2 session API."
+                "Detected OpenCode {version}. Ice Code requires OpenCode 2.x with the v2 session API."
             ),
         ));
     }
@@ -367,9 +367,10 @@ async fn handshake(
             ),
         ));
     }
-    if info.pid != process.pid {
+    // A launcher can delegate to a child that owns the HTTP server.
+    if !process.owns_pid(info.pid)? {
         return Err(protocol(
-            "OpenCode server PID does not match the launched process",
+            "OpenCode server is outside the launched process tree",
         ));
     }
     Ok(api)
@@ -426,10 +427,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_version_accepts_newer_v2_without_crossing_protocol_majors() -> io::Result<()> {
+    fn cli_version_requires_v2_without_pinning_a_minor_release() -> io::Result<()> {
+        assert_eq!(supported_version("2.0.0")?, "2.0.0");
+        assert_eq!(supported_version("v2.4.1")?, "2.4.1");
         assert_eq!(supported_version("2.4.2")?, "2.4.2");
         assert_eq!(supported_version("opencode v2.6.6\r\n")?, "2.6.6");
-        for input in ["1.9.0", "2.4.1", "3.0.0", "2.x", ""] {
+        for input in ["1.9.0", "3.0.0", "2.x", ""] {
             assert!(supported_version(input).is_err(), "{input}");
         }
         Ok(())
