@@ -13,10 +13,12 @@ use ice_ui::{
 };
 use ice_workspace::files::{DesktopFiles, Entry, Kind, Preview};
 use iced::{
-    Center, Color, Fill, Font, Length, Task, clipboard,
+    Center, Color, Fill, Font, Task, clipboard,
     widget::{Column, Space, column, container, row, rule, scrollable, text, text_editor},
 };
-use shadcn_iced::{button::Size, icon::lucide, popover::popover_with_width, primitive::Align};
+use shadcn_iced::{
+    button::Size, icon::lucide, popover::popover_with_width, primitive::Align, resizable::resizable,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -34,7 +36,10 @@ pub enum Message {
     CopyMention(PathBuf),
     AddToChat(PathBuf),
     Copy,
-    ClosePreview,
+    Browse,
+    ToggleExplorer,
+    ResizeExplorer(u16),
+    Scrolled(scrollable::AbsoluteOffset),
     OpenInEditor(&'static str),
     DirectoryLoaded(PathBuf, u64, Result<Vec<Entry>, String>),
     PreviewLoaded(u64, Result<PreparedPreview, String>),
@@ -114,6 +119,7 @@ pub struct Panel {
     sequence: u64,
     expanded: HashSet<PathBuf>,
     directories: HashMap<PathBuf, Load<Vec<Entry>>>,
+    tree_scroll: super::Scroll,
     selection: Option<Selection>,
     editors: Option<Load<Vec<Editor>>>,
     opening_editor: Option<u64>,
@@ -134,6 +140,7 @@ impl Panel {
         self.checkout = path.map(Path::to_owned);
         self.directories.clear();
         self.expanded.clear();
+        self.tree_scroll = Default::default();
         self.selection = None;
         self.opening_editor = None;
         self.editor_error = None;
@@ -162,7 +169,39 @@ impl Panel {
         } else {
             self.load_directory(session, project_id, PathBuf::new())
         };
-        Task::batch([listing, editors])
+        Task::batch([listing, editors, self.tree_scroll.restore()])
+    }
+
+    pub fn resume_file(
+        &mut self,
+        session: &dyn ice::client::ProjectService,
+        project_id: &str,
+        path: PathBuf,
+    ) -> Task<Message> {
+        self.set_scope(session, project_id);
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.path == path)
+        {
+            return self.tree_scroll.restore();
+        }
+        if !self.directories.contains_key(Path::new("")) {
+            return self.open_file(session, project_id, path);
+        }
+        self.select(session, project_id, path)
+    }
+
+    pub fn close_file(&mut self, path: &Path) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.path == path)
+        {
+            self.selection = None;
+            self.opening_editor = None;
+            self.editor_error = None;
+        }
     }
 
     pub fn open_file(
@@ -201,7 +240,12 @@ impl Panel {
             return Task::none();
         }
         match message {
-            Message::AddToChat(_) => {} // Routed to the active workbench composer.
+            // Routed by the right panel, which owns the tabs and their layout.
+            Message::AddToChat(_)
+            | Message::Browse
+            | Message::ToggleExplorer
+            | Message::ResizeExplorer(_) => {}
+            Message::Scrolled(offset) => self.tree_scroll.offset = offset,
             Message::CopyMention(path) => {
                 return clipboard::write(
                     ice_desktop_client::file_mention::FileMention::new(mention_path(&path))
@@ -221,7 +265,7 @@ impl Panel {
                     return self.load_directory(session, project_id, path);
                 }
             }
-            Message::Select(path) => return self.select(session, project_id, path),
+            Message::Select(path) => return self.resume_file(session, project_id, path),
             Message::Refresh => {
                 self.directories.clear();
                 self.editors = None;
@@ -301,10 +345,6 @@ impl Panel {
                     return clipboard::write(text.clone());
                 }
             }
-            Message::ClosePreview => {
-                self.selection = None;
-                self.editor_error = None;
-            }
             Message::OpenInEditor(id) => return self.launch_editor(session, project_id, id),
             Message::EditorsLoaded(request, result) => {
                 if matches!(self.editors, Some(Load::Pending(id)) if id == request) {
@@ -383,7 +423,7 @@ impl Panel {
             }),
             move |result| Message::PreviewLoaded(request, result),
         );
-        Task::batch([preview, self.discover_editors()])
+        Task::batch([preview, self.discover_editors(), self.tree_scroll.restore()])
     }
 
     fn discover_editors(&mut self) -> Task<Message> {
@@ -484,42 +524,51 @@ impl Panel {
         )
     }
 
-    pub fn view(&self, colors: Colors) -> Element<'_, Message> {
-        let refresh = style::icon_button(
+    fn refresh_button(&self) -> Element<'_, Message> {
+        style::icon_button(
             lucide::REFRESH_CW,
             i18n::panels().refresh_files,
             ButtonStyle::Quiet,
             Some(Message::Refresh),
-        );
+        )
+    }
+
+    fn error(&self, colors: Colors) -> Option<Element<'_, Message>> {
+        self.editor_error.as_ref().map(|error| {
+            style::ui_text(error)
+                .size(style::scaled(12.0))
+                .color(colors.danger)
+                .into()
+        })
+    }
+
+    pub fn view(&self, colors: Colors) -> Element<'_, Message> {
+        column![
+            row![Space::new().width(Fill), self.refresh_button()].padding([2, 8]),
+            self.error(colors),
+            self.directory(colors),
+        ]
+        .spacing(4)
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    fn directory(&self, colors: Colors) -> Element<'_, Message> {
         let tree = self.tree(
             Column::new().spacing(2).width(Fill),
             Path::new(""),
             0,
             colors,
         );
-        let tree_height = if self.selection.is_some() {
-            Length::FillPortion(2)
-        } else {
-            Fill
-        };
-        let directory = scrolling::vertical(tree, |scroll| scroll.height(Fill).width(Fill));
-        column![
-            row![Space::new().width(Fill), refresh].padding([2, 8]),
-            self.editor_error.as_ref().map(|error| {
-                style::ui_text(error)
-                    .size(style::scaled(12.0))
-                    .color(colors.danger)
-            }),
-            container(directory)
-                .padding([0, 8])
+        container(scrolling::vertical(tree, |scroll| {
+            scroll
+                .id(self.tree_scroll.id.clone())
+                .on_scroll(|view| Message::Scrolled(view.absolute_offset()))
+                .height(Fill)
                 .width(Fill)
-                .height(tree_height),
-            self.selection.as_ref().map(|selection| {
-                column![rule::horizontal(1), self.preview(selection, colors)]
-                    .height(Length::FillPortion(3))
-            }),
-        ]
-        .spacing(4)
+        }))
+        .padding([0, 8])
         .width(Fill)
         .height(Fill)
         .into()
@@ -627,9 +676,24 @@ impl Panel {
         tree
     }
 
-    fn preview<'a>(&'a self, selection: &'a Selection, colors: Colors) -> Element<'a, Message> {
+    pub fn view_file(
+        &self,
+        path: &Path,
+        colors: Colors,
+        panel_width: f32,
+        explorer_width: Option<u16>,
+    ) -> Element<'_, Message> {
+        const CONTENT_MIN: f32 = 256.0;
+        const TREE_MIN: f32 = 160.0;
+        const TREE_MAX: f32 = 560.0;
         let pt = i18n::panels();
-        let path = selection.path.to_string_lossy();
+        let Some(selection) = self.selection.as_ref().filter(|file| file.path == path) else {
+            return container(style::ui_text(pt.loading_preview).color(colors.muted))
+                .center(Fill)
+                .into();
+        };
+        let path = mention_path(path);
+        let can_split = panel_width >= CONTENT_MIN + TREE_MIN;
         let can_copy =
             matches!(&selection.preview, Load::Done(Ok(preview)) if preview.file.text.is_some());
         let body: Element<'_, Message> = match &selection.preview {
@@ -648,12 +712,33 @@ impl Panel {
                 colors,
             ),
         };
+        let body = container(body).width(Fill).height(Fill).padding([3, 8]);
+        let content: Element<'_, Message> =
+            if let Some(width) = explorer_width.filter(|_| can_split) {
+                let max_width = TREE_MAX.min(panel_width - CONTENT_MIN);
+                let width = f32::from(width).clamp(TREE_MIN, max_width);
+                resizable(body, self.directory(colors))
+                    .ratio(1.0 - width / panel_width)
+                    .limits(1.0 - max_width / panel_width, 1.0 - TREE_MIN / panel_width)
+                    .grip(true)
+                    .on_resize(move |ratio| {
+                        Message::ResizeExplorer(((1.0 - ratio) * panel_width).round() as u16)
+                    })
+                    .into()
+            } else {
+                body.into()
+            };
+        let label =
+            ice_ui::ellipsized::sized_label(&path, Some(colors.text), Fill, style::scaled(13.0));
         column![
             row![
-                style::ui_text(path)
-                    .size(style::scaled(13.0))
-                    .color(colors.text)
-                    .width(Fill),
+                style::icon_button(
+                    lucide::ARROW_LEFT,
+                    pt.back_to_files,
+                    ButtonStyle::Quiet,
+                    Some(Message::Browse)
+                ),
+                ice_ui::tooltip::tooltip(label, path),
                 can_copy.then(|| style::icon_button(
                     lucide::COPY,
                     pt.copy_preview_text,
@@ -661,19 +746,30 @@ impl Panel {
                     Some(Message::Copy)
                 )),
                 matches!(selection.preview, Load::Done(Ok(_))).then(|| self.editor_menu(colors)),
-                style::icon_button(
-                    lucide::X,
-                    i18n::common().close,
-                    ButtonStyle::Quiet,
-                    Some(Message::ClosePreview),
-                ),
+                self.refresh_button(),
+                can_split.then(|| style::icon_button(
+                    lucide::FOLDER_TREE,
+                    if explorer_width.is_some() {
+                        pt.hide_file_explorer
+                    } else {
+                        pt.show_file_explorer
+                    },
+                    if explorer_width.is_some() {
+                        ButtonStyle::Selected
+                    } else {
+                        ButtonStyle::Quiet
+                    },
+                    Some(Message::ToggleExplorer),
+                )),
             ]
             .align_y(Center)
+            .padding([2, 8])
             .spacing(4),
-            body,
+            rule::horizontal(1),
+            self.error(colors),
+            content,
         ]
-        .spacing(5)
-        .padding([3, 8])
+        .width(Fill)
         .height(Fill)
         .into()
     }
@@ -892,6 +988,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_uses_the_full_height_with_or_without_the_optional_tree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice_ui::test_interface::Interface;
+
+        let path = PathBuf::from("docs/evidence/data.log");
+        let text = "one line of a long document\n".repeat(120);
+        let mut panel = Panel::default();
+        panel.directories.insert(
+            PathBuf::new(),
+            Load::Done(Ok(vec![Entry {
+                path: "docs".into(),
+                kind: Kind::Directory,
+            }])),
+        );
+        panel.selection = Some(Selection {
+            request: 1,
+            path: path.clone(),
+            editor: None,
+            preview: Load::Done(Ok(PreparedPreview {
+                file: Preview {
+                    byte_len: text.len() as u64,
+                    text: Some(text),
+                    truncated: false,
+                },
+                display: None,
+                shortened: false,
+                highlighting: None,
+            })),
+        });
+        let colors = style::Appearance::Light.colors();
+        let mut ui = Interface::new(iced::Size::new(720., 600.)).await?;
+        for (width, explorer_width, show_tree) in [
+            (720., None, false),
+            (720., Some(220), true),
+            (312., Some(220), false),
+            (720., None, false),
+        ] {
+            ui.viewport.width = width;
+            let (labels, _) =
+                ui.prepare(panel.view_file(&path, colors, width, explorer_width), None);
+            let content = &labels
+                .vertical_scroll
+                .first()
+                .ok_or("file scroll area")?
+                .bounds;
+            assert!(content.y < 60. && content.height > 540., "{content:?}");
+            if show_tree {
+                assert!(
+                    labels
+                        .at("docs")
+                        .is_some_and(|point| point.x > content.x + content.width)
+                );
+                assert!((content.width - 480.).abs() < 16., "{content:?}");
+            } else {
+                assert!(labels.at("docs").is_none());
+                assert!(content.width > width - 32., "{content:?}");
+            }
+        }
+        let (labels, _) = ui.prepare(panel.view(colors), None);
+        assert!(labels.at("docs").is_some());
+        assert!(labels.vertical_scroll.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn highlighted_preview_redraws_at_a_fractional_line_boundary()
     -> Result<(), Box<dyn std::error::Error>> {
         use ice_ui::test_interface::Interface;
@@ -1045,7 +1206,7 @@ mod tests {
         let viewport = Size::new(dimensions.width as f32, dimensions.height as f32);
         let bounds = Rectangle::with_size(viewport);
         iced::advanced::Renderer::reset(&mut renderer, bounds);
-        let mut view = panel.preview(selected, colors);
+        let mut view = panel.view_file(&path, colors, viewport.width, None);
         let mut tree = Tree::new(view.as_widget());
         let widget = view.as_widget_mut();
         let node = widget.layout(&mut tree, &renderer, &Limits::new(viewport, viewport));

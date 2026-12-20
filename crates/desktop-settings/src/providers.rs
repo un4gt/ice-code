@@ -28,8 +28,8 @@ use shadcn_iced::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    Action, Message as SettingsMessage, Settings, card, navigation, rem, scaled, separator,
-    setting, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text, vertical_separator,
+    Action, Message as SettingsMessage, Settings, card, navigation, rem, separator, setting,
+    text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text, vertical_separator,
 };
 use crate::{
     Context, brand, i18n, scrolling,
@@ -156,6 +156,20 @@ impl Change {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderState<'a> {
+    Disabled,
+    Checking,
+    Available,
+    Unavailable(&'a str),
+}
+
+impl ProviderState<'_> {
+    fn switch_on(self) -> bool {
+        matches!(self, Self::Checking | Self::Available)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     antigravity: antigravity::Editor,
@@ -210,8 +224,9 @@ impl Editor {
         self.pending.values().any(|change| change.instance() == id)
     }
 
-    fn enabled(&self, catalog: &ProviderCatalog) -> bool {
-        self.pending
+    fn provider_state<'a>(&self, catalog: &'a ProviderCatalog) -> ProviderState<'a> {
+        let enabled = self
+            .pending
             .values()
             .find_map(|change| match change {
                 Change::Toggle(id, enabled) if id == &catalog.instance_id => Some(
@@ -228,7 +243,18 @@ impl Editor {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| catalog.enabled_for(self.project.as_deref()))
+            .unwrap_or_else(|| catalog.enabled_for(self.project.as_deref()));
+
+        // Keep failed providers configured so a later probe can recover them.
+        if !enabled {
+            ProviderState::Disabled
+        } else if catalog.available {
+            ProviderState::Available
+        } else if let Some(error) = &catalog.error {
+            ProviderState::Unavailable(error)
+        } else {
+            ProviderState::Checking
+        }
     }
 
     pub(super) fn connection(&self) -> Element<'_, SettingsMessage> {
@@ -478,6 +504,12 @@ impl Settings {
         self.provider_editor.use_remote
     }
 
+    pub fn sync_local_providers(&mut self, providers: &ice::provider::ProviderCatalogs) {
+        if !self.provider_editor.use_remote {
+            self.provider_editor.antigravity.sync(providers);
+        }
+    }
+
     pub(super) fn update_provider(&mut self, message: Message) -> Action {
         let editor = &mut self.provider_editor;
         match message {
@@ -497,7 +529,12 @@ impl Settings {
             Message::RemoteSnapshot(generation, result) => {
                 if editor.generation == generation {
                     match result {
-                        Ok(snapshot) => editor.remote_snapshot = Some(*snapshot),
+                        Ok(snapshot) => {
+                            if editor.use_remote {
+                                editor.antigravity.sync(&snapshot.providers);
+                            }
+                            editor.remote_snapshot = Some(*snapshot);
+                        }
                         Err(error) => {
                             editor.remote_snapshot = None;
                             editor.remote = None;
@@ -901,7 +938,7 @@ pub(super) fn view<'a>(
     let checked = last_checked(catalogs.iter().copied());
     let toolbar = row![
         ui_text(i18n::settings().page_providers)
-            .size(scaled(rem(1.0)))
+            .size(rem(1.0))
             .font(ui_font_semibold()),
         ice_ui::tooltip::tooltip(
             style::icon_control(lucide::PLUS, ButtonStyle::Quiet, add.clone()).size(Size::IconXs),
@@ -929,7 +966,7 @@ pub(super) fn view<'a>(
                 catalog,
                 selected_id == Some(&catalog.instance_id),
                 can_edit && !editor.busy(Some(&catalog.instance_id)),
-                editor.enabled(catalog),
+                editor.provider_state(catalog),
                 editor
                     .project
                     .as_ref()
@@ -1031,33 +1068,26 @@ fn provider_row<'a>(
     catalog: &'a ProviderCatalog,
     selected: bool,
     can_edit: bool,
-    enabled: bool,
+    state: ProviderState<'a>,
     project_override: bool,
     cs: Colors,
 ) -> Element<'a, SettingsMessage> {
     let t = i18n::providers();
     let common = i18n::common();
-    let foreground = if enabled { cs.text } else { cs.muted };
+    let foreground = if state.switch_on() { cs.text } else { cs.muted };
     let available_status = available_status(catalog);
-    let (status, dot_color) = if !enabled {
-        (common.disabled, cs.muted.scale_alpha(0.45))
-    } else if catalog.available {
-        (available_status.as_str(), cs.success)
-    } else if catalog.driver == ProviderDriver::Antigravity
+    let needs_sign_in = catalog.driver == ProviderDriver::Antigravity
         && catalog.runtime.auth == ice::provider::AuthStatus::Unauthenticated
         && catalog.instance_settings.as_ref().is_some_and(|settings| {
             settings.antigravity_auth == ice::provider::instance::AntigravityAuth::GoogleAccount
-        })
-    {
-        (t.status_sign_in_required, cs.accent)
-    } else if catalog.error.is_some() {
-        if catalog.installed {
-            (t.status_unavailable, cs.danger)
-        } else {
-            (t.status_not_found, cs.danger)
-        }
-    } else {
-        (t.status_checking, cs.accent)
+        });
+    let (status, dot_color) = match state {
+        ProviderState::Disabled => (common.disabled, cs.muted.scale_alpha(0.45)),
+        ProviderState::Available => (available_status.as_str(), cs.success),
+        _ if needs_sign_in => (t.status_sign_in_required, cs.accent),
+        ProviderState::Unavailable(_) if catalog.installed => (t.status_unavailable, cs.danger),
+        ProviderState::Unavailable(_) => (t.status_not_found, cs.danger),
+        ProviderState::Checking => (t.status_checking, cs.accent),
     };
     let status_dot = container(Space::new().width(6).height(6)).style(move |_| container::Style {
         background: Some(dot_color.into()),
@@ -1121,14 +1151,19 @@ fn provider_row<'a>(
     .focusable(true)
     .focus_style(list_button_style)
     .on_press(message(Message::Select(catalog.instance_id.clone())));
-    let toggle = container(
-        switch(enabled)
+    let toggle = switch(state.switch_on());
+    let toggle: Element<'_, SettingsMessage> = match state {
+        ProviderState::Unavailable(_) => {
+            ice_ui::tooltip::tooltip(toggle.disabled(true), t.check_failed_hint).into()
+        }
+        _ => toggle
             .disabled(!can_edit)
             .on_toggle(move |enabled| {
                 message(Message::Toggle(catalog.instance_id.clone(), enabled))
-            }),
-    )
-    .padding(Padding::ZERO.right(rem(1.0)));
+            })
+            .into(),
+    };
+    let toggle = container(toggle).padding(Padding::ZERO.right(rem(1.0)));
     container(row![name, toggle].align_y(Center))
         .width(Fill)
         .style(move |theme| container::Style {
@@ -1216,17 +1251,17 @@ fn detail<'a>(
     let name = values.clone();
     let command = values.clone();
     let available_status = available_status(catalog);
-    let status = if !editor.enabled(catalog) {
-        common.disabled
-    } else if catalog.available {
-        &available_status
-    } else {
-        catalog.error.as_deref().unwrap_or(t.status_checking)
+    let state = editor.provider_state(catalog);
+    let status = match state {
+        ProviderState::Disabled => common.disabled,
+        ProviderState::Checking => t.status_checking,
+        ProviderState::Available => &available_status,
+        ProviderState::Unavailable(error) => error,
     };
     let setup = status
         .strip_prefix(ice::provider::claude::SETUP_REQUIRED)
         .filter(|_| catalog.driver == ProviderDriver::Claude);
-    let setup_button = setup.map(|reason| {
+    let setup_button: Option<Element<'_, SettingsMessage>> = setup.map(|reason| {
         style::control(
             if reason.trim().is_empty() {
                 t.install_runtime
@@ -1242,6 +1277,19 @@ fn detail<'a>(
         }))
         .into()
     });
+    let status_actions = if matches!(state, ProviderState::Unavailable(_)) {
+        let keep_off = style::control(t.keep_off, ButtonStyle::Quiet).on_press_maybe(
+            can_edit.then(|| message(Message::Toggle(catalog.instance_id.clone(), false))),
+        );
+        Some(
+            row![setup_button, keep_off]
+                .spacing(4)
+                .align_y(Center)
+                .into(),
+        )
+    } else {
+        setup_button
+    };
     let status = match setup {
         Some(reason) if !reason.trim().is_empty() => reason.trim(),
         Some(_) => t.claude_setup_required,
@@ -1389,7 +1437,7 @@ fn detail<'a>(
         row![
             brand::provider_icon(Some(catalog.driver), launch::accent(catalog, cs.text), 16),
             ui_text(&catalog.display_name)
-                .size(scaled(rem(1.0)))
+                .size(rem(1.0))
                 .font(ui_font_semibold()),
             Space::new().width(Fill),
             version(catalog.runtime.version.as_deref(), cs),
@@ -1416,7 +1464,7 @@ fn detail<'a>(
             "Status",
             t.status_title,
             Some(status.to_owned()),
-            setup_button,
+            status_actions,
             cs,
         ),
         editor.project.as_ref().map(|project| {
@@ -1563,19 +1611,15 @@ fn detail<'a>(
 }
 
 fn detail_heading(title: &'static str) -> Element<'static, SettingsMessage> {
-    container(
-        ui_text(title)
-            .size(scaled(rem(1.0)))
-            .font(ui_font_semibold()),
-    )
-    .padding(
-        Padding::ZERO
-            .top(rem(1.5))
-            .bottom(rem(0.4375))
-            .left(rem(1.0))
-            .right(rem(1.0)),
-    )
-    .into()
+    container(ui_text(title).size(rem(1.0)).font(ui_font_semibold()))
+        .padding(
+            Padding::ZERO
+                .top(rem(1.5))
+                .bottom(rem(0.4375))
+                .left(rem(1.0))
+                .right(rem(1.0)),
+        )
+        .into()
 }
 
 pub(super) fn detail_row<'a>(
@@ -1610,6 +1654,44 @@ pub(super) fn detail_row_keyed<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_check_turns_switch_off_without_losing_the_error_or_project_override() {
+        let mut editor = Editor::default();
+        let mut catalog = ProviderCatalog {
+            instance_id: "opencode".into(),
+            display_name: "OpenCode".into(),
+            driver: ProviderDriver::OpenCode,
+            enabled: true,
+            project_enabled: [("project".into(), false)].into(),
+            custom_models: vec![],
+            command: None,
+            instance_settings: None,
+            runtime: Default::default(),
+            models: vec![],
+            installed: true,
+            available: false,
+            checked_at: String::new(),
+            error: None,
+        };
+        assert!(editor.provider_state(&catalog).switch_on());
+
+        catalog.error = Some("Incompatible CLI version".into());
+        let failed = editor.provider_state(&catalog);
+        assert_eq!(
+            failed,
+            ProviderState::Unavailable("Incompatible CLI version")
+        );
+        assert!(!failed.switch_on());
+
+        catalog.error = None;
+        catalog.available = true;
+        assert!(editor.provider_state(&catalog).switch_on());
+
+        editor.project = Some("project".into());
+        assert_eq!(editor.provider_state(&catalog), ProviderState::Disabled);
+        assert!(!editor.provider_state(&catalog).switch_on());
+    }
 
     #[test]
     fn provider_saves_can_finish_out_of_order() {

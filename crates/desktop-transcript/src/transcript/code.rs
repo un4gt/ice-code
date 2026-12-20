@@ -5,11 +5,11 @@ use std::{collections::VecDeque, path::Path, sync::Arc};
 use ice_desktop_syntax as syntax;
 use ice_ui::Element;
 use iced::{
-    Fill, Pixels, Task,
+    Color, Fill, Padding, Pixels, Task,
     advanced::text::Highlighter as _,
     widget::{container, rich_text, scrollable, sensor, span, text},
 };
-use shadcn_iced::{code_block, font};
+use shadcn_iced::font;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -46,7 +46,7 @@ impl Highlights {
         code: &'a str,
         tag: &str,
         hash: u64,
-        dark: bool,
+        colors: crate::style::Colors,
         wrap: bool,
         selection: &selection::Document,
     ) -> Option<Element<'a, Message>> {
@@ -56,7 +56,7 @@ impl Highlights {
         let key = Key {
             code: hash,
             language: syntax::fence_language(tag)?,
-            dark,
+            dark: colors.dark,
         };
         let cached = self.entries.iter().find(|(k, _)| *k == key);
         let spans = match cached {
@@ -66,7 +66,7 @@ impl Highlights {
         };
         // Keep the sensor mounted so cache eviction cannot trigger a reload
         // loop between two large blocks that are both still on screen.
-        let body = source_view(spans, wrap, selection);
+        let body = source_view(spans, wrap, colors.code_foreground, selection);
         let mut visible = sensor(body).key(key).anticipate(80.0);
         if cached.is_none() {
             visible = visible
@@ -184,9 +184,34 @@ fn styled_spans(source: &str, highlighting: syntax::Highlighting, dark: bool) ->
     Some(spans.into())
 }
 
+pub(super) fn plain_view<'a>(
+    code: &'a str,
+    wrap: bool,
+    foreground: Color,
+    selection: &selection::Document,
+) -> Element<'a, Message> {
+    let trimmed = code.trim_end_matches('\n');
+    let size = Pixels(shadcn_iced::style::text::XS);
+    let wrapping = if wrap {
+        text::Wrapping::WordOrGlyph
+    } else {
+        text::Wrapping::None
+    };
+    let spans: Spans = [span(trimmed.to_owned()).font(font::mono())].into();
+    let label = text(trimmed.to_owned())
+        .font(font::mono())
+        .size(size)
+        .line_height(LINE_HEIGHT)
+        .wrapping(wrapping)
+        .width(if wrap { Fill } else { iced::Shrink });
+    let body = selection.rich(spans, size, LINE_HEIGHT.into(), wrapping, label.into());
+    scroll_code_body(body, wrap, foreground)
+}
+
 fn source_view<'a>(
     spans: Spans,
     wrap: bool,
+    foreground: Color,
     selection: &selection::Document,
 ) -> Element<'a, Message> {
     let size = Pixels(shadcn_iced::style::text::XS);
@@ -200,6 +225,14 @@ fn source_view<'a>(
         .line_height(LINE_HEIGHT)
         .wrapping(wrapping);
     let body = selection.rich(spans, size, LINE_HEIGHT.into(), wrapping, text.into());
+    scroll_code_body(body, wrap, foreground)
+}
+
+fn scroll_code_body<'a>(
+    body: Element<'a, Message>,
+    wrap: bool,
+    foreground: Color,
+) -> Element<'a, Message> {
     let bar = scrollable::Scrollbar::new().width(6).scroller_width(6);
     let direction = if wrap {
         scrollable::Direction::Vertical(bar)
@@ -209,15 +242,17 @@ fn source_view<'a>(
             horizontal: bar,
         }
     };
-    let scroll = scrollable(container(body).padding(10))
+    let scroll = scrollable(container(body).padding(Padding::from([10.0, 12.0])))
         .direction(direction)
         .style(crate::scrolling::style)
         .width(Fill);
     container(container(scroll).max_height(420.0))
         .width(Fill)
-        .padding(1)
         .clip(true)
-        .style(|theme| code_block::style(theme, code_block::Variant::Default))
+        .style(move |_| container::Style {
+            text_color: Some(foreground),
+            ..Default::default()
+        })
         .into()
 }
 
@@ -264,6 +299,7 @@ mod tests {
                     workspace: &workspace,
                     environment_id: None,
                     prompt_skills: None,
+                    formulas: &[],
                     streaming_source: None,
                 },
             )

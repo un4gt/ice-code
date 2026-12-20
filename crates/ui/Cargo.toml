@@ -16,7 +16,7 @@ ice-desktop-i18n = { path = "../desktop-i18n" }
 serde = { version = "1", features = ["derive"] }
 resvg = { version = "0.45", default-features = false }
 iced_renderer = { version = "=0.14.0", features = ["cpui"] }
-iced = { workspace = true, features = ["image-without-codecs"] }
+iced = { workspace = true, features = ["image-without-codecs", "svg"] }
 iced_tiny_skia = { version = "0.14", default-features = false }
 shadcn-iced.workspace = true
 unicode-normalization = "0.1"

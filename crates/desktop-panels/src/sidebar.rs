@@ -110,7 +110,9 @@ pub enum Action {
 }
 
 pub struct View<'a> {
+    pub pressed_thread: &'a Cell<Option<String>>,
     pub updates: &'a updates::Status,
+    pub window_scale_factor: f32,
     pub jump_enabled: bool,
     pub keybindings: &'a ice_desktop_client::keybindings::Keybindings,
     pub workspace: &'a Workspace,
@@ -760,9 +762,9 @@ impl Sidebar {
         if search_visible {
             let search_cs = cs.with_alpha(search_progress);
             let stroke = if search_open {
-                search_cs.accent.scale_alpha(0.65)
+                search_cs.focus.scale_alpha(0.65)
             } else {
-                search_cs.border_subtle
+                search_cs.sidebar_border
             };
             let field = style::bordered_surface(
                 input(wt.search_placeholder, &self.search)
@@ -772,7 +774,7 @@ impl Sidebar {
                     .chromeless(true)
                     .padding([4, 4])
                     .text_size(style::text_sm()),
-                search_cs.surface_subtle,
+                search_cs.sidebar_control_surface,
                 stroke,
                 Radius::SM,
             )
@@ -840,10 +842,19 @@ impl Sidebar {
             layers.into()
         };
 
-        let base = style::surface(body, cs.sidebar, 0.0)
-            .width(width)
-            .height(Fill)
-            .into();
+        let base = style::surface(
+            row![
+                container(body).width(Fill).height(Fill),
+                style::hairline_v(cs.sidebar_divider),
+            ]
+            .width(Fill)
+            .height(Fill),
+            cs.sidebar,
+            0.0,
+        )
+        .width(width)
+        .height(Fill)
+        .into();
         dialog::view(base, self.dialog.as_ref(), now, cs)
     }
 
@@ -990,13 +1001,13 @@ impl Sidebar {
                 style::ui_text(wt.projects_title)
                     .size(style::text_xs())
                     .font(style::ui_font_medium())
-                    .color(cs.muted),
+                    .color(cs.sidebar_muted),
                 style::ui_text(projects.len().to_string())
                     .size(style::text_2xs())
-                    .color(cs.faint),
+                    .color(cs.sidebar_muted.scale_alpha(0.75)),
                 chevron
                     .sized(style::scaled(style::rem(0.75)))
-                    .color(cs.faint),
+                    .color(cs.sidebar_muted.scale_alpha(0.75)),
                 Space::new().width(Fill),
             ]
             .spacing(6)
@@ -1105,9 +1116,13 @@ fn footer_icon_button_raw<'a>(
                     };
                 }
                 let (background, text_color) = match status {
-                    iced_button::Status::Hovered => (Some(cs.hover), cs.text),
-                    iced_button::Status::Pressed => (Some(cs.selected), cs.text),
-                    _ => (None, cs.muted),
+                    iced_button::Status::Hovered => {
+                        (Some(cs.sidebar_row_hover), cs.sidebar_foreground)
+                    }
+                    iced_button::Status::Pressed => {
+                        (Some(cs.sidebar_row_active), cs.sidebar_foreground)
+                    }
+                    _ => (None, cs.sidebar_muted),
                 };
                 iced_button::Style {
                     background: background.map(Into::into),
@@ -1184,9 +1199,11 @@ fn section_action_button<'a>(
                         };
                     }
                     let (background, text_color) = match status {
-                        iced_button::Status::Hovered => (Some(cs.hover), cs.text),
-                        iced_button::Status::Pressed => (Some(cs.selected), cs.accent),
-                        _ => (None, cs.muted),
+                        iced_button::Status::Hovered => {
+                            (Some(cs.sidebar_row_hover), cs.sidebar_foreground)
+                        }
+                        iced_button::Status::Pressed => (Some(cs.sidebar_row_active), cs.accent),
+                        _ => (None, cs.sidebar_muted),
                     };
                     iced_button::Style {
                         background: background.map(Into::into),

@@ -195,12 +195,15 @@ fn status_dot(color: Color) -> Element<'static, Message> {
 #[derive(Default)]
 struct CardState {
     hovered: bool,
+    active_overlay_open: bool,
+    showing_actions: bool,
 }
 
 /// Three-line sidebar thread card content that swaps the top-right metadata slot
 /// between idle timestamp/status and inline quick actions (`Snooze`, `Settle`)
 /// on hover or when pinned, with zero vertical layout shift.
 struct CardContent<'a, Message> {
+    drag_source: Option<(&'a std::cell::Cell<Option<String>>, &'a str)>,
     header_left: Element<'a, Message>,
     idle_trailing: Element<'a, Message>,
     body: Element<'a, Message>,
@@ -212,7 +215,8 @@ struct CardContent<'a, Message> {
 
 impl<'a, Message> CardContent<'a, Message> {
     fn show_actions(&self, state: &CardState) -> bool {
-        self.active_trailing.is_some() && (self.pin_actions || state.hovered)
+        self.active_trailing.is_some()
+            && (self.pin_actions || state.hovered || state.active_overlay_open)
     }
 }
 
@@ -260,6 +264,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let show_actions = self.show_actions(tree.state.downcast_ref::<CardState>());
+        tree.state.downcast_mut::<CardState>().showing_actions = show_actions;
         let inner = limits.width(Fill).shrink(self.padding);
         let content_width = inner.max().width.max(0.0);
 
@@ -271,26 +276,27 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         let trailing_limits =
             layout::Limits::new(Size::ZERO, Size::new(content_width, f32::INFINITY));
 
-        let (mut idle_node, mut active_node, trailing_size) = if show_actions
-            && let (Some(active), Some(active_tree)) =
-                (&mut self.active_trailing, active_rest.first_mut())
-        {
-            let node = active
+        let mut idle_node =
+            self.idle_trailing
                 .as_widget_mut()
-                .layout(active_tree, renderer, &trailing_limits);
-            let size = node.size();
-            (layout::Node::new(Size::ZERO), Some(node), size)
-        } else {
-            let node =
-                self.idle_trailing
+                .layout(idle_tree, renderer, &trailing_limits);
+        let mut active_node = self
+            .active_trailing
+            .as_mut()
+            .zip(active_rest.first_mut())
+            .map(|(active, active_tree)| {
+                active
                     .as_widget_mut()
-                    .layout(idle_tree, renderer, &trailing_limits);
-            let size = node.size();
-            let inactive = self
-                .active_trailing
+                    .layout(active_tree, renderer, &trailing_limits)
+            });
+
+        let active_height = active_node.as_ref().map_or(0.0, |node| node.size().height);
+        let trailing_size = if show_actions {
+            active_node
                 .as_ref()
-                .map(|_| layout::Node::new(Size::ZERO));
-            (node, inactive, size)
+                .map_or_else(|| idle_node.size(), layout::Node::size)
+        } else {
+            idle_node.size()
         };
 
         let left_width = (content_width - trailing_size.width - HEADER_GAP).max(0.0);
@@ -306,20 +312,21 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         let header_height = header_node
             .size()
             .height
-            .max(trailing_size.height)
+            .max(idle_node.size().height)
+            .max(active_height)
             .max(self.min_header_height);
 
         let header_y = self.padding.top + (header_height - header_node.size().height) * 0.5;
         header_node.move_to_mut(Point::new(self.padding.left, header_y));
 
-        let trailing_x = self.padding.left + (content_width - trailing_size.width).max(0.0);
-        let trailing_y = self.padding.top + (header_height - trailing_size.height) * 0.5;
-        if show_actions {
-            if let Some(node) = &mut active_node {
-                node.move_to_mut(Point::new(trailing_x, trailing_y));
-            }
-        } else {
-            idle_node.move_to_mut(Point::new(trailing_x, trailing_y));
+        let idle_x = self.padding.left + (content_width - idle_node.size().width).max(0.0);
+        let idle_y = self.padding.top + (header_height - idle_node.size().height) * 0.5;
+        idle_node.move_to_mut(Point::new(idle_x, idle_y));
+
+        if let Some(node) = &mut active_node {
+            let active_x = self.padding.left + (content_width - node.size().width).max(0.0);
+            let active_y = self.padding.top + (header_height - node.size().height) * 0.5;
+            node.move_to_mut(Point::new(active_x, active_y));
         }
 
         let body_limits = layout::Limits::new(
@@ -491,14 +498,24 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
                 .is_some_and(|visible| cursor.is_over(visible)),
         };
 
+        // Test the row after its quick actions, in the scrollable's coordinates.
+        if hovered
+            && !shell.is_event_captured()
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            )
+            && let Some((pressed, id)) = self.drag_source
+        {
+            pressed.set(Some(id.to_owned()));
+        }
         let state = tree.state.downcast_mut::<CardState>();
-        if state.hovered != hovered {
-            let was_showing = self.show_actions(state);
-            state.hovered = hovered;
-            if self.show_actions(state) != was_showing {
-                shell.invalidate_layout();
-                shell.request_redraw();
-            }
+        state.hovered = hovered;
+        let now_showing = self.show_actions(state);
+        if state.showing_actions != now_showing {
+            state.showing_actions = now_showing;
+            shell.invalidate_layout();
+            shell.request_redraw();
         }
     }
 
@@ -674,6 +691,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         ) {
             overlays.push(element);
         }
+        let mut active_overlay_open = false;
         if show_actions
             && let (Some(active), Some(active_layout), Some(active_tree)) = (
                 &mut self.active_trailing,
@@ -688,6 +706,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
                 translation,
             )
         {
+            active_overlay_open = true;
             overlays.push(element);
         } else if !show_actions
             && let Some(element) = self.idle_trailing.as_widget_mut().overlay(
@@ -700,6 +719,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         {
             overlays.push(element);
         }
+        tree.state.downcast_mut::<CardState>().active_overlay_open = active_overlay_open;
         if let Some(element) = self.body.as_widget_mut().overlay(
             body_tree,
             body_layout,
@@ -750,7 +770,12 @@ pub(super) fn view<'a>(
 
     let header_left = row![
         context.project_icon(project),
-        ellipsized_label(directory, style::text_xs(), style::ui_font(), cs.muted),
+        ellipsized_label(
+            directory,
+            style::text_xs(),
+            style::ui_font(),
+            cs.sidebar_muted
+        ),
     ]
     .align_y(Center)
     .spacing(HEADER_GAP)
@@ -801,7 +826,7 @@ pub(super) fn view<'a>(
                 }
                 None => (
                     locale.relative_elapsed((now - thread.activity_at(now)).whole_seconds(), false),
-                    cs.muted,
+                    cs.sidebar_muted,
                     thread.metadata.unread.then(|| status_dot(cs.accent)),
                 ),
             };
@@ -895,7 +920,7 @@ pub(super) fn view<'a>(
     });
 
     // Line 2: full-width ellipsized thread title (+ optional full-width search snippet)
-    let title = thread_title(&thread.title, cs.text, thread.metadata.unread);
+    let title = thread_title(&thread.title, cs.sidebar_foreground, thread.metadata.unread);
 
     // Line 3: hostname / environment + provider icon
     let environment_name = context
@@ -909,20 +934,23 @@ pub(super) fn view<'a>(
         lucide::MONITOR
     };
     let provider = active.map_or(&thread.model, |run| &run.model);
+    // Use the existing metadata line height without growing the thread card.
+    let provider_size = (style::text_xs() * META_LINE_HEIGHT).round().max(10.0) as u32;
     let footer_line = row![
         environment_icon
             .sized(style::scaled(style::rem(0.875)))
-            .color(cs.muted),
+            .color(cs.sidebar_muted),
         ellipsized_label(
             environment_name,
             style::text_xs(),
             style::ui_font(),
-            cs.muted
+            cs.sidebar_muted
         ),
-        brand::provider_icon(
+        brand::provider_icon_at_scale(
             brand::driver_for(&provider.instance_id, context.providers),
-            cs.text.scale_alpha(0.6),
-            style::scaled(style::rem(0.875)).round().max(10.0) as u32,
+            cs.sidebar_foreground.scale_alpha(0.9),
+            provider_size,
+            context.window_scale_factor,
         ),
     ]
     .align_y(Center)
@@ -932,7 +960,12 @@ pub(super) fn view<'a>(
     let body = column![
         title,
         entry.hit.as_ref().map(|h| {
-            ellipsized_label(&h.snippet, style::text_xs(), style::ui_font(), cs.muted)
+            ellipsized_label(
+                &h.snippet,
+                style::text_xs(),
+                style::ui_font(),
+                cs.sidebar_muted,
+            )
         }),
         footer_line,
     ]
@@ -941,6 +974,7 @@ pub(super) fn view<'a>(
     .into();
 
     let content = Element::new(CardContent {
+        drag_source: Some((context.pressed_thread, &thread.id)),
         header_left,
         idle_trailing,
         body,
@@ -978,7 +1012,12 @@ pub(super) fn draft<'a>(
         .unwrap_or(&project.title);
     let header_left = row![
         context.project_icon(project),
-        ellipsized_label(directory, style::text_xs(), style::ui_font(), cs.muted),
+        ellipsized_label(
+            directory,
+            style::text_xs(),
+            style::ui_font(),
+            cs.sidebar_muted
+        ),
     ]
     .align_y(Center)
     .spacing(HEADER_GAP)
@@ -989,7 +1028,7 @@ pub(super) fn draft<'a>(
         Some(label) => shortcut_badge(label),
         None => style::ui_text(wt.unsent_draft)
             .size(style::text_xs())
-            .color(cs.muted)
+            .color(cs.sidebar_muted)
             .wrapping(text::Wrapping::None)
             .into(),
     };
@@ -1002,24 +1041,28 @@ pub(super) fn draft<'a>(
     let footer_line = row![
         lucide::SQUARE_PEN
             .sized(style::scaled(style::rem(0.875)))
-            .color(cs.muted),
+            .color(cs.sidebar_muted),
         ellipsized_label(
             environment_name,
             style::text_xs(),
             style::ui_font(),
-            cs.muted
+            cs.sidebar_muted
         ),
     ]
     .align_y(Center)
     .spacing(HEADER_GAP)
     .width(Fill);
 
-    let body = column![thread_title(&draft.preview, cs.text, false), footer_line]
-        .spacing(META_TOP_GAP)
-        .width(Fill)
-        .into();
+    let body = column![
+        thread_title(&draft.preview, cs.sidebar_foreground, false),
+        footer_line
+    ]
+    .spacing(META_TOP_GAP)
+    .width(Fill)
+    .into();
 
     let content = Element::new(CardContent {
+        drag_source: None,
         header_left,
         idle_trailing,
         body,
@@ -1108,20 +1151,39 @@ fn pressable<'a>(
             .padding(0)
             .focusable(true)
             .style(move |_theme, status| {
+                let dark = style::is_dark(cs.sidebar);
                 let mut base = button::Style {
-                    text_color: cs.text,
+                    text_color: cs.sidebar_foreground,
                     border: border::rounded(CARD_RADIUS),
                     ..Default::default()
                 };
                 if selected {
-                    base.background = Some(cs.selected.into());
+                    base.background = Some(cs.sidebar_row_active.into());
+                    if !dark {
+                        base.border = border::rounded(CARD_RADIUS)
+                            .width(1)
+                            .color(cs.sidebar_border.scale_alpha(0.70));
+                        let active_luma = cs.sidebar_row_active.r * 0.2126
+                            + cs.sidebar_row_active.g * 0.7152
+                            + cs.sidebar_row_active.b * 0.0722;
+                        let sidebar_luma =
+                            cs.sidebar.r * 0.2126 + cs.sidebar.g * 0.7152 + cs.sidebar.b * 0.0722;
+                        if active_luma > sidebar_luma + 0.01 {
+                            base.shadow =
+                                style::shadow_alpha(style::ShadowLevel::Subtle, false, cs.opacity);
+                        }
+                    }
                 } else if matches!(status, Status::Hovered) {
-                    base.background = Some(cs.hover.into());
+                    base.background = Some(cs.sidebar_row_hover.into());
                 } else if matches!(status, Status::Pressed) {
-                    base.background = Some(cs.selected.into());
+                    base.background = Some(cs.sidebar_row_selected.into());
                 }
                 if menu_open || status == Status::Pressed {
-                    base.background = Some(cs.selected.into());
+                    base.background = Some(if selected {
+                        cs.sidebar_row_active.into()
+                    } else {
+                        cs.sidebar_row_selected.into()
+                    });
                     let opacity = if status == Status::Pressed {
                         0.75
                     } else {
@@ -1129,7 +1191,7 @@ fn pressable<'a>(
                     };
                     base.border = border::rounded(CARD_RADIUS)
                         .width(1)
-                        .color(cs.accent.scale_alpha(opacity));
+                        .color(cs.focus.scale_alpha(opacity));
                 }
                 base
             })
@@ -1143,4 +1205,162 @@ fn pressable<'a>(
             })
             .on_press(message),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::{
+        Event, Font, Padding, Pixels, Point, Rectangle, Renderer, Size,
+        advanced::{
+            Shell, clipboard,
+            layout::{Layout, Limits},
+            mouse,
+            renderer::Headless,
+            widget::Tree,
+        },
+        widget::Space,
+    };
+
+    use super::{CardContent, CardState, Element};
+
+    fn make_card() -> Element<'static, ()> {
+        Element::new(CardContent {
+            drag_source: None,
+            header_left: Space::new().width(80.0).height(14.0).into(),
+            idle_trailing: Space::new().width(24.0).height(14.0).into(),
+            body: Space::new().width(160.0).height(32.0).into(),
+            active_trailing: Some(Space::new().width(64.0).height(26.0).into()),
+            padding: Padding::new(8.0),
+            min_header_height: 16.0,
+            pin_actions: false,
+        })
+    }
+
+    fn layout_card(
+        card: &mut Element<'_, ()>,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        viewport: Size,
+    ) -> iced::advanced::layout::Node {
+        tree.diff(card.as_widget());
+        card.as_widget_mut()
+            .layout(tree, renderer, &Limits::new(Size::ZERO, viewport))
+    }
+
+    fn update_card(
+        card: &mut Element<'_, ()>,
+        tree: &mut Tree,
+        node: &iced::advanced::layout::Node,
+        renderer: &Renderer,
+        viewport: Size,
+        event: Event,
+        cursor: mouse::Cursor,
+    ) -> bool {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        card.as_widget_mut().update(
+            tree,
+            &event,
+            Layout::new(node),
+            cursor,
+            renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(viewport),
+        );
+        shell.is_layout_invalid()
+    }
+
+    #[tokio::test]
+    async fn card_content_preserves_height_and_keeps_actions_while_overlay_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(14.0), Some("tiny-skia"))
+            .await
+            .ok_or("tiny-skia renderer")?;
+        let viewport = Size::new(260.0, 120.0);
+        let mut card = make_card();
+        let mut tree = Tree::empty();
+
+        // Idle layout reserves space for the taller active_trailing slot.
+        let mut node = layout_card(&mut card, &mut tree, &renderer, viewport);
+        let idle_size = node.size();
+        let outside = Point::new(250.0, 110.0);
+        assert!(!update_card(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            viewport,
+            Event::Mouse(mouse::Event::CursorMoved { position: outside }),
+            mouse::Cursor::Available(outside),
+        ));
+
+        // Hovering switches to active_trailing without changing card height.
+        let inside = Point::new(40.0, 20.0);
+        assert!(update_card(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            viewport,
+            Event::Mouse(mouse::Event::CursorMoved { position: inside }),
+            mouse::Cursor::Available(inside),
+        ));
+        node = layout_card(&mut card, &mut tree, &renderer, viewport);
+        let hovered_size = node.size();
+        assert!(
+            (hovered_size.height - idle_size.height).abs() < 1e-3,
+            "card height shifted on hover: idle={} hovered={}",
+            idle_size.height,
+            hovered_size.height
+        );
+        assert!(!update_card(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            viewport,
+            Event::Mouse(mouse::Event::CursorMoved { position: inside }),
+            mouse::Cursor::Available(inside),
+        ));
+
+        // While an active_trailing overlay (e.g. tooltip) intercepts the cursor
+        // and hides base_cursor, actions stay visible without bouncing layout.
+        tree.state.downcast_mut::<CardState>().active_overlay_open = true;
+        assert!(
+            !update_card(
+                &mut card,
+                &mut tree,
+                &node,
+                &renderer,
+                viewport,
+                Event::Mouse(mouse::Event::CursorMoved { position: inside }),
+                mouse::Cursor::Unavailable,
+            ),
+            "open active overlay must not trigger layout invalidation bounce"
+        );
+
+        // Once the overlay closes while cursor is outside, layout invalidates once and settles.
+        tree.state.downcast_mut::<CardState>().active_overlay_open = false;
+        assert!(update_card(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            viewport,
+            Event::Mouse(mouse::Event::CursorMoved { position: outside }),
+            mouse::Cursor::Available(outside),
+        ));
+        node = layout_card(&mut card, &mut tree, &renderer, viewport);
+        assert!(!update_card(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            viewport,
+            Event::Mouse(mouse::Event::CursorMoved { position: outside }),
+            mouse::Cursor::Available(outside),
+        ));
+        Ok(())
+    }
 }

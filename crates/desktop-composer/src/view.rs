@@ -3,14 +3,14 @@ use ice::orchestration::{ModelSelection, Thread};
 use ice::provider::ProviderCatalogs;
 use ice_ui::Element;
 use iced::{
-    Border, Center, Color, Fill, Pixels, Shadow, Size, Theme, Vector, border,
+    Border, Center, Color, Fill, Pixels, Shadow, Size, Vector, border,
     keyboard::{Key, key::Named},
     widget::{Space, column, container, row, text, text_editor},
 };
 use shadcn_iced::{
     icon::lucide,
     primitive::{composition, composition::is_composing, focus},
-    textarea, tokens,
+    textarea,
 };
 
 use super::{Composer, Defaults, Draft, Message, active_run, model_picker};
@@ -83,6 +83,9 @@ impl Composer {
             ))
             .id(self.widget_id("composer-attach")),
             Space::new().width(Fill),
+        ]
+        .push(self.model_picker.context_meter(draft, picker_context, cs))
+        .push(
             self.model_picker
                 .view(
                     &draft.selection,
@@ -93,8 +96,8 @@ impl Composer {
                     cs,
                 )
                 .map(Message::ModelPicker),
-            self.primary_button(active, picker_context, settings.preferences),
-        ]
+        )
+        .push(self.primary_button(active, picker_context, settings.preferences, cs))
         .align_y(Center)
         .spacing((input_size * 0.35).clamp(3.0, 7.0));
 
@@ -111,12 +114,39 @@ impl Composer {
                 } else {
                     &queued.run.prompt
                 };
-                header.push(
-                    text(locale.queued_message(index + 1, &ice_desktop_client::short(prompt, 72)))
-                        .size(input_size)
-                        .color(cs.muted)
-                        .into(),
-                );
+                let preview = ice_desktop_client::short(prompt, 72);
+                let label = if !thread.metadata.queue_held
+                    && active.is_some_and(|run| {
+                        queued.run.steer_when_ready_run_id == Some(run.id) && run.is_compacting()
+                    }) {
+                    locale.after_compaction(&preview)
+                } else {
+                    locale.queued_message(index + 1, &preview)
+                };
+                let mut entry = row![text(label).size(input_size).color(cs.muted).width(Fill)]
+                    .align_y(Center)
+                    .spacing(6);
+                if thread.metadata.archived_at.is_none()
+                    && active.is_none_or(|run| {
+                        providers
+                            .and_then(|catalogs| catalogs.get(&run.model.instance_id))
+                            .is_some_and(|provider| queued.can_steer(run, provider.driver))
+                    })
+                {
+                    entry = entry.push(
+                        style::control(locale.send_now(), ButtonStyle::Quiet)
+                            .size(shadcn_iced::button::Size::Sm)
+                            .text_size(input_size)
+                            .disabled(self.sending_queued)
+                            .on_press_maybe((!self.sending_queued).then_some(
+                                Message::SendQueued {
+                                    queued: queued.run.id,
+                                    target: active.map(|run| run.id),
+                                },
+                            )),
+                    );
+                }
+                header.push(entry.into());
             }
         }
         if !draft.files.is_empty() {
@@ -230,13 +260,13 @@ impl Composer {
             column![editor, controls].spacing(5)
         ]
         .spacing(spacing);
-        let shell = focus::FocusWithin::new(body, shell_style)
+        let shell = focus::FocusWithin::new(body, move |_theme, status| shell_style(cs, status))
             .padding([input_size * 0.45, input_size * 0.65])
             .width(Fill);
         let mut layers = iced::widget::stack![
             container(shell)
                 .id(self.widget_id("composer-shell"))
-                .style(shell_surface)
+                .style(move |_| shell_surface(cs))
         ];
         if self.suggestions_presence.is_mounted()
             && let Some(menu) = self
@@ -278,43 +308,31 @@ impl Composer {
     }
 }
 
-fn shell_surface(theme: &Theme) -> container::Style {
-    let dark = theme.extended_palette().is_dark;
-    let fill = if dark {
-        tokens(theme).palette.card
-    } else {
-        Color::WHITE
-    };
-    let shadow = if dark {
-        Shadow {
-            color: Color::BLACK.scale_alpha(0.38),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 22.0,
-        }
+fn shell_surface(cs: Colors) -> container::Style {
+    // Matches `ComposerSurface` + `--shadow-composer` in `refrence/t3code`:
+    // soft 1px/2px lift in light mode and flat glass surface in dark mode.
+    let shadow = if cs.dark {
+        Shadow::default()
     } else {
         Shadow {
-            color: Color::BLACK.scale_alpha(0.08),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
+            color: Color::from_rgba8(0, 0, 0, 0.05 * cs.opacity),
+            offset: Vector::new(0.0, 1.0),
+            blur_radius: 3.0,
         }
     };
     container::Style {
-        background: Some(fill.into()),
+        background: Some(cs.composer_surface.into()),
         border: border::rounded(SHELL_RADIUS),
         shadow,
         ..Default::default()
     }
 }
 
-fn shell_style(theme: &Theme, status: focus::Status) -> focus::Style {
-    let dark = theme.extended_palette().is_dark;
-    let palette = tokens(theme).palette;
+fn shell_style(cs: Colors, status: focus::Status) -> focus::Style {
     let border_color = if status.focused {
-        palette.ring.scale_alpha(if dark { 0.50 } else { 0.40 })
-    } else if dark {
-        palette.border.scale_alpha(0.32)
+        cs.focus.scale_alpha(if cs.dark { 0.55 } else { 0.48 })
     } else {
-        Color::BLACK.scale_alpha(0.055)
+        cs.composer_border
     };
     focus::Style {
         border: Border {

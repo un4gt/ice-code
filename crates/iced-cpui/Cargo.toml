@@ -11,3 +11,6 @@ iced_tiny_skia = { version = "0.14.1", default-features = false, features = ["ge
 log = "0.4"
 softbuffer = { version = "0.4", default-features = false }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+
+[target.'cfg(windows)'.dependencies]
+ice-iced-text = { path = "../iced-text" }

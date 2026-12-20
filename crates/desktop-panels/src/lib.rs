@@ -15,6 +15,26 @@ pub mod pull_request;
 pub mod search;
 pub mod sidebar;
 
+struct Scroll {
+    id: iced::widget::Id,
+    offset: iced::widget::scrollable::AbsoluteOffset,
+}
+
+impl Default for Scroll {
+    fn default() -> Self {
+        Self {
+            id: iced::widget::Id::unique(),
+            offset: Default::default(),
+        }
+    }
+}
+
+impl Scroll {
+    fn restore<M>(&self) -> iced::Task<M> {
+        iced::widget::operation::scroll_to(self.id.clone(), self.offset)
+    }
+}
+
 pub fn conversation_directory<'a>(
     project: Option<&'a Project>,
     thread: Option<&'a Thread>,

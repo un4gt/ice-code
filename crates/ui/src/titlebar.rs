@@ -53,11 +53,14 @@ pub fn drag_region<'a, M: Clone + 'a>(
 }
 
 pub fn brand<'a, M: 'a>(content: Element<'a, M>, width: f32, cs: Colors) -> Element<'a, M> {
-    container(content)
-        .width(width)
-        .height(Fill)
-        .style(move |_| container::Style::default().background(cs.sidebar))
-        .into()
+    container(row![
+        container(content).width(Fill).height(Fill),
+        style::hairline_v(cs.sidebar_divider),
+    ])
+    .width(width)
+    .height(Fill)
+    .style(move |_| container::Style::default().background(cs.sidebar))
+    .into()
 }
 
 pub fn brand_button<'a, M: Clone + 'a>(
@@ -86,7 +89,7 @@ pub fn panel_button<'a, M: Clone + 'a>(
 
 pub fn divider<'a, M: 'a>(cs: Colors) -> Element<'a, M> {
     container(Space::new().width(1).height(14))
-        .style(move |_| container::Style::default().background(cs.border_subtle))
+        .style(move |_| container::Style::default().background(cs.toolbar_border))
         .into()
 }
 

@@ -43,9 +43,11 @@ pub const fn rem(value: f32) -> f32 {
     12.8 * value
 }
 
-/// Default logical font size (in pixels) for compact desktop dropdowns and menus.
-/// Matches `text_sm` (`0.875rem = 11.2px`, rendering at `14px` under 125% DPI).
-pub const DEFAULT_TEXT_SIZE: f32 = rem(0.875);
+/// Reference size of one interface rem, before the window's DPI transform.
+pub const DEFAULT_UI_SIZE: u8 = 14;
+
+/// Compact labels, menu items and settings rows use the web UI's text-sm ratio.
+pub const DEFAULT_TEXT_SIZE: f32 = DEFAULT_UI_SIZE as f32 * 0.875;
 
 /// Corner radius for floating menus, select popups, and popover surfaces.
 pub const PANEL_RADIUS: f32 = 12.0;
@@ -76,9 +78,9 @@ pub fn floating_shadow(theme: &Theme) -> Shadow {
         }
     } else {
         Shadow {
-            color: Color::from_rgba8(15, 23, 42, 0.10),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
+            color: Color::from_rgba8(0, 0, 0, 0.085),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 20.0,
         }
     }
 }
@@ -93,9 +95,9 @@ pub fn subtle_shadow(theme: &Theme) -> Shadow {
         }
     } else {
         Shadow {
-            color: Color::from_rgba8(15, 23, 42, 0.06),
+            color: Color::from_rgba8(0, 0, 0, 0.05),
             offset: Vector::new(0.0, 1.0),
-            blur_radius: 4.0,
+            blur_radius: 3.0,
         }
     }
 }

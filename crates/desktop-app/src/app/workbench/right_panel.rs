@@ -182,7 +182,7 @@ impl Update {
 struct Surfaces {
     ratio: Option<f32>,
     checkout: Option<PathBuf>,
-    return_to_diff: bool,
+    return_to_diff: Option<PathBuf>,
     tabs: Tabs,
     files: files::Panel,
     diff: diff::Panel,
@@ -287,6 +287,26 @@ impl Panel {
         view.side_chat.dismiss(&id)
     }
 
+    pub(super) fn insert_thread(
+        &mut self,
+        id: &str,
+        environment: &ice::environment::EnvironmentIdentity,
+        thread: &Thread,
+    ) -> Task<Message> {
+        if !self.is_side_chat_visible(id) {
+            return Task::none();
+        }
+        let Some(scope) = self.scope.clone() else {
+            return Task::none();
+        };
+        let Some(view) = self.current_mut() else {
+            return Task::none();
+        };
+        view.side_chat
+            .insert_thread(id, environment, thread)
+            .map(move |msg| Message::surface(scope.clone(), SurfaceMessage::SideChat(msg)))
+    }
+
     pub(super) fn side_chat_image(&self, thread_id: &str, source: &str) -> Option<&ImageState> {
         self.current()?.side_chat.image(thread_id, source)
     }
@@ -369,6 +389,8 @@ impl Panel {
         for SavedPanel { scope, tabs } in saved {
             let mut restored = Tabs {
                 layout: tabs.layout,
+                explorer_open: tabs.explorer_open,
+                explorer_width: tabs.explorer_width,
                 ..Tabs::default()
             };
             for surface in tabs.opened {
@@ -430,17 +452,29 @@ impl Panel {
     }
 
     #[cfg(windows)]
-    pub(super) fn accessible_diff(
+    pub(super) fn accessible_controls(
         &self,
         controls: &mut std::collections::HashMap<
             iced::widget::Id,
             crate::app::accessibility::Control<crate::app::workbench::Message>,
         >,
     ) {
-        if let Some(scope) = self.scope.as_ref()
-            && let Some(view) = self.current()
-            && view.tabs.active == Some(Surface::Diff)
-        {
+        let Some((scope, view)) = self.scope.as_ref().zip(self.current()) else {
+            return;
+        };
+        for tab in &view.tabs.opened {
+            if let Surface::File(path) = tab {
+                let label = i18n::current().close_surface(&files::mention_path(path));
+                controls.insert(
+                    format!("close-{}", tab.close_id()).into(),
+                    crate::app::accessibility::Control::button(
+                        &label,
+                        super::Message::RightPanel(Message::Close(tab.clone())),
+                    ),
+                );
+            }
+        }
+        if view.tabs.active == Some(Surface::Diff) {
             view.diff.accessible_controls(controls, |message| {
                 crate::app::workbench::Message::RightPanel(Message::surface(
                     scope.clone(),
@@ -887,14 +921,19 @@ impl Panel {
         if !view.tabs.close(surface) {
             return (Task::none(), None);
         }
-        if *surface == Surface::Files
-            && std::mem::take(&mut view.return_to_diff)
+        if let Surface::File(path) = surface
+            && view.return_to_diff.as_ref() == Some(path)
             && active
             && view.tabs.opened.contains(&Surface::Diff)
         {
             view.tabs.active = Some(Surface::Diff);
         }
         cleanup_closed_surface(view, surface, delete_unused_side_chat, session);
+        if matches!(surface, Surface::File(_) | Surface::Files) && view.tabs.opened.is_empty() {
+            view.tabs.layout = Layout::Closed;
+            self.animate_layout();
+            return (Task::none(), None);
+        }
         let (task, terminal) = if active {
             self.load_active(session, workspace)
         } else {
@@ -992,7 +1031,7 @@ impl Panel {
             .filter(|scope| {
                 scope.environment == env_id
                     && self.layout() != Layout::Closed
-                    && self.active() == Some(&Surface::Files)
+                    && matches!(self.active(), Some(Surface::File(_)))
             })
             .cloned();
         let mut reload = Task::none();
@@ -1031,6 +1070,10 @@ impl Panel {
             Some(Surface::Files) => view
                 .files
                 .open(session, &scope.project)
+                .map(SurfaceMessage::Files),
+            Some(Surface::File(path)) => view
+                .files
+                .resume_file(session, &scope.project, path)
                 .map(SurfaceMessage::Files),
             Some(Surface::Diff) => view
                 .diff
@@ -1098,14 +1141,41 @@ impl Panel {
         let Some(view) = self.surfaces.get_mut(&scope) else {
             return Update::none();
         };
+        let files_active = self.scope.as_ref() == Some(&scope)
+            && matches!(view.tabs.active, Some(Surface::Files | Surface::File(_)));
         match message {
-            SurfaceMessage::Files(files::Message::AddToChat(path))
-                if self.scope.as_ref() == Some(&scope)
-                    && view.tabs.active == Some(Surface::Files) =>
-            {
+            SurfaceMessage::Files(files::Message::AddToChat(path)) if files_active => {
                 Update::effect(Effect::AddFileToChat(files::mention_path(&path)))
             }
             SurfaceMessage::Files(message) => {
+                match &message {
+                    files::Message::Select(_)
+                    | files::Message::Browse
+                    | files::Message::ToggleExplorer
+                    | files::Message::ResizeExplorer(_)
+                        if !files_active =>
+                    {
+                        return Update::none();
+                    }
+                    files::Message::Select(path) => view.tabs.open_file(path.clone()),
+                    files::Message::Browse => {
+                        view.tabs.activate(Surface::Files);
+                        return Update::from_pair(
+                            self.load_active(Some(session), &backend.workspace),
+                        );
+                    }
+                    files::Message::ToggleExplorer => {
+                        view.tabs.explorer_open = !view.tabs.explorer_open;
+                        return Update::from_pair(
+                            self.load_active(Some(session), &backend.workspace),
+                        );
+                    }
+                    files::Message::ResizeExplorer(width) => {
+                        view.tabs.explorer_width = Some(*width);
+                        return Update::none();
+                    }
+                    _ => {}
+                }
                 let task = view
                     .files
                     .update(message, session, &scope.project)
@@ -1122,7 +1192,7 @@ impl Panel {
                         if self.scope.as_ref() == Some(&scope)
                             && view.tabs.active == Some(Surface::Diff) =>
                     {
-                        view.return_to_diff = true;
+                        view.return_to_diff = Some(path.clone());
                         Update::task(show_file(view, scope, path, session))
                     }
                     diff::Action::OpenFile(_) => Update::none(),
@@ -1232,6 +1302,14 @@ impl Panel {
                 };
                 let (full_name, display_name, icon_el): (String, String, Element<'a, Message>) =
                     match surface {
+                        Surface::File(path) => {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            (
+                                files::mention_path(path),
+                                sidebar::short(&name, 24),
+                                lucide::FILE.sized(13).into(),
+                            )
+                        }
                         Surface::SideChat(id) => {
                             let thread = workspace.threads.get(id).map(std::sync::Arc::as_ref);
                             let full = thread
@@ -1254,9 +1332,9 @@ impl Panel {
                     ),
                     None => (display_name, Some(Message::Select(surface.clone()))),
                 };
-                let title_button = style::control_with(
+                let mut title_button = style::control_with(
                     row![
-                        icon_el,
+                        container(icon_el).width(16).center_x(16),
                         style::ui_text(display_name).size(style::scaled(12.0)),
                     ]
                     .spacing(5)
@@ -1266,13 +1344,17 @@ impl Panel {
                 .size(Size::Xs)
                 .padding_x(7.0)
                 .on_press_maybe(select);
-                let title: Element<'a, Message> = if matches!(surface, Surface::SideChat(_)) {
-                    ice_ui::tooltip::tooltip(title_button, full_name.clone()).into()
-                } else if session.is_some() && selected {
-                    ice_ui::tooltip::tooltip(title_button, terminal.selected_status()).into()
-                } else {
-                    title_button.into()
-                };
+                if selected {
+                    title_button = title_button.without_background();
+                }
+                let title: Element<'a, Message> =
+                    if matches!(surface, Surface::SideChat(_) | Surface::File(_)) {
+                        ice_ui::tooltip::tooltip(title_button, full_name.clone()).into()
+                    } else if session.is_some() && selected {
+                        ice_ui::tooltip::tooltip(title_button, terminal.selected_status()).into()
+                    } else {
+                        title_button.into()
+                    };
                 let tab_row = if session.is_some() && multiple_terminals {
                     title
                 } else {
@@ -1281,19 +1363,35 @@ impl Panel {
                         ButtonStyle::Quiet,
                         Some(Message::Close(surface.clone())),
                     )
-                    .size(Size::IconXs);
+                    .size(Size::IconXs)
+                    .width(18.0)
+                    .height(18.0);
                     let background = if selected {
                         colors.selected
                     } else {
-                        colors.background
+                        colors.hover
                     };
                     let close = container(ice_ui::tooltip::tooltip(
                         close,
                         locale.close_surface(&full_name),
                     ))
                     .id(format!("close-{}", surface.close_id()))
-                    .style(move |_| container::Style::default().background(background));
-                    hover(title, container(close).padding([0, 4]).center_y(Fill))
+                    .style(move |_| container::Style {
+                        background: Some(background.into()),
+                        border: iced::border::rounded(5.0),
+                        ..Default::default()
+                    });
+                    hover(
+                        title,
+                        container(close)
+                            .padding(iced::Padding {
+                                top: 0.0,
+                                right: 0.0,
+                                bottom: 0.0,
+                                left: 7.0,
+                            })
+                            .center_y(Fill),
+                    )
                 };
                 let tab_row = mouse_area(tab_row).on_middle_press(Message::Close(surface.clone()));
                 let mut tab_menu = menu().min_width(style::scaled(168.0));
@@ -1359,6 +1457,18 @@ impl Panel {
         if let Some((scope, view)) = self.scope.as_ref().zip(self.current()) {
             let child = match view.tabs.active.as_ref() {
                 Some(Surface::Files) => Some(view.files.view(colors).map(SurfaceMessage::Files)),
+                Some(Surface::File(path)) => Some(
+                    view.files
+                        .view_file(
+                            path,
+                            colors,
+                            panel_width,
+                            view.tabs
+                                .explorer_open
+                                .then_some(view.tabs.explorer_width.unwrap_or(256)),
+                        )
+                        .map(SurfaceMessage::Files),
+                ),
                 Some(Surface::Diff) => Some(
                     view.diff
                         .view(colors, preferences.diff_layout)
@@ -1437,8 +1547,26 @@ fn cleanup_closed_surface(
     session: Option<&Session>,
 ) {
     match surface {
-        Surface::Files => view.files.release_cache(),
-        Surface::Diff => view.diff.release_cache(),
+        Surface::Files | Surface::File(_) => {
+            if let Surface::File(path) = surface {
+                view.files.close_file(path);
+                if view.return_to_diff.as_ref() == Some(path) {
+                    view.return_to_diff = None;
+                }
+            }
+            if !view
+                .tabs
+                .opened
+                .iter()
+                .any(|tab| matches!(tab, Surface::Files | Surface::File(_)))
+            {
+                view.files.release_cache();
+            }
+        }
+        Surface::Diff => {
+            view.return_to_diff = None;
+            view.diff.release_cache();
+        }
         Surface::PullRequest => view.pull_request.close(),
         Surface::Terminal => {}
         Surface::SideChat(id) => {
@@ -1461,10 +1589,14 @@ fn layout_targets(layout: Layout) -> (f32, f32) {
 fn show_file(view: &mut Surfaces, scope: Scope, path: PathBuf, session: &Session) -> Task<Message> {
     view.files
         .set_checkout(session, &scope.project, view.checkout.as_deref());
-    view.tabs.activate(Surface::Files);
-    view.files
-        .open_file(session, &scope.project, path)
-        .map(move |message| Message::surface(scope.clone(), SurfaceMessage::Files(message)))
+    let task = if path.as_os_str().is_empty() || path == std::path::Path::new(".") {
+        view.tabs.activate(Surface::Files);
+        view.files.open(session, &scope.project)
+    } else {
+        view.tabs.open_file(path.clone());
+        view.files.open_file(session, &scope.project, path)
+    };
+    task.map(move |message| Message::surface(scope.clone(), SurfaceMessage::Files(message)))
 }
 
 fn launcher(

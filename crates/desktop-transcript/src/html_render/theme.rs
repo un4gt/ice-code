@@ -38,15 +38,15 @@ pub(super) fn viewport(cs: Colors, width: u32, zoom: f32) -> Viewport {
     let scale = f32::from_bits(SCALE.load(Ordering::Relaxed)) * zoom;
     let accent = css(graphic_color_on(cs.accent, cs.background));
     let variables = json!({
-        "--background":css(cs.background),"--foreground":css(cs.text),"--muted":css(cs.surface_subtle),
-        "--muted-foreground":css(cs.muted),"--card":css(cs.surface),"--card-foreground":css(cs.text),
-        "--popover":css(cs.surface_overlay),"--popover-foreground":css(cs.text),"--secondary":css(cs.elevated),
-        "--secondary-foreground":css(cs.text),"--border":css(cs.border),"--input":css(cs.border),
-        "--ring":css(cs.accent),"--primary":css(cs.accent),"--primary-foreground":css(cs.accent_foreground),
-        "--accent":accent,"--accent-foreground":css(cs.accent_foreground),"--accent-surface":css(cs.selected),
-        "--accent-surface-foreground":css(cs.text),"--destructive":css(cs.danger),"--destructive-foreground":css(cs.danger_foreground),
+        "--background":css(cs.background),"--foreground":css(cs.text),"--muted":css(cs.muted_surface),
+        "--muted-foreground":css(cs.muted_foreground),"--card":css(cs.surface),"--card-foreground":css(cs.text),
+        "--popover":css(cs.surface_overlay),"--popover-foreground":css(cs.text),"--secondary":css(cs.secondary),
+        "--secondary-foreground":css(cs.secondary_foreground),"--border":css(cs.border),"--input":css(cs.input),
+        "--ring":css(cs.focus),"--primary":css(cs.message_action),"--primary-foreground":css(cs.message_action_foreground),
+        "--accent":accent,"--accent-foreground":css(cs.accent_foreground),"--accent-surface":css(cs.accent_surface),
+        "--accent-surface-foreground":css(cs.accent_surface_foreground),"--destructive":css(cs.danger),"--destructive-foreground":css(cs.danger_foreground),
         "--warning":css(cs.warning),"--success":css(cs.success),"--info":css(cs.accent),
-        "--code-background":css(cs.terminal_background),"--code-foreground":css(cs.terminal_foreground),
+        "--code-background":css(cs.code_background),"--code-foreground":css(cs.code_foreground),
         "--chart-1":accent,"--chart-2":css(cs.success),"--chart-3":css(cs.warning),
         "--chart-4":if cs.dark{"#cf9ceb"}else{"#8252a8"},"--chart-5":if cs.dark{"#88cdd0"}else{"#287c84"},
         "--chart-6":css(cs.danger),"--radius":"0.625rem","--font-sans":"system-ui, sans-serif","--font-mono":"ui-monospace, monospace"

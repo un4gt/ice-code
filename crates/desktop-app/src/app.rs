@@ -472,6 +472,12 @@ impl Desktop {
                 self.shutdown().chain(iced::exit())
             }
             Message::Backend(message) => match self.backend.update(message) {
+                backend::Action::ProvidersChanged => {
+                    if let Some(providers) = &self.backend.providers {
+                        self.settings.sync_local_providers(providers);
+                    }
+                    Task::none()
+                }
                 backend::Action::None => {
                     #[cfg(windows)]
                     if let Some(error) = &self.backend.error
@@ -1730,6 +1736,51 @@ mod visual_snapshot_tests {
             )?;
         }
 
+        // 3b: Full workbench snapshots across all named built-in themes (Light & Dark).
+        for &(theme_id, _) in ice::environment::BUILT_IN_THEMES {
+            if theme_id == ice::environment::DEFAULT_THEME_ID {
+                continue;
+            }
+            for (mode, mode_label) in [
+                (ice::environment::Appearance::Light, "light"),
+                (ice::environment::Appearance::Dark, "dark"),
+            ] {
+                let mut settings = Settings::load_for_test(temp_userdata.path());
+                settings.preferences.show_details = true;
+                settings.preferences.typography.apply_ui();
+                let prefs = ice::environment::ThemePreferences {
+                    default_theme: theme_id.to_owned(),
+                    default_theme_set_at: "2026-01-01T00:00:00Z".to_owned(),
+                    default_appearance: Some(mode),
+                    default_appearance_set_at: "2026-01-02T00:00:00Z".to_owned(),
+                    ..Default::default()
+                };
+                let app_theme = AppTheme::new(
+                    settings.preferences.appearance,
+                    &prefs,
+                    settings.system_theme,
+                );
+                let theme = app_theme.theme();
+                let cs = app_theme.colors();
+                let view = workbench.view_with_colors(
+                    &backend,
+                    &settings,
+                    app_theme.appearance(),
+                    cs,
+                    viewport,
+                    false,
+                );
+                render_and_save(
+                    &mut renderer,
+                    view,
+                    &theme,
+                    cs.sidebar,
+                    cs.text,
+                    &out_dir.join(format!("{theme_id}_{mode_label}_workbench.png")),
+                )?;
+            }
+        }
+
         // 4: Empty state snapshot in Light theme.
         {
             let empty_backend = Backend::default();
@@ -1762,10 +1813,13 @@ mod visual_snapshot_tests {
             )?;
         }
 
-        // 5: Settings modal snapshot in Graphite theme.
-        {
+        // 5: Settings modal snapshots in Light and Graphite themes.
+        for (appearance, filename) in [
+            (Appearance::Light, "light_settings.png"),
+            (Appearance::Graphite, "graphite_settings.png"),
+        ] {
             let mut settings = Settings::load_for_test(temp_userdata.path());
-            settings.preferences.appearance = Appearance::Graphite;
+            settings.preferences.appearance = appearance;
             settings.show(None);
             let _ = settings.update(settings::Message::Page(settings::Page::Appearance));
             settings.preferences.typography.apply_ui();
@@ -1790,7 +1844,7 @@ mod visual_snapshot_tests {
                 &theme,
                 cs.sidebar,
                 cs.text,
-                &out_dir.join("graphite_settings.png"),
+                &out_dir.join(filename),
             )?;
         }
 

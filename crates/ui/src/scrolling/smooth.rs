@@ -79,6 +79,11 @@ impl State {
             self.reset();
             return None;
         }
+        if let Some(prev) = self.last_frame
+            && now <= prev
+        {
+            return None;
+        }
         let dt = self.last_frame.map_or(FIRST_FRAME_DT, |prev| {
             now.saturating_duration_since(prev)
                 .as_secs_f32()
@@ -247,6 +252,9 @@ impl<Message> Widget<Message, Theme, Renderer> for SmoothScroll<'_, Message> {
                     child, event, layout, cursor, renderer, clipboard, shell, viewport,
                 );
                 let Some(synthetic) = state.advance(*now) else {
+                    if state.has_remaining() {
+                        shell.request_redraw();
+                    }
                     return;
                 };
                 // Run the synthetic wheel tick in a sub-shell so RedrawRequested is never marked
@@ -377,8 +385,8 @@ mod tests {
         }
     }
 
-    fn read_offset(
-        element: &mut Element<'_, ()>,
+    fn read_offset<M>(
+        element: &mut Element<'_, M>,
         tree: &mut Tree,
         renderer: &Renderer,
         viewport: Size,
@@ -395,14 +403,20 @@ mod tests {
         reader.0.unwrap_or(0.0)
     }
 
-    fn dispatch(
-        element: &mut Element<'_, ()>,
+    struct DispatchResult<M> {
+        captured: bool,
+        messages: Vec<M>,
+        redraw: window::RedrawRequest,
+    }
+
+    fn dispatch_with_shell<M>(
+        element: &mut Element<'_, M>,
         tree: &mut Tree,
         renderer: &Renderer,
         viewport: Size,
         event: Event,
         cursor: Point,
-    ) -> bool {
+    ) -> DispatchResult<M> {
         tree.diff(element.as_widget());
         let node =
             element
@@ -420,7 +434,24 @@ mod tests {
             &mut shell,
             &Rectangle::with_size(viewport),
         );
-        shell.is_event_captured()
+        let captured = shell.is_event_captured();
+        let redraw = shell.redraw_request();
+        DispatchResult {
+            captured,
+            messages,
+            redraw,
+        }
+    }
+
+    fn dispatch(
+        element: &mut Element<'_, ()>,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        viewport: Size,
+        event: Event,
+        cursor: Point,
+    ) -> bool {
+        dispatch_with_shell(element, tree, renderer, viewport, event, cursor).captured
     }
 
     #[tokio::test]
@@ -517,6 +548,115 @@ mod tests {
             );
             let after_pixels = read_offset(&mut el, &mut tree, &renderer, viewport);
             assert!((after_pixels - (prev + 42.0)).abs() < 1.0);
+        });
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn smooth_scroll_ignores_duplicate_same_instant_redraw_and_keeps_animating()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(14.0), Some("tiny-skia"))
+            .await
+            .ok_or("tiny-skia renderer")?;
+        let viewport = Size::new(400.0, 300.0);
+        let center = Point::new(200.0, 150.0);
+        let make = || {
+            smooth(
+                scrollable(Space::new().width(Fill).height(3000.0))
+                    .width(Fill)
+                    .height(Fill)
+                    .on_scroll(|vp| vp.absolute_offset().y),
+            )
+        };
+
+        motion::with_enabled_for_test(true, || {
+            let mut tree = Tree::empty();
+            let mut el = make();
+            let wheel = dispatch_with_shell(
+                &mut el,
+                &mut tree,
+                &renderer,
+                viewport,
+                Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+                }),
+                center,
+            );
+            assert!(wheel.captured);
+            assert_eq!(wheel.messages.len(), 1);
+            assert_eq!(wheel.redraw, window::RedrawRequest::NextFrame);
+
+            let mut now = Instant::now();
+            let mut prev = read_offset(&mut el, &mut tree, &renderer, viewport);
+            for frame in 0..30 {
+                now += Duration::from_millis(16);
+                let first_pass = dispatch_with_shell(
+                    &mut el,
+                    &mut tree,
+                    &renderer,
+                    viewport,
+                    Event::Window(window::Event::RedrawRequested(now)),
+                    center,
+                );
+                assert!(!first_pass.captured);
+                let after_first = read_offset(&mut el, &mut tree, &renderer, viewport);
+                assert!(
+                    after_first >= prev - 1e-3,
+                    "frame {frame} regressed: {prev} -> {after_first}"
+                );
+
+                // iced_winit re-dispatches RedrawRequested with the exact same Instant after
+                // handling on_scroll messages; this pass must not step again or emit messages,
+                // while still keeping NextFrame requested if momentum remains.
+                let duplicate_pass = dispatch_with_shell(
+                    &mut el,
+                    &mut tree,
+                    &renderer,
+                    viewport,
+                    Event::Window(window::Event::RedrawRequested(now)),
+                    center,
+                );
+                assert!(!duplicate_pass.captured);
+                assert!(
+                    duplicate_pass.messages.is_empty(),
+                    "frame {frame} duplicate same-Instant RedrawRequested must not publish messages"
+                );
+                let after_duplicate = read_offset(&mut el, &mut tree, &renderer, viewport);
+                assert!(
+                    (after_duplicate - after_first).abs() < 1e-3,
+                    "frame {frame} duplicate RedrawRequested moved offset: {after_first} -> {after_duplicate}"
+                );
+                if frame == 0 {
+                    assert_eq!(
+                        first_pass.messages.len(),
+                        1,
+                        "first animation frame should emit one scroll message"
+                    );
+                    assert_eq!(
+                        duplicate_pass.redraw,
+                        window::RedrawRequest::NextFrame,
+                        "duplicate same-Instant pass must keep requesting NextFrame while momentum remains"
+                    );
+                }
+                prev = after_duplicate;
+            }
+
+            assert!(
+                (prev - 150.0).abs() < 1.0,
+                "expected settled offset ~150px across frames, got {prev}"
+            );
+
+            now += Duration::from_millis(16);
+            let settled = dispatch_with_shell(
+                &mut el,
+                &mut tree,
+                &renderer,
+                viewport,
+                Event::Window(window::Event::RedrawRequested(now)),
+                center,
+            );
+            assert!(settled.messages.is_empty());
+            assert_eq!(settled.redraw, window::RedrawRequest::Wait);
         });
         Ok(())
     }

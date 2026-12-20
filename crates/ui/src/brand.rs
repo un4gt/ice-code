@@ -8,10 +8,24 @@ use iced::{Color, Element, widget::image, window};
 use resvg::{tiny_skia, usvg};
 use shadcn_iced::icon::lucide;
 
-const MAX_TINT_CACHE: usize = 128;
+const MAX_CACHED_ICONS: usize = 128;
+type IconKey = (&'static str, u32, Option<[u8; 3]>);
 
-type TintKey = (&'static str, u32, [u8; 3]);
-type TintCache = HashMap<TintKey, image::Handle>;
+fn cached_icon(key: IconKey, render: impl FnOnce() -> image::Handle) -> image::Handle {
+    static CACHE: LazyLock<Mutex<HashMap<IconKey, image::Handle>>> = LazyLock::new(Mutex::default);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(handle) = cache.get(&key) {
+        return handle.clone();
+    }
+    if cache.len() >= MAX_CACHED_ICONS {
+        cache.clear();
+    }
+    let handle = render();
+    cache.insert(key, handle.clone());
+    handle
+}
 
 fn rasterize_svg(bytes: &[u8], px: u32) -> Option<tiny_skia::Pixmap> {
     let options = usvg::Options {
@@ -68,18 +82,11 @@ impl SvgMask {
     }
 
     pub fn tinted(&self, key: &'static str, color: Color) -> image::Handle {
-        let [r, g, b, _] = Color { a: 1.0, ..color }.into_rgba8();
-        let cache_key = (key, self.px, [r, g, b]);
-        static CACHE: LazyLock<Mutex<TintCache>> = LazyLock::new(Mutex::default);
-        let mut cache = CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(handle) = cache.get(&cache_key) {
-            return handle.clone();
-        }
-        if cache.len() >= MAX_TINT_CACHE {
-            cache.clear();
-        }
+        let [r, g, b, _] = color.into_rgba8();
+        cached_icon((key, self.px, Some([r, g, b])), || self.colorize([r, g, b]))
+    }
+
+    fn colorize(&self, [r, g, b]: [u8; 3]) -> image::Handle {
         let mut rgba = Vec::with_capacity(self.alpha.len() * 4);
         for &a in &self.alpha {
             if a > 0 {
@@ -88,9 +95,7 @@ impl SvgMask {
                 rgba.extend_from_slice(&[0, 0, 0, 0]);
             }
         }
-        let handle = image::Handle::from_rgba(self.px, self.px, rgba);
-        cache.insert(cache_key, handle.clone());
-        handle
+        image::Handle::from_rgba(self.px, self.px, rgba)
     }
 }
 
@@ -123,70 +128,109 @@ pub fn provider_icon<M: 'static>(
     color: Color,
     size: u32,
 ) -> Element<'static, M> {
-    macro_rules! provider_mark {
-        ($name:literal) => {{
-            static MASK: LazyLock<SvgMask> = LazyLock::new(|| {
-                SvgMask::from_svg(
-                    include_bytes!(concat!("../../../assets/providers/", $name, ".svg")),
-                    36,
-                )
-            });
-            MASK.tinted(concat!("provider/", $name), color)
-        }};
+    // Keep the original oversampled textures in views without window metrics.
+    let pixels = match driver {
+        Some(ProviderDriver::Codex | ProviderDriver::Pi) => 36,
+        _ => 48,
+    };
+    provider_image(
+        driver,
+        color,
+        size as f32,
+        pixels,
+        image::FilterMethod::default(),
+    )
+}
+
+/// Fit an icon to a logical slot with one raster sample per display pixel.
+pub fn provider_icon_at_scale<M: 'static>(
+    driver: Option<ProviderDriver>,
+    color: Color,
+    size: u32,
+    scale_factor: f32,
+) -> Element<'static, M> {
+    // Keep the slot stable across monitors and fit a whole number of pixels inside it.
+    let pixels = (size as f32 * scale_factor).floor() as u32;
+    if !(1..=128).contains(&pixels) {
+        return provider_icon(driver, color, size);
     }
+    let icon = provider_image(
+        driver,
+        color,
+        pixels as f32 / scale_factor,
+        pixels,
+        image::FilterMethod::Nearest,
+    );
+    iced::widget::container(icon).center(size).into()
+}
+
+fn provider_image<M: 'static>(
+    driver: Option<ProviderDriver>,
+    color: Color,
+    size: f32,
+    pixels: u32,
+    filter: image::FilterMethod,
+) -> Element<'static, M> {
+    let tinted = |key, bytes: &[u8]| {
+        let [r, g, b, _] = color.into_rgba8();
+        cached_icon((key, pixels, Some([r, g, b])), || {
+            SvgMask::from_svg(bytes, pixels).colorize([r, g, b])
+        })
+    };
+    let original = |key, bytes: &[u8]| cached_icon((key, pixels, None), || svg_rgba(bytes, pixels));
     let handle = match driver {
-        Some(ProviderDriver::Codex) => provider_mark!("codex"),
-        Some(ProviderDriver::Claude) => {
-            static ICON: LazyLock<image::Handle> = LazyLock::new(|| {
-                svg_rgba(include_bytes!("../../../assets/providers/claude.svg"), 48)
-            });
-            ICON.clone()
+        Some(ProviderDriver::Codex) => tinted(
+            "provider/codex",
+            include_bytes!("../../../assets/providers/codex.svg"),
+        ),
+        Some(ProviderDriver::Pi) => tinted(
+            "provider/pi",
+            include_bytes!("../../../assets/providers/pi.svg"),
+        ),
+        Some(ProviderDriver::Claude) => original(
+            "provider/claude",
+            include_bytes!("../../../assets/providers/claude.svg"),
+        ),
+        Some(ProviderDriver::OpenCode) if crate::style::is_dark(color) => original(
+            "provider/opencode",
+            include_bytes!("../../../assets/providers/opencode.svg"),
+        ),
+        Some(ProviderDriver::OpenCode) => original(
+            "provider/opencode-dark",
+            include_bytes!("../../../assets/providers/opencode-dark.svg"),
+        ),
+        Some(ProviderDriver::Antigravity) => {
+            cached_icon(("provider/antigravity", pixels, None), || {
+                let bytes = include_bytes!("../../../assets/providers/antigravity.png");
+                match ::image::load_from_memory_with_format(bytes, ::image::ImageFormat::Png) {
+                    Ok(decoded) => {
+                        let resized = decoded.thumbnail(pixels, pixels).into_rgba8();
+                        image::Handle::from_rgba(
+                            resized.width(),
+                            resized.height(),
+                            resized.into_raw(),
+                        )
+                    }
+                    Err(_) => image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
+                }
+            })
         }
-        Some(ProviderDriver::OpenCode) => {
-            static LIGHT: LazyLock<image::Handle> = LazyLock::new(|| {
-                svg_rgba(include_bytes!("../../../assets/providers/opencode.svg"), 48)
-            });
-            static DARK: LazyLock<image::Handle> = LazyLock::new(|| {
-                svg_rgba(
-                    include_bytes!("../../../assets/providers/opencode-dark.svg"),
-                    48,
-                )
-            });
-            if crate::style::is_dark(color) {
-                LIGHT.clone()
-            } else {
-                DARK.clone()
-            }
-        }
-        Some(ProviderDriver::Pi) => provider_mark!("pi"),
-        Some(ProviderDriver::Antigravity) => return antigravity_icon(size, color.a),
-        Some(ProviderDriver::Acp) | None => {
-            return lucide::BOT.sized(size).color(color).into();
-        }
+        Some(ProviderDriver::Acp) | None => return lucide::BOT.sized(size).color(color).into(),
     };
     image::Image::new(handle)
         .width(size)
         .height(size)
+        .filter_method(filter)
         .opacity(color.a.clamp(0.0, 1.0))
         .into()
 }
 
 pub fn antigravity_icon<M: 'static>(size: u32, opacity: f32) -> Element<'static, M> {
-    static ICON: LazyLock<image::Handle> = LazyLock::new(|| {
-        let bytes = include_bytes!("../../../assets/providers/antigravity.png");
-        match ::image::load_from_memory_with_format(bytes, ::image::ImageFormat::Png) {
-            Ok(decoded) => {
-                let resized = decoded.thumbnail(48, 48).into_rgba8();
-                image::Handle::from_rgba(resized.width(), resized.height(), resized.into_raw())
-            }
-            Err(_) => image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
-        }
-    });
-    image::Image::new(ICON.clone())
-        .width(size)
-        .height(size)
-        .opacity(opacity.clamp(0.0, 1.0))
-        .into()
+    provider_icon(
+        Some(ProviderDriver::Antigravity),
+        Color::BLACK.scale_alpha(opacity),
+        size,
+    )
 }
 
 pub fn titlebar_icon(dark: bool) -> image::Image<image::Handle> {

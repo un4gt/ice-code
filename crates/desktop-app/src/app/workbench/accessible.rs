@@ -139,7 +139,7 @@ impl Workbench {
         ] {
             add(id.into(), Control::button(label, msg));
         }
-        self.right_panel.accessible_diff(&mut controls);
+        self.right_panel.accessible_controls(&mut controls);
         controls
     }
     pub(in crate::app) fn accessible_value(id: &Id, value: String) -> Option<Message> {

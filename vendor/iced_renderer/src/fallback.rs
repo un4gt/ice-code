@@ -48,6 +48,8 @@ where
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {
+        #[cfg(windows)]
+        ice_iced_text::begin_frame();
         delegate!(self, renderer, renderer.reset(new_bounds));
     }
 
@@ -119,6 +121,8 @@ where
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        #[cfg(windows)]
+        ice_iced_text::record_paragraph(text);
         delegate!(
             self,
             renderer,

@@ -73,6 +73,7 @@ else
     if [ -z "$server" ] && [ -x "$HOME/.local/bin/ice-server" ]; then server="$HOME/.local/bin/ice-server"; fi
 fi
 if [ ! -x "$server" ]; then echo 'Install ice-server in this distribution or use the Windows desktop ZIP with its bundled WSL server.' >&2; exit 1; fi
+printf 'wslDistro: %s\n' "$WSL_DISTRO_NAME"
 exec "$server" --parent-stdin --port 0
 "#;
 
@@ -157,9 +158,20 @@ async fn run(
     let session = async {
         let mut lines = BufReader::new(stdout).lines();
         let remote = timeout(Duration::from_secs(60), async {
+            // WSL often shares the Windows hostname. The launcher also resolves
+            // the distribution name when the user chose the default target.
+            let mut label = match target {
+                Target::Distribution(name) => format!("WSL · {name}"),
+                _ => "WSL".to_owned(),
+            };
             while let Some(line) = lines.next_line().await? {
-                if let Some(link) = line.strip_prefix("pairingUrl: ") {
-                    return Remote::pair(link.into()).await;
+                if let Some(name) = line.strip_prefix("wslDistro: ").map(str::trim)
+                    && !name.is_empty()
+                {
+                    label = format!("WSL · {name}");
+                } else if let Some(link) = line.strip_prefix("pairingUrl: ") {
+                    let remote = Remote::pair(link.into()).await?;
+                    return Ok(remote.with_display_label(label));
                 }
             }
             Err(io::Error::other("WSL backend exited before pairing"))

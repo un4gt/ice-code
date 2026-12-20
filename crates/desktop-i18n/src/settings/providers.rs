@@ -36,6 +36,8 @@ pub struct Text {
     pub status_unavailable: &'static str,
     pub status_not_found: &'static str,
     pub status_checking: &'static str,
+    pub check_failed_hint: &'static str,
+    pub keep_off: &'static str,
     pub status_authenticated: &'static str,
     pub status_available: &'static str,
     pub override_badge: &'static str,
@@ -100,6 +102,14 @@ pub struct Text {
     pub refresh_instance: &'static str,
     pub refreshing_instance: &'static str,
     pub refresh_quota: &'static str,
+    pub quota_updated: &'static str,
+    pub quota_unchanged: &'static str,
+    pub quota_changed: &'static str,
+    pub quota_new: &'static str,
+    pub quota_reset_changed: &'static str,
+    pub quota_failed: &'static str,
+    pub quota_timeout: &'static str,
+    pub quota_sync_timeout: &'static str,
     pub replace_saved_key: &'static str,
     pub enter_key: &'static str,
     pub key_configured: &'static str,
@@ -202,6 +212,8 @@ const EN: Text = Text {
     status_unavailable: "Unavailable",
     status_not_found: "Not found",
     status_checking: "Checking…",
+    check_failed_hint: "Refresh after fixing the issue. A successful check turns this provider back on.",
+    keep_off: "Keep off",
     status_authenticated: "Authenticated",
     status_available: "Available",
     override_badge: "· Override",
@@ -263,6 +275,14 @@ const EN: Text = Text {
     refresh_instance: "Refresh instance",
     refreshing_instance: "Refreshing…",
     refresh_quota: "Refresh quota",
+    quota_updated: "Updated",
+    quota_unchanged: "No change",
+    quota_changed: "Quota changed",
+    quota_new: "New",
+    quota_reset_changed: "Reset time changed",
+    quota_failed: "Refresh failed",
+    quota_timeout: "Quota check timed out",
+    quota_sync_timeout: "No new quota data received. Try again.",
     replace_saved_key: "Replace saved key",
     enter_key: "Enter key",
     key_configured: "Key configured",
@@ -363,6 +383,8 @@ const ZH_CN: Text = Text {
     status_unavailable: "不可用",
     status_not_found: "未找到",
     status_checking: "检查中…",
+    check_failed_hint: "修复后刷新状态，检查通过后将自动开启。",
+    keep_off: "保持关闭",
     status_authenticated: "已认证",
     status_available: "可用",
     override_badge: "· 已覆盖",
@@ -424,6 +446,14 @@ const ZH_CN: Text = Text {
     refresh_instance: "刷新实例",
     refreshing_instance: "刷新中…",
     refresh_quota: "刷新配额",
+    quota_updated: "已更新",
+    quota_unchanged: "配额无变化",
+    quota_changed: "配额有变化",
+    quota_new: "新增",
+    quota_reset_changed: "重置时间已更新",
+    quota_failed: "刷新失败",
+    quota_timeout: "配额检查超时",
+    quota_sync_timeout: "未收到新的配额数据，请重试。",
     replace_saved_key: "替换已保存的密钥",
     enter_key: "输入密钥",
     key_configured: "已配置密钥",
@@ -505,6 +535,28 @@ pub struct QuotaResetText {
 }
 
 impl Locale {
+    pub fn quota_checked_at(self, checked_at: &str, now: time::OffsetDateTime) -> Option<String> {
+        use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+        let checked = OffsetDateTime::parse(checked_at, &Rfc3339).ok()?;
+        let offset = UtcOffset::local_offset_at(checked).unwrap_or(checked.offset());
+        let local = checked.to_offset(offset);
+        let clock = format!(
+            "{:02}:{:02}:{:02}",
+            local.hour(),
+            local.minute(),
+            local.second()
+        );
+        let stamp = if local.date() == now.to_offset(offset).date() {
+            clock
+        } else {
+            format!("{} {clock}", local.date())
+        };
+        Some(match self {
+            Self::En => format!("Checked {stamp}"),
+            Self::ZhCn => format!("上次检查 {stamp}"),
+        })
+    }
+
     pub fn quota_reset_at(
         self,
         resets_at: &str,
@@ -578,11 +630,16 @@ impl Locale {
     }
 
     pub fn quota_percent_left(self, remaining_percent: f64) -> String {
-        let clamped = remaining_percent.clamp(0.0, 100.0);
+        let percent = Self::quota_percent(remaining_percent);
         match self {
-            Self::En => format!("{clamped:.0}% left"),
-            Self::ZhCn => format!("剩余 {clamped:.0}%"),
+            Self::En => format!("{percent} left"),
+            Self::ZhCn => format!("剩余 {percent}"),
         }
+    }
+
+    pub fn quota_percent(remaining_percent: f64) -> String {
+        let value = (remaining_percent.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+        format!("{value}%")
     }
 
     pub fn quota_window_name(

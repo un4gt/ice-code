@@ -442,7 +442,7 @@ pub fn style(theme: &Theme, status: Status, variant: Variant) -> Style {
         Variant::Outline => Style {
             background: Some(Background::Color(match (dark, hovered) {
                 (false, false) => p.card,
-                (false, true) => p.muted,
+                (false, true) => p.accent,
                 (true, false) => alpha(p.card, 0.65),
                 (true, true) => alpha(p.accent, 0.72),
             })),
@@ -469,8 +469,13 @@ pub fn style(theme: &Theme, status: Status, variant: Variant) -> Style {
             ..Style::default()
         },
         Variant::Ghost => Style {
-            background: hovered
-                .then(|| Background::Color(if dark { alpha(p.accent, 0.55) } else { p.muted })),
+            background: hovered.then(|| {
+                Background::Color(if dark {
+                    alpha(p.accent, 0.75)
+                } else {
+                    p.accent
+                })
+            }),
             text_color: p.foreground,
             border: transparent_border(radius),
             ..Style::default()

@@ -14,6 +14,7 @@ use iced::{
 
 use crate::{i18n, style::Colors};
 
+mod context_meter;
 mod permissions;
 mod view;
 
@@ -24,6 +25,7 @@ const ROW_HEIGHT: f32 = 34.0;
 #[derive(Clone, Debug)]
 pub enum Message {
     Toggle,
+    ContextOpen(bool),
     Close,
     Favorites(bool),
     Provider(String),
@@ -366,6 +368,7 @@ impl Selection {
 #[derive(Default)]
 pub(super) struct ModelPicker {
     pub(super) open: bool,
+    context_open: bool,
     id_prefix: Option<String>,
     favorites: bool,
     provider: Option<String>,
@@ -423,6 +426,7 @@ impl ModelPicker {
 
     pub(super) fn close(&mut self) {
         self.open = false;
+        self.context_open = false;
         self.permissions.close();
     }
 
@@ -432,6 +436,10 @@ impl ModelPicker {
         selection: &mut Selection,
         context: Option<Context<'_>>,
     ) -> Action {
+        if let Message::ContextOpen(open) = message {
+            self.context_open = open;
+            return Action::None;
+        }
         if let Message::Permissions(message) = message {
             if let Some(mode) = self.permissions.update(message)
                 && context
@@ -449,6 +457,7 @@ impl ModelPicker {
         match message {
             Message::Toggle if self.open => self.close(),
             Message::Toggle => {
+                self.context_open = false;
                 self.permissions.close();
                 self.open = true;
                 self.favorites = context
@@ -554,7 +563,7 @@ impl ModelPicker {
                     selection.options.speed = Some(speed);
                 }
             }
-            Message::Permissions(_) => {}
+            Message::Permissions(_) | Message::ContextOpen(_) => {}
         }
         Action::None
     }

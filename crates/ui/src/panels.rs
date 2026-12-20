@@ -2,6 +2,7 @@
 use ice_desktop_i18n as i18n;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shadcn_iced::{Icon, icon::lucide};
+use std::path::{Component, PathBuf};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub enum Layout {
 pub enum Surface {
     Terminal,
     Files,
+    File(PathBuf),
     Diff,
     PullRequest,
     SideChat(String),
@@ -27,6 +29,14 @@ impl Surface {
         match value {
             "terminal" => Some(Self::Terminal),
             "files" => Some(Self::Files),
+            _ if value.starts_with("file:") => {
+                let path = PathBuf::from(value.strip_prefix("file:")?);
+                (!path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_))))
+                .then_some(Self::File(path))
+            }
             "diff" => Some(Self::Diff),
             "pull-request" => Some(Self::PullRequest),
             _ => value
@@ -40,6 +50,7 @@ impl Surface {
         match self {
             Self::Terminal => "Terminal".to_owned(),
             Self::Files => "Files".to_owned(),
+            Self::File(path) => format!("file-{}", path.display()),
             Self::Diff => "Diff".to_owned(),
             Self::PullRequest => "Pull request".to_owned(),
             Self::SideChat(id) => format!("side-chat-{id}"),
@@ -58,6 +69,7 @@ impl Surface {
         match self {
             Self::Terminal => (pt.surface_terminal, lucide::SQUARE_TERMINAL),
             Self::Files => (pt.surface_files, lucide::FILES),
+            Self::File(_) => (pt.surface_files, lucide::FILE),
             Self::Diff => (pt.surface_diff, lucide::FILE_DIFF),
             Self::PullRequest => (pt.surface_pull_request, lucide::GIT_PULL_REQUEST),
             Self::SideChat(_) => (pt.surface_side_chat, lucide::MESSAGES_SQUARE),
@@ -70,6 +82,7 @@ impl Serialize for Surface {
         match self {
             Self::Terminal => serializer.serialize_str("terminal"),
             Self::Files => serializer.serialize_str("files"),
+            Self::File(path) => serializer.serialize_str(&format!("file:{}", path.display())),
             Self::Diff => serializer.serialize_str("diff"),
             Self::PullRequest => serializer.serialize_str("pull-request"),
             Self::SideChat(id) => serializer.serialize_str(&format!("side-chat:{id}")),
@@ -117,9 +130,19 @@ pub struct Tabs {
     pub opened: Vec<Surface>,
     #[serde(default, deserialize_with = "deserialize_active_surface")]
     pub active: Option<Surface>,
+    #[serde(default)]
+    pub explorer_open: bool,
+    #[serde(default)]
+    pub explorer_width: Option<u16>,
 }
 
 impl Tabs {
+    pub fn open_file(&mut self, path: PathBuf) {
+        // File tabs replace the standalone explorer, leaving other files open.
+        self.opened.retain(|surface| *surface != Surface::Files);
+        self.activate(Surface::File(path));
+    }
+
     pub fn activate(&mut self, surface: Surface) {
         if !self.opened.contains(&surface) {
             self.opened.push(surface.clone());

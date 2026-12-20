@@ -18,6 +18,22 @@ use super::Message;
 mod geometry;
 use geometry::{Collect, Geometry, Source};
 
+#[cfg(windows)]
+mod reading;
+
+pub(super) fn body_text<'a>(
+    colors: crate::style::Colors,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    #[cfg(windows)]
+    if colors.mist_chat {
+        return reading::wrap(body, colors.dark);
+    }
+    #[cfg(not(windows))]
+    let _ = colors;
+    body
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Document(Rc<RefCell<HashMap<Id, Source>>>);
 
@@ -42,6 +58,41 @@ impl Document {
                 size,
                 line_height,
                 wrap,
+                continuation: false,
+            },
+            body,
+        )
+    }
+
+    pub(super) fn fragment<'a>(
+        &self,
+        spans: Arc<[text::Span<'static, String>]>,
+        size: Pixels,
+        continuation: bool,
+        body: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        self.mark(
+            Source::Rich {
+                spans,
+                size,
+                line_height: super::prose::LINE_HEIGHT.into(),
+                wrap: text::Wrapping::WordOrGlyph,
+                continuation,
+            },
+            body,
+        )
+    }
+
+    pub(super) fn formula<'a>(
+        &self,
+        content: Arc<str>,
+        continuation: bool,
+        body: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        self.mark(
+            Source::Formula {
+                content,
+                continuation,
             },
             body,
         )
@@ -66,6 +117,7 @@ impl Document {
         self.rich(spans, Pixels(size), line_height, wrap, body.into())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn code<'a>(
         &self,
         content: &str,
@@ -239,11 +291,12 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
                     state.dragging = true;
                     if let Some(g) = &self.geometry {
                         let range = match click.kind() {
-                            mouse::click::Kind::Double => g
-                                .text
-                                .split_word_bound_indices()
-                                .find(|(i, word)| *i <= byte && byte < i + word.len())
-                                .map(|(i, s)| i..i + s.len()),
+                            mouse::click::Kind::Double => g.formula_at(point).or_else(|| {
+                                g.text
+                                    .split_word_bound_indices()
+                                    .find(|(i, word)| *i <= byte && byte < i + word.len())
+                                    .map(|(i, s)| i..i + s.len())
+                            }),
                             mouse::click::Kind::Triple => Some(
                                 g.text[..byte].rfind('\n').map_or(0, |i| i + 1)
                                     ..byte

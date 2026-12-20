@@ -19,11 +19,14 @@ pub(super) enum Source {
         size: Pixels,
         line_height: text::LineHeight,
         wrap: text::Wrapping,
+        continuation: bool,
     },
-    Code {
+    Formula {
         content: Arc<str>,
-        size: f32,
+        continuation: bool,
     },
+    #[cfg_attr(not(test), allow(dead_code))]
+    Code { content: Arc<str>, size: f32 },
 }
 
 struct Part {
@@ -31,44 +34,48 @@ struct Part {
     clip: Rectangle,
     bytes: Range<usize>,
     source: Source,
-    paragraph: OnceCell<Paragraph>,
+    paragraph: OnceCell<Option<Paragraph>>,
 }
 
 impl Part {
-    fn paragraph(&self, content: &str, font: Font) -> &Paragraph {
-        self.paragraph.get_or_init(|| {
-            let bounds = Size::new(self.bounds.width + 0.01, f32::INFINITY);
-            let format = text::Text {
-                content: (),
-                bounds,
-                size: Pixels(0.0),
-                font,
-                line_height: Default::default(),
-                align_x: Default::default(),
-                align_y: iced::alignment::Vertical::Top,
-                shaping: text::Shaping::Advanced,
-                wrapping: text::Wrapping::WordOrGlyph,
-            };
-            match &self.source {
-                Source::Rich {
-                    spans,
-                    size,
-                    line_height,
-                    wrap,
-                } => Paragraph::with_spans(text::Text {
-                    size: *size,
-                    line_height: *line_height,
-                    wrapping: *wrap,
-                    ..format.with_content(spans.as_ref())
-                }),
-                Source::Code { size, .. } => Paragraph::with_text(text::Text {
-                    size: Pixels(*size),
-                    font: shadcn_iced::font::mono(),
-                    line_height: text::LineHeight::Relative(1.625),
-                    ..format.with_content(content)
-                }),
-            }
-        })
+    fn paragraph(&self, content: &str, font: Font) -> Option<&Paragraph> {
+        self.paragraph
+            .get_or_init(|| {
+                let bounds = Size::new(self.bounds.width + 0.01, f32::INFINITY);
+                let format = text::Text {
+                    content: (),
+                    bounds,
+                    size: Pixels(0.0),
+                    font,
+                    line_height: Default::default(),
+                    align_x: Default::default(),
+                    align_y: iced::alignment::Vertical::Top,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::WordOrGlyph,
+                };
+                Some(match &self.source {
+                    Source::Rich {
+                        spans,
+                        size,
+                        line_height,
+                        wrap,
+                        ..
+                    } => Paragraph::with_spans(text::Text {
+                        size: *size,
+                        line_height: *line_height,
+                        wrapping: *wrap,
+                        ..format.with_content(spans.as_ref())
+                    }),
+                    Source::Formula { .. } => return None,
+                    Source::Code { size, .. } => Paragraph::with_text(text::Text {
+                        size: Pixels(*size),
+                        font: shadcn_iced::font::mono(),
+                        line_height: text::LineHeight::Relative(1.625),
+                        ..format.with_content(content)
+                    }),
+                })
+            })
+            .as_ref()
     }
 }
 
@@ -79,6 +86,17 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
+    pub(super) fn formula_at(&self, position: Point) -> Option<Range<usize>> {
+        self.parts
+            .iter()
+            .find(|part| {
+                matches!(part.source, Source::Formula { .. })
+                    && part.bounds.contains(position)
+                    && part.clip.contains(position)
+            })
+            .map(|part| part.bytes.clone())
+    }
+
     pub(super) fn contains(&self, position: Point) -> bool {
         self.parts
             .iter()
@@ -92,7 +110,14 @@ impl Geometry {
         });
         let (_, part) = candidates.min_by(|a, b| a.0.total_cmp(&b.0))?;
         let content = &self.text[part.bytes.clone()];
-        let buffer = part.paragraph(content, font).buffer();
+        let Some(paragraph) = part.paragraph(content, font) else {
+            return Some(if position.x < part.bounds.center_x() {
+                part.bytes.start
+            } else {
+                part.bytes.end
+            });
+        };
+        let buffer = paragraph.buffer();
         let local = position - part.bounds.position();
         let hit = buffer.hit(local.x, local.y)?;
         let start = content
@@ -124,6 +149,10 @@ impl Geometry {
                 continue;
             };
             let content = &self.text[part.bytes.clone()];
+            let Some(paragraph) = part.paragraph(content, font) else {
+                draw(clip);
+                continue;
+            };
             let cursor = |offset| {
                 let before = &content[..offset - part.bytes.start];
                 cosmic_text::Cursor::new(
@@ -133,7 +162,7 @@ impl Geometry {
             };
             let from = cursor(start);
             let to = cursor(end);
-            for run in part.paragraph(content, font).buffer().layout_runs() {
+            for run in paragraph.buffer().layout_runs() {
                 if let Some((x, width)) = run.highlight(from, to)
                     && let Some(rect) = (Rectangle {
                         x: part.bounds.x + x,
@@ -198,11 +227,25 @@ impl Operation for Collect<'_> {
         let Some(source) = id.and_then(|id| self.sources.get(id)) else {
             return;
         };
-        if !self.geometry.text.is_empty() {
+        let continuation = matches!(
+            source,
+            Source::Rich {
+                continuation: true,
+                ..
+            } | Source::Formula {
+                continuation: true,
+                ..
+            }
+        );
+        if !continuation && !self.geometry.text.is_empty() {
             self.geometry.text.push_str("\n\n");
         }
         let start = self.geometry.text.len();
         match source {
+            Source::Formula { content, .. } => {
+                self.geometry.text.push_str(content);
+                self.part(bounds, start..self.geometry.text.len(), source.clone());
+            }
             Source::Rich { spans, .. } => {
                 for span in spans.iter() {
                     self.geometry.text.push_str(&span.text);

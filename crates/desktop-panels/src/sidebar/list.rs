@@ -847,14 +847,14 @@ fn heading<'a>(
         style::ui_text(label)
             .size(style::text_xs())
             .font(style::ui_font_medium())
-            .color(cs.muted),
+            .color(cs.sidebar_muted),
         Space::new().width(Fill),
         style::ui_text(count.to_string())
             .size(style::text_2xs())
-            .color(cs.faint),
+            .color(cs.sidebar_muted.scale_alpha(0.75)),
         toggle.as_ref().map(|_| chevron
             .sized(style::scaled(style::rem(0.75)))
-            .color(cs.faint)),
+            .color(cs.sidebar_muted.scale_alpha(0.75))),
     ]
     .align_y(Center)
     .spacing(6);

@@ -127,6 +127,8 @@ pub struct Text {
     pub terminal_font_desc: &'static str,
     pub word_wrap_title: &'static str,
     pub word_wrap_desc: &'static str,
+    pub render_math_title: &'static str,
+    pub render_math_desc: &'static str,
 
     // Chat
     pub composer_group: &'static str,
@@ -561,6 +563,8 @@ const EN: Text = Text {
     terminal_font_desc: "Choose an installed monospace font for both terminal panels. Prompt icons use Nerd Fonts when available.",
     word_wrap_title: "Word wrap",
     word_wrap_desc: "Wrap long lines in conversation code blocks.",
+    render_math_title: "Render math",
+    render_math_desc: "Display inline and block LaTeX formulas in conversations.",
 
     composer_group: "Composer",
     send_shortcut_title: "Send shortcut",
@@ -988,6 +992,8 @@ const ZH_CN: Text = Text {
     terminal_font_desc: "为底部和右侧终端选择本机等宽字体。已安装 Nerd Font 时，提示符图标会自动使用对应字形。",
     word_wrap_title: "代码自动换行",
     word_wrap_desc: "在对话代码块中自动折行显示超长行。",
+    render_math_title: "渲染数学公式",
+    render_math_desc: "在对话中排版显示行内和独立成行的 LaTeX 公式。",
 
     composer_group: "输入框",
     send_shortcut_title: "发送快捷键",

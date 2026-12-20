@@ -13,6 +13,7 @@ pub struct Typography {
     pub chat_size: u8,
     pub input_size: u8,
     pub wrap_code: bool,
+    pub render_math: bool,
 }
 
 impl Typography {
@@ -20,7 +21,7 @@ impl Typography {
     pub const MAX_SIZE: u8 = 24;
     pub const MIN_UI_SIZE: u8 = 9;
     pub const MAX_UI_SIZE: u8 = 20;
-    pub const DEFAULT_UI_SIZE: u8 = 11;
+    pub const DEFAULT_UI_SIZE: u8 = ice_ui::DEFAULT_UI_SIZE;
 
     pub const DEFAULTS: Self = Self {
         ui_font: TextFont::Default,
@@ -30,6 +31,7 @@ impl Typography {
         chat_size: 14,
         input_size: 14,
         wrap_code: true,
+        render_math: true,
     };
 
     pub fn ui_size(self) -> f32 {

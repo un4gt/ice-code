@@ -1,0 +1,30 @@
+# iced-rs/iced@0ecf60664df7b8ac7d7aef5f7279d5323027f693
+[package]
+name = "iced_tiny_skia"
+version = "0.14.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = ["x11", "wayland"]
+image = ["iced_graphics/image"]
+svg = ["iced_graphics/svg", "resvg"]
+geometry = ["iced_graphics/geometry"]
+x11 = ["softbuffer/x11", "softbuffer/x11-dlopen"]
+wayland = ["softbuffer/wayland", "softbuffer/wayland-dlopen"]
+
+[dependencies]
+iced_debug = "0.14"
+iced_graphics = "0.14"
+bytemuck = { version = "1", features = ["derive"] }
+cosmic-text = "0.15"
+kurbo = "0.10"
+log = "0.4"
+rustc-hash = "2"
+softbuffer = { version = "0.4", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+resvg = { version = "0.45", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+ice-iced-text = { path = "../../crates/iced-text" }

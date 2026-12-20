@@ -6,11 +6,18 @@ use iced_graphics::core::{Point, Rectangle, Transformation, alignment::Vertical,
 use iced_graphics::text::{self, cache, cosmic_text};
 use std::collections::HashMap;
 
+#[cfg(windows)]
+type GlyphKey = (CacheKey, [u8; 3], Option<ice_iced_text::Treatment>);
+#[cfg(not(windows))]
+type GlyphKey = (CacheKey, [u8; 3]);
+
 // Keep the glyph IDs and positions chosen by iced, including spans, editor selection,
 // fallback fonts and the embedded icon fonts. CPUI blends the resulting RGBA masks.
 pub(super) struct Text {
     layouts: text::Cache,
-    glyphs: HashMap<(CacheKey, [u8; 3]), Option<Glyph>>,
+    glyphs: HashMap<GlyphKey, Option<Glyph>>,
+    #[cfg(windows)]
+    positions: ice_iced_text::Positions,
     swash: SwashCache,
 }
 
@@ -49,6 +56,8 @@ impl Text {
         Self {
             layouts: text::Cache::new(),
             glyphs: HashMap::new(),
+            #[cfg(windows)]
+            positions: ice_iced_text::Positions::default(),
             swash: SwashCache::new(),
         }
     }
@@ -170,15 +179,33 @@ impl Text {
         let scale = transform.scale_factor() * dpi;
         let origin = (position.x * dpi, position.y * dpi);
         let base = color.into_rgba8();
+        #[cfg(windows)]
+        let treatment = ice_iced_text::Treatment::for_buffer(buffer);
 
         for line in buffer.layout_runs() {
             let baseline = (line.line_y * scale).round() as i32;
             for glyph in line.glyphs {
                 let physical = glyph.physical(origin, scale);
                 let [r, g, b, a] = glyph.color_opt.map_or(base, |color| color.as_rgba());
+                #[cfg(windows)]
+                let treatment = treatment.filter(|_| glyph.color_opt.is_none());
+                #[cfg(windows)]
+                let physical = if treatment.is_some() {
+                    let mut adjusted = physical;
+                    self.positions
+                        .adjust(glyph, line.text, &mut adjusted, fonts, &mut self.swash);
+                    adjusted
+                } else {
+                    physical
+                };
+                #[cfg(windows)]
+                let key = (physical.cache_key, [r, g, b], treatment);
+                #[cfg(not(windows))]
                 let key = (physical.cache_key, [r, g, b]);
                 let image = self.glyphs.entry(key).or_insert_with(|| {
                     let image = self.swash.get_image_uncached(fonts, physical.cache_key)?;
+                    #[cfg(windows)]
+                    let image = ice_iced_text::correct_image(image, [r, g, b], treatment);
                     Glyph::from_image(image, [r, g, b])
                 });
                 let Some(image) = image else { continue };

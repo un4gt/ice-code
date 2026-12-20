@@ -10,19 +10,15 @@ use std::{
 use ice::{orchestration::Workspace, provider::inventory::Skill};
 use ice_ui::Element;
 use iced::{
-    Center, Color, Fill, Font, Padding, Pixels, border,
+    Center, Color, Fill, Font, Pixels, border,
     widget::{Space, column, container, markdown, rich_text, row, text, text::Wrapping, tooltip},
 };
-use shadcn_iced::{
-    code_block::{Size, code_block},
-    font,
-    icon::lucide,
-    primitive::Pressable,
-    tokens,
-};
+use shadcn_iced::{font, icon::lucide, primitive::Pressable, tokens};
 use uuid::Uuid;
 
-use super::{Message, media, mermaid};
+use super::{Message, math, media, mermaid};
+
+mod formulas;
 use crate::gallery;
 use crate::{
     i18n,
@@ -33,6 +29,7 @@ use ice_desktop_client::skills::{format_skill_display_name, skill_pill_palette};
 pub(super) const LINE_HEIGHT: f32 = 1.625;
 // Use a 0.65rem block margin relative to 0.875rem chat text.
 const BLOCK_SPACING_EM: f32 = 0.65 / 0.875;
+const INLINE_CODE_SCALE: f32 = 0.85;
 const TABLE_CELL_MAX_WIDTH: f32 = 384.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -46,18 +43,39 @@ pub(super) struct Context<'a, 's> {
     pub(super) typography: Typography,
     pub(super) wrap_overrides: &'a HashSet<CodeKey>,
     pub(super) images: &'a media::Images,
+    pub(super) formulas: &'a [math::Formula],
     pub(super) streaming_source: Option<&'a str>,
     pub(super) selection: &'s super::selection::Document,
     pub(super) workspace: &'a Workspace,
     pub(super) environment_id: Option<Uuid>,
+    /// Present for user prompts, including when no skills are installed.
     pub(super) prompt_skills: Option<Rc<HashMap<&'a str, &'a Skill>>>,
 }
 
-fn merge_adjacent_spans(
+fn refine_and_merge_spans(
     spans: &[text::Span<'static, String>],
+    text_size: f32,
+    style: &markdown::Style,
+    strong_font: Font,
+    soften_strong: bool,
 ) -> Arc<[text::Span<'static, String>]> {
+    let inline_code_size = Pixels((text_size * INLINE_CODE_SCALE).max(10.0));
     let mut merged: Vec<text::Span<'static, String>> = Vec::with_capacity(spans.len());
-    for span in spans {
+    for raw in spans {
+        let mut span = raw.clone();
+        if span.highlight.is_some() && span.font == Some(style.inline_code_font) {
+            span.size = Some(inline_code_size);
+            // Match the inline code box in Web, including its 1px border.
+            span.padding = [inline_code_size.0 * 0.1, inline_code_size.0 * 0.35 + 1.0].into();
+        } else if soften_strong
+            && let Some(mut span_font) = span.font
+            && span_font.weight == iced::font::Weight::Bold
+        {
+            span_font.family = strong_font.family;
+            span_font.weight = strong_font.weight;
+            span.font = Some(span_font);
+        }
+
         if let Some(previous) = merged.last_mut()
             && previous.link == span.link
             && previous.font == span.font
@@ -65,13 +83,14 @@ fn merge_adjacent_spans(
             && previous.size == span.size
             && previous.line_height == span.line_height
             && previous.padding == span.padding
-            && previous.highlight == span.highlight
+            && previous.highlight.is_none()
+            && span.highlight.is_none()
             && previous.underline == span.underline
             && previous.strikethrough == span.strikethrough
         {
             previous.text.to_mut().push_str(&span.text);
         } else {
-            merged.push(span.clone());
+            merged.push(span);
         }
     }
     Arc::from(merged)
@@ -87,6 +106,7 @@ pub(super) fn view<'a>(
         typography,
         wrap_overrides,
         images,
+        formulas,
         streaming_source,
         selection,
         workspace,
@@ -98,16 +118,19 @@ pub(super) fn view<'a>(
     } else {
         typography.chat_font.font()
     };
+    let strong_font = if typography.chat_font == TextFont::Default {
+        style::ui_font_semibold()
+    } else {
+        font::weight(typography.chat_font.font(), iced::font::Weight::Semibold)
+    };
     let prose = markdown::Style {
         font: chat_font,
         inline_code_highlight: markdown::Highlight {
-            background: colors.surface_subtle.into(),
-            border: border::rounded(Radius::XS)
-                .width(1.0)
-                .color(colors.border_subtle),
+            background: colors.inline_code_background.into(),
+            border: border::rounded(Radius::XS),
         },
-        inline_code_padding: [1, 5].into(),
-        inline_code_color: colors.text,
+        inline_code_padding: iced::Padding::ZERO,
+        inline_code_color: colors.inline_code_foreground,
         inline_code_font: font::mono(),
         code_block_font: font::mono(),
         link_color: colors.accent,
@@ -124,25 +147,52 @@ pub(super) fn view<'a>(
         ..markdown::Settings::with_text_size(Pixels(size), prose)
     };
     let gallery_items = Rc::new(RefCell::new(Vec::new()));
-    let view = markdown::view_with(
-        items,
-        settings,
-        &Viewer {
-            message,
-            colors,
-            chat_font: typography.chat_font.font(),
-            workspace,
-            environment_id,
-            selection: selection.clone(),
-            wrap_overrides,
-            wrap_code: typography.wrap_code,
-            images,
-            streaming_source,
-            gallery_items: gallery_items.clone(),
-            prompt_skills,
-            in_table: false,
-        },
-    );
+    let viewer = Viewer {
+        message,
+        colors,
+        chat_font,
+        strong_font,
+        workspace,
+        environment_id,
+        selection: selection.clone(),
+        wrap_overrides,
+        wrap_code: typography.wrap_code,
+        render_math: typography.render_math,
+        formulas,
+        images,
+        streaming_source,
+        gallery_items: gallery_items.clone(),
+        prompt: prompt_skills.map(|skills| Prompt {
+            skills,
+            threads: RefCell::default(),
+        }),
+        in_table: false,
+    };
+    let view = if let Some(prompt) = &viewer.prompt {
+        // Collect references across paragraphs before placing the first block.
+        let blocks: Vec<_> = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| markdown::item(&viewer, settings, item, index))
+            .filter(|block| !block.as_widget().size_hint().is_void())
+            .collect();
+        let threads = prompt.threads.take();
+        if threads.is_empty() {
+            column(blocks).spacing(settings.spacing).into()
+        } else {
+            let chips = row(threads.into_iter().map(|(_, chip)| chip))
+                .spacing(6)
+                .wrap();
+            if blocks.is_empty() {
+                chips.into()
+            } else {
+                let body = column(blocks).spacing(settings.spacing);
+                column![chips, body].spacing(6).into()
+            }
+        }
+    } else {
+        markdown::view_with(items, settings, &viewer)
+    };
     if gallery_items.borrow().is_empty() {
         return view;
     }
@@ -156,19 +206,27 @@ pub(super) fn view<'a>(
     })
 }
 
+struct Prompt<'a> {
+    skills: Rc<HashMap<&'a str, &'a Skill>>,
+    threads: RefCell<Vec<(String, Element<'a, Message>)>>,
+}
+
 struct Viewer<'a> {
     selection: super::selection::Document,
     gallery_items: Rc<RefCell<Vec<gallery::Item>>>,
     message: Uuid,
     colors: Colors,
     chat_font: Font,
+    strong_font: Font,
     workspace: &'a Workspace,
     environment_id: Option<Uuid>,
     wrap_overrides: &'a HashSet<CodeKey>,
     wrap_code: bool,
+    render_math: bool,
+    formulas: &'a [math::Formula],
     images: &'a media::Images,
     streaming_source: Option<&'a str>,
-    prompt_skills: Option<Rc<HashMap<&'a str, &'a Skill>>>,
+    prompt: Option<Prompt<'a>>,
     in_table: bool,
 }
 
@@ -486,6 +544,51 @@ fn decorate_inline_skills(
     Arc::from(decorated)
 }
 
+fn prompt_without_thread_links(
+    spans: &[text::Span<'static, String>],
+    thread_uris: &HashSet<&str>,
+) -> Arc<[text::Span<'static, String>]> {
+    let mut body: Vec<text::Span<'static, String>> = Vec::with_capacity(spans.len());
+    let mut after_link = false;
+    for span in spans {
+        if span
+            .link
+            .as_deref()
+            .is_some_and(|uri| thread_uris.contains(uri))
+        {
+            after_link = true;
+            continue;
+        }
+        let mut span = span.clone();
+        // The composer separates a dropped reference from its neighbours with spaces.
+        if after_link && span.link.is_none() && span.highlight.is_none() {
+            let trimmed = match body.last() {
+                None => span.text.trim_start(),
+                Some(previous) if previous.text.ends_with(char::is_whitespace) => {
+                    span.text.trim_start_matches(' ')
+                }
+                _ => span.text.as_ref(),
+            };
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() != span.text.len() {
+                span.text = trimmed.to_owned().into();
+            }
+        }
+        after_link = false;
+        body.push(span);
+    }
+    if after_link
+        && let Some(last) = body.last_mut()
+        && last.link.is_none()
+        && last.highlight.is_none()
+    {
+        last.text = last.text.trim_end().to_owned().into();
+    }
+    Arc::from(body)
+}
+
 impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     fn on_link_click(url: markdown::Uri) -> Message {
         if media::image_link(&url) {
@@ -506,10 +609,17 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         settings: markdown::Settings,
         text: &markdown::Text,
     ) -> Element<'a, Message> {
-        let raw_spans = merge_adjacent_spans(&text.spans(settings.style));
-        let (leading_skills, spans) = if !self.in_table
-            && let Some(skills) = self.prompt_skills.as_deref()
+        let raw_spans = refine_and_merge_spans(
+            &text.spans(settings.style),
+            settings.text_size.0,
+            &settings.style,
+            self.strong_font,
+            true,
+        );
+        let (leading_skills, spans) = if let Some(prompt) = &self.prompt
+            && !prompt.skills.is_empty()
         {
+            let skills = &prompt.skills;
             let (leading, rest) =
                 extract_leading_skills(&raw_spans, skills, settings.style.inline_code_font);
             let decorated = decorate_inline_skills(rest, skills, &settings.style, self.colors);
@@ -517,71 +627,54 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         } else {
             (Vec::new(), raw_spans)
         };
-        if !leading_skills.is_empty() && spans.iter().all(|span| span.text.trim().is_empty()) {
-            let chips = leading_skills
-                .into_iter()
-                .map(|skill| self.skill_chip(skill, settings.text_size.0));
-            return row(chips).spacing(6).wrap().into();
+        if self.in_table {
+            return container(self.paragraph_content(spans, settings.text_size))
+                .max_width(TABLE_CELL_MAX_WIDTH)
+                .into();
         }
-        let mut thread_refs: Vec<(String, Option<String>, String, String)> = Vec::new();
+        let mut thread_uris = HashSet::new();
+        let mut chips = Vec::new();
         let mut has_non_thread_text = false;
         for span in spans.iter() {
             if let Some(uri) = span.link.as_deref()
                 && let Some((env_id, thread_id)) = ice::environment::parse_thread_reference(uri)
             {
-                if !thread_refs.iter().any(|(existing, ..)| existing == uri) {
+                if thread_uris.insert(uri) {
                     let label = span.text.trim();
-                    let fallback = if label.is_empty() {
-                        thread_id.clone()
+                    let chip = self.thread_chip(
+                        uri.to_owned(),
+                        env_id.as_deref(),
+                        &thread_id,
+                        if label.is_empty() { &thread_id } else { label },
+                        settings.text_size.0,
+                    );
+                    if let Some(prompt) = &self.prompt {
+                        let mut threads = prompt.threads.borrow_mut();
+                        if !threads.iter().any(|(existing, _)| existing == uri) {
+                            threads.push((uri.to_owned(), chip));
+                        }
                     } else {
-                        label.to_owned()
-                    };
-                    thread_refs.push((uri.to_owned(), env_id, thread_id, fallback));
+                        chips.push(chip);
+                    }
                 }
             } else if !span.text.trim().is_empty() {
                 has_non_thread_text = true;
             }
         }
-        if !self.in_table && !thread_refs.is_empty() && !has_non_thread_text {
-            let chips = thread_refs.into_iter().map(|(uri, env_id, id, label)| {
-                self.thread_chip(uri, env_id.as_deref(), &id, &label, settings.text_size.0)
-            });
-            let threads: Element<'a, Message> = row(chips).spacing(6).wrap().into();
-            return if leading_skills.is_empty() {
-                threads
-            } else {
-                let skills = leading_skills
-                    .into_iter()
-                    .map(|skill| self.skill_chip(skill, settings.text_size.0));
-                column![row(skills).spacing(6).wrap(), threads]
-                    .spacing(6)
-                    .into()
-            };
-        }
-        let has_links = spans.iter().any(|span| span.link.is_some());
-        let paragraph = rich_text(spans.clone())
-            .size(settings.text_size)
-            .line_height(LINE_HEIGHT)
-            .wrapping(Wrapping::WordOrGlyph)
-            .on_link_click(std::convert::identity);
-        let paragraph = self.selection.rich(
-            spans,
-            settings.text_size,
-            LINE_HEIGHT.into(),
-            Wrapping::WordOrGlyph,
-            self.links(paragraph.into(), has_links),
-        );
-        let body: Element<'a, Message> = if self.in_table {
-            container(paragraph).max_width(TABLE_CELL_MAX_WIDTH).into()
-        } else if !thread_refs.is_empty() {
-            let chips = thread_refs.into_iter().map(|(uri, env_id, id, label)| {
-                self.thread_chip(uri, env_id.as_deref(), &id, &label, settings.text_size.0)
-            });
+        let body: Element<'a, Message> = if !has_non_thread_text && chips.is_empty() {
+            Space::new().height(0).into()
+        } else if thread_uris.is_empty() {
+            self.paragraph_content(spans, settings.text_size)
+        } else if self.prompt.is_some() {
+            let spans = prompt_without_thread_links(&spans, &thread_uris);
+            self.paragraph_content(spans, settings.text_size)
+        } else if !has_non_thread_text {
+            row(chips).spacing(6).wrap().into()
+        } else {
+            let paragraph = self.paragraph_content(spans, settings.text_size);
             column![paragraph, row(chips).spacing(6).wrap()]
                 .spacing(6)
                 .into()
-        } else {
-            paragraph
         };
         if leading_skills.is_empty() {
             body
@@ -602,14 +695,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         text: &'a markdown::Text,
         index: usize,
     ) -> Element<'a, Message> {
-        let weight = if cfg!(windows) && i18n::current() == i18n::Locale::ZhCn {
-            iced::font::Weight::Bold
-        } else {
-            iced::font::Weight::Semibold
-        };
-        settings.style.font = font::weight(settings.style.font, weight);
-        let spans = merge_adjacent_spans(&text.spans(settings.style));
-        let has_links = spans.iter().any(|span| span.link.is_some());
+        settings.style.font = self.strong_font;
         let size = match level {
             markdown::HeadingLevel::H1 => settings.h1_size,
             markdown::HeadingLevel::H2 => settings.h2_size,
@@ -618,16 +704,28 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             markdown::HeadingLevel::H5 => settings.h5_size,
             markdown::HeadingLevel::H6 => settings.h6_size,
         };
-        let title = rich_text(spans.clone())
-            .size(size)
-            .on_link_click(std::convert::identity);
-        let title = self.selection.rich(
-            spans,
-            size,
-            Default::default(),
-            Default::default(),
-            self.links(title.into(), has_links),
+        let spans = refine_and_merge_spans(
+            &text.spans(settings.style),
+            size.0,
+            &settings.style,
+            self.strong_font,
+            false,
         );
+        let title = if self.contains_math(&spans) || spans.iter().any(|s| s.highlight.is_some()) {
+            self.paragraph_content(spans, size)
+        } else {
+            let has_links = spans.iter().any(|span| span.link.is_some());
+            let title = rich_text(spans.clone())
+                .size(size)
+                .on_link_click(std::convert::identity);
+            self.selection.rich(
+                spans,
+                size,
+                Default::default(),
+                Default::default(),
+                self.links(title.into(), has_links),
+            )
+        };
         container(title)
             .padding(iced::Padding::ZERO.top(if index > 0 {
                 settings.text_size.0 / 2.0
@@ -680,12 +778,13 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         let preview = can_preview && !self.images.diagrams.shows_source(&key);
         let copy_text = code.strip_suffix('\n').unwrap_or(code).to_owned();
         let tt = i18n::transcript();
+        let header_ink = self.colors.code_foreground.scale_alpha(0.72);
         let header = row![
-            lucide::CODE_2.sized(13).color(self.colors.faint),
+            lucide::CODE_2.sized(13).color(header_ink),
             text(ice_desktop_client::short(label, 52))
                 .size(style::text_xs())
                 .font(font::mono())
-                .color(self.colors.muted),
+                .color(header_ink),
             Space::new().width(Fill),
             can_preview.then(|| style::icon_button(
                 if preview {
@@ -726,7 +825,10 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         .spacing(6)
         .padding([6, 12]);
         let body = if preview {
-            self.diagram(diagram, code, label)
+            container(self.diagram(diagram, code, label))
+                .padding([4, 10])
+                .width(Fill)
+                .into()
         } else {
             let highlighted = if unfinished {
                 None
@@ -735,39 +837,39 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
                     code.trim_end_matches('\n'),
                     syntax,
                     code_hash,
-                    self.colors.dark,
+                    self.colors,
                     wrap,
                     &self.selection,
                 )
             };
             let source = highlighted.unwrap_or_else(|| {
-                let block = code_block(code)
-                    .language(syntax)
-                    .size(Size::Sm)
-                    .wrap(wrap)
-                    .max_height(420.0);
-                self.selection
-                    .code(code, shadcn_iced::style::text::XS, block.into())
+                super::code::plain_view(code, wrap, self.colors.code_foreground, &self.selection)
             });
             if failed {
                 column![
-                    text(tt.diagram_unavailable)
-                        .size(style::text_xs())
-                        .color(self.colors.muted),
+                    container(
+                        text(tt.diagram_unavailable)
+                            .size(style::text_xs())
+                            .color(self.colors.muted),
+                    )
+                    .padding([6, 12]),
                     source,
                 ]
-                .spacing(6)
+                .spacing(2)
                 .into()
             } else {
                 source
             }
         };
-        let body = container(body)
-            .padding(Padding::new(8.0).top(2.0))
-            .width(Fill);
-        style::surface(
-            column![header, body].width(Fill),
-            self.colors.surface_subtle,
+        style::bordered_surface(
+            column![
+                header,
+                style::hairline_h(self.colors.code_border.scale_alpha(0.45), 0.0),
+                body
+            ]
+            .width(Fill),
+            self.colors.code_background,
+            self.colors.code_border,
             Radius::LG,
         )
         .clip(true)
@@ -831,7 +933,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             in_table: true,
             selection: self.selection.clone(),
             gallery_items: self.gallery_items.clone(),
-            prompt_skills: None,
+            prompt: None,
             ..*self
         };
         let cell_spacing = (settings.text_size.0 * 1.15).max(14.0);

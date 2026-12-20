@@ -7,6 +7,18 @@ pub struct Text {
     pub attachment: &'static str,
     pub remove_attachment: &'static str,
     pub fresh_session_notice: &'static str,
+    pub context_window: &'static str,
+    pub context_processed: &'static str,
+    pub context_cost: &'static str,
+    pub context_compact: &'static str,
+    pub context_compact_busy: &'static str,
+    pub context_compact_queued: &'static str,
+    pub context_compact_failed: &'static str,
+    pub context_compacted: &'static str,
+    pub context_waiting: &'static str,
+    pub context_auto: &'static str,
+    pub context_compacting: &'static str,
+    pub context_unknown_limit: &'static str,
     pub placeholder: &'static str,
     #[cfg(windows)]
     pub connect_env_to_paste: &'static str,
@@ -100,6 +112,18 @@ const EN: Text = Text {
     attachment: "Attachment",
     remove_attachment: "Remove attachment",
     fresh_session_notice: "Next message starts a fresh session",
+    context_window: "Context window",
+    context_processed: "Total processed",
+    context_cost: "Cost",
+    context_compact: "Compact context",
+    context_compact_busy: "Wait for the current turn to finish before compacting.",
+    context_compact_queued: "Wait for queued messages to finish before compacting.",
+    context_compact_failed: "Could not compact context",
+    context_compacted: "Compacted",
+    context_waiting: "Waiting for the next context usage report.",
+    context_auto: "Compacts automatically near the limit.",
+    context_compacting: "Compacting…",
+    context_unknown_limit: "Window size not reported",
     placeholder: "Ask anything. @ files, $ skills, / commands",
     #[cfg(windows)]
     connect_env_to_paste: "Connect to an environment to paste attachments.",
@@ -189,6 +213,18 @@ const ZH_CN: Text = Text {
     attachment: "附件",
     remove_attachment: "移除附件",
     fresh_session_notice: "下一条消息将开启全新上下文",
+    context_window: "上下文窗口",
+    context_processed: "累计处理",
+    context_cost: "费用",
+    context_compact: "压缩上下文",
+    context_compact_busy: "请等当前回复结束后再压缩。",
+    context_compact_queued: "请等排队消息处理完毕后再压缩。",
+    context_compact_failed: "上下文压缩失败",
+    context_compacted: "压缩完成",
+    context_waiting: "正在等待模型上报新的上下文用量。",
+    context_auto: "上下文接近上限时会自动压缩。",
+    context_compacting: "正在压缩…",
+    context_unknown_limit: "模型未上报窗口上限",
     placeholder: "尽管提问。@ 引用文件，$ 调用技能，/ 输入命令",
     #[cfg(windows)]
     connect_env_to_paste: "请先连接到运行环境后再粘贴附件。",
@@ -274,6 +310,20 @@ const ZH_CN: Text = Text {
 };
 
 impl Locale {
+    pub fn context_auto_at(self, amount: &str) -> String {
+        match self {
+            Self::En => format!("Auto-compacts at {amount} tokens."),
+            Self::ZhCn => format!("达到 {amount} tokens 时将自动压缩。"),
+        }
+    }
+
+    pub fn context_used(self, amount: &str) -> String {
+        match self {
+            Self::En => format!("{amount} used"),
+            Self::ZhCn => format!("已用 {amount}"),
+        }
+    }
+
     pub const fn composer(self) -> &'static Text {
         match self {
             Self::En => &EN,
@@ -363,6 +413,20 @@ impl Locale {
         match self {
             Self::En => format!("Queued {position} · {preview}"),
             Self::ZhCn => format!("排队中 {position} · {preview}"),
+        }
+    }
+
+    pub fn send_now(self) -> &'static str {
+        match self {
+            Self::En => "Send now",
+            Self::ZhCn => "立即发送",
+        }
+    }
+
+    pub fn after_compaction(self, preview: &str) -> String {
+        match self {
+            Self::En => format!("Sending after compaction · {preview}"),
+            Self::ZhCn => format!("压缩完成后自动发送 · {preview}"),
         }
     }
 

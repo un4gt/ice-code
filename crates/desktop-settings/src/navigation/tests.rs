@@ -64,7 +64,7 @@ async fn settings_sidebar_separates_row_hover_from_scrollbar()
         <Renderer as Headless>::new(shadcn_iced::font::sans(), Pixels(13.0), Some("tiny-skia"))
             .await
             .ok_or("tiny-skia renderer")?;
-    let width = (SIDEBAR_WIDTH - 1.0) as u32;
+    let width = (sidebar_width() - 1.0) as u32;
     let height = 545;
     let dimensions = Size::new(width, height);
     let size = Size::new(width as f32, height as f32);

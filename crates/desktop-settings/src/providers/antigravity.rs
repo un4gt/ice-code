@@ -1,11 +1,12 @@
 use super::*;
 use ice::provider::{
-    AuthStatus,
+    AuthStatus, ProviderCatalogs, UsageLimits,
     antigravity::{Action as Operation, SignIn},
     instance::{AntigravityAuth, Variable},
 };
 use iced::widget::column;
 use std::collections::BTreeMap;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Clone, Default)]
@@ -19,6 +20,8 @@ impl std::fmt::Debug for Response {
 #[derive(Clone, Debug)]
 pub enum Message {
     Run(String, Operation),
+    RefreshQuota(String, Option<Box<UsageLimits>>),
+    QuotaSyncTimeout(String, Uuid),
     Confirm(String, Option<Operation>),
     Input(String, Response),
     Open(String),
@@ -31,12 +34,18 @@ pub(super) struct Editor(BTreeMap<String, State>);
 #[derive(Default)]
 struct State {
     pending: Option<(Uuid, Operation)>,
-    pending_quota: Option<Uuid>,
+    quota: Option<quota::Refresh>,
     flow: Option<SignIn>,
     copied: bool,
     response: Response,
     confirmation: Option<Operation>,
 }
+impl State {
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.quota.as_ref().is_some_and(quota::Refresh::pending)
+    }
+}
+
 pub struct Request {
     id: String,
     ticket: Uuid,
@@ -50,12 +59,20 @@ impl Request {
     ) -> Message {
         let result: io::Result<Option<SignIn>> = async {
             if let Some(remote) = self.remote {
-                let value = remote
-                    .request(
-                        "server.antigravityAction",
-                        serde_json::json!({"instanceId":self.id,"action":self.operation}),
-                    )
-                    .await?;
+                let request = remote.request(
+                    "server.antigravityAction",
+                    serde_json::json!({"instanceId":self.id,"action":self.operation}),
+                );
+                let value = if matches!(self.operation, Operation::RefreshQuota) {
+                    // The generic action timeout also covers long runtime installs.
+                    tokio::time::timeout(Duration::from_secs(165), request)
+                        .await
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::TimedOut, i18n::providers().quota_timeout)
+                        })??
+                } else {
+                    request.await?
+                };
                 Ok(serde_json::from_value(value)?)
             } else {
                 local(&self.id, self.operation).await
@@ -80,6 +97,25 @@ fn validated_sign_in_url(raw: &str) -> io::Result<url::Url> {
 }
 
 impl Editor {
+    pub(super) fn sync(&mut self, providers: &ProviderCatalogs) {
+        for (id, state) in &mut self.0 {
+            let Some(refresh) = &mut state.quota else {
+                continue;
+            };
+            let Some(provider) = providers.get(id) else {
+                state.quota = None;
+                continue;
+            };
+            let runtime = &provider.runtime;
+            if !refresh.observe(
+                runtime.usage_limits.as_ref(),
+                runtime.usage_status.as_deref(),
+            ) {
+                state.quota = None;
+            }
+        }
+    }
+
     pub(super) fn dismiss(&mut self) -> bool {
         let mut dismissed = false;
         for state in self.0.values_mut() {
@@ -119,7 +155,7 @@ impl Editor {
             _ => t.confirm_remove_instance,
         };
         let cancel = event(Message::Confirm(id.clone(), None));
-        let busy = state.pending.is_some();
+        let busy = state.busy();
         dialog(base, true)
             .title(title)
             .description(description)
@@ -136,12 +172,51 @@ impl Editor {
             .into()
     }
 
+    fn run(
+        &mut self,
+        id: String,
+        operation: Operation,
+        remote: Option<remote::Remote>,
+        before: Option<Box<UsageLimits>>,
+    ) -> Action {
+        let state = self.0.entry(id.clone()).or_default();
+        if state.busy() && !matches!(operation, Operation::CancelInstall) {
+            return Action::None;
+        }
+        let ticket = Uuid::new_v4();
+        if matches!(operation, Operation::RefreshQuota) {
+            state.quota = Some(quota::Refresh::new(ticket, before));
+        } else {
+            state.quota = None;
+            state.pending = Some((ticket, operation.clone()));
+            state.confirmation = None;
+            state.copied = false;
+            state.response = Response::default();
+        }
+        Action::Antigravity(Request {
+            id,
+            ticket,
+            remote,
+            operation,
+        })
+    }
+
     pub(super) fn update(
         &mut self,
         event: Message,
         remote_selected: bool,
         remote: Option<&remote::Remote>,
     ) -> io::Result<Action> {
+        let target = || {
+            if remote_selected {
+                remote
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| io::Error::other("Remote environment unavailable"))
+            } else {
+                Ok(None)
+            }
+        };
         match event {
             Message::Input(id, value) => self.0.entry(id).or_default().response = value,
             Message::Open(id) => {
@@ -165,52 +240,31 @@ impl Editor {
                 }
                 self.0.entry(id).or_default().confirmation = confirmation;
             }
+            Message::RefreshQuota(id, before) => {
+                return Ok(self.run(id, Operation::RefreshQuota, target()?, before));
+            }
+            Message::QuotaSyncTimeout(id, ticket) => {
+                if let Some(refresh) = self.0.get_mut(&id).and_then(|s| s.quota.as_mut()) {
+                    refresh.sync_timeout(ticket);
+                }
+            }
             Message::Run(id, operation) => {
-                let remote = if remote_selected {
-                    Some(
-                        remote
-                            .cloned()
-                            .ok_or_else(|| io::Error::other("Remote environment unavailable"))?,
-                    )
-                } else {
-                    None
-                };
-                let state = self.0.entry(id.clone()).or_default();
-                if matches!(operation, Operation::RefreshQuota) {
-                    if state.pending_quota.is_some() || state.pending.is_some() {
-                        return Ok(Action::None);
-                    }
-                    let ticket = Uuid::new_v4();
-                    state.pending_quota = Some(ticket);
-                    return Ok(Action::Antigravity(Request {
-                        id,
-                        ticket,
-                        remote,
-                        operation,
-                    }));
-                }
-                if state.pending.is_some() && !matches!(operation, Operation::CancelInstall) {
-                    return Ok(Action::None);
-                }
-                let ticket = Uuid::new_v4();
-                state.pending = Some((ticket, operation.clone()));
-                state.confirmation = None;
-                state.copied = false;
-                state.response = Response::default();
-                return Ok(Action::Antigravity(Request {
-                    id,
-                    ticket,
-                    remote,
-                    operation,
-                }));
+                return Ok(self.run(id, operation, target()?, None));
             }
             Message::Finished(id, ticket, result) => {
                 let Some(state) = self.0.get_mut(&id) else {
                     return Ok(Action::None);
                 };
-                if state.pending_quota == Some(ticket) {
-                    state.pending_quota = None;
-                    let _ = result.map_err(io::Error::other)?;
+                if let Some(refresh) = &mut state.quota
+                    && refresh.ticket == ticket
+                {
+                    refresh.finished(result.map(|_| ()));
+                    if refresh.pending() {
+                        return Ok(Action::Task(iced::Task::perform(
+                            async { tokio::time::sleep(Duration::from_secs(10)).await },
+                            move |_| self::event(Message::QuotaSyncTimeout(id.clone(), ticket)),
+                        )));
+                    }
                     return Ok(Action::None);
                 }
                 if !state.pending.as_ref().is_some_and(|(id, _)| *id == ticket) {
@@ -261,7 +315,7 @@ pub(super) fn view(
     let common = locale.common();
     let id = &draft.id;
     let state = editor.0.get(id);
-    let active = writable && saved && state.is_none_or(|s| s.pending.is_none());
+    let active = writable && saved && state.is_none_or(|s| !s.busy());
     let button = |label: &'static str, e| {
         style::control(label, ButtonStyle::Quiet).on_press_maybe(active.then_some(event(e)))
     };
@@ -413,21 +467,21 @@ pub(super) fn view(
             cs,
         ));
     }
-    let quota_active = active && state.is_none_or(|s| s.pending_quota.is_none());
-    let quota_refresh = ice_ui::tooltip::tooltip(
-        style::icon_control(
-            lucide::REFRESH_CW,
-            ButtonStyle::Quiet,
-            quota_active.then(|| event(Message::Run(id.clone(), Operation::RefreshQuota))),
-        )
-        .size(Size::IconXs),
-        t.refresh_quota,
-    )
-    .into();
+    let limits = catalog.runtime.usage_limits.as_ref();
+    let quota_refresh =
+        (settings.antigravity_auth == AntigravityAuth::GoogleAccount).then(|| quota::Control {
+            refresh: state.and_then(|s| s.quota.as_ref()),
+            on_press: active.then(|| {
+                event(Message::RefreshQuota(
+                    id.clone(),
+                    limits.cloned().map(Box::new),
+                ))
+            }),
+        });
     if let Some(quota_view) = quota::view(
-        catalog.runtime.usage_limits.as_ref(),
+        limits,
         catalog.runtime.usage_status.as_deref(),
-        Some(quota_refresh),
+        quota_refresh,
         cs,
     ) {
         content = content.push(quota_view);
@@ -516,6 +570,56 @@ pub(super) fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quota_refresh_rejects_duplicates_and_ignores_old_replies() -> io::Result<()> {
+        let mut editor = Editor::default();
+        let refresh = || Message::RefreshQuota("agy".into(), None);
+        let Action::Antigravity(request) = editor.update(refresh(), false, None)? else {
+            return Err(io::Error::other("Missing quota request"));
+        };
+        let ticket = request.ticket;
+        assert!(matches!(
+            editor.update(refresh(), false, None)?,
+            Action::None
+        ));
+        assert!(matches!(
+            editor.update(Message::Run("agy".into(), Operation::Refresh), false, None)?,
+            Action::None
+        ));
+        let failed = request
+            .execute(async |id, operation| {
+                assert_eq!(id, "agy");
+                assert!(matches!(operation, Operation::RefreshQuota));
+                Err(io::Error::other("offline"))
+            })
+            .await;
+        let _ = editor.update(failed, false, None)?;
+        let Action::Antigravity(retry) = editor.update(refresh(), false, None)? else {
+            return Err(io::Error::other("Retry disabled after failure"));
+        };
+        assert_ne!(ticket, retry.ticket);
+        let _ = editor.update(
+            Message::Finished("agy".into(), ticket, Ok(None)),
+            false,
+            None,
+        )?;
+        let _ = editor.update(Message::QuotaSyncTimeout("agy".into(), ticket), false, None)?;
+        assert!(editor.0["agy"].busy());
+        let _ = editor.update(
+            Message::Finished("agy".into(), retry.ticket, Ok(None)),
+            false,
+            None,
+        )?;
+        assert!(editor.0["agy"].busy());
+        let _ = editor.update(
+            Message::QuotaSyncTimeout("agy".into(), retry.ticket),
+            false,
+            None,
+        )?;
+        assert!(!editor.0["agy"].busy());
+        Ok(())
+    }
 
     #[test]
     fn copy_sign_in_url_validates_host_and_marks_copied() -> Result<(), Box<dyn std::error::Error>>

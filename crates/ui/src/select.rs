@@ -168,18 +168,6 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> Select<'a, T, Message> {
     }
 }
 
-fn trigger_height(size: Size, text_size: f32) -> f32 {
-    let base: f32 = match size {
-        Size::Sm => 28.0,
-        Size::Default => 32.0,
-    };
-    if crate::ui_scale() <= 1.0 && text_size <= crate::DEFAULT_TEXT_SIZE {
-        base
-    } else {
-        base.max((crate::line_height_px(text_size) + 12.0).round())
-    }
-}
-
 fn trigger_radius(size: Size, _tokens: &shadcn_iced::Tokens) -> f32 {
     match size {
         Size::Default => 8.0,
@@ -248,6 +236,10 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
         let size = select.size;
         let text_size = select.text_size;
         let unit = text_size / 0.875;
+        let trigger_height = match size {
+            Size::Sm => 1.75 * unit,
+            Size::Default => 2.0 * unit,
+        };
         let line_height = crate::line_height_px(text_size);
         let icon_size = crate::icon_size(text_size);
         let resolved_width = match select.width {
@@ -288,7 +280,7 @@ impl<'a, T: PartialEq + 'a, Message: Clone + 'a> From<Select<'a, T, Message>>
                 .height(Length::Fill),
         )
         .width(resolved_width)
-        .height(trigger_height(size, text_size))
+        .height(trigger_height.max(22.0))
         .padding(Padding {
             top: 0.0,
             right: 8.0,

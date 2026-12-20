@@ -8,7 +8,7 @@ use iced::{
 use shadcn_iced::{icon::lucide, primitive::Pressable, spinner::spinner, tokens};
 
 use super::{Composer, Message, model_picker};
-use crate::i18n;
+use crate::{i18n, style::Colors};
 use ice_desktop_client::preferences::{FollowUpBehavior, Preferences};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,14 +26,36 @@ impl PrimaryAction {
         label: String,
         message: Option<M>,
     ) -> Element<'static, M> {
+        self.build_button(label, message, None)
+    }
+
+    pub(super) fn button_with_colors<M: Clone + 'static>(
+        self,
+        label: String,
+        message: Option<M>,
+        cs: Colors,
+    ) -> Element<'static, M> {
+        self.build_button(label, message, Some(cs))
+    }
+
+    fn build_button<M: Clone + 'static>(
+        self,
+        label: String,
+        message: Option<M>,
+        colors: Option<Colors>,
+    ) -> Element<'static, M> {
         let glyph: Element<'_, M> = match self {
             Self::Send => lucide::ARROW_UP.sized(16).into(),
             Self::Steer => lucide::CORNER_UP_RIGHT.sized(16).into(),
             Self::Queue => lucide::LIST_PLUS.sized(16).into(),
             Self::Sending => spinner().size(16.0).into(),
             Self::Stop => container(Space::new().width(8).height(8))
-                .style(|_| container::Style {
-                    background: Some(Color::WHITE.into()),
+                .style(move |_| container::Style {
+                    background: Some(
+                        colors
+                            .map_or(Color::WHITE, |cs| cs.danger_foreground)
+                            .into(),
+                    ),
                     border: border::rounded(1.5),
                     ..Default::default()
                 })
@@ -54,12 +76,24 @@ impl PrimaryAction {
                             button::Status::Active => 0.90,
                             _ => 1.0,
                         };
-                        (palette.destructive.scale_alpha(opacity), Color::WHITE)
+                        let bg = colors.map_or(palette.destructive, |cs| cs.danger);
+                        let fg = colors.map_or(Color::WHITE, |cs| cs.danger_foreground);
+                        (bg.scale_alpha(opacity), fg)
                     } else if disabled {
                         (
-                            palette.foreground.scale_alpha(0.12),
-                            palette.muted_foreground,
+                            palette.foreground.scale_alpha(0.07),
+                            palette.muted_foreground.scale_alpha(0.75),
                         )
+                    } else if let Some(cs) = colors {
+                        let bg = if matches!(
+                            status,
+                            button::Status::Hovered | button::Status::Pressed
+                        ) {
+                            cs.message_action_hover
+                        } else {
+                            cs.message_action
+                        };
+                        (bg, cs.message_action_foreground)
                     } else {
                         let opacity = if status == button::Status::Hovered {
                             0.90
@@ -89,6 +123,7 @@ impl Composer {
         active: Option<&Run>,
         picker: Option<model_picker::Context<'_>>,
         preferences: Preferences,
+        cs: Colors,
     ) -> Element<'static, Message> {
         let locale = i18n::current();
         let ct = locale.composer();
@@ -103,20 +138,26 @@ impl Composer {
             } else {
                 ct.stop_generation
             };
-            container(
-                PrimaryAction::Stop.button(label.into(), (!stopping).then_some(Message::Stop)),
-            )
+            container(PrimaryAction::Stop.button_with_colors(
+                label.into(),
+                (!stopping).then_some(Message::Stop),
+                cs,
+            ))
             .id(self.widget_id("composer-stop"))
         };
         if active.is_some() && !has_content {
             return stop_button().into();
         }
         // Click and Enter share send-time validation and feedback.
-        let enabled = has_content && !draft.choosing && !draft.sending && draft.pending.is_none();
+        let enabled = has_content
+            && !draft.choosing
+            && !draft.sending
+            && draft.pending.is_none()
+            && draft.compact_request.is_none();
         let shortcut = preferences.send_shortcut;
         let (kind, label) = if draft.pending.is_some() {
             (PrimaryAction::Send, ct.starting.into())
-        } else if draft.sending {
+        } else if draft.sending || draft.compact_request.is_some() {
             (PrimaryAction::Sending, ct.submitting_message.into())
         } else if let Some(run) = active {
             let model = picker.and_then(|p| draft.selection.request(p));
@@ -149,7 +190,7 @@ impl Composer {
         } else {
             Message::Send
         };
-        let submit = container(kind.button(label, enabled.then_some(send)))
+        let submit = container(kind.button_with_colors(label, enabled.then_some(send), cs))
             .id(self.widget_id("composer-send"));
         if stopping {
             row![submit, stop_button()].spacing(4).into()

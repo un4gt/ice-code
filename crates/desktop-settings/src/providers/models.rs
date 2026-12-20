@@ -14,7 +14,7 @@ use iced::{
 };
 use shadcn_iced::{button::Size, font, icon::lucide, switch};
 
-use super::super::{rem, scaled, text_xs, ui_text};
+use super::super::{rem, text_xs, ui_text};
 use super::{Change, Editor, Message, SettingsMessage, custom_model, message};
 use crate::{
     i18n,
@@ -145,7 +145,7 @@ pub(super) fn view<'a>(
                 }))
             }))
         }),
-        ui_text(summary).size(scaled(rem(0.6875))).color(cs.muted),
+        ui_text(summary).size(rem(0.6875)).color(cs.muted),
     ]
     .align_y(Center)
     .spacing(6);
@@ -222,7 +222,7 @@ pub(super) fn view<'a>(
             };
             if let Some(label) = label {
                 content = content.push(
-                    container(ui_text(label).size(scaled(rem(0.6875))).color(cs.muted))
+                    container(ui_text(label).size(rem(0.6875)).color(cs.muted))
                         .padding(Padding::ZERO.top(12).bottom(4)),
                 );
             }
@@ -280,7 +280,7 @@ pub(super) fn view<'a>(
                     .color(if entry.visible { cs.text } else { cs.muted }),
                 (model.name != model.slug).then(|| text(&model.slug)
                     .font(font::mono())
-                    .size(scaled(rem(0.6875)))
+                    .size(rem(0.6875))
                     .color(cs.muted)
                     .wrapping(text::Wrapping::None)),
             ]
@@ -374,12 +374,12 @@ pub(super) fn view<'a>(
                     }
                 ),
                 tooltip(name, &model.slug),
-                model.supports_fast.then(|| ui_text(t.fast_mode)
-                    .size(scaled(rem(0.6875)))
-                    .color(cs.muted)),
-                entry.custom.then(|| ui_text(t.custom_badge)
-                    .size(scaled(rem(0.6875)))
-                    .color(cs.muted)),
+                model
+                    .supports_fast
+                    .then(|| ui_text(t.fast_mode).size(rem(0.6875)).color(cs.muted)),
+                entry
+                    .custom
+                    .then(|| ui_text(t.custom_badge).size(rem(0.6875)).color(cs.muted)),
                 show_reorder.then(|| move_button(
                     lucide::ARROW_UP,
                     t.move_up,
@@ -390,7 +390,7 @@ pub(super) fn view<'a>(
                 custom_remove,
                 visibility_toggle,
             ]
-            .height(scaled(rem(1.75)).max(Size::IconXs.height()))
+            .height(rem(1.75).max(Size::IconXs.height()))
             .width(Fill)
             .spacing(4)
             .align_y(Center),

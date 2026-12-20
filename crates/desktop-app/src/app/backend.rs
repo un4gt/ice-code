@@ -32,6 +32,7 @@ pub(super) enum Message {
 
 pub(super) enum Action {
     None,
+    ProvidersChanged,
     Connected(Task<Message>),
     WorkspaceChanged(Vec<String>, Task<Message>),
 }
@@ -43,6 +44,7 @@ pub(super) struct Backend {
     pub sharing_error: Option<String>,
     pub clients: Vec<ice::sharing::Client>,
     pub remote: Option<super::settings::providers::remote::Remote>,
+    pub remote_environment: Option<ice::environment::EnvironmentIdentity>,
     pub workspace: Workspace,
     pub project_icons: BTreeMap<String, image::Handle>,
     pub providers: Option<ProviderCatalogs>,
@@ -51,6 +53,13 @@ pub(super) struct Backend {
 }
 
 impl Backend {
+    pub(super) fn environment(&self) -> Option<&ice::environment::EnvironmentIdentity> {
+        self.session
+            .as_ref()
+            .map(Session::environment)
+            .or(self.remote_environment.as_ref())
+    }
+
     pub(super) fn project_service(&self) -> Option<&dyn ice::client::ProjectService> {
         self.session
             .as_ref()
@@ -185,7 +194,7 @@ impl Backend {
             }
             Message::Providers(catalog) => {
                 self.providers = Some(catalog);
-                Action::None
+                Action::ProvidersChanged
             }
         }
     }

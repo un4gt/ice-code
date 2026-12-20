@@ -8,9 +8,7 @@ use iced::{
 };
 use shadcn_iced::{button::Size as ButtonSize, icon::lucide, kbd::kbd};
 
-use super::{
-    Message, Page, rem, scaled, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text,
-};
+use super::{Message, Page, rem, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text};
 use crate::{
     brand::SvgMask,
     i18n::{self, Locale},
@@ -20,10 +18,9 @@ use crate::{
 
 pub(super) const CONTENT: Id = Id::new("settings-content");
 pub const SEARCH: Id = Id::new("settings-search");
-pub(super) const SIDEBAR_WIDTH: f32 = rem(16.5);
 
 pub(super) fn sidebar_width() -> f32 {
-    SIDEBAR_WIDTH * style::ui_scale().clamp(1.0, 1.35)
+    rem(15.0)
 }
 
 #[cfg(test)]
@@ -194,6 +191,11 @@ const ROWS: &[(Page, &[Row])] = &[
                 "terminal monospace nerd font shell 终端 等宽 字体 图标",
             ),
             row_entry("Word wrap", |l| l.settings().word_wrap_title),
+            row_with_keywords(
+                "Render math",
+                |l| l.settings().render_math_title,
+                "math latex equations ratex 数学 公式 渲染",
+            ),
         ],
     ),
     (
@@ -444,12 +446,12 @@ pub(super) fn sidebar(page: Page, query: &str, cs: Colors) -> Element<'_, Messag
     };
     let search_box =
         style::bordered_surface(search_box, cs.surface_subtle, search_stroke, Radius::SM)
-            .height(rem(2.25).max(scaled(rem(2.25))))
+            .height(rem(2.25))
             .align_y(iced::Center)
             .padding([0, 8]);
     let body = if query.trim().is_empty() {
         column(SECTIONS.iter().map(|(heading, pages)| {
-            let mut group = column![].spacing(rem(0.2));
+            let mut group = column![].spacing(rem(0.125));
             if let Some(heading) = heading {
                 group = group.push(
                     container(

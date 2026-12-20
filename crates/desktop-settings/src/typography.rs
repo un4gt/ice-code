@@ -112,6 +112,13 @@ pub(super) fn view(
                 t.word_wrap_desc,
                 switch(preferences.wrap_code).on_toggle(Message::WrapCode)
             ),
+            separator(),
+            setting_keyed(
+                "Render math",
+                t.render_math_title,
+                t.render_math_desc,
+                switch(preferences.render_math).on_toggle(Message::RenderMath)
+            ),
         ],
     )
 }
@@ -163,8 +170,29 @@ mod tests {
         };
         custom.apply_ui();
         assert_eq!(ice_ui::ui_font_family(), ice_ui::FontFamily::Serif);
-        assert!((ice_ui::ui_scale() - (16.0 / 11.0)).abs() < 1e-5);
-        assert!((ice_ui::scaled(11.0) - 16.0).abs() < 1e-4);
+        for size in Typography::MIN_UI_SIZE..=Typography::MAX_UI_SIZE {
+            Typography {
+                ui_size: size,
+                ..custom
+            }
+            .apply_ui();
+            let root = f32::from(size);
+            assert!((ice_ui::style::text_base() - root).abs() < 1e-4);
+            assert!((ice_ui::style::text_sm() - root * 0.875).abs() < 1e-4);
+            assert!((ice_ui::style::text_xs() - root * 0.75).abs() < 1e-4);
+            assert!((crate::navigation::sidebar_width() - root * 15.0).abs() < 1e-4);
+        }
+        let preferences = Typography {
+            ui_size: 13,
+            ..custom
+        };
+        preferences.apply_ui();
+        let viewport = iced::Size::new(1536.0, 864.0);
+        let size = crate::dialog_size(viewport, 32.5, 1.25);
+        assert_eq!(size.width * 1.25, 1300.0);
+        assert_eq!(size.height * 1.25, 974.0);
+        assert_eq!(preferences.chat_size(), 14.0);
+        assert_eq!(preferences.input_size(), 14.0);
         Ok(())
     }
 }

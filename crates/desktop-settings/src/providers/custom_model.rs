@@ -13,7 +13,7 @@ use iced::{
 use serde_json::{Value, json};
 use shadcn_iced::{button::Size, icon::lucide, switch, tokens};
 
-use super::super::{rem, scaled, text_xs, ui_text};
+use super::super::{rem, text_xs, ui_text};
 use super::{Message as ProviderMessage, SettingsMessage, message};
 use crate::{
     i18n,
@@ -908,7 +908,7 @@ fn render_descriptor<'a>(
     let mut top = row![
         container(
             ui_text(locale.custom_model_option_number(index + 1))
-                .size(scaled(rem(0.6875)))
+                .size(rem(0.6875))
                 .color(cs.muted)
         )
         .width(rem(3.5)),
@@ -1006,7 +1006,7 @@ fn render_descriptor<'a>(
                             event(Message::SetChoiceDefault(index, choice_index, checked))
                         }),
                     ui_text(common.default_label)
-                        .size(scaled(rem(0.6875)))
+                        .size(rem(0.6875))
                         .color(cs.muted),
                     tooltip(
                         style::icon_control(

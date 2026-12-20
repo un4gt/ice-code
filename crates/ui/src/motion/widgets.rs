@@ -4,6 +4,7 @@ use iced::{
     Color, Element, Event, Length, Padding, Point, Rectangle, Renderer, Size, Theme, Vector,
     advanced::{
         Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer,
+        svg::{self, Renderer as _},
         widget::{Operation, Tree, tree},
     },
     border,
@@ -17,7 +18,7 @@ use super::{FIRST_FRAME_DT, MAX_FRAME_DT, Spring, SpringParams, is_enabled, lerp
 const HIDE_EPSILON: f32 = 0.001;
 const WIDTH_EPSILON: f32 = 0.5;
 const COLLAPSE_FADE_THRESHOLD: f32 = 0.30;
-const BREATHING_CADENCE: Duration = Duration::from_millis(33);
+const INDICATOR_CADENCE: Duration = Duration::from_millis(33);
 const DEFAULT_BREATHING_PERIOD: Duration = Duration::from_millis(1800);
 
 static PULSE_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -1013,6 +1014,20 @@ impl<'a, Message: 'a> From<Inert<'a, Message>> for Element<'a, Message> {
     }
 }
 
+fn request_indicator_redraw<Message>(
+    event: &Event,
+    layout: Layout<'_>,
+    viewport: &Rectangle,
+    shell: &mut Shell<'_, Message>,
+) {
+    if is_enabled()
+        && let Event::Window(window::Event::RedrawRequested(now)) = event
+        && viewport.intersects(&layout.bounds())
+    {
+        shell.request_redraw_at(*now + INDICATOR_CADENCE);
+    }
+}
+
 /// Widget-local restrained breathing status dot (1.8s sine wave `0.36..=1.0` alpha).
 ///
 /// Self-drives via `RedrawRequested` at 30fps only while intersecting the viewport and
@@ -1084,12 +1099,7 @@ impl<Message> Widget<Message, Theme, Renderer> for BreathingDot {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if is_enabled()
-            && let Event::Window(window::Event::RedrawRequested(now)) = event
-            && viewport.intersects(&layout.bounds())
-        {
-            shell.request_redraw_at(*now + BREATHING_CADENCE);
-        }
+        request_indicator_redraw(event, layout, viewport, shell);
     }
 
     fn draw(
@@ -1143,6 +1153,89 @@ impl<Message> Widget<Message, Theme, Renderer> for BreathingDot {
 impl<'a, Message: 'a> From<BreathingDot> for Element<'a, Message> {
     fn from(widget: BreathingDot) -> Self {
         Element::new(widget)
+    }
+}
+
+/// A small antialiased loading arc, even on windows without canvas MSAA.
+pub fn spinner<'a, Message: 'a>(size: f32, color: Color) -> Element<'a, Message> {
+    Element::new(Spinner { size, color })
+}
+
+struct Spinner {
+    size: f32,
+    color: Color,
+}
+
+impl Spinner {
+    fn frame() -> svg::Handle {
+        // Rotate the vector before rasterization. Rotating the resulting 13px
+        // texture instead would resample the thin stroke as the angle changes.
+        const FRAMES: usize = 30;
+        static ARCS: LazyLock<[svg::Handle; FRAMES]> = LazyLock::new(|| {
+            std::array::from_fn(|index| {
+                let angle = index * 360 / FRAMES;
+                let svg = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+                        <circle cx="8" cy="8" r="6" fill="none" stroke="white" stroke-width="2"
+                            stroke-linecap="round" stroke-dasharray="30.16 38" transform="rotate({angle} 8 8)"/>
+                    </svg>"#
+                );
+                svg::Handle::from_memory(svg.into_bytes())
+            })
+        });
+        let index = if is_enabled() {
+            PULSE_EPOCH.elapsed().subsec_millis() as usize * FRAMES / 1000
+        } else {
+            0
+        };
+        ARCS[index].clone()
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Spinner {
+    fn size(&self) -> Size<Length> {
+        Size::new(self.size.into(), self.size.into())
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.resolve(self.size, self.size, Size::ZERO))
+    }
+
+    fn update(
+        &mut self,
+        _: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        request_indicator_redraw(event, layout, viewport, shell);
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let Some(clip) = bounds.intersection(viewport) else {
+            return;
+        };
+        let arc = svg::Svg::new(Self::frame())
+            .color(Color {
+                a: 1.0,
+                ..self.color
+            })
+            .opacity(self.color.a);
+        renderer.draw_svg(arc, bounds, clip);
     }
 }
 

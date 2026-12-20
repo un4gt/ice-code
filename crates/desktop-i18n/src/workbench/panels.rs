@@ -48,6 +48,9 @@ pub struct Text {
 
     // Files panel
     pub refresh_files: &'static str,
+    pub back_to_files: &'static str,
+    pub show_file_explorer: &'static str,
+    pub hide_file_explorer: &'static str,
     pub empty_directory: &'static str,
     pub loading_files: &'static str,
     pub open_with: &'static str,
@@ -279,6 +282,9 @@ const EN: Text = Text {
     open_a_surface: "Open a surface",
 
     refresh_files: "Refresh files",
+    back_to_files: "Back to files",
+    show_file_explorer: "Show file explorer",
+    hide_file_explorer: "Hide file explorer",
     empty_directory: "Empty directory",
     loading_files: "Loading files…",
     open_with: "Open with",
@@ -505,6 +511,9 @@ const ZH_CN: Text = Text {
     open_a_surface: "打开面板",
 
     refresh_files: "刷新文件列表",
+    back_to_files: "返回文件列表",
+    show_file_explorer: "显示文件树",
+    hide_file_explorer: "隐藏文件树",
     empty_directory: "空目录",
     loading_files: "正在加载文件…",
     open_with: "打开方式",

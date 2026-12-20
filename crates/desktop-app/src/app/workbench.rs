@@ -64,6 +64,7 @@ mod split_slot;
 use ice_desktop_terminal as terminal;
 mod terminal_connection;
 mod thread_actions;
+mod thread_drag;
 use ice_desktop_transcript::transcript;
 
 pub(super) use right_panel::{SavedPanel, Surface, SurfaceKind};
@@ -212,6 +213,10 @@ impl DraftDock {
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     Sidebar(sidebar::Message),
+    ThreadDropped {
+        source: String,
+        side_chat: Option<String>,
+    },
     Search(search::Event),
     RemoteSearch(
         String,
@@ -254,6 +259,7 @@ pub(super) enum Action {
 
 #[derive(Default)]
 pub(super) struct Workbench {
+    pressed_thread: std::cell::Cell<Option<String>>,
     sidebar: sidebar::Sidebar,
     search: search::Search,
     picker: Option<picker::Picker>,
@@ -790,6 +796,22 @@ impl Workbench {
             Message::Sidebar(sidebar::Message::Toggle) | Message::Details(details::Message::Toggle)
         );
         let task = match message {
+            Message::ThreadDropped { source, side_chat } => {
+                let (Some(environment), Some(thread)) =
+                    (state.environment(), state.workspace.threads.get(&source))
+                else {
+                    return Action::Task(Task::none());
+                };
+                if let Some(id) = side_chat {
+                    self.right_panel
+                        .insert_thread(&id, environment, thread)
+                        .map(Message::RightPanel)
+                } else {
+                    self.composer
+                        .insert_thread(environment, thread)
+                        .map(Message::Composer)
+                }
+            }
             Message::Gallery(event) => self.update_gallery(event),
             Message::Html(event)
             | Message::Transcript(transcript::Message::Html(event))
@@ -1685,9 +1707,8 @@ impl Workbench {
         state: &Backend,
     ) -> Task<Message> {
         let local_env = state
-            .session
-            .as_ref()
-            .map(|session| session.environment().id.to_string());
+            .environment()
+            .map(|environment| environment.id.to_string());
         if let Some(other) = env_id
             && local_env.as_deref().is_some_and(|local| local != other)
         {
@@ -1944,7 +1965,9 @@ impl Workbench {
 
     fn sidebar_view<'a>(&'a self, state: &'a Backend, settings: &'a Settings) -> sidebar::View<'a> {
         sidebar::View {
+            pressed_thread: &self.pressed_thread,
             updates: &settings.desktop_updates,
+            window_scale_factor: settings.window_scale_factor,
             jump_enabled: self.can_jump()
                 && !settings.is_open()
                 && !settings.desktop_updates.confirming(),
@@ -1964,7 +1987,7 @@ impl Workbench {
             confirm_unpin: settings.preferences.confirm_unpin,
             confirm_archive: settings.preferences.confirm_archive,
             confirm_delete: settings.preferences.confirm_delete,
-            environment: state.session.as_ref().map(|session| session.environment()),
+            environment: state.environment(),
             is_remote: state.remote.is_some(),
             auto_settle: settings.preferences.auto_settle_threads,
             branches: &self.thread_actions.branches,
@@ -2176,6 +2199,7 @@ impl Workbench {
             .width(Fill)
             .height(Fill)
             .style(move |_| container::Style::default().background(cs.background));
+        let content = thread_drag::area(content.into(), self, state, sidebar_width, cs);
         let mut layers = Stack::new().push(content);
         if !maximized {
             layers = layers.push(titlebar::resize_border().map(Message::Titlebar));
@@ -2391,7 +2415,7 @@ impl Workbench {
         let main = container(main_bar)
             .width(Fill)
             .height(Fill)
-            .style(move |_| container::Style::default().background(cs.background));
+            .style(move |_| container::Style::default().background(cs.toolbar));
         row![brand, main]
             .align_y(Center)
             .height(titlebar::HEIGHT)
@@ -2606,24 +2630,16 @@ impl Workbench {
         let leading = rail.map_or(CONTENT_GUTTER, |_| transcript::RAIL_WIDTH + 3.0);
 
         let draft_measure = preferences.typography.input_size();
-        let draft_max_width = match preferences.chat_width {
-            settings::ChatWidth::Comfortable => 48.0 * draft_measure,
-            settings::ChatWidth::Wide => 68.0 * draft_measure,
-            settings::ChatWidth::Full => f32::INFINITY,
-        };
-        let draft_lane_width = (paper_width - CONTENT_GUTTER - trailing).max(1.0);
-        let draft_chat_width = draft_lane_width.min(draft_max_width);
-        let draft_left = CONTENT_GUTTER + (draft_lane_width - draft_chat_width) / 2.0;
+        let draft_max_width =
+            chat_max_width(preferences.chat_width, paper_width, draft_measure, true);
+        let (draft_left, draft_chat_width) =
+            place_column(paper_width, CONTENT_GUTTER, trailing, draft_max_width);
 
         let conv_measure = preferences.typography.chat_size();
-        let conv_max_width = match preferences.chat_width {
-            settings::ChatWidth::Comfortable => 52.0 * conv_measure,
-            settings::ChatWidth::Wide => 68.0 * conv_measure,
-            settings::ChatWidth::Full => f32::INFINITY,
-        };
-        let conv_lane_width = (paper_width - leading - trailing).max(1.0);
-        let conv_chat_width = conv_lane_width.min(conv_max_width);
-        let conv_left = leading + (conv_lane_width - conv_chat_width) / 2.0;
+        let conv_max_width =
+            chat_max_width(preferences.chat_width, paper_width, conv_measure, false);
+        let (conv_left, conv_chat_width) =
+            place_column(paper_width, leading, trailing, conv_max_width);
 
         let composer_width = motion::lerp(draft_chat_width, conv_chat_width, dock_progress);
         let message_column = transcript::MessageColumn {
@@ -3143,4 +3159,66 @@ fn subagent_ancestor_chain<'a>(
     }
     chain.reverse();
     chain
+}
+
+fn chat_max_width(mode: settings::ChatWidth, paper_width: f32, measure: f32, draft: bool) -> f32 {
+    let font_floor = if draft {
+        (48.0 * measure).max(704.0)
+    } else {
+        (52.0 * measure).max(736.0)
+    };
+    match mode {
+        settings::ChatWidth::Comfortable => {
+            // Scale responsively from t3code's 46rem (736px) reading baseline on compact windows
+            // up to ~54% of wide monitors while capping line measure for comfortable scanning.
+            let responsive = (paper_width * 0.54).clamp(736.0, 980.0);
+            let target = font_floor.max(responsive);
+            if draft { target.min(920.0) } else { target }
+        }
+        settings::ChatWidth::Wide => {
+            let responsive = (paper_width * 0.68).clamp(1152.0, 1380.0);
+            (68.0 * measure).max(responsive)
+        }
+        settings::ChatWidth::Full => f32::INFINITY,
+    }
+}
+
+fn place_column(paper_width: f32, leading: f32, trailing: f32, max_width: f32) -> (f32, f32) {
+    let lane_right = (paper_width - trailing).max(leading + 1.0);
+    let available = (lane_right - leading).max(1.0);
+    let width = available.min(max_width);
+    // Keep the column centered on the full canvas whenever it clears both edges;
+    // only nudge left when an open floating details card would otherwise encroach.
+    let centered_left = (paper_width - width) * 0.5;
+    let left = centered_left.min(lane_right - width).max(leading);
+    (left, width)
+}
+
+#[cfg(test)]
+mod column_layout_tests {
+    use super::*;
+
+    #[test]
+    fn comfortable_width_scales_responsively_and_stays_centered_on_wide_screens() {
+        // Compact window: fills the available lane cleanly without excess side margins.
+        let narrow_max = chat_max_width(settings::ChatWidth::Comfortable, 700.0, 11.0, false);
+        let (narrow_left, narrow_width) = place_column(700.0, 24.0, 24.0, narrow_max);
+        assert_eq!(narrow_left, 24.0);
+        assert_eq!(narrow_width, 652.0);
+
+        // Standard laptop canvas with floating Details card: stays near 736px and avoids card.
+        let std_max = chat_max_width(settings::ChatWidth::Comfortable, 1200.0, 14.0, false);
+        assert_eq!(std_max, 736.0);
+        let (std_left, std_width) = place_column(1200.0, 33.0, 298.0, std_max);
+        assert_eq!(std_width, 736.0);
+        assert!(std_left + std_width <= 1200.0 - 298.0 + 0.01);
+
+        // Ultrawide 2000px canvas even with small chat font (11px): expands smoothly to 980px
+        // and stays dead-centered on the canvas because it clears the Details card.
+        let wide_max = chat_max_width(settings::ChatWidth::Comfortable, 2000.0, 11.0, false);
+        assert_eq!(wide_max, 980.0);
+        let (wide_left, wide_width) = place_column(2000.0, 33.0, 298.0, wide_max);
+        assert_eq!(wide_width, 980.0);
+        assert_eq!(wide_left, (2000.0 - 980.0) * 0.5);
+    }
 }

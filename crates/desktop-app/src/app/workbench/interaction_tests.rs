@@ -632,12 +632,65 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
         .0;
     assert!(layout.containers.contains_key(&Id::from("composer-stop")));
     assert!(!layout.containers.contains_key(&Id::from("composer-send")));
+    let thread = state.workspace.thread_mut("t")?;
+    thread.start_run()?;
+    let active = thread.runs.last_mut().ok_or("run")?;
+    active.provider_turn_id = Some("native".into());
+    active.record_activity(Activity {
+        id: "compact".into(),
+        kind: ActivityKind::Compaction,
+        status: ActivityStatus::Running,
+        title: "Compacting context".into(),
+        detail: None,
+        read_paths: vec![],
+    });
+    let target_id = active.id;
+    let mut waiting = ice::orchestration::Run::new(
+        active.model.clone(),
+        active.options.clone(),
+        "waiting".into(),
+        "Price".into(),
+        vec![],
+    );
+    waiting.steer_when_ready_run_id = Some(target_id);
+    let queued_id = waiting.id;
+    thread.queued.push(ice::orchestration::QueuedRun {
+        run: waiting,
+        fresh_context: false,
+    });
+    let _ = wb.sync(&state);
+    let layout = ui
+        .prepare(wb.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(layout.at("Sending after compaction · Price").is_some());
+    let point = layout.at("Send now").ok_or("send queued message")?;
+    let mut emitted = Vec::new();
+    for event in [
+        mouse::Event::CursorMoved { position: point },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        emitted.extend(
+            ui.prepare(
+                wb.view(&state, &settings, ui.viewport, false),
+                Some((Event::Mouse(event), point)),
+            )
+            .1,
+        );
+    }
+    assert!(emitted.iter().any(|message| matches!(
+        message,
+        Message::Composer(composer::Message::SendQueued { queued, target: Some(target) })
+            if *queued == queued_id && *target == target_id
+    )));
+    state.workspace.thread_mut("t")?.queued.clear();
     let run = state
         .workspace
         .thread_mut("t")?
         .runs
         .last_mut()
         .ok_or("run")?;
+    run.activities.last_mut().ok_or("compaction")?.status = ActivityStatus::Completed;
     for (id, text) in [("s1", "先看桌面端"), ("s2", "再看网页端")] {
         run.record_steering(ice::orchestration::SteeredMessage {
             id: id.into(),
@@ -1075,6 +1128,7 @@ async fn collapsed_sidebar_keeps_the_icon_rail_actions() -> Result<(), Box<dyn s
 #[tokio::test]
 async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
 -> Result<(), Box<dyn std::error::Error>> {
+    use ice_desktop_panels::files::Message as FileAction;
     use iced::keyboard::{self, Key, Modifiers, key::Named};
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("workspace");
@@ -1090,6 +1144,15 @@ async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
     let mut state = Backend::default();
     state.workspace = session.snapshot()?;
     state.session = Some(session.clone());
+    state.workspace.open_thread(
+        "file-tabs".into(),
+        project.id.clone(),
+        "Browse files".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
     let mut wb = Workbench::default();
     let _ = wb.sync(&state);
     let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
@@ -1194,7 +1257,55 @@ async fn file_picker_navigates_back_opens_files_and_centers_on_the_window()
         let _ = wb.update(message, &state, &mut settings);
     }
     assert!(matches!(wb.search, search::Search::Closed));
-    assert_eq!(wb.right_panel.active(), Some(&Surface::Files));
+    assert_eq!(
+        wb.right_panel.active(),
+        Some(&Surface::File("src/service.rs".into()))
+    );
+    // Browsing and opening another file keeps the first tab, without
+    // accumulating standalone explorer tabs or duplicate paths.
+    let scope = wb
+        .saved_right_panel(&state.workspace)
+        .pop()
+        .ok_or("file tab")?
+        .scope;
+    let file_action = |action| {
+        Message::RightPanel(right_panel::Message::surface(
+            scope.clone(),
+            right_panel::SurfaceMessage::Files(action),
+        ))
+    };
+    for action in [
+        FileAction::Browse,
+        FileAction::Select("src/search.rs".into()),
+        FileAction::ToggleExplorer,
+        FileAction::ResizeExplorer(210),
+        FileAction::Select("src/service.rs".into()),
+    ] {
+        let _ = wb.update(file_action(action), &state, &mut settings);
+    }
+    let saved = wb.saved_right_panel(&state.workspace);
+    let tabs = &saved.first().ok_or("missing file tabs")?.tabs;
+    let service = Surface::File("src/service.rs".into());
+    let search = Surface::File("src/search.rs".into());
+    assert_eq!(tabs.opened, [service.clone(), search.clone()]);
+    assert_eq!(tabs.active.as_ref(), Some(&service));
+    assert!(tabs.explorer_open);
+    assert_eq!(tabs.explorer_width, Some(210));
+    let restored: Vec<right_panel::SavedPanel> =
+        serde_json::from_str(&serde_json::to_string(&saved)?)?;
+    assert!(restored == saved);
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Close(service)),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(wb.right_panel.active(), Some(&search));
+    let _ = wb.update(
+        Message::RightPanel(right_panel::Message::Close(search)),
+        &state,
+        &mut settings,
+    );
+    assert_eq!(wb.right_panel.layout(), right_panel::Layout::Closed);
     session.shutdown().await;
     Ok(())
 }
@@ -2493,6 +2604,68 @@ async fn markdown_tables_wrap_long_cells_and_scroll_in_narrow_lanes()
 }
 
 #[tokio::test]
+async fn inline_html_uses_the_same_column_as_other_replies()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::visualization::{END, PREFIX};
+    use settings::ChatWidth;
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "thread".into(),
+        "project".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = state.workspace.thread_mut("thread")?;
+    let mut add_reply = |id: &str, text: &str| -> Result<Id, Box<dyn std::error::Error>> {
+        thread.begin(id.into(), "Prompt".into(), None)?;
+        let run = thread.runs.last_mut().ok_or("missing run")?;
+        run.update_reply("reply".into(), text, true);
+        run.finish(ice::orchestration::RunStatus::Completed, None);
+        let reply = run.replies.first().ok_or("missing reply")?;
+        Ok(transcript::navigation::message_id(
+            "thread",
+            &reply.id.to_string(),
+        ))
+    };
+    let prose_id = add_reply("first", "Regular reply")?;
+    let marker = format!(r#"{PREFIX}{{"path":"diagram.html","height":751}}{END}"#);
+    let html_id = add_reply("second", &marker)?;
+    let mut workbench = Workbench::default();
+    let _ = workbench.sync(&state);
+    let mut ui = Interface::new(Size::new(1440.0, 1200.0)).await?;
+    for (width, mode, details) in [
+        (1440.0, ChatWidth::Comfortable, true),
+        (2000.0, ChatWidth::Comfortable, false),
+        (2000.0, ChatWidth::Wide, true),
+        (1440.0, ChatWidth::Full, false),
+        (850.0, ChatWidth::Comfortable, false),
+    ] {
+        ui.viewport.width = width;
+        settings.preferences.chat_width = mode;
+        settings.preferences.show_details = details;
+        let view = workbench.view(&state, &settings, ui.viewport, false);
+        let (labels, _) = ui.prepare(view, None);
+        let prose = labels.containers.get(&prose_id).ok_or("missing prose")?;
+        let html = labels.containers.get(&html_id).ok_or("missing preview")?;
+        assert_eq!(html.height, 751.0);
+        assert_eq!((html.x, html.width), (prose.x, prose.width));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::orchestration::RunStatus;
@@ -3303,7 +3476,12 @@ async fn composer_adapts_to_type_size_available_space_and_multiline_input()
         .containers
         .get(&Id::from("composer-shell"))
         .ok_or("missing shell")?;
-    let expected_width = 48.0 * settings.preferences.typography.input_size();
+    let expected_width = super::chat_max_width(
+        settings.preferences.chat_width,
+        ui.viewport.width - workbench.sidebar.width(ui.viewport.width),
+        settings.preferences.typography.input_size(),
+        true,
+    );
     assert!((shell.width - expected_width).abs() < 2.0, "{shell:?}");
     let cursor = compact.center();
     for event in [
@@ -3798,7 +3976,9 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
     let empty_branches = std::collections::BTreeMap::new();
     let empty_regen = std::collections::BTreeSet::new();
     let sidebar_view = sidebar::View {
+        pressed_thread: &Default::default(),
         updates: &settings.desktop_updates,
+        window_scale_factor: settings.window_scale_factor,
         jump_enabled: false,
         keybindings: &settings.keybindings,
         workspace: &workspace,
@@ -5356,6 +5536,91 @@ async fn question_answer_ime_isolated_from_draft() -> Result<(), Box<dyn std::er
 }
 
 #[tokio::test]
+async fn sidebar_thread_drag_inserts_one_reference_and_keeps_the_current_draft()
+-> Result<(), Box<dyn std::error::Error>> {
+    load_desktop_fonts()?;
+    let directory = tempfile::tempdir()?;
+    let mut state = Backend::default();
+    let session = Session::open_with_config(
+        &directory.path().join("state"),
+        ice::config::ConfigFile::new(directory.path().join("config.toml")),
+    )?;
+    let link = session
+        .environment()
+        .thread_markdown_link("source", "排查 [UI]");
+    state.session = Some(session);
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Demo".into(),
+        None,
+    )?;
+    for (id, title) in [("source", "排查 [UI]"), ("current", "Current")] {
+        state.workspace.open_thread(
+            id.into(),
+            "project".into(),
+            title.into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "test".into(),
+            },
+        )?;
+    }
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    let _ = wb.open_thread_by_id("current".into(), &state);
+    let _ = wb.composer.append_text("参考 这里".into());
+    for _ in 0..3 {
+        let _ = wb.update(
+            Message::Composer(composer::Message::Edit(
+                iced::widget::text_editor::Action::Move(iced::widget::text_editor::Motion::Left),
+            )),
+            &state,
+            &mut settings,
+        );
+    }
+    let mut ui = Interface::new(Size::new(1320.0, 800.0)).await?;
+    let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let start = labels
+        .containers
+        .get(&Id::from("thread-row/source"))
+        .ok_or("row")?
+        .center();
+    let end = labels.composer_editor.ok_or("editor")?.center();
+    let mut gesture = |wb: &mut Workbench, to: Point, release: Point| {
+        for (event, point) in [
+            (mouse::Event::CursorMoved { position: start }, start),
+            (mouse::Event::ButtonPressed(mouse::Button::Left), start),
+            (mouse::Event::CursorMoved { position: to }, to),
+            (mouse::Event::ButtonReleased(mouse::Button::Left), release),
+        ] {
+            let (_, messages) = ui.prepare(
+                wb.view(&state, &settings, ui.viewport, false),
+                Some((Event::Mouse(event), point)),
+            );
+            for message in messages {
+                let _ = wb.update(message, &state, &mut settings);
+            }
+        }
+    };
+    let outside = Point::new(end.x, end.y - 180.0);
+    gesture(&mut wb, outside, outside);
+    gesture(&mut wb, end, start);
+    assert_eq!(wb.thread.as_deref(), Some("current"));
+    assert_eq!(wb.composer.draft_prompt(), "参考 这里");
+    gesture(&mut wb, end, end);
+    gesture(&mut wb, end, end);
+    assert_eq!(wb.thread.as_deref(), Some("current"));
+    assert_eq!(wb.composer.draft_prompt(), format!("参考 {link} 这里"));
+    assert!(!wb.composer.text().contains("ice-thread://"));
+    gesture(&mut wb, start, start);
+    assert_eq!(wb.thread.as_deref(), Some("source"));
+    assert!(wb.composer.draft_prompt().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
@@ -5614,6 +5879,39 @@ async fn side_chat_multi_tab_details_promotion_and_waiting_banner()
         pane_labels.at("Add to chat").is_some(),
         "side chat header must show Add to chat button"
     );
+
+    let start = pane_labels
+        .containers
+        .get(&Id::from("thread-row/parent-1"))
+        .ok_or("parent row")?
+        .center();
+    let end = pane_labels
+        .containers
+        .get(&Id::from(format!("side-chat-{second_side}-composer-shell")))
+        .ok_or("side chat composer")?
+        .center();
+    let mut dropped = false;
+    for (event, point) in [
+        (mouse::Event::CursorMoved { position: start }, start),
+        (mouse::Event::ButtonPressed(mouse::Button::Left), start),
+        (mouse::Event::CursorMoved { position: end }, end),
+        (mouse::Event::ButtonReleased(mouse::Button::Left), end),
+    ] {
+        let (_, messages) = ui.prepare(
+            wb.view(&state, &settings, ui.viewport, false),
+            Some((Event::Mouse(event), point)),
+        );
+        for msg in messages {
+            if let Message::ThreadDropped { source, side_chat } = &msg {
+                assert_eq!(source, "parent-1");
+                assert_eq!(side_chat.as_ref(), Some(&second_side));
+                dropped = true;
+            }
+            let _ = wb.update(msg, &state, &mut settings);
+        }
+    }
+    assert!(dropped);
+    assert!(wb.composer.draft_prompt().is_empty());
 
     // Closing unused side chat tabs auto-deletes them from the persisted Session.
     for unused in [&second_side, &first_side] {

@@ -203,6 +203,10 @@ mod tests {
 
     #[test]
     fn color_queries_follow_the_current_theme_and_respect_overrides() {
+        let osc_rgb = |color: iced::Color| {
+            let [r, g, b, _] = color.into_rgba8();
+            format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}")
+        };
         let mut grid = Grid::new(Size::default());
         let metrics = Metrics {
             font: None,
@@ -210,24 +214,38 @@ mod tests {
             height: 20.0,
         };
         let query = "\x1b]11;?\x07\x1b]4;1;?\x07";
+        let light_colors = Appearance::Light.colors();
         let light = grid.feed(
             query,
-            Palette::new(Appearance::Light, Appearance::Light.colors()),
+            Palette::new(Appearance::Light, light_colors),
             metrics,
         );
         assert_eq!(
+            osc_rgb(light_colors.terminal_background),
+            "rgb:fcfc/fcfc/fcfc"
+        );
+        assert_eq!(
             light.concat(),
-            b"\x1b]11;rgb:f7f7/fafa/fcfc\x07\x1b]4;1;rgb:a1a1/3535/2727\x07"
+            format!(
+                "\x1b]11;{}\x07\x1b]4;1;rgb:cfcf/2222/2e2e\x07",
+                osc_rgb(light_colors.terminal_background)
+            )
+            .into_bytes()
         );
 
+        let forest_colors = Appearance::Forest.colors();
         let forest = grid.feed(
             query,
-            Palette::new(Appearance::Forest, Appearance::Forest.colors()),
+            Palette::new(Appearance::Forest, forest_colors),
             metrics,
         );
         assert_eq!(
             forest.concat(),
-            b"\x1b]11;rgb:1616/2222/1c1c\x07\x1b]4;1;rgb:e1e1/6969/7575\x07"
+            format!(
+                "\x1b]11;{}\x07\x1b]4;1;rgb:f4f4/7070/6767\x07",
+                osc_rgb(forest_colors.terminal_background)
+            )
+            .into_bytes()
         );
 
         let customized = grid.feed(

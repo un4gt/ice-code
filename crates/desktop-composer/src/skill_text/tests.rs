@@ -111,6 +111,55 @@ fn pasted_mentions_remain_atomic_through_selection_deletion_and_multiline_edits(
 }
 
 #[tokio::test]
+async fn vertical_arrows_reach_the_edges_only_after_the_last_visual_step()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ui = ice_ui::test_interface::Interface::new(Size::new(640.0, 160.0)).await?;
+    let mut draft = DraftText::default();
+    let text = "正常来说按向上的方向键跳到最前面";
+    draft.perform(Action::Edit(Edit::Paste(Arc::new(text.into()))));
+    ui.prepare(
+        text_editor(&draft.content).on_action(Message::Edit).into(),
+        None,
+    );
+    let end = draft.cursor().position;
+    draft.perform(Action::Move(Motion::Up));
+    assert_eq!(draft.cursor().position, Position { line: 0, column: 0 });
+    draft.perform(Action::Move(Motion::Down));
+    assert_eq!(draft.cursor().position, end);
+    draft.perform(Action::Select(Motion::Up));
+    assert_eq!(draft.selection().as_deref(), Some(text));
+    draft.perform(Action::Select(Motion::Down));
+    assert_eq!(draft.cursor().position, end);
+    assert!(draft.selection().is_none());
+
+    ui.viewport.width = 100.0;
+    ui.prepare(
+        text_editor(&draft.content).on_action(Message::Edit).into(),
+        None,
+    );
+    draft.perform(Action::Move(Motion::Up));
+    let wrapped = draft.cursor().position;
+    assert_eq!(wrapped.line, 0);
+    assert!(
+        wrapped.column > 0 && wrapped.column < end.column,
+        "{wrapped:?}"
+    );
+    assert_eq!(draft.prompt(), text);
+
+    draft.perform(Action::SelectAll);
+    draft.perform(Action::Edit(Edit::Paste(Arc::new("abcd\nxy".into()))));
+    ui.prepare(
+        text_editor(&draft.content).on_action(Message::Edit).into(),
+        None,
+    );
+    draft.perform(Action::Move(Motion::Up));
+    assert_eq!(draft.cursor().position, Position { line: 0, column: 2 });
+    draft.perform(Action::Move(Motion::Up));
+    assert_eq!(draft.cursor().position, Position { line: 0, column: 0 });
+    Ok(())
+}
+
+#[tokio::test]
 async fn long_system_skill_display_name_fits_within_pill_bounds_without_clipping()
 -> Result<(), Box<dyn std::error::Error>> {
     let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(14.0), Some("tiny-skia"))

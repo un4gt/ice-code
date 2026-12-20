@@ -125,6 +125,21 @@ impl Panel {
         self.panes.clear();
     }
 
+    pub(super) fn insert_thread(
+        &mut self,
+        id: &str,
+        environment: &ice::environment::EnvironmentIdentity,
+        thread: &Thread,
+    ) -> Task<Message> {
+        let Some(pane) = self.panes.get_mut(id) else {
+            return Task::none();
+        };
+        let id = id.to_owned();
+        pane.composer
+            .insert_thread(environment, thread)
+            .map(move |msg| Message::Composer(id.clone(), msg))
+    }
+
     pub(super) fn image(&self, thread_id: &str, source: &str) -> Option<&ImageState> {
         self.panes.get(thread_id)?.transcript.images.get(source)
     }

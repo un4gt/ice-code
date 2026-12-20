@@ -16,7 +16,7 @@ use iced::{
 };
 use uuid::Uuid;
 
-use super::{Colors, Message, style};
+use super::{Colors, Message, math, style};
 use crate::{
     html_render::{self, dialog::Event},
     i18n,
@@ -27,7 +27,7 @@ mod chart;
 use chart::Chart;
 
 pub(super) enum Block {
-    Markdown(markdown::Content),
+    Markdown(math::Document),
     Chart {
         reference: Reference,
         selected: usize,
@@ -67,7 +67,7 @@ impl Reply {
             && let Some(previous) = self.streaming_source.as_deref()
             && let Some(delta) = source.strip_prefix(previous)
         {
-            document.push_str(delta);
+            document.append(source, delta);
         } else {
             let mut blocks = Vec::new();
             let mut start = 0;
@@ -107,7 +107,7 @@ impl Reply {
 
     pub(super) fn documents(&self) -> impl Iterator<Item = &markdown::Content> {
         self.blocks.iter().filter_map(|b| match b {
-            Block::Markdown(doc) => Some(doc),
+            Block::Markdown(doc) => Some(&doc.content),
             _ => None,
         })
     }
@@ -126,7 +126,7 @@ impl Reply {
 
 fn push_markdown(blocks: &mut Vec<Block>, source: &str) {
     if !source.trim().is_empty() {
-        blocks.push(Block::Markdown(markdown::Content::parse(source)));
+        blocks.push(Block::Markdown(math::Document::parse(source)));
     }
 }
 

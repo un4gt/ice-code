@@ -1,0 +1,9 @@
+[package]
+name = "iced-context-window"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+iced = { workspace = true, features = ["advanced", "svg"] }
+shadcn-iced.workspace = true

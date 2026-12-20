@@ -180,6 +180,7 @@ mod tests {
                     workspace: &workspace,
                     environment_id: None,
                     prompt_skills: None,
+                    formulas: &[],
                     streaming_source: Some(source),
                 },
             );

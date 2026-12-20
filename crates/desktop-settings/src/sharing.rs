@@ -588,28 +588,25 @@ impl State {
             for distro in &self.distributions {
                 target_select = target_select.option(distro.clone(), distro.to_string());
             }
+            let mut controls = row![target_select.wide()].align_y(Center).spacing(6);
+            if let Some(remote) = &self.remote {
+                let open = style::control(common.open, ButtonStyle::Outline)
+                    .size(Size::Xs)
+                    .on_press(SettingsMessage::Provider(
+                        super::providers::Message::Paired(Ok(remote.clone())),
+                    ));
+                controls = controls.push(ice_ui::tooltip(open, t.open_wsl_environment));
+            }
             network = network.push(separator()).push(setting_keyed(
                 "WSL backend",
                 t.wsl_backend_title,
                 t.wsl_backend_desc,
-                target_select.wide(),
+                controls,
             ));
             if let Some(error) = &self.wsl_error {
                 network = network.push(
                     container(ui_text(error).size(text_xs()).color(cs.danger))
                         .padding([rem(0.25), rem(1.0)]),
-                );
-            }
-            if let Some(remote) = &self.remote {
-                network = network.push(
-                    container(
-                        style::control(t.open_wsl_environment, ButtonStyle::Outline).on_press(
-                            SettingsMessage::Provider(super::providers::Message::Paired(Ok(
-                                remote.clone(),
-                            ))),
-                        ),
-                    )
-                    .padding([rem(0.25), rem(1.0)]),
                 );
             }
         }

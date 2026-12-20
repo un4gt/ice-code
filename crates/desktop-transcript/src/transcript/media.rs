@@ -30,6 +30,7 @@ const MAX_CACHE_ENTRIES: usize = 128;
 pub struct Images {
     pub(super) directory: Option<PathBuf>,
     pub(super) diagrams: super::mermaid::Diagrams,
+    pub(super) formulas: super::math::Cache,
     pub(super) highlights: super::code::Highlights,
     pub(super) userdata: Option<PathBuf>,
     entries: HashMap<String, ImageState>,
@@ -69,6 +70,7 @@ impl Images {
         self.userdata = userdata.map(Path::to_path_buf);
         self.entries.clear();
         self.diagrams = Default::default();
+        self.formulas = Default::default();
         self.highlights = Default::default();
         self.order.clear();
         self.cached_bytes = 0;
@@ -137,6 +139,18 @@ impl Images {
         true
     }
 
+    pub(super) fn finish_formula(
+        &mut self,
+        request: Uuid,
+        image: Option<super::math::Rendered>,
+    ) -> bool {
+        if !self.formulas.finish(request, image) {
+            return false;
+        }
+        self.evict_over_budget(None);
+        true
+    }
+
     fn touch(&mut self, source: &str) {
         if let Some(pos) = self.order.iter().position(|item| item == source) {
             self.order.remove(pos);
@@ -154,7 +168,7 @@ impl Images {
     }
 
     fn evict_over_budget(&mut self, pinned: Option<&str>) {
-        let budget = CACHE_BYTE_BUDGET.saturating_sub(self.diagrams.bytes());
+        let budget = CACHE_BYTE_BUDGET.saturating_sub(self.diagrams.bytes() + self.formulas.bytes);
         while self.cached_bytes > budget || self.entries.len() > MAX_CACHE_ENTRIES {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -187,8 +201,11 @@ pub(super) fn image_link(source: &str) -> bool {
     let path = remote_url(source)
         .map(|url| PathBuf::from(url.path()))
         .or_else(|| file_link_path(source));
-    path.as_deref()
-        .and_then(Path::extension)
+    path.as_deref().is_some_and(image_path)
+}
+
+fn image_path(path: &Path) -> bool {
+    path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
             matches!(
@@ -303,7 +320,7 @@ async fn load_file(
     let unavailable = || io::Error::other("The image is unavailable in this workspace");
     // preview_snapshot returns an absolute path outside the checkout. Accept
     // only the exact generated file under this local session's data directory.
-    let path = if path.is_absolute()
+    let resolved = if path.is_absolute()
         && let Some(userdata) = userdata
         && let Some(id) = path
             .file_stem()
@@ -312,7 +329,7 @@ async fn load_file(
         && path == preview::screenshot_path(&preview::screenshot_directory(userdata), id)
     {
         let root = tokio::fs::canonicalize(userdata).await?;
-        let resolved = tokio::fs::canonicalize(path).await?;
+        let resolved = tokio::fs::canonicalize(&path).await?;
         if resolved != preview::screenshot_path(&preview::screenshot_directory(&root), id) {
             return Err(unavailable());
         }
@@ -320,20 +337,31 @@ async fn load_file(
     } else {
         let directory =
             directory.ok_or_else(|| io::Error::other("The image has no workspace directory"))?;
-        let directory = tokio::fs::canonicalize(directory).await?;
-        let resolved = tokio::fs::canonicalize(directory.join(path)).await?;
-        if !resolved.starts_with(&directory) {
-            return Err(unavailable());
+        let root = tokio::fs::canonicalize(directory).await?;
+        let resolved = tokio::fs::canonicalize(root.join(&path)).await?;
+        if !resolved.starts_with(&root) {
+            if !image_path(&path) {
+                return Err(unavailable());
+            }
+            let project = ice_workspace::files::DesktopFiles(directory.to_owned());
+            let file = tokio::task::spawn_blocking(move || project.open_mbx_output(&path))
+                .await
+                .map_err(io::Error::other)?
+                .map_err(|_| unavailable())?;
+            return read_image(tokio::fs::File::from_std(file), &resolved).await;
         }
         resolved
     };
-    if !tokio::fs::metadata(&path).await?.is_file() {
+    if !tokio::fs::metadata(&resolved).await?.is_file() {
         return Err(unavailable());
     }
+    read_image(tokio::fs::File::open(&resolved).await?, &resolved).await
+}
+
+async fn read_image(file: tokio::fs::File, path: &Path) -> io::Result<(Vec<u8>, bool)> {
     let is_svg = path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
-    let file = tokio::fs::File::open(path).await?;
     let mut bytes = Vec::new();
     file.take(IMAGE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -415,6 +443,7 @@ mod tests {
                 workspace: &workspace,
                 environment_id: None,
                 prompt_skills: None,
+                formulas: &[],
                 streaming_source: None,
             },
         );
@@ -445,6 +474,67 @@ mod tests {
         );
         let pixels = renderer.screenshot(size, 1.0, colors.background);
         assert!(pixels.as_chunks::<4>().0.contains(&COLOR));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn markdown_images_only_follow_the_current_checkouts_mbx_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+
+        #[cfg(unix)]
+        let link = std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        fn link(src: &Path, dst: PathBuf) -> io::Result<()> {
+            // A directory junction works even without Windows Developer Mode.
+            let result = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(dst)
+                .arg(src)
+                .output()?;
+            if !result.status.success() {
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&result.stderr).into_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = ice::workspace::open_directory(temp.path(), temp.path(), false)?;
+        let project = root.join("workspace");
+        let other = root.join("other");
+        let key = blake3::hash(project.to_string_lossy().as_bytes()).to_hex();
+        let cache = root.join("targets").join("v1").join(key.as_str());
+        fs::create_dir_all(cache.join("ui"))?;
+        fs::write(cache.join(".rustc_info.json"), "{}")?;
+        fs::write(cache.join("ui/preview.png"), png()?)?;
+        for checkout in [&project, &other] {
+            fs::create_dir(checkout)?;
+            fs::write(checkout.join("Cargo.toml"), "[workspace]")?;
+            link(&cache, checkout.join("target"))?;
+        }
+        fs::write(other.join("outside.png"), png()?)?;
+        link(&other, cache.join("nested"))?;
+
+        let source = "target/ui/preview.png";
+        let url = Url::from_file_path(project.join(source)).map_err(|_| "invalid fixture URL")?;
+        for href in [source, url.as_str()] {
+            let image = load_image(href, Some(&project), None).await?;
+            assert_eq!(rgba_bytes(&image), 44 * 32 * 4);
+        }
+        assert!(load_file(source, Some(&other), None).await.is_err());
+        for outside in [
+            cache.join("ui/preview.png"),
+            "target/nested/outside.png".into(),
+            "target/ui/../ui/preview.png".into(),
+        ] {
+            assert!(
+                load_file(&outside.to_string_lossy(), Some(&project), None)
+                    .await
+                    .is_err()
+            );
+        }
         Ok(())
     }
 

@@ -198,14 +198,14 @@ pub(super) struct Palette {
 }
 
 impl Palette {
-    pub(super) fn new(appearance: Appearance, colors: ThemeColors) -> Self {
+    pub(super) fn new(_appearance: Appearance, colors: ThemeColors) -> Self {
         const LIGHT_ANSI: [u32; 16] = [
-            0x251d24, 0xa13527, 0x087762, 0x765600, 0x245da4, 0x843d79, 0x096b7c, 0x59515a,
-            0x716670, 0xb33140, 0x137440, 0x895d00, 0x145dba, 0x8034a0, 0x007281, 0x473c46,
+            0x24292f, 0xcf222e, 0x116329, 0x7d4e00, 0x0550ae, 0x8250df, 0x1b7c83, 0x6e7781,
+            0x57606a, 0xa40e26, 0x1a7f37, 0x633c01, 0x0969da, 0x6639ba, 0x3192aa, 0x8c959f,
         ];
         const DARK_ANSI: [u32; 16] = [
-            0x20262b, 0xe16975, 0x7bbd91, 0xd8b66d, 0x79a8e2, 0xc08fdb, 0x72bdc1, 0xdce2e9,
-            0x65717d, 0xf08b95, 0x9cd4ad, 0xebcf8e, 0xa2c3f1, 0xd4abea, 0x92d4da, 0xf5f7fa,
+            0x3b4048, 0xf47067, 0x57ab5a, 0xc69026, 0x539bf5, 0xb083f0, 0x39c5cf, 0xadbac7,
+            0x768390, 0xff938a, 0x6bc46d, 0xdaaa3f, 0x6cb6ff, 0xdcbdfb, 0x56d4dd, 0xcdd9e5,
         ];
 
         Self {
@@ -213,9 +213,10 @@ impl Palette {
             background: colors.terminal_background,
             selection: colors.terminal_selection,
             cursor: colors.terminal_cursor,
-            ansi: match appearance {
-                Appearance::Light => &LIGHT_ANSI,
-                Appearance::Graphite | Appearance::Forest => &DARK_ANSI,
+            ansi: if ice_ui::style::is_dark(colors.terminal_background) {
+                &DARK_ANSI
+            } else {
+                &LIGHT_ANSI
             },
         }
     }

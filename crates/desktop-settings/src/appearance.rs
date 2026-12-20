@@ -414,7 +414,7 @@ pub(super) fn view<'a>(
         let control = style::control_with(
             row![
                 icon.sized(15)
-                    .color(if active { cs.accent } else { cs.muted }),
+                    .color(if active { cs.focus } else { cs.muted }),
                 caption,
             ]
             .spacing(7)
@@ -430,7 +430,8 @@ pub(super) fn view<'a>(
         modes = modes.push(control);
     }
     let mut library = column![].spacing(10);
-    for chunk in BUILT_IN_THEMES.chunks(3) {
+    const COLUMNS: usize = 3;
+    for chunk in BUILT_IN_THEMES.chunks(COLUMNS) {
         let mut cards = row![].spacing(10);
         for &(id, name) in chunk {
             let selected = normalize_theme_id(&themes.default_theme) == id;
@@ -440,7 +441,7 @@ pub(super) fn view<'a>(
             if selected {
                 label = label.font(style::ui_font_medium());
             }
-            let badge = selected.then(|| lucide::CHECK.sized(12).color(cs.accent));
+            let badge = selected.then(|| lucide::CHECK.sized(12).color(cs.focus));
             let card_body = column![
                 row![
                     preview(id, None, Appearance::Light, cs.opacity),
@@ -464,7 +465,7 @@ pub(super) fn view<'a>(
                             iced_button::Status::Hovered | iced_button::Status::Pressed
                         );
                         let (bg, stroke, width) = if selected {
-                            (cs.selected, cs.accent.scale_alpha(0.65), 1.5)
+                            (cs.selected, cs.focus.scale_alpha(0.75), 1.5)
                         } else if hovered {
                             (cs.hover, cs.border, 1.0)
                         } else {
@@ -480,6 +481,9 @@ pub(super) fn view<'a>(
                         }
                     }),
             );
+        }
+        for _ in chunk.len()..COLUMNS {
+            cards = cards.push(Space::new().width(Fill));
         }
         library = library.push(cards);
     }
@@ -613,83 +617,109 @@ fn preview(
     };
     let (_, colors) = style::Appearance::Light.environment(&prefs, iced::theme::Mode::None);
     let colors = colors.with_alpha(opacity);
-    let dots = row![
-        style::surface(
-            Space::new().width(4).height(4),
-            colors.danger.scale_alpha(0.75),
-            99.0
-        ),
-        style::surface(
-            Space::new().width(4).height(4),
-            colors.warning.scale_alpha(0.75),
-            99.0
-        ),
-        style::surface(
-            Space::new().width(4).height(4),
-            colors.success.scale_alpha(0.75),
-            99.0
-        ),
-    ]
-    .spacing(3);
-    let sidebar = style::surface(
+    let sidebar_column = container(
         column![
-            dots,
-            style::surface(Space::new().width(Fill).height(4), colors.selected, 2.0),
+            style::bordered_surface(
+                Space::new().width(Fill).height(4),
+                colors.surface,
+                colors.border_subtle,
+                2.0
+            ),
             style::surface(
-                Space::new().width(Fill).height(3),
-                colors.muted.scale_alpha(0.35),
+                Space::new().width(Fill).height(4),
+                colors.sidebar_row_selected,
+                2.0
+            ),
+            style::surface(
+                Space::new().width(Fill).height(4),
+                colors.message_surface.scale_alpha(0.70),
+                2.0
+            ),
+            style::surface(
+                Space::new().width(Fill).height(4),
+                colors.message_surface.scale_alpha(0.45),
                 2.0
             ),
         ]
-        .spacing(4)
-        .padding(5),
-        colors.sidebar,
-        4.0,
+        .spacing(3)
+        .padding([4, 4]),
     )
     .width(Length::FillPortion(2))
-    .height(40);
-    let canvas = column![
+    .height(44)
+    .style(move |_| container::Style::default().background(colors.sidebar));
+
+    let bubble_row = row![
+        Space::new().width(Length::FillPortion(2)),
         style::surface(
-            Space::new().width(Fill).height(5),
-            colors.surface_subtle,
+            Space::new().width(Fill).height(6),
+            colors.message_surface,
             3.0
-        ),
-        style::surface(
-            Space::new().width(Fill).height(4),
-            colors.muted.scale_alpha(0.45),
-            2.0
-        ),
-        Space::new().height(Fill),
-        style::bordered_surface(
-            row![
-                style::surface(
-                    Space::new().width(Fill).height(3),
-                    colors.faint.scale_alpha(0.5),
-                    2.0
-                ),
-                style::surface(Space::new().width(10).height(5), colors.accent, 99.0),
-            ]
-            .spacing(4)
-            .align_y(Center)
-            .padding([3, 4]),
-            colors.surface,
-            colors.border_subtle,
-            4.0,
-        ),
+        )
+        .width(Length::FillPortion(3)),
     ]
-    .spacing(3)
-    .width(Length::FillPortion(3))
-    .height(40);
-    container(row![sidebar, canvas].spacing(5).padding(5).align_y(Center))
-        .width(Fill)
-        .style(move |_| container::Style {
-            background: Some(colors.background.into()),
-            border: border::rounded(style::Radius::SM)
-                .color(colors.border)
-                .width(1),
-            ..Default::default()
-        })
-        .into()
+    .width(Fill);
+
+    let canvas_column = container(
+        column![
+            bubble_row,
+            style::surface(
+                Space::new().width(Length::FillPortion(4)).height(3),
+                colors.muted.scale_alpha(0.35),
+                1.5
+            ),
+            style::surface(
+                Space::new().width(Length::FillPortion(3)).height(3),
+                colors.muted.scale_alpha(0.24),
+                1.5
+            ),
+            Space::new().height(Fill),
+            style::bordered_surface(
+                row![
+                    style::surface(
+                        Space::new().width(Fill).height(3),
+                        colors.muted.scale_alpha(0.28),
+                        1.5
+                    ),
+                    style::surface(Space::new().width(6).height(6), colors.message_action, 99.0),
+                ]
+                .spacing(4)
+                .align_y(Center)
+                .padding([2, 3]),
+                colors.composer_surface,
+                colors.composer_border,
+                4.0,
+            ),
+        ]
+        .spacing(3)
+        .padding([4, 5]),
+    )
+    .width(Length::FillPortion(5))
+    .height(44);
+
+    let frame_border = if colors.dark {
+        colors.text.scale_alpha(0.16)
+    } else {
+        colors.border_subtle
+    };
+    container(
+        row![
+            sidebar_column,
+            style::hairline_v(colors.sidebar_divider),
+            canvas_column,
+        ]
+        .height(44)
+        .width(Fill),
+    )
+    .width(Fill)
+    .clip(true)
+    .style(move |_| container::Style {
+        background: Some(colors.background.into()),
+        border: border::rounded(style::Radius::SM)
+            .color(frame_border)
+            .width(1),
+        ..Default::default()
+    })
+    .into()
 }
 
 fn validate(id: &str, theme: &ThemeFile) -> io::Result<()> {
@@ -723,12 +753,7 @@ fn validate(id: &str, theme: &ThemeFile) -> io::Result<()> {
         .colors
         .iter()
         .chain(theme.variants.values().flat_map(|palette| palette.iter()))
-        .filter_map(|(role, value)| {
-            ROLES
-                .iter()
-                .any(|(supported, _)| role == supported)
-                .then_some(value.as_str())
-        })
+        .filter_map(|(role, value)| style::is_supported_theme_role(role).then_some(value.as_str()))
         .chain(theme.canvas.as_deref())
         .chain(theme.accent.as_deref())
     {

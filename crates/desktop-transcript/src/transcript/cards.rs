@@ -14,7 +14,7 @@ use iced::{
     alignment::Horizontal,
     widget::{Space, column, container, image, row, text},
 };
-use shadcn_iced::{attachment::attachment, bubble, button::Size, icon::lucide};
+use shadcn_iced::{attachment::attachment, button::Size, icon::lucide};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -204,8 +204,11 @@ impl Cards<'_> {
         }
         if !message.text.trim().is_empty() {
             let body = formatted.unwrap_or_else(|| {
-                self.selection
-                    .plain(message.text, size, typography.chat_font.font(), None)
+                super::selection::body_text(
+                    cs,
+                    self.selection
+                        .plain(message.text, size, typography.chat_font.font(), None),
+                )
             });
             // In a shrink-wrapped column, Iced would size a fill-width code block
             // from its siblings (the Steer label, or nothing for a regular prompt).
@@ -220,12 +223,11 @@ impl Cards<'_> {
                     .width(bubble_width)
                     .max_width(max_width)
                     .padding([size * 0.5, size * 0.8])
-                    .style(|theme| {
-                        bubble::style(
-                            theme,
-                            bubble::Variant::Secondary,
-                            iced::widget::button::Status::Active,
-                        )
+                    .style(move |_| container::Style {
+                        background: Some(cs.message_surface.into()),
+                        text_color: Some(cs.message_foreground),
+                        border: iced::border::rounded(style::Radius::XL),
+                        ..Default::default()
                     }),
             );
         }

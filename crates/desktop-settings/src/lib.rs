@@ -70,7 +70,28 @@ pub mod threads;
 pub mod typography;
 
 pub use ice_desktop_client::preferences::*;
-use ice_ui::style::{rem, scaled, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text};
+use ice_ui::style::{scaled, text_sm, text_xs, ui_font_medium, ui_font_semibold, ui_text};
+
+// Settings dimensions and labels share the selected interface root size.
+// Iced applies the window DPI once, after layout.
+fn rem(units: f32) -> f32 {
+    style::text_base() * units
+}
+
+fn dialog_size(viewport: Size, inset: f32, scale: f32) -> Size {
+    // Snap the two equal margins, not the font metrics. This keeps both edges
+    // of a centered dialog on physical pixels, even for an odd-sized window.
+    let fit = |available: f32, maximum: f32| {
+        let margin = inset.max((available - maximum) * 0.5);
+        let margin = (margin * scale).ceil() / scale;
+        (available - 2.0 * margin).max(1.0)
+    };
+    Size::new(
+        fit(viewport.width, rem(80.0)),
+        fit(viewport.height, rem(60.0)),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
@@ -200,6 +221,7 @@ pub enum Message {
     InputFontSize(u8),
     TerminalFont(Option<String>),
     WrapCode(bool),
+    RenderMath(bool),
     ThreadScope(Option<String>),
     ThreadDefaults(threads::Change),
     TitleModel(Option<String>),
@@ -1055,6 +1077,9 @@ impl Settings {
             Message::WrapCode(wrap) => {
                 self.change(|device| device.preferences.typography.wrap_code = wrap)
             }
+            Message::RenderMath(enabled) => {
+                self.change(|device| device.preferences.typography.render_math = enabled)
+            }
             Message::TitleModel(model) => self.change(|device| device.title_model = model),
             Message::RestoreDefaults => self.change(|device| {
                 device.preferences = Preferences::DEFAULTS;
@@ -1130,9 +1155,6 @@ impl Settings {
         cs: Colors,
         map: fn(Message) -> Parent,
     ) -> Element<'a, Parent> {
-        // Match Usage modal proportions (80rem × 60rem at standard 16px rem = 1280×960 logical px).
-        const MAX_WIDTH: f32 = 1280.0;
-        const MAX_HEIGHT: f32 = 960.0;
         let inset = if viewport.width.min(viewport.height) >= 820.0 {
             rem(2.5)
         } else {
@@ -1142,10 +1164,7 @@ impl Settings {
         let mounted = self.presence.is_mounted();
         let open = self.presence.is_open();
         let panel: Element<'a, Message> = if mounted {
-            let size = Size::new(
-                (viewport.width - 2.0 * inset).clamp(1.0, MAX_WIDTH),
-                (viewport.height - 2.0 * inset).clamp(1.0, MAX_HEIGHT),
-            );
+            let size = dialog_size(viewport, inset, self.window_scale_factor);
             let modal_cs = cs.with_alpha(motion::modal_opacity(progress, open));
             let card = container(self.view(backend, modal_cs, size, viewport.height))
                 .id("settings-dialog")
@@ -1199,10 +1218,7 @@ impl Settings {
         } else {
             rem(1.25)
         };
-        // Readable Settings column width (56rem at 16px = 896 logical px).
-        const CONTENT_MAX_WIDTH: f32 = 896.0;
-        let content_width =
-            (content_area.min(CONTENT_MAX_WIDTH) - 2.0 * horizontal_padding).max(1.0);
+        let content_width = (content_area.min(rem(56.0)) - 2.0 * horizontal_padding).max(1.0);
         let header = row![
             breadcrumb()
                 .item(ui_text(common.settings).size(text_sm()).color(cs.muted))
@@ -1250,7 +1266,7 @@ impl Settings {
         .align_y(Center)
         .height(rem(3.0) - 1.0)
         .padding(Padding::ZERO.left(rem(1.25)).right(rem(0.5)));
-        let mut body = column![].spacing(rem(1.625)).width(Fill);
+        let mut body = column![].spacing(rem(1.5)).width(Fill);
         match self.page {
             Page::General => {
                 body = body
@@ -1683,7 +1699,7 @@ impl Settings {
         let nav_divider = container(Space::new())
             .width(1)
             .height(Fill)
-            .style(move |_| container::Style::default().background(cs.border_subtle));
+            .style(move |_| container::Style::default().background(cs.sidebar_divider));
         let view = row![
             nav,
             nav_divider,
@@ -1726,14 +1742,10 @@ fn group_keyed<'a>(
     title: &'a str,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let heading = container(
-        ui_text(title)
-            .size(scaled(rem(1.0)))
-            .font(ui_font_semibold()),
-    )
-    .padding([0.0, rem(1.0)])
-    .height(rem(1.75).max(scaled(rem(1.75))))
-    .align_y(Center);
+    let heading = container(ui_text(title).size(rem(1.0)).font(ui_font_semibold()))
+        .padding([0.0, rem(1.0)])
+        .height(rem(1.75))
+        .align_y(Center);
     container(column![heading, card(content)].spacing(rem(0.625)))
         .id(navigation::row_id(key))
         .width(Fill)
@@ -1749,15 +1761,13 @@ pub fn group_with_icon<'a>(
     let heading = container(
         row![
             icon.into(),
-            ui_text(title)
-                .size(scaled(rem(1.0)))
-                .font(ui_font_semibold()),
+            ui_text(title).size(rem(1.0)).font(ui_font_semibold()),
         ]
         .spacing(rem(0.5))
         .align_y(Center),
     )
     .padding([0.0, rem(1.0)])
-    .height(rem(1.75).max(scaled(rem(1.75))))
+    .height(rem(1.75))
     .align_y(Center);
     container(column![heading, card(content)].spacing(rem(0.625)))
         .id(navigation::row_id(key))
@@ -1799,16 +1809,11 @@ pub fn card<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Conta
         .style(|theme| {
             let dark = theme.extended_palette().is_dark;
             let palette = shadcn_iced::tokens(theme).palette;
-            let fill = if dark {
-                style::mix_color(palette.background, palette.card, 0.35)
-            } else {
-                palette.card
-            };
             container::Style {
-                background: Some(fill.into()),
+                background: Some(palette.card.into()),
                 border: iced::border::rounded(Radius::LG)
                     .width(1)
-                    .color(palette.sidebar_border),
+                    .color(palette.border.scale_alpha(if dark { 0.55 } else { 0.85 })),
                 ..Default::default()
             }
         })
@@ -1902,7 +1907,7 @@ fn setting_with_description<'a>(
             .align_y(Center),
     )
     .id(navigation::row_id(key))
-    .padding([rem(0.6875), rem(1.0)])
+    .padding([rem(0.5625), rem(1.0)])
     .width(Fill)
     .into()
 }

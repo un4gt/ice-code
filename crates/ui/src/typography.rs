@@ -7,6 +7,145 @@ use std::{
 
 use iced::{Font, font, widget::text};
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+struct CjkFont {
+    family: &'static str,
+    has_medium: bool,
+    has_semibold: bool,
+    has_bold: bool,
+    variable_weight: bool,
+}
+
+#[cfg(windows)]
+impl CjkFont {
+    fn resolve_weight(self, weight: font::Weight) -> font::Weight {
+        match weight {
+            font::Weight::Medium => {
+                if self.has_medium || self.variable_weight {
+                    font::Weight::Medium
+                } else if self.has_semibold {
+                    font::Weight::Semibold
+                } else {
+                    font::Weight::Bold
+                }
+            }
+            font::Weight::Semibold => {
+                if self.has_semibold || self.variable_weight {
+                    font::Weight::Semibold
+                } else if self.has_medium {
+                    font::Weight::Medium
+                } else {
+                    font::Weight::Bold
+                }
+            }
+            font::Weight::Bold => {
+                if self.has_bold {
+                    font::Weight::Bold
+                } else if self.variable_weight || self.has_semibold {
+                    // Variable fonts register only their default weight (400) in fontdb, so
+                    // requesting Bold (700) lets cosmic-text's script fallback hijack Han glyphs
+                    // into static Microsoft YaHei UI Bold. Semibold (600) stays on the variable
+                    // font and renders crisp wght=600 via swash.
+                    font::Weight::Semibold
+                } else {
+                    font::Weight::Bold
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn font(self, weight: font::Weight) -> Font {
+        Font {
+            weight: self.resolve_weight(weight),
+            ..Font::with_name(self.family)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn detect_cjk_font() -> CjkFont {
+    use std::sync::OnceLock;
+
+    use iced::advanced::graphics::text::{cosmic_text::fontdb, font_system};
+
+    // Ordered by stroke clarity under grayscale (non-ClearType) rasterization
+    // and native multi-weight availability.
+    const CANDIDATES: &[&str] = &[
+        "PingFang SC",
+        "HarmonyOS Sans SC",
+        "MiSans",
+        "OPPO Sans",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Sarasa UI SC",
+        "Microsoft YaHei UI",
+    ];
+
+    static RESOLVED: OnceLock<CjkFont> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+        let mut system = font_system()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let raw = system.raw();
+
+        for &candidate in CANDIDATES {
+            let mut matched_id = None;
+            let mut has_medium = false;
+            let mut has_semibold = false;
+            let mut has_bold = false;
+
+            for face in raw.db().faces() {
+                if face.style != fontdb::Style::Normal {
+                    continue;
+                }
+                if !face
+                    .families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
+                {
+                    continue;
+                }
+                if matched_id.is_none() || face.weight == fontdb::Weight::NORMAL {
+                    matched_id = Some(face.id);
+                }
+                match face.weight.0 {
+                    450..=550 => has_medium = true,
+                    551..=650 => has_semibold = true,
+                    651..=750 => has_bold = true,
+                    _ => {}
+                }
+            }
+
+            if let Some(id) = matched_id {
+                let variable_weight =
+                    raw.get_font(id, fontdb::Weight::NORMAL)
+                        .is_some_and(|font| {
+                            font.as_swash()
+                                .variations()
+                                .any(|axis| axis.tag().to_be_bytes() == *b"wght")
+                        });
+                return CjkFont {
+                    family: candidate,
+                    has_medium,
+                    has_semibold,
+                    has_bold,
+                    variable_weight,
+                };
+            }
+        }
+
+        CjkFont {
+            family: "Microsoft YaHei UI",
+            has_medium: false,
+            has_semibold: false,
+            has_bold: true,
+            variable_weight: false,
+        }
+    })
+}
+
 /// Interface font family choices shared between desktop settings and UI controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FontFamily {
@@ -42,18 +181,7 @@ impl FontFamily {
             Self::Default => {
                 #[cfg(windows)]
                 if ui_cjk_mode() {
-                    // On Windows with Simplified Chinese, `Microsoft YaHei UI` ships 300/400/700
-                    // weights (no 500/600), so map Medium/Semibold/Bold to Weight::Bold (700) to
-                    // hit crisp `msyhbd.ttc` glyphs instead of silently falling back to Regular.
-                    return match weight {
-                        font::Weight::Medium | font::Weight::Semibold | font::Weight::Bold => {
-                            Font {
-                                weight: font::Weight::Bold,
-                                ..Font::with_name("Microsoft YaHei UI")
-                            }
-                        }
-                        _ => Font::with_name("Microsoft YaHei UI"),
-                    };
+                    return detect_cjk_font().font(weight);
                 }
                 match weight {
                     font::Weight::Medium => shadcn_iced::font::medium(),
@@ -79,6 +207,28 @@ impl FontFamily {
             },
         }
     }
+
+    /// Resolves this family for a specific locale and weight (used for startup/locale-explicit UI).
+    pub fn with_locale_weight(
+        self,
+        locale: ice_desktop_i18n::Locale,
+        weight: font::Weight,
+    ) -> Font {
+        if self != Self::Default {
+            return self.with_weight(weight);
+        }
+        #[cfg(windows)]
+        if matches!(locale, ice_desktop_i18n::Locale::ZhCn) {
+            return detect_cjk_font().font(weight);
+        }
+        let _ = locale;
+        match weight {
+            font::Weight::Medium => shadcn_iced::font::medium(),
+            font::Weight::Semibold => shadcn_iced::font::semibold(),
+            font::Weight::Bold => shadcn_iced::font::bold(),
+            _ => shadcn_iced::font::sans(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,7 +248,8 @@ thread_local! {
 
 fn sanitize_scale(scale: f32) -> f32 {
     if scale.is_finite() {
-        scale.clamp(0.75, 2.0)
+        // Keep the full range of interface sizes, including 9px at a 14px baseline.
+        scale.clamp(0.5, 2.0)
     } else {
         1.0
     }

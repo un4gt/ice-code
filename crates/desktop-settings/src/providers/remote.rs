@@ -86,7 +86,7 @@ pub(super) fn patch(snapshot: &Snapshot, change: super::Change) -> io::Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::Change;
+    use crate::providers::{Change, Editor, ProviderState};
     use iced::futures::StreamExt;
     use std::{env, fs, path::Path, process::Stdio};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -168,6 +168,7 @@ mod tests {
                 Change::Custom("claude".into(), "remote-model".into(), true),
             )?;
             remote.call("server.updateSettings", patch).await?;
+            let editor = Editor::default();
             let project_id = loop {
                 let snapshot = events
                     .next()
@@ -181,6 +182,12 @@ mod tests {
                         .any(|item| item.slug() == "remote-model")
                     && claude.models.iter().any(|item| item.slug == "remote-model")
                 {
+                    // Custom models can arrive before the CLI check completes.
+                    let state = editor.provider_state(claude);
+                    if state == ProviderState::Checking {
+                        continue;
+                    }
+                    assert_eq!(state, ProviderState::Available);
                     assert_eq!(claude.runtime.version.as_deref(), Some("2.1.321"));
                     if let Some(project) = snapshot.workspace.projects.keys().next() {
                         break project.clone();

@@ -20,7 +20,7 @@ use ice_workspace::{
 };
 use iced::{
     Fill, Padding, Task, clipboard,
-    widget::{Container, Space, Stack, column, container, image, markdown, row, scrollable, text},
+    widget::{Container, Space, Stack, column, container, image, row, scrollable, text},
 };
 use shadcn_iced::{
     dialog,
@@ -41,6 +41,7 @@ mod cards;
 mod code;
 mod hover_reveal;
 mod link_menu;
+mod math;
 pub mod media;
 mod mermaid;
 pub mod navigation;
@@ -125,6 +126,12 @@ pub enum Message {
     DiagramLoaded {
         request: Uuid,
         image: Option<image::Handle>,
+    },
+    LoadFormula(math::Key),
+    FormulaHidden,
+    FormulaLoaded {
+        request: Uuid,
+        image: Option<math::Rendered>,
     },
     Inspect(gallery::Selection),
     InlineImage(usize),
@@ -317,7 +324,7 @@ pub struct Transcript {
     viewport_height: f32,
     anchor: Option<(iced::widget::Id, f32)>,
     pending_jump: Option<String>,
-    prompts: HashMap<String, (Uuid, markdown::Content)>,
+    prompts: HashMap<String, (Uuid, math::Document)>,
     replies: HashMap<Uuid, Reply>,
     charts: visualization::Charts,
     pub images: media::Images,
@@ -442,7 +449,7 @@ impl Transcript {
             if !run.is_system_delivery() {
                 self.prompts
                     .entry(run.message_id.clone())
-                    .or_insert_with(|| (run.id, markdown::Content::parse(&run.prompt)));
+                    .or_insert_with(|| (run.id, math::Document::parse(&run.prompt)));
             }
             if load_images && let Some(session) = session {
                 for attachment in &run.attachments {
@@ -452,7 +459,7 @@ impl Transcript {
             for steer in &run.steering {
                 self.prompts
                     .entry(steer.id.clone())
-                    .or_insert_with(|| (Uuid::new_v4(), markdown::Content::parse(&steer.text)));
+                    .or_insert_with(|| (Uuid::new_v4(), math::Document::parse(&steer.text)));
             }
             // Providers can replace the patch several times before the turn settles.
             if let Some(source) = run.diff.as_ref().filter(|_| !run.status.is_active()) {
@@ -491,7 +498,7 @@ impl Transcript {
         let sources = self
             .prompts
             .values()
-            .map(|(_, document)| document)
+            .map(|(_, document)| &document.content)
             .chain(self.replies.values().flat_map(|reply| reply.documents()));
         let images = Task::batch(
             sources
@@ -702,7 +709,16 @@ impl Transcript {
                     .load(key, source, self.images.userdata.as_deref());
             }
             // Sensor needs an on_hide event to re-arm on the next scroll into view.
-            Message::CodeHidden => {}
+            Message::CodeHidden | Message::FormulaHidden => {}
+            Message::LoadFormula(key) => return self.images.formulas.load(key),
+            Message::FormulaLoaded { request, image } => {
+                if self.images.finish_formula(request, image)
+                    && self.follow
+                    && let Some(thread) = &self.thread
+                {
+                    return latest(thread);
+                }
+            }
             Message::CodeHighlighted { request, spans } => {
                 self.images.highlights.finish(request, spans);
             }
@@ -907,11 +923,14 @@ impl Transcript {
         };
         let environment_id = session.map(|session| session.environment_id);
         let preferred_instance = thread.map(|thread| thread.model.instance_id.as_str());
-        let prompt_skills = build_prompt_skills(providers, &cached_skills, preferred_instance);
-        let prompt_skills = (!prompt_skills.is_empty()).then(|| Rc::new(prompt_skills));
+        let prompt_skills = Rc::new(build_prompt_skills(
+            providers,
+            &cached_skills,
+            preferred_instance,
+        ));
         let formatted = |id: &str| {
             let (key, document) = self.prompts.get(id)?;
-            let items = document.items();
+            let items = document.content.items();
             (!items.is_empty()).then(|| {
                 prose::view(
                     items,
@@ -924,7 +943,8 @@ impl Transcript {
                         selection: &selection,
                         workspace,
                         environment_id,
-                        prompt_skills: prompt_skills.clone(),
+                        prompt_skills: Some(prompt_skills.clone()),
+                        formulas: &document.formulas,
                         streaming_source: None,
                     },
                 )
@@ -1205,9 +1225,10 @@ impl Transcript {
         if let Some(pending) = pending {
             let items = pending.document.items();
             let pending_formatted = (!items.is_empty()
-                && prompt_skills
-                    .as_deref()
-                    .is_some_and(|skills| prose::has_skill_mention(&pending.prompt, skills)))
+                && (pending.prompt.contains("](ice-thread://")
+                    || pending.prompt.contains("](t3-thread://")
+                    || (!prompt_skills.is_empty()
+                        && prose::has_skill_mention(&pending.prompt, &prompt_skills))))
             .then(|| {
                 prose::view(
                     items,
@@ -1220,7 +1241,8 @@ impl Transcript {
                         selection: &selection,
                         workspace,
                         environment_id,
-                        prompt_skills: prompt_skills.clone(),
+                        prompt_skills: Some(prompt_skills.clone()),
+                        formulas: &[],
                         streaming_source: None,
                     },
                 )
@@ -1314,7 +1336,7 @@ impl Transcript {
                     .enumerate()
                     .map(|(i, block)| match block {
                         Block::Markdown(document) => prose::view(
-                            document.items(),
+                            document.content.items(),
                             reply.id,
                             prose::Context {
                                 colors: cs,
@@ -1325,6 +1347,7 @@ impl Transcript {
                                 workspace,
                                 environment_id,
                                 prompt_skills: None,
+                                formulas: &document.formulas,
                                 streaming_source: cached.streaming_source.as_deref(),
                             },
                         ),
@@ -1344,11 +1367,14 @@ impl Transcript {
             .spacing(typography.chat_size() * 0.75)
             .width(Fill)
             .into(),
-            _ => selection.plain(
-                &reply.text,
-                typography.chat_size(),
-                typography.chat_font.font(),
-                None,
+            _ => selection::body_text(
+                cs,
+                selection.plain(
+                    &reply.text,
+                    typography.chat_size(),
+                    typography.chat_font.font(),
+                    None,
+                ),
             ),
         };
         container(body)

@@ -16,7 +16,7 @@ use iced::{
 use shadcn_iced::{button::Size, icon::lucide};
 use tokio::sync::Mutex;
 
-use super::patch;
+use super::{Scroll, patch};
 use crate::{
     i18n, scrolling,
     style::{self, ButtonStyle, Colors},
@@ -61,24 +61,6 @@ pub struct Panel {
     patch: Load<FilePatch>,
     list_scroll: Scroll,
     patch_scroll: Scroll,
-}
-
-struct Scroll {
-    id: iced::widget::Id,
-    offset: iced::widget::scrollable::AbsoluteOffset,
-}
-impl Default for Scroll {
-    fn default() -> Self {
-        Self {
-            id: iced::widget::Id::unique(),
-            offset: Default::default(),
-        }
-    }
-}
-impl Scroll {
-    fn restore(&self) -> Task<Message> {
-        iced::widget::operation::scroll_to(self.id.clone(), self.offset)
-    }
 }
 
 #[derive(Default)]

@@ -33,9 +33,9 @@ mod repository;
 pub mod side_chats;
 
 pub fn width(conversation_width: f32) -> f32 {
-    let scale = style::ui_scale().clamp(1.0, 1.35);
+    let scale = style::ui_scale().clamp(1.0, 1.25);
     (conversation_width * 0.22)
-        .min(style::TEXT_SIZE as f32 * 25.0 * scale)
+        .min(264.0 * scale)
         .max(208.0 * scale)
 }
 
@@ -347,10 +347,14 @@ impl Details {
             body = body.push(side_chats.map(Message::SideChats));
         }
 
+        // Matches `ThreadDetailsCard`'s `.dropdown-glass` surface:
+        // `color-mix(popover 18%, color-mix(popover 80%, transparent))` (~83.6% over canvas)
+        // with a 10% foreground hairline ring.
+        let panel_fill = style::mix(cs.surface_overlay, cs.background, 0.836);
         let card = style::elevated_surface_alpha(
             scrolling::vertical(body, |scroll| scroll.width(Fill)),
-            cs.elevated,
-            cs.border_subtle,
+            panel_fill,
+            cs.text.scale_alpha(0.10),
             Radius::LG,
             ShadowLevel::Subtle,
             cs.dark,

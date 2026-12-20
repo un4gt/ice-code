@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/iced_renderer"]
+exclude = ["vendor/iced_renderer", "vendor/cryoglyph", "vendor/iced_tiny_skia"]
 members = [
     "crates/cli",
     "crates/core",
@@ -19,7 +19,9 @@ members = [
     "crates/desktop-usage",
     "crates/grammar-api",
     "crates/grammars",
+    "crates/iced-context-window",
     "crates/iced-cpui",
+    "crates/iced-text",
     "crates/installer",
     "crates/mcp",
     "crates/providers/acp",
@@ -37,6 +39,8 @@ members = [
 # iced 0.14 fixes the concrete Renderer used by widgets and by shadcn-iced.
 [patch.crates-io]
 iced_renderer = { path = "vendor/iced_renderer" }
+cryoglyph = { path = "vendor/cryoglyph" }
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 
 [workspace.package]
 version = "0.7.0"

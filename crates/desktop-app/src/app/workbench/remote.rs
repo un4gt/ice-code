@@ -37,6 +37,13 @@ impl Workspace {
             self.generation = generation;
         }
         self.backend.remote = Some(remote.clone());
+        self.backend.remote_environment =
+            snapshot
+                .environment_id
+                .map(|id| ice::environment::EnvironmentIdentity {
+                    id,
+                    name: snapshot.label.clone(),
+                });
         let mut workspace = snapshot.workspace.clone();
         if let Some(id) = &self.loaded_thread
             && let Some(header) = workspace.threads.get_mut(id)

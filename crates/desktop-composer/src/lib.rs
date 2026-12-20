@@ -5,7 +5,7 @@ use std::{
 
 use ice::client::ChatService;
 use ice::client::{MAX_ATTACHMENTS, MessageTarget, OutgoingMessage};
-use ice::orchestration::{ModelSelection, Run, Thread, Workspace, timestamp};
+use ice::orchestration::{ModelSelection, Run, Thread, Workspace, compact_command, timestamp};
 use ice::provider::DispatchMode;
 use ice::provider::ProviderCatalogs;
 use iced::{
@@ -52,6 +52,12 @@ pub enum Message {
     Suggest(suggestions::Event),
     FeedbackResult(Target, String, Result<String, String>),
     ModelPicker(model_picker::Message),
+    CompactContext(Uuid),
+    CompactSubmitted {
+        target: Target,
+        request: Uuid,
+        result: Result<(), String>,
+    },
     Approval(approval::Message),
     Question(questions::Message),
     Attach,
@@ -69,6 +75,11 @@ pub enum Message {
     PreviewImage(usize),
     Send,
     SendAlternate,
+    SendQueued {
+        queued: Uuid,
+        target: Option<Uuid>,
+    },
+    QueuedSent(Result<(), String>),
     Stop,
     Sent {
         target: Target,
@@ -171,6 +182,7 @@ struct Draft {
     selection: model_picker::Selection,
     sending: bool,
     pending: Option<PendingSubmission>,
+    compact_request: Option<Uuid>,
     stopping: Option<Uuid>,
 }
 
@@ -180,13 +192,6 @@ struct PendingSubmission {
     preview: PendingMessage,
     original: skill_text::DraftText,
     confirmed: bool,
-}
-
-fn compact_command(prompt: &str) -> bool {
-    prompt
-        .split_whitespace()
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("/compact"))
 }
 
 impl Draft {
@@ -201,7 +206,7 @@ impl Draft {
             return false;
         };
         !self.fresh_context
-            && !(run.attachments.is_empty() && compact_command(&run.prompt))
+            && !run.is_compact_command()
             && !(self.files.is_empty() && compact_command(prompt))
             && model == &run.model
             && catalogs
@@ -235,6 +240,7 @@ pub struct Composer {
     drafts: HashMap<Target, Draft>,
     thumbnails: HashMap<PathBuf, ImageHandle>,
     pending_thumbnails: HashSet<PathBuf>,
+    sending_queued: bool,
     empty: Draft,
     model_picker: model_picker::ModelPicker,
     suggestions: Option<suggestions::Menu>,
@@ -255,6 +261,7 @@ impl Default for Composer {
             drafts: HashMap::new(),
             thumbnails: HashMap::new(),
             pending_thumbnails: HashSet::new(),
+            sending_queued: false,
             empty: Draft::default(),
             model_picker: model_picker::ModelPicker::default(),
             suggestions: None,
@@ -324,6 +331,20 @@ impl Composer {
             }
             (None, false) => {}
         }
+    }
+
+    pub fn insert_thread(
+        &mut self,
+        environment: &ice::environment::EnvironmentIdentity,
+        thread: &Thread,
+    ) -> Task<Message> {
+        let Some(draft) = self.edit() else {
+            return Task::none();
+        };
+        draft.text.insert_thread(environment, thread);
+        let previous = self.suggestions.take();
+        self.sync_suggestions_motion(previous);
+        self.focus()
     }
 
     pub fn append_file(&mut self, path: String) -> Task<Message> {
@@ -615,6 +636,26 @@ impl Composer {
             Message::Suggest(event) => {
                 return self.update_suggestions(event, context);
             }
+            Message::CompactContext(expected_run) => {
+                return context.map_or_else(
+                    || Action::warning(i18n::composer().workspace_unavailable),
+                    |context| self.compact_context(context, expected_run),
+                );
+            }
+            Message::CompactSubmitted {
+                target,
+                request,
+                result,
+            } => {
+                // The thread update can arrive before or after the dispatch response.
+                if let Err(error) = result
+                    && let Some(draft) = self.drafts.get_mut(&target)
+                    && draft.compact_request == Some(request)
+                {
+                    draft.compact_request = None;
+                    return Action::error(i18n::composer().context_compact_failed, error);
+                }
+            }
             Message::ModelPicker(message) => {
                 self.suggestions = None;
                 let Some(target) = self.active.clone() else {
@@ -778,6 +819,42 @@ impl Composer {
                     |context| self.send(context, matches!(message, Message::SendAlternate)),
                 );
             }
+            Message::SendQueued { queued, target } => {
+                let Some(context) = context else {
+                    return Action::warning(i18n::composer().workspace_unavailable);
+                };
+                let Some(thread) = context.thread else {
+                    return Action::None;
+                };
+                if self.sending_queued || !thread.queued.iter().any(|q| q.run.id == queued) {
+                    return Action::None;
+                }
+                self.sending_queued = true;
+                let thread_id = thread.id.clone();
+                let send = match context.service {
+                    Service::Local(session) => {
+                        let session = session.to_owned_service();
+                        Task::future(async move {
+                            session.send_queued_now(&thread_id, queued, target).await
+                        })
+                    }
+                    Service::Remote(remote) => {
+                        let remote = remote.clone();
+                        Task::future(async move {
+                            remote.send_queued_now(&thread_id, queued, target).await
+                        })
+                    }
+                };
+                return Action::Task(
+                    send.map(|result| Message::QueuedSent(result.map_err(|e| e.to_string()))),
+                );
+            }
+            Message::QueuedSent(result) => {
+                self.sending_queued = false;
+                if let Err(error) = result {
+                    return Action::error(i18n::composer().send_failed, error);
+                }
+            }
             Message::Stop => return context.map_or(Action::None, |context| self.stop(context)),
             Message::Sent {
                 target,
@@ -892,6 +969,7 @@ impl Composer {
         let prompt = draft.text.prompt().trim().to_owned();
         if draft.sending
             || draft.pending.is_some()
+            || draft.compact_request.is_some()
             || draft.choosing
             || (prompt.is_empty() && draft.files.is_empty())
         {
@@ -1157,7 +1235,23 @@ impl Composer {
     }
 
     pub fn sync(&mut self, thread: Option<&Thread>, workspace: &Workspace) {
-        for draft in self.drafts.values_mut() {
+        for (target, draft) in &mut self.drafts {
+            if let Some(request) = draft.compact_request
+                && let Some(thread) = target
+                    .thread
+                    .as_ref()
+                    .and_then(|id| workspace.threads.get(id))
+            {
+                let id = request.to_string();
+                if thread
+                    .local_runs()
+                    .iter()
+                    .rev()
+                    .any(|run| run.message_id == id)
+                {
+                    draft.compact_request = None;
+                }
+            }
             if let Some(pending) = &mut draft.pending
                 && workspace
                     .threads

@@ -88,6 +88,11 @@ impl SkillMention {
 enum MarkKind {
     Skill(SkillMention),
     File(FileMention),
+    Thread {
+        id: String,
+        title: String,
+        link: String,
+    },
 }
 
 impl Mark {
@@ -282,7 +287,29 @@ impl DraftText {
             }
             return;
         }
+        let edge = match action {
+            Action::Move(Motion::Up) => Action::Move(Motion::Home),
+            Action::Move(Motion::Down) => Action::Move(Motion::End),
+            Action::Select(Motion::Up) => Action::Select(Motion::Home),
+            Action::Select(Motion::Down) => Action::Select(Motion::End),
+            _ => return self.perform_edit_or_motion(action),
+        };
+        let before = self.cursor();
+        // A paste can leave the caret attached to a nonexistent following glyph
+        // at line end. iced's move_to attaches it to the preceding glyph instead.
+        let Position { line, column } = before.position;
+        if before.selection.is_none()
+            && column > 0
+            && self.line(line).is_some_and(|row| row.text.len() == column)
+        {
+            self.move_to(before);
+        }
+        // Let iced navigate soft wraps and collapse selections before applying
+        // Home/End at the outermost visual row.
         self.perform_edit_or_motion(action);
+        if self.cursor() == before {
+            self.perform_edit_or_motion(edge);
+        }
     }
 
     pub(super) fn prompt(&self) -> String {
@@ -313,6 +340,67 @@ impl DraftText {
             anchor.line += added_lines;
         }
         self.move_to(cursor);
+    }
+
+    pub(super) fn insert_thread(
+        &mut self,
+        environment: &ice::environment::EnvironmentIdentity,
+        thread: &ice::orchestration::Thread,
+    ) {
+        if self
+            .marks
+            .iter()
+            .any(|mark| matches!(&mark.kind, MarkKind::Thread { id, .. } if id == &thread.id))
+        {
+            return;
+        }
+        let title = thread
+            .title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title = if title.is_empty() {
+            thread.id.clone()
+        } else {
+            title
+        };
+        let link = environment.thread_markdown_link(&thread.id, &title);
+        let mut start = self.cursor().position;
+        let (leading, reuse_space) = {
+            let Some(line) = self.line(start.line) else {
+                return;
+            };
+            let Some((before, after)) = line.text.split_at_checked(start.column) else {
+                return;
+            };
+            let leading = before.chars().last().is_some_and(|c| !c.is_whitespace());
+            (leading, after.starts_with(' '))
+        };
+        // Keep both sides of the caret, even when the editor had a selection.
+        self.move_to(Cursor {
+            position: start,
+            selection: reuse_space.then_some(Position {
+                column: start.column + 1,
+                ..start
+            }),
+        });
+        let prefix = if leading { " " } else { "" };
+        let label = format!(
+            "\u{2009}\u{2003}\u{2009}{}\u{2009}",
+            ice_desktop_client::short(&title, 40)
+        );
+        let inserted = format!("{prefix}{label} ");
+        self.perform_edit_or_motion(Action::Edit(Edit::Paste(inserted.into())));
+        start.column += prefix.len();
+        self.add_mark(Mark {
+            start,
+            length: label.len(),
+            kind: MarkKind::Thread {
+                id: thread.id.clone(),
+                title,
+                link,
+            },
+        });
     }
 
     pub(super) fn append_file(&mut self, path: String) {
@@ -404,6 +492,7 @@ impl DraftText {
                 let source = match &m.kind {
                     MarkKind::File(file) => file.source(),
                     MarkKind::Skill(skill) => skill.source(),
+                    MarkKind::Thread { link, .. } => link.clone(),
                 };
                 let end = m.end().column - offset;
                 if end > line.len() {
@@ -619,6 +708,14 @@ impl DraftText {
                     if bottom <= y {
                         continue;
                     }
+                    let link_chip = |icon, inset: f32| {
+                        let offset = run
+                            .glyphs
+                            .iter()
+                            .find(|g| g.start == mark.start.column)
+                            .map(|glyph| glyph.x - x + inset);
+                        mention_chip(icon, offset, width + 2.0, bottom - y, size)
+                    };
                     let (chip, description): (Element<'_, Message>, &str) = match &mark.kind {
                         MarkKind::Skill(skill) => {
                             let label_start = mark.start.column + SKILL_PREFIX.len();
@@ -671,36 +768,12 @@ impl DraftText {
                             (pill.into(), skill.description.as_str())
                         }
                         MarkKind::File(file) => {
-                            let chip = container(Space::new())
-                                .width(width + 2.0)
-                                .height(bottom - y)
-                                .style(|theme: &Theme| {
-                                    let accent = shadcn_iced::tokens(theme).palette.primary;
-                                    container::Style {
-                                        background: Some(accent.scale_alpha(0.10).into()),
-                                        border: Border {
-                                            radius: 5.0.into(),
-                                            color: accent.scale_alpha(0.22),
-                                            width: 0.5,
-                                        },
-                                        ..Default::default()
-                                    }
-                                });
-                            let element: Element<'_, Message> = if let Some(glyph) =
-                                run.glyphs.iter().find(|g| g.start == mark.start.column)
-                            {
-                                stack![
-                                    chip,
-                                    pin(shadcn_iced::icon::lucide::FILE.sized(size * 0.85))
-                                        .x(glyph.x - x)
-                                        .y(((bottom - y - size) * 0.5).max(0.0))
-                                ]
-                                .into()
-                            } else {
-                                chip.into()
-                            };
-                            (element, file.path())
+                            (link_chip(shadcn_iced::icon::lucide::FILE, 0.0), file.path())
                         }
+                        MarkKind::Thread { title, .. } => (
+                            link_chip(shadcn_iced::icon::lucide::MESSAGES_SQUARE, size * 0.25),
+                            title.as_str(),
+                        ),
                     };
                     layers = layers.push(pin(hint(chip, description)).x(left + x - 1.0).y(top + y));
                 }
@@ -709,6 +782,33 @@ impl DraftText {
         })
         .into()
     }
+}
+
+fn mention_chip(
+    icon: shadcn_iced::Icon,
+    offset: Option<f32>,
+    width: f32,
+    height: f32,
+    size: f32,
+) -> Element<'static, Message> {
+    let chip = container(Space::new())
+        .width(width)
+        .height(height)
+        .style(|theme: &Theme| {
+            let accent = shadcn_iced::tokens(theme).palette.primary;
+            container::Style {
+                background: Some(accent.scale_alpha(0.10).into()),
+                border: Border {
+                    radius: 5.0.into(),
+                    color: accent.scale_alpha(0.22),
+                    width: 0.5,
+                },
+                ..Default::default()
+            }
+        });
+    let Some(x) = offset else { return chip.into() };
+    let y = ((height - size) * 0.5).max(0.0);
+    stack![chip, pin(icon.sized(size * 0.85)).x(x).y(y)].into()
 }
 
 fn skill_pill_container_style(theme: &Theme) -> container::Style {
