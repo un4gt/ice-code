@@ -876,7 +876,7 @@ async fn execution_failure_is_terminal_and_next_turn_can_start() -> io::Result<(
 }
 
 #[actix_web::test]
-#[ignore = "requires a local OpenCode 2.4.2 executable in ICE_TEST_OPENCODE_EXE"]
+#[ignore = "requires a compatible OpenCode v2 executable in ICE_TEST_OPENCODE_EXE"]
 async fn native_stdio_handshake_and_persistent_resume() -> io::Result<()> {
     let command = std::env::var_os("ICE_TEST_OPENCODE_EXE")
         .ok_or_else(|| invalid("Set ICE_TEST_OPENCODE_EXE"))?;
@@ -891,6 +891,12 @@ async fn native_stdio_handshake_and_persistent_resume() -> io::Result<()> {
     let userdata = temp.path().join("isolated userdata");
     let owned =
         Instance::start(&config.executable().await?, &cwd, &userdata, "native-test").await?;
+    let models = owned.catalog(&cwd).await?;
+    eprintln!(
+        "OpenCode {} reported {} enabled models",
+        owned.version(),
+        models.len()
+    );
     let mut provider = owned.attach(&cwd).await?;
     let mut events = Stream::subscribe(&owned.api).await?;
     let session = provider

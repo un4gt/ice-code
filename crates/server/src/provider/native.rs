@@ -227,7 +227,7 @@ impl NativeProviders {
             && current.instance.is_running()
         {
             if current.executable == executable {
-                runtime.version = Some(opencode::VERSION.into());
+                runtime.version = Some(current.instance.version().to_owned());
                 return Ok(current.instance.clone());
             }
             if Arc::strong_count(&current.instance) > 1 {
@@ -241,7 +241,7 @@ impl NativeProviders {
             let _ = previous.instance.shutdown().await;
         }
         let instance = opencode::Instance::start(&executable, cwd, userdata, instance_id).await?;
-        runtime.version = Some(opencode::VERSION.into());
+        runtime.version = Some(instance.version().to_owned());
         instances.insert(
             instance_id.to_owned(),
             OpenCodeInstance {

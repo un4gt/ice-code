@@ -10,6 +10,7 @@ ice = { path = "../../core" }
 tracing.workspace = true
 ice-provider = { path = "../common" }
 ring = "0.17"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }

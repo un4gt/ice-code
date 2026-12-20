@@ -9,6 +9,7 @@ use std::{
 
 use ice::orchestration::{ModelSpeed, ProviderModel};
 use ring::rand::{SecureRandom, SystemRandom};
+use semver::Version;
 use serde::Deserialize;
 use tokio::time::{sleep, timeout};
 
@@ -19,13 +20,14 @@ use super::{
     process::{self, Process, STARTUP_TIMEOUT},
 };
 
-pub const VERSION: &str = "2.4.2";
+const MIN_VERSION: Version = Version::new(2, 4, 2);
 const CATALOG_ATTEMPTS: usize = 8;
 
 /// The owner is shared by all checkouts of one provider instance.
 /// A separate instance ID gets a separate database and process.
 pub struct Instance {
     pub(super) api: Api,
+    version: String,
     process: Process,
     sessions: Arc<Mutex<HashSet<String>>>,
 }
@@ -70,6 +72,7 @@ impl Instance {
     pub(super) fn from_fixture(api: Api, process: Process) -> Arc<Self> {
         Arc::new(Self {
             api,
+            version: MIN_VERSION.to_string(),
             process,
             sessions: Arc::default(),
         })
@@ -91,7 +94,7 @@ impl Instance {
         let data = super::data_directory(&std::path::absolute(userdata)?, instance_id);
         tokio::fs::create_dir_all(&data).await?;
         let lock = lock_instance(&data)?;
-        verify_cli(executable, &cwd, &data).await?;
+        let version = verify_cli(executable, &cwd, &data).await?;
 
         let mut secret = [0u8; 32];
         SystemRandom::new()
@@ -103,7 +106,7 @@ impl Instance {
             .args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
             .env("OPENCODE_PASSWORD", &password);
         let (process, ready) = Process::spawn(&mut command, Some(lock))?;
-        let api = match handshake(&process, ready, password).await {
+        let api = match handshake(&process, ready, password, &version).await {
             Ok(api) => api,
             Err(error) => {
                 let cleanup = process.shutdown().await;
@@ -112,9 +115,14 @@ impl Instance {
         };
         Ok(Arc::new(Self {
             api,
+            version,
             process,
             sessions: Arc::default(),
         }))
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     /// Create a connection scoped to a checked-out directory. Shutdown on that
@@ -289,11 +297,27 @@ fn lock_instance(data: &Path) -> io::Result<File> {
     }
 }
 
+fn supported_version(line: &str) -> io::Result<String> {
+    let value = line.trim();
+    let value = value.strip_prefix("opencode v").unwrap_or(value);
+    let version = Version::parse(value)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Unrecognized OpenCode version"))?;
+    if version.major != MIN_VERSION.major || version < MIN_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "Detected OpenCode {version}. Ice Code requires OpenCode 2.x from {MIN_VERSION} with the v2 session API."
+            ),
+        ));
+    }
+    Ok(version.to_string())
+}
+
 async fn verify_cli(
     executable: &ice_provider::discovery::Executable,
     cwd: &Path,
     data: &Path,
-) -> io::Result<()> {
+) -> io::Result<String> {
     let mut command = process::launch_command(executable, cwd, data)?;
     let (process, line) = Process::spawn(command.arg("--version"), None)?;
     let result = timeout(STARTUP_TIMEOUT, async {
@@ -304,23 +328,11 @@ async fn verify_cli(
                 "OpenCode --version exited with {status}"
             )));
         }
-          let version = line.trim();
-          let version = version.strip_prefix("opencode v").unwrap_or(version);
-          if version.starts_with("1.") {
-              return Err(io::Error::new(io::ErrorKind::Unsupported,
-                  format!("Detected OpenCode 1.x. This provider requires OpenCode {VERSION} and its v2 session API.")));
-          }
-          if version != VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                  format!("Ice Code requires OpenCode CLI {VERSION}"),
-            ));
-        }
-        Ok(())
+        supported_version(&line)
     })
     .await;
     match result {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(version)) => Ok(version),
         Ok(Err(error)) => {
             process.shutdown().await?;
             Err(error)
@@ -339,16 +351,20 @@ async fn handshake(
     process: &Process,
     ready: tokio::sync::oneshot::Receiver<io::Result<String>>,
     password: String,
+    cli_version: &str,
 ) -> io::Result<Api> {
     let line = process::startup_line(ready).await?;
     let ready: Ready =
         serde_json::from_str(&line).map_err(|_| protocol("Invalid OpenCode readiness JSON"))?;
     let api = Api::new(&ready.url, password)?;
     let info: ServerInfo = Api::json(api.get(&["info"])).await?;
-    if info.version != VERSION {
+    if info.version != cli_version {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("OpenCode server version differs from {VERSION}"),
+            format!(
+                "OpenCode server {} does not match CLI {cli_version}",
+                info.version
+            ),
         ));
     }
     if info.pid != process.pid {
@@ -403,4 +419,19 @@ pub(super) fn wire_path(path: &Path) -> io::Result<String> {
         }
     }
     Ok(path.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_version_accepts_newer_v2_without_crossing_protocol_majors() -> io::Result<()> {
+        assert_eq!(supported_version("2.4.2")?, "2.4.2");
+        assert_eq!(supported_version("opencode v2.6.6\r\n")?, "2.6.6");
+        for input in ["1.9.0", "2.4.1", "3.0.0", "2.x", ""] {
+            assert!(supported_version(input).is_err(), "{input}");
+        }
+        Ok(())
+    }
 }

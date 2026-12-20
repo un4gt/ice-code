@@ -3753,6 +3753,7 @@ dependencies = [
  "ice-provider",
  "ring",
  "rustix 1.1.6",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
