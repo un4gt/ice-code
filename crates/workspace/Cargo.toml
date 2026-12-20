@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 base64 = "0.22"
+blake3.workspace = true
 git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
 ice = { path = "../core" }
 pulldown-cmark = { version = "0.12", default-features = false }

@@ -42,6 +42,7 @@ pub struct Codex {
     side_chat: Option<side_chat::SideChatSession>,
     ice_tools: Option<IceTools>,
     active_turn: Option<(Turn, bool)>,
+    auto_compact_threshold: Option<u64>,
     native_thread: Option<String>,
     pub fast_service_tier: Option<ice::orchestration::FastServiceTier>,
 }
@@ -62,6 +63,7 @@ impl Codex {
             side_chat: None,
             ice_tools: None,
             active_turn: None,
+            auto_compact_threshold: None,
             native_thread: None,
             fast_service_tier: None,
         })
@@ -92,6 +94,7 @@ impl Codex {
             side_chat: Some(side_chat),
             ice_tools: None,
             active_turn: None,
+            auto_compact_threshold: None,
             native_thread: None,
             fast_service_tier: None,
         })
@@ -489,6 +492,10 @@ impl Provider for Codex {
                 .await
                 .ok();
             params["summary"] = json!(reasoning_summary(config.as_ref()));
+            self.auto_compact_threshold = config
+                .as_ref()
+                .and_then(|value| value["config"]["model_auto_compact_token_limit"].as_u64())
+                .filter(|&limit| limit > 0);
             let reply: TurnResponse = self.connection.request("turn/start", params).await?;
             let turn = Turn {
                 thread_id: request.thread_id.to_owned(),
@@ -703,6 +710,12 @@ impl Provider for Codex {
                                 })
                             })
                             .flatten();
+                        if notification.method == "thread/tokenUsage/updated" {
+                            let (usage, context) =
+                                usage_events(notification.params, self.auto_compact_threshold)?;
+                            self.pending.push_back(context);
+                            return Ok(usage);
+                        }
                         if let Some(event) = provider_event(notification)? {
                             if let Some(phase_event) = phase {
                                 self.pending.push_back(phase_event);
@@ -902,17 +915,6 @@ fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent
                 text: message.item.text,
             }
         }
-        "thread/tokenUsage/updated" => {
-            let update: UsageUpdate = serde_json::from_value(notification.params)?;
-            ProviderEvent::Usage {
-                turn: Turn {
-                    thread_id: update.thread_id,
-                    turn_id: update.turn_id,
-                },
-                total: update.token_usage.total,
-                last: update.token_usage.last,
-            }
-        }
         "turn/completed" => {
             let finished: TurnCompleted = serde_json::from_value(notification.params)?;
             let status = match finished.turn.status.as_str() {
@@ -951,6 +953,38 @@ fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent
     Ok(Some(event))
 }
 
+fn usage_events(
+    params: Value,
+    auto_compact_threshold: Option<u64>,
+) -> io::Result<(ProviderEvent, ProviderEvent)> {
+    let last_total = params["tokenUsage"]["last"]["totalTokens"].as_u64();
+    let processed = params["tokenUsage"]["total"]["totalTokens"].as_u64();
+    let update: UsageUpdate = serde_json::from_value(params)?;
+    let turn = Turn {
+        thread_id: update.thread_id,
+        turn_id: update.turn_id,
+    };
+    let usage = update.token_usage;
+    let context = ice::orchestration::ContextUsage {
+        used_tokens: last_total.unwrap_or_else(|| usage.last.total()),
+        max_tokens: usage.model_context_window.filter(|size| *size > 0),
+        total_processed_tokens: Some(processed.unwrap_or_else(|| usage.total.total())),
+        auto_compact_threshold,
+        ..Default::default()
+    };
+    Ok((
+        ProviderEvent::Usage {
+            turn: turn.clone(),
+            total: usage.total,
+            last: usage.last,
+        },
+        ProviderEvent::ContextUsage {
+            turn,
+            usage: context,
+        },
+    ))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageUpdate {
@@ -960,9 +994,11 @@ struct UsageUpdate {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UsageBreakdown {
     total: TokenUsage,
     last: TokenUsage,
+    model_context_window: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1188,6 +1224,31 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn context_uses_latest_request_not_thread_total() -> io::Result<()> {
+        let (usage, context) = usage_events(
+            json!({
+                "threadId":"t", "turnId":"r", "tokenUsage":{
+                    "total":{"totalTokens":47211,"inputTokens":47195,"cachedInputTokens":28160,"outputTokens":16},
+                    "last":{"totalTokens":25785,"inputTokens":25777,"cachedInputTokens":21248,"outputTokens":8},
+                    "modelContextWindow":258400
+                }
+            }),
+            Some(230000),
+        )?;
+        assert!(matches!(usage, ProviderEvent::Usage { total, .. } if total.total() == 47211));
+        let ProviderEvent::ContextUsage { turn, usage } = context else {
+            return Err(io::Error::other("missing context report"));
+        };
+        assert_eq!(turn.thread_id, "t");
+        assert_eq!(turn.turn_id, "r");
+        assert_eq!(usage.used_tokens, 25785);
+        assert_eq!(usage.max_tokens, Some(258400));
+        assert_eq!(usage.total_processed_tokens, Some(47211));
+        assert_eq!(usage.auto_compact_threshold, Some(230000));
         Ok(())
     }
 

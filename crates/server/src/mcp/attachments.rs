@@ -460,7 +460,14 @@ pub(super) fn claim<'a>(
     claim_for(
         &context.service.uploads,
         &caller_owner(context),
-        target,
+        target
+            .into_iter()
+            .flat_map(|thread| thread.runs.iter())
+            .flat_map(|run| {
+                run.attachments
+                    .iter()
+                    .chain(run.steering.iter().flat_map(|message| &message.attachments))
+            }),
         inputs,
     )
 }
@@ -470,18 +477,32 @@ pub(crate) fn claim_for_client<'a>(
     client: &str,
     inputs: Vec<Value>,
 ) -> io::Result<Claims<'a>> {
+    claim_for_queue_edit(uploads, client, inputs, &[])
+}
+
+pub(crate) fn claim_for_queue_edit<'a>(
+    uploads: &'a Uploads,
+    client: &str,
+    inputs: Vec<Value>,
+    existing: &[Attachment],
+) -> io::Result<Claims<'a>> {
     let references = inputs
         .into_iter()
         .map(serde_json::from_value)
         .collect::<serde_json::Result<_>>()?;
-    claim_for(uploads, &Owner::Client(client.into()), None, references)
-        .map_err(|e| io::Error::other(e.into_message()))
+    claim_for(
+        uploads,
+        &Owner::Client(client.into()),
+        existing.iter(),
+        references,
+    )
+    .map_err(|e| io::Error::other(e.into_message()))
 }
 
-fn claim_for<'a>(
+fn claim_for<'a, 'b>(
     uploads: &'a Uploads,
     owner: &Owner,
-    target: Option<&Thread>,
+    existing: impl Iterator<Item = &'b Attachment> + Clone,
     inputs: Vec<Reference>,
 ) -> Result<Claims<'a>> {
     if inputs.len() > MAX_ATTACHMENTS {
@@ -512,9 +533,7 @@ fn claim_for<'a>(
             selected.push(input.id);
             actual
         } else {
-            target.into_iter().flat_map(|thread| thread.runs.iter()).flat_map(|run| {
-                run.attachments.iter().chain(run.steering.iter().flat_map(|message| &message.attachments))
-            }).find(|file| file.id == input.id)
+            existing.clone().find(|file| file.id == input.id)
                 .ok_or_else(|| Error::invalid("Attachments must be uploaded by the caller or already belong to the target thread."))?
         };
         attachments.push(attachment.clone());

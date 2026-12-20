@@ -1361,6 +1361,9 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
                         "deliveryIntent": "optional 'auto' | 'steer' | 'restart'",
                         "freshContext": "optional boolean"
                     },
+                    "queued-run.edit": { "threadId": "string", "runId": "uuid", "text": "string", "attachments": "optional Attachment[]" },
+                    "queued-run.cancel": { "threadId": "string", "runId": "uuid" },
+                    "queued-run.start": { "threadId": "string", "runId": "uuid" },
                     "queued-message.promote-to-steer": { "threadId": "string", "queuedRunId": "uuid", "targetRunId": "uuid" },
                     "run.interrupt": { "threadId": "string", "runId": "uuid" },
                     "runtime-request.respond": { "threadId": "string", "requestId": "uuid", "answers": "optional Record<string, any>", "decision": "optional 'accept' | 'decline' | 'cancel'" },

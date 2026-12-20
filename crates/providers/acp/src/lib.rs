@@ -80,6 +80,7 @@ pub struct Acp {
     profile: Profile,
     control_in_flight: bool,
     inventory: Option<ice::provider::inventory::Inventory>,
+    pending_inventory_session: Option<String>,
 }
 
 struct ActiveTurn {
@@ -207,6 +208,7 @@ impl Acp {
             profile,
             control_in_flight: false,
             inventory: None,
+            pending_inventory_session: None,
         };
         if let Err(error) = acp.initialize().await {
             let _ = acp.connection.shutdown().await;
@@ -475,6 +477,14 @@ impl Acp {
         } else if response.session_id.is_some_and(|id| id != session.id) {
             return Err(invalid("agent restored a different session"));
         }
+        // An agent can announce commands before session/new returns its session ID.
+        if self
+            .pending_inventory_session
+            .take()
+            .is_some_and(|id| id != session.id)
+        {
+            self.inventory = None;
+        }
         if let Some(options) = response.config_options {
             session.options = Options::parse(options)?;
         }
@@ -678,9 +688,12 @@ impl Acp {
                 prompt.push(json!({"type":"text","text":context}));
             }
         }
+        let is_compact =
+            request.files.is_empty() && request.text.split_whitespace().next() == Some("/compact");
         let rewritten = rewrite_slash_skills(request.text, self.inventory.as_ref());
         let text = if self.profile.allow_plan_mode
             && request.options.interaction_mode == InteractionMode::Plan
+            && !is_compact
         {
             if rewritten.split_whitespace().next() == Some("/plan") {
                 rewritten
@@ -725,8 +738,6 @@ impl Acp {
             .extension
             .as_ref()
             .and_then(|extension| extension.start_outcome(request.thread_id));
-        let is_compact =
-            request.files.is_empty() && request.text.split_whitespace().next() == Some("/compact");
         let request_id = self.connection.request(
             "session/prompt",
             json!({"sessionId": turn.thread_id, "prompt": prompt}),
@@ -1074,6 +1085,17 @@ impl Acp {
             }
             "session/update" => {
                 if params["update"]["sessionUpdate"] == "available_commands_update" {
+                    let Some(session) = replay.as_deref().or(self.session.as_ref()) else {
+                        return Ok(());
+                    };
+                    let Some(id) = params["sessionId"].as_str() else {
+                        return Ok(());
+                    };
+                    if session.id.is_empty() {
+                        self.pending_inventory_session = Some(id.to_owned());
+                    } else if id != session.id {
+                        return Ok(());
+                    }
                     let mut inventory = ice::provider::inventory::Inventory::default();
                     for command in params["update"]["availableCommands"]
                         .as_array()
@@ -1114,14 +1136,42 @@ impl Acp {
                 let update = &params["update"];
                 if update["sessionUpdate"] == "usage_update"
                     && let Some(active) = &self.active
-                    && let Some(last) =
-                        parse_usage(update.get("usage")).or_else(|| parse_usage(Some(update)))
                 {
-                    self.events.push_back(ProviderEvent::Usage {
-                        turn: active.turn.clone(),
-                        total: last,
-                        last,
-                    });
+                    if let Some(used_tokens) = update["used"].as_u64() {
+                        self.events.push_back(ProviderEvent::ContextUsage {
+                            turn: active.turn.clone(),
+                            usage: ice::orchestration::ContextUsage {
+                                used_tokens,
+                                max_tokens: update["size"].as_u64().filter(|size| *size > 0),
+                                compact_advertised: self.inventory.as_ref().is_some_and(
+                                    |inventory| {
+                                        inventory.slash_commands.iter().any(|cmd| {
+                                            cmd.name.trim_start_matches('/') == "compact"
+                                        })
+                                    },
+                                ),
+                                cost: serde_json::from_value::<ice::orchestration::ContextCost>(
+                                    update["cost"].clone(),
+                                )
+                                .ok()
+                                .filter(|cost| {
+                                    cost.amount.as_f64().is_some_and(|v| v >= 0.0)
+                                        && !cost.currency.trim().is_empty()
+                                        && cost.currency.len() <= 32
+                                }),
+                                ..Default::default()
+                            },
+                        });
+                    }
+                    if let Some(last) =
+                        parse_usage(update.get("usage")).or_else(|| parse_usage(Some(update)))
+                    {
+                        self.events.push_back(ProviderEvent::Usage {
+                            turn: active.turn.clone(),
+                            total: last,
+                            last,
+                        });
+                    }
                 }
                 if let Some(active) = &mut self.active
                     && active.settled_activity.is_some()

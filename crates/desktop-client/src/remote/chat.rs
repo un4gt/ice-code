@@ -71,6 +71,7 @@ fn projection(value: &Value) -> io::Result<Thread> {
         let mut run: ice::orchestration::Run = serde_json::from_value(json!({
             "id":entry["id"], "model":entry["modelSelection"], "message_id":entry["userMessageId"],
             "requested_at":entry["requestedAt"], "started_at":entry["startedAt"],
+            "context_usage":entry["iceContextUsage"],
             "completed_at":entry["completedAt"], "status":if queued {json!("starting")} else {entry["status"].clone()}, "provider_turn_id":entry["providerTurnId"], "provider_thread_id":entry["providerThreadId"], "prompt":"", "replies":[]
         }))?;
         let model: ice::provider::ModelConfig =
@@ -181,6 +182,8 @@ fn projection(value: &Value) -> io::Result<Thread> {
             }
         }
         if queued {
+            run.steer_when_ready_run_id =
+                serde_json::from_value(entry["steerWhenReadyRunId"].clone())?;
             thread.metadata.queue_held = entry["queueHeld"].as_bool().unwrap_or_default();
             thread.queued.push(QueuedRun {
                 run,
@@ -382,6 +385,25 @@ impl Remote {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("Remote server omitted thread ID"))
+    }
+
+    pub async fn send_queued_now(
+        &self,
+        thread: &str,
+        queued: Uuid,
+        target: Option<Uuid>,
+    ) -> io::Result<()> {
+        let command = match target {
+            Some(target) => json!({
+                "type": "queued-message.promote-to-steer", "threadId": thread,
+                "queuedRunId": queued, "targetRunId": target, "commandId": Uuid::new_v4(),
+            }),
+            None => json!({
+                "type": "queued-run.start", "threadId": thread,
+                "runId": queued, "commandId": Uuid::new_v4(),
+            }),
+        };
+        self.call("orchestration.dispatchCommand", command).await
     }
 
     pub async fn interrupt(&self, thread: String, run: Uuid) -> io::Result<()> {

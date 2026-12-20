@@ -22,6 +22,17 @@ pub(crate) struct Delivery {
     pub(crate) delivery: MessageDelivery,
 }
 
+pub(crate) enum QueueChange {
+    Edit {
+        text: String,
+        attachments: Option<Vec<Attachment>>,
+    },
+    Cancel,
+    Reorder {
+        before: Option<Uuid>,
+    },
+}
+
 impl Delivery {
     pub(super) fn started(run: &Run) -> Self {
         let status = match run.status {
@@ -49,6 +60,20 @@ impl Delivery {
             status: "queued",
             ..Self::started(run)
         }
+    }
+}
+
+impl Prompt {
+    pub(super) fn check_compaction_queue(&self, thread: &Thread) -> io::Result<()> {
+        if !thread.queued.is_empty()
+            && self.attachments.is_empty()
+            && ice::orchestration::compact_command(&self.text)
+        {
+            return Err(invalid(
+                "Wait for queued messages to finish before compacting.",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -86,6 +111,10 @@ impl Orchestration {
                 mode
             };
             let active = thread.runs.last().filter(|run| run.status.is_active());
+            if active.is_some() {
+                // Follow-ups can restart the turn and release a held queue without apply_prompt.
+                prompt.check_compaction_queue(thread)?;
+            }
             use ice::provider::DispatchMode;
             // The worker installs its control channel before opening the native turn.
             let allow_starting_steer = matches!(
@@ -158,9 +187,13 @@ impl Orchestration {
             {
                 return Err(invalid("The thread has no steerable run."));
             }
-            if let Some(run) = steerable
-                && matches!(mode, DeliveryMode::Steer | DeliveryMode::Auto)
-                && !self.requires_permission_change(run, &prompt.options)
+            let steer = steerable.filter(|run| {
+                matches!(mode, DeliveryMode::Steer | DeliveryMode::Auto)
+                    && !self.requires_permission_change(run, &prompt.options)
+            });
+            let after_compaction = steer.filter(|run| run.is_compacting());
+            if let Some(run) = steer
+                && after_compaction.is_none()
             {
                 let id = run.id;
                 let message = SteeredMessage {
@@ -188,7 +221,17 @@ impl Orchestration {
                     MessageDelivery::Queued
                 });
                 let delivery = Delivery::queued(&run);
-                let queued = QueuedRun { run, fresh_context };
+                let mut queued = QueuedRun { run, fresh_context };
+                if let Some(target) = after_compaction
+                    && !target.is_compact_command()
+                    && self
+                        .catalog
+                        .borrow()
+                        .get(&target.model.instance_id)
+                        .is_some_and(|provider| queued.can_steer(target, provider.driver))
+                {
+                    queued.run.steer_when_ready_run_id = Some(target.id);
+                }
                 if restart {
                     thread.queued.insert(0, queued);
                     thread.metadata.queue_held = false;
@@ -220,6 +263,76 @@ impl Orchestration {
         })
     }
 
+    pub(crate) fn change_queued(
+        &self,
+        thread_id: &str,
+        queued_id: Uuid,
+        change: QueueChange,
+        authorize: impl FnOnce(&Workspace) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let mut store = self.lock()?;
+        authorize(&store.workspace)?;
+        let mut draft = store.workspace.clone();
+        let thread = draft.thread_mut(thread_id)?;
+        if thread
+            .runs
+            .last()
+            .and_then(|run| store.active.get(&run.id))
+            .is_some_and(|active| active.sending_queued == Some(queued_id))
+        {
+            return Err(invalid("The queued message is already being sent."));
+        }
+        let not_found =
+            || io::Error::new(io::ErrorKind::NotFound, "The queued message was not found.");
+        let index = thread
+            .queued
+            .iter()
+            .position(|item| item.run.id == queued_id && !item.run.is_system_delivery())
+            .ok_or_else(not_found)?;
+        match change {
+            QueueChange::Edit { text, attachments } => {
+                let run = &mut thread.queued[index].run;
+                if let Some(attachments) = attachments {
+                    run.attachments = attachments;
+                }
+                if text.encode_utf16().count() > 100_000
+                    || (run.attachments.is_empty()
+                        && (text.trim().is_empty() || text.trim().eq_ignore_ascii_case("/logout")))
+                {
+                    return Err(invalid("Enter a valid queued message."));
+                }
+                if let Some(schema) = &run.output_schema {
+                    validate_output_request(schema, &text, !run.attachments.is_empty())?;
+                }
+                run.prompt = text;
+                if run.is_compact_command() {
+                    run.steer_when_ready_run_id = None;
+                }
+            }
+            QueueChange::Cancel => {
+                let queued = thread.queued.remove(index);
+                thread
+                    .cancelled_queue
+                    .insert(queued_id, queued.run.message_id);
+            }
+            QueueChange::Reorder { before } => {
+                if before != Some(queued_id) {
+                    let queued = thread.queued.remove(index);
+                    let destination = match before {
+                        Some(id) => thread
+                            .queued
+                            .iter()
+                            .position(|item| item.run.id == id)
+                            .ok_or_else(not_found)?,
+                        None => thread.queued.len(),
+                    };
+                    thread.queued.insert(destination, queued);
+                }
+            }
+        }
+        self.commit(&mut store, draft)
+    }
+
     pub(crate) async fn promote_to_steer(
         &self,
         thread_id: &str,
@@ -235,33 +348,45 @@ impl Orchestration {
                 .threads
                 .get(thread_id)
                 .ok_or_else(|| invalid("The thread was not found."))?;
-            let queued = thread
-                .queued
-                .iter()
-                .find(|queued| queued.run.id == run_id)
-                .ok_or_else(|| invalid("The queued message was not found."))?;
-            if queued.fresh_context || queued.run.output_schema.is_some() {
-                return Err(invalid("This queued message needs a separate turn."));
-            }
-            if !thread.runs.last().is_some_and(|run| {
-                run.id == target_id
-                    && run.status == RunStatus::Running
-                    && run.model == queued.run.model
-                    && !self.requires_permission_change(run, &queued.run.options)
-            }) {
-                return Err(invalid("The target run is no longer steerable."));
-            }
-            let message = SteeredMessage {
-                id: queued.run.message_id.clone(),
-                text: queued.run.prompt.clone(),
-                attachments: queued.run.attachments.clone(),
-                created_at: timestamp(),
-            };
+            let message = self.queued_steer(thread, run_id, target_id)?;
             Self::request_steer(&store, target_id, message, Some(run_id))?
         };
         response
             .await
             .map_err(|_| invalid("The active turn ended before it could be steered."))?
+    }
+
+    pub(super) fn queued_steer(
+        &self,
+        thread: &Thread,
+        run_id: Uuid,
+        target_id: Uuid,
+    ) -> io::Result<SteeredMessage> {
+        let queued = thread
+            .queued
+            .iter()
+            .find(|queued| queued.run.id == run_id)
+            .ok_or_else(|| invalid("The queued message was not found."))?;
+        let active = thread
+            .runs
+            .last()
+            .filter(|run| run.id == target_id)
+            .ok_or_else(|| invalid("The target run is no longer active."))?;
+        if thread.metadata.archived_at.is_some()
+            || !self
+                .catalog
+                .borrow()
+                .get(&active.model.instance_id)
+                .is_some_and(|catalog| queued.can_steer(active, catalog.driver))
+        {
+            return Err(invalid("The target run is no longer steerable."));
+        }
+        Ok(SteeredMessage {
+            id: queued.run.message_id.clone(),
+            text: queued.run.prompt.clone(),
+            attachments: queued.run.attachments.clone(),
+            created_at: timestamp(),
+        })
     }
 
     fn requires_permission_change(&self, run: &Run, next: &TurnOptions) -> bool {
@@ -306,8 +431,10 @@ impl Orchestration {
         message: SteeredMessage,
         queued_run: Option<Uuid>,
     ) -> io::Result<u64> {
-        let seen = self.read(|workspace| -> io::Result<_> {
-            let thread = &workspace.threads[&job.thread_id];
+        let files = file_inputs(&self.attachment_root(), &message.attachments)?;
+        {
+            let mut store = self.lock()?;
+            let thread = &store.workspace.threads[&job.thread_id];
             let run = thread
                 .runs
                 .last()
@@ -321,38 +448,44 @@ impl Orchestration {
                 if previous.text != message.text || previous.attachments != message.attachments {
                     return Err(invalid("The message ID is already in use."));
                 }
-                return Ok(Some(workspace.sequence));
+                return Ok(store.workspace.sequence);
             }
             if let Some(id) = queued_run
-                && !thread
-                    .queued
-                    .iter()
-                    .any(|queued| queued.run.id == id && queued.run.prompt == message.text)
+                && !thread.queued.iter().any(|queued| {
+                    queued.run.id == id
+                        && queued.run.prompt == message.text
+                        && queued.run.message_id == message.id
+                        && queued.run.attachments == message.attachments
+                })
             {
                 return Err(invalid("The queued message changed before steering."));
             }
-            Ok(None)
-        })??;
-        if let Some(sequence) = seen {
-            return Ok(sequence);
+            let active = store
+                .active
+                .get_mut(&job.id)
+                .filter(|active| !*active.stop.borrow())
+                .ok_or_else(|| invalid("The active turn is stopping."))?;
+            active.sending_queued = queued_run;
         }
-        let files = file_inputs(&self.attachment_root(), &message.attachments)?;
-        provider
-            .steer_turn(turn, &message.id, &message.text, &files)
-            .await?;
-        self.edit(|workspace| {
-            let thread = workspace.thread_mut(&job.thread_id)?;
-            if let Some(id) = queued_run {
-                thread.queued.retain(|queued| queued.run.id != id);
-            }
-            thread
-                .runs
-                .last_mut()
-                .expect("active run")
-                .record_steering(message);
-            Ok(())
-        })
-        .map(|(_, sequence)| sequence)
+        let text = thread_references::for_provider(&message.text, self.environment());
+        let sent = provider.steer_turn(turn, &message.id, &text, &files).await;
+        let mut store = self.lock()?;
+        if let Some(active) = store.active.get_mut(&job.id) {
+            active.sending_queued = None;
+        }
+        sent?;
+        let mut draft = store.workspace.clone();
+        let thread = draft.thread_mut(&job.thread_id)?;
+        if let Some(id) = queued_run {
+            thread.queued.retain(|queued| queued.run.id != id);
+        }
+        let run = thread
+            .runs
+            .last_mut()
+            .filter(|run| run.id == job.id)
+            .ok_or_else(|| invalid("The target run already ended."))?;
+        run.record_steering(message);
+        self.commit(&mut store, draft)
     }
 
     pub(super) fn advance_queue(
@@ -385,9 +518,42 @@ impl Orchestration {
         {
             return Ok(());
         }
+        self.start_queued_at(store, thread_id, 0)
+    }
+
+    pub(crate) fn start_queued(self: &Arc<Self>, thread_id: &str, run_id: Uuid) -> io::Result<u64> {
+        let mut store = self.lock()?;
+        let thread = store
+            .workspace
+            .threads
+            .get(thread_id)
+            .ok_or_else(|| invalid("The thread was not found."))?;
+        if store.shutting_down
+            || thread.metadata.archived_at.is_some()
+            || thread.runs.last().is_some_and(|run| run.status.is_active())
+        {
+            return Err(invalid("The thread cannot start a queued message now."));
+        }
+        let position = thread
+            .queued
+            .iter()
+            .position(|q| q.run.id == run_id && !q.run.is_system_delivery())
+            .ok_or_else(|| invalid("The queued message was not found."))?;
+        self.validate_model(&thread.queued[position].run.model, Some(&thread.project_id))?;
+        self.start_queued_at(&mut store, thread_id, position)?;
+        Ok(store.workspace.sequence)
+    }
+
+    fn start_queued_at(
+        self: &Arc<Self>,
+        store: &mut Store,
+        thread_id: &str,
+        position: usize,
+    ) -> io::Result<()> {
         let mut draft = store.workspace.clone();
         let thread = draft.thread_mut(thread_id)?;
-        let mut queued = thread.queued.remove(0);
+        let mut queued = thread.queued.remove(position);
+        queued.run.steer_when_ready_run_id = None;
         self.prepare_provider_switch(
             &mut draft,
             thread_id,
@@ -671,15 +837,18 @@ mod tests {
     use super::*;
     use ice::provider::DispatchMode;
 
-    #[tokio::test]
-    async fn follow_ups_target_the_active_turn_and_preserve_queue_order() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let service = Orchestration::open(dir.path())?;
+    struct ActiveThread {
+        id: Uuid,
+        stopped: watch::Receiver<bool>,
+        requests: mpsc::UnboundedReceiver<RunControl>,
+    }
+
+    fn start_active(service: &Orchestration, dir: &Path) -> io::Result<ActiveThread> {
         service.catalog.send_modify(|providers| {
             providers.get_mut("codex").expect("Codex catalog").available = true;
         });
         let (id, _) = service.edit(|ws| {
-            ws.add_project("p".into(), dir.path().into(), "Project".into(), None)?;
+            ws.add_project("p".into(), dir.into(), "Project".into(), None)?;
             ws.open_thread(
                 "t".into(),
                 "p".into(),
@@ -698,27 +867,214 @@ mod tests {
             Ok(id)
         })?;
         let (stop, stopped) = watch::channel(false);
-        let (control, mut requests) = mpsc::unbounded_channel();
-        service
-            .lock()?
-            .active
-            .insert(id, ActiveRun { stop, control });
-        let send = |text: &str, mode| {
-            service.deliver(
-                "t",
-                Prompt {
-                    id: text.into(),
-                    text: text.into(),
-                    model: None,
-                    attachments: vec![],
-                    options: Default::default(),
-                    output_schema: None,
-                },
-                mode,
-                false,
-                |_| Ok(()),
-            )
+        let (control, requests) = mpsc::unbounded_channel();
+        service.lock()?.active.insert(
+            id,
+            ActiveRun {
+                stop,
+                control,
+                sending_queued: None,
+            },
+        );
+        Ok(ActiveThread {
+            id,
+            stopped,
+            requests,
+        })
+    }
+
+    fn prompt(text: &str) -> Prompt {
+        Prompt {
+            id: text.into(),
+            text: text.into(),
+            model: None,
+            attachments: vec![],
+            options: Default::default(),
+            output_schema: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_flushes_only_follow_ups_for_this_turn_once() -> io::Result<()> {
+        use crate::orchestration::test_provider::TestProvider;
+        use crate::provider::Turn;
+        use ice::orchestration::Activity;
+
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread {
+            id,
+            mut stopped,
+            mut requests,
+        } = start_active(&service, dir.path())?;
+        let turn = Turn {
+            thread_id: "t".into(),
+            turn_id: "native".into(),
         };
+        let compaction = |status| Activity {
+            id: "compact".into(),
+            kind: ActivityKind::Compaction,
+            status,
+            title: "Compacting context".into(),
+            detail: None,
+            read_paths: vec![],
+        };
+        service.edit(|ws| {
+            ws.thread_mut("t")?.runs[0].record_activity(compaction(ActivityStatus::Running));
+            Ok(())
+        })?;
+        let job = service.read(|ws| Job::new(ws, &ws.threads["t"], &ws.threads["t"].runs[0]))?;
+        let send = |text: &str, mode| service.deliver("t", prompt(text), mode, false, |_| Ok(()));
+        let desktop = DeliveryMode::Dispatch(DispatchMode::SteerActive { target_run_id: id });
+        let web = DeliveryMode::ClientIntent(Some(ice::provider::FollowUp::Steer));
+        let manual = timeout(Duration::from_secs(3), async {
+            send(
+                "explicit",
+                DeliveryMode::Dispatch(DispatchMode::QueueAfterActive),
+            )
+            .await?;
+            assert_eq!(send("web", web).await?.status, "queued");
+            let manual = send("manual", desktop).await?;
+            let edit = send("desktop", desktop).await?;
+            assert_eq!(edit.status, "queued");
+            service.change_queued(
+                "t",
+                edit.run_id,
+                QueueChange::Edit {
+                    text: "edited".into(),
+                    attachments: None,
+                },
+                |_| Ok(()),
+            )?;
+            let cancelled = send("cancel", web).await?;
+            service.change_queued("t", cancelled.run_id, QueueChange::Cancel, |_| Ok(()))?;
+            Ok::<_, io::Error>(manual.run_id)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        assert!(requests.is_empty());
+        assert!(service.start_queued("t", manual).is_err());
+        let completed = || ProviderEvent::Activity {
+            turn: turn.clone(),
+            item: compaction(ActivityStatus::Completed),
+        };
+        let finish = || ProviderEvent::TurnFinished {
+            turn: turn.clone(),
+            status: TurnStatus::Completed,
+        };
+        let mut provider = TestProvider {
+            events: [completed(), completed(), finish()].into(),
+            ..Default::default()
+        };
+        let (promoted, status) = tokio::join!(
+            biased;
+            service.promote_to_steer("t", manual, id, |_| Ok(())),
+            service.observe_turn(&mut provider, turn.clone(), &job, &mut stopped, &mut requests)
+        );
+        promoted?;
+        assert_eq!(status?, TurnStatus::Completed);
+        assert_eq!(provider.received, ["manual", "web", "edited"]);
+        assert_eq!(send("web", web).await?.delivery, MessageDelivery::Steered);
+        service.read(|ws| {
+            let thread = &ws.threads["t"];
+            assert_eq!(thread.runs.len(), 1);
+            assert_eq!(thread.runs[0].steering.len(), 3);
+            assert_eq!(thread.queued.len(), 1);
+            assert_eq!(thread.queued[0].run.prompt, "explicit");
+        })?;
+
+        // A native rejection must keep the message available for Send now.
+        service.edit(|ws| {
+            ws.thread_mut("t")?.runs[0].record_activity(compaction(ActivityStatus::Running));
+            Ok(())
+        })?;
+        let deferred = send("retry", DeliveryMode::ClientIntent(None)).await?;
+        provider.reject = true;
+        provider.events.extend([completed(), completed(), finish()]);
+        service
+            .observe_turn(
+                &mut provider,
+                turn.clone(),
+                &job,
+                &mut stopped,
+                &mut requests,
+            )
+            .await?;
+        assert_eq!(provider.received, ["manual", "web", "edited", "retry"]);
+        service.read(|ws| assert_eq!(ws.threads["t"].queued[1].run.id, deferred.run_id))?;
+        provider.reject = false;
+        provider.events.push_back(finish());
+        let (promoted, status) = tokio::join!(
+            biased;
+            service.promote_to_steer("t", deferred.run_id, id, |_| Ok(())),
+            service.observe_turn(&mut provider, turn.clone(), &job, &mut stopped, &mut requests)
+        );
+        promoted?;
+        assert_eq!(status?, TurnStatus::Completed);
+        service.read(|ws| assert_eq!(ws.threads["t"].queued.len(), 1))?;
+        service.lock()?.active.remove(&id);
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_cannot_bypass_a_held_queue() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread { id, stopped, .. } = start_active(&service, dir.path())?;
+        let send = |text: &str, mode| service.deliver("t", prompt(text), mode, false, |_| Ok(()));
+        for text in ["one", "two"] {
+            send(text, DeliveryMode::Queue).await?;
+        }
+        service.edit(|ws| {
+            ws.thread_mut("t")?.metadata.queue_held = true;
+            Ok(())
+        })?;
+        let before = service.read(|ws| ws.sequence)?;
+        assert!(send("/compact", DeliveryMode::Restart).await.is_err());
+        assert!(!*stopped.borrow());
+        assert_eq!(service.read(|ws| ws.sequence)?, before);
+        service.lock()?.active.remove(&id);
+        service.edit(|ws| {
+            ws.thread_mut("t")?.runs[0].finish(RunStatus::Completed, None);
+            Ok(())
+        })?;
+        let start = DeliveryMode::Dispatch(DispatchMode::StartImmediately);
+        let before = service.read(|ws| ws.sequence)?;
+        assert!(send("/compact", start).await.is_err());
+        assert!(
+            service
+                .send("t", prompt(" /compact keep the plan"))
+                .is_err()
+        );
+        service.read(|ws| {
+            assert_eq!(ws.sequence, before);
+            let thread = &ws.threads["t"];
+            assert!(thread.metadata.queue_held);
+            assert_eq!(thread.runs.len(), 1);
+            assert_eq!(
+                thread
+                    .queued
+                    .iter()
+                    .map(|q| q.run.prompt.as_str())
+                    .collect::<Vec<_>>(),
+                ["one", "two"]
+            );
+        })?;
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn follow_ups_target_the_active_turn_and_preserve_queue_order() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread {
+            id,
+            stopped,
+            mut requests,
+        } = start_active(&service, dir.path())?;
+        let send = |text: &str, mode| service.deliver("t", prompt(text), mode, false, |_| Ok(()));
         let steer = send("steer", DeliveryMode::ClientIntent(None));
         let ack = async {
             let Some(RunControl::Steer {

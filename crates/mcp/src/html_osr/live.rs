@@ -46,6 +46,29 @@ fn theme_params(view: &Viewport) -> Value {
     })
 }
 
+fn parse_hex_rgb(value: &str) -> Option<(u8, u8, u8)> {
+    let hex = value.trim().strip_prefix('#')?;
+    if !hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let expand = |ch| u8::from_str_radix(ch, 16).ok().map(|n| (n << 4) | n);
+            Some((
+                expand(&hex[0..1])?,
+                expand(&hex[1..2])?,
+                expand(&hex[2..3])?,
+            ))
+        }
+        6 => Some((
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+        )),
+        _ => None,
+    }
+}
+
 impl LiveSession {
     pub(super) async fn open(wire: Wire, html: &str, view: &Viewport) -> io::Result<Self> {
         let created = wire
@@ -236,6 +259,16 @@ impl LiveSession {
             json!({"features":[{"name":"prefers-color-scheme","value":scheme}]}),
         )
         .await?;
+        if let Some((r, g, b)) = view.variables["--background"]
+            .as_str()
+            .and_then(parse_hex_rgb)
+        {
+            self.call(
+                "Emulation.setDefaultBackgroundColorOverride",
+                json!({"color":{"r":r,"g":g,"b":b,"a":1}}),
+            )
+            .await?;
+        }
         Ok(())
     }
     pub async fn theme(&self, view: &Viewport) -> io::Result<()> {
@@ -335,6 +368,20 @@ impl LiveSession {
         }
         if method.starts_with("Input.") {
             self.context.wire.send(Some(&self.id), method, params);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex_rgb;
+
+    #[test]
+    fn preview_background_requires_ascii_hex_digits() {
+        assert_eq!(parse_hex_rgb("#3aF"), Some((51, 170, 255)));
+        assert_eq!(parse_hex_rgb(" #33AAff "), Some((51, 170, 255)));
+        for invalid in ["#蓝", "#蓝色", "#+1aabb"] {
+            assert_eq!(parse_hex_rgb(invalid), None);
         }
     }
 }

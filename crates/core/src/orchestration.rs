@@ -277,6 +277,9 @@ pub struct Run {
     pub completed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenUsage>,
+    /// Most recent context report, independent of accumulated request usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cache_expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,14 +290,41 @@ pub struct Run {
     pub delivery: Option<MessageDelivery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_of: Option<Uuid>,
+    /// A normal follow-up waiting for this turn's automatic compaction to finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_when_ready_run_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_task: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_context: bool,
 }
 
+pub fn compact_command(prompt: &str) -> bool {
+    prompt
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("/compact"))
+}
+
 impl Run {
     pub const DELEGATED_TASK_COMPLETION_PREFIX: &str = "ice-task-completion:";
+
+    pub fn is_compacting(&self) -> bool {
+        self.activities.iter().any(|activity| {
+            activity.kind == ActivityKind::Compaction && activity.status == ActivityStatus::Running
+        })
+    }
+
+    pub fn is_compact_command(&self) -> bool {
+        self.attachments.is_empty() && compact_command(&self.prompt)
+    }
+
+    pub fn completed_compaction(&self) -> bool {
+        (self.is_compact_command() && self.status == RunStatus::Completed)
+            || self.activities.iter().any(|item| {
+                item.kind == ActivityKind::Compaction && item.status == ActivityStatus::Completed
+            })
+    }
 
     pub fn delegated_task_completion_id(&self) -> Option<&str> {
         self.message_id
@@ -322,6 +352,23 @@ pub struct QueuedRun {
     pub fresh_context: bool,
 }
 
+impl QueuedRun {
+    pub fn can_steer(&self, active: &Run, driver: crate::provider::ProviderDriver) -> bool {
+        !self.fresh_context
+            && self.run.output_schema.is_none()
+            && !self.run.is_system_delivery()
+            && self.run.scheduled_task.is_none()
+            && self.run.restart_of.is_none()
+            && !self.run.is_compact_command()
+            && active.status == RunStatus::Running
+            && !active.stop_requested
+            && active.provider_turn_id.is_some()
+            && active.model == self.run.model
+            && driver.supports_steer()
+            && !driver.permission_change_requires_new_turn(&active.options, &self.run.options)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RunOutput {
     pub value: serde_json::Value,
@@ -342,6 +389,29 @@ pub enum MessageDelivery {
     Queued,
     Steered,
     Restarted,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_processed_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_threshold: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ContextCost>,
+    /// ACP commands belong to the provider session, not to the global model catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_advertised: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ContextCost {
+    pub amount: serde_json::Number,
+    pub currency: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -604,6 +674,47 @@ impl Workspace {
 }
 
 impl Thread {
+    pub fn supports_manual_compaction(
+        &self,
+        driver: crate::provider::ProviderDriver,
+        usage: Option<&ContextUsage>,
+    ) -> bool {
+        use crate::provider::ProviderDriver;
+        if self.is_side_chat() || self.metadata.archived_at.is_some() {
+            return false;
+        }
+        match driver {
+            ProviderDriver::Codex
+            | ProviderDriver::Claude
+            | ProviderDriver::Pi
+            | ProviderDriver::OpenCode => true,
+            ProviderDriver::Acp | ProviderDriver::Antigravity => {
+                usage.is_some_and(|u| u.compact_advertised)
+            }
+        }
+    }
+
+    pub fn context_usage(&self) -> Option<ContextUsage> {
+        let native = self.native_id.as_deref()?;
+        for run in self.local_runs().iter().rev() {
+            if run.model != self.model
+                || run
+                    .provider_thread_id
+                    .as_deref()
+                    .is_some_and(|id| id != native)
+            {
+                return None;
+            }
+            if let Some(usage) = &run.context_usage {
+                return Some(usage.clone());
+            }
+            if run.fresh_context || run.completed_compaction() {
+                return None;
+            }
+        }
+        None
+    }
+
     pub fn local_runs(&self) -> &[Run] {
         &self.runs[self.metadata.inherited_runs.min(self.runs.len())..]
     }
@@ -807,11 +918,13 @@ impl Run {
             started_at: None,
             completed_at: None,
             token_usage: None,
+            context_usage: None,
             claude_cache_expires_at: None,
             output_schema: None,
             output: None,
             delivery: None,
             restart_of: None,
+            steer_when_ready_run_id: None,
             scheduled_task: None,
             fresh_context: false,
         }

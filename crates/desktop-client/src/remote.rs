@@ -24,6 +24,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct Remote {
     origin: Url,
     cookie: String,
+    display_label: Option<String>,
     project_edits: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -37,6 +38,7 @@ impl fmt::Debug for Remote {
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub environment_id: Option<uuid::Uuid>,
     pub notification_threads:
         Option<BTreeMap<String, ice_desktop_platform::notifications::Observation>>,
     pub label: String,
@@ -96,8 +98,15 @@ impl Remote {
         Ok(Self {
             origin,
             cookie,
+            display_label: None,
             project_edits: Default::default(),
         })
+    }
+
+    /// Use a connection-specific name without changing the server's identity.
+    pub fn with_display_label(mut self, label: String) -> Self {
+        self.display_label = Some(label);
+        self
     }
 
     pub async fn visualization(
@@ -255,11 +264,14 @@ impl Remote {
                                 });
                         } else if event["type"] == "snapshot" {
                             let config = &event["config"];
+                            state.environment_id = config["environment"]["environmentId"]
+                                .as_str()
+                                .and_then(|id| uuid::Uuid::parse_str(id).ok());
                             state.project_provider_mutation = config["environment"]["capabilities"]
                                 ["projectProviderMutation"]
                                 == true;
-                            state.label = config["environment"]["label"]
-                                .as_str()
+                            state.label = self.display_label.as_deref()
+                                .or_else(|| config["environment"]["label"].as_str())
                                 .unwrap_or("Remote environment")
                                 .to_owned();
                             state.preferences = serde_json::from_value(config["settings"].clone())?;

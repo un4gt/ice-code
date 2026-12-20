@@ -7,6 +7,8 @@ use ice::orchestration::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod active;
+
 use crate::{
     local::{ProviderCatalog, ProviderCatalogs},
     orchestration::RUNTIME_MODE,
@@ -403,7 +405,7 @@ pub(super) fn thread_projection(
         .enumerate()
         .map(|(i, q)| (&q.run, q.run.message_id.as_str(), Some(i + 1)));
     for (index, (run, message_id, queue_position)) in history.chain(queue).enumerate() {
-        runs.push(json!({
+        let mut projected_run = json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
             "providerInstanceId": run.model.instance_id,
             "modelSelection": ice::provider::catalog_model_config(catalogs,&run.model,&run.options),
@@ -412,9 +414,18 @@ pub(super) fn thread_projection(
             "rootNodeId": null, "activeAttemptId": null, "status": if queue_position.is_some() {json!("queued")} else {json!(run.status)},
             "queuePosition":queue_position, "queueHeld":thread.metadata.queue_held,
             "icePendingQuestions":run.questions, "icePendingApprovals":run.approvals,
+            "iceContextUsage":run.context_usage,
             "requestedAt": run.requested_at, "startedAt": run.started_at,
             "completedAt": run.completed_at, "checkpointId": null, "contextHandoffId": null,
-        }));
+        });
+        if let Some(position) = queue_position {
+            let queued = &thread.queued[position - 1];
+            projected_run["freshContext"] = json!(queued.fresh_context);
+            if let Some(target) = run.steer_when_ready_run_id {
+                projected_run["steerWhenReadyRunId"] = json!(target);
+            }
+        }
+        runs.push(projected_run);
         let timeline = if queue_position.is_some() {
             run.timeline()
         } else {
@@ -698,14 +709,16 @@ pub(super) fn thread_projection(
             turns.push(item);
         }
     }
-    json!({
+    let mut projection = json!({
         "thread": thread_header(thread, catalogs),
         "iceSubagents":thread.subagents, "runs": runs, "messages": messages, "turnItems": turns, "visibleTurnItems": visible,
         "attempts": [], "nodes": [], "subagents": subagents, "providerSessions": [],
         "providerThreads": [], "providerTurns": [], "runtimeRequests": requests, "plans": [],
         "checkpointScopes": [], "checkpoints": [], "contextHandoffs": [], "contextTransfers": [],
         "updatedAt": thread.updated_at,
-    })
+    });
+    active::project(&mut projection, thread, workspace, catalogs);
+    projection
 }
 
 struct MessageView<'a> {
@@ -909,6 +922,69 @@ mod tests {
     }
 
     #[test]
+    fn context_does_not_cross_compaction_or_native_session_boundaries() -> std::io::Result<()> {
+        let mut ws = Workspace::default();
+        let model = ModelSelection {
+            instance_id: "codex".into(),
+            model: "fixture".into(),
+        };
+        ws.add_project("p".into(), std::env::temp_dir(), "Project".into(), None)?;
+        ws.open_thread("t".into(), "p".into(), "Thread".into(), model.clone())?;
+        let thread = ws.thread_mut("t")?;
+        thread.native_id = Some("session".into());
+        let mut previous = Run::new(
+            model.clone(),
+            Default::default(),
+            "first".into(),
+            "One".into(),
+            vec![],
+        );
+        previous.provider_thread_id = thread.native_id.clone();
+        let usage = ice::orchestration::ContextUsage {
+            used_tokens: 91,
+            max_tokens: Some(100),
+            ..Default::default()
+        };
+        previous.context_usage = Some(usage.clone());
+        thread.runs.push(previous);
+        let mut current = Run::new(
+            model,
+            Default::default(),
+            "next".into(),
+            "Two".into(),
+            vec![],
+        );
+        current.provider_thread_id = thread.native_id.clone();
+        thread.runs.push(current);
+        assert_eq!(thread.context_usage(), Some(usage.clone()));
+        thread.native_id = Some("different".into());
+        assert_eq!(thread.context_usage(), None);
+        thread.native_id = Some("session".into());
+        thread.runs[1].prompt = "/compact".into();
+        thread.runs[1].finish(RunStatus::Completed, None);
+        assert_eq!(thread.context_usage(), None);
+        thread.runs[1].prompt = "Two".into();
+        thread.runs[1].record_activity(Activity {
+            id: "compact".into(),
+            kind: ActivityKind::Compaction,
+            status: ActivityStatus::Completed,
+            title: "Compact".into(),
+            detail: None,
+            read_paths: vec![],
+        });
+        assert_eq!(thread.context_usage(), None);
+        let after = ice::orchestration::ContextUsage {
+            used_tokens: 11,
+            ..usage
+        };
+        thread.runs[1].context_usage = Some(after.clone());
+        assert_eq!(thread.context_usage(), Some(after));
+        thread.model.model = "another-model".into();
+        assert_eq!(thread.context_usage(), None);
+        Ok(())
+    }
+
+    #[test]
     fn web_timeline_preserves_steering_tool_order_and_queue() -> std::io::Result<()> {
         let mut ws = Workspace::default();
         let model = ModelSelection {
@@ -949,6 +1025,15 @@ mod tests {
             detail: None,
         });
         run.update_reply("native".into(), "Reply", false);
+        run.provider_thread_id = Some("native-thread".into());
+        run.provider_turn_id = Some("native-turn".into());
+        run.context_usage = Some(ice::orchestration::ContextUsage {
+            used_tokens: 25785,
+            max_tokens: Some(258400),
+            total_processed_tokens: Some(47211),
+            ..Default::default()
+        });
+        thread.native_id = run.provider_thread_id.clone();
         thread.runs.push(run);
         thread.queued.push(QueuedRun {
             run: Run::new(
@@ -960,7 +1045,33 @@ mod tests {
             ),
             fresh_context: false,
         });
-        let projection = thread_projection(thread, None, &Default::default());
+        use crate::provider::registry;
+        let configs = registry::with_builtins(Default::default());
+        let catalogs = ProviderCatalogs::from([(
+            "codex".into(),
+            registry::catalog("codex", &configs["codex"]),
+        )]);
+        thread.queued[0].run.steer_when_ready_run_id = Some(thread.runs[0].id);
+        let projection = thread_projection(&ws.threads["t"], Some(&ws), &catalogs);
+        let active = &projection["runs"][0];
+        assert_eq!(projection["runs"][1]["steerWhenReadyRunId"], active["id"]);
+        assert!(active["activeAttemptId"].is_string());
+        assert_eq!(
+            projection["providerTurns"][0]["runAttemptId"],
+            active["activeAttemptId"]
+        );
+        assert_eq!(projection["providerTurns"][0]["status"], "running");
+        let usage = json!({"usedTokens":25785,"maxTokens":258400,"totalProcessedTokens":47211});
+        assert_eq!(active["iceContextUsage"], usage);
+        assert_eq!(projection["providerThreads"][0]["contextUsage"], usage);
+        assert!(projection["runs"][1]["iceContextUsage"].is_null());
+        assert_eq!(
+            projection["providerThreads"][0]["providerSessionId"],
+            projection["providerSessions"][0]["id"]
+        );
+        let turns = &projection["providerSessions"][0]["capabilities"]["turns"];
+        assert_eq!(turns["supportsActiveSteering"], true);
+        assert_eq!(turns["activeSteeringDuringCompaction"], true);
         let items = projection["visibleTurnItems"].as_array().expect("timeline");
         let types: Vec<_> = items.iter().map(|v| v["item"]["type"].as_str()).collect();
         assert_eq!(
@@ -981,6 +1092,19 @@ mod tests {
         assert_eq!(projection["runs"][1]["queuePosition"], 1);
         assert_eq!(projection["turnItems"][5]["inputIntent"], "queued_turn");
         assert_eq!(projection["messages"][3]["text"], "Later");
+        ws.thread_mut("t")?.runs[0].finish(RunStatus::Completed, None);
+        let idle = thread_projection(&ws.threads["t"], Some(&ws), &catalogs);
+        assert_eq!(idle["providerSessions"], json!([]));
+        assert_eq!(idle["providerTurns"], json!([]));
+        let provider = &idle["providerThreads"][0];
+        assert_eq!(provider["id"], "native-thread");
+        assert_eq!(provider["status"], "idle");
+        assert_eq!(provider["providerSessionId"], Value::Null);
+        assert_eq!(provider["contextUsage"], usage);
+        assert_eq!(provider["supportsManualCompaction"], true);
+        ws.thread_mut("t")?.native_id = Some("new-session".into());
+        let changed = thread_projection(&ws.threads["t"], Some(&ws), &catalogs);
+        assert!(changed["providerThreads"][0]["contextUsage"].is_null());
         Ok(())
     }
 

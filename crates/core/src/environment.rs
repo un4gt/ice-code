@@ -2,7 +2,7 @@
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::LazyLock};
 use uuid::Uuid;
 
 use crate::orchestration::{ModelSelection, TurnOptions};
@@ -182,6 +182,12 @@ pub const DEFAULT_THEME_ID: &str = "ice-code";
 pub const LEGACY_DEFAULT_THEME_ID: &str = "t3-code";
 pub const LEGACY_BERRY_THEME_ID: &str = "t3-chat";
 
+const MIST_ID: &str = "ice-mist";
+static MIST: LazyLock<ThemeFile> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../assets/themes/mist.json"))
+        .expect("embedded Mist theme must be a valid ThemeFile")
+});
+
 pub const BUILT_IN_THEMES: &[(&str, &str)] = &[
     (DEFAULT_THEME_ID, "Ice Code"),
     ("berry", "Berry"),
@@ -189,6 +195,7 @@ pub const BUILT_IN_THEMES: &[(&str, &str)] = &[
     ("ocean", "Ocean"),
     ("ember", "Ember"),
     ("iris", "Iris"),
+    (MIST_ID, "Mist"),
 ];
 
 pub fn migrate_theme_id(id: &str) -> &str {
@@ -222,12 +229,28 @@ where
 }
 
 impl ThemePreferences {
+    pub fn selected_theme_file(&self) -> Option<&ThemeFile> {
+        let id = normalize_theme_id(&self.default_theme);
+        self.published
+            .get(&self.default_theme)
+            .or_else(|| self.published.get(id))
+            .or_else(|| (id == MIST_ID).then(|| &*MIST))
+    }
+
+    /// Web clients ship the original palettes. Send Mist alongside user themes
+    /// without writing it to the user's editable theme library.
+    pub fn environment_themes(&self) -> impl Iterator<Item = (&str, &ThemeFile)> {
+        let mist = (!self.published.contains_key(MIST_ID)).then(|| (MIST_ID, &*MIST));
+        self.published
+            .iter()
+            .map(|(id, file)| (id.as_str(), file))
+            .chain(mist)
+    }
+
     pub fn selected_appearance(&self) -> Option<Appearance> {
         if self.default_theme_set_at > self.default_appearance_set_at {
             let theme_id = normalize_theme_id(&self.default_theme);
-            self.published
-                .get(&self.default_theme)
-                .or_else(|| self.published.get(theme_id))
+            self.selected_theme_file()
                 .map(|theme| theme.appearance)
                 .or(match theme_id {
                     "grove" | "ocean" | "ember" | "iris" | "berry" => Some(Appearance::Light),

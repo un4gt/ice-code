@@ -39,6 +39,22 @@ impl ChatService for Session {
         Session::send_message(self, target, model, message, title_model, files)
     }
 
+    async fn send_queued_now(
+        &self,
+        thread_id: &str,
+        queued: Uuid,
+        target: Option<Uuid>,
+    ) -> io::Result<()> {
+        if let Some(target) = target {
+            self.0
+                .promote_to_steer(thread_id, queued, target, |_| Ok(()))
+                .await?;
+        } else {
+            self.0.start_queued(thread_id, queued)?;
+        }
+        Ok(())
+    }
+
     fn interrupt(&self, thread_id: &str, run: Uuid) -> io::Result<()> {
         Session::interrupt(self, thread_id, run)
     }

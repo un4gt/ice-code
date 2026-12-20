@@ -149,6 +149,10 @@ pub enum ProviderEvent {
         used_tokens: u64,
         expires_at: Option<i64>,
     },
+    ContextUsage {
+        turn: Turn,
+        usage: ice::orchestration::ContextUsage,
+    },
     Usage {
         turn: Turn,
         total: TokenUsage,

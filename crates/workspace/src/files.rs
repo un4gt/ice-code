@@ -55,11 +55,43 @@ impl WorkspaceFiles {
     }
 }
 
-/// File browsing initiated by the desktop user. A checkout can contain links to
-/// local build caches. Service and agent reads use the restricted WorkspaceFiles API.
+// A Cargo checkout can mount its build output outside the project. Callers
+// still need to check containment within the mount before reading a file.
+pub(crate) fn cargo_target(root: &Path) -> Option<PathBuf> {
+    let target = root.join("target");
+    (root.join("Cargo.toml").is_file() && target.join(".rustc_info.json").is_file())
+        .then_some(target)
+}
+
+/// Local desktop file access. Service and agent reads use the restricted
+/// WorkspaceFiles API.
 pub struct DesktopFiles(pub PathBuf);
 
 impl DesktopFiles {
+    /// Automatically loaded previews must not follow arbitrary checkout links.
+    /// mbx v1 names each checkout's target after its absolute workspace path.
+    pub fn open_mbx_output(&self, path: &Path) -> io::Result<File> {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.0).map_err(|_| denied())?
+        } else {
+            path
+        };
+        let relative = relative.strip_prefix(".").unwrap_or(relative);
+        let output = relative.strip_prefix("target").map_err(|_| denied())?;
+        validate(output, Kind::File)?;
+
+        let root = ice::workspace::open_directory(&self.0, &self.0, false)?;
+        let target = cargo_target(&root).ok_or_else(denied)?;
+        let target = ice::workspace::open_directory(&target, &root, false)?;
+        let key = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
+        if !target.ends_with(Path::new("v1").join(key.as_str())) {
+            return Err(denied());
+        }
+        // Open relative to the verified cache, rejecting any further links.
+        path::read(&target, output)
+    }
+
     pub fn list_directory(&self, directory: &Path) -> io::Result<Vec<Entry>> {
         validate(directory, Kind::Directory)?;
         let mut entries = Vec::new();

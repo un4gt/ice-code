@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use ice::{
     orchestration::Subagent,
     provider::{
-        AuthStatus, ProviderRuntime,
+        AuthStatus, ProviderRuntime, UsageLimits,
         instance::{AntigravityAuth, Settings},
         inventory::Inventory,
     },
@@ -569,36 +569,32 @@ pub async fn probe(
     probe_prepared(&launch, userdata, id, runtime).await
 }
 
-pub async fn refresh_quota(
-    config: &Config,
-    userdata: &Path,
-    id: &str,
-) -> io::Result<(Option<ice::provider::UsageLimits>, Option<String>)> {
-    let mut runtime = ProviderRuntime::default();
-    let launch = Launch::prepare(config, userdata, id, &mut runtime).await?;
-    if launch.settings.antigravity_auth == AntigravityAuth::GeminiApiKey {
-        return Ok((
-            None,
-            Some("Project usage and quota are unavailable with a Gemini API key".into()),
+pub async fn refresh_quota(config: &Config, userdata: &Path, id: &str) -> io::Result<UsageLimits> {
+    if config.settings.antigravity_auth == AntigravityAuth::GeminiApiKey {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Project usage and quota are unavailable with a Gemini API key",
         ));
     }
-    if runtime
-        .version
-        .as_ref()
+    let mut runtime = ProviderRuntime::default();
+    let launch = Launch::prepare(config, userdata, id, &mut runtime).await?;
+    read_quota(&launch, runtime.version.as_deref()).await
+}
+
+async fn read_quota(launch: &Launch, version: Option<&str>) -> io::Result<UsageLimits> {
+    if version
         .and_then(|s| Version::parse(s).ok())
         .is_some_and(|v| v >= Version::new(1, 5, 22))
     {
-        match usage::read(&launch).await {
-            Ok(limits) => Ok((Some(limits), None)),
-            Err(error) => Ok((None, Some(error.to_string()))),
-        }
+        usage::read(launch).await
     } else {
-        Ok((
-            None,
-            Some("Update to Antigravity 1.5.22 or later to read subscription quota".into()),
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Update to Antigravity 1.5.22 or later to read subscription quota",
         ))
     }
 }
+
 async fn probe_prepared(
     launch: &Arc<Launch>,
     userdata: &Path,
@@ -624,20 +620,9 @@ async fn probe_prepared(
         Ok(_) => {
             if launch.settings.antigravity_auth == AntigravityAuth::GoogleAccount {
                 runtime.auth = AuthStatus::Authenticated;
-                if runtime
-                    .version
-                    .as_ref()
-                    .and_then(|s| Version::parse(s).ok())
-                    .is_some_and(|v| v >= Version::new(1, 5, 22))
-                {
-                    match usage::read(launch).await {
-                        Ok(limits) => runtime.usage_limits = Some(limits),
-                        Err(error) => runtime.usage_status = Some(error.to_string()),
-                    }
-                } else {
-                    runtime.usage_status = Some(
-                        "Update to Antigravity 1.5.22 or later to read subscription quota".into(),
-                    );
+                match read_quota(launch, runtime.version.as_deref()).await {
+                    Ok(limits) => runtime.usage_limits = Some(limits),
+                    Err(error) => runtime.usage_status = Some(error.to_string()),
                 }
             }
         }

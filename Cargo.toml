@@ -43,6 +43,7 @@ version = "0.7.0"
 edition = "2024"
 
 [workspace.dependencies]
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

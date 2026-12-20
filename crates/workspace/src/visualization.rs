@@ -114,12 +114,8 @@ pub fn read(root: &Path, path: &Path) -> io::Result<String> {
     // Cargo build caches can mount target/ outside the checkout. Only accept a
     // path through that mount, and check its resolved destination again.
     if !file.starts_with(&root) {
-        let target = root.join("target");
-        if !relative.starts_with("target")
-            || !root.join("Cargo.toml").is_file()
-            || !target.join(".rustc_info.json").is_file()
-            || !file.starts_with(target.canonicalize()?)
-        {
+        let target = crate::files::cargo_target(&root).ok_or_else(denied)?;
+        if !relative.starts_with("target") || !file.starts_with(target.canonicalize()?) {
             return Err(denied());
         }
     }

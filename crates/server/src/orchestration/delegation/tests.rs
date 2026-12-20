@@ -1,6 +1,6 @@
 use super::*;
-use crate::provider::{ThreadRequest, Turn};
-use futures_util::future::BoxFuture;
+use crate::orchestration::test_provider::TestProvider;
+use crate::provider::Turn;
 use ice::orchestration::QueuedRun;
 
 struct Fixture {
@@ -63,10 +63,14 @@ fn prepare(service: &Arc<Orchestration>, dir: &Path) -> io::Result<Fixture> {
     })?;
     let (stop, stopped) = watch::channel(false);
     let (control, commands) = mpsc::unbounded_channel();
-    service
-        .lock()?
-        .active
-        .insert(origin, ActiveRun { stop, control });
+    service.lock()?.active.insert(
+        origin,
+        ActiveRun {
+            stop,
+            control,
+            sending_queued: None,
+        },
+    );
     Ok(Fixture {
         origin,
         tasks,
@@ -87,56 +91,6 @@ fn finish(service: &Arc<Orchestration>, id: Uuid) -> io::Result<()> {
     Ok(())
 }
 
-struct TestProvider {
-    reject: bool,
-    received: Vec<String>,
-}
-
-impl Provider for TestProvider {
-    fn steer_turn<'a>(
-        &'a mut self,
-        _: &'a Turn,
-        _: &'a str,
-        text: &'a str,
-        _: &'a [FileInput],
-    ) -> BoxFuture<'a, io::Result<()>> {
-        self.received.push(text.into());
-        Box::pin(async {
-            if self.reject {
-                Err(io::Error::other("turn ended"))
-            } else {
-                Ok(())
-            }
-        })
-    }
-    fn open_thread<'a>(&'a mut self, _: ThreadRequest<'a>) -> BoxFuture<'a, io::Result<String>> {
-        unreachable!()
-    }
-    fn start_turn<'a>(&'a mut self, _: TurnRequest<'a>) -> BoxFuture<'a, io::Result<Turn>> {
-        unreachable!()
-    }
-    fn interrupt_turn<'a>(&'a mut self, _: &'a Turn) -> BoxFuture<'a, io::Result<()>> {
-        unreachable!()
-    }
-    fn respond_to_approval<'a>(
-        &'a mut self,
-        _: &'a RequestId,
-        _: bool,
-    ) -> BoxFuture<'a, io::Result<()>> {
-        unreachable!()
-    }
-    fn answer_questions<'a>(
-        &'a mut self,
-        _: &'a RequestId,
-        _: serde_json::Value,
-    ) -> BoxFuture<'a, io::Result<()>> {
-        unreachable!()
-    }
-    fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>> {
-        unreachable!()
-    }
-}
-
 #[tokio::test]
 async fn delegated_results_stay_with_the_originating_turn() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -152,10 +106,7 @@ async fn delegated_results_stay_with_the_originating_turn() -> io::Result<()> {
         thread_id: "t".into(),
         turn_id: "turn".into(),
     };
-    let mut provider = TestProvider {
-        reject: false,
-        received: vec![],
-    };
+    let mut provider = TestProvider::default();
     finish(&service, tasks[0])?;
     finish(&service, tasks[1])?;
     assert!(matches!(

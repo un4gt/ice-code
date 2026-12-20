@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     ServerState,
     local::Session,
-    orchestration::{NewThread, Prompt},
+    orchestration::{NewThread, Prompt, QueueChange},
 };
 
 use super::projection;
@@ -806,6 +806,50 @@ pub(super) async fn dispatch(
             }
             service.read(|ws| ws.sequence)?
         }
+        ThreadCommand::EditQueued {
+            thread_id,
+            run_id,
+            text,
+            attachments,
+        } => {
+            let claims = if let Some(inputs) = attachments {
+                let existing = service
+                    .read(|ws| {
+                        ws.threads
+                            .get(&thread_id)?
+                            .queued
+                            .iter()
+                            .find(|q| q.run.id == run_id && !q.run.is_system_delivery())
+                            .map(|q| q.run.attachments.clone())
+                    })?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "The queued message was not found.")
+                    })?;
+                Some(crate::mcp::attachments::claim_for_queue_edit(
+                    &service.uploads,
+                    client,
+                    inputs,
+                    &existing,
+                )?)
+            } else {
+                None
+            };
+            let change = QueueChange::Edit {
+                text,
+                attachments: claims.as_ref().map(|c| c.attachments.clone()),
+            };
+            let sequence = service.change_queued(&thread_id, run_id, change, |_| Ok(()))?;
+            if let Some(claims) = claims {
+                claims.keep();
+            }
+            sequence
+        }
+        ThreadCommand::CancelQueued { thread_id, run_id } => {
+            service.change_queued(&thread_id, run_id, QueueChange::Cancel, |_| Ok(()))?
+        }
+        ThreadCommand::StartQueued { thread_id, run_id } => {
+            service.start_queued(&thread_id, run_id)?
+        }
         ThreadCommand::Promote {
             thread_id,
             queued_run_id,
@@ -1051,6 +1095,17 @@ enum ThreadCommand {
         #[serde(flatten)]
         message: TextInput,
     },
+    #[serde(rename = "queued-run.edit")]
+    EditQueued {
+        thread_id: String,
+        run_id: Uuid,
+        text: String,
+        attachments: Option<Vec<Value>>,
+    },
+    #[serde(rename = "queued-run.cancel")]
+    CancelQueued { thread_id: String, run_id: Uuid },
+    #[serde(rename = "queued-run.start")]
+    StartQueued { thread_id: String, run_id: Uuid },
     #[serde(rename = "queued-message.promote-to-steer")]
     Promote {
         thread_id: String,

@@ -533,8 +533,7 @@ fn environment_config(state: &ServerState) -> io::Result<(Value, Value)> {
             .map_or(json!(""), |appearance| json!(appearance));
         settings["defaultAppearanceSetAt"] = json!(theme.default_appearance_set_at);
         let published = theme
-            .published
-            .iter()
+            .environment_themes()
             .map(|(id, theme)| {
                 let mut theme = json!(theme);
                 theme["id"] = json!(id);

@@ -14,9 +14,9 @@ use std::{
 use ice::{
     environment::{EnvironmentIdentity, EnvironmentSource},
     orchestration::{
-        Attachment, AttachmentKind, ModelSelection, ModelSpeed, PendingApproval, PendingQuestion,
-        Run, RunStatus, SteeredMessage, Subagent, Thread, TokenUsage, TurnOptions, Workspace,
-        record_subagents, timestamp,
+        ActivityKind, ActivityStatus, Attachment, AttachmentKind, ModelSelection, ModelSpeed,
+        PendingApproval, PendingQuestion, Run, RunStatus, SteeredMessage, Subagent, Thread,
+        TokenUsage, TurnOptions, Workspace, record_subagents, timestamp,
     },
     terminal::Key,
     workspace,
@@ -61,6 +61,9 @@ pub(super) mod review_guides;
 mod scheduled;
 mod secrets;
 mod side_chat;
+#[cfg(test)]
+mod test_provider;
+mod thread_references;
 mod title;
 pub(super) mod transfer;
 
@@ -68,7 +71,7 @@ pub(super) use delegation::{
     pending_delegated, result_run as task_result_run, result_summary as task_result_summary,
     task_status as delegated_status,
 };
-pub(super) use delivery::DeliveryMode;
+pub(super) use delivery::{DeliveryMode, QueueChange};
 pub(super) use output::validate_output_request;
 pub(super) use scheduled::{next_scheduled_run, update_schedule_deadline};
 pub use secrets::SecretAnswer;
@@ -134,6 +137,7 @@ struct Store {
 struct ActiveRun {
     stop: watch::Sender<bool>,
     control: mpsc::UnboundedSender<RunControl>,
+    sending_queued: Option<Uuid>,
 }
 
 enum RunControl {
@@ -952,6 +956,9 @@ impl Orchestration {
                 let thread = draft.thread_mut(thread_id)?;
                 let target_model = prompt.model.clone().unwrap_or_else(|| thread.model.clone());
                 let seen = thread.runs.iter().any(|r| r.message_id == prompt.id);
+                if !seen {
+                    prompt.check_compaction_queue(thread)?;
+                }
                 (thread.project_id.clone(), target_model, seen)
             };
             self.validate_model(&target_model, Some(&project_id))?;
@@ -1002,7 +1009,14 @@ impl Orchestration {
     fn spawn_job(self: &Arc<Self>, store: &mut Store, job: Job) {
         let (stop, stopped) = watch::channel(false);
         let (control, commands) = mpsc::unbounded_channel();
-        store.active.insert(job.id, ActiveRun { stop, control });
+        store.active.insert(
+            job.id,
+            ActiveRun {
+                stop,
+                control,
+                sending_queued: None,
+            },
+        );
         let service = Arc::clone(self);
         self.runtime
             .spawn(async move { service.execute(job, stopped, commands).await });
@@ -1327,10 +1341,11 @@ impl Orchestration {
                 c.runtime.claude_model_routes.get(&job.model).cloned()
             }
         });
+        let text = thread_references::for_provider(&job.text, self.environment());
         let turn = provider
             .start_turn(TurnRequest {
                 thread_id: native_id,
-                text: &job.text,
+                text: &text,
                 files: &files,
                 model: Some(wire_model.as_deref().unwrap_or(&job.model)),
                 workspace: Some(&job.directory),
@@ -1369,7 +1384,31 @@ impl Orchestration {
         let mut pending_approvals = HashMap::<RequestId, Uuid>::new();
         let mut pending_questions = HashMap::<RequestId, Uuid>::new();
         let mut seen_async_questions = std::collections::HashSet::<String>::new();
+        let mut after_compaction = std::collections::VecDeque::new();
         loop {
+            // Deliver on the turn's worker before reading another event. Sending a control
+            // request and awaiting its response here would block the same worker.
+            if let Some(queued_id) = after_compaction.pop_front()
+                && !*stop.borrow()
+            {
+                let message = self.read(|workspace| {
+                    let thread = workspace.threads.get(&job.thread_id)?;
+                    if thread.metadata.queue_held {
+                        return None;
+                    }
+                    self.queued_steer(thread, queued_id, job.id).ok()
+                })?;
+                if let Some(message) = message
+                    && let Err(error) = self
+                        .steer(provider, &turn, job, message, Some(queued_id))
+                        .await
+                {
+                    tracing::warn!(run_id = %job.id, %queued_id, kind = ?error.kind(),
+                        "follow-up after compaction remains queued");
+                    after_compaction.clear();
+                }
+                continue;
+            }
             let event = if let Some(deadline) = stop_deadline {
                 tokio::time::timeout_at(deadline, provider.next_event())
                     .await
@@ -1445,8 +1484,23 @@ impl Orchestration {
             let run = thread.runs.last_mut().expect("active run");
             match event {
                 event if event.timeline_turn().is_some() => {
+                    let completed_compaction = matches!(&event, ProviderEvent::Activity { item, .. }
+                        if item.kind == ActivityKind::Compaction && item.status == ActivityStatus::Completed);
+                    let finished_compaction = completed_compaction && run.is_compacting();
                     if !event.apply_timeline(run) {
                         continue;
+                    }
+                    if completed_compaction {
+                        run.context_usage = None;
+                    }
+                    if finished_compaction && !run.is_compacting() && stop_deadline.is_none() {
+                        after_compaction.extend(
+                            thread
+                                .queued
+                                .iter()
+                                .filter(|q| q.run.steer_when_ready_run_id == Some(job.id))
+                                .map(|q| q.run.id),
+                        );
                     }
                 }
                 ProviderEvent::Diff {
@@ -1461,6 +1515,22 @@ impl Orchestration {
                     expires_at,
                 } if current == turn => {
                     run.claude_cache_expires_at = expires_at.filter(|_| used_tokens >= 200_000);
+                    if used_tokens > 0 {
+                        run.context_usage = Some(ice::orchestration::ContextUsage {
+                            used_tokens,
+                            max_tokens: None,
+                            ..Default::default()
+                        });
+                    }
+                }
+                ProviderEvent::ContextUsage {
+                    turn: current,
+                    usage,
+                } if current == turn => {
+                    if run.context_usage.as_ref() == Some(&usage) {
+                        continue;
+                    }
+                    run.context_usage = Some(usage);
                 }
                 ProviderEvent::Usage {
                     turn: current,
@@ -1555,6 +1625,7 @@ impl Orchestration {
                         && !model.is_empty()
                         && run.model.model != model
                     {
+                        run.context_usage = None;
                         run.model.model = model.clone();
                         thread.model.model = model;
                         changed = true;

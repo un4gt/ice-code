@@ -91,6 +91,13 @@ pub trait ChatService: Send + Sync {
         files: Vec<PathBuf>,
     ) -> io::Result<String>;
 
+    async fn send_queued_now(
+        &self,
+        thread_id: &str,
+        queued: Uuid,
+        target: Option<Uuid>,
+    ) -> io::Result<()>;
+
     fn interrupt(&self, thread_id: &str, run: Uuid) -> io::Result<()>;
 
     fn respond_to_approval(

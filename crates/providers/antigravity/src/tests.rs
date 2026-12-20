@@ -220,11 +220,15 @@ async fn account_login_and_quota_are_scoped_to_profile() -> io::Result<()> {
         [28, 77, 100, 100]
     );
     assert!(limits.windows[2..].iter().all(|w| w.resets_at.is_none()));
+    let refreshed = refresh_quota(&config, root, "personal").await?;
+    assert_eq!(refreshed.windows.len(), limits.windows.len());
+    assert_ne!(refreshed.checked_at, limits.checked_at);
     assert!(usage::read(&b).await.is_err());
     let mut acp = acp::Acp::connect(&a.config(), root, root, "personal").await?;
     acp.logout().await?;
     acp.shutdown().await?;
     assert!(usage::read(&a).await.is_err());
+    assert!(refresh_quota(&config, root, "personal").await.is_err());
     Ok(())
 }
 

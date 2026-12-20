@@ -91,6 +91,13 @@ impl Orchestration {
             registry::ProviderDriver,
         };
         use ice::provider::{antigravity::Action, instance::AntigravityAuth};
+        // Claim the quota revision together with the settings snapshot, just like
+        // a full probe. A later configuration or login change invalidates it.
+        let quota_guard = if matches!(action, Action::RefreshQuota) {
+            Some(self.probe_revisions.lock().await)
+        } else {
+            None
+        };
         let configs = registry::instances(&self.config)?;
         let config = configs
             .get(id)
@@ -98,22 +105,41 @@ impl Orchestration {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Antigravity instance unavailable")
             })?;
+        let quota_revision = if let Some(mut revisions) = quota_guard {
+            if self.probe_cancellations.lock().await.contains_key(id) {
+                return Err(io::Error::other("Provider check already in progress"));
+            }
+            let revision = uuid::Uuid::new_v4();
+            revisions.insert(id.to_owned(), revision);
+            Some(revision)
+        } else {
+            None
+        };
         let shared_runtime = matches!(action, Action::Install | Action::RemoveRuntime);
         match action {
             Action::Refresh => {}
             Action::RefreshQuota => {
-                let (limits, status) = crate::provider::antigravity::refresh_quota(
+                let limits = crate::provider::antigravity::refresh_quota(
                     &crate::provider::native::antigravity_config(config)?,
                     self.userdata(),
                     id,
                 )
                 .await?;
-                self.catalog.send_modify(|entries| {
-                    if let Some(catalog) = entries.get_mut(id) {
-                        catalog.runtime.usage_limits = limits;
-                        catalog.runtime.usage_status = status;
-                    }
+                let revisions = self.probe_revisions.lock().await;
+                if revisions.get(id).copied() != quota_revision {
+                    return Err(io::Error::other("Antigravity quota refresh superseded"));
+                }
+                let published = self.catalog.send_if_modified(|entries| {
+                    let Some(catalog) = entries.get_mut(id) else {
+                        return false;
+                    };
+                    catalog.runtime.usage_limits = Some(limits);
+                    catalog.runtime.usage_status = None;
+                    true
                 });
+                if !published {
+                    return Err(io::Error::other("Antigravity instance unavailable"));
+                }
                 return Ok(None);
             }
             Action::Install => self.install_antigravity(config).await?,
