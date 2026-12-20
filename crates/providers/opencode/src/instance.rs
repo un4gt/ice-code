@@ -52,7 +52,9 @@ struct Ready {
 #[derive(Deserialize)]
 struct ServerInfo {
     version: String,
-    pid: u32,
+    // Part of the v2 response shape. The launcher and server need not be the same process.
+    #[serde(rename = "pid")]
+    _pid: u32,
 }
 
 #[derive(Deserialize)]
@@ -67,16 +69,6 @@ struct Located<T> {
 }
 
 impl Instance {
-    #[cfg(test)]
-    pub(super) fn from_fixture(api: Api, process: Process) -> Arc<Self> {
-        Arc::new(Self {
-            api,
-            version: "2.0.0".into(),
-            process,
-            sessions: Arc::default(),
-        })
-    }
-
     pub async fn start(
         executable: &ice_provider::discovery::Executable,
         cwd: &Path,
@@ -93,7 +85,7 @@ impl Instance {
         let data = super::data_directory(&std::path::absolute(userdata)?, instance_id);
         tokio::fs::create_dir_all(&data).await?;
         let lock = lock_instance(&data)?;
-        let version = verify_cli(executable, &cwd, &data).await?;
+        verify_cli(executable, &cwd, &data).await?;
 
         let mut secret = [0u8; 32];
         SystemRandom::new()
@@ -105,8 +97,16 @@ impl Instance {
             .args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
             .env("OPENCODE_PASSWORD", &password);
         let (process, ready) = Process::spawn(&mut command, Some(lock))?;
-        let api = match handshake(&process, ready, password, &version).await {
-            Ok(api) => api,
+        Self::connect(process, ready, password).await
+    }
+
+    pub(super) async fn connect(
+        process: Process,
+        ready: tokio::sync::oneshot::Receiver<io::Result<String>>,
+        password: String,
+    ) -> io::Result<Arc<Self>> {
+        let (api, version) = match handshake(ready, password).await {
+            Ok(connection) => connection,
             Err(error) => {
                 let cleanup = process.shutdown().await;
                 return Err(cleanup.err().unwrap_or(error));
@@ -317,7 +317,7 @@ async fn verify_cli(
     executable: &ice_provider::discovery::Executable,
     cwd: &Path,
     data: &Path,
-) -> io::Result<String> {
+) -> io::Result<()> {
     let mut command = process::launch_command(executable, cwd, data)?;
     let (process, line) = Process::spawn(command.arg("--version"), None)?;
     let result = timeout(STARTUP_TIMEOUT, async {
@@ -332,7 +332,7 @@ async fn verify_cli(
     })
     .await;
     match result {
-        Ok(Ok(version)) => Ok(version),
+        Ok(Ok(_)) => Ok(()),
         Ok(Err(error)) => {
             process.shutdown().await?;
             Err(error)
@@ -348,32 +348,15 @@ async fn verify_cli(
 }
 
 async fn handshake(
-    process: &Process,
     ready: tokio::sync::oneshot::Receiver<io::Result<String>>,
     password: String,
-    cli_version: &str,
-) -> io::Result<Api> {
+) -> io::Result<(Api, String)> {
     let line = process::startup_line(ready).await?;
     let ready: Ready =
         serde_json::from_str(&line).map_err(|_| protocol("Invalid OpenCode readiness JSON"))?;
     let api = Api::new(&ready.url, password)?;
     let info: ServerInfo = Api::json(api.get(&["info"])).await?;
-    if info.version != cli_version {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "OpenCode server {} does not match CLI {cli_version}",
-                info.version
-            ),
-        ));
-    }
-    // A launcher can delegate to a child that owns the HTTP server.
-    if !process.owns_pid(info.pid)? {
-        return Err(protocol(
-            "OpenCode server is outside the launched process tree",
-        ));
-    }
-    Ok(api)
+    Ok((api, supported_version(&info.version)?))
 }
 
 pub(super) async fn canonical_directory(path: &Path) -> io::Result<PathBuf> {

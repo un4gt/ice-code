@@ -87,7 +87,13 @@ impl Fixture {
             .args(["--exact", FIXTURE_CHILD, "--ignored"])
             .env("ICE_TEST_OPENCODE_FIXTURE_CHILD", "1");
         let (process, _) = process::Process::spawn(&mut command, None)?;
-        let instance = Instance::from_fixture(Api::new(&url, "fixture".into())?, process);
+        // Serve the API outside the launcher, just as a separate app server can.
+        let (send_ready, ready) = tokio::sync::oneshot::channel();
+        send_ready
+            .send(Ok(json!({"url":url}).to_string()))
+            .map_err(|_| io::Error::other("Fixture readiness channel closed"))?;
+        let instance = Instance::connect(process, ready, "fixture".into()).await?;
+        assert_eq!(instance.version(), "2.6.6");
         Ok(Self {
             _temp: temp,
             cwd,
@@ -180,10 +186,7 @@ fn fixture_child() -> io::Result<()> {
         if std::env::var_os("ICE_TEST_OPENCODE_TREE_LEAF").is_some() {
             let file = File::create_new(&path)?;
             file.lock()?;
-            let path = PathBuf::from(path);
-            let temp = path.with_extension("tmp");
-            std::fs::write(&temp, std::process::id().to_string())?;
-            std::fs::rename(temp, path.with_extension("ready"))?;
+            std::fs::write(PathBuf::from(path).with_extension("ready"), [])?;
             loop {
                 std::thread::park();
             }
@@ -223,16 +226,10 @@ async fn forced_shutdown_reaps_the_process_tree() -> io::Result<()> {
         }
     })
     .await?;
-    let descendant = std::fs::read_to_string(&ready)?
-        .parse::<u32>()
-        .map_err(io::Error::other)?;
-    assert!(process.owns_pid(descendant)?);
-    assert!(!process.owns_pid(std::process::id())?);
     let file = File::options().read(true).write(true).open(&path)?;
     assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
     timeout(TEST_TIMEOUT, process.shutdown()).await??;
     assert!(!process.wait().await?.success());
-    assert!(!process.owns_pid(descendant)?);
     timeout(TEST_TIMEOUT, async {
         loop {
             match file.try_lock() {
@@ -277,6 +274,9 @@ async fn route(
     let data = |value| HttpResponse::Ok().json(json!({"data":value}));
     let empty = || HttpResponse::NoContent().finish();
     match (method, path.as_slice()) {
+        ("GET", ["api", "info"]) => {
+            HttpResponse::Ok().json(json!({"version":"2.6.6", "pid":std::process::id()}))
+        }
         ("GET", ["api", "location"]) => {
             HttpResponse::Ok().json(json!({"directory":query["location[directory]"]}))
         }
