@@ -8,9 +8,8 @@ use std::time::Duration;
 use ice::orchestration::Workspace;
 use ice_desktop_i18n::{self as i18n, updates::Channel};
 use ice_desktop_platform::updates::{Command, Phase, ReleaseInfo, Status};
-use iced_futures::{Subscription, backend::default::time, futures::stream};
+use iced_futures::{Subscription, backend::default::time, futures::channel::mpsc};
 use iced_runtime::Task;
-use tokio::sync::watch;
 
 pub use backend::build_channel;
 use backend::{Download, Release};
@@ -132,12 +131,9 @@ impl Updater {
                 }
                 self.phase = Phase::Downloading(0);
                 self.error = None;
-                let (send, receive) = watch::channel(0);
-                let progress = stream::unfold(receive, |mut receive| async move {
-                    receive.changed().await.ok()?;
-                    let percent = *receive.borrow_and_update();
-                    Some((percent, receive))
-                });
+                // Velopack reports at 5% intervals. Preserve the reset between
+                // attempts even if the next source has already sent progress.
+                let (send, progress) = mpsc::unbounded();
                 Task::batch([
                     Task::run(progress, Event::Progress),
                     Task::perform(backend::download(release, send), Event::Downloaded),
@@ -170,6 +166,9 @@ impl Updater {
                     }
                     Err(error) => self.error = Some(error),
                 }
+            }
+            Event::Progress(0) if matches!(self.phase, Phase::Downloading(_)) => {
+                self.phase = Phase::Downloading(0);
             }
             Event::Progress(percent) if let Phase::Downloading(previous) = self.phase => {
                 self.phase = Phase::Downloading(previous.max(percent.min(100)));
@@ -259,6 +258,10 @@ mod tests {
         assert_eq!(state.phase, Phase::Downloading(40));
         assert_eq!(state.status().action(), None);
         assert_eq!(state.status().sidebar_label().as_deref(), Some("40%"));
+
+        let _ = state.update(Event::Progress(0));
+        let _ = state.update(Event::Progress(5));
+        assert_eq!(state.phase, Phase::Downloading(5));
 
         let _ = state.update(Event::Downloaded(Err("Disconnected".into())));
         let _ = state.update(Event::Progress(90));

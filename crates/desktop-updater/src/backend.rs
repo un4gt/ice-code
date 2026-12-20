@@ -4,9 +4,11 @@ use std::{
 };
 
 use ice_desktop_i18n::updates::Channel;
+use iced_futures::futures::channel::mpsc::UnboundedSender;
 use semver::Version;
-use tokio::sync::watch;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackAsset, sources};
+
+mod cnb;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPOSITORY: Option<&str> = option_env!("ICE_RELEASE_REPOSITORY");
@@ -50,11 +52,14 @@ fn notes_url_for(repo: &str, version: &str) -> String {
 fn update_manager(repo: &str, channel: Channel) -> Result<UpdateManager, String> {
     let url = format!("https://github.com/{repo}");
     let source = sources::GithubSource::new(&url, None, channel == Channel::Nightly);
-    let options = UpdateOptions {
+    UpdateManager::new(source, Some(update_options(channel)), None).map_err(error)
+}
+
+fn update_options(channel: Channel) -> UpdateOptions {
+    UpdateOptions {
         AllowVersionDowngrade: channel != build_channel(),
         ..Default::default()
-    };
-    UpdateManager::new(source, Some(options), None).map_err(error)
+    }
 }
 
 #[derive(Clone)]
@@ -62,6 +67,7 @@ pub struct Release {
     pub(super) version: String,
     pub(super) notes_url: String,
     channel: Channel,
+    mirror: Option<&'static str>,
     info: Box<UpdateInfo>,
 }
 
@@ -99,11 +105,27 @@ fn error(e: impl Display) -> String {
     e.to_string()
 }
 
+fn check_for_updates(
+    repo: &str,
+    channel: Channel,
+) -> Result<(UpdateCheck, Option<&'static str>), String> {
+    if let Some(mirror) = cnb::preferred(channel) {
+        match cnb::check(mirror) {
+            Ok(result) => return Ok((result, Some(mirror))),
+            Err(error) => tracing::warn!(%error, "CNB update check failed, trying GitHub"),
+        }
+    }
+    let result = update_manager(repo, channel)?
+        .check_for_updates()
+        .map_err(error)?;
+    Ok((result, None))
+}
+
 pub(super) async fn check(channel: Channel) -> Result<Option<Release>, String> {
     let repo = repository().ok_or("This build has no configured release repository.")?;
     tokio::task::spawn_blocking(move || {
-        let manager = update_manager(repo, channel)?;
-        match manager.check_for_updates().map_err(error)? {
+        let (result, mirror) = check_for_updates(repo, channel)?;
+        match result {
             UpdateCheck::RemoteIsEmpty | UpdateCheck::NoUpdateAvailable => Ok(None),
             UpdateCheck::UpdateAvailable(info) => {
                 let version = info.TargetFullRelease.Version.clone();
@@ -111,6 +133,7 @@ pub(super) async fn check(channel: Channel) -> Result<Option<Release>, String> {
                     notes_url: notes_url_for(repo, &version),
                     version,
                     channel,
+                    mirror,
                     info,
                 }))
             }
@@ -122,27 +145,28 @@ pub(super) async fn check(channel: Channel) -> Result<Option<Release>, String> {
 
 pub(super) async fn download(
     release: Release,
-    progress: watch::Sender<u8>,
+    progress: UnboundedSender<u8>,
 ) -> Result<Download, String> {
     let repo = repository().ok_or("This build has no configured release repository.")?;
     tokio::task::spawn_blocking(move || {
-        let manager = update_manager(repo, release.channel)?;
         let (tx, rx) = mpsc::channel::<i16>();
         let forward = std::thread::spawn(move || {
             for value in rx {
-                let percent = value.clamp(0, 100) as u8;
-                progress.send_if_modified(|previous| {
-                    if *previous == percent {
-                        return false;
-                    }
-                    *previous = percent;
-                    true
-                });
+                // The package is not ready until Velopack verifies the bytes.
+                let percent = value.clamp(0, 99) as u8;
+                if progress.unbounded_send(percent).is_err() {
+                    break;
+                }
             }
         });
-        let result = manager
-            .download_updates(&release.info, Some(tx))
-            .map_err(error);
+        let result = match release.mirror {
+            Some(mirror) => cnb::download(mirror, repo, &release.info, tx).map_err(error),
+            None => update_manager(repo, release.channel).and_then(|manager| {
+                manager
+                    .download_updates(&release.info, Some(tx))
+                    .map_err(error)
+            }),
+        };
         let _ = forward.join();
         result?;
         Ok(Download {

@@ -32,6 +32,7 @@ fn downloaded_update_stays_ready_after_cancelling_restart() {
         version: "1.0.0".into(),
         notes_url: notes.clone(),
         channel: Channel::Stable,
+        mirror: None,
         info: Box::default(),
     };
     // Deliver the responses directly without running the network tasks.

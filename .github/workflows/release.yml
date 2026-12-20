@@ -25,6 +25,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       sha: ${{ steps.release.outputs.sha }}
       should_release: ${{ steps.release.outputs.should_release }}
+      cnb_repository: ${{ steps.mirror.outputs.repository }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,6 +36,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE_RELEASE: ${{ inputs.force || false }}
+      - name: Enable the official mirror when configured
+        id: mirror
+        if: github.repository == 'un4gt/ice-code'
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
+        run: |
+          if [[ -n "$CNB_TOKEN" ]]; then
+            echo "repository=code-with-magic/ice-code-releases" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::CNB_RELEASE_TOKEN is unset. Publishing GitHub-only builds."
+          fi
 
   linux:
     name: Build & package Linux (Web + Desktop + Server)
@@ -121,6 +133,7 @@ jobs:
           python scripts/ci/smoke.py "upload/ice-server-$TARGET.tar.gz" "$VERSION"
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
+          ICE_CNB_REPOSITORY: ${{ needs.prepare.outputs.cnb_repository }}
       - name: Package and verify Linux Desktop with Velopack
         run: |
           python scripts/ci/velopack_desktop.py desktop-stage upload/velopack "$TARGET" "$VERSION" \
@@ -168,6 +181,7 @@ jobs:
         run: python packaging/desktop/build.py "$TARGET" desktop-stage --no-web
         env:
           ICE_RELEASE_REPOSITORY: ${{ github.repository }}
+          ICE_CNB_REPOSITORY: ${{ needs.prepare.outputs.cnb_repository }}
       - uses: actions/upload-artifact@v4
         with:
           name: windows-stage
@@ -298,3 +312,39 @@ jobs:
           for id in $ids; do
             gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id"
           done
+
+  mirror-cnb:
+    name: Mirror published release to CNB
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.cnb_repository != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    concurrency:
+      group: ice-code-cnb-nightly
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch the published assets and release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json tagName,name,body,url,isPrerelease,isDraft > metadata.json
+          gh release download "$TAG" --dir release
+          (cd release && sha256sum --check --strict SHA256SUMS)
+          latest=$(gh release list --exclude-drafts --limit 100 --json tagName,isPrerelease \
+            --jq '[.[] | select(.isPrerelease and (.tagName | contains("-nightly.")))][0].tagName')
+          echo "LATEST_NIGHTLY=$latest" >> "$GITHUB_ENV"
+      - name: Publish CNB attachments and refresh the nightly update feed
+        env:
+          CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
+          ICE_CNB_REPOSITORY: ${{ needs.prepare.outputs.cnb_repository }}
+        run: python scripts/ci/mirror_cnb.py release metadata.json
