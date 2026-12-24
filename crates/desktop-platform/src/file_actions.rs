@@ -334,15 +334,17 @@ fn sandbox_links_only_refer_to_project_copies() {
 
 #[test]
 fn browser_url_preserves_file_name_and_rejects_other_targets() -> io::Result<()> {
-    let root = tempfile::tempdir()?;
-    let path = root.path().join("示例 #1 %.HtML");
+    let temp = tempfile::tempdir()?;
+    // Compare normal and verbatim URLs without mixing in a Windows 8.3 temp alias.
+    let root = ice::workspace::open_directory(temp.path(), temp.path(), false)?;
+    let path = root.join("示例 #1 %.HtML");
     std::fs::write(&path, "<p>hello</p>")?;
     let url = html_url(&path)?;
     assert_eq!(url.scheme(), "file");
     assert!(url.fragment().is_none());
     assert_eq!(url.to_file_path().ok().as_ref(), Some(&path));
     assert_eq!(html_url(&path.canonicalize()?)?, url);
-    let directory = root.path().join("folder.htm");
+    let directory = root.join("folder.htm");
     std::fs::create_dir(&directory)?;
     assert!(html_url(&directory).is_err());
     assert!(!is_html(Path::new("index.html.exe")));
