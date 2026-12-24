@@ -40,3 +40,5 @@ runs:
         echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
     - if: ${{ inputs.sccache == 'true' }}
       uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
+      with:
+        version: "v0.22.0"
