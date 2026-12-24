@@ -1,0 +1,11 @@
+[package]
+name = "ice-desktop-environments"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ice-desktop-i18n = { path = "../desktop-i18n" }
+ice-ui = { path = "../ui" }
+iced.workspace = true
+shadcn-iced.workspace = true
+uuid = "1"

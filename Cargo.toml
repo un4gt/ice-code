@@ -8,6 +8,7 @@ members = [
     "crates/desktop-app",
     "crates/desktop-client",
     "crates/desktop-composer",
+    "crates/desktop-environments",
     "crates/desktop-i18n",
     "crates/desktop-panels",
     "crates/desktop-platform",

@@ -3422,6 +3422,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ice-desktop-environments"
+version = "0.7.7"
+dependencies = [
+ "ice-desktop-i18n",
+ "ice-ui",
+ "iced",
+ "shadcn-iced",
+ "uuid",
+]
+
+[[package]]
 name = "ice-desktop-i18n"
 version = "0.7.7"
 dependencies = [
