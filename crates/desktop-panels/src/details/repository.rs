@@ -14,7 +14,7 @@ use ice_ui::{
 };
 use ice_workspace::{
     files::WorkspaceFiles,
-    repository::{Branch, Comparison, Repository, RepositoryAction},
+    repository::{Branch, CheckoutStats, Comparison, Repository, RepositoryAction},
 };
 use iced::{
     Center, Fill, Task,
@@ -157,6 +157,10 @@ impl Pane {
     }
 
     pub(super) fn refresh(&mut self) -> Task<Message> {
+        self.read(None)
+    }
+
+    pub(super) fn read(&mut self, stats: Option<CheckoutStats>) -> Task<Message> {
         if self.reading {
             self.refresh_again = true;
             return Task::none();
@@ -172,7 +176,10 @@ impl Pane {
         let request = self.request;
         let read_path = path.clone();
         Task::perform(
-            ice_desktop_platform::blocking(move || WorkspaceFiles(read_path).repository()),
+            ice_desktop_platform::blocking(move || match stats {
+                Some(stats) => stats.repository(&read_path),
+                None => WorkspaceFiles(read_path).repository(),
+            }),
             move |snapshot| Message::Read {
                 request,
                 path,

@@ -1,6 +1,13 @@
 //! Read-only Git queries and live status updates for Web clients.
 mod review;
-use std::{collections::HashMap, future::poll_fn, io, path::Path, task::Poll};
+use std::{
+    collections::HashMap,
+    future::poll_fn,
+    io,
+    path::{Path, PathBuf},
+    task::Poll,
+    time::Duration,
+};
 
 use actix_web::web;
 use futures_util::{StreamExt, stream::LocalBoxStream};
@@ -10,14 +17,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{RequestId, Subscription, chunk, commands, defect, known_cwd_root};
-use crate::{ServerState, local::checkout_changes};
+use crate::{ServerState, local::checkout_updates};
 
 pub(super) type Updates = LocalBoxStream<'static, io::Result<Value>>;
 
-#[derive(Clone, Copy)]
 enum StatusView {
     Branch,
-    Snapshot,
+    Snapshot(repository::CheckoutStats),
     Refresh,
 }
 
@@ -51,21 +57,9 @@ pub(super) fn subscribe(
         .as_str()
         .ok_or_else(|| commands::missing("Workspace"))?;
     let root = known_cwd_root(state, cwd)?;
-    let view = if branch_only {
-        StatusView::Branch
-    } else {
-        StatusView::Snapshot
-    };
     let mut previous = None;
-    Ok(checkout_changes(&root)
-        .then(move |()| {
-            let root = root.clone();
-            async move {
-                web::block(move || status(&root, view))
-                    .await
-                    .map_err(io::Error::other)?
-            }
-        })
+    Ok(checkout_updates(&root)
+        .then(move |stats| live_status(root.clone(), branch_only, stats))
         .filter_map(move |result| {
             let changed = match &result {
                 Ok(status) if previous.as_ref() == Some(status) => false,
@@ -78,6 +72,41 @@ pub(super) fn subscribe(
             std::future::ready(changed.then_some(result))
         })
         .boxed_local())
+}
+
+async fn live_status(
+    root: PathBuf,
+    branch_only: bool,
+    mut stats: repository::CheckoutStats,
+) -> io::Result<Value> {
+    let mut retries = 2;
+    loop {
+        let view = if branch_only {
+            StatusView::Branch
+        } else {
+            StatusView::Snapshot(stats)
+        };
+        let path = root.clone();
+        let result = web::block(move || status(&path, view))
+            .await
+            .map_err(io::Error::other)?;
+        // A file can change between libgit2's stat and patch reads. Retry a
+        // cold snapshot before terminating the subscription.
+        if retries == 0 || !result.as_ref().is_err_and(checkout_in_motion) {
+            return result;
+        }
+        retries -= 1;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        stats = repository::CheckoutStats::default();
+    }
+}
+
+fn checkout_in_motion(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+        || error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<git2::Error>())
+            .is_some_and(|source| source.class() == git2::ErrorClass::Filesystem)
 }
 
 pub(super) async fn query(state: &ServerState, tag: &str, payload: Value) -> io::Result<Value> {
@@ -160,7 +189,16 @@ fn status(root: &Path, view: StatusView) -> io::Result<Value> {
                 json!(default_ref(repo, remote.as_deref()).as_deref() == Some(branch));
             counts = upstream_counts(repo, branch);
         }
-        let comparison = repository::working_tree_comparison(repo)?;
+        let comparison = match &view {
+            StatusView::Snapshot(stats) => stats.working_tree_comparison(repo)?,
+            _ => repository::working_tree_comparison(repo)?,
+        };
+        if matches!(view, StatusView::Snapshot(_)) && repository::head_branch(repo)? != branch {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Git branch changed during status read",
+            ));
+        }
         let files: Vec<_> = comparison
             .files
             .iter()
@@ -179,7 +217,7 @@ fn status(root: &Path, view: StatusView) -> io::Result<Value> {
     let remote = json!({
         "hasUpstream":counts.is_some(), "aheadCount":ahead, "behindCount":behind, "pr":null,
     });
-    if matches!(view, StatusView::Snapshot) {
+    if matches!(view, StatusView::Snapshot(_)) {
         Ok(json!({"_tag":"snapshot", "local":local, "remote":remote}))
     } else {
         if let (Value::Object(local), Value::Object(remote)) = (&mut local, remote) {

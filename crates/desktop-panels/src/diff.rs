@@ -13,6 +13,7 @@ use ice_ui::{
     menu::{item, menu},
 };
 use ice_workspace::diff::{FileChange, FileList, FilePatch, FileStatus, PatchKind, Scope};
+use ice_workspace::repository::CheckoutStats;
 use iced::{
     Center, Fill, Task,
     widget::{column, container, row, text},
@@ -30,6 +31,7 @@ use crate::{
 pub enum Message {
     SetScope(Scope),
     Refresh,
+    CheckoutChanged(CheckoutStats),
     Select(usize),
     RetryPatch,
     OpenFile,
@@ -165,6 +167,9 @@ impl Panel {
                 return Action::Task(self.reload(session, project_id));
             }
             Message::Refresh => return Action::Task(self.reload(session, project_id)),
+            Message::CheckoutChanged(stats) => {
+                return Action::Task(self.refresh_checkout(session, project_id, stats));
+            }
             Message::Select(index) if self.selected != Some(index) => {
                 self.patch_scroll.offset = Default::default();
                 return Action::Task(self.load_patch(session, project_id, index));
@@ -230,6 +235,15 @@ impl Panel {
         session: &dyn ice::client::ProjectService,
         project_id: &str,
     ) -> Task<Message> {
+        self.refresh_checkout(session, project_id, CheckoutStats::default())
+    }
+
+    fn refresh_checkout(
+        &mut self,
+        session: &dyn ice::client::ProjectService,
+        project_id: &str,
+        stats: CheckoutStats,
+    ) -> Task<Message> {
         if self.refreshing {
             self.refresh_again = true;
             return Task::none();
@@ -243,6 +257,10 @@ impl Panel {
         let scope = self.scope;
         let checkout = self.checkout.clone();
         let selected = self.selected_path.clone();
+        let cached_patch = match (&self.files, &self.patch) {
+            (Load::Ready(list), Load::Ready(patch)) if stats.follows(list) => Some(patch.clone()),
+            _ => None,
+        };
         let patch_request = self.patches.latest.load(Ordering::Relaxed);
         self.lists.read(
             move || {
@@ -250,11 +268,16 @@ impl Panel {
                     Some(root) => root,
                     None => session.project_root(&project_id)?,
                 });
-                let files = root.diff_files(&project_id, scope)?;
+                let files = stats.diff_files(&root.0, &project_id, scope)?;
                 let patch = selected.and_then(|path| {
                     let index = files.files().iter().position(|file| {
                         file.new_path().or(file.old_path()) == Some(path.as_slice())
                     })?;
+                    if let Some(patch) = cached_patch
+                        && stats.reuses_patch(&files, &path)
+                    {
+                        return Some(Ok(patch));
+                    }
                     Some(
                         root.diff_patch(&project_id, &files, index)
                             .map(Arc::new)
@@ -262,7 +285,7 @@ impl Panel {
                     )
                 });
                 Ok(Snapshot {
-                    files: Arc::new(files),
+                    files,
                     patch_request,
                     patch,
                 })

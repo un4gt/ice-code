@@ -11,6 +11,9 @@ use git2::{
 
 use super::git_repository;
 
+mod ignore;
+pub use self::ignore::IgnoreRules;
+
 pub const MAX_FILES: usize = 500;
 const MAX_RENAME_CANDIDATES: usize = 200;
 const MAX_RENAME_BYTES: u64 = 32 * 1024 * 1024;
@@ -40,7 +43,7 @@ pub enum FileStatus {
     Conflicted,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FileChange {
     status: FileStatus,
     old_path: Option<Vec<u8>>,
@@ -66,6 +69,7 @@ impl FileChange {
 #[derive(Debug)]
 pub struct FileList {
     checkout: Checkout,
+    pub(crate) incremental: bool,
     project_id: String,
     base: Base,
     files: Vec<FileChange>,
@@ -157,15 +161,16 @@ pub fn turn_files(contents: &str) -> io::Result<Vec<TurnFile>> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Checkout {
+pub(crate) struct Checkout {
     project_root: PathBuf,
     worktree: PathBuf,
     git_dir: PathBuf,
     head_ref: Option<Vec<u8>>,
     head: Option<Oid>,
+    index: Option<(u64, std::time::SystemTime)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Base {
     pub label: String,
     pub commit: Option<Oid>,
@@ -189,7 +194,7 @@ impl super::files::WorkspaceFiles {
 }
 
 impl Checkout {
-    fn read(repo: &Repository, project_root: &Path) -> io::Result<Self> {
+    pub(crate) fn read(repo: &Repository, project_root: &Path) -> io::Result<Self> {
         let worktree = repo.workdir().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -206,12 +211,18 @@ impl Checkout {
             Err(error) if error.code() == ErrorCode::UnbornBranch => None,
             Err(error) => return Err(io::Error::other(error)),
         };
+        let index = match repo.path().join("index").metadata() {
+            Ok(info) => Some((info.len(), info.modified()?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             project_root: project_root.canonicalize()?,
             worktree: worktree.canonicalize()?,
             git_dir: repo.path().canonicalize()?,
             head_ref,
             head,
+            index,
         })
     }
 
@@ -281,10 +292,79 @@ impl Base {
 }
 
 fn read_files(project_root: &Path, project_id: &str, scope: Scope) -> io::Result<FileList> {
+    read_files_for_edits(project_root, project_id, scope, None)
+}
+
+/// New files are independent only when the last diff had no rename sources.
+/// An empty pathspec requests a complete comparison.
+pub(crate) fn edit_paths<'a>(
+    tree: Option<&Tree<'_>>,
+    edits: Option<&'a [String]>,
+    allow_additions: bool,
+) -> Vec<&'a [u8]> {
+    let Some(edits) = edits else {
+        return Vec::new();
+    };
+    let mut paths = Vec::with_capacity(edits.len());
+    for path in edits {
+        match tree.map(|tree| tree.get_path(Path::new(path))) {
+            Some(Ok(item)) if matches!(item.filemode(), 0o100644 | 0o100755) => {}
+            Some(Err(error)) if error.code() == ErrorCode::NotFound && allow_additions => {}
+            None if allow_additions => {}
+            _ => return Vec::new(),
+        }
+        paths.push(path.as_bytes());
+    }
+    paths.sort_unstable();
+    paths
+}
+
+pub(crate) fn independent_edits(diff: &Diff<'_>, paths: &[&[u8]], allow_additions: bool) -> bool {
+    diff.deltas().all(|delta| {
+        (delta.status() == Delta::Modified
+            || (allow_additions && matches!(delta.status(), Delta::Added | Delta::Untracked)))
+            && delta
+                .new_file()
+                .path_bytes()
+                .is_some_and(|path| paths.binary_search(&path).is_ok())
+    })
+}
+
+pub(crate) fn read_files_for_edits(
+    project_root: &Path,
+    project_id: &str,
+    scope: Scope,
+    previous: Option<(&FileList, &[String])>,
+) -> io::Result<FileList> {
     let repo = git_repository::open(project_root)?;
     let checkout = Checkout::read(&repo, project_root)?;
     let base = Base::select(&repo, checkout.head, scope)?;
-    let mut diff = worktree_diff(&repo, &base, None)?;
+    let previous = previous.filter(|(list, _)| {
+        list.project_id == project_id
+            && list.checkout == checkout
+            && list.base == base
+            && !list.truncated
+            && !list.rename_detection_limited
+            && !list.worktree_verification_limited
+    });
+    let tree = base.tree(&repo)?;
+    let allow_additions = previous.is_some_and(|(list, _)| {
+        list.files.iter().all(|file| {
+            matches!(
+                file.status,
+                FileStatus::Added | FileStatus::Untracked | FileStatus::Modified
+            )
+        })
+    });
+    let paths = edit_paths(
+        tree.as_ref(),
+        previous.map(|(_, paths)| paths),
+        allow_additions,
+    );
+    let mut diff = checkout_diff(&repo, tree.as_ref(), &mut diff_options(), &paths)?;
+    if !paths.is_empty() && !independent_edits(&diff, &paths, allow_additions) {
+        return read_files(project_root, project_id, scope);
+    }
     let rename_detection_limited = detect_renames_within_budget(&repo, &mut diff)?;
     let (reverted, worktree_verification_limited) = reverted_paths(&repo, &base, &diff)?;
     let mut changes = diff.deltas().filter_map(|delta| {
@@ -298,13 +378,36 @@ fn read_files(project_root: &Path, project_id: &str, scope: Scope) -> io::Result
             new_path: new_path.map(<[u8]>::to_vec),
         })
     });
-    let files = changes.by_ref().take(MAX_FILES).collect();
+    let mut files: Vec<_> = changes.by_ref().take(MAX_FILES).collect();
     let truncated = changes.next().is_some();
+    if !paths.is_empty()
+        && let Some((list, _)) = previous
+    {
+        files.extend(
+            list.files
+                .iter()
+                .filter(|file| {
+                    file.new_path()
+                        .or(file.old_path())
+                        .is_none_or(|path| paths.binary_search(&path).is_err())
+                })
+                .cloned(),
+        );
+        if truncated || files.len() > MAX_FILES || worktree_verification_limited {
+            return read_files(project_root, project_id, scope);
+        }
+        files.sort_by(|a, b| {
+            a.new_path()
+                .or(a.old_path())
+                .cmp(&b.new_path().or(b.old_path()))
+        });
+    }
     if checkout != Checkout::read(&repo, project_root)? {
         return Err(checkout_changed());
     }
     Ok(FileList {
         checkout,
+        incremental: !paths.is_empty(),
         project_id: project_id.into(),
         base,
         files,
@@ -328,7 +431,7 @@ fn read_patch(
         .files
         .get(file)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "No such file in this diff"))?;
-    let mut diff = worktree_diff(&repo, &list.base, Some(file))?;
+    let mut diff = worktree_diff(&repo, &list.base, file)?;
     if file.status == FileStatus::Modified {
         let (reverted, _) = reverted_paths(&repo, &list.base, &diff)?;
         if file.new_path().is_some_and(|path| reverted.contains(path)) {
@@ -404,24 +507,59 @@ pub fn load_patch(repo: &Repository, diff: &Diff<'_>, index: usize) -> io::Resul
 fn worktree_diff<'repo>(
     repo: &'repo Repository,
     base: &Base,
-    file: Option<&FileChange>,
+    file: &FileChange,
 ) -> io::Result<Diff<'repo>> {
     let tree = base.tree(repo)?;
     let mut options = diff_options();
-    if let Some(file) = file {
-        options.show_untracked_content(true);
-        if let Some(path) = file.old_path() {
+    options.show_untracked_content(true);
+    let mut paths = Vec::new();
+    if let Some(path) = file.old_path() {
+        paths.push(path);
+    }
+    if let Some(path) = file
+        .new_path()
+        .filter(|path| Some(*path) != file.old_path())
+    {
+        paths.push(path);
+    }
+    checkout_diff(repo, tree.as_ref(), &mut options, &paths)
+}
+
+/// Include collapsed ignored entries as candidates, without descending into
+/// build directories. A re-included directory can expose another rules file.
+pub fn checkout_diff<'repo>(
+    repo: &'repo Repository,
+    tree: Option<&Tree<'repo>>,
+    options: &mut DiffOptions,
+    paths: &[&[u8]],
+) -> io::Result<Diff<'repo>> {
+    let mut rules = IgnoreRules::new(repo).map_err(io::Error::other)?;
+    if !paths.is_empty() {
+        for &path in paths {
+            if let Some(relative) = native_path(path) {
+                rules.restore(relative).map_err(io::Error::other)?;
+            }
             options.pathspec(path);
         }
-        if let Some(path) = file
-            .new_path()
-            .filter(|path| Some(*path) != file.old_path())
-        {
-            options.pathspec(path);
+        return repo
+            .diff_tree_to_workdir_with_index(tree, Some(options))
+            .map_err(io::Error::other);
+    }
+    options.include_ignored(true);
+    loop {
+        let diff = repo
+            .diff_tree_to_workdir_with_index(tree, Some(options))
+            .map_err(io::Error::other)?;
+        let before = rules.count();
+        for entry in diff.deltas().filter(|d| d.status() == Delta::Ignored) {
+            if let Some(path) = entry.new_file().path_bytes().and_then(native_path) {
+                rules.restore(path).map_err(io::Error::other)?;
+            }
+        }
+        if rules.count() == before {
+            return Ok(diff);
         }
     }
-    repo.diff_tree_to_workdir_with_index(tree.as_ref(), Some(&mut options))
-        .map_err(io::Error::other)
 }
 
 pub fn diff_options() -> DiffOptions {

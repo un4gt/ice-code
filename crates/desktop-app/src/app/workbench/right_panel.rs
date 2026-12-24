@@ -500,7 +500,11 @@ impl Panel {
         self.layout() != Layout::Closed && self.active() == Some(&Surface::Diff)
     }
 
-    pub(super) fn refresh_diff(&mut self, session: Option<&Session>) -> Task<Message> {
+    pub(super) fn refresh_diff(
+        &mut self,
+        session: Option<&Session>,
+        stats: ice_code_server::local::CheckoutStats,
+    ) -> Task<Message> {
         if !self.diff_visible() {
             return Task::none();
         }
@@ -508,9 +512,11 @@ impl Panel {
             return Task::none();
         };
         if let Some(view) = self.surfaces.get_mut(&scope)
-            && let diff::Action::Task(task) =
-                view.diff
-                    .update(diff::Message::Refresh, session, &scope.project)
+            && let diff::Action::Task(task) = view.diff.update(
+                diff::Message::CheckoutChanged(stats),
+                session,
+                &scope.project,
+            )
         {
             return task.map(move |m| Message::surface(scope.clone(), SurfaceMessage::Diff(m)));
         }

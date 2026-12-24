@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use ice::orchestration::{
     ModelSelection, Project, Thread, ThreadMutation, ThreadSection, Workspace,
 };
-use ice_code_server::local::Session;
+use ice_code_server::local::{CheckoutStats, Session};
 use ice_ui::breadcrumb::breadcrumb;
 use iced::{
     Center, Element, Fill, Padding, Size as Viewport, Subscription, Task,
@@ -229,7 +229,7 @@ pub(super) enum Message {
     Agents(agents::Message),
     Details(details::Message),
     CheckoutWatchReady,
-    CheckoutChanged(PathBuf),
+    CheckoutChanged(PathBuf, CheckoutStats),
     RightPanel(right_panel::Message),
     Terminal(terminal::Message),
     ThreadActions(thread_actions::Message),
@@ -1257,18 +1257,20 @@ impl Workbench {
                 }
             }
             Message::CheckoutWatchReady => Task::none(),
-            Message::CheckoutChanged(path) => {
+            Message::CheckoutChanged(path, stats) => {
                 if self.checkout_path(state) == Some(path.as_path()) {
                     let details_default = self.details_default(settings.preferences.show_details);
                     let details = if self.details.visible(details_default) {
-                        self.details.refresh().map(Message::Details)
+                        self.details
+                            .refresh_checkout(stats.clone())
+                            .map(Message::Details)
                     } else {
                         Task::none()
                     };
                     Task::batch([
                         details,
                         self.right_panel
-                            .refresh_diff(state.session.as_ref())
+                            .refresh_diff(state.session.as_ref(), stats)
                             .map(Message::RightPanel),
                     ])
                 } else {

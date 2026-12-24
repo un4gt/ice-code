@@ -115,7 +115,7 @@ async fn thread_switch_and_checkout_edits_keep_panels_and_selected_patch_in_sync
     drive(&mut panel, task, &backend, &settings).await;
     let _ = panel.update(PanelMessage::Expand, &backend, &settings);
 
-    let late = panel.refresh_diff(backend.session.as_ref());
+    let late = panel.refresh_diff(backend.session.as_ref(), Default::default());
     let task = select(&mut panel, "b");
     drive(&mut panel, task, &backend, &settings).await;
     drive(&mut panel, late, &backend, &settings).await;
@@ -155,7 +155,7 @@ async fn thread_switch_and_checkout_edits_keep_panels_and_selected_patch_in_sync
     tokio::time::timeout(Duration::from_secs(5), events.next())
         .await?
         .ok_or("watcher stopped")?;
-    let task = panel.refresh_diff(backend.session.as_ref());
+    let task = panel.refresh_diff(backend.session.as_ref(), Default::default());
     drive(&mut panel, task, &backend, &settings).await;
     assert!(
         selected_patch(&panel)
@@ -185,7 +185,7 @@ async fn thread_switch_and_checkout_edits_keep_panels_and_selected_patch_in_sync
     );
 
     fs::write(other.join("sample"), "original\n")?;
-    let task = panel.refresh_diff(backend.session.as_ref());
+    let task = panel.refresh_diff(backend.session.as_ref(), Default::default());
     drive(&mut panel, task, &backend, &settings).await;
     assert!(panel.surfaces[&a].diff.selected().is_none());
     let mut restored = RightPanel::default();

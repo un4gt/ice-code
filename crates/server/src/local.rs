@@ -33,7 +33,7 @@ pub use crate::provider::registry::{
 
 pub(crate) mod attachments;
 mod checkout_watch;
-pub use checkout_watch::checkout_changes;
+pub use checkout_watch::{checkout_changes, checkout_updates};
 mod client;
 pub mod diff;
 pub mod files;
@@ -48,7 +48,7 @@ pub use ice_workspace::visualization;
 pub use crate::terminal::Attachment as TerminalAttachment;
 pub use attachments::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};
 pub use ice::editors::{Editor, installed_editors};
-pub use repository::{Branch, Comparison, FileChange, Repository, RepositoryAction};
+pub use repository::{Branch, CheckoutStats, Comparison, FileChange, Repository, RepositoryAction};
 pub use side_chat::{SideChatDraft, SideChatTarget};
 
 pub use ice::client::{MessageTarget, OutgoingMessage};

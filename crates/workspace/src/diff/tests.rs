@@ -48,6 +48,117 @@ fn patch_at(root: &Path, list: &FileList, path: &[u8]) -> io::Result<FilePatch> 
 }
 
 #[test]
+fn incremental_edits_match_fresh_snapshots_and_drop_stale_paths()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::repository::{CheckoutStats, working_tree_comparison};
+
+    let (root, repo) = fixture()?;
+    let root = root.path();
+    let changed = "[edit] 中文.txt";
+    fs::write(root.join(changed), "base\n")?;
+    fs::write(root.join("other"), "original\n")?;
+    let head = commit(&repo, &[changed, "other"], None)?;
+    fs::write(root.join("other"), "already modified\n")?;
+    let index_before = fs::read(repo.path().join("index"))?;
+    let check =
+        |stats: &CheckoutStats, incremental: bool| -> Result<(), Box<dyn std::error::Error>> {
+            let actual = stats.working_tree_comparison(&repo)?;
+            let expected = working_tree_comparison(&repo)?;
+            assert_eq!(
+                (actual.added, actual.removed),
+                (expected.added, expected.removed)
+            );
+            let rows = |comparison: crate::repository::Comparison| {
+                comparison
+                    .files
+                    .into_iter()
+                    .map(|f| (f.path, f.lines))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            assert_eq!(rows(actual), rows(expected));
+            let list = stats.diff_files(root, "project", Scope::Uncommitted)?;
+            assert_eq!(list.incremental, incremental);
+            let full = read_files(root, "project", Scope::Uncommitted)?;
+            let paths = |files: &FileList| {
+                files
+                    .files()
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.new_path().or(entry.old_path()).map(<[u8]>::to_vec),
+                            entry.status(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(paths(&list), paths(&full));
+            assert_eq!(stats.reuses_patch(&list, b"other"), incremental);
+            Ok(())
+        };
+    let initial = CheckoutStats::default();
+    check(&initial, false)?;
+    fs::write(root.join(changed), "one\ntwo\n")?;
+    let first = initial.edited(vec![changed.into()]);
+    check(&first, true)?;
+    fs::write(root.join(changed), "base\n")?;
+    fs::write(root.join("new.txt"), "draft\n")?;
+    let second = first.edited(vec![changed.into(), "new.txt".into()]);
+    check(&second, true)?;
+    assert_eq!(fs::read(repo.path().join("index"))?, index_before);
+
+    // Simulate a late file notification racing a branch or index change.
+    repo.branch("same-tip", &repo.find_commit(head)?, false)?;
+    repo.set_head("refs/heads/same-tip")?;
+    let branch = second.edited(vec![changed.into()]);
+    check(&branch, false)?;
+    let mut index = repo.index()?;
+    index.add_path(Path::new("new.txt"))?;
+    index.write()?;
+    let staged = branch.edited(vec![changed.into()]);
+    check(&staged, false)?;
+    // A skipped update cannot borrow the snapshot from two batches ago.
+    fs::write(root.join("other"), "new\nother\n")?;
+    let skipped = staged.edited(vec!["other".into()]);
+    check(&skipped.edited(vec![changed.into()]), false)?;
+    Ok(())
+}
+
+#[test]
+fn nested_negations_are_visible_in_counts_lists_and_patches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (root, repo) = fixture()?;
+    let root = root.path();
+    fs::create_dir_all(root.join("bar/vendor"))?;
+    fs::create_dir_all(root.join("bar/private"))?;
+    fs::write(
+        root.join(".gitignore"),
+        "foo.txt\n*.tmp\nvendor/\nprivate/\n",
+    )?;
+    fs::write(
+        root.join("bar/.gitignore"),
+        "!foo.txt\n!nested.tmp\n!vendor/\n!private/secret.tmp\n",
+    )?;
+    commit(&repo, &[".gitignore", "bar/.gitignore"], None)?;
+    let visible = ["bar/foo.txt", "bar/nested.tmp", "bar/vendor/ok.rs"];
+    for path in visible
+        .into_iter()
+        .chain(["bar/private/secret.tmp", "bar/hidden.tmp", "foo.txt"])
+    {
+        fs::write(root.join(path), "visible text\n")?;
+    }
+    let comparison = crate::repository::working_tree_comparison(&repo)?;
+    assert_eq!(comparison.files.len(), visible.len(), "{comparison:?}");
+    assert_eq!(comparison.added, 3);
+    let list = read_files(root, "project", Scope::Uncommitted)?;
+    assert_eq!(list.files().len(), visible.len());
+    for path in visible {
+        let patch = patch_at(root, &list, path.as_bytes())?;
+        assert!(patch.contents.contains("+visible text"), "{path}");
+    }
+    Ok(())
+}
+
+#[test]
 fn merge_base_and_head_use_the_current_worktree_with_literal_renames()
 -> Result<(), Box<dyn std::error::Error>> {
     let (root, repo) = fixture()?;

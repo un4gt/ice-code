@@ -3844,6 +3844,7 @@ dependencies = [
  "blake3",
  "git2",
  "ice",
+ "ignore",
  "pulldown-cmark 0.12.2",
  "rustix 1.1.6",
  "serde",

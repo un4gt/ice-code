@@ -80,34 +80,45 @@ pub(super) fn preview(root: &Path, input: &Value) -> io::Result<Value> {
     options
         .show_untracked_content(true)
         .ignore_whitespace(input["ignoreWhitespace"] == true);
+    let mut paths = Vec::new();
     if let Some(file) = file {
         let path = file["path"]
             .as_str()
             .filter(|path| !path.is_empty() && !path.contains('\0'))
             .ok_or_else(|| missing("File path"))?;
-        options.pathspec(path);
+        paths.push(path.as_bytes());
         if let Some(previous) = file["previousPath"]
             .as_str()
             .filter(|path| !path.contains('\0'))
         {
-            options.pathspec(previous);
+            paths.push(previous.as_bytes());
         }
     }
     let mut changes = if let Some(commit) = &commit {
+        for path in paths {
+            options.pathspec(path);
+        }
         let target = commit.tree().map_err(io::Error::other)?;
         repo.diff_tree_to_tree(tree.as_ref(), Some(&target), Some(&mut options))
+            .map_err(io::Error::other)?
     } else {
-        repo.diff_tree_to_workdir_with_index(tree.as_ref(), Some(&mut options))
-    }
-    .map_err(io::Error::other)?;
+        diff::checkout_diff(&repo, tree.as_ref(), &mut options, &paths)?
+    };
     diff::detect_renames_within_budget(&repo, &mut changes)?;
 
     let metadata_only = input["metadataOnly"] == true && file.is_none();
     let mut files = Vec::new();
     let mut patch_text = String::new();
     let mut digest = Context::new(&SHA256);
-    let mut truncated = changes.deltas().len() > diff::MAX_FILES;
-    for (index, delta) in changes.deltas().take(diff::MAX_FILES).enumerate() {
+    let mut truncated = false;
+    for (index, delta) in changes.deltas().enumerate() {
+        if matches!(delta.status(), Delta::Ignored | Delta::Unmodified) {
+            continue;
+        }
+        if files.len() >= diff::MAX_FILES {
+            truncated = true;
+            break;
+        }
         let Some(path) = delta
             .new_file()
             .path_bytes()

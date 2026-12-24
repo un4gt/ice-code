@@ -158,6 +158,13 @@ impl Details {
         self.repository.refresh().map(Message::Repository)
     }
 
+    pub fn refresh_checkout(
+        &mut self,
+        stats: ice_workspace::repository::CheckoutStats,
+    ) -> Task<Message> {
+        self.repository.read(Some(stats)).map(Message::Repository)
+    }
+
     pub fn branch(&self) -> Option<&str> {
         self.repository.branch()
     }

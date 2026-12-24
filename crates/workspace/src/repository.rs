@@ -1,9 +1,9 @@
 use std::{
-    cell::RefCell,
     fs::{self, File},
     io::{self, Read},
     path::Path,
     process::{Command, Output, Stdio},
+    sync::{Arc, OnceLock},
 };
 
 use git2::{Delta, Diff, DiffOptions, ErrorCode, FileMode, Oid, Patch, ReferenceType};
@@ -120,6 +120,10 @@ pub fn open(path: &Path) -> io::Result<Option<git2::Repository>> {
 
 impl Repository {
     fn read(path: &Path) -> io::Result<Option<Self>> {
+        Self::read_with_stats(path, None)
+    }
+
+    fn read_with_stats(path: &Path, stats: Option<&CheckoutStats>) -> io::Result<Option<Self>> {
         let Some(repo) = open(path)? else {
             return Ok(None);
         };
@@ -128,13 +132,13 @@ impl Repository {
         let branches = read_branches(&repo, branch.as_deref())?;
         let base = Base::select(&repo, head, Scope::Changes)?;
         let staged = has_staged_changes(&repo, head)?;
-        let comparison = compare(&repo, &base)?;
+        let comparison = compare(&repo, &base, stats)?;
         let dirty = if staged {
             true
         } else if base.commit == head {
             !comparison.files.is_empty() || repo.index().map_err(io::Error::other)?.has_conflicts()
         } else {
-            has_workdir_changes(&repo)?
+            has_workdir_changes(&repo, head, stats)?
         };
         let has_remote = repo
             .remotes()
@@ -222,24 +226,38 @@ fn has_staged_changes(repo: &git2::Repository, head: Option<Oid>) -> io::Result<
         .any(|delta| !matches!(delta.status(), Delta::Unmodified | Delta::Ignored)))
 }
 
-fn has_workdir_changes(repo: &git2::Repository) -> io::Result<bool> {
+fn has_workdir_changes(
+    repo: &git2::Repository,
+    head: Option<Oid>,
+    stats: Option<&CheckoutStats>,
+) -> io::Result<bool> {
     let index = repo.index().map_err(io::Error::other)?;
     if index.has_conflicts() {
         return Ok(true);
     }
 
-    let mut workdir_opts = DiffOptions::new();
-    workdir_opts
-        .include_untracked(true)
-        .enable_fast_untracked_dirs(true)
-        .include_typechange(true)
-        .context_lines(0)
-        .interhunk_lines(0)
-        .update_index(false);
-    let workdir_diff = repo
-        .diff_index_to_workdir(Some(&index), Some(&mut workdir_opts))
-        .map_err(io::Error::other)?;
-    has_real_workdir_changes(&workdir_diff)
+    // With no staged changes HEAD matches the index. A positive scoped result
+    // is conclusive. A reverted edit may leave other paths dirty.
+    let tree = Base::select(repo, head, Scope::Uncommitted)?.tree(repo)?;
+    let mut options = diff::diff_options();
+    options.context_lines(0).interhunk_lines(0);
+    if let Some(stats) = stats
+        && !stats.paths.is_empty()
+    {
+        let paths: Vec<_> = stats.paths.iter().map(String::as_bytes).collect();
+        let changes = diff::checkout_diff(repo, tree.as_ref(), &mut options, &paths)?;
+        if has_real_workdir_changes(&changes)? {
+            return Ok(true);
+        }
+    }
+    let mut options = diff::diff_options();
+    options.context_lines(0).interhunk_lines(0);
+    has_real_workdir_changes(&diff::checkout_diff(
+        repo,
+        tree.as_ref(),
+        &mut options,
+        &[],
+    )?)
 }
 
 fn has_real_workdir_changes(diff: &Diff<'_>) -> io::Result<bool> {
@@ -288,192 +306,263 @@ fn has_real_workdir_changes(diff: &Diff<'_>) -> io::Result<bool> {
     Ok(false)
 }
 
-struct PendingEntry {
-    path: String,
-    status: Delta,
-    old_mode: FileMode,
-    new_mode: FileMode,
-    untracked: bool,
-    binary: bool,
-    unmodified_binary: bool,
-    hunks: u64,
-    added: u64,
-    removed: u64,
+/// Store one completed result per consumer. A new event takes only the previous
+/// generation, so late results cannot overwrite a newer checkout or form a chain.
+#[derive(Clone, Debug, Default)]
+pub struct CheckoutStats {
+    previous: Option<Arc<Snapshot>>,
+    paths: Arc<[String]>,
+    current: Arc<Snapshot>,
+}
+
+#[derive(Default, Debug)]
+struct Snapshot {
+    comparison: OnceLock<CachedComparison>,
+    files: OnceLock<Arc<diff::FileList>>,
+}
+
+#[derive(Debug)]
+struct CachedComparison {
+    checkout: diff::Checkout,
+    base: Option<Oid>,
+    allow_additions: bool,
+    untracked_bytes: Vec<(Vec<u8>, u64)>,
+    result: Comparison,
+}
+
+impl CheckoutStats {
+    pub fn follows(&self, list: &Arc<diff::FileList>) -> bool {
+        self.previous
+            .as_ref()
+            .and_then(|snapshot| snapshot.files.get())
+            .is_some_and(|previous| Arc::ptr_eq(previous, list))
+    }
+
+    pub fn reuses_patch(&self, files: &diff::FileList, path: &[u8]) -> bool {
+        files.incremental && !self.paths.iter().any(|name| name.as_bytes() == path)
+    }
+
+    pub fn edited(&self, paths: Vec<String>) -> Self {
+        Self {
+            previous: Some(self.current.clone()),
+            paths: paths.into(),
+            current: Arc::default(),
+        }
+    }
+
+    pub fn repository(&self, path: &Path) -> io::Result<Option<Repository>> {
+        Repository::read_with_stats(path, Some(self))
+    }
+
+    pub fn working_tree_comparison(&self, repo: &git2::Repository) -> io::Result<Comparison> {
+        let base = Base::select(repo, head_commit(repo)?, Scope::Uncommitted)?;
+        compare(repo, &base, Some(self))
+    }
+
+    pub fn diff_files(
+        &self,
+        root: &Path,
+        project_id: &str,
+        scope: Scope,
+    ) -> io::Result<Arc<diff::FileList>> {
+        let previous = self
+            .previous
+            .as_ref()
+            .and_then(|snapshot| snapshot.files.get());
+        let files = Arc::new(diff::read_files_for_edits(
+            root,
+            project_id,
+            scope,
+            previous.map(|list| (list.as_ref(), self.paths.as_ref())),
+        )?);
+        let _ = self.current.files.set(files.clone());
+        Ok(files)
+    }
+}
+
+impl Comparison {
+    fn recount(&mut self) {
+        self.added = 0;
+        self.removed = 0;
+        for (added, removed) in self.files.iter().filter_map(|file| file.lines) {
+            self.added = self.added.saturating_add(added);
+            self.removed = self.removed.saturating_add(removed);
+        }
+    }
 }
 
 /// Working tree totals exclude commits already on the current branch.
 pub fn working_tree_comparison(repo: &git2::Repository) -> io::Result<Comparison> {
     let base = Base::select(repo, head_commit(repo)?, Scope::Uncommitted)?;
-    compare(repo, &base)
+    compare(repo, &base, None)
 }
 
-fn compare(repo: &git2::Repository, base: &Base) -> io::Result<Comparison> {
+fn compare(
+    repo: &git2::Repository,
+    base: &Base,
+    stats: Option<&CheckoutStats>,
+) -> io::Result<Comparison> {
     let workdir = repo.workdir().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "Repository has no working tree",
         )
     })?;
+    let checkout = stats
+        .map(|_| diff::Checkout::read(repo, workdir))
+        .transpose()?;
+    let previous = stats.and_then(|stats| {
+        let cached = stats.previous.as_ref()?.comparison.get()?;
+        if Some(&cached.checkout) != checkout.as_ref() || cached.base != base.commit {
+            return None;
+        }
+        Some((cached, stats.paths.as_ref()))
+    });
     let tree = base.tree(repo)?;
-    let mut options = DiffOptions::new();
-    options
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_typechange(true)
-        .disable_pathspec_match(true)
-        .max_size(diff::MAX_INPUT_BYTES as i64)
-        .context_lines(0)
-        .interhunk_lines(0)
-        .update_index(false);
-    let mut tree_diff = repo
-        .diff_tree_to_workdir_with_index(tree.as_ref(), Some(&mut options))
-        .map_err(io::Error::other)?;
+    let allow_additions = previous.is_some_and(|(cached, _)| cached.allow_additions);
+    let paths = diff::edit_paths(
+        tree.as_ref(),
+        previous.map(|(_, paths)| paths),
+        allow_additions,
+    );
+    let mut options = diff::diff_options();
+    options.context_lines(0).interhunk_lines(0);
+    let mut tree_diff = diff::checkout_diff(repo, tree.as_ref(), &mut options, &paths)?;
+    if !paths.is_empty() && !diff::independent_edits(&tree_diff, &paths, allow_additions) {
+        return compare(repo, base, None);
+    }
     let _ = diff::detect_renames_within_budget(repo, &mut tree_diff)?;
 
-    let state = RefCell::new((
-        Comparison {
-            base: base.commit.map(|_| base.label.clone()),
-            ..Comparison::default()
-        },
-        MAX_UNTRACKED_TOTAL_BYTES,
-        Option::<PendingEntry>::None,
-    ));
-
-    let flush = |entry: PendingEntry, comparison: &mut Comparison| {
-        if entry.untracked || entry.unmodified_binary {
-            return;
+    let mut comparison = Comparison {
+        base: base.commit.map(|_| base.label.clone()),
+        ..Comparison::default()
+    };
+    // The limit applies to one snapshot, not the lifetime of the subscription.
+    // Carry forward only the cost of untracked files we are keeping.
+    let mut untracked_bytes_left = MAX_UNTRACKED_TOTAL_BYTES;
+    let mut untracked_bytes = Vec::new();
+    if !paths.is_empty()
+        && let Some((previous, _)) = previous
+    {
+        for (path, bytes) in &previous.untracked_bytes {
+            if paths.binary_search(&path.as_slice()).is_err() {
+                untracked_bytes_left = untracked_bytes_left.saturating_sub(*bytes);
+                untracked_bytes.push((path.clone(), *bytes));
+            }
         }
-        let is_blob = matches!(
-            entry.old_mode,
+    }
+    let mut allow_additions = paths.is_empty() || allow_additions;
+    for (index, delta) in tree_diff.deltas().enumerate() {
+        let status = delta.status();
+        if matches!(status, Delta::Unmodified | Delta::Ignored) {
+            continue;
+        }
+        allow_additions &= matches!(status, Delta::Modified | Delta::Added | Delta::Untracked);
+        let path = match status {
+            Delta::Deleted => delta.old_file().path_bytes(),
+            _ => delta
+                .new_file()
+                .path_bytes()
+                .or_else(|| delta.old_file().path_bytes()),
+        };
+        let Some(path) = path else { continue };
+        let lines = if status == Delta::Untracked {
+            // Recompute in Git order if a partial update could exhaust the
+            // shared untracked content budget or displace another file.
+            if !paths.is_empty() && untracked_bytes_left < diff::MAX_INPUT_BYTES {
+                return compare(repo, base, None);
+            }
+            if path.ends_with(b"/") {
+                continue;
+            }
+            let before = untracked_bytes_left;
+            let Some(lines) = count_untracked_lines(workdir, path, &mut untracked_bytes_left)
+            else {
+                continue;
+            };
+            if stats.is_some() && untracked_bytes_left < before {
+                untracked_bytes.push((path.to_owned(), before - untracked_bytes_left));
+            }
+            lines
+        } else {
+            let Some(lines) = tracked_lines(&tree_diff, index)? else {
+                continue;
+            };
+            lines
+        };
+        comparison.files.push(FileChange {
+            path: String::from_utf8_lossy(path).into_owned(),
+            lines,
+        });
+    }
+    if !paths.is_empty()
+        && let Some((previous, _)) = previous
+    {
+        comparison.files.extend(
+            previous
+                .result
+                .files
+                .iter()
+                .filter(|file| paths.binary_search(&file.path.as_bytes()).is_err())
+                .cloned(),
+        );
+        comparison.files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    comparison.recount();
+    if let (Some(stats), Some(checkout)) = (stats, checkout) {
+        if checkout != diff::Checkout::read(repo, workdir)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Git checkout changed during comparison",
+            ));
+        }
+        if comparison.files.len() > diff::MAX_FILES {
+            return Ok(comparison);
+        }
+        let _ = stats.current.comparison.set(CachedComparison {
+            checkout,
+            base: base.commit,
+            allow_additions: allow_additions && untracked_bytes_left >= diff::MAX_INPUT_BYTES,
+            untracked_bytes,
+            result: comparison.clone(),
+        });
+    }
+    Ok(comparison)
+}
+
+/// Like `count_untracked_lines`, return no entry for a reverted edit, an entry
+/// without line counts for binary data, or added/removed counts for text.
+fn tracked_lines(diff: &Diff<'_>, index: usize) -> io::Result<Option<Option<(u64, u64)>>> {
+    let patch = Patch::from_diff(diff, index).map_err(io::Error::other)?;
+    let delta = diff
+        .get_delta(index)
+        .ok_or_else(|| io::Error::other("Missing Git delta"))?;
+    let old = delta.old_file();
+    let new = delta.new_file();
+    let modified = delta.status() == Delta::Modified && old.mode() == new.mode();
+    if old.is_binary() || new.is_binary() {
+        if modified && !new.id().is_zero() && old.id() == new.id() {
+            return Ok(None);
+        }
+        return Ok(Some(None));
+    }
+    if modified
+        && matches!(
+            old.mode(),
             FileMode::Blob
                 | FileMode::BlobGroupWritable
                 | FileMode::BlobExecutable
                 | FileMode::Link
-        );
-        if entry.status == Delta::Modified
-            && is_blob
-            && entry.old_mode == entry.new_mode
-            && !entry.binary
-            && entry.hunks == 0
-        {
-            return;
-        }
-        let lines = (!entry.binary).then_some((entry.added, entry.removed));
-        if let Some((added, removed)) = lines {
-            comparison.added = comparison.added.saturating_add(added);
-            comparison.removed = comparison.removed.saturating_add(removed);
-        }
-        comparison.files.push(FileChange {
-            path: entry.path,
-            lines,
-        });
-    };
-
-    tree_diff
-        .foreach(
-            &mut |delta, _| {
-                let mut guard = state.borrow_mut();
-                let (comparison, untracked_bytes_left, current) = &mut *guard;
-                if let Some(previous) = current.take() {
-                    flush(previous, comparison);
-                }
-                let status = delta.status();
-                if matches!(status, Delta::Unmodified | Delta::Ignored) {
-                    return true;
-                }
-                let path_bytes = match status {
-                    Delta::Deleted => delta.old_file().path_bytes(),
-                    _ => delta
-                        .new_file()
-                        .path_bytes()
-                        .or_else(|| delta.old_file().path_bytes()),
-                };
-                let Some(path_bytes) = path_bytes else {
-                    return true;
-                };
-                if status == Delta::Untracked {
-                    if !path_bytes.ends_with(b"/")
-                        && let Some(lines) =
-                            count_untracked_lines(workdir, path_bytes, untracked_bytes_left)
-                    {
-                        if let Some((added, removed)) = lines {
-                            comparison.added = comparison.added.saturating_add(added);
-                            comparison.removed = comparison.removed.saturating_add(removed);
-                        }
-                        comparison.files.push(FileChange {
-                            path: String::from_utf8_lossy(path_bytes).into_owned(),
-                            lines,
-                        });
-                    }
-                    *current = Some(PendingEntry {
-                        path: String::new(),
-                        status,
-                        old_mode: delta.old_file().mode(),
-                        new_mode: delta.new_file().mode(),
-                        untracked: true,
-                        binary: false,
-                        unmodified_binary: false,
-                        hunks: 0,
-                        added: 0,
-                        removed: 0,
-                    });
-                    return true;
-                }
-                *current = Some(PendingEntry {
-                    path: String::from_utf8_lossy(path_bytes).into_owned(),
-                    status,
-                    old_mode: delta.old_file().mode(),
-                    new_mode: delta.new_file().mode(),
-                    untracked: false,
-                    binary: delta.old_file().is_binary() || delta.new_file().is_binary(),
-                    unmodified_binary: false,
-                    hunks: 0,
-                    added: 0,
-                    removed: 0,
-                });
-                true
-            },
-            Some(&mut |delta, _| {
-                let mut guard = state.borrow_mut();
-                if let Some(entry) = &mut guard.2 {
-                    entry.binary = true;
-                    if entry.status == Delta::Modified
-                        && entry.old_mode == entry.new_mode
-                        && !delta.new_file().id().is_zero()
-                        && delta.old_file().id() == delta.new_file().id()
-                    {
-                        entry.unmodified_binary = true;
-                    }
-                }
-                true
-            }),
-            Some(&mut |_, _| {
-                let mut guard = state.borrow_mut();
-                if let Some(entry) = &mut guard.2 {
-                    entry.hunks += 1;
-                }
-                true
-            }),
-            Some(&mut |_, _, line| {
-                let mut guard = state.borrow_mut();
-                if let Some(entry) = &mut guard.2 {
-                    match line.origin() {
-                        '+' => entry.added += 1,
-                        '-' => entry.removed += 1,
-                        _ => {}
-                    }
-                }
-                true
-            }),
         )
-        .map_err(io::Error::other)?;
-
-    let (mut comparison, _, current) = state.into_inner();
-    if let Some(last) = current {
-        flush(last, &mut comparison);
+        && patch.as_ref().is_none_or(|patch| patch.num_hunks() == 0)
+    {
+        return Ok(None);
     }
-
-    Ok(comparison)
+    let Some(patch) = patch else {
+        return Ok(Some(Some((0, 0))));
+    };
+    let (_, added, removed) = patch.line_stats().map_err(io::Error::other)?;
+    Ok(Some(Some((added as u64, removed as u64))))
 }
 
 /// Returns `None` when the untracked entry is a directory or missing (skip from file list),
