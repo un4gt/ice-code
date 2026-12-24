@@ -86,6 +86,16 @@ impl FileList {
     pub fn files(&self) -> &[FileChange] {
         &self.files
     }
+
+    /// Resolve a current worktree entry only if it belongs to the opened project.
+    pub fn working_file(&self, index: usize) -> Option<PathBuf> {
+        let file = self.files.get(index)?;
+        if matches!(file.status(), FileStatus::Deleted | FileStatus::Unreadable) {
+            return None;
+        }
+        let relative = self.checkout.project_file(file.new_path()?)?;
+        Some(self.checkout.project_root.join(relative))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

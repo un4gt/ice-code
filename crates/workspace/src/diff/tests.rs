@@ -125,6 +125,8 @@ fn merge_base_and_head_use_the_current_worktree_with_literal_renames()
     let deleted = patch_at(root, &changes, b"gone")?;
     assert!(deleted.contents.contains("-delete me"));
     assert_eq!(deleted.project_path, None);
+    let gone = position(&changes, b"gone").ok_or("missing deleted file")?;
+    assert_eq!(changes.working_file(gone), None);
     fs::write(root.join("tracked"), "original\nkeep\n")?;
     let index = position(&uncommitted, b"tracked").ok_or("missing changed path")?;
     assert_eq!(
@@ -216,6 +218,13 @@ fn linked_checkout_and_nested_project_paths_stay_distinct() -> Result<(), Box<dy
     fs::write(linked.join("shared"), "linked checkout\n")?;
 
     let list = read_files(&nested, "project", Scope::Changes)?;
+    let inside = position(&list, b"nested/[open]").ok_or("missing nested file")?;
+    let outside = position(&list, b"shared").ok_or("missing sibling file")?;
+    assert_eq!(
+        list.working_file(inside),
+        Some(nested.canonicalize()?.join("[open]"))
+    );
+    assert_eq!(list.working_file(outside), None);
     assert_eq!(
         patch_at(&nested, &list, b"nested/[open]")?.project_path,
         Some(PathBuf::from("[open]"))

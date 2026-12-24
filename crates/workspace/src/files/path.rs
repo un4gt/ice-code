@@ -3,7 +3,7 @@ use std::{fs::File, io, path::Path};
 use super::{Entry, Kind, allowed_name};
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::{check_file, list, read};
+pub(super) use linux::{check_file, list, read, with_parent};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -88,12 +88,22 @@ mod linux {
     pub(in crate::files) fn check_file(root: &Path, relative: &Path) -> io::Result<()> {
         regular_file(root, relative).map(drop)
     }
+
+    pub(in crate::files) fn with_parent<T>(
+        root: &Path,
+        parent: &Path,
+        action: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let dir = open(root, parent, OFlags::PATH | OFlags::DIRECTORY)?;
+        // Resolve both the temporary file and its final name against the pinned directory.
+        action(Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())))
+    }
 }
 
 #[cfg(target_os = "windows")]
 pub(super) use native::read_selected;
 #[cfg(not(target_os = "linux"))]
-pub(super) use native::{check_file, list, read};
+pub(super) use native::{check_file, list, read, with_parent};
 
 #[cfg(not(target_os = "linux"))]
 mod native {
@@ -144,16 +154,21 @@ mod native {
 
     #[cfg(windows)]
     fn open_verified(path: &Path, expected: Kind) -> io::Result<File> {
+        open_guard(path, expected, expected == Kind::File)
+    }
+
+    #[cfg(windows)]
+    fn open_guard(path: &Path, expected: Kind, share_write: bool) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
 
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_SHARE_READ: u32 = 1;
         const FILE_SHARE_WRITE: u32 = 2;
-        let share = if expected == Kind::Directory {
-            FILE_SHARE_READ
-        } else {
+        let share = if share_write {
             FILE_SHARE_READ | FILE_SHARE_WRITE
+        } else {
+            FILE_SHARE_READ
         };
         let file = File::options()
             .read(true)
@@ -254,6 +269,24 @@ mod native {
 
     pub(in crate::files) fn check_file(root: &Path, relative: &Path) -> io::Result<()> {
         read(root, relative).map(drop)
+    }
+
+    pub(in crate::files) fn with_parent<T>(
+        root: &Path,
+        parent: &Path,
+        action: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let directory = Directory::open(root, parent)?;
+        #[cfg(windows)]
+        let (_ancestors, _parent) = {
+            // MoveFileEx needs write sharing on the immediate parent. Pin it
+            // against deletion before releasing its stricter read-only guard.
+            let parent = open_guard(&directory.path, Kind::Directory, true)?;
+            let mut ancestors = directory._handles;
+            ancestors.pop();
+            (ancestors, parent)
+        };
+        action(&directory.path)
     }
 }
 

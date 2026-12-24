@@ -8,27 +8,77 @@ use std::{
 use ice::editors::Editor;
 
 mod path;
+mod save;
 
 pub const PREVIEW_LIMIT: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub fn image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "bmp" | "gif" | "ico" | "jpg" | "jpeg" | "png" | "svg" | "webp"
+            )
+        })
+}
+
+/// A single image directly inside a provider's trusted conversation directory.
+#[derive(Clone)]
+pub struct ThreadImage {
+    directory: PathBuf,
+    name: PathBuf,
+}
+
+impl ThreadImage {
+    pub fn resolve(directories: &[PathBuf], path: &Path) -> Option<Self> {
+        if !path.is_absolute() || !image_path(path) {
+            return None;
+        }
+        let parent = path.parent()?;
+        let directory = directories.iter().find(|dir| dir.as_path() == parent)?;
+        let name = path.file_name()?.to_str()?;
+        if name.starts_with('.') || !crate::attachments::valid_name(name) {
+            return None;
+        }
+        validate(Path::new(name), Kind::File).ok()?;
+        Some(Self {
+            directory: directory.clone(),
+            name: name.into(),
+        })
+    }
+
+    pub fn open(&self) -> io::Result<File> {
+        // Verify the directory and leaf on every open, including after a URL was issued.
+        path::read(&self.directory, &self.name)
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
 pub enum Kind {
     Directory,
     File,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub path: PathBuf,
     pub kind: Kind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Preview {
     /// `None` denotes data that cannot be shown as UTF-8 text.
     pub text: Option<String>,
     pub byte_len: u64,
     pub truncated: bool,
+    /// The exact bytes the editor may replace. Absent for read-only previews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// Validated relative file operations within a single local checkout.
@@ -123,8 +173,14 @@ impl DesktopFiles {
 
     pub fn preview(&self, relative: &Path) -> io::Result<Preview> {
         validate(relative, Kind::File)?;
+        if let Ok(file) = path::read(&self.0, relative) {
+            return read_preview(file, PREVIEW_LIMIT);
+        }
+        // Desktop can display selected links, but must not replace their targets.
         let resolved = self.0.join(relative).canonicalize()?;
-        read_preview(path::read_selected(&resolved)?, PREVIEW_LIMIT)
+        let mut preview = read_preview(path::read_selected(&resolved)?, PREVIEW_LIMIT)?;
+        preview.revision = None;
+        Ok(preview)
     }
 
     pub fn entry_path(&self, relative: &Path) -> io::Result<PathBuf> {
@@ -153,8 +209,9 @@ fn sort_entries(entries: &mut [Entry]) {
 fn read_preview(mut file: File, limit: usize) -> io::Result<Preview> {
     let mut bytes = Vec::new();
     (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    let byte_len = file.metadata()?.len().max(bytes.len() as u64);
-    let truncated = bytes.len() > limit;
+    let metadata = file.metadata()?;
+    let byte_len = metadata.len().max(bytes.len() as u64);
+    let truncated = bytes.len() > limit || byte_len > bytes.len() as u64;
     bytes.truncate(limit);
     let text = if bytes.contains(&0) {
         None
@@ -170,10 +227,15 @@ fn read_preview(mut file: File, limit: usize) -> io::Result<Preview> {
             Err(_) => None,
         }
     };
+    let revision = text
+        .as_deref()
+        .filter(|_| !truncated && !metadata.permissions().readonly())
+        .map(save::revision);
     Ok(Preview {
         text,
         byte_len,
         truncated,
+        revision,
     })
 }
 

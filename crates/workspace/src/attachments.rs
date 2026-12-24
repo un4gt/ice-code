@@ -24,6 +24,11 @@ pub struct Storage<'a> {
     pub environment_id: Uuid,
 }
 
+pub struct ThreadStorage<'a> {
+    pub attachments: Storage<'a>,
+    pub image_directories: Vec<PathBuf>,
+}
+
 impl Storage<'_> {
     pub fn attachment_file(&self, attachment: &Attachment) -> Option<PathBuf> {
         original(&self.userdata.join("attachments"), attachment)
