@@ -1,4 +1,6 @@
 mod chat;
+mod files;
+pub mod usage;
 
 use std::{collections::BTreeMap, fmt, io, time::Duration};
 
@@ -22,10 +24,12 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Clone)]
 pub struct Remote {
-    origin: Url,
-    cookie: String,
+    origin: std::sync::Arc<Url>,
+    cookie: std::sync::Arc<str>,
     display_label: Option<String>,
+    offline: std::sync::Arc<std::sync::atomic::AtomicBool>,
     project_edits: std::sync::Arc<tokio::sync::Mutex<()>>,
+    browser_previews: ice_desktop_platform::file_actions::BrowserPreviews,
 }
 
 impl fmt::Debug for Remote {
@@ -50,6 +54,39 @@ pub struct Snapshot {
 }
 
 impl Remote {
+    pub fn host(&self) -> String {
+        self.origin.authority().to_owned()
+    }
+
+    /// All handles issued to this workbench share its connection lifetime.
+    /// Keep the subscription handle independent so it can reconnect.
+    pub fn workspace_handle(&self) -> Self {
+        Self {
+            offline: Default::default(),
+            browser_previews: Default::default(),
+            ..self.clone()
+        }
+    }
+
+    pub fn offline(&self) {
+        self.offline
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn ensure_online(&self) -> io::Result<()> {
+        if self.offline.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Remote environment is offline",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn same_session(&self, other: &Self) -> bool {
+        self.origin == other.origin && self.cookie == other.cookie
+    }
+
     pub async fn pair(link: String) -> io::Result<Self> {
         let mut origin =
             Url::parse(link.trim()).map_err(|_| io::Error::other("Invalid pairing URL"))?;
@@ -96,11 +133,52 @@ impl Remote {
             .ok_or_else(|| io::Error::other("Remote server did not issue a session cookie"))?
             .to_owned();
         Ok(Self {
-            origin,
-            cookie,
+            origin: origin.into(),
+            cookie: cookie.into(),
             display_label: None,
+            offline: Default::default(),
             project_edits: Default::default(),
+            browser_previews: Default::default(),
         })
+    }
+
+    /// Exchange a single-use credential for a separate session with only the
+    /// permissions granted by the sharing host. Never forward our own cookie.
+    pub async fn delegated_session(&self, scopes: Vec<String>) -> io::Result<(Url, String)> {
+        self.ensure_online()?;
+        let client = Client::new(Options {
+            timeout: Some(Duration::from_secs(12)),
+            ..Options::default()
+        })?;
+        let url = self
+            .origin
+            .join("api/auth/pairing-token")
+            .map_err(io::Error::other)?;
+        let mut response = client
+            .request(Method::POST, url)
+            .header(header::COOKIE, self.cookie.as_ref())
+            .json(&json!({"label":"Ice Code · Web","scopes":scopes}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > 8192 {
+                return Err(io::Error::other("Invalid browser pairing response"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        #[derive(Deserialize)]
+        struct Credential {
+            credential: uuid::Uuid,
+        }
+        let link: Credential = serde_json::from_slice(&body)
+            .map_err(|_| io::Error::other("The server did not issue a browser pairing link"))?;
+        self.ensure_online()?;
+        let mut url = self.origin.join("pair").map_err(io::Error::other)?;
+        url.set_fragment(Some(&format!("token={}", link.credential)));
+        let guest = Self::pair(url.to_string()).await?;
+        Ok((guest.origin.as_ref().clone(), guest.cookie.to_string()))
     }
 
     /// Use a connection-specific name without changing the server's identity.
@@ -115,7 +193,8 @@ impl Remote {
         reply: uuid::Uuid,
         path: &str,
     ) -> io::Result<String> {
-        let mut url = self.origin.clone();
+        self.ensure_online()?;
+        let mut url = self.origin.as_ref().clone();
         url.path_segments_mut()
             .map_err(|_| io::Error::other("Invalid server URL"))?
             .clear()
@@ -135,7 +214,7 @@ impl Remote {
         })?;
         let mut response = client
             .get(url)
-            .header(header::COOKIE, &self.cookie)
+            .header(header::COOKIE, self.cookie.as_ref())
             .send()
             .await?
             .error_for_status()?;
@@ -154,6 +233,7 @@ impl Remote {
     }
 
     async fn socket(&self) -> io::Result<Socket> {
+        self.ensure_online()?;
         let mut url = self.origin.join("ws").map_err(io::Error::other)?;
         url.set_scheme(if self.origin.scheme() == "https" {
             "wss"
@@ -281,7 +361,7 @@ impl Remote {
                             state.catalogs(&event["payload"]["providers"])?;
                         }
                     }
-                    if !state.label.is_empty() && output.send(Ok(state.clone())).await.is_err() {
+                    if !state.label.is_empty() && state.notification_threads.is_some() && output.send(Ok(state.clone())).await.is_err() {
                         return Ok(());
                     }
                 }

@@ -56,6 +56,10 @@ fn thread_header(header: &Value) -> io::Result<Thread> {
         "model":header["modelSelection"], "native_id":header["activeProviderThreadId"], "runs":[], "created_at":header["createdAt"],
         "updated_at":header["updatedAt"], "branch":header["branch"],
         "metadata":{"model_options":options, "archived_at":header["archivedAt"], "settled_at":header["settledAt"],
+            "activated_at":header["unsettledAt"],"pinned_at":header["pinnedAt"],
+            "worktree_path":header["worktreePath"],
+            "snoozed_at":header["snoozedAt"],"snoozed_until":header["snoozedUntil"],
+            "last_visited_at":header["lastVisitedAt"],
             "title_regeneration":header["titleRegeneration"], "last_title_regeneration":header["lastTitleRegeneration"]}
     }))?)
 }
@@ -83,6 +87,13 @@ fn projection(value: &Value) -> io::Result<Thread> {
                 serde_json::from_value(entry["interactionMode"].clone())?;
         }
         run.error = entry["error"].as_str().map(str::to_owned);
+        // A newer server can introduce unknown diagnostic codes. Preserve the
+        // plain error and the rest of the conversation in that case.
+        run.provider_failure = entry
+            .get("iceProviderFailure")
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        run.remote_retry_blocked =
+            run.provider_failure.is_some() && entry["iceCanRetryUnsent"] != true;
         if let Some(questions) = entry.get("icePendingQuestions") {
             run.questions = serde_json::from_value(questions.clone())?;
         } else if let Some(runtime_requests) = value["runtimeRequests"].as_array()
@@ -194,6 +205,31 @@ fn projection(value: &Value) -> io::Result<Thread> {
         }
     }
     Ok(thread)
+}
+
+#[test]
+fn remote_retry_requires_explicit_server_permission_and_a_known_failure() -> io::Result<()> {
+    let model = json!({"instanceId":"acp","model":"fixture"});
+    let mut snapshot = json!({
+        "thread": {
+            "id":"t", "projectId":"p", "title":"Test", "modelSelection":model,
+            "createdAt":"2026-01-01T00:00:00Z", "updatedAt":"2026-01-01T00:00:00Z"
+        },
+        "runs":[{
+            "id":Uuid::new_v4(), "modelSelection":model, "userMessageId":"m",
+            "requestedAt":"2026-01-01T00:00:00Z", "status":"failed", "error":"Fallback text",
+            "iceProviderFailure":{"code":"model_options_unavailable", "stage":"resume"}
+        }],
+        "messages":[]
+    });
+    assert!(projection(&snapshot)?.retryable_unsent().is_none());
+    snapshot["runs"][0]["iceCanRetryUnsent"] = json!(true);
+    assert!(projection(&snapshot)?.retryable_unsent().is_some());
+    snapshot["runs"][0]["iceProviderFailure"]["code"] = json!("newer_server_code");
+    let thread = projection(&snapshot)?;
+    assert!(thread.retryable_unsent().is_none());
+    assert_eq!(thread.runs[0].error.as_deref(), Some("Fallback text"));
+    Ok(())
 }
 
 fn read_activity(item: &Value) -> Option<Activity> {
@@ -316,6 +352,7 @@ impl Remote {
             "image/jpeg" | "image/png" | "image/webp" | "image/gif" => "image",
             _ => "file",
         };
+        self.ensure_online()?;
         let mut url = self
             .origin
             .join("api/orchestration/attachments")
@@ -332,7 +369,7 @@ impl Remote {
         })?;
         let mut response = client
             .request(Method::POST, url)
-            .header(header::COOKIE, self.cookie.as_str())
+            .header(header::COOKIE, self.cookie.as_ref())
             .body(data)
             .send()
             .await?
@@ -385,6 +422,18 @@ impl Remote {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("Remote server omitted thread ID"))
+    }
+
+    pub async fn retry_unsent(&self, thread: &str, run: Uuid) -> io::Result<()> {
+        self.call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type":"message.retry-unsent", "threadId":thread, "runId":run,
+                "commandId":Uuid::new_v4()
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn send_queued_now(

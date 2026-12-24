@@ -12,6 +12,7 @@ pub fn reveal_label() -> &'static str {
 #[derive(Clone, Debug)]
 pub enum Open {
     Default,
+    Browser,
     Reveal,
     Editor(Editor),
 }
@@ -22,6 +23,7 @@ impl Open {
 
         match self {
             Self::Default => blocking(move || open::that_detached(path)).await,
+            Self::Browser => blocking(move || open_html(&path)).await,
             Self::Editor(editor) => blocking(move || editor.open(&path)).await,
             #[cfg(windows)]
             Self::Reveal => blocking(move || reveal(&path)).await,
@@ -29,6 +31,113 @@ impl Open {
             Self::Reveal => reveal(&path).await.map_err(|error| error.to_string()),
         }
     }
+}
+
+pub fn is_html(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+fn html_url(path: &Path) -> io::Result<url::Url> {
+    if !is_html(path) || !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected an absolute HTML file path",
+        ));
+    }
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected an HTML file",
+        ));
+    }
+    url::Url::from_file_path(path).map_err(|_| io::Error::other("Invalid HTML file path"))
+}
+
+// Remote HTML must never run in the authenticated Ice origin or use a path
+// supplied by the other machine as a local file name.
+#[derive(Clone, Default)]
+pub struct BrowserPreviews {
+    recent: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<tempfile::TempDir>>>,
+}
+
+impl BrowserPreviews {
+    pub fn open(&self, bytes: &[u8]) -> io::Result<()> {
+        let directory = tempfile::Builder::new().prefix("ice-html-").tempdir()?;
+        let path = directory.path().join("index.html");
+        std::fs::write(&path, bytes)?;
+        open_html(&path)?;
+        // Keep the file alive for the external browser and bound disk usage.
+        let mut recent = self
+            .recent
+            .lock()
+            .map_err(|_| io::Error::other("Preview storage unavailable"))?;
+        recent.push_back(directory);
+        if recent.len() > 8 {
+            recent.pop_front();
+        }
+        Ok(())
+    }
+}
+
+fn open_html(path: &Path) -> io::Result<()> {
+    let url = html_url(path)?;
+    #[cfg(windows)]
+    {
+        // A user can associate .html with an editor. Ask for the HTTPS handler
+        // and pass the escaped file URL as one argument, without a shell.
+        open::with_detached(url.as_str(), default_browser()?)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        if let Ok(result) = Command::new("xdg-settings")
+            .args(["get", "default-web-browser"])
+            .output()
+            && result.status.success()
+            && let Ok(desktop) = std::str::from_utf8(&result.stdout)
+            && desktop.trim().ends_with(".desktop")
+            && !desktop.trim().starts_with('-')
+            && Command::new("gtk-launch")
+                .arg(desktop.trim())
+                .arg(url.as_str())
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            return Ok(());
+        }
+        open::that_detached(url.as_str())
+    }
+}
+
+#[cfg(windows)]
+fn default_browser() -> io::Result<String> {
+    use windows::{
+        Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, AssocQueryStringW},
+        core::{PWSTR, w},
+    };
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the output buffer has length UTF-16 units available, including the terminator.
+    unsafe {
+        AssocQueryStringW(
+            ASSOCF_IS_PROTOCOL,
+            ASSOCSTR_EXECUTABLE,
+            w!("https"),
+            w!("open"),
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut length,
+        )
+    }
+    .ok()
+    .map_err(io::Error::other)?;
+    let browser = buffer
+        .get(..length as usize)
+        .and_then(|s| s.strip_suffix(&[0]))
+        .and_then(|s| String::from_utf16(s).ok())
+        .filter(|s| Path::new(s).is_absolute())
+        .ok_or_else(|| io::Error::other("Could not resolve the default browser"))?;
+    Ok(browser)
 }
 
 #[cfg(windows)]
@@ -110,6 +219,18 @@ pub fn parse_link(href: &str) -> Option<(PathBuf, String)> {
             .ok()?
             .into_owned()
     };
+    // Some agents publish sandbox links and copy the artifacts to the project.
+    // Only resolve that project copy. Never grant access to a shared /mnt/data.
+    if let Some(relative) = decoded.strip_prefix("sandbox:/mnt/data/") {
+        if relative.contains(['\\', ':', '\0'])
+            || relative
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        return Some((PathBuf::from(relative), String::new()));
+    }
     let suffix = POSITION.captures(&decoded);
     let path = suffix
         .as_ref()
@@ -138,6 +259,17 @@ pub fn parse_link(href: &str) -> Option<(PathBuf, String)> {
                 )
             });
     Some((PathBuf::from(path), position))
+}
+
+/// Convert the normalized editor suffix from parse_link to a one-based location.
+pub fn location(position: &str) -> Option<(usize, usize)> {
+    let mut parts = position.strip_prefix(':')?.split(':');
+    let line = parts.next()?.parse::<usize>().ok()?;
+    let column = parts
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1);
+    Some((line.max(1), column.max(1)))
 }
 
 #[derive(Clone, Debug)]
@@ -179,4 +311,41 @@ impl Link {
             position,
         })
     }
+}
+
+#[test]
+fn sandbox_links_only_refer_to_project_copies() {
+    assert_eq!(
+        parse_link("sandbox:/mnt/data/art/%E9%B8%9F%20model.blend"),
+        Some((PathBuf::from("art/鸟 model.blend"), String::new()))
+    );
+    for href in [
+        "sandbox:/mnt/data/",
+        "sandbox:/mnt/data//tmp/file",
+        "sandbox:/mnt/data/../secret",
+        "sandbox:/mnt/data/%2e%2e%2fsecret",
+        "sandbox:/mnt/data/child%5C..%5Csecret",
+        "sandbox:/mnt/data/C:/secret",
+        "sandbox:/etc/passwd",
+    ] {
+        assert!(parse_link(href).is_none(), "{href}");
+    }
+}
+
+#[test]
+fn browser_url_preserves_file_name_and_rejects_other_targets() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("示例 #1 %.HtML");
+    std::fs::write(&path, "<p>hello</p>")?;
+    let url = html_url(&path)?;
+    assert_eq!(url.scheme(), "file");
+    assert!(url.fragment().is_none());
+    assert_eq!(url.to_file_path().ok().as_ref(), Some(&path));
+    assert_eq!(html_url(&path.canonicalize()?)?, url);
+    let directory = root.path().join("folder.htm");
+    std::fs::create_dir(&directory)?;
+    assert!(html_url(&directory).is_err());
+    assert!(!is_html(Path::new("index.html.exe")));
+    assert!(html_url(Path::new("https://example.org/index.html")).is_err());
+    Ok(())
 }
