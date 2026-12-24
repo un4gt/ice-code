@@ -96,8 +96,6 @@ struct Desktop {
     usage: usage::Usage,
     settings: Settings,
     updater: updates::Updater,
-    theme: style::AppTheme,
-    remote_theme: style::AppTheme,
     windows: Windows,
     motion_clock: motion::Clock,
     update_dialog_presence: motion::Presence,
@@ -159,28 +157,15 @@ pub fn run_with_log_level(
         let refresh_cli = settings
             .refresh_cli_command()
             .map(|message| Message::Workbench(workbench::Message::Settings(message)));
-        let backend = Backend::default();
-        let theme = style::AppTheme::new(
-            settings.preferences.appearance,
-            &backend.workspace.themes,
-            settings.system_theme,
-        );
-        let remote_theme = style::AppTheme::new(
-            settings.preferences.appearance,
-            &backend.workspace.themes,
-            settings.system_theme,
-        );
         let mut desktop = Desktop {
             #[cfg(windows)]
             pending_activation: None,
             notifications: Default::default(),
             settings,
             updater,
-            theme,
-            remote_theme,
             userdata,
             activation_errors: activation_errors.clone(),
-            backend,
+            backend: Backend::default(),
             workbench,
             remotes: Default::default(),
             switcher: Default::default(),
@@ -310,15 +295,7 @@ impl Desktop {
     }
 
     fn theme(&self, _: window::Id) -> Theme {
-        if self.showing_remote_workspace() {
-            self.remote_theme.theme()
-        } else {
-            self.theme.theme()
-        }
-    }
-
-    fn showing_remote_workspace(&self) -> bool {
-        !self.settings.is_mounted() && self.active_remote().is_some()
+        self.settings.app_theme.theme()
     }
 
     fn is_animating(&self) -> bool {
@@ -339,23 +316,6 @@ impl Desktop {
         let confirming = self.settings.desktop_updates.confirming();
         if self.update_dialog_presence.is_open() != confirming {
             self.update_dialog_presence.set_open(confirming);
-        }
-    }
-
-    fn sync_themes(&mut self) {
-        self.theme.sync(
-            self.settings.preferences.appearance,
-            &self.backend.workspace.themes,
-            self.settings.system_theme,
-        );
-        if let Some(id) = self.settings.active_connection()
-            && let Some(remote) = self.remotes.get(&id)
-        {
-            self.remote_theme.sync(
-                self.settings.preferences.appearance,
-                &remote.backend.workspace.themes,
-                self.settings.system_theme,
-            );
         }
     }
 
@@ -391,7 +351,7 @@ impl Desktop {
         let refresh = !matches!(&message, Message::Accessibility(_)) && !self.closing;
         let mode = self.settings.preferences.notification_mode;
         let task = self.dispatch(message);
-        self.sync_themes();
+        self.settings.sync_theme(&self.backend.workspace.themes);
         self.sync_top_modal_presences();
         if !was_animating && self.is_animating() {
             self.motion_clock.arm(iced::time::Instant::now());
@@ -685,13 +645,10 @@ impl Desktop {
                     )
                 );
                 let previous = self.active_identity();
-                let task = match self.workbench.update_with_colors(
-                    message,
-                    &self.backend,
-                    &mut self.settings,
-                    self.theme.appearance(),
-                    self.theme.colors(),
-                ) {
+                let task = match self
+                    .workbench
+                    .update(message, &self.backend, &mut self.settings)
+                {
                     workbench::Action::OpenUsage => return self.open_usage(),
                     workbench::Action::Navigate(action) => return self.navigate(action),
                     workbench::Action::Task(task) => task.map(Message::Workbench),
@@ -1167,30 +1124,19 @@ impl Desktop {
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         self.settings.preferences.typography.apply_ui();
+        let colors = self.settings.app_theme.colors();
         let picker = self
             .switcher
             .is_open()
             .then(|| self.overview())
             .flatten()
-            .and_then(|overview| {
-                let colors = if self.showing_remote_workspace() {
-                    self.remote_theme.colors()
-                } else {
-                    self.theme.colors()
-                };
-                overview.picker(self.windows.main_size, colors)
-            });
+            .and_then(|overview| overview.picker(self.windows.main_size, colors));
         let usage_mounted = self.usage.is_mounted() && self.windows.is_main(id);
         let mut layers = iced::widget::Stack::new().push(motion::inert(
             picker.is_none() && !usage_mounted,
             self.workspace_view(id),
         ));
         if usage_mounted {
-            let colors = if self.showing_remote_workspace() {
-                self.remote_theme.colors()
-            } else {
-                self.theme.colors()
-            };
             let overlay = self.usage.overlay(
                 self.windows.main_size,
                 self.settings.window_scale_factor,
@@ -1260,8 +1206,6 @@ impl Desktop {
                     .view_with_sidebar(
                         &remote.backend,
                         &self.settings,
-                        self.remote_theme.appearance(),
-                        self.remote_theme.colors(),
                         self.windows.main_size,
                         self.windows.main_maximized,
                         self.sidebar_view(Some(generation), &remote.workbench, &remote.backend),
@@ -1292,8 +1236,6 @@ impl Desktop {
                 .view_with_sidebar(
                     &self.backend,
                     &self.settings,
-                    self.theme.appearance(),
-                    self.theme.colors(),
                     self.windows.main_size,
                     self.windows.main_maximized,
                     self.sidebar_view(None, &self.workbench, &self.backend),
@@ -1331,7 +1273,7 @@ mod visual_snapshot_tests {
         backend::Backend,
         i18n::{Language, Locale, LocaleGuard},
         settings::{self, Settings},
-        style::{AppTheme, Appearance},
+        style::Appearance,
         workbench::{self, SavedPanel, Workbench},
     };
 
@@ -1794,21 +1736,10 @@ mod visual_snapshot_tests {
             settings.preferences.appearance = appearance;
             settings.preferences.show_details = true;
             settings.preferences.typography.apply_ui();
-            let app_theme = AppTheme::new(
-                settings.preferences.appearance,
-                &backend.workspace.themes,
-                settings.system_theme,
-            );
-            let theme = app_theme.theme();
-            let cs = app_theme.colors();
-            let view = workbench.view_with_colors(
-                &backend,
-                &settings,
-                app_theme.appearance(),
-                cs,
-                viewport,
-                false,
-            );
+            settings.sync_theme(&backend.workspace.themes);
+            let theme = settings.app_theme.theme();
+            let cs = settings.app_theme.colors();
+            let view = workbench.view(&backend, &settings, viewport, false);
             render_and_save(
                 &mut renderer,
                 view,
@@ -1838,21 +1769,10 @@ mod visual_snapshot_tests {
                     default_appearance_set_at: "2026-01-02T00:00:00Z".to_owned(),
                     ..Default::default()
                 };
-                let app_theme = AppTheme::new(
-                    settings.preferences.appearance,
-                    &prefs,
-                    settings.system_theme,
-                );
-                let theme = app_theme.theme();
-                let cs = app_theme.colors();
-                let view = workbench.view_with_colors(
-                    &backend,
-                    &settings,
-                    app_theme.appearance(),
-                    cs,
-                    viewport,
-                    false,
-                );
+                settings.sync_theme(&prefs);
+                let theme = settings.app_theme.theme();
+                let cs = settings.app_theme.colors();
+                let view = workbench.view(&backend, &settings, viewport, false);
                 render_and_save(
                     &mut renderer,
                     view,
@@ -1871,21 +1791,10 @@ mod visual_snapshot_tests {
             let mut settings = Settings::load_for_test(temp_userdata.path());
             settings.preferences.appearance = Appearance::Light;
             settings.preferences.typography.apply_ui();
-            let app_theme = AppTheme::new(
-                settings.preferences.appearance,
-                &empty_backend.workspace.themes,
-                settings.system_theme,
-            );
-            let theme = app_theme.theme();
-            let cs = app_theme.colors();
-            let view = empty_workbench.view_with_colors(
-                &empty_backend,
-                &settings,
-                app_theme.appearance(),
-                cs,
-                viewport,
-                false,
-            );
+            settings.sync_theme(&empty_backend.workspace.themes);
+            let theme = settings.app_theme.theme();
+            let cs = settings.app_theme.colors();
+            let view = empty_workbench.view(&empty_backend, &settings, viewport, false);
             render_and_save(
                 &mut renderer,
                 view,
@@ -1906,21 +1815,10 @@ mod visual_snapshot_tests {
             settings.show(None);
             let _ = settings.update(settings::Message::Page(settings::Page::Appearance));
             settings.preferences.typography.apply_ui();
-            let app_theme = AppTheme::new(
-                settings.preferences.appearance,
-                &backend.workspace.themes,
-                settings.system_theme,
-            );
-            let theme = app_theme.theme();
-            let cs = app_theme.colors();
-            let view = workbench.view_with_colors(
-                &backend,
-                &settings,
-                app_theme.appearance(),
-                cs,
-                viewport,
-                false,
-            );
+            settings.sync_theme(&backend.workspace.themes);
+            let theme = settings.app_theme.theme();
+            let cs = settings.app_theme.colors();
+            let view = workbench.view(&backend, &settings, viewport, false);
             render_and_save(
                 &mut renderer,
                 view,
@@ -1988,21 +1886,10 @@ mod visual_snapshot_tests {
             .await;
 
             live_settings.preferences.typography.apply_ui();
-            let app_theme = AppTheme::new(
-                live_settings.preferences.appearance,
-                &live_backend.workspace.themes,
-                live_settings.system_theme,
-            );
-            let theme = app_theme.theme();
-            let cs = app_theme.colors();
-            let view = live_workbench.view_with_colors(
-                &live_backend,
-                &live_settings,
-                app_theme.appearance(),
-                cs,
-                viewport,
-                false,
-            );
+            live_settings.sync_theme(&live_backend.workspace.themes);
+            let theme = live_settings.app_theme.theme();
+            let cs = live_settings.app_theme.colors();
+            let view = live_workbench.view(&live_backend, &live_settings, viewport, false);
             render_and_save(
                 &mut renderer,
                 view,
@@ -2080,21 +1967,10 @@ mod visual_snapshot_tests {
             )
             .await;
 
-            let app_theme = AppTheme::new(
-                zh_settings.preferences.appearance,
-                &zh_backend.workspace.themes,
-                zh_settings.system_theme,
-            );
-            let theme = app_theme.theme();
-            let cs = app_theme.colors();
-            let view = zh_workbench.view_with_colors(
-                &zh_backend,
-                &zh_settings,
-                app_theme.appearance(),
-                cs,
-                viewport,
-                false,
-            );
+            zh_settings.sync_theme(&zh_backend.workspace.themes);
+            let theme = zh_settings.app_theme.theme();
+            let cs = zh_settings.app_theme.colors();
+            let view = zh_workbench.view(&zh_backend, &zh_settings, viewport, false);
             render_and_save(
                 &mut zh_renderer,
                 view,

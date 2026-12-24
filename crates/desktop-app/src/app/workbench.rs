@@ -794,27 +794,12 @@ impl Workbench {
         state: &Backend,
         settings: &mut Settings,
     ) -> Action {
-        let (appearance, cs) = settings
-            .preferences
-            .appearance
-            .environment(&state.workspace.themes, settings.system_theme);
-        self.update_with_colors(message, state, settings, appearance, cs)
-    }
-
-    pub(super) fn update_with_colors(
-        &mut self,
-        message: Message,
-        state: &Backend,
-        settings: &mut Settings,
-        appearance: Appearance,
-        cs: Colors,
-    ) -> Action {
         let previous_project = self.project.clone();
         let previous_thread = self.thread.clone();
         let prev_details_default = self.details_default(settings.preferences.show_details);
         let prev_details_visible = self.details.visible(prev_details_default);
         let prev_details_progress = self.details.progress(prev_details_default);
-        let action = self.update_inner(message, state, settings, appearance, cs);
+        let action = self.update_inner(message, state, settings);
         self.sync_draft_dock(
             previous_project.as_ref(),
             previous_thread.as_deref(),
@@ -832,9 +817,9 @@ impl Workbench {
         message: Message,
         state: &Backend,
         settings: &mut Settings,
-        appearance: Appearance,
-        cs: Colors,
     ) -> Action {
+        let appearance = settings.app_theme.appearance();
+        let cs = settings.app_theme.colors();
         let old_layout = self.right_panel.layout();
         let old_terminal_dock = self.terminal.dock();
         let resized = matches!(
@@ -2051,10 +2036,8 @@ impl Workbench {
                     return Action::Task(Task::none());
                 };
                 self.composer.close_picker();
-                let (appearance, cs) = settings
-                    .preferences
-                    .appearance
-                    .environment(&state.workspace.themes, settings.system_theme);
+                let appearance = settings.app_theme.appearance();
+                let cs = settings.app_theme.colors();
                 let update = self
                     .right_panel
                     .start_side_chat_with_prompt(&parent_id, prompt, files, state, settings);
@@ -2154,46 +2137,26 @@ impl Workbench {
         viewport: Viewport,
         maximized: bool,
     ) -> Element<'a, Message> {
-        let (appearance, cs) = settings
-            .preferences
-            .appearance
-            .environment(&state.workspace.themes, settings.system_theme);
-        self.view_with_colors(state, settings, appearance, cs, viewport, maximized)
-    }
-
-    #[cfg(test)]
-    pub(super) fn view_with_colors<'a>(
-        &'a self,
-        state: &'a Backend,
-        settings: &'a Settings,
-        appearance: Appearance,
-        cs: Colors,
-        viewport: Viewport,
-        maximized: bool,
-    ) -> Element<'a, Message> {
         self.view_with_sidebar(
             state,
             settings,
-            appearance,
-            cs,
             viewport,
             maximized,
             self.sidebar_view(state, settings),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn view_with_sidebar<'a>(
         &'a self,
         state: &'a Backend,
         settings: &'a Settings,
-        appearance: Appearance,
-        cs: Colors,
         viewport: Viewport,
         maximized: bool,
         sidebar_view: sidebar::View<'a>,
     ) -> Element<'a, Message> {
         html_render::scale_factor(settings.window_scale_factor);
+        let appearance = settings.app_theme.appearance();
+        let cs = settings.app_theme.colors();
         let mut preferences = settings.preferences;
         preferences.appearance = appearance;
         let width = viewport.width;

@@ -323,6 +323,8 @@ pub struct Settings {
     pub desktop_updates: updates::Status,
     pub preferences: Preferences,
     pub system_theme: iced::theme::Mode,
+    /// All workbenches share this device's resolved palette, including WSL and remote sessions.
+    pub app_theme: style::AppTheme,
     pub window_scale_factor: f32,
     system_locale: Locale,
     pub favorite_models: Vec<ModelSelection>,
@@ -425,6 +427,11 @@ impl std::fmt::Display for TitleModelOption {
 }
 
 impl Settings {
+    pub fn sync_theme(&mut self, local: &ice::environment::ThemePreferences) {
+        self.app_theme
+            .sync(self.preferences.appearance, local, self.system_theme);
+    }
+
     #[cfg(windows)]
     pub fn start_wsl(&mut self) -> Task<Message> {
         self.sharing.start_wsl(self.state.wsl.clone())
@@ -611,6 +618,11 @@ impl Settings {
             ),
             preferences: saved.preferences,
             system_theme: iced::theme::Mode::None,
+            app_theme: style::AppTheme::new(
+                saved.preferences.appearance,
+                &Default::default(),
+                iced::theme::Mode::None,
+            ),
             window_scale_factor: 1.0,
             system_locale,
             favorite_models: saved.favorite_models,

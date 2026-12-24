@@ -4744,11 +4744,8 @@ fn render_workbench_frame(
 ) -> Result<image::RgbaImage, Box<dyn std::error::Error>> {
     use iced::advanced::Renderer as _;
 
-    let (appearance, cs) = settings
-        .preferences
-        .appearance
-        .environment(&state.workspace.themes, settings.system_theme);
-    let theme = appearance.theme();
+    let cs = settings.app_theme.colors();
+    let theme = settings.app_theme.theme();
     let mut element = workbench.view(state, settings, ui.viewport, false);
     ui.tree.diff(element.as_widget());
     let widget = element.as_widget_mut();
@@ -4777,6 +4774,76 @@ fn render_workbench_frame(
         .renderer
         .screenshot(Size::new(width, height), 1.0, cs.background);
     image::RgbaImage::from_raw(width, height, pixels).ok_or_else(|| "invalid screenshot".into())
+}
+
+#[tokio::test]
+async fn remote_workspace_uses_the_local_desktop_theme_across_snapshot_and_mode_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::environment::{Appearance as ThemeMode, ThemePreferences};
+
+    load_desktop_fonts()?;
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut local = Backend::default();
+    local.workspace.themes = ThemePreferences {
+        default_theme: "ice-mist".into(),
+        default_appearance: Some(ThemeMode::System),
+        ..Default::default()
+    };
+    let mut remote = remote::Workspace::default();
+    let backend = &mut remote.backend;
+    backend.remote_environment = Some(ice::environment::EnvironmentIdentity {
+        id: uuid::Uuid::new_v4(),
+        name: "WSL · Ubuntu".into(),
+    });
+    backend
+        .workspace
+        .add_project("p".into(), directory.path().into(), "Project".into(), None)?;
+    backend.workspace.open_thread(
+        "t".into(),
+        "p".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = backend.workspace.thread_mut("t")?;
+    thread.begin("prompt".into(), "Theme check".into(), None)?;
+    thread
+        .runs
+        .last_mut()
+        .ok_or("missing run")?
+        .finish(ice::orchestration::RunStatus::Completed, None);
+    let wb = &mut remote.workbench;
+    wb.restore(&settings);
+    let _ = wb.sync(backend);
+    let _ = wb.select_thread_by_id("t".into(), backend);
+
+    let mut ui = Interface::new(Size::new(900.0, 550.0)).await?;
+    settings.system_theme = iced::theme::Mode::Light;
+    settings.sync_theme(&local.workspace.themes);
+    let light = render_workbench_frame(&mut ui, wb, backend, &settings)?;
+    backend.workspace.themes = ThemePreferences {
+        default_theme: "grove".into(),
+        default_appearance: Some(ThemeMode::Dark),
+        ..Default::default()
+    };
+    let refreshed = render_workbench_frame(&mut ui, wb, backend, &settings)?;
+    assert!(
+        light == refreshed,
+        "remote preferences changed the desktop palette"
+    );
+
+    settings.system_theme = iced::theme::Mode::Dark;
+    settings.sync_theme(&local.workspace.themes);
+    let dark = render_workbench_frame(&mut ui, wb, backend, &settings)?;
+    assert!(
+        light != dark,
+        "a local system theme change should repaint WSL"
+    );
+    assert_eq!(backend.workspace.themes.default_theme, "grove");
+    Ok(())
 }
 
 #[test]
