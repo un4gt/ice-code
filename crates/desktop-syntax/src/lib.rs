@@ -255,7 +255,6 @@ pub struct EditorHighlighter {
 
 pub struct StyledLine<'a> {
     spans: std::slice::Iter<'a, Span>,
-    length: usize,
     dark: bool,
 }
 
@@ -263,7 +262,7 @@ impl Iterator for StyledLine<'_> {
     type Item = (Range<usize>, Color);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let span = self.spans.find(|span| span.range.end <= self.length)?;
+        let span = self.spans.next()?;
         Some((span.range.clone(), span.token.color(self.dark)))
     }
 }
@@ -298,10 +297,15 @@ impl IcedHighlighter for EditorHighlighter {
             .0
             .get(line)
             .map(Vec::as_slice)
+            // While the worker parses an edit, old byte ranges may split a new UTF-8 character.
+            .filter(|spans| {
+                spans
+                    .iter()
+                    .all(|span| text.get(span.range.clone()).is_some())
+            })
             .unwrap_or_default();
         StyledLine {
             spans: spans.iter(),
-            length: text.len(),
             dark: self.settings.dark,
         }
     }
