@@ -52,6 +52,7 @@ tracing.workspace = true
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "native-tls"] }
 url.workspace = true
 uuid = { version = "1", features = ["v4", "v5"] }
 

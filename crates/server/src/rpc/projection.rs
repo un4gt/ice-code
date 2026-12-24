@@ -272,6 +272,9 @@ pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Valu
         .expect("shell fields")
         .clone(),
     );
+    if let Some(failure) = run.and_then(|run| run.provider_failure) {
+        shell["iceLastProviderFailure"] = json!(failure);
+    }
     shell
 }
 
@@ -404,6 +407,7 @@ pub(super) fn thread_projection(
         .iter()
         .enumerate()
         .map(|(i, q)| (&q.run, q.run.message_id.as_str(), Some(i + 1)));
+    let retryable = thread.retryable_unsent().map(|run| run.id);
     for (index, (run, message_id, queue_position)) in history.chain(queue).enumerate() {
         let mut projected_run = json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
@@ -418,6 +422,10 @@ pub(super) fn thread_projection(
             "requestedAt": run.requested_at, "startedAt": run.started_at,
             "completedAt": run.completed_at, "checkpointId": null, "contextHandoffId": null,
         });
+        if let Some(failure) = run.provider_failure {
+            projected_run["iceProviderFailure"] = json!(failure);
+            projected_run["iceCanRetryUnsent"] = json!(retryable == Some(run.id));
+        }
         if let Some(position) = queue_position {
             let queued = &thread.queued[position - 1];
             projected_run["freshContext"] = json!(queued.fresh_context);
@@ -918,6 +926,31 @@ mod tests {
             json!([])
         );
         assert_eq!(header["lastErrorClass"], "usage_limit");
+        assert!(header.get("iceLastProviderFailure").is_none());
+
+        use ice::provider::failure::{FailureCode, FailureStage, ProviderFailure};
+        thread.begin("retry".into(), "Keep this message".into(), None)?;
+        let run = &mut thread.runs[1];
+        let failure =
+            ProviderFailure::new(FailureCode::ModelOptionsUnavailable, FailureStage::Resume);
+        run.finish(RunStatus::Failed, Some(failure.to_string()));
+        run.provider_failure = Some(failure);
+        let header = thread_shell(thread, &Default::default());
+        let projection = thread_projection(thread, None, &Default::default());
+        let entry = &projection["runs"][1];
+        assert_eq!(
+            entry["iceProviderFailure"],
+            json!({"code":"model_options_unavailable","stage":"resume"})
+        );
+        assert_eq!(
+            entry["iceProviderFailure"],
+            header["iceLastProviderFailure"]
+        );
+        assert_eq!(entry["error"], header["lastError"]);
+        assert_eq!(entry["iceCanRetryUnsent"], true);
+        thread.metadata.queue_held = true;
+        let held = thread_projection(thread, None, &Default::default());
+        assert_eq!(held["runs"][1]["iceCanRetryUnsent"], false);
         Ok(())
     }
 

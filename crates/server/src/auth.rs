@@ -25,6 +25,7 @@ use crate::ServerState;
 use ice::sharing::PublicOrigin;
 
 pub(super) mod access;
+mod environments;
 
 const SESSION_METHOD: &str = "browser-session-cookie";
 pub use ice::sharing::{Client, SCOPES, standard_scopes};
@@ -82,9 +83,13 @@ impl BrowserAuth {
         startup: Option<Uuid>,
     ) -> io::Result<Arc<Self>> {
         let db = Connection::open(directory.join("sharing.sqlite3")).map_err(io::Error::other)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS credentials (
+        db.execute_batch("PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS credentials (
             id TEXT PRIMARY KEY, secret BLOB UNIQUE NOT NULL, label TEXT NOT NULL, scopes TEXT NOT NULL,
             peer TEXT NOT NULL, pending INTEGER NOT NULL, expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS credential_environments (
+                id TEXT PRIMARY KEY REFERENCES credentials(id) ON DELETE CASCADE,
+                choices TEXT NOT NULL, selected TEXT);
             DELETE FROM credentials WHERE expires <= unixepoch();
             CREATE TEMP TABLE connections (id TEXT PRIMARY KEY,sockets INTEGER NOT NULL,last_connected INTEGER NOT NULL);").map_err(io::Error::other)?;
         let auth = Arc::new(Self {
@@ -189,6 +194,17 @@ impl BrowserAuth {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
     pub(crate) fn issue(&self, token: Uuid, label: &str, scopes: &[String]) -> io::Result<Client> {
+        self.issue_for(token, label, scopes, &[], None)
+    }
+
+    pub(crate) fn issue_for(
+        &self,
+        token: Uuid,
+        label: &str,
+        scopes: &[String],
+        environments: &[ice::environment::EnvironmentIdentity],
+        selected: Option<Uuid>,
+    ) -> io::Result<Client> {
         if scopes.is_empty()
             || scopes
                 .iter()
@@ -205,7 +221,8 @@ impl BrowserAuth {
                 "Select valid permissions and a label of up to 160 characters",
             ));
         }
-        let db = self.lock()?;
+        let mut connection = self.lock()?;
+        let db = connection.transaction().map_err(io::Error::other)?;
         db.execute("DELETE FROM credentials WHERE expires <= unixepoch()", [])
             .map_err(io::Error::other)?;
         let link = db
@@ -223,6 +240,18 @@ impl BrowserAuth {
                 read_client,
             )
             .map_err(io::Error::other)?;
+        if !environments.is_empty() {
+            db.execute(
+                "INSERT INTO credential_environments (id,choices,selected) VALUES (?1,?2,?3)",
+                params![
+                    link.id,
+                    serde_json::to_string(environments)?,
+                    selected.map(|id| id.to_string())
+                ],
+            )
+            .map_err(io::Error::other)?;
+        }
+        db.commit().map_err(io::Error::other)?;
         self.changed();
         Ok(link)
     }
@@ -268,22 +297,26 @@ impl BrowserAuth {
         self.lookup(token).map_err(ErrorInternalServerError)
     }
     pub(crate) fn bearer_or_session(&self, request: &HttpRequest) -> Result<Option<Client>, Error> {
-        if let Some(token) = request
+        if let Some(token) = Self::bearer(request) {
+            return self.lookup(token).map_err(ErrorInternalServerError);
+        }
+        self.session(request)
+    }
+
+    fn bearer(request: &HttpRequest) -> Option<Uuid> {
+        request
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .and_then(|s| Uuid::parse_str(s.trim()).ok())
-        {
-            return self.lookup(token).map_err(ErrorInternalServerError);
-        }
-        self.session(request)
     }
     pub(crate) fn lookup(&self, token: Uuid) -> io::Result<Option<Client>> {
         self.lock()?
             .query_row(
                 "SELECT id,label,scopes,peer,pending,expires FROM credentials
-             WHERE secret=?1 AND pending=0 AND expires>unixepoch()",
+             WHERE secret=?1 AND pending=0 AND expires>unixepoch()
+             AND NOT EXISTS (SELECT 1 FROM credential_environments e WHERE e.id=credentials.id AND e.selected IS NOT NULL)",
                 [digest(token)],
                 read_client,
             )
@@ -292,10 +325,7 @@ impl BrowserAuth {
     }
 
     pub(crate) fn active(&self, id: &str) -> bool {
-        self.lock().and_then(|db| db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM credentials WHERE id=?1 AND pending=0 AND expires>unixepoch())",
-            [id], |row| row.get(0),
-        ).map_err(io::Error::other)).unwrap_or(false)
+        self.active_in(id, None)
     }
 
     fn redeem(&self, token: Uuid, peer: &str, label: &str) -> io::Result<Option<(Uuid, Client)>> {
@@ -327,7 +357,7 @@ pub(super) async fn session_state(
     request: HttpRequest,
     state: web::Data<ServerState>,
 ) -> Result<HttpResponse, Error> {
-    let mut body = match state.auth.session(&request)? {
+    let mut body = match state.auth.browser(&request)? {
         Some(client) => session_body(&client)?,
         None => json!({"authenticated":false}),
     };
@@ -379,7 +409,11 @@ pub(super) async fn logout(
     request: HttpRequest,
     state: web::Data<ServerState>,
 ) -> Result<HttpResponse, Error> {
-    let Some(client) = state.auth.bearer_or_session(&request)? else {
+    let credential = match BrowserAuth::bearer(&request) {
+        Some(token) => state.auth.lookup(token).map_err(ErrorInternalServerError)?,
+        None => state.auth.browser(&request)?,
+    };
+    let Some(client) = credential else {
         return Ok(unauthorized("invalid_credential"));
     };
     let revoked = state

@@ -14,7 +14,7 @@ use tokio::time::sleep;
 
 use crate::{ServerState, auth};
 
-const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 #[cfg(test)]
 mod antigravity_tests;
@@ -23,10 +23,11 @@ mod commands;
 mod projection;
 mod providers;
 mod queries;
+pub(super) mod shared_access;
 mod terminal;
 #[cfg(test)]
 mod tests;
-mod usage;
+pub(crate) mod usage;
 mod vcs;
 
 #[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -546,7 +547,7 @@ fn environment_config(state: &ServerState) -> io::Result<(Value, Value)> {
 
 fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Value> {
     match subscription {
-        Subscription::Access(current) => state.auth.snapshot(current),
+        Subscription::Access(current) => state.auth.snapshot(current, state.orchestration.environment()),
         Subscription::Config => {
             Ok(json!({ "version": 1, "type": "snapshot", "config": config(state) }))
         }
@@ -715,7 +716,11 @@ async fn reply(
                     "providers:manage"
                 }
                 "server.updateSettings" => "settings:write",
+                "workspace.saveFile" if !client.allows("filesystem:read") => "filesystem:read",
+                "workspace.saveFile" => "filesystem:write",
                 "filesystem.browse"
+                | "workspace.listDirectory"
+                | "workspace.previewFile"
                 | "workspace.referenceFiles"
                 | "subscribeVcsStatus"
                 | "subscribeVcsBranch"
@@ -851,6 +856,15 @@ async fn reply(
                     queries::get_older_settled_threads(state, payload)
                 }
                 "workspace.referenceFiles" => commands::reference_files(state, payload).await,
+                "workspace.listDirectory" | "workspace.previewFile" | "workspace.saveFile" => {
+                    commands::workspace_files(
+                        state,
+                        &tag,
+                        payload,
+                        client.allows("filesystem:write"),
+                    )
+                    .await
+                }
                 "filesystem.browse" => commands::browse(state, payload).await,
                 "projects.mutate" => commands::project(state, payload).await,
                 "orchestration.launchThread" => commands::launch(state, payload, &client.id),

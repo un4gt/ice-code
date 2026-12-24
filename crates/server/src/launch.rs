@@ -273,6 +273,7 @@ pub(crate) fn state_for(
         }}),
     ];
     Ok(ServerState {
+        destinations: Default::default(),
         address,
         web_dir: None,
         dev_url: None,
@@ -287,6 +288,7 @@ pub(crate) fn state_for(
     })
 }
 pub(crate) fn routes(config: &mut web::ServiceConfig) {
+    crate::sharing::gateway::routes(config);
     auth::access::routes(config);
     crate::mcp::shared::configure(config);
     config.service(

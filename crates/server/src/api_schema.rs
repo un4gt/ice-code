@@ -207,6 +207,64 @@ fn paths() -> Value {
         }),
     );
     map.insert(
+        "/api/auth/environments".into(),
+        json!({"get":{
+            "tags":["Auth"], "operationId":"listSessionEnvironments",
+            "summary":"List only the environments granted to this browser session",
+            "security":[{"sessionCookie":[]}],
+            "responses":{
+                "200":{"description":"Authorized environments and the selected environment","content":{"application/json":{"schema":{
+                    "type":"object","required":["activeEnvironmentId","environments"],
+                    "properties":{
+                        "activeEnvironmentId":{"type":"string","format":"uuid"},
+                        "environments":{"type":"array","items":{"type":"object","required":["id","label","online"],"properties":{
+                            "id":{"type":"string","format":"uuid"},"label":{"type":"string"},"online":{"type":"boolean"}
+                        }}}
+                    }
+                }}}},
+                "401":{"description":"Pairing required"}
+            }
+        }}),
+    );
+    map.insert(
+        "/api/auth/environments/{id}/usage".into(),
+        json!({"post":{
+            "tags":["Auth"],"operationId":"getSessionEnvironmentUsage",
+            "summary":"Read a granted environment's usage without switching the session",
+            "description":"Requires diagnostics:read. The request and result match server.getUsageSummary.",
+            "security":[{"sessionCookie":[]}],
+            "parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}],
+            "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["sinceDay","untilDay","timeZone"]}}}},
+            "responses":{
+                "200":{"description":"UsageSummary","content":{"application/json":{"schema":{"type":"object"}}}},
+                "400":{"description":"Invalid usage query"},
+                "401":{"description":"Pairing required"},
+                "403":{"description":"Missing diagnostics:read or environment outside the link's scope"},
+                "503":{"description":"Environment offline or permissions unavailable"}
+            }
+        }}),
+    );
+    map.insert(
+        "/api/auth/environment".into(),
+        json!({"post":{
+            "tags":["Auth"], "operationId":"selectSessionEnvironment",
+            "summary":"Select an authorized environment for this session and reconnect its clients",
+            "security":[{"sessionCookie":[]}],
+            "requestBody":{"required":true,"content":{"application/json":{"schema":{
+                "type":"object","additionalProperties":false,"required":["environmentId"],
+                "properties":{"environmentId":{"type":"string","format":"uuid"}}
+            }}}},
+            "responses":{
+                "200":{"description":"Selected environment","content":{"application/json":{"schema":{
+                    "type":"object","required":["activeEnvironmentId"],"properties":{"activeEnvironmentId":{"type":"string","format":"uuid"}}
+                }}}},
+                "401":{"description":"Pairing required"},
+                "403":{"description":"Environment is outside the link's scope"},
+                "503":{"description":"Selected environment is offline or could not grant the requested permissions"}
+            }
+        }}),
+    );
+    map.insert(
         "/api/auth/logout".into(),
         json!({
             "post": {
@@ -228,7 +286,7 @@ fn paths() -> Value {
                 "tags": ["Auth"],
                 "operationId": "createPairingToken",
                 "summary": "Issue a one-time pairing token",
-                "description": "Requires session cookie with `access:write`. Requested scopes must be a subset of the caller's scopes.",
+                "description": "Requires access:write. Permissions and environments must be subsets of the caller's grants. Omitting environmentIds shares only the selected environment.",
                 "security": [{ "sessionCookie": [] }],
                 "x-ice-required-scopes": ["access:write"],
                 "requestBody": json_body("#/components/schemas/CreatePairingTokenRequest"),
@@ -669,6 +727,7 @@ fn schemas(scopes: &[&str]) -> Value {
             "additionalProperties": false,
             "properties": {
                 "label": { "type": "string", "maxLength": 160, "default": "" },
+                "environmentIds": { "type":"array", "minItems":1, "uniqueItems":true, "items":{"type":"string","format":"uuid"} },
                 "scopes": {
                     "type": "array",
                     "minItems": 1,
@@ -758,6 +817,23 @@ fn schemas(scopes: &[&str]) -> Value {
         }),
     );
     map.insert(
+        "ProviderFailure".into(),
+        json!({
+            "type": "object",
+            "description": "Safe provider diagnostics. Fall back to error or lastError for unknown codes or stages.",
+            "required": ["code", "stage"],
+            "properties": {
+                "code": { "type": "string", "enum": [
+                    "model_options_unavailable", "model_not_offered", "reasoning_options_unavailable",
+                    "reasoning_not_offered", "setting_not_applied", "auth_required", "session_not_found",
+                    "request_timeout", "agent_disconnected", "agent_error"
+                ] },
+                "stage": { "type": "string", "enum": ["connect", "new", "resume", "configure", "prompt"] },
+                "rpcCode": { "type": "integer" }
+            }
+        }),
+    );
+    map.insert(
         "ThreadShell".into(),
         json!({
             "type": "object",
@@ -780,6 +856,7 @@ fn schemas(scopes: &[&str]) -> Value {
                 "latestRunId": { "type": ["string", "null"], "format": "uuid" },
                 "latestRunStopRequested": { "type": "boolean" },
                 "lastError": { "type": ["string", "null"] },
+                "iceLastProviderFailure": { "$ref": "#/components/schemas/ProviderFailure" },
                 "lastErrorClass": { "type": ["string", "null"], "enum": ["usage_limit", null] },
                 "pendingRuntimeRequest": { "type": ["object", "null"] },
                 "latestVisibleMessage": { "type": ["object", "null"] },
@@ -976,7 +1053,17 @@ fn schemas(scopes: &[&str]) -> Value {
                 "thread": { "type": "object" },
                 "iceSubagents": { "type": "array", "items": { "type": "object" } },
                 "subagents": { "type": "array", "items": { "$ref": "#/components/schemas/SubagentRecord" } },
-                "runs": { "type": "array", "items": { "type": "object" } },
+                "runs": { "type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "error": { "type": ["string", "null"] },
+                        "iceProviderFailure": { "$ref": "#/components/schemas/ProviderFailure" },
+                        "iceCanRetryUnsent": {
+                            "type": "boolean",
+                            "description": "Offer message.retry-unsent only when true. Never retry automatically."
+                        }
+                    }
+                } },
                 "messages": { "type": "array", "items": { "type": "object" } },
                 "turnItems": { "type": "array", "items": { "$ref": "#/components/schemas/TurnItem" } },
                 "visibleTurnItems": { "type": "array", "items": { "type": "object" } },
@@ -1054,7 +1141,8 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
                 "untilTime": "optional date-time",
                 "awaitRefresh": "optional boolean",
                 "provisional": "optional boolean",
-                "modelFilter": "optional { include?: Array<{ provider?, model }>, exclude?: Array<{ provider?, model }> }"
+                "modelFilter": "optional { include?: Array<{ provider?, model }>, exclude?: Array<{ provider?, model }> }",
+                "priceOverrides": "optional per-request model prices or mappings, keyed by model (map_to, input, cache_read, cache_write, output)"
             },
             "response": "UsageSummary"
         }),
@@ -1196,7 +1284,7 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
         "assets.createUrl".into(),
         json!({
             "kind": "request",
-            "scope": "orchestration:read (plus filesystem:read for project-favicon, workspace-file, media-file, and draft-workspace-file)",
+            "scope": "orchestration:read (plus filesystem:read for project-favicon, workspace-file, workspace-download, media-file, and draft-workspace-file)",
             "payload": {
                 "resource": {
                     "discriminator": "_tag",
@@ -1204,6 +1292,7 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
                         "attachment": { "attachmentId": "uuid", "fileName": "optional string", "mimeType": "optional string", "disposition": "optional 'inline' | 'attachment'" },
                         "project-favicon": { "cwd": "string", "path": "optional string" },
                         "workspace-file": { "threadId": "string", "path": "string" },
+                        "workspace-download": { "threadId": "string", "path": "workspace file, always served as attachment" },
                         "media-file": { "threadId": "string", "path": "string", "disposition": "optional 'attachment'" },
                         "draft-workspace-file": { "cwd": "string", "path": "string" }
                     }
@@ -1361,6 +1450,7 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
                         "deliveryIntent": "optional 'auto' | 'steer' | 'restart'",
                         "freshContext": "optional boolean"
                     },
+                    "message.retry-unsent": { "threadId": "string", "runId": "uuid (latest failed run with iceCanRetryUnsent)" },
                     "queued-run.edit": { "threadId": "string", "runId": "uuid", "text": "string", "attachments": "optional Attachment[]" },
                     "queued-run.cancel": { "threadId": "string", "runId": "uuid" },
                     "queued-run.start": { "threadId": "string", "runId": "uuid" },
@@ -1409,6 +1499,33 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
             "scope": "filesystem:read",
             "payload": { "partialPath": "string", "cwd": "optional string" },
             "response": { "parentPath": "string", "entries": "Array<{ name: string, fullPath: string }>" }
+        }),
+    );
+    for (method, response) in [
+        (
+            "workspace.listDirectory",
+            "Array<{ path: string, kind: 'directory' | 'file' }>",
+        ),
+        (
+            "workspace.previewFile",
+            "{ text: string | null, byteLen: number, truncated: boolean, revision?: string (only for writable complete UTF-8 text) }",
+        ),
+    ] {
+        ops.insert(method.into(), json!({
+            "kind": "request",
+            "scope": "filesystem:read",
+            "payload": { "projectId": "string", "threadId": "optional string", "path": "relative path in project or thread worktree" },
+            "response": response
+        }));
+    }
+    ops.insert(
+        "workspace.saveFile".into(),
+        json!({
+            "kind": "request",
+            "scope": "filesystem:write",
+            "x-ice-required-scopes": ["filesystem:read", "filesystem:write"],
+            "payload": { "projectId": "string", "threadId": "optional string", "path": "relative path in project or thread worktree", "expectedRevision": "string from workspace.previewFile", "text": "complete UTF-8 text up to 1 MiB" },
+            "response": { "revision": "new string revision" }
         }),
     );
     ops.insert(

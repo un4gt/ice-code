@@ -11,6 +11,7 @@ use std::{
 
 use actix_web::{HttpRequest, HttpResponse, http::header, web};
 use ice::orchestration::Attachment;
+use ice_workspace::files::ThreadImage;
 use image::ImageReader;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,9 +31,17 @@ pub(crate) struct AssetRegistry {
     grants: Mutex<HashMap<String, GrantedAsset>>,
 }
 
+#[derive(Clone)]
+enum AssetFile {
+    Contained {
+        root: PathBuf,
+        relative_path: PathBuf,
+    },
+    ThreadImage(ThreadImage),
+}
+
 struct GrantedAsset {
-    root: PathBuf,
-    relative_path: PathBuf,
+    file: AssetFile,
     url_name: String,
     download_name: String,
     mime_type: String,
@@ -60,6 +69,8 @@ enum AssetResource {
     #[serde(rename_all = "camelCase")]
     WorkspaceFile { thread_id: String, path: String },
     #[serde(rename_all = "camelCase")]
+    WorkspaceDownload { thread_id: String, path: String },
+    #[serde(rename_all = "camelCase")]
     MediaFile {
         thread_id: String,
         path: String,
@@ -72,8 +83,7 @@ enum AssetResource {
 }
 
 struct AssetLookup {
-    root: PathBuf,
-    relative_path: PathBuf,
+    file: AssetFile,
     mime_type: String,
     download_name: String,
     inline: bool,
@@ -115,8 +125,7 @@ impl AssetRegistry {
             return Ok(None);
         }
         Ok(Some(AssetLookup {
-            root: entry.root.clone(),
-            relative_path: entry.relative_path.clone(),
+            file: entry.file.clone(),
             mime_type: entry.mime_type.clone(),
             download_name: entry.download_name.clone(),
             inline: entry.inline,
@@ -158,21 +167,35 @@ pub(super) async fn create_url(
                 .map_err(io::Error::other)??
         }
         AssetResource::WorkspaceFile { thread_id, path } => {
+            thread_media(state, &thread_id, path, true).await?
+        }
+        AssetResource::WorkspaceDownload { thread_id, path } => {
             let root = thread_root(state, &thread_id)?;
-            actix_web::web::block(move || inspect_workspace_media(root, &path, true))
-                .await
-                .map_err(io::Error::other)??
+            actix_web::web::block(move || {
+                let (root, file, relative) = resolve_contained_file(&root, &path)?;
+                inspect_file_asset(
+                    root,
+                    file,
+                    relative,
+                    "application/octet-stream".into(),
+                    false,
+                )
+            })
+            .await
+            .map_err(io::Error::other)??
         }
         AssetResource::MediaFile {
             thread_id,
             path,
             disposition,
         } => {
-            let root = thread_root(state, &thread_id)?;
-            let inline = disposition.as_deref() != Some("attachment");
-            actix_web::web::block(move || inspect_workspace_media(root, &path, inline))
-                .await
-                .map_err(io::Error::other)??
+            thread_media(
+                state,
+                &thread_id,
+                path,
+                disposition.as_deref() != Some("attachment"),
+            )
+            .await?
         }
         AssetResource::DraftWorkspaceFile { cwd, path } => {
             let root = super::known_cwd_root(state, &cwd)?;
@@ -189,8 +212,7 @@ pub(super) async fn create_url(
     };
 
     let (relative_url, expires_at) = state.assets.mint(GrantedAsset {
-        root: resolved.root,
-        relative_path: resolved.relative_path,
+        file: resolved.file,
         url_name: resolved.url_name,
         download_name: resolved.download_name,
         mime_type: resolved.mime_type,
@@ -222,8 +244,7 @@ pub(crate) async fn serve(
     let _ = request;
     let (token, name) = path.into_inner();
     let Some(AssetLookup {
-        root,
-        relative_path,
+        file,
         mime_type,
         download_name,
         inline,
@@ -234,9 +255,7 @@ pub(crate) async fn serve(
     else {
         return Ok(HttpResponse::NotFound().finish());
     };
-    let Ok(Ok(bytes)) =
-        actix_web::web::block(move || read_contained_asset(&root, &relative_path)).await
-    else {
+    let Ok(Ok(bytes)) = actix_web::web::block(move || read_asset(file)).await else {
         return Ok(HttpResponse::NotFound().finish());
     };
     let normalized_mime = normalize_mime_type(&mime_type);
@@ -272,8 +291,7 @@ pub(crate) async fn serve(
 }
 
 struct ResolvedAsset {
-    root: PathBuf,
-    relative_path: PathBuf,
+    file: AssetFile,
     url_name: String,
     download_name: String,
     mime_type: String,
@@ -364,10 +382,12 @@ fn inspect_resolved_attachment(
         Some("inline") => true,
         _ => is_safe_inline_mime(&mime_type),
     };
-    let image_dimensions = read_image_dimensions(&canonical_path, &mime_type);
+    let image_dimensions = read_image_dimensions(&mime_type, || fs::File::open(&canonical_path));
     Ok(ResolvedAsset {
-        root: canonical_root,
-        relative_path,
+        file: AssetFile::Contained {
+            root: canonical_root,
+            relative_path,
+        },
         url_name: safe_url_name(&download_name),
         download_name,
         mime_type,
@@ -433,6 +453,55 @@ fn thread_root(state: &ServerState, thread_id: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| missing("Thread"))
 }
 
+async fn thread_media(
+    state: &ServerState,
+    thread_id: &str,
+    path: String,
+    inline: bool,
+) -> io::Result<ResolvedAsset> {
+    let requested = Path::new(&path);
+    if requested.is_absolute()
+        && let Some(image) = state.orchestration.read(|ws| {
+            let thread = ws.threads.get(thread_id)?;
+            let directories = state.orchestration.thread_image_directories(thread);
+            ThreadImage::resolve(&directories, requested)
+        })?
+    {
+        return web::block(move || inspect_thread_image(image, &path, inline))
+            .await
+            .map_err(io::Error::other)?;
+    }
+    let root = thread_root(state, thread_id)?;
+    web::block(move || inspect_workspace_media(root, &path, inline))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn inspect_thread_image(image: ThreadImage, path: &str, inline: bool) -> io::Result<ResolvedAsset> {
+    let file = image.open().map_err(|_| missing("Asset"))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_ASSET_BYTES {
+        return Err(missing("Asset"));
+    }
+    let path = Path::new(path);
+    let download_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| missing("Asset"))?
+        .to_owned();
+    let mime_type = normalize_mime_type(mime_for_path(path));
+    Ok(ResolvedAsset {
+        file: AssetFile::ThreadImage(image),
+        url_name: safe_url_name(&download_name),
+        download_name,
+        image_dimensions: read_image_dimensions(&mime_type, || Ok(file)),
+        mime_type,
+        inline,
+        source_path: None,
+        file_revision: file_revision(&metadata),
+    })
+}
+
 fn inspect_favicon(root: PathBuf, relative_or_abs: String) -> io::Result<ResolvedAsset> {
     let (canonical_root, path, relative_path) = resolve_contained_file(&root, &relative_or_abs)?;
     let mime_type = normalize_mime_type(mime_for_path(&path));
@@ -481,10 +550,12 @@ fn inspect_file_asset(
         let rel = relative_path.to_string_lossy().replace('\\', "/");
         (!rel.is_empty()).then_some(rel)
     };
-    let image_dimensions = read_image_dimensions(&path, &mime_type);
+    let image_dimensions = read_image_dimensions(&mime_type, || fs::File::open(&path));
     Ok(ResolvedAsset {
-        root: canonical_root,
-        relative_path,
+        file: AssetFile::Contained {
+            root: canonical_root,
+            relative_path,
+        },
         url_name: safe_url_name(&download_name),
         download_name,
         mime_type,
@@ -537,8 +608,14 @@ fn strip_normal_relative(canonical_root: &Path, canonical_file: &Path) -> io::Re
     Ok(relative.to_owned())
 }
 
-fn read_contained_asset(root: &Path, relative_path: &Path) -> io::Result<Vec<u8>> {
-    let file = open_contained_file(root, relative_path)?;
+fn read_asset(asset: AssetFile) -> io::Result<Vec<u8>> {
+    let file = match asset {
+        AssetFile::Contained {
+            root,
+            relative_path,
+        } => open_contained_file(&root, &relative_path)?,
+        AssetFile::ThreadImage(image) => image.open()?,
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_ASSET_BYTES {
         return Err(missing("Asset"));
@@ -678,15 +755,17 @@ fn open_contained_file(root: &Path, relative_path: &Path) -> io::Result<fs::File
     fs::File::open(&canonical_file)
 }
 
-fn read_image_dimensions(path: &Path, mime_type: &str) -> Option<(u32, u32)> {
+fn read_image_dimensions(
+    mime_type: &str,
+    open: impl FnOnce() -> io::Result<fs::File>,
+) -> Option<(u32, u32)> {
     if !matches!(
         mime_type,
         "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" | "image/x-icon"
     ) {
         return None;
     }
-    ImageReader::open(path)
-        .ok()?
+    ImageReader::new(io::BufReader::new(open().ok()?))
         .with_guessed_format()
         .ok()?
         .into_dimensions()

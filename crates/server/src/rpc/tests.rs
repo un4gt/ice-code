@@ -106,6 +106,106 @@ async fn published_html_requires_session_and_reply_reference() -> io::Result<()>
 }
 
 #[actix_web::test]
+async fn thread_images_stay_bound_to_the_native_conversation() -> io::Result<()> {
+    use crate::provider::antigravity::profile;
+    use std::fs;
+
+    let temp = tempfile::tempdir()?;
+    let root = ice::workspace::open_directory(temp.path(), temp.path(), false)?;
+    let project = root.join("checkout");
+    fs::create_dir(&project)?;
+    let service = Orchestration::open(&root)?;
+    let state = web::Data::new(launch::state_for(
+        ([127, 0, 0, 1], 3823).into(),
+        service.clone(),
+        auth::BrowserAuth::open(&root, 3823, Some(Uuid::new_v4()))?,
+        &root,
+        root.clone(),
+        false,
+    )?);
+    let native = Uuid::new_v4().to_string();
+    service.edit(|ws| {
+        ws.add_project("p".into(), project, "Project".into(), None)?;
+        for (id, instance, session) in [
+            ("t", "antigravity", native.clone()),
+            ("other", "antigravity", Uuid::new_v4().to_string()),
+            ("different-provider", "codex", native.clone()),
+        ] {
+            let model = ModelSelection {
+                instance_id: instance.into(),
+                model: "test".into(),
+            };
+            ws.open_thread(id.into(), "p".into(), id.into(), model)?;
+            ws.thread_mut(id)?.native_id = Some(session);
+        }
+        Ok(())
+    })?;
+    let directory = profile::active_root(service.userdata(), "antigravity", false)
+        .join(profile::app_data_name(false))
+        .join("brain")
+        .join(&native);
+    fs::create_dir_all(directory.join(".system_generated"))?;
+    let image = directory.join("concept.png");
+    image::RgbaImage::new(2, 3)
+        .save(&image)
+        .map_err(io::Error::other)?;
+    let client = test_client("viewer");
+    let request = |id: &str, path: &std::path::Path, kind: &str| {
+        assets::create_url(
+            &state,
+            &client,
+            json!({"resource": {
+                "_tag": kind, "threadId": id, "path": path
+            }}),
+        )
+    };
+    for id in ["other", "different-provider"] {
+        assert!(request(id, &image, "workspace-file").await.is_err());
+    }
+    assert!(request("t", &image, "workspace-download").await.is_err());
+    for relative in [
+        "hidden.json",
+        ".hidden.png",
+        ".system_generated/test.png",
+        "../sibling.png",
+    ] {
+        let outside = directory.join(relative);
+        fs::copy(&image, &outside)?;
+        assert!(request("t", &outside, "media-file").await.is_err());
+    }
+    let grant = request("t", &image, "workspace-file").await?;
+    assert_eq!(grant["imageDimensions"], json!({"width":2,"height":3}));
+    let url = grant["relativeUrl"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing image grant"))?;
+    let app =
+        test::init_service(App::new().app_data(state.clone()).configure(launch::routes)).await;
+    let get = || test::TestRequest::get().uri(url).to_request();
+    assert_eq!(
+        test::call_and_read_body(&app, get()).await,
+        fs::read(&image)?
+    );
+
+    // Replacing the directory after the grant must not redirect it to another session.
+    let moved = directory.with_file_name("other");
+    fs::rename(&directory, &moved)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&moved, &directory)?;
+    #[cfg(windows)]
+    {
+        let result = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&directory)
+            .arg(&moved)
+            .output()?;
+        assert!(result.status.success());
+    }
+    assert_eq!(test::call_service(&app, get()).await.status(), 404);
+    assert!(request("t", &image, "media-file").await.is_err());
+    Ok(())
+}
+
+#[actix_web::test]
 async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -448,6 +548,62 @@ async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()>
         .await
         .is_err()
     );
+
+    let download = json!({"resource": {
+        "_tag": "workspace-download", "threadId": "t1", "path": "favicon.png"
+    }});
+    let mut restricted = client.clone();
+    restricted.scopes.retain(|scope| scope != "filesystem:read");
+    assert_eq!(
+        assets::create_url(&state, &restricted, download.clone())
+            .await
+            .expect_err("missing file permission")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let grant = assets::create_url(&state, &client, download).await?;
+    let url = grant["relativeUrl"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing download URL"))?;
+    let response = test::call_service(&app, test::TestRequest::get().uri(url).to_request()).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("attachment;"))
+    );
+    for method in ["workspace.listDirectory", "workspace.previewFile"] {
+        let request = ClientMessage::Request {
+            id: RequestId::Number(3),
+            tag: method.into(),
+            payload: json!({"projectId": "p1", "threadId": "t1", "path": "favicon.png"}),
+            is_notification: false,
+        };
+        let denied = reply(request, &restricted, &state, &mut subs, &mut HashMap::new()).await;
+        assert_eq!(
+            denied.as_ref().map(|r| &r["exit"]["_tag"]),
+            Some(&json!("Failure"))
+        );
+        assert!(
+            commands::workspace_files(
+                &state,
+                method,
+                json!({"projectId":"p1", "threadId":"unknown", "path":"favicon.png"}),
+                false,
+            )
+            .await
+            .is_err()
+        );
+    }
 
     // Non-empty thread delete + project.delete (requires force when non-empty)
     assert!(

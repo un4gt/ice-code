@@ -12,12 +12,20 @@ pub(crate) struct LocalEnvironment(EnvironmentIdentity);
 impl LocalEnvironment {
     pub(crate) fn load(state_dir: &Path) -> io::Result<Self> {
         let id = load_environment_id(state_dir)?;
-        let name = hostname::get()
-            .ok()
-            .and_then(|name| name.into_string().ok())
-            .map(|name| name.trim().to_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "ice code".into());
+        // A WSL distribution often has exactly the same hostname as its Windows host.
+        let distro = std::env::var("WSL_DISTRO_NAME").ok();
+        let name = if cfg!(target_os = "linux")
+            && let Some(distro) = distro.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            format!("WSL · {distro}")
+        } else {
+            hostname::get()
+                .ok()
+                .and_then(|name| name.into_string().ok())
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "ice code".into())
+        };
         Ok(Self(EnvironmentIdentity { id, name }))
     }
 }

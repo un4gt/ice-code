@@ -4,12 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ice::orchestration::{Attachment, AttachmentKind};
+use ice::orchestration::{Attachment, AttachmentKind, Thread};
+use ice_workspace::attachments::ThreadStorage;
 use image::{ImageReader, Limits};
 use tempfile::{Builder, TempDir};
 use uuid::Uuid;
 
-use super::Session;
+use super::{Orchestration, ProviderDriver, Session};
 
 pub use ice::client::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};
 
@@ -150,7 +151,52 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 pub(crate) use ice_workspace::attachments::{original, valid_name};
 
+impl Orchestration {
+    pub(crate) fn thread_image_directories(&self, thread: &Thread) -> Vec<PathBuf> {
+        use crate::provider::antigravity::profile;
+
+        let id = &thread.model.instance_id;
+        let Some(native) = thread
+            .native_id
+            .as_deref()
+            .and_then(|id| Uuid::try_parse(id).ok())
+        else {
+            return Vec::new();
+        };
+        if !self
+            .catalog
+            .borrow()
+            .get(id)
+            .is_some_and(|provider| provider.driver == ProviderDriver::Antigravity)
+        {
+            return Vec::new();
+        }
+        let directory = |environment_auth| {
+            profile::active_root(self.userdata(), id, environment_auth)
+                .join(profile::app_data_name(environment_auth))
+                .join("brain")
+                .join(native.to_string())
+        };
+        // Only the built-in instance can use the CLI profile. History may load
+        // before runtime detection or after switching to the managed profile.
+        let mut directories = vec![directory(false)];
+        if id == "antigravity" {
+            directories.push(directory(true));
+        }
+        directories
+    }
+}
+
 impl Session {
+    pub fn thread_storage(&self, thread: Option<&Thread>) -> ThreadStorage<'_> {
+        ThreadStorage {
+            attachments: self.attachment_storage(),
+            image_directories: thread
+                .map(|thread| self.0.thread_image_directories(thread))
+                .unwrap_or_default(),
+        }
+    }
+
     pub fn attachment_storage(&self) -> ice_workspace::attachments::Storage<'_> {
         ice_workspace::attachments::Storage {
             userdata: self.data_directory(),

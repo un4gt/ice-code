@@ -71,6 +71,73 @@ pub(super) async fn reference_files(state: &ServerState, payload: Value) -> io::
     Ok(json!(files))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspacePath {
+    project_id: String,
+    thread_id: Option<String>,
+    path: PathBuf,
+    expected_revision: Option<String>,
+    text: Option<String>,
+}
+
+pub(super) async fn workspace_files(
+    state: &ServerState,
+    method: &str,
+    payload: Value,
+    can_write: bool,
+) -> io::Result<Value> {
+    let WorkspacePath {
+        project_id,
+        thread_id,
+        path,
+        expected_revision,
+        text,
+    } = decode(payload)?;
+    let root = state
+        .orchestration
+        .read(|ws| {
+            let project = ws.projects.get(&project_id)?;
+            if let Some(id) = &thread_id {
+                let thread = ws.threads.get(id).filter(|t| t.project_id == project_id)?;
+                if let Some(checkout) = &thread.metadata.worktree_path {
+                    return Some(checkout.clone());
+                }
+            }
+            Some(project.root.clone())
+        })?
+        .ok_or_else(|| missing("Project or thread in this environment"))?;
+    let list = method == "workspace.listDirectory";
+    let save = method == "workspace.saveFile";
+    actix_web::web::block(move || {
+        let files = ice_workspace::files::WorkspaceFiles(root);
+        if list {
+            serde_json::to_value(files.list_directory(&path)?).map_err(io::Error::other)
+        } else if save {
+            if !can_write {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Permission required: filesystem:write",
+                ));
+            }
+            let revision = files.save_text(
+                &path,
+                &expected_revision.ok_or_else(|| missing("File revision"))?,
+                &text.ok_or_else(|| missing("File contents"))?,
+            )?;
+            Ok(json!({ "revision": revision }))
+        } else {
+            let mut preview = files.preview(&path)?;
+            if !can_write {
+                preview.revision = None;
+            }
+            serde_json::to_value(preview).map_err(io::Error::other)
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 pub(super) async fn browse(state: &ServerState, payload: Value) -> io::Result<Value> {
     let input: Browse = decode(payload)?;
     let cwd = input.cwd.unwrap_or_else(|| state.cwd.clone());
@@ -844,6 +911,9 @@ pub(super) async fn dispatch(
             }
             sequence
         }
+        ThreadCommand::RetryUnsent { thread_id, run_id } => {
+            service.retry_unsent(&thread_id, run_id)?
+        }
         ThreadCommand::CancelQueued { thread_id, run_id } => {
             service.change_queued(&thread_id, run_id, QueueChange::Cancel, |_| Ok(()))?
         }
@@ -1095,6 +1165,8 @@ enum ThreadCommand {
         #[serde(flatten)]
         message: TextInput,
     },
+    #[serde(rename = "message.retry-unsent")]
+    RetryUnsent { thread_id: String, run_id: Uuid },
     #[serde(rename = "queued-run.edit")]
     EditQueued {
         thread_id: String,

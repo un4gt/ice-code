@@ -27,6 +27,7 @@ struct ServerState {
     web_dir: Option<PathBuf>,
     dev_url: Option<Url>,
     auth: Arc<auth::BrowserAuth>,
+    destinations: sharing::gateway::Destinations,
     assets: Arc<rpc::assets::AssetRegistry>,
     environment: Value,
     config: Value,

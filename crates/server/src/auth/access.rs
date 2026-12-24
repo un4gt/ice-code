@@ -18,7 +18,7 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
 fn manage(request: &HttpRequest, state: &ServerState) -> actix_web::Result<Client> {
     let client = state
         .auth
-        .session(request)?
+        .browser(request)?
         .ok_or_else(|| actix_web::error::ErrorUnauthorized("Session credential required"))?;
     if !client.allows("access:write") {
         return Err(actix_web::error::ErrorForbidden(
@@ -31,6 +31,8 @@ fn manage(request: &HttpRequest, state: &ServerState) -> actix_web::Result<Clien
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LinkRequest {
+    #[serde(rename = "environmentIds")]
+    environment_ids: Option<Vec<Uuid>>,
     #[serde(default)]
     label: String,
     #[serde(default = "standard_scopes")]
@@ -42,16 +44,62 @@ async fn create(
     state: web::Data<ServerState>,
     input: web::Json<LinkRequest>,
 ) -> actix_web::Result<HttpResponse> {
-    let caller = manage(&request, &state)?;
+    let caller = state
+        .auth
+        .browser(&request)?
+        .ok_or_else(|| actix_web::error::ErrorUnauthorized("Pairing required"))?;
+    if !caller.allows("access:write") {
+        return Err(actix_web::error::ErrorForbidden(
+            "Permission required: access:write",
+        ));
+    }
     if let Some(scope) = input.scopes.iter().find(|scope| !caller.allows(scope)) {
         return Err(actix_web::error::ErrorForbidden(format!(
             "Permission required: {scope}"
         )));
     }
+    let local = state.orchestration.environment();
+    let selected = state
+        .auth
+        .selected(&caller.id)
+        .map_err(ErrorInternalServerError)?
+        .unwrap_or(local.id);
+    let allowed = state
+        .auth
+        .environments(&caller.id, local)
+        .map_err(ErrorInternalServerError)?;
+    let ids = input
+        .environment_ids
+        .as_deref()
+        .unwrap_or(std::slice::from_ref(&selected));
+    if ids.is_empty() || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
+        return Err(actix_web::error::ErrorBadRequest(
+            "Select one or more distinct environments",
+        ));
+    }
+    let mut choices = Vec::new();
+    for id in ids {
+        let env = allowed.iter().find(|env| env.id == *id).ok_or_else(|| {
+            actix_web::error::ErrorForbidden("Environment is outside this link's scope")
+        })?;
+        if *id != local.id && !state.destinations.online(*id) {
+            return Err(actix_web::error::ErrorServiceUnavailable(
+                "Selected environment is offline",
+            ));
+        }
+        choices.push(env.clone());
+    }
+    let first = choices[0].id;
     let token = Uuid::new_v4();
     let link = state
         .auth
-        .issue(token, &input.label, &input.scopes)
+        .issue_for(
+            token,
+            &input.label,
+            &input.scopes,
+            &choices,
+            (first != local.id).then_some(first),
+        )
         .map_err(|err| {
             if err.kind() == io::ErrorKind::InvalidInput {
                 actix_web::error::ErrorBadRequest(err)
@@ -59,7 +107,11 @@ async fn create(
                 ErrorInternalServerError(err)
             }
         })?;
-    let mut body = json!({"id":link.id, "credential":token.to_string(), "expiresAt":iso_time(link.expires).map_err(ErrorInternalServerError)?});
+    let mut body = json!({
+        "id": link.id,
+        "credential": token.to_string(),
+        "expiresAt": iso_time(link.expires).map_err(ErrorInternalServerError)?
+    });
     if !link.label.is_empty() {
         body["label"] = json!(link.label);
     }
@@ -84,10 +136,15 @@ async fn revoke_link(
     state: web::Data<ServerState>,
     input: web::Json<LinkId>,
 ) -> actix_web::Result<HttpResponse> {
-    manage(&req, &state)?;
+    let caller = manage(&req, &state)?;
     let count = state
         .auth
-        .revoke(Some(&input.id), Some(true), None)
+        .revoke_managed(
+            &caller.id,
+            state.orchestration.environment(),
+            Some(&input.id),
+            true,
+        )
         .map_err(ErrorInternalServerError)?;
     Ok(HttpResponse::Ok().json(json!({"revoked": count != 0})))
 }
@@ -105,7 +162,12 @@ async fn revoke_client(
     }
     let count = state
         .auth
-        .revoke(Some(&input.session_id), Some(false), Some(&caller.id))
+        .revoke_managed(
+            &caller.id,
+            state.orchestration.environment(),
+            Some(&input.session_id),
+            false,
+        )
         .map_err(ErrorInternalServerError)?;
     Ok(HttpResponse::Ok().json(json!({"revoked": count != 0})))
 }
@@ -117,7 +179,7 @@ async fn revoke_others(
     let caller = manage(&req, &state)?;
     let count = state
         .auth
-        .revoke(None, Some(false), Some(&caller.id))
+        .revoke_managed(&caller.id, state.orchestration.environment(), None, false)
         .map_err(ErrorInternalServerError)?;
     Ok(HttpResponse::Ok().json(json!({"revokedCount":count})))
 }
@@ -143,7 +205,41 @@ impl BrowserAuth {
         })
     }
 
-    pub(crate) fn snapshot(&self, current: &str) -> io::Result<Value> {
+    fn revoke_managed(
+        &self,
+        current: &str,
+        local: &ice::environment::EnvironmentIdentity,
+        target: Option<&str>,
+        pending: bool,
+    ) -> io::Result<usize> {
+        let ids = self.managed_ids(current, local)?;
+        let mut db = self.lock()?;
+        let transaction = db.transaction().map_err(io::Error::other)?;
+        let mut removed = 0;
+        for id in ids {
+            if id == current || target.is_some_and(|target| target != id) {
+                continue;
+            }
+            removed += transaction
+                .execute(
+                    "DELETE FROM credentials WHERE id = ?1 AND pending = ?2",
+                    params![id, pending],
+                )
+                .map_err(io::Error::other)?;
+        }
+        transaction.commit().map_err(io::Error::other)?;
+        if removed > 0 {
+            self.changed();
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        current: &str,
+        local: &ice::environment::EnvironmentIdentity,
+    ) -> io::Result<Value> {
+        let visible = self.managed_ids(current, local)?;
         let db = self.lock()?;
         let mut rows = db
             .prepare(
@@ -165,6 +261,9 @@ impl BrowserAuth {
         let mut clients = Vec::new();
         for row in rows {
             let (client, connected, last_connected) = row.map_err(io::Error::other)?;
+            if !visible.contains(&client.id) {
+                continue;
+            }
             let mut item = json!({"subject":"one-time-token","permissions":client.scopes,
                 "scopes":client.legacy_scopes(),"expiresAt":iso_time(client.expires)?});
             if client.pending {

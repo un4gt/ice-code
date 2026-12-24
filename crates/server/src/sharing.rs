@@ -11,6 +11,9 @@ use rusqlite::OptionalExtension;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+pub(crate) mod gateway;
+pub use gateway::Destination;
+
 pub use crate::auth::{Client, SCOPES, standard_scopes};
 use crate::{ServerState, auth::BrowserAuth, launch, local::Session};
 
@@ -107,6 +110,7 @@ impl Sharing {
             false,
         )?;
         state.web_dir = launch::discover_web_dir();
+        state.destinations.watch_sessions(&state.auth);
         let local = listen(socket, String::new(), &state)?;
         let mut sharing = Self {
             runtime: tokio::runtime::Handle::current(),
@@ -472,6 +476,7 @@ fn listen(socket: TcpListener, label: String, state: &ServerState) -> io::Result
             .app_data(state.clone())
             .app_data(web::JsonConfig::default().limit(4096))
             .wrap(middleware::Compress::default())
+            .wrap(middleware::from_fn(gateway::route))
             .wrap(middleware::from_fn(launch::check_origin))
             .configure(launch::routes)
     })
@@ -533,6 +538,230 @@ mod tests {
             ranked.get(1),
             Some(&("Tailscale".to_owned(), Ipv4Addr::new(100, 88, 12, 5)))
         );
+    }
+
+    #[actix_web::test]
+    async fn scoped_usage_keeps_the_browser_on_its_current_environment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+
+        async fn pair(
+            client: &Client,
+            host: &Sharing,
+            link: PairingLink,
+        ) -> Result<(url::Url, String), Box<dyn std::error::Error>> {
+            let address = host.local_address();
+            let origin = url::Url::parse(&format!("http://{address}/"))?;
+            let url = link.url(address);
+            let (_, credential) = url.split_once("#token=").ok_or("missing token")?;
+            let response = client
+                .request(Method::POST, origin.join("api/auth/browser-session")?)
+                .json(&json!({"credential":credential}))
+                .send()
+                .await?
+                .error_for_status()?;
+            let (cookie, _) = response.headers()["set-cookie"]
+                .to_str()?
+                .split_once(';')
+                .ok_or("missing cookie")?;
+            Ok((origin, cookie.to_owned()))
+        }
+
+        let client = Client::new(Options {
+            timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        })?;
+        let local = tempfile::tempdir()?;
+        let child = tempfile::tempdir()?;
+        let open = |home: &std::path::Path| {
+            Session::open_with_config(home, ice::config::ConfigFile::new(home.join("config.toml")))
+        };
+        let windows = open(local.path())?;
+        let ubuntu = open(child.path())?;
+        let gateway = Sharing::start(&windows, local.path())?;
+        let remote = Sharing::start(&ubuntu, child.path())?;
+        let local_id = windows.environment().id;
+        let remote_id = ubuntu.environment().id;
+        let scopes = vec!["diagnostics:read".to_owned()];
+        let delegated = pair(&client, &remote, remote.create("WSL", &scopes)?).await?;
+        gateway.set_destinations([Destination::new(
+            ubuntu.environment().clone(),
+            1,
+            move |requested| {
+                assert_eq!(requested, ["diagnostics:read"]);
+                let session = delegated.clone();
+                async move { Ok(session) }
+            },
+        )]);
+        let query = json!({"sinceDay":"2026-01-01","untilDay":"2026-01-02","timeZone":"UTC","provisional":true});
+        for (include_host, permission) in [(true, false), (false, true), (true, true)] {
+            let scope = if permission {
+                "diagnostics:read"
+            } else {
+                "orchestration:read"
+            };
+            let link = gateway.create_for("Usage", &[scope.into()], include_host, &[remote_id])?;
+            let (origin, cookie) = pair(&client, &gateway, link).await?;
+            let post = |id| {
+                client
+                    .request(
+                        Method::POST,
+                        format!("{origin}api/auth/environments/{id}/usage"),
+                    )
+                    .header("Cookie", &cookie)
+                    .json(&query)
+            };
+            if !permission {
+                assert_eq!(post(remote_id).send().await?.status(), 403);
+                assert_eq!(post(local_id).send().await?.status(), 403);
+                continue;
+            }
+            if !include_host {
+                assert_eq!(post(local_id).send().await?.status(), 403);
+                continue;
+            }
+            let response = post(remote_id).send().await?.error_for_status()?;
+            let summary: serde_json::Value = serde_json::from_str(&read_text(response).await?)?;
+            assert_eq!(summary["sinceDay"], query["sinceDay"]);
+            let state = client
+                .get(origin.join("api/auth/environments")?)
+                .header("Cookie", &cookie)
+                .send()
+                .await?
+                .error_for_status()?;
+            let state: serde_json::Value = serde_json::from_str(&read_text(state).await?)?;
+            assert_eq!(state["activeEnvironmentId"], json!(local_id));
+            gateway.set_destinations([]);
+            assert_eq!(post(remote_id).send().await?.status(), 503);
+            assert_eq!(post(local_id).send().await?.status(), 200);
+        }
+        drop(gateway);
+        drop(remote);
+        windows.shutdown().await;
+        ubuntu.shutdown().await;
+        Ok(())
+    }
+
+    #[actix_web::test]
+    async fn browser_environment_grants_survive_switches_and_never_expand()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::{Value, json};
+
+        let home = tempfile::tempdir()?;
+        let session = Session::open_with_config(
+            home.path(),
+            ice::config::ConfigFile::new(home.path().join("config.toml")),
+        )?;
+        let sharing = Sharing::start(&session, home.path())?;
+        let local = session.environment().id;
+        let ubuntu = Uuid::new_v4();
+        let address = sharing.local_address();
+        let origin = format!("http://{address}");
+        let client = Client::new(Options {
+            timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        })?;
+        let scopes = vec!["orchestration:read".into(), "access:write".into()];
+        let expected = scopes.clone();
+        sharing.set_destinations([Destination::new(
+            ice::environment::EnvironmentIdentity {
+                id: ubuntu,
+                name: "Ubuntu".into(),
+            },
+            1,
+            move |requested| {
+                assert_eq!(requested, expected);
+                async {
+                    Ok((
+                        url::Url::parse("http://127.0.0.1:1/").map_err(io::Error::other)?,
+                        "test=1".into(),
+                    ))
+                }
+            },
+        )]);
+        assert!(sharing.create_for("empty", &scopes, false, &[]).is_err());
+        for (include_host, targets) in [(true, vec![]), (false, vec![ubuntu]), (true, vec![ubuntu])]
+        {
+            let link = sharing.create_for("browser", &scopes, include_host, &targets)?;
+            let url = link.url(address);
+            let (_, token) = url.split_once("#token=").ok_or("missing pairing token")?;
+            let exchange = client
+                .request(Method::POST, format!("{origin}/api/auth/browser-session"))
+                .json(&json!({"credential": token}))
+                .send()
+                .await?
+                .error_for_status()?;
+            let (cookie, _) = exchange.headers()["set-cookie"]
+                .to_str()?
+                .split_once(';')
+                .ok_or("missing cookie")?;
+            let cookie = cookie.to_owned();
+            let get = |path: &str| {
+                client
+                    .get(format!("{origin}{path}"))
+                    .header("Cookie", &cookie)
+            };
+            let post = |path: &str, body: Value| {
+                client
+                    .request(Method::POST, format!("{origin}{path}"))
+                    .header("Cookie", &cookie)
+                    .json(&body)
+            };
+            let switch = |id: Uuid| post("/api/auth/environment", json!({"environmentId":id}));
+            let grant = get("/api/auth/environments")
+                .send()
+                .await?
+                .error_for_status()?;
+            let state: Value = serde_json::from_str(&read_text(grant).await?)?;
+            let choices = state["environments"]
+                .as_array()
+                .ok_or("missing environments")?;
+            assert_eq!(choices.len(), usize::from(include_host) + targets.len());
+            assert_eq!(
+                state["activeEnvironmentId"],
+                json!(if include_host { local } else { ubuntu })
+            );
+            let body: Value = serde_json::from_str(&read_text(exchange).await?)?;
+            let client_id = body["sessionId"].as_str().ok_or("missing session id")?;
+            let snapshot = sharing
+                .state
+                .auth
+                .snapshot(client_id, session.environment())?;
+            let clients = snapshot["payload"]["clientSessions"]
+                .as_array()
+                .ok_or("missing browser sessions")?;
+            if choices.len() == 1 {
+                assert_eq!(clients.len(), 1);
+                assert_eq!(clients[0]["sessionId"], client_id);
+                let revoke = post("/api/auth/clients/revoke-others", json!({}))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let result: Value = serde_json::from_str(&read_text(revoke).await?)?;
+                assert_eq!(result["revokedCount"], 0);
+                let denied = if include_host { ubuntu } else { local };
+                assert_eq!(switch(denied).send().await?.status(), 403);
+                let child = post(
+                    "/api/auth/pairing-token",
+                    json!({"environmentIds":[denied],"scopes":scopes}),
+                );
+                assert_eq!(child.send().await?.status(), 403);
+                continue;
+            }
+            assert_eq!(clients.len(), 3);
+            assert_eq!(switch(ubuntu).send().await?.status(), 200);
+            assert!(!sharing.state.auth.active(client_id));
+            assert!(sharing.state.auth.active_in(client_id, Some(ubuntu)));
+            sharing.set_destinations([]);
+            assert_eq!(get("/api/orchestration/shell").send().await?.status(), 503);
+            assert!(!sharing.state.auth.active(client_id));
+            assert_eq!(switch(local).send().await?.status(), 200);
+            assert!(sharing.state.auth.active(client_id));
+            assert_eq!(switch(ubuntu).send().await?.status(), 503);
+            sharing.revoke(Some(client_id))?;
+            assert_eq!(get("/api/auth/environments").send().await?.status(), 401);
+        }
+        Ok(())
     }
 
     #[actix_web::test]
