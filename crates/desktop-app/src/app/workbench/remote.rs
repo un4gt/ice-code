@@ -423,13 +423,11 @@ async fn remote_sandbox_image_and_files_use_the_thread_checkout()
     use ice_code_server::{local::Session, sharing::Sharing};
     use ice_desktop_panels::files;
     use iced::futures::StreamExt;
-    use std::fs;
+    use std::{fs, path::Path};
 
     let temp = tempfile::tempdir()?;
-    let root = temp.path().join("project");
-    let checkout = temp.path().join("checkout");
-    fs::create_dir(&root)?;
-    fs::create_dir(&checkout)?;
+    let root = ice::workspace::open_directory(Path::new("project"), temp.path(), true)?;
+    let checkout = ice::workspace::open_directory(Path::new("checkout"), temp.path(), true)?;
     image::RgbImage::new(7, 5).save(checkout.join("pelican.png"))?;
     fs::write(checkout.join("pelican.blend"), b"BLENDER")?;
     fs::write(checkout.join("example.txt"), "from checkout")?;
