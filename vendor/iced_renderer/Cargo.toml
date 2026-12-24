@@ -28,5 +28,4 @@ iced_tiny_skia = { version = "0.14", default-features = false, optional = true }
 iced_wgpu = { version = "0.14", default-features = false, optional = true }
 log = "0.4"
 
-[target.'cfg(windows)'.dependencies]
 ice-iced-text = { path = "../../crates/iced-text" }

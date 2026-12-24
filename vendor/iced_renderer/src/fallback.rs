@@ -137,6 +137,7 @@ where
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        ice_iced_text::record_editor(editor);
         delegate!(
             self,
             renderer,

@@ -22,11 +22,36 @@ pub enum Treatment {
 }
 
 thread_local! {
+    static EDITOR: Cell<Option<iced_graphics::text::editor::Weak>> = const { Cell::new(None) };
+    static CAPTURING_EDITOR: Cell<bool> = const { Cell::new(false) };
     static ACTIVE: Cell<Option<Treatment>> = const { Cell::new(None) };
     // iced queues paragraph draws and resolves the original buffers later in the same
     // render pass. Keep a weak identity, never a copy of the text or the shaped glyphs.
     static PARAGRAPHS: RefCell<HashMap<*const Buffer, (paragraph::Weak, Treatment)>> =
         RefCell::new(HashMap::new());
+}
+
+/// Iced's TextEditor owns its scroll position privately. Borrow the actual
+/// shaped viewport during this draw so gutters never have to simulate scrolling.
+pub fn capture_editor(draw: impl FnOnce()) -> Option<iced_graphics::text::Editor> {
+    struct Restore(bool, Option<iced_graphics::text::editor::Weak>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURING_EDITOR.set(self.0);
+            EDITOR.set(self.1.take());
+        }
+    }
+    let _restore = Restore(CAPTURING_EDITOR.replace(true), EDITOR.take());
+    draw();
+    EDITOR.take()?.upgrade()
+}
+
+pub fn record_editor(value: &dyn Any) {
+    if CAPTURING_EDITOR.get()
+        && let Some(editor) = value.downcast_ref::<iced_graphics::text::Editor>()
+    {
+        EDITOR.set(Some(editor.downgrade()));
+    }
 }
 
 impl Treatment {
