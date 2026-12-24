@@ -1,5 +1,7 @@
 pub mod antigravity;
 pub(super) mod claude;
+mod connections;
+pub use connections::Connection;
 mod custom_model;
 mod launch;
 mod models;
@@ -98,8 +100,11 @@ pub enum Message {
     Select(String),
     Pairing(String),
     Connect,
-    Disconnect,
-    Remote(bool),
+    Disconnect(u64),
+    Remote(Option<u64>),
+    Reconnect(u64),
+    #[cfg(windows)]
+    Managed(remote::Remote),
     RefreshRemote,
     Paired(Result<remote::Remote, String>),
     RemoteSnapshot(u64, Result<Box<remote::Snapshot>, String>),
@@ -182,11 +187,7 @@ pub(super) struct Editor {
     accent_open: bool,
     pairing: String,
     connecting: bool,
-    remote: Option<remote::Remote>,
-    remote_snapshot: Option<remote::Snapshot>,
-    pub(super) use_remote: bool,
-    generation: u64,
-    watch: Option<iced::task::Handle>,
+    connections: connections::Connections,
     selected: Option<String>,
     draft: Option<Draft>,
     pending: std::collections::BTreeMap<uuid::Uuid, Change>,
@@ -259,20 +260,25 @@ impl Editor {
 
     pub(super) fn connection(&self) -> Element<'_, SettingsMessage> {
         let t = i18n::providers();
-        if self.remote.is_some() {
-            return setting(
-                t.remote_environment,
-                self.remote_snapshot
-                    .as_ref()
-                    .map_or(t.connecting, |s| &s.label),
-                style::control(t.disconnect, ButtonStyle::Quiet).on_press_maybe(
-                    self.pending
-                        .is_empty()
-                        .then(|| message(Message::Disconnect)),
-                ),
-            );
+        let mut rows = column![];
+        for (&id, connection) in &self.connections.entries {
+            let label = connection
+                .snapshot
+                .as_ref()
+                .map_or(t.connecting, |s| &s.label);
+            rows = rows
+                .push(setting(
+                    t.remote_environment,
+                    label.to_owned(),
+                    style::control(t.disconnect, ButtonStyle::Quiet).on_press_maybe(
+                        self.pending
+                            .is_empty()
+                            .then(|| message(Message::Disconnect(id))),
+                    ),
+                ))
+                .push(separator());
         }
-        setting(
+        rows.push(setting(
             t.remote_environment,
             t.connect_pairing_desc,
             row![
@@ -294,12 +300,16 @@ impl Editor {
                 )
             ]
             .spacing(6),
-        )
+        ))
+        .into()
     }
 
-    fn select_environment(&mut self, remote: bool) {
+    fn select_environment(&mut self, remote: Option<u64>) {
         self.antigravity = Default::default();
-        self.use_remote = remote;
+        self.connections.active = remote;
+        if let Some(snapshot) = self.connections.snapshot() {
+            self.antigravity.sync(&snapshot.providers);
+        }
         self.project = None;
         self.selected = None;
         self.draft = None;
@@ -317,10 +327,10 @@ impl Editor {
         }
         let ticket = uuid::Uuid::new_v4();
         self.pending.insert(ticket, change.clone());
-        if !self.use_remote {
+        if self.connections.active.is_none() {
             return Action::ConfigureProvider(change, Some(ticket));
         }
-        let snapshot = self.remote_snapshot.as_ref();
+        let snapshot = self.connections.snapshot();
         enum Request {
             Project(String, String, Option<bool>),
             Settings(serde_json::Value),
@@ -339,7 +349,7 @@ impl Editor {
                 .and_then(|snapshot| remote::patch(snapshot, other))
                 .map(Request::Settings),
         };
-        let remote = self.remote.clone();
+        let remote = self.connections.remote().cloned();
         Action::Task(iced::Task::perform(
             async move {
                 let remote =
@@ -491,21 +501,12 @@ impl Editor {
 }
 
 impl Settings {
-    pub fn paired_workspace(&self) -> Option<(u64, &remote::Remote, &remote::Snapshot)> {
-        let editor = &self.provider_editor;
-        Some((
-            editor.generation,
-            editor.remote.as_ref()?,
-            editor.remote_snapshot.as_ref()?,
-        ))
-    }
-
     pub fn remote_selected(&self) -> bool {
-        self.provider_editor.use_remote
+        self.active_connection().is_some()
     }
 
     pub fn sync_local_providers(&mut self, providers: &ice::provider::ProviderCatalogs) {
-        if !self.provider_editor.use_remote {
+        if !self.remote_selected() {
             self.provider_editor.antigravity.sync(providers);
         }
     }
@@ -516,8 +517,8 @@ impl Settings {
             Message::Antigravity(event) => {
                 return match editor.antigravity.update(
                     event,
-                    editor.use_remote,
-                    editor.remote.as_ref(),
+                    editor.connections.active.is_some(),
+                    editor.connections.remote(),
                 ) {
                     Ok(action) => action,
                     Err(error) => {
@@ -526,42 +527,26 @@ impl Settings {
                     }
                 };
             }
-            Message::RemoteSnapshot(generation, result) => {
-                if editor.generation == generation {
-                    match result {
-                        Ok(snapshot) => {
-                            if editor.use_remote {
-                                editor.antigravity.sync(&snapshot.providers);
-                            }
-                            editor.remote_snapshot = Some(*snapshot);
-                        }
-                        Err(error) => {
-                            editor.remote_snapshot = None;
-                            editor.remote = None;
-                            self.set_error(error);
-                        }
-                    }
+            Message::RemoteSnapshot(id, result) => match editor.receive(id, result) {
+                Ok(action) => return action,
+                Err(error) => self.set_error(error),
+            },
+            Message::Reconnect(id) => return editor.reconnect(id),
+            #[cfg(windows)]
+            Message::Managed(remote) => {
+                if self
+                    .sharing
+                    .remote
+                    .as_ref()
+                    .is_some_and(|current| current.same_session(&remote))
+                {
+                    return editor.attach(remote, true, false);
                 }
             }
             Message::Paired(result) => {
                 editor.connecting = false;
                 match result {
-                    Ok(remote) => {
-                        editor.remote_snapshot = None;
-                        editor.remote = Some(remote.clone());
-                        editor.select_environment(true);
-                        editor.generation += 1;
-                        let generation = editor.generation;
-                        let (task, handle) = iced::Task::run(remote.watch(), move |result| {
-                            SettingsMessage::Provider(Message::RemoteSnapshot(
-                                generation,
-                                result.map(Box::new),
-                            ))
-                        })
-                        .abortable();
-                        editor.watch = Some(handle.abort_on_drop());
-                        return Action::Task(task);
-                    }
+                    Ok(remote) => return editor.attach(remote, false, true),
                     Err(error) => self.set_error(error),
                 }
             }
@@ -615,7 +600,7 @@ impl Settings {
                     (_, Ok(())) => {}
                 }
             }
-            Message::Remote(_) | Message::Disconnect if !editor.pending.is_empty() => {}
+            Message::Remote(_) | Message::Disconnect(_) if !editor.pending.is_empty() => {}
             Message::Connect if !editor.connecting => {
                 editor.connecting = true;
                 let link = std::mem::take(&mut editor.pairing);
@@ -625,16 +610,12 @@ impl Settings {
             }
             Message::Connect => {}
             Message::Pairing(value) => editor.pairing = value,
-            Message::Disconnect => {
-                editor.generation += 1;
-                editor.watch = None;
-                editor.remote = None;
-                editor.remote_snapshot = None;
-                editor.select_environment(false);
+            Message::Disconnect(id) => editor.remove_connection(id),
+            Message::Remote(remote) => {
+                self.select_connection(remote);
             }
-            Message::Remote(remote) => editor.select_environment(remote),
             Message::RefreshRemote => {
-                if let Some(remote) = editor.remote.clone() {
+                if let Some(remote) = editor.connections.remote().cloned() {
                     return Action::Task(iced::Task::perform(
                         async move {
                             remote
@@ -798,10 +779,11 @@ pub(super) fn scope(
         project: None,
         label: st.all_projects.into(),
     }];
-    let mut projects: Vec<_> = if editor.use_remote {
+    let mut projects: Vec<_> = if editor.connections.active.is_some() {
         editor
-            .remote_snapshot
-            .iter()
+            .connections
+            .snapshot()
+            .into_iter()
             .flat_map(|state| {
                 state
                     .workspace
@@ -823,21 +805,27 @@ pub(super) fn scope(
         project: Some(id.clone()),
         label: label.clone(),
     }));
-    let remote_label = editor
-        .remote_snapshot
-        .as_ref()
-        .map_or(t.remote_environment, |s| &s.label);
-    let environments = vec![
-        Scope {
-            project: None,
-            label: environment.clone(),
-        },
-        Scope {
-            project: Some("remote".into()),
-            label: remote_label.to_owned(),
-        },
-    ];
-    let target = environments[usize::from(editor.use_remote)].clone();
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Target(Option<u64>, String);
+    impl std::fmt::Display for Target {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.1)
+        }
+    }
+    let mut environments = vec![Target(None, environment.clone())];
+    for (&id, connection) in &editor.connections.entries {
+        environments.push(Target(
+            Some(id),
+            connection
+                .snapshot
+                .as_ref()
+                .map_or_else(|| t.connecting.into(), |s| s.label.clone()),
+        ));
+    }
+    let target = environments
+        .iter()
+        .find(|e| e.0 == editor.connections.active)
+        .cloned();
     let selected = scopes
         .iter()
         .find(|scope| scope.project == editor.project)
@@ -852,12 +840,10 @@ pub(super) fn scope(
             )))
             .options(scopes),
             ui_text(t.scope_on).size(text_sm()).color(cs.muted),
-            if editor.remote.is_some() || editor.use_remote {
+            if environments.len() > 1 {
                 Element::from(
-                    select(Some(target), |scope: Scope| {
-                        message(Message::Remote(scope.project.is_some()))
-                    })
-                    .options(environments),
+                    select(target, |scope: Target| message(Message::Remote(scope.0)))
+                        .options(environments),
                 )
             } else {
                 scope_label(ui_text(environment).size(text_sm()))
@@ -895,8 +881,8 @@ pub(super) fn view<'a>(
     viewport_height: f32,
 ) -> Element<'a, SettingsMessage> {
     let t = i18n::providers();
-    let (catalogs, preferences) = if editor.use_remote {
-        let Some(state) = &editor.remote_snapshot else {
+    let (catalogs, preferences) = if editor.connections.active.is_some() {
+        let Some(state) = editor.connections.snapshot() else {
             return ui_text(t.waiting_remote_env).size(text_sm()).into();
         };
         (Some(&state.providers), &state.preferences)
@@ -929,8 +915,8 @@ pub(super) fn view<'a>(
         })
         .or_else(|| catalogs.first().copied());
     let selected_id = selected.map(|catalog| catalog.instance_id.as_str());
-    let can_edit = if editor.use_remote {
-        editor.remote.is_some()
+    let can_edit = if editor.connections.active.is_some() {
+        editor.connections.remote().is_some()
     } else {
         backend.environment.is_some()
     };
@@ -948,7 +934,7 @@ pub(super) fn view<'a>(
         style::control(checked, ButtonStyle::Quiet)
             .icon(lucide::REFRESH_CW)
             .size(Size::Xs)
-            .on_press_maybe(can_edit.then(|| if editor.use_remote {
+            .on_press_maybe(can_edit.then(|| if editor.connections.active.is_some() {
                 message(Message::RefreshRemote)
             } else {
                 SettingsMessage::RefreshProviders
@@ -994,7 +980,7 @@ pub(super) fn view<'a>(
     .disabled(add.is_none())
     .focus_style(list_button_style)
     .on_press_maybe(add);
-    if !editor.use_remote {
+    if editor.connections.active.is_none() {
         list = list.push(add_row);
     }
     let (detail, changes) = selected.map_or_else(

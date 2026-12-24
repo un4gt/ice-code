@@ -5,10 +5,12 @@ edition.workspace = true
 
 [dependencies]
 ice = { path = "../core" }
+ice-desktop-client = { path = "../desktop-client" }
 ice-desktop-i18n = { path = "../desktop-i18n" }
 ice-desktop-platform = { path = "../desktop-platform" }
 ice-ui = { path = "../ui" }
 iced = { workspace = true, features = ["tokio", "advanced-shaping", "image"] }
+indexmap = "2"
 shadcn-iced.workspace = true
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
 uuid = { version = "1", features = ["serde", "v4", "v5"] }

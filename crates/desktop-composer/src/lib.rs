@@ -10,7 +10,7 @@ use ice::provider::DispatchMode;
 use ice::provider::ProviderCatalogs;
 use iced::{
     Task,
-    widget::{image::Handle as ImageHandle, markdown, text_editor},
+    widget::{image::Handle as ImageHandle, text_editor},
 };
 use uuid::Uuid;
 
@@ -44,6 +44,11 @@ pub struct Target {
 #[derive(Clone, Debug)]
 pub enum Message {
     Edit(text_editor::Action),
+    Undo,
+    Redo,
+    Recall {
+        newer: bool,
+    },
     CopyFileSelection {
         cut: bool,
     },
@@ -587,6 +592,7 @@ impl Composer {
             Message::SetText(value) => {
                 let resolve = value.contains('$');
                 if let Some(draft) = self.edit() {
+                    draft.text.checkpoint();
                     draft.text.perform(text_editor::Action::SelectAll);
                     draft
                         .text
@@ -602,6 +608,7 @@ impl Composer {
                 };
                 if let Some(source) = draft.text.selected_source() {
                     if cut {
+                        draft.text.checkpoint();
                         draft
                             .text
                             .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
@@ -610,10 +617,30 @@ impl Composer {
                     return Action::Task(iced::clipboard::write(source));
                 }
             }
+            Message::Undo | Message::Redo => {
+                if let Some(draft) = self.edit()
+                    && draft.text.restore_edit(matches!(message, Message::Redo))
+                {
+                    draft.skill_request = None;
+                    self.suggestions = None;
+                }
+            }
+            Message::Recall { newer } => {
+                let thread = context.as_ref().and_then(|ctx| ctx.thread);
+                if let Some(draft) = self.edit()
+                    && draft.files.is_empty()
+                    && let Some(text) = draft.text.recall(thread, newer)
+                {
+                    draft.skill_request = None;
+                    if text.contains('$') {
+                        return self.after_text_edit(context.as_ref(), true);
+                    }
+                }
+            }
             Message::Edit(action) => {
                 let resolve = self.current().text.commits_mention(&action);
                 if let Some(draft) = self.edit() {
-                    draft.text.perform(action);
+                    draft.text.edit(action);
                 }
                 return self.after_text_edit(context.as_ref(), resolve);
             }
@@ -1078,15 +1105,16 @@ impl Composer {
         }
         let ct = i18n::composer();
         let Some(picker) = context.picker() else {
-            let provider = context
-                .thread
-                .map_or("codex", |thread| thread.model.instance_id.as_str());
-            if let Some(error) = context
-                .catalog
-                .and_then(|catalogs| catalogs.get(provider))
-                .and_then(|catalog| catalog.error.as_ref())
+            if let Some(provider) = draft.selection.unavailable_provider(&context)
+                && let Some(error) = provider
+                    .error
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
             {
-                return Action::error(ct.provider_models_unavailable, error.clone());
+                return Action::error(
+                    ct.provider_models_unavailable,
+                    format!("{} · {error}", provider.display_name),
+                );
             }
             return Action::warning(ct.provider_models_unavailable);
         };
@@ -1128,7 +1156,7 @@ impl Composer {
                     thread: thread.clone(),
                     id: message.id.to_string(),
                     key: message.id,
-                    document: markdown::Content::parse(&prompt),
+                    document: Default::default(),
                     prompt: prompt.clone(),
                     time: timestamp(),
                     files: std::mem::take(&mut draft.files),

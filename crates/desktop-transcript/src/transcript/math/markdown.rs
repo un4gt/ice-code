@@ -29,30 +29,73 @@ pub(in crate::transcript) fn lookup(formulas: &[Formula], c: char) -> Option<&Fo
     formulas.get((c as u32).checked_sub(FIRST)? as usize)
 }
 
-impl Document {
-    pub(in crate::transcript) fn parse(source: &str) -> Self {
-        let mut output = Output::default();
-        if (source.contains('$')
-            || source.contains(r"\(")
-            || source.contains(r"\[")
-            || ((source.contains("~~~") || source.contains("```"))
-                && source
-                    .as_bytes()
-                    .windows(4)
-                    .any(|s| s.eq_ignore_ascii_case(b"math"))))
-            && !source.contains(is_marker)
-        {
-            output.scan(source);
+pub(in crate::transcript) fn protect(source: &str) -> (std::borrow::Cow<'_, str>, Vec<Formula>) {
+    let mut output = Output::default();
+    if (source.contains('$')
+        || source.contains(r"\(")
+        || source.contains(r"\[")
+        || ((source.contains("~~~") || source.contains("```"))
+            && source
+                .as_bytes()
+                .windows(4)
+                .any(|s| s.eq_ignore_ascii_case(b"math"))))
+        && !source.contains(is_marker)
+    {
+        output.scan(source);
+    }
+    if output.formulas.is_empty() {
+        (source.into(), output.formulas)
+    } else {
+        output.text.push_str(&source[output.copied..]);
+        (output.text.into(), output.formulas)
+    }
+}
+
+pub(in crate::transcript) fn parser(source: &str) -> Parser<'_> {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    Parser::new_ext(source, options)
+}
+
+/// User prompts preserve typed line breaks. Only rewrite Markdown soft breaks:
+/// fenced code, tables and existing hard breaks already have their own semantics.
+pub(in crate::transcript) fn prompt_content(source: &str) -> markdown::Content {
+    if !source.contains(['\n', '\r']) {
+        return markdown::Content::parse(source);
+    }
+    let mut output = String::new();
+    let mut copied = 0;
+    for (event, range) in parser(source).into_offset_iter() {
+        if matches!(event, Event::SoftBreak) {
+            output.push_str(&source[copied..range.start]);
+            output.push_str("  \n");
+            copied = range.end;
         }
-        let markdown = if output.formulas.is_empty() {
-            source
-        } else {
-            output.text.push_str(&source[output.copied..]);
-            &output.text
-        };
+    }
+    if copied == 0 {
+        return markdown::Content::parse(source);
+    }
+    output.push_str(&source[copied..]);
+    markdown::Content::parse(&output)
+}
+
+impl Document {
+    pub(in crate::transcript) fn prompt(source: &str) -> Self {
+        let (markdown, formulas) = protect(source);
         Self {
-            content: markdown::Content::parse(markdown),
-            formulas: output.formulas,
+            content: prompt_content(&markdown),
+            formulas,
+        }
+    }
+
+    pub(in crate::transcript) fn parse(source: &str) -> Self {
+        let (markdown, formulas) = protect(source);
+        Self {
+            content: markdown::Content::parse(&markdown),
+            formulas,
         }
     }
 
@@ -84,12 +127,7 @@ struct Output {
 
 impl Output {
     fn scan(&mut self, source: &str) {
-        let options = Options::ENABLE_TABLES
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-            | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
-        let parser = Parser::new_ext(source, options);
+        let parser = parser(source);
         let mut protected: Vec<(Range<usize>, bool)> = parser
             .reference_definitions()
             .iter()

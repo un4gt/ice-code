@@ -19,6 +19,7 @@ use ice_desktop_usage as usage;
 use ice_ui::{brand, motion, scrolling, style, titlebar};
 
 mod backend;
+mod environments;
 mod windows;
 mod workbench;
 
@@ -43,6 +44,8 @@ enum Message {
     Backend(backend::Message),
     Workbench(workbench::Message),
     Remote(u64, workbench::remote::Event),
+    Environment(ice_desktop_environments::Event),
+    Usage(usage::Message),
     Window(windows::Message),
     SystemTheme(iced::theme::Mode),
     Frame(iced::time::Instant),
@@ -88,7 +91,9 @@ struct Desktop {
     activation_errors: mpsc::Sender<io::Error>,
     backend: Backend,
     workbench: Workbench,
-    remote: workbench::remote::Workspace,
+    remotes: std::collections::BTreeMap<u64, workbench::remote::Workspace>,
+    switcher: ice_desktop_environments::State,
+    usage: usage::Usage,
     settings: Settings,
     updater: updates::Updater,
     theme: style::AppTheme,
@@ -148,11 +153,13 @@ pub fn run_with_log_level(
             workbench.show_settings_error(error);
         }
         let check_updates = updater.startup().map(Message::Update);
+        let background = settings
+            .load_background()
+            .map(|message| Message::Workbench(workbench::Message::Settings(message)));
         let refresh_cli = settings
             .refresh_cli_command()
             .map(|message| Message::Workbench(workbench::Message::Settings(message)));
         let backend = Backend::default();
-        let remote = workbench::remote::Workspace::default();
         let theme = style::AppTheme::new(
             settings.preferences.appearance,
             &backend.workspace.themes,
@@ -160,7 +167,7 @@ pub fn run_with_log_level(
         );
         let remote_theme = style::AppTheme::new(
             settings.preferences.appearance,
-            &remote.backend.workspace.themes,
+            &backend.workspace.themes,
             settings.system_theme,
         );
         let mut desktop = Desktop {
@@ -175,7 +182,9 @@ pub fn run_with_log_level(
             activation_errors: activation_errors.clone(),
             backend,
             workbench,
-            remote,
+            remotes: Default::default(),
+            switcher: Default::default(),
+            usage: usage::Usage::default(),
             windows,
             motion_clock: motion::Clock::default(),
             update_dialog_presence: motion::Presence::closed(motion::SpringParams::GENTLE),
@@ -207,6 +216,7 @@ pub fn run_with_log_level(
             Task::batch([
                 main_window.map(Message::Window),
                 check_updates,
+                background,
                 refresh_cli,
                 activation,
                 #[cfg(windows)]
@@ -241,6 +251,19 @@ pub fn run_with_log_level(
                     .workbench
                     .subscription(&desktop.backend, desktop.settings.preferences.show_details)
                     .map(Message::Workbench),
+                iced::Subscription::batch(desktop.remotes.iter().map(|(&generation, remote)| {
+                    remote
+                        .workbench
+                        .sidebar
+                        .subscription(&remote.backend.workspace)
+                        .with(generation)
+                        .map(|(id, message)| {
+                            Desktop::workspace_message(
+                                Some(id),
+                                workbench::Message::Sidebar(message),
+                            )
+                        })
+                })),
                 if desktop.is_animating() || desktop.windows.needs_startup_frame() {
                     window::frames().map(Message::Frame)
                 } else {
@@ -265,6 +288,7 @@ impl Desktop {
         if command.completed.is_closed() {
             return Task::none();
         }
+        self.select_workspace(None);
         let open = self
             .workbench
             .open(command.path, &self.backend)
@@ -274,10 +298,10 @@ impl Desktop {
     }
 
     fn title(&self, _: window::Id) -> String {
-        if self.settings.remote_selected()
-            && let Some((_, _, snapshot)) = self.settings.paired_workspace()
+        if let Some(remote) = self.active_remote()
+            && let Some(environment) = remote.backend.environment()
         {
-            return format!("ice code - {}", snapshot.label);
+            return format!("ice code - {}", environment.name);
         }
         match self.workbench.current_path() {
             Some(path) => format!("ice code - {}", path.display()),
@@ -294,20 +318,19 @@ impl Desktop {
     }
 
     fn showing_remote_workspace(&self) -> bool {
-        self.settings.remote_selected()
-            && !self.settings.is_mounted()
-            && self.settings.paired_workspace().is_some()
+        !self.settings.is_mounted() && self.active_remote().is_some()
     }
 
     fn is_animating(&self) -> bool {
-        let workspace_animating = if self.showing_remote_workspace() {
-            self.remote.workbench.is_animating()
-        } else if self.settings.remote_selected() && !self.settings.is_mounted() {
-            false
+        let workspace_animating = if self.settings.remote_selected() && !self.settings.is_mounted()
+        {
+            self.active_remote()
+                .is_some_and(|remote| remote.workbench.is_animating())
         } else {
             self.workbench.is_animating()
         };
         workspace_animating
+            || self.usage.is_animating()
             || self.settings.is_animating()
             || self.update_dialog_presence.is_animating()
     }
@@ -325,11 +348,15 @@ impl Desktop {
             &self.backend.workspace.themes,
             self.settings.system_theme,
         );
-        self.remote_theme.sync(
-            self.settings.preferences.appearance,
-            &self.remote.backend.workspace.themes,
-            self.settings.system_theme,
-        );
+        if let Some(id) = self.settings.active_connection()
+            && let Some(remote) = self.remotes.get(&id)
+        {
+            self.remote_theme.sync(
+                self.settings.preferences.appearance,
+                &remote.backend.workspace.themes,
+                self.settings.system_theme,
+            );
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -341,11 +368,18 @@ impl Desktop {
             }
             let dt = self.motion_clock.tick(now);
             let local = self.workbench.advance_motion(dt).map(Message::Workbench);
-            let remote_generation = self.remote.generation;
-            let remote = self.remote.workbench.advance_motion(dt).map(move |m| {
-                Message::Remote(remote_generation, workbench::remote::Event::Workbench(m))
-            });
+            let remote = self
+                .settings
+                .active_connection()
+                .and_then(|id| self.remotes.get_mut(&id))
+                .map_or_else(Task::none, |workspace| {
+                    let generation = workspace.generation;
+                    workspace.workbench.advance_motion(dt).map(move |m| {
+                        Message::Remote(generation, workbench::remote::Event::Workbench(m))
+                    })
+                });
             self.settings.advance_motion(dt);
+            self.usage.advance_motion(dt);
             self.update_dialog_presence.step(dt);
             if !self.is_animating() {
                 self.motion_clock.reset();
@@ -383,18 +417,36 @@ impl Desktop {
         }
         match message {
             Message::Update(event) => self.handle_update_event(event),
+            Message::Usage(event) => {
+                let save = matches!(
+                    event,
+                    usage::Message::Metric(_)
+                        | usage::Message::Period(_)
+                        | usage::Message::Provider(_)
+                );
+                let action = self.usage.update(event);
+                if save {
+                    self.settings
+                        .save_usage_preferences(self.usage.preferences());
+                    if let Some(error) = self.settings.take_error() {
+                        self.workbench.show_settings_error(error);
+                    }
+                }
+                self.backend.usage_task(action).map(Message::Usage)
+            }
             Message::Notification(event) => self.notification_event(event),
             #[cfg(windows)]
             Message::Accessibility(event) => {
-                let remote = self.settings.remote_selected()
-                    && !self.settings.is_open()
-                    && self.settings.paired_workspace().is_some();
-                let (workbench, backend) = if remote {
-                    (&self.remote.workbench, &self.remote.backend)
-                } else {
-                    (&self.workbench, &self.backend)
-                };
-                let remote_generation = remote.then_some(self.remote.generation);
+                let remote = self
+                    .settings
+                    .active_connection()
+                    .filter(|_| !self.settings.is_open())
+                    .and_then(|id| self.remotes.get(&id));
+                let (workbench, backend) = remote
+                    .map_or((&self.workbench, &self.backend), |remote| {
+                        (&remote.workbench, &remote.backend)
+                    });
+                let remote_generation = remote.map(|workspace| workspace.generation);
                 self.accessibility
                     .update(
                         event,
@@ -476,7 +528,7 @@ impl Desktop {
                     if let Some(providers) = &self.backend.providers {
                         self.settings.sync_local_providers(providers);
                     }
-                    Task::none()
+                    self.sync_usage()
                 }
                 backend::Action::None => {
                     #[cfg(windows)]
@@ -488,6 +540,7 @@ impl Desktop {
                     Task::none()
                 }
                 backend::Action::Connected(events) => {
+                    self.sync_shared_environments();
                     let notices = self.notifications.local(
                         &self.backend.workspace,
                         self.settings.preferences.notification_mode,
@@ -512,6 +565,7 @@ impl Desktop {
                         self.workbench.sync(&self.backend).map(Message::Workbench)
                     };
                     Task::batch([
+                        self.sync_usage(),
                         #[cfg(windows)]
                         pending_activation.map_or_else(Task::none, |open| {
                             Task::done(Message::Activation(activation::Message::Open(open)))
@@ -533,6 +587,7 @@ impl Desktop {
                         self.workbench.notify_completed_turns(&completed);
                     }
                     Task::batch([
+                        self.sync_usage(),
                         icons.map(Message::Backend),
                         self.notifications
                             .local(
@@ -540,19 +595,30 @@ impl Desktop {
                                 self.settings.preferences.notification_mode,
                             )
                             .map(Message::Notification),
-                        self.workbench.sync(&self.backend).map(Message::Workbench),
+                        self.workbench
+                            .sync_workspace(
+                                &self.backend,
+                                self.settings.preferences.auto_settle_threads,
+                            )
+                            .map(Message::Workbench),
                     ])
                 }
             },
+            Message::Environment(event) => self.environment_event(event),
             Message::Remote(generation, event) => {
-                if self.settings.paired_workspace().map(|(id, _, _)| id) != Some(generation) {
+                let Some(workspace) = self.remotes.get_mut(&generation) else {
                     return Task::none();
-                }
+                };
                 let task = match event {
-                    workbench::remote::Event::Thread(id, result) => self.remote.detail(id, result),
+                    workbench::remote::Event::Thread { watch, id, result } => {
+                        workspace.detail(watch, id, result)
+                    }
+                    workbench::remote::Event::RetryThread(token) => workspace.retry_thread(token),
                     workbench::remote::Event::Workbench(message) => {
-                        let result = self.remote.update(message, &mut self.settings);
+                        let result = workspace.update(message, &mut self.settings);
                         let task = match result {
+                            workbench::Action::OpenUsage => return self.open_usage(),
+                            workbench::Action::Navigate(action) => return self.navigate(action),
                             workbench::Action::Task(task) => {
                                 task.map(workbench::remote::Event::Workbench)
                             }
@@ -563,8 +629,10 @@ impl Desktop {
                                 return self.update_window(windows::Message::Titlebar(message));
                             }
                             workbench::Action::ToggleFavorite(model) => {
-                                if let Some((_, remote, snapshot)) =
-                                    self.settings.paired_workspace()
+                                if let Some(connection) =
+                                    self.settings.connections().get(&generation)
+                                    && connection.online
+                                    && let Some(snapshot) = &connection.snapshot
                                 {
                                     let device = &self.settings.favorite_models;
                                     let favorite = !snapshot
@@ -576,7 +644,7 @@ impl Desktop {
                                     let patch = ice::provider::ModelPreferencesPatch::favorite(
                                         &model, favorite, device,
                                     );
-                                    let remote = remote.clone();
+                                    let remote = connection.remote.clone();
                                     return Task::perform(
                                         async move {
                                             remote
@@ -598,20 +666,25 @@ impl Desktop {
                             }
                             workbench::Action::Retry => Task::none(),
                         };
-                        Task::batch([task, self.remote.subscribe()])
+                        Task::batch([task, workspace.subscribe()])
                     }
                 };
                 task.map(move |event| Message::Remote(generation, event))
             }
             Message::Workbench(message) => {
-                let remote_changed = matches!(
-                    message,
+                let snapshot = match &message {
                     workbench::Message::Settings(settings::Message::Provider(
-                        settings::providers::Message::RemoteSnapshot(..)
-                            | settings::providers::Message::Disconnect
-                            | settings::providers::Message::Paired(_)
-                    ))
+                        settings::providers::Message::RemoteSnapshot(generation, _),
+                    )) => Some(*generation),
+                    _ => None,
+                };
+                let settings_event = matches!(
+                    message,
+                    workbench::Message::Settings(
+                        settings::Message::Provider(_) | settings::Message::Sharing(_)
+                    )
                 );
+                let previous = self.active_identity();
                 let task = match self.workbench.update_with_colors(
                     message,
                     &self.backend,
@@ -619,6 +692,8 @@ impl Desktop {
                     self.theme.appearance(),
                     self.theme.colors(),
                 ) {
+                    workbench::Action::OpenUsage => return self.open_usage(),
+                    workbench::Action::Navigate(action) => return self.navigate(action),
                     workbench::Action::Task(task) => task.map(Message::Workbench),
                     workbench::Action::Settings(action) => self.update_settings(action),
                     workbench::Action::Titlebar(message) => {
@@ -648,36 +723,8 @@ impl Desktop {
                         .connect(self.userdata.clone())
                         .map(Message::Backend),
                 };
-                if remote_changed {
-                    if let Some((generation, remote, snapshot)) = self.settings.paired_workspace() {
-                        self.notifications.forget_remote(Some(generation));
-                        let notices = snapshot.notification_threads.as_ref().map_or_else(
-                            Task::none,
-                            |threads| {
-                                self.notifications.observe(
-                                    Some(generation),
-                                    threads.clone(),
-                                    self.settings.preferences.notification_mode,
-                                )
-                            },
-                        );
-                        return Task::batch([
-                            self.notifications
-                                .review_guides(
-                                    Some(generation),
-                                    &snapshot.workspace.pull_request_guides,
-                                    self.settings.preferences.notification_mode,
-                                )
-                                .map(Message::Notification),
-                            notices.map(Message::Notification),
-                            task,
-                            self.remote
-                                .snapshot(generation, remote, snapshot)
-                                .map(move |e| Message::Remote(generation, e)),
-                        ]);
-                    }
-                    self.remote = Default::default();
-                    self.notifications.forget_remote(None);
+                if settings_event {
+                    return Task::batch([task, self.sync_connections(snapshot, previous)]);
                 }
                 task
             }
@@ -720,10 +767,14 @@ impl Desktop {
             settings::Action::Task(task) => {
                 task.map(|message| Message::Workbench(workbench::Message::Settings(message)))
             }
-            settings::Action::OpenThread(id) => self
-                .workbench
-                .open_thread_from_settings(id, &self.backend)
-                .map(Message::Workbench),
+            settings::Action::OpenThread(id) => {
+                if !self.select_workspace(None) {
+                    return Task::none();
+                }
+                self.workbench
+                    .open_thread_from_settings(id, &self.backend)
+                    .map(Message::Workbench)
+            }
             settings::Action::OpenPath(path) => {
                 if let Err(error) = open::that_detached(&path) {
                     self.workbench.show_settings_error(
@@ -915,11 +966,26 @@ impl Desktop {
             let action = self.settings.key_press(press);
             return self.update_settings(action);
         }
-        let active = if self.settings.remote_selected() {
-            &self.remote.workbench
-        } else {
-            &self.workbench
-        };
+        if let windows::Message::KeyPress(id, press) = &message
+            && self.windows.is_main(*id)
+            && !self.remotes.is_empty()
+            && !self.usage.is_mounted()
+            && self.notifications.guide.is_none()
+        {
+            if let Some(event) = self.switcher.key(&press.key, press.modifiers) {
+                if press.repeat && !matches!(event, ice_desktop_environments::Event::Step(_)) {
+                    return Task::none();
+                }
+                return self.environment_event(event);
+            }
+            if self.switcher.is_open() {
+                return Task::none();
+            }
+        }
+        let generation = self.settings.active_connection();
+        let active = generation
+            .and_then(|id| self.remotes.get(&id))
+            .map_or(&self.workbench, |workspace| &workspace.workbench);
         if active.gallery_open()
             && let windows::Message::KeyPress(id, press) = &message
             && self.windows.is_main(*id)
@@ -933,20 +999,13 @@ impl Desktop {
                 _ => return Task::none(),
             };
             let message = workbench::Message::Gallery(event);
-            return if self.settings.remote_selected() {
-                Task::done(Message::Remote(
-                    self.remote.generation,
-                    workbench::remote::Event::Workbench(message),
-                ))
-            } else {
-                Task::done(Message::Workbench(message))
-            };
+            return Task::done(Self::workspace_message(generation, message));
         }
         match self.windows.update(
             message,
             &self.settings.keybindings,
             windows::ShortcutContext {
-                usage_open: active.usage_open(),
+                usage_open: self.usage.is_open(),
                 find_bar_open: active.find_bar_open(),
                 palette_open: active.palette_open(),
             },
@@ -956,36 +1015,29 @@ impl Desktop {
                 self.settings.window_scale_factor = scale;
                 Task::none()
             }
-            windows::Action::Shortcut(shortcut)
-                if self.settings.remote_selected()
-                    && !self.settings.is_open()
-                    && self.settings.paired_workspace().is_some() =>
-            {
-                let generation = self.remote.generation;
-                self.remote
-                    .workbench
-                    .shortcut(shortcut, &self.remote.backend, &self.settings)
-                    .map_or_else(Task::none, |m| {
-                        Task::done(Message::Remote(
-                            generation,
-                            workbench::remote::Event::Workbench(m),
-                        ))
+            windows::Action::Shortcut(shortcut) => {
+                if self.usage.is_open() {
+                    return self
+                        .usage
+                        .shortcut(shortcut)
+                        .map_or_else(Task::none, |event| Task::done(Message::Usage(event)));
+                }
+                let target = generation.filter(|_| !self.settings.is_open());
+                let Some((workbench, backend)) = self.workspace(target) else {
+                    return Task::none();
+                };
+                let sidebar = self.sidebar_view(target, workbench, backend);
+                workbench
+                    .shortcut_with_sidebar(shortcut, backend, &sidebar)
+                    .map_or_else(Task::none, |message| {
+                        Task::done(Self::workspace_message(target, message))
                     })
             }
-            windows::Action::Shortcut(_)
-                if self.settings.remote_selected() && !self.settings.is_open() =>
-            {
-                Task::none()
-            }
-            windows::Action::Shortcut(shortcut) => self
-                .workbench
-                .shortcut(shortcut, &self.backend, &self.settings)
-                .map_or_else(Task::none, |message| {
-                    Task::done(Message::Workbench(message))
-                }),
             windows::Action::Modifiers(modifiers) => {
                 self.workbench.set_modifiers(modifiers);
-                self.remote.workbench.set_modifiers(modifiers);
+                for workspace in self.remotes.values_mut() {
+                    workspace.workbench.set_modifiers(modifiers);
+                }
                 Task::none()
             }
             windows::Action::Quit if self.updater.installing() => Task::none(),
@@ -1014,7 +1066,7 @@ impl Desktop {
         use notifications::{Event, Target};
         match event {
             Event::GuideLoaded(g, key, result) => {
-                if self.settings.paired_workspace().map(|(n, _, _)| n) == Some(g) {
+                if self.remotes.contains_key(&g) {
                     match result {
                         Ok(record) => self.notifications.guide = Some((key, record)),
                         Err(error) => self.workbench.show_settings_error(error),
@@ -1048,12 +1100,12 @@ impl Desktop {
                 }
                 let open = match key {
                     Target::Guide(Some(g), key) => {
-                        let Some((current, remote, _)) = self.settings.paired_workspace() else {
+                        let Some(connection) =
+                            self.settings.connections().get(&g).filter(|c| c.online)
+                        else {
                             return Task::none();
                         };
-                        if g != current {
-                            return Task::none();
-                        }
+                        let remote = &connection.remote;
                         let Some((host, pr)) = key.split_once('/') else {
                             return Task::none();
                         };
@@ -1088,24 +1140,19 @@ impl Desktop {
                         Task::none()
                     }
                     Target::Thread(env, id) => {
-                        if let Some(g) = env
-                            && self.settings.paired_workspace().map(|(n, _, _)| n) != Some(g)
-                        {
+                        if !self.select_workspace(env) {
                             return Task::none();
                         }
                         self.settings.update(settings::Message::Close);
-                        if self.settings.remote_selected() != env.is_some() {
-                            self.settings.update(settings::Message::Provider(
-                                settings::providers::Message::Remote(env.is_some()),
-                            ));
-                        }
                         if let Some(g) = env {
-                            let open = self
-                                .remote
+                            let Some(remote) = self.remotes.get_mut(&g) else {
+                                return Task::none();
+                            };
+                            let open = remote
                                 .workbench
-                                .open_thread_from_settings(id, &self.remote.backend)
+                                .open_thread_from_settings(id, &remote.backend)
                                 .map(workbench::remote::Event::Workbench);
-                            Task::batch([open, self.remote.subscribe()])
+                            Task::batch([open, remote.subscribe()])
                                 .map(move |e| Message::Remote(g, e))
                         } else {
                             self.workbench
@@ -1120,7 +1167,40 @@ impl Desktop {
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         self.settings.preferences.typography.apply_ui();
-        let mut layers = iced::widget::Stack::new().push(self.workspace_view(id));
+        let picker = self
+            .switcher
+            .is_open()
+            .then(|| self.overview())
+            .flatten()
+            .and_then(|overview| {
+                let colors = if self.showing_remote_workspace() {
+                    self.remote_theme.colors()
+                } else {
+                    self.theme.colors()
+                };
+                overview.picker(self.windows.main_size, colors)
+            });
+        let usage_mounted = self.usage.is_mounted() && self.windows.is_main(id);
+        let mut layers = iced::widget::Stack::new().push(motion::inert(
+            picker.is_none() && !usage_mounted,
+            self.workspace_view(id),
+        ));
+        if usage_mounted {
+            let colors = if self.showing_remote_workspace() {
+                self.remote_theme.colors()
+            } else {
+                self.theme.colors()
+            };
+            let overlay = self.usage.overlay(
+                self.windows.main_size,
+                self.settings.window_scale_factor,
+                colors,
+            );
+            layers = layers.push(tab_order(overlay.map(Message::Usage)));
+        }
+        if let Some(picker) = picker {
+            layers = layers.push(picker.map(Message::Environment));
+        }
         if self.update_dialog_presence.is_mounted()
             && let Some(dialog) = self
                 .updater
@@ -1170,19 +1250,21 @@ impl Desktop {
         if !self.windows.is_main(id) {
             return Space::new().into();
         }
-        if self.showing_remote_workspace()
-            && let Some((generation, _, _)) = self.settings.paired_workspace()
+        if !self.settings.is_mounted()
+            && let Some(remote) = self.active_remote()
         {
+            let generation = remote.generation;
             return tab_order(
-                self.remote
+                remote
                     .workbench
-                    .view_with_colors(
-                        &self.remote.backend,
+                    .view_with_sidebar(
+                        &remote.backend,
                         &self.settings,
                         self.remote_theme.appearance(),
                         self.remote_theme.colors(),
                         self.windows.main_size,
                         self.windows.main_maximized,
+                        self.sidebar_view(Some(generation), &remote.workbench, &remote.backend),
                     )
                     .map(move |m| {
                         Message::Remote(generation, workbench::remote::Event::Workbench(m))
@@ -1207,13 +1289,14 @@ impl Desktop {
         }
         tab_order(
             self.workbench
-                .view_with_colors(
+                .view_with_sidebar(
                     &self.backend,
                     &self.settings,
                     self.theme.appearance(),
                     self.theme.colors(),
                     self.windows.main_size,
                     self.windows.main_maximized,
+                    self.sidebar_view(None, &self.workbench, &self.backend),
                 )
                 .map(Message::Workbench),
         )

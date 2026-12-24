@@ -5,6 +5,7 @@ use std::{
 };
 
 use ice::editors::{Editor, installed_editors};
+use ice_desktop_client::remote::Remote;
 use ice_desktop_platform::file_actions;
 use ice_ui::Element;
 use ice_ui::{
@@ -20,6 +21,9 @@ use shadcn_iced::{
     button::Size, icon::lucide, popover::popover_with_width, primitive::Align, resizable::resizable,
 };
 use uuid::Uuid;
+
+mod editing;
+mod gutter;
 
 use crate::{
     i18n, scrolling,
@@ -44,6 +48,12 @@ pub enum Message {
     DirectoryLoaded(PathBuf, u64, Result<Vec<Entry>, String>),
     PreviewLoaded(u64, Result<PreparedPreview, String>),
     EditorAction(u64, text_editor::Action),
+    Save(u64),
+    Saved(u64, Result<String, String>),
+    History(u64, bool),
+    Discard(u64),
+    Rehighlight(u64, u64),
+    Highlighted(u64, u64, Option<syntax::Highlighting>),
     EditorsLoaded(u64, Result<Vec<Editor>, String>),
     EditorOpened(u64, Result<(), String>),
 }
@@ -58,62 +68,77 @@ struct Selection {
     path: PathBuf,
     preview: Load<PreparedPreview>,
     editor: Option<text_editor::Content>,
+    editing: editing::Editing,
 }
 
 #[derive(Clone, Debug)]
 pub struct PreparedPreview {
     file: Preview,
-    display: Option<String>,
-    shortened: bool,
+    shortened_text: Option<String>,
     highlighting: Option<syntax::Highlighting>,
 }
 
 impl PreparedPreview {
     fn new(file: Preview, path: &Path, directory: &Path) -> Self {
-        let Some(text) = file.text.as_deref().filter(|text| !text.is_empty()) else {
+        let Some(text) = file.text.as_deref() else {
             return Self {
                 file,
-                display: None,
-                shortened: false,
+                shortened_text: None,
                 highlighting: None,
             };
         };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let normalized = if text.contains('\r') {
             Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
         } else {
             Cow::Borrowed(text)
         };
         let shortened_text = limit_display(&normalized);
-        let shortened = shortened_text.is_some();
         let highlighting = syntax::highlight(
             path,
             shortened_text.as_deref().unwrap_or(&normalized),
             directory,
         );
-        let display = shortened_text.or(match normalized {
-            Cow::Owned(text) => Some(text),
-            Cow::Borrowed(_) => None,
-        });
         Self {
             file,
-            display,
-            shortened,
+            shortened_text,
             highlighting,
         }
     }
 
-    fn displayed_text(&self) -> Option<&str> {
-        self.display.as_deref().or(self.file.text.as_deref())
-    }
-
     fn editor(&self) -> Option<text_editor::Content> {
-        self.highlighting.as_ref()?;
-        self.displayed_text().map(text_editor::Content::with_text)
+        let source = self
+            .shortened_text
+            .as_deref()
+            .or(self.file.text.as_deref())?;
+        Some(text_editor::Content::with_text(
+            source.strip_prefix('\u{feff}').unwrap_or(source),
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    Local(&'a dyn ice::client::ProjectService),
+    Remote {
+        client: &'a Remote,
+        environment: Uuid,
+        thread: Option<&'a str>,
+    },
+}
+
+impl Source<'_> {
+    fn environment_id(self) -> Uuid {
+        match self {
+            Self::Local(session) => session.environment().id,
+            Self::Remote { environment, .. } => environment,
+        }
     }
 }
 
 #[derive(Default)]
 pub struct Panel {
+    remote: bool,
     scope: Option<(Uuid, String)>,
     checkout: Option<PathBuf>,
     sequence: u64,
@@ -122,26 +147,22 @@ pub struct Panel {
     tree_scroll: super::Scroll,
     selection: Option<Selection>,
     editors: Option<Load<Vec<Editor>>>,
+    drafts: HashMap<(Option<PathBuf>, PathBuf), Selection>,
     opening_editor: Option<u64>,
     editor_error: Option<String>,
 }
 
 impl Panel {
-    pub fn set_checkout(
-        &mut self,
-        session: &dyn ice::client::ProjectService,
-        project: &str,
-        path: Option<&Path>,
-    ) {
+    pub fn set_checkout(&mut self, session: Source<'_>, project: &str, path: Option<&Path>) {
         self.set_scope(session, project);
         if self.checkout.as_deref() == path {
             return;
         }
+        self.park_draft();
         self.checkout = path.map(Path::to_owned);
         self.directories.clear();
         self.expanded.clear();
         self.tree_scroll = Default::default();
-        self.selection = None;
         self.opening_editor = None;
         self.editor_error = None;
     }
@@ -157,11 +178,7 @@ impl Panel {
             .map(DesktopFiles)
     }
 
-    pub fn open(
-        &mut self,
-        session: &dyn ice::client::ProjectService,
-        project_id: &str,
-    ) -> Task<Message> {
+    pub fn open(&mut self, session: Source<'_>, project_id: &str) -> Task<Message> {
         self.set_scope(session, project_id);
         let editors = self.discover_editors();
         let listing = if self.directories.contains_key(Path::new("")) {
@@ -174,7 +191,7 @@ impl Panel {
 
     pub fn resume_file(
         &mut self,
-        session: &dyn ice::client::ProjectService,
+        session: Source<'_>,
         project_id: &str,
         path: PathBuf,
     ) -> Task<Message> {
@@ -198,7 +215,7 @@ impl Panel {
             .as_ref()
             .is_some_and(|selection| selection.path == path)
         {
-            self.selection = None;
+            self.park_draft();
             self.opening_editor = None;
             self.editor_error = None;
         }
@@ -206,11 +223,28 @@ impl Panel {
 
     pub fn open_file(
         &mut self,
-        session: &dyn ice::client::ProjectService,
+        session: Source<'_>,
         project_id: &str,
         path: PathBuf,
     ) -> Task<Message> {
+        self.open_file_at(session, project_id, path, None)
+    }
+
+    pub fn open_file_at(
+        &mut self,
+        session: Source<'_>,
+        project_id: &str,
+        path: PathBuf,
+        target: Option<(usize, usize)>,
+    ) -> Task<Message> {
         self.set_scope(session, project_id);
+        if let Some(selection) = self.selection.as_mut().filter(|s| s.path == path)
+            && (target.is_some() || selection.modified())
+        {
+            selection.editing.target = target;
+            selection.jump();
+            return Task::none();
+        }
         if path
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
@@ -224,16 +258,19 @@ impl Panel {
         }
         // A file coming from Diff may have been created since the last listing.
         self.directories.clear();
-        Task::batch([
-            self.load_directory(session, project_id, PathBuf::new()),
-            self.select(session, project_id, path),
-        ])
+        let listing = self.load_directory(session, project_id, PathBuf::new());
+        let load = self.select(session, project_id, path);
+        if let Some(selection) = self.selection.as_mut() {
+            selection.editing.target = target;
+            selection.jump();
+        }
+        Task::batch([listing, load])
     }
 
     pub fn update(
         &mut self,
         message: Message,
-        session: &dyn ice::client::ProjectService,
+        session: Source<'_>,
         project_id: &str,
     ) -> Task<Message> {
         if !self.matches_scope(session, project_id) {
@@ -253,7 +290,26 @@ impl Panel {
                 );
             }
             Message::OpenEntry(relative, action) => {
-                return self.open_entry(session, project_id, relative, action);
+                if let Source::Local(local) = session {
+                    return self.open_entry(local, project_id, relative, action);
+                }
+                if let Source::Remote { client, thread, .. } = session
+                    && matches!(action, file_actions::Open::Browser)
+                {
+                    let Some(thread) = thread else {
+                        self.editor_error = Some(i18n::workbench().could_not_open_file.to_owned());
+                        return Task::none();
+                    };
+                    let request = self.next_request();
+                    self.opening_editor = Some(request);
+                    self.editor_error = None;
+                    let client = client.clone();
+                    let thread = thread.to_owned();
+                    return Task::perform(
+                        async move { client.open_html(&thread, &relative).await },
+                        move |result| Message::EditorOpened(request, result),
+                    );
+                }
             }
             Message::ToggleDirectory(path) => {
                 if self.expanded.remove(&path) {
@@ -322,30 +378,67 @@ impl Panel {
                 {
                     selection.editor = result.as_ref().ok().and_then(PreparedPreview::editor);
                     selection.preview = Load::Done(result);
+                    selection.jump();
                 }
             }
-            Message::EditorAction(request, action) => {
-                if !action.is_edit()
-                    && let Some(editor) = self
-                        .selection
-                        .as_mut()
-                        .filter(|selection| selection.request == request)
-                        .and_then(|selection| selection.editor.as_mut())
+            Message::EditorAction(request, _) | Message::History(request, _) => {
+                if let Some(selection) = self.selection.as_mut().filter(|s| s.request == request) {
+                    return selection.apply(message);
+                }
+            }
+            Message::Rehighlight(request, generation) => {
+                if let Some(selection) = self.selection_for(request) {
+                    return selection.rehighlight(generation, session);
+                }
+            }
+            Message::Highlighted(request, generation, result) => {
+                if let Some(selection) = self.selection_for(request) {
+                    selection.highlighted(generation, result);
+                }
+            }
+            Message::Save(request) => return self.save(request, session, project_id),
+            Message::Saved(request, result) => {
+                if let Some(selection) = self.selection_for(request) {
+                    selection.saved(result);
+                }
+                self.drafts.retain(|_, draft| draft.modified());
+            }
+            Message::Discard(request) => {
+                if let Some(selected) = self
+                    .selection
+                    .as_mut()
+                    .filter(|s| s.request == request && s.editing.saving.is_none())
                 {
-                    editor.perform(action);
+                    if selected.editing.confirm_discard {
+                        let path = selected.path.clone();
+                        self.selection = None;
+                        return self.select(session, project_id, path);
+                    }
+                    selected.editing.confirm_discard = true;
                 }
             }
             Message::Copy => {
                 if let Some(Selection {
                     preview: Load::Done(Ok(preview)),
+                    editor,
+                    editing,
                     ..
                 }) = &self.selection
                     && let Some(text) = &preview.file.text
                 {
+                    if editing.dirty
+                        && let Some(editor) = editor
+                    {
+                        return clipboard::write(editor.text());
+                    }
                     return clipboard::write(text.clone());
                 }
             }
-            Message::OpenInEditor(id) => return self.launch_editor(session, project_id, id),
+            Message::OpenInEditor(id) => {
+                if let Source::Local(local) = session {
+                    return self.launch_editor(local, project_id, id);
+                }
+            }
             Message::EditorsLoaded(request, result) => {
                 if matches!(self.editors, Some(Load::Pending(id)) if id == request) {
                     self.editors = Some(Load::Done(result));
@@ -361,16 +454,17 @@ impl Panel {
         Task::none()
     }
 
-    fn matches_scope(&self, session: &dyn ice::client::ProjectService, project_id: &str) -> bool {
+    fn matches_scope(&self, session: Source<'_>, project_id: &str) -> bool {
         self.scope.as_ref().is_some_and(|(environment, project)| {
-            *environment == session.environment().id && project == project_id
+            *environment == session.environment_id() && project == project_id
         })
     }
 
-    fn set_scope(&mut self, session: &dyn ice::client::ProjectService, project_id: &str) {
+    fn set_scope(&mut self, session: Source<'_>, project_id: &str) {
         if !self.matches_scope(session, project_id) {
             *self = Self {
-                scope: Some((session.environment().id, project_id.to_owned())),
+                scope: Some((session.environment_id(), project_id.to_owned())),
+                remote: matches!(session, Source::Remote { .. }),
                 sequence: self.sequence,
                 ..Self::default()
             };
@@ -384,50 +478,104 @@ impl Panel {
 
     fn load_directory(
         &mut self,
-        session: &dyn ice::client::ProjectService,
+        session: Source<'_>,
         project_id: &str,
         path: PathBuf,
     ) -> Task<Message> {
         let request = self.next_request();
         self.directories
             .insert(path.clone(), Load::Pending(request));
-        let files = self.workspace_files(session, project_id);
         let directory = path.clone();
-        Task::perform(
-            ice_desktop_platform::blocking(move || files?.list_directory(&directory)),
-            move |result| Message::DirectoryLoaded(path, request, result),
-        )
+        let loaded = move |result| Message::DirectoryLoaded(path, request, result);
+        match session {
+            Source::Local(local) => {
+                let files = self.workspace_files(local, project_id);
+                Task::perform(
+                    ice_desktop_platform::blocking(move || files?.list_directory(&directory)),
+                    loaded,
+                )
+            }
+            Source::Remote { client, thread, .. } => {
+                let client = client.clone();
+                let params = file_request(project_id, thread, &directory);
+                Task::perform(
+                    async move {
+                        let result = client
+                            .request("workspace.listDirectory", params)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        serde_json::from_value(result).map_err(|error| error.to_string())
+                    },
+                    loaded,
+                )
+            }
+        }
     }
 
-    fn select(
-        &mut self,
-        session: &dyn ice::client::ProjectService,
-        project_id: &str,
-        path: PathBuf,
-    ) -> Task<Message> {
+    fn select(&mut self, session: Source<'_>, project_id: &str, path: PathBuf) -> Task<Message> {
+        self.park_draft();
+        if let Some(selection) = self.drafts.remove(&(self.checkout.clone(), path.clone())) {
+            self.selection = Some(selection);
+            self.editor_error = None;
+            return self.tree_scroll.restore();
+        }
         let request = self.next_request();
         self.selection = Some(Selection {
             request,
             path: path.clone(),
             preview: Load::Pending(request),
             editor: None,
+            editing: Default::default(),
         });
         self.opening_editor = None;
         self.editor_error = None;
-        let files = self.workspace_files(session, project_id);
-        let syntax_directory = syntax::directory(session.data_directory());
-        let preview = Task::perform(
-            ice_desktop_platform::blocking(move || {
-                let file = files?.preview(&path)?;
-                Ok(PreparedPreview::new(file, &path, &syntax_directory))
-            }),
-            move |result| Message::PreviewLoaded(request, result),
-        );
+        let loaded = move |result| Message::PreviewLoaded(request, result);
+        let preview = match session {
+            Source::Local(local) => {
+                let files = self.workspace_files(local, project_id);
+                let directory = syntax::directory(local.data_directory());
+                Task::perform(
+                    ice_desktop_platform::blocking(move || {
+                        Ok(PreparedPreview::new(
+                            files?.preview(&path)?,
+                            &path,
+                            &directory,
+                        ))
+                    }),
+                    loaded,
+                )
+            }
+            Source::Remote { client, thread, .. } => {
+                let client = client.clone();
+                let params = file_request(project_id, thread, &path);
+                Task::perform(
+                    async move {
+                        let result = client
+                            .request("workspace.previewFile", params)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let file =
+                            serde_json::from_value(result).map_err(|error| error.to_string())?;
+                        ice_desktop_platform::blocking(move || {
+                            let userdata =
+                                ice::runtime::RuntimePaths::resolve(None)?.userdata_dir();
+                            Ok(PreparedPreview::new(
+                                file,
+                                &path,
+                                &syntax::directory(&userdata),
+                            ))
+                        })
+                        .await
+                    },
+                    loaded,
+                )
+            }
+        };
         Task::batch([preview, self.discover_editors(), self.tree_scroll.restore()])
     }
 
     fn discover_editors(&mut self) -> Task<Message> {
-        if self.editors.is_some() {
+        if self.remote || self.editors.is_some() {
             return Task::none();
         }
         let request = self.next_request();
@@ -441,7 +589,7 @@ impl Panel {
     pub fn release_cache(&mut self) {
         self.sequence = self.sequence.wrapping_add(1);
         self.directories.clear();
-        self.selection = None;
+        self.park_draft();
         self.editors = None;
         self.opening_editor = None;
         self.editor_error = None;
@@ -452,7 +600,7 @@ impl Panel {
             syntax::package_for_path(&selection.path).is_some_and(|package| package.id == language)
         }) {
             self.sequence = self.sequence.wrapping_add(1);
-            self.selection = None;
+            self.park_draft();
         }
     }
 
@@ -464,10 +612,10 @@ impl Panel {
     ) -> Task<Message> {
         let path = self.selection.as_ref().map(|selection| &selection.path);
         if let Some(path) = path
-            && self.matches_scope(session, project_id)
+            && self.matches_scope(Source::Local(session), project_id)
             && syntax::package_for_path(path).is_some_and(|package| package.id == language)
         {
-            return self.select(session, project_id, path.clone());
+            return self.select(Source::Local(session), project_id, path.clone());
         }
         Task::none()
     }
@@ -640,17 +788,27 @@ impl Panel {
             .width(Fill)
             .on_press(action);
             let target = |action| Message::OpenEntry(entry.path.clone(), action);
-            let mut actions = menu()
-                .item(
-                    item(i18n::common().open)
-                        .icon(lucide::PENCIL)
-                        .on_select(target(file_actions::Open::Default)),
-                )
-                .item(
-                    item(file_actions::reveal_label())
-                        .icon(lucide::FOLDER_TREE)
-                        .on_select(target(file_actions::Open::Reveal)),
+            let mut actions = menu();
+            if entry.kind == Kind::File && file_actions::is_html(&entry.path) {
+                actions = actions.item(
+                    item(i18n::transcript().open_in_browser)
+                        .icon(lucide::GLOBE)
+                        .on_select(target(file_actions::Open::Browser)),
                 );
+            }
+            if !self.remote {
+                actions = actions
+                    .item(
+                        item(i18n::common().open)
+                            .icon(lucide::PENCIL)
+                            .on_select(target(file_actions::Open::Default)),
+                    )
+                    .item(
+                        item(file_actions::reveal_label())
+                            .icon(lucide::FOLDER_TREE)
+                            .on_select(target(file_actions::Open::Reveal)),
+                    );
+            }
             if let Some(Load::Done(Ok(editors))) = &self.editors
                 && !editors.is_empty()
             {
@@ -739,13 +897,40 @@ impl Panel {
                     Some(Message::Browse)
                 ),
                 ice_ui::tooltip::tooltip(label, path),
+                matches!(&selection.preview, Load::Done(Ok(p)) if p.writable()).then(|| {
+                    style::icon_button(
+                        lucide::SAVE,
+                        if selection.editing.saving.is_some() {
+                            i18n::common().saving
+                        } else {
+                            pt.file_save
+                        },
+                        if selection.editing.dirty {
+                            ButtonStyle::Selected
+                        } else {
+                            ButtonStyle::Quiet
+                        },
+                        (selection.editing.dirty && selection.editing.saving.is_none())
+                            .then_some(Message::Save(selection.request)),
+                    )
+                }),
+                file_actions::is_html(&selection.path).then(|| style::icon_button(
+                    lucide::GLOBE,
+                    i18n::transcript().open_in_browser,
+                    ButtonStyle::Quiet,
+                    Some(Message::OpenEntry(
+                        selection.path.clone(),
+                        file_actions::Open::Browser
+                    ))
+                )),
                 can_copy.then(|| style::icon_button(
                     lucide::COPY,
                     pt.copy_preview_text,
                     ButtonStyle::Quiet,
                     Some(Message::Copy)
                 )),
-                matches!(selection.preview, Load::Done(Ok(_))).then(|| self.editor_menu(colors)),
+                (!self.remote && matches!(selection.preview, Load::Done(Ok(_))))
+                    .then(|| self.editor_menu(colors)),
                 self.refresh_button(),
                 can_split.then(|| style::icon_button(
                     lucide::FOLDER_TREE,
@@ -767,6 +952,35 @@ impl Panel {
             .spacing(4),
             rule::horizontal(1),
             self.error(colors),
+            selection
+                .editing
+                .error
+                .as_ref()
+                .map(|error| style::ui_text(error)
+                    .size(style::scaled(12.0))
+                    .color(colors.danger)),
+            selection.modified().then(|| row![
+                style::ui_text(if selection.editing.saving.is_some() {
+                    i18n::common().saving
+                } else {
+                    pt.file_unsaved
+                })
+                .size(style::scaled(12.0))
+                .color(colors.muted)
+                .width(Fill),
+                selection.editing.saving.is_none().then(|| style::control(
+                    if selection.editing.confirm_discard {
+                        pt.confirm_discard_file
+                    } else {
+                        pt.discard_file
+                    },
+                    ButtonStyle::Quiet
+                )
+                .size(Size::Sm)
+                .on_press(Message::Discard(selection.request)))
+            ]
+            .align_y(Center)
+            .padding([0, 8])),
             content,
         ]
         .width(Fill)
@@ -833,85 +1047,77 @@ fn preview_content<'a>(
 ) -> Element<'a, Message> {
     let locale = i18n::current();
     let pt = locale.panels();
-    let Some(content) = preview.displayed_text() else {
+    let Some(editor) = editor else {
         return style::ui_text(locale.binary_file_bytes(preview.file.byte_len))
             .size(style::scaled(12.0))
             .color(colors.muted)
             .into();
     };
-    if content.is_empty() {
-        return style::ui_text(pt.empty_file)
-            .size(style::scaled(12.0))
-            .color(colors.muted)
-            .into();
-    }
-    let notice = match (preview.file.truncated, preview.shortened) {
+    let notice = match (preview.file.truncated, preview.shortened_text.is_some()) {
         (true, shortened) => Some(locale.file_preview_truncated(preview.file.byte_len, shortened)),
         (false, true) => Some(pt.preview_lines_shortened.into()),
+        (false, false) if !preview.writable() => Some(pt.file_read_only.into()),
         (false, false) => None,
     };
-    let code: Element<'a, Message> =
-        if let (Some(editor), Some(highlighting)) = (editor, &preview.highlighting) {
-            let background = colors.background;
-            let dark = background.r * 0.2126 + background.g * 0.7152 + background.b * 0.0722 < 0.5;
-            let size = iced::Pixels(style::scaled(12.0));
-            // Iced counts visible lines by division, while cosmic-text adds their
-            // heights. Whole logical pixels keep both counts in sync on redraw.
-            let line_height = text::LineHeight::default().to_absolute(size);
-            text_editor(editor)
-                .font(Font::MONOSPACE)
-                .size(size)
-                .line_height(iced::Pixels(line_height.0.round()))
-                .padding([4, 2])
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .height(Fill)
-                .style(move |theme, status| text_editor::Style {
-                    background: Color::TRANSPARENT.into(),
-                    border: iced::Border::default(),
-                    value: colors.text,
-                    ..text_editor::default(theme, status)
-                })
-                .highlight_with::<syntax::EditorHighlighter>(
-                    syntax::EditorSettings {
-                        highlighting: highlighting.clone(),
-                        dark,
-                    },
-                    syntax::format,
-                )
-                .on_action(move |action| Message::EditorAction(request, action))
-                .into()
-        } else {
-            let text = text(content)
-                .font(Font::MONOSPACE)
-                .size(style::scaled(12.0))
-                .wrapping(text::Wrapping::None)
-                .color(colors.text);
-            scrolling::smooth(
-                scrollable(container(text).padding([4, 2]))
-                    .direction(scrollable::Direction::Both {
-                        vertical: scrollable::Scrollbar::new(),
-                        horizontal: scrollable::Scrollbar::new(),
-                    })
-                    .style(scrolling::style)
-                    .width(Fill)
-                    .height(Fill),
+    let background = colors.background;
+    let dark = background.r * 0.2126 + background.g * 0.7152 + background.b * 0.0722 < 0.5;
+    let size = iced::Pixels(style::scaled(12.0));
+    // Iced counts visible lines by division, while cosmic-text adds their
+    // heights. Whole logical pixels keep both counts in sync on redraw.
+    let line_height = text::LineHeight::default().to_absolute(size).0.round();
+    let digits = editor.line_count().max(1).ilog10() + 1;
+    let width = size.0 * 0.67 * digits.max(2) as f32 + 16.0;
+    let field = text_editor(editor)
+        .font(Font::MONOSPACE)
+        .size(size)
+        .line_height(iced::Pixels(line_height))
+        .padding(iced::Padding::from([4, 2]).left(width))
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .height(Fill)
+        .style(move |theme, status| text_editor::Style {
+            background: Color::TRANSPARENT.into(),
+            border: iced::Border::default(),
+            value: colors.text,
+            ..text_editor::default(theme, status)
+        })
+        .key_binding(move |event| editing::binding(event, request))
+        .on_action(move |action| Message::EditorAction(request, action));
+    let content: Element<'a, Message> = if let Some(highlighting) = &preview.highlighting {
+        field
+            .highlight_with::<syntax::EditorHighlighter>(
+                syntax::EditorSettings {
+                    highlighting: highlighting.clone(),
+                    dark,
+                },
+                syntax::format,
             )
-        };
+            .into()
+    } else {
+        field.into()
+    };
+    let code = Element::new(gutter::Numbered {
+        content,
+        width,
+        size,
+        line_height,
+        current: editor.cursor().position.line,
+        colors,
+    });
     column![
         notice.map(|notice| {
             style::ui_text(notice)
                 .size(style::scaled(12.0))
                 .color(colors.muted)
         }),
-        code
+        container(code).id("files-editor").width(Fill).height(Fill)
     ]
     .height(Fill)
     .into()
 }
 
 fn limit_display(content: &str) -> Option<String> {
-    const MAX_LINES: usize = 1200;
-    const MAX_LINE_BYTES: usize = 1024;
+    const MAX_LINES: usize = 50_000;
+    const MAX_LINE_BYTES: usize = 16 * 1024;
     let mut lines = content.split_inclusive('\n');
     if lines.clone().take(MAX_LINES + 1).count() <= MAX_LINES
         && lines.clone().all(|line| line.len() <= MAX_LINE_BYTES)
@@ -931,6 +1137,34 @@ fn limit_display(content: &str) -> Option<String> {
         }
     }
     Some(display)
+}
+
+pub async fn save_remote_file(client: Remote, thread: String, path: PathBuf) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid remote file name")?
+        .to_owned();
+    let target = ice_desktop_platform::blocking(move || {
+        Ok(rfd::FileDialog::new().set_file_name(name).save_file())
+    })
+    .await?;
+    let Some(target) = target else { return Ok(()) };
+    let bytes = client
+        .workspace_download(&thread, &path.to_string_lossy())
+        .await
+        .map_err(|error| error.to_string())?;
+    tokio::fs::write(target, bytes)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn file_request(project: &str, thread: Option<&str>, path: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "projectId": project,
+        "threadId": thread,
+        "path": path.to_string_lossy().replace('\\', "/")
+    })
 }
 
 #[cfg(test)]
@@ -1005,15 +1239,16 @@ mod tests {
         panel.selection = Some(Selection {
             request: 1,
             path: path.clone(),
-            editor: None,
+            editor: Some(text_editor::Content::with_text(&text)),
+            editing: Default::default(),
             preview: Load::Done(Ok(PreparedPreview {
                 file: Preview {
                     byte_len: text.len() as u64,
                     text: Some(text),
                     truncated: false,
+                    revision: Some("test".into()),
                 },
-                display: None,
-                shortened: false,
+                shortened_text: None,
                 highlighting: None,
             })),
         });
@@ -1028,11 +1263,10 @@ mod tests {
             ui.viewport.width = width;
             let (labels, _) =
                 ui.prepare(panel.view_file(&path, colors, width, explorer_width), None);
-            let content = &labels
-                .vertical_scroll
-                .first()
-                .ok_or("file scroll area")?
-                .bounds;
+            let content = labels
+                .containers
+                .get(&iced::widget::Id::new("files-editor"))
+                .ok_or("file editor")?;
             assert!(content.y < 60. && content.height > 540., "{content:?}");
             if show_tree {
                 assert!(
@@ -1049,6 +1283,101 @@ mod tests {
         let (labels, _) = ui.prepare(panel.view(colors), None);
         assert!(labels.at("docs").is_some());
         assert!(labels.vertical_scroll.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn linked_line_is_visible_after_loading_and_retargeting_a_long_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::{
+            Pixels, Rectangle, Renderer, Size,
+            advanced::{
+                layout::{Layout, Limits},
+                mouse,
+                renderer::{self, Headless},
+                widget::Tree,
+            },
+        };
+        let source = "one ordinary line\n".repeat(1700);
+        let path = PathBuf::from("notes.txt");
+        let preview = PreparedPreview::new(
+            Preview {
+                byte_len: source.len() as u64,
+                text: Some(source),
+                truncated: false,
+                revision: Some("test".into()),
+            },
+            &path,
+            Path::new(""),
+        );
+        assert!(preview.writable());
+        let mut selection = Selection {
+            request: 1,
+            path,
+            editor: preview.editor(),
+            preview: Load::Done(Ok(preview)),
+            editing: Default::default(),
+        };
+        let colors = style::Appearance::Light.colors();
+        let mut renderer =
+            <Renderer as Headless>::new(Font::MONOSPACE, Pixels(12.0), Some("tiny-skia"))
+                .await
+                .ok_or("tiny-skia renderer")?;
+        let dimensions = Size::new(390, 176);
+        let viewport = Size::new(dimensions.width as f32, dimensions.height as f32);
+        let bounds = Rectangle::with_size(viewport);
+        let mut tree = Tree::empty();
+        for (href, line) in [("notes.txt:1537:3", 1537), ("notes.txt#L11C3", 11)] {
+            let (file, suffix) = file_actions::parse_link(href).ok_or("missing file link")?;
+            assert_eq!(file, selection.path);
+            selection.editing.target = file_actions::location(&suffix);
+            selection.jump();
+            let cursor = selection.editor.as_ref().ok_or("missing editor")?.cursor();
+            assert_eq!(cursor.position.line + 1, line);
+            assert_eq!(cursor.position.column, 2);
+            let Load::Done(Ok(preview)) = &selection.preview else {
+                return Err("missing file".into());
+            };
+            let mut view = preview_content(preview, selection.editor.as_ref(), 1, colors);
+            tree.diff(view.as_widget());
+            let widget = view.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &Limits::new(viewport, viewport));
+            iced::advanced::Renderer::reset(&mut renderer, bounds);
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &style::Appearance::Light.theme(),
+                &renderer::Style {
+                    text_color: colors.text,
+                },
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &bounds,
+            );
+            let pixels = renderer.screenshot(dimensions, 1.0, colors.background);
+            if let Some(path) = std::env::var_os("ICE_SYNTAX_PREVIEW_CAPTURE") {
+                image::save_buffer(
+                    PathBuf::from(path).with_extension(format!("line-{line}.png")),
+                    &pixels,
+                    dimensions.width,
+                    dimensions.height,
+                    image::ColorType::Rgba8,
+                )?;
+            }
+            // The active line number is the only accent-coloured text in this plain file.
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .any(|(i, pixel)| {
+                        i % (dimensions.width as usize) < 44
+                            && pixel[2].saturating_sub(pixel[0]) > 80
+                    }),
+                "line {line} did not scroll into view"
+            );
+        }
         Ok(())
     }
 
@@ -1070,6 +1399,7 @@ mod tests {
                 byte_len: source.len() as u64,
                 text: Some(source),
                 truncated: false,
+                revision: None,
             },
             Path::new("report.html"),
             Path::new(""),
@@ -1105,7 +1435,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn toml_preview_draws_highlights_and_rejects_edits()
+    async fn toml_preview_draws_highlights_and_allows_unsaved_edits()
     -> Result<(), Box<dyn std::error::Error>> {
         use iced::{
             Pixels, Rectangle, Renderer, Size,
@@ -1137,7 +1467,7 @@ mod tests {
         let checkout = sandbox.path().join("worktree");
         fs::create_dir(&checkout)?;
         fs::write(checkout.join(&path), "checkout revision")?;
-        panel.set_checkout(&session, &project.id, Some(&checkout));
+        panel.set_checkout(Source::Local(&session), &project.id, Some(&checkout));
         let checkout_files = panel.workspace_files(&session, &project.id)?;
         assert_eq!(
             checkout_files.preview(&path)?.text.as_deref(),
@@ -1149,7 +1479,7 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == path)
         );
-        panel.set_checkout(&session, &project.id, None);
+        panel.set_checkout(Source::Local(&session), &project.id, None);
         assert_eq!(
             panel
                 .workspace_files(&session, &project.id)?
@@ -1158,7 +1488,12 @@ mod tests {
                 .as_deref(),
             Some(source)
         );
-        let _ = panel.open_file(&session, &project.id, path.clone());
+        let _ = panel.open_file_at(
+            Source::Local(&session),
+            &project.id,
+            path.clone(),
+            Some((2, 21)),
+        );
         let request = panel
             .selection
             .as_ref()
@@ -1170,10 +1505,10 @@ mod tests {
             &syntax::directory(session.data_directory()),
         );
         assert_eq!(preview.file.text.as_deref(), Some(source));
-        assert!(!preview.shortened);
+        assert!(preview.shortened_text.is_none());
         let _ = panel.update(
             Message::PreviewLoaded(request, Ok(preview)),
-            &session,
+            Source::Local(&session),
             &project.id,
         );
         let before = panel
@@ -1182,19 +1517,40 @@ mod tests {
             .and_then(|selected| selected.editor.as_ref())
             .ok_or("Preview did not use Iced TextEditor")?
             .text();
+        let editor = panel
+            .selection
+            .as_ref()
+            .and_then(|s| s.editor.as_ref())
+            .ok_or("editor")?;
+        let at = editor.cursor().position;
+        assert_eq!(at.line, 1);
+        assert_eq!(at.column, "repos = [\"local\", \"你".len());
+        let _ = panel.open_file_at(
+            Source::Local(&session),
+            &project.id,
+            path.clone(),
+            Some((1, 1)),
+        );
         let _ = panel.update(
             Message::EditorAction(
                 request,
                 text_editor::Action::Edit(text_editor::Edit::Insert('x')),
             ),
-            &session,
+            Source::Local(&session),
             &project.id,
         );
         let selected = panel.selection.as_ref().ok_or("Preview was closed")?;
-        assert_eq!(
+        assert!(selected.modified());
+        assert_ne!(
             selected.editor.as_ref().ok_or("Missing editor")?.text(),
             before
         );
+        let _ = panel.update(
+            Message::History(request, false),
+            Source::Local(&session),
+            &project.id,
+        );
+        assert!(!panel.modified(&path));
 
         let theme = style::Appearance::Light.theme();
         let colors = style::Appearance::Light.colors();
@@ -1244,6 +1600,72 @@ mod tests {
                 image::ColorType::Rgba8,
             )?;
         }
+        drop(view);
+        let local = Source::Local(&session);
+        let _ = panel.update(Message::History(request, true), local, &project.id);
+        assert!(panel.modified(&path));
+        panel.release_cache();
+        let _ = panel.resume_file(local, &project.id, path.clone());
+        assert!(panel.prevent_close(&path));
+        use iced::{Event, keyboard};
+        let mut ui = ice_ui::test_interface::Interface::new(viewport).await?;
+        let (labels, _) = ui.prepare(panel.view_file(&path, colors, viewport.width, None), None);
+        let point = labels
+            .containers
+            .get(&iced::widget::Id::new("files-editor"))
+            .ok_or("missing file editor")?
+            .center();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            let (_, messages) = ui.prepare(
+                panel.view_file(&path, colors, viewport.width, None),
+                Some((Event::Mouse(event), point)),
+            );
+            for message in messages {
+                let _ = panel.update(message, local, &project.id);
+            }
+        }
+        let save = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("s".into()),
+            modified_key: keyboard::Key::Character("s".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyS),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        });
+        let (_, messages) = ui.prepare(
+            panel.view_file(&path, colors, viewport.width, None),
+            Some((save, point)),
+        );
+        assert!(matches!(messages.as_slice(), [Message::Save(id)] if *id == request));
+        let task = panel.update(Message::Save(request), local, &project.id);
+        let _ = panel.update(
+            Message::EditorAction(
+                request,
+                text_editor::Action::Edit(text_editor::Edit::Insert('y')),
+            ),
+            local,
+            &project.id,
+        );
+        use iced::futures::StreamExt;
+        let mut stream = iced_runtime::task::into_stream(task).ok_or("expected save")?;
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                let _ = panel.update(message, local, &project.id);
+            }
+        }
+        assert_eq!(fs::read_to_string(root.join(&path))?, format!("x{source}"));
+        assert!(
+            panel.modified(&path),
+            "edits made during the save must remain dirty"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join(&path))?,
+            "checkout revision"
+        );
         session.shutdown().await;
         Ok(())
     }
@@ -1270,9 +1692,9 @@ mod tests {
         let file = nested.join("file.txt");
         let mut panel = Panel::default();
 
-        let _ = panel.open(&session, &first);
+        let _ = panel.open(Source::Local(&session), &first);
         let old_root = panel.sequence;
-        let _ = panel.open_file(&session, &first, file.clone());
+        let _ = panel.open_file(Source::Local(&session), &first, file.clone());
         let Load::Pending(old_preview) = panel
             .selection
             .as_ref()
@@ -1286,7 +1708,7 @@ mod tests {
 
         let _ = panel.update(
             Message::DirectoryLoaded(root.clone(), old_root, Err("old result".into())),
-            &session,
+            Source::Local(&session),
             &first,
         );
         let Load::Pending(current_root) = panel.directories[&root] else {
@@ -1301,7 +1723,7 @@ mod tests {
                     kind: Kind::Directory,
                 }]),
             ),
-            &session,
+            Source::Local(&session),
             &first,
         );
         assert!(matches!(
@@ -1310,12 +1732,12 @@ mod tests {
         ));
         assert!(!panel.directories.contains_key(&nested));
 
-        let _ = panel.open(&session, &second);
+        let _ = panel.open(Source::Local(&session), &second);
         assert!(panel.selection.is_none());
-        let _ = panel.open_file(&session, &first, file);
+        let _ = panel.open_file(Source::Local(&session), &first, file);
         let _ = panel.update(
             Message::PreviewLoaded(old_preview, Err("old result".into())),
-            &session,
+            Source::Local(&session),
             &first,
         );
         assert!(matches!(

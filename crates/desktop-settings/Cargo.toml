@@ -12,6 +12,7 @@ ice-desktop-syntax = { path = "../desktop-syntax", default-features = false }
 ice-ui = { path = "../ui" }
 iced = { workspace = true, features = ["tokio", "advanced-shaping", "image"] }
 iced_renderer = { version = "=0.14.0", features = ["cpui"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 open = "5"
 rfd = { version = "0.18", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -26,7 +27,6 @@ uuid = { version = "1", features = ["serde", "v4", "v5"] }
 [dev-dependencies]
 ice-desktop-i18n = { path = "../desktop-i18n", features = ["test-locale"] }
 ice-ui = { path = "../ui", features = ["test-motion"] }
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

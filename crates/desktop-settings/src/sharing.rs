@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 
 pub struct Info<'a> {
     pub label: &'a str,
+    pub environments: Vec<ice::environment::EnvironmentIdentity>,
     pub local_address: SocketAddr,
     pub address: SocketAddr,
     pub public_origin: Option<PublicOrigin>,
@@ -15,7 +16,12 @@ pub enum Operation<'a> {
     Network(bool),
     Primary(SocketAddr),
     PublicOrigin(Option<PublicOrigin>),
-    Create(&'a str, &'a [String]),
+    Create {
+        label: &'a str,
+        scopes: &'a [String],
+        local: bool,
+        environments: &'a [uuid::Uuid],
+    },
     Revoke(Option<&'a str>),
 }
 #[cfg(windows)]
@@ -53,6 +59,8 @@ pub enum Message {
         wsl::Target,
         Result<super::providers::remote::Remote, String>,
     ),
+    IncludeLocal(bool),
+    IncludeEnvironment(uuid::Uuid, bool),
     RequestNetwork(bool),
     CancelNetwork,
     ConfirmNetwork,
@@ -98,9 +106,11 @@ pub struct State {
     #[cfg(windows)]
     desired: Option<tokio::sync::watch::Sender<wsl::Target>>,
     #[cfg(windows)]
-    remote: Option<super::providers::remote::Remote>,
+    pub(super) remote: Option<super::providers::remote::Remote>,
     #[cfg(windows)]
     wsl_error: Option<String>,
+    include_local: bool,
+    environments: Vec<uuid::Uuid>,
     permissions: bool,
     endpoints_expanded: bool,
     pending_network: Option<bool>,
@@ -131,6 +141,8 @@ impl Default for State {
             remote: None,
             #[cfg(windows)]
             wsl_error: None,
+            include_local: true,
+            environments: Vec::new(),
             permissions: false,
             endpoints_expanded: false,
             pending_network: None,
@@ -307,7 +319,12 @@ impl State {
             Message::WslStatus(target, result) => {
                 if target == self.target {
                     match result {
-                        Ok(remote) => self.remote = Some(remote),
+                        Ok(remote) => {
+                            self.remote = Some(remote.clone());
+                            return Task::done(SettingsMessage::Provider(
+                                super::providers::Message::Managed(remote),
+                            ));
+                        }
                         Err(e) => {
                             self.remote = None;
                             self.wsl_error = Some(e)
@@ -407,6 +424,8 @@ impl State {
                 }
                 self.label.clear();
                 self.scopes = ice::sharing::standard_scopes();
+                self.include_local = true;
+                self.environments.clear();
                 Ok(())
             }
             Message::McpDialog(open) => {
@@ -417,6 +436,17 @@ impl State {
                 self.label = label;
                 Ok(())
             }
+            Message::IncludeLocal(on) => {
+                self.include_local = on;
+                Ok(())
+            }
+            Message::IncludeEnvironment(id, on) => {
+                self.environments.retain(|selected| *selected != id);
+                if on {
+                    self.environments.push(id);
+                }
+                Ok(())
+            }
             Message::Scope(id, on) => {
                 self.scopes.retain(|s| s != id);
                 if on {
@@ -424,15 +454,22 @@ impl State {
                 }
                 Ok(())
             }
-            Message::Create => {
-                apply(Operation::Create(&self.label, &self.scopes), clients).map(|link| {
-                    self.form = false;
-                    self.collapsed = false;
-                    if let Some(link) = link {
-                        self.links.push(link);
-                    }
-                })
-            }
+            Message::Create => apply(
+                Operation::Create {
+                    label: &self.label,
+                    scopes: &self.scopes,
+                    local: self.include_local,
+                    environments: &self.environments,
+                },
+                clients,
+            )
+            .map(|link| {
+                self.form = false;
+                self.collapsed = false;
+                if let Some(link) = link {
+                    self.links.push(link);
+                }
+            }),
             Message::Copy(value) => return iced::clipboard::write(value),
             Message::Confirm(on) => {
                 self.confirm = on;
@@ -988,9 +1025,44 @@ impl State {
         let mut fields = column![
             ui_text(t.client_label_optional).size(text_sm()),
             input(t.device_name_placeholder, &self.label).on_input(|v| msg(Message::Label(v))),
-            ui_text(t.permissions_title).size(text_sm()),
+            ui_text(t.environment_scope).size(text_sm()),
         ]
         .spacing(8);
+        if let Some(sharing) = &backend.sharing {
+            fields = fields.push(
+                checkbox(self.include_local)
+                    .label(format!("{} · {}", t.sharing_host, sharing.label))
+                    .on_toggle(|on| msg(Message::IncludeLocal(on))),
+            );
+            for entry in &sharing.environments {
+                let id = entry.id;
+                fields = fields.push(
+                    checkbox(self.environments.contains(&id))
+                        .label(entry.name.clone())
+                        .on_toggle(move |on| msg(Message::IncludeEnvironment(id, on))),
+                );
+            }
+        }
+        let available = backend.sharing.as_ref().is_some_and(|sharing| {
+            self.environments
+                .iter()
+                .all(|id| sharing.environments.iter().any(|env| env.id == *id))
+        });
+        let has_environment = self.include_local || !self.environments.is_empty();
+        if !available {
+            fields = fields.push(
+                ui_text(t.environment_offline)
+                    .size(text_xs())
+                    .color(cs.danger),
+            );
+        } else if !has_environment {
+            fields = fields.push(
+                ui_text(t.select_environment)
+                    .size(text_xs())
+                    .color(cs.danger),
+            );
+        }
+        fields = fields.push(ui_text(t.permissions_title).size(text_sm()));
         for &(id, label) in SCOPES {
             fields = fields.push(
                 checkbox(self.scopes.iter().any(|scope| scope == id))
@@ -1004,7 +1076,10 @@ impl State {
         if let Some(error) = &self.error {
             fields = fields.push(ui_text(error).size(text_xs()));
         }
-        let can_create = !self.scopes.is_empty() && self.label.chars().count() <= 160;
+        let can_create = available
+            && has_environment
+            && !self.scopes.is_empty()
+            && self.label.chars().count() <= 160;
         dialog(base, true)
             .title(t.create_pairing_link_title)
             .description(t.create_pairing_link_desc)

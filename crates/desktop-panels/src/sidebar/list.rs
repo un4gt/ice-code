@@ -77,15 +77,17 @@ enum Row<'a, 'v> {
         summary_projects: Vec<&'a Project>,
         rows: Vec<SectionRow<'a>>,
     },
-    Draft(&'a Project, &'v super::DraftRow<'a>),
+    Draft(usize, &'a Project, &'v super::DraftRow<'a>),
     Empty(&'static str),
 }
 
 pub(super) struct Entry<'a> {
+    source: usize,
     pub(super) thread: &'a Thread,
     pub(super) project: &'a Project,
     pub(super) request: Option<RequestKind>,
     pub(super) section: ThreadSection,
+    pub(super) working: Option<OffsetDateTime>,
     activity: OffsetDateTime,
     pub(super) hit: Option<super::super::search::Hit>,
 }
@@ -96,6 +98,38 @@ impl Entry<'_> {
             Some(hit) => Message::Match(self.thread.id.clone(), hit.message.clone()),
             None => Message::Thread(self.thread.id.clone()),
         }
+    }
+}
+
+impl<'a> View<'a> {
+    // Index zero is the visible workbench. Other sources only contribute rows.
+    fn source(&self, index: usize) -> &Self {
+        if index == 0 {
+            self
+        } else {
+            &self.peers[index - 1].1
+        }
+    }
+
+    fn route(&self, message: Message, index: usize) -> Message {
+        if index != 0
+            && let Some(environment) = self.source(index).environment
+        {
+            return Message::Navigate(super::Navigation::Scoped(environment.id, Box::new(message)));
+        }
+        message
+    }
+
+    fn scoped(&self, element: Element<'a, Message>, index: usize) -> Element<'a, Message> {
+        if index != 0
+            && let Some(environment) = self.source(index).environment
+        {
+            let id = environment.id;
+            return element.map(move |message| {
+                Message::Navigate(super::Navigation::Scoped(id, Box::new(message)))
+            });
+        }
+        element
     }
 }
 
@@ -143,74 +177,99 @@ impl Sidebar {
             .as_deref()
             .and_then(|id| view.workspace.projects.get(id));
         let mut entries = BTreeMap::<Section, Vec<Entry<'a>>>::new();
-        for thread in view.workspace.threads.values() {
-            if thread.is_side_chat() || (!reference && thread.is_subagent()) {
+        let mut drafts = Vec::new();
+        for source in 0..=view.peers.len() {
+            if source != 0 && filter.is_some() {
                 continue;
             }
-            let Some(project) = view.workspace.projects.get(&thread.project_id) else {
-                continue;
-            };
-            let hit =
-                (!reference && !text_query.is_empty() && filter.is_none_or(|p| p.id == project.id))
-                    .then(|| self.message_hit(thread, &text_query))
-                    .flatten();
-            let found = if let Some((ref target_env, ref target_id)) = parsed_reference {
-                let env_matches = target_env.as_deref().is_none_or(|env_id| {
-                    view.environment
-                        .is_some_and(|env| env.id.to_string() == env_id)
-                });
-                env_matches && thread.id == *target_id
+            let owner = if source == 0 {
+                self
             } else {
-                filter.is_none_or(|filtered| filtered.id == project.id)
-                    && (hit.is_some() || matches(&thread.title) || project_matches(project))
+                view.peers[source - 1].0
             };
-            if found {
-                let request = self.requests.get(&thread.id).cloned();
-                // Waiting for a person returns the thread to Active, including when
-                // Working is collapsed. Preserve explicit pin, settle and snooze choices.
-                let section = thread.section(now, view.auto_settle && request.is_none());
-                let group = match section {
-                    ThreadSection::Pinned => Section::Pinned,
-                    ThreadSection::Active | ThreadSection::Settled
-                        if view.working_section
-                            && request.is_none()
-                            && working_started(view.workspace, thread, now).is_some() =>
-                    {
-                        Section::Working
-                    }
-                    ThreadSection::Active => Section::Active,
-                    ThreadSection::Settled => Section::Settled,
-                    ThreadSection::Snoozed => Section::Snoozed,
-                    ThreadSection::Archived => Section::Archived,
+            let view = view.source(source);
+            for thread in view.workspace.threads.values() {
+                if thread.is_side_chat() || (!reference && owner.is_nested(thread)) {
+                    continue;
+                }
+                let Some(project) = view.workspace.projects.get(&thread.project_id) else {
+                    continue;
                 };
-                entries.entry(group).or_default().push(Entry {
-                    section,
-                    thread,
-                    project,
-                    request,
-                    activity: thread.activity_at(now),
-                    hit,
-                });
+                let hit = (!reference
+                    && !text_query.is_empty()
+                    && filter.is_none_or(|p| p.id == project.id))
+                .then(|| {
+                    if source == 0 || owner.search.trim() == query {
+                        owner.message_hit(thread, &text_query)
+                    } else {
+                        super::super::search::matches(thread, &text_query).next_back()
+                    }
+                })
+                .flatten();
+                let found = if let Some((ref target_env, ref target_id)) = parsed_reference {
+                    let env_matches = target_env.as_deref().is_none_or(|env_id| {
+                        view.environment
+                            .is_some_and(|env| env.id.to_string() == env_id)
+                    });
+                    env_matches && thread.id == *target_id
+                } else {
+                    filter.is_none_or(|filtered| filtered.id == project.id)
+                        && (hit.is_some() || matches(&thread.title) || project_matches(project))
+                };
+                if found {
+                    let request = owner.requests.get(&thread.id).cloned();
+                    // Waiting for a person returns the thread to Active, including when
+                    // Working is collapsed. Preserve explicit pin, settle and snooze choices.
+                    let working = owner
+                        .remote_running
+                        .get(&thread.id)
+                        .copied()
+                        .or_else(|| working_started(view.workspace, thread, now));
+                    let section = thread.section(
+                        now,
+                        view.auto_settle && request.is_none() && working.is_none(),
+                    );
+                    let group = match section {
+                        ThreadSection::Pinned => Section::Pinned,
+                        ThreadSection::Active | ThreadSection::Settled
+                            if view.working_section && request.is_none() && working.is_some() =>
+                        {
+                            Section::Working
+                        }
+                        ThreadSection::Active => Section::Active,
+                        ThreadSection::Settled => Section::Settled,
+                        ThreadSection::Snoozed => Section::Snoozed,
+                        ThreadSection::Archived => Section::Archived,
+                    };
+                    entries.entry(group).or_default().push(Entry {
+                        source,
+                        working,
+                        section,
+                        thread,
+                        project,
+                        request,
+                        activity: thread.activity_at(now),
+                        hit,
+                    });
+                }
             }
-        }
-        let mut drafts: Vec<_> = view
-            .drafts
-            .iter()
-            .filter_map(|draft| {
+            drafts.extend(view.drafts.iter().filter_map(|draft| {
                 let project = view.workspace.projects.get(draft.project)?;
                 (!reference
                     && !view.workspace.threads.contains_key(draft.id)
                     && filter.is_none_or(|filtered| filtered.id == project.id)
                     && (matches(&draft.preview) || project_matches(project)))
-                .then_some((project, draft))
-            })
-            .collect();
-        drafts.sort_by_key(|(project, draft)| (!draft.active, &project.title, &project.id));
+                .then_some((source, project, draft))
+            }));
+        }
+        drafts.sort_by_key(|(source, project, draft)| {
+            (!draft.active || *source != 0, &project.title, &project.id)
+        });
         let projects_with_threads: BTreeSet<_> = entries
             .values()
             .flatten()
             .map(|entry| entry.project.id.as_str())
-            .chain(drafts.iter().map(|(project, _)| project.id.as_str()))
+            .chain(drafts.iter().map(|(_, project, _)| project.id.as_str()))
             .collect();
         let has_threads = !projects_with_threads.is_empty();
         let show_projects = !has_threads && !query.is_empty() && !reference;
@@ -232,7 +291,7 @@ impl Sidebar {
             rows.extend(
                 drafts
                     .into_iter()
-                    .map(|(project, draft)| Row::Draft(project, draft)),
+                    .map(|(source, project, draft)| Row::Draft(source, project, draft)),
             );
         }
         for (section, mut entries) in entries {
@@ -263,9 +322,7 @@ impl Sidebar {
             let progress = self.section_progress_for(section, expanded);
             let include_rows = expanded || progress > super::MOTION_EPSILON;
             if section == Section::Working {
-                entries.sort_by_cached_key(|entry| {
-                    Reverse(working_started(view.workspace, entry.thread, now))
-                });
+                entries.sort_by_key(|entry| Reverse(entry.working));
                 let count = entries.len();
                 let summary_projects = entries.iter().take(3).map(|entry| entry.project).collect();
                 let section_rows = if include_rows {
@@ -298,7 +355,9 @@ impl Sidebar {
                 } else {
                     entries.sort_by_key(|entry| Reverse(entry.activity));
                 }
-                if view.group_threads && section == Section::Active && !reference {
+                let group_projects =
+                    view.group_threads && (view.peers.is_empty() || filter.is_some());
+                if group_projects && section == Section::Active && !reference {
                     // Project headings follow consecutive rows so Active stays sorted by activity.
                     let mut previous = None;
                     for entry in entries {
@@ -308,7 +367,7 @@ impl Sidebar {
                         }
                         section_rows.push(SectionRow::Thread(entry));
                     }
-                } else if view.group_threads && section != Section::Pinned && !reference {
+                } else if group_projects && section != Section::Pinned && !reference {
                     let mut grouped = BTreeMap::<&str, Vec<Entry<'a>>>::new();
                     for entry in entries {
                         grouped
@@ -335,7 +394,13 @@ impl Sidebar {
                 rows: section_rows,
             });
         }
-        let empty = if view.workspace.projects.is_empty() {
+        let empty = if !has_threads
+            && view.workspace.projects.is_empty()
+            && view
+                .peers
+                .iter()
+                .all(|(_, peer)| peer.workspace.projects.is_empty())
+        {
             Some(wt.empty_add_project)
         } else if !has_threads
             && !query.is_empty()
@@ -357,9 +422,9 @@ impl Sidebar {
         let mut remaining = usize::from(index);
         for row in self.rows(view, OffsetDateTime::now_utc()) {
             match row {
-                Row::Draft(project, _) => {
+                Row::Draft(source, project, _) => {
                     if remaining == 0 {
-                        return Some(Message::Project(project.id.clone()));
+                        return Some(view.route(Message::Project(project.id.clone()), source));
                     }
                     remaining -= 1;
                 }
@@ -376,7 +441,7 @@ impl Sidebar {
                     for item in rows {
                         if let SectionRow::Thread(entry) = item {
                             if remaining == 0 {
-                                return Some(entry.target());
+                                return Some(view.route(entry.target(), entry.source));
                             }
                             remaining -= 1;
                         }
@@ -405,7 +470,7 @@ impl Sidebar {
                 } => {
                     for item in rows {
                         if let SectionRow::Thread(entry) = item {
-                            threads.push(entry.thread.id.as_str());
+                            threads.push((entry.source, entry.thread.id.as_str()));
                         }
                     }
                 }
@@ -417,7 +482,7 @@ impl Sidebar {
         }
         let target = match view
             .thread
-            .and_then(|current| threads.iter().position(|id| *id == current))
+            .and_then(|current| threads.iter().position(|id| *id == (0, current)))
         {
             Some(index) if threads.len() == 1 => threads[index],
             Some(index) if forward => threads[(index + 1) % threads.len()],
@@ -425,7 +490,7 @@ impl Sidebar {
             None if forward => threads[0],
             None => threads[threads.len() - 1],
         };
-        Some(Message::Thread(target.to_owned()))
+        Some(view.route(Message::Thread(target.1.to_owned()), target.0))
     }
 
     pub(super) fn list<'a>(
@@ -443,7 +508,7 @@ impl Sidebar {
                 .then(|| view.keybindings.jump_label(slot))
                 .flatten()
         };
-        let mut list = Column::new().width(Fill).spacing(4);
+        let mut list = Column::new().width(Fill).spacing(2);
         for row in self.rows(view, now) {
             match row {
                 Row::Filter(project) => {
@@ -493,7 +558,7 @@ impl Sidebar {
                         list = list.push(header);
                         continue;
                     }
-                    let mut body = Column::new().width(Fill).spacing(4);
+                    let mut body = Column::new().width(Fill).spacing(2);
                     for item in rows {
                         let element = match item {
                             SectionRow::Project(project) => project_row(project, view),
@@ -539,7 +604,7 @@ impl Sidebar {
                         }
                     }
                     if show_expanded {
-                        let mut body = Column::new().width(Fill).spacing(4);
+                        let mut body = Column::new().width(Fill).spacing(2);
                         for item in rows {
                             let element = match item {
                                 SectionRow::Project(project) => project_row(project, view),
@@ -568,20 +633,28 @@ impl Sidebar {
                 Row::Project(project) => {
                     list = list.push(project_row(project, view));
                 }
-                Row::Draft(project, draft) => {
-                    let open = self.menu_is_open(draft.id, menu::Origin::Sidebar);
+                Row::Draft(source, project, draft) => {
+                    let owner = if source == 0 {
+                        self
+                    } else {
+                        view.peers[source - 1].0
+                    };
+                    let context = view.source(source);
+                    let open = owner.menu_is_open(draft.id, menu::Origin::Sidebar);
                     let actions = open.then(|| {
-                        let branch = view.branches.get(&project.id).and_then(Option::as_deref);
+                        let branch = context.branches.get(&project.id).and_then(Option::as_deref);
                         menu::draft_actions(draft, project, branch)
                     });
-                    let row = thread_row::draft(draft, project, view, open, next_hint(), cs);
-                    list = list.push(menu::anchor(
+                    let metadata = view.thread_metadata(context, project, cs);
+                    let row = thread_row::draft(draft, project, metadata, open, next_hint(), cs);
+                    let row = menu::anchor(
                         row,
                         draft.id,
                         &project.id,
                         actions,
-                        self.menu_presence.progress(),
-                    ));
+                        owner.menu_presence.progress(),
+                    );
+                    list = list.push(view.scoped(row, source));
                 }
                 Row::Empty(label) => {
                     let badge = style::bordered_surface(
@@ -623,14 +696,21 @@ impl Sidebar {
         let Entry {
             thread, project, ..
         } = *entry;
-        let open = self.menu_is_open(&thread.id, menu::Origin::Sidebar);
-        let snooze_open = self.menu_is_open(&thread.id, menu::Origin::Snooze);
-        let progress = self.menu_presence.progress();
+        let owner = if entry.source == 0 {
+            self
+        } else {
+            view.peers[entry.source - 1].0
+        };
+        let context = view.source(entry.source);
+        let open = owner.menu_is_open(&thread.id, menu::Origin::Sidebar);
+        let snooze_open = owner.menu_is_open(&thread.id, menu::Origin::Snooze);
+        let progress = owner.menu_presence.progress();
         let actions =
-            open.then(|| menu::actions(thread, project, view, self.filter.as_deref(), now));
+            open.then(|| menu::actions(thread, project, context, owner.filter.as_deref(), now));
         let row = thread_row::view(
             entry,
-            view,
+            context,
+            view.thread_metadata(context, project, cs),
             now,
             thread_row::RowState {
                 menu_open: open,
@@ -640,7 +720,10 @@ impl Sidebar {
             hint,
             cs,
         );
-        menu::anchor(row, &thread.id, &project.id, actions, progress)
+        view.scoped(
+            menu::anchor(row, &thread.id, &project.id, actions, progress),
+            entry.source,
+        )
     }
 }
 
@@ -848,13 +931,13 @@ fn heading<'a>(
             .size(style::text_xs())
             .font(style::ui_font_medium())
             .color(cs.sidebar_muted),
-        Space::new().width(Fill),
         style::ui_text(count.to_string())
             .size(style::text_2xs())
             .color(cs.sidebar_muted.scale_alpha(0.75)),
         toggle.as_ref().map(|_| chevron
             .sized(style::scaled(style::rem(0.75)))
             .color(cs.sidebar_muted.scale_alpha(0.75))),
+        Space::new().width(Fill),
     ]
     .align_y(Center)
     .spacing(6);
@@ -869,7 +952,7 @@ fn heading<'a>(
         container(content).width(Fill).padding([4, 8]).into()
     };
     container(inner)
-        .padding(Padding::ZERO.top(6).bottom(1))
+        .padding(Padding::ZERO.bottom(1))
         .width(Fill)
         .into()
 }
@@ -888,10 +971,13 @@ pub(super) fn working_started(
                 .unwrap_or(now),
         );
     }
-    let mut visited = HashSet::from([thread.id.as_str()]);
-    if let Some(child_started) = active_delegated_started(workspace, &thread.id, now, &mut visited)
-    {
-        return Some(child_started);
+    if !workspace.delegated_tasks.is_empty() {
+        let mut visited = HashSet::from([thread.id.as_str()]);
+        if let Some(child_started) =
+            active_delegated_started(workspace, &thread.id, now, &mut visited)
+        {
+            return Some(child_started);
+        }
     }
     if thread.subagents.iter().any(|agent| {
         matches!(

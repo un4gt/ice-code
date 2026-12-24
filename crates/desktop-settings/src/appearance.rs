@@ -591,6 +591,9 @@ pub(super) fn view<'a>(
             container(modes).padding(8)
         ),
         group_keyed("Themes", t.themes_group, container(library).padding(8)),
+        settings
+            .background
+            .view(cs, settings.preferences.typography),
         (!enabled).then(|| {
             style::ui_text(t.waiting_local_env)
                 .size(style::scaled(13.0))

@@ -4,6 +4,7 @@ use std::{
 };
 
 use ice::usage::{PriceOverride, PriceTable, Record, Snapshot};
+use ice_desktop_client::remote::usage::Summary;
 use iced::{Color, color};
 use time::{Duration, OffsetDateTime, Time};
 use uuid::Uuid;
@@ -13,7 +14,7 @@ use super::{Metric, Period, style::Colors};
 pub(super) use ice::usage::{Provider, Totals};
 
 pub type Environment = Uuid;
-pub(super) type Environments = BTreeMap<Environment, String>;
+pub(super) type Environments = indexmap::IndexMap<Environment, String>;
 pub(super) type PriceOverrides = BTreeMap<Environment, BTreeMap<String, PriceOverride>>;
 
 pub(super) fn provider_color(provider: Provider, cs: Colors) -> Color {
@@ -78,6 +79,46 @@ pub(super) struct Report {
 pub struct Reports {
     pub(super) all: Report,
     pub(super) model: Option<(Model, Report)>,
+    pub(super) environments: BTreeMap<Environment, Totals>,
+}
+
+impl Reports {
+    fn add_bucket(&mut self, id: Environment, index: usize, model: Model, totals: Totals) {
+        self.environments.entry(id).or_default().add(totals);
+        self.all.add(index, model.provider, totals);
+        if let Some((selected, report)) = &mut self.model
+            && *selected == model
+        {
+            report.add(index, model.provider, totals);
+        }
+        self.all.models.entry(model).or_default().add(totals);
+    }
+
+    // A session can span multiple dates and models. Each environment counts
+    // distinct sessions over the whole period before we combine providers.
+    fn add_sessions(&mut self, id: Environment, provider: Provider, count: u64) {
+        self.environments.entry(id).or_default().sessions += count;
+        self.all.providers[provider as usize].sessions += count;
+        self.all.total.sessions += count;
+    }
+
+    fn add_remote(&mut self, id: Environment, summary: &Summary, query: &Query) {
+        for bucket in &summary.buckets {
+            if query.hidden.contains(&bucket.provider) {
+                continue;
+            }
+            let model = Model {
+                provider: bucket.provider,
+                id: bucket.model.clone(),
+            };
+            self.add_bucket(id, bucket.index, model, bucket.totals);
+        }
+        for (&provider, &sessions) in &summary.sessions {
+            if !query.hidden.contains(&provider) {
+                self.add_sessions(id, provider, sessions);
+            }
+        }
+    }
 }
 
 pub(super) struct Query {
@@ -98,17 +139,30 @@ impl ReportCache {
         &mut self,
         query: &Query,
         snapshots: &BTreeMap<Environment, Snapshot>,
+        summaries: &BTreeMap<Environment, Arc<Summary>>,
         rates: &BTreeMap<Environment, Arc<PriceTable>>,
         overrides: &PriceOverrides,
     ) -> Reports {
         let window = Window::new(query.period, query.now);
-        let mut all = Report::new(&window);
-        let mut single = query.model.as_ref().map(|_| Report::new(&window));
+        let mut reports = Reports {
+            all: Report::new(&window),
+            model: query
+                .model
+                .clone()
+                .map(|model| (model, Report::new(&window))),
+            environments: BTreeMap::new(),
+        };
         let empty = PriceTable::default();
         for id in &query.environments {
+            if let Some(summary) = summaries.get(id) {
+                reports.environments.entry(*id).or_default();
+                reports.add_remote(*id, summary, query);
+                continue;
+            }
             let Some(snapshot) = snapshots.get(id) else {
                 continue;
             };
+            reports.environments.entry(*id).or_default();
             let rates = rates.get(id);
             let prices = overrides.get(id);
             let table = rates.map_or(&empty, Arc::as_ref);
@@ -123,17 +177,11 @@ impl ReportCache {
                 for (index, bounds) in window.bounds().enumerate() {
                     let groups = &provider_buckets.buckets[&bounds];
                     for (name, group) in groups {
-                        all.add(index, provider, group.totals);
                         let model = Model {
                             provider,
                             id: name.clone(),
                         };
-                        if let Some(single) = &mut single
-                            && query.model.as_ref() == Some(&model)
-                        {
-                            single.add(index, provider, group.totals);
-                        }
-                        all.models.entry(model).or_default().add(group.totals);
+                        reports.add_bucket(*id, index, model, group.totals);
                         models
                             .entry(name)
                             .or_default()
@@ -141,20 +189,18 @@ impl ReportCache {
                         sessions.extend(group.sessions.iter().map(String::as_str));
                     }
                 }
-                let count = sessions.len() as u64;
-                all.total.sessions += count;
-                all.providers[provider as usize].sessions += count;
+                reports.add_sessions(*id, provider, sessions.len() as u64);
                 for (name, sessions) in models {
                     let model = Model {
                         provider,
                         id: name.to_owned(),
                     };
                     let count = sessions.len() as u64;
-                    if let Some(total) = all.models.get_mut(&model) {
+                    if let Some(total) = reports.all.models.get_mut(&model) {
                         total.sessions += count;
                     }
-                    if let Some(single) = &mut single
-                        && query.model.as_ref() == Some(&model)
+                    if let Some((selected, single)) = &mut reports.model
+                        && *selected == model
                     {
                         single.total.sessions += count;
                         single.providers[provider as usize].sessions += count;
@@ -162,10 +208,7 @@ impl ReportCache {
                 }
             }
         }
-        Reports {
-            all,
-            model: query.model.clone().zip(single),
-        }
+        reports
     }
 }
 
@@ -248,7 +291,7 @@ fn add_records(
     prices: Option<&ModelPrices>,
 ) {
     for record in records {
-        let (displayed, custom) = mapped_price(prices, &record.model);
+        let (displayed, custom) = PriceOverride::resolve(prices, &record.model);
         let amount = table.price(record, displayed, custom);
         let group = match groups.get_mut(displayed) {
             Some(group) => group,
@@ -259,28 +302,6 @@ fn add_records(
             group.sessions.insert(record.session.clone());
         }
     }
-}
-
-fn mapped_price<'a>(
-    overrides: Option<&'a ModelPrices>,
-    model: &'a str,
-) -> (&'a str, Option<&'a PriceOverride>) {
-    let Some(overrides) = overrides else {
-        return (model, None);
-    };
-    let mut target = model;
-    let mut remaining = overrides.len();
-    while let Some(price) = overrides.get(target) {
-        let Some(mapped) = price.map_to.as_deref() else {
-            return (target, Some(price));
-        };
-        if remaining == 0 {
-            return (model, None);
-        }
-        remaining -= 1;
-        target = mapped;
-    }
-    (target, None)
 }
 
 impl Report {
@@ -315,6 +336,7 @@ impl Report {
 }
 
 struct Window {
+    start: OffsetDateTime,
     first: OffsetDateTime,
     last: OffsetDateTime,
     step: Duration,
@@ -323,40 +345,46 @@ struct Window {
 
 impl Window {
     fn new(period: Period, now: OffsetDateTime) -> Self {
-        let (length, step, first) = if period == Period::Day {
-            (24, Duration::hours(1), now - Duration::hours(24))
+        if period == Period::Day {
+            // The server groups a rolling day into clock hours, including
+            // the partial hours at both ends. Use the same axis locally.
+            let start = now - Duration::hours(24);
+            let first =
+                start.replace_time(Time::MIDNIGHT) + Duration::hours(i64::from(start.hour()));
+            Self {
+                start,
+                first,
+                last: now + Duration::milliseconds(1),
+                step: Duration::hours(1),
+                length: 25,
+            }
         } else {
-            let days = i32::from(period.days());
-            (
-                days,
-                Duration::days(1),
-                now.replace_time(Time::MIDNIGHT) - Duration::days(i64::from(days - 1)),
-            )
-        };
-        Self {
-            first,
-            last: first + step * length,
-            step,
-            length,
+            let length = i32::from(period.days());
+            let first = now.replace_time(Time::MIDNIGHT) - Duration::days(i64::from(length - 1));
+            Self {
+                start: first,
+                first,
+                last: first + Duration::days(i64::from(length)),
+                step: Duration::days(1),
+                length,
+            }
         }
     }
-
     fn bounds(&self) -> impl Iterator<Item = Bounds> {
         let first = millis(self.first);
         let step = self.step.whole_milliseconds() as i64;
         (0..self.length).map(move |index| {
             let start = first + step * i64::from(index);
-            (start, start + step)
+            (
+                start.max(millis(self.start)),
+                (start + step).min(millis(self.last)),
+            )
         })
     }
 
-    fn keep(&self, (start, end): Bounds) -> bool {
-        const HOUR_MS: i64 = 3_600_000;
-        if end - start == HOUR_MS && self.step == Duration::hours(1) {
-            let first = millis(self.first);
-            return start >= first && end <= millis(self.last) && (start - first) % HOUR_MS == 0;
-        }
-        true
+    fn keep(&self, bounds: Bounds) -> bool {
+        let (start, end) = bounds;
+        end - start > 3_600_000 || self.bounds().any(|current| current == bounds)
     }
 }
 

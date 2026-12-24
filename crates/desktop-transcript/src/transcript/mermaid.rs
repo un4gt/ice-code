@@ -182,6 +182,7 @@ mod tests {
                     prompt_skills: None,
                     formulas: &[],
                     streaming_source: Some(source),
+                    tables: Default::default(),
                 },
             );
             let event = Event::Window(window::Event::RedrawRequested(iced::time::Instant::now()));

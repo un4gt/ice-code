@@ -31,7 +31,7 @@ use crate::{
 };
 use ice_desktop_client::DraftRow;
 use ice_desktop_client::requests::{pending_approval, pending_input};
-use ice_desktop_platform::notifications::RequestKind;
+use ice_desktop_platform::notifications::{Observation, RequestKind};
 
 mod dialog;
 mod list;
@@ -56,7 +56,14 @@ pub const SECTION_SNOOZED: usize = 3;
 pub const SECTION_ARCHIVED: usize = 4;
 
 #[derive(Clone, Debug)]
+pub enum Navigation {
+    Environment(ice_desktop_environments::Event),
+    Scoped(uuid::Uuid, Box<Message>),
+}
+
+#[derive(Clone, Debug)]
 pub enum Message {
+    Navigate(Navigation),
     Search(String),
     FocusSearch,
     CloseSearch,
@@ -84,6 +91,7 @@ pub enum Message {
 }
 
 pub enum Action {
+    Navigate(Navigation),
     Task(Task<Message>),
     History {
         forward: bool,
@@ -110,6 +118,8 @@ pub enum Action {
 }
 
 pub struct View<'a> {
+    pub environments: Option<ice_desktop_environments::Overview<'a>>,
+    pub peers: Vec<(&'a Sidebar, View<'a>)>,
     pub pressed_thread: &'a Cell<Option<String>>,
     pub updates: &'a updates::Status,
     pub window_scale_factor: f32,
@@ -128,22 +138,35 @@ pub struct View<'a> {
     pub confirm_archive: bool,
     pub confirm_delete: bool,
     pub environment: Option<&'a EnvironmentIdentity>,
-    pub is_remote: bool,
     pub auto_settle: bool,
     pub branches: &'a BTreeMap<String, Option<String>>,
     pub regenerating: &'a BTreeSet<String>,
 }
 
 impl View<'_> {
+    pub fn new_thread(&self) -> Option<Message> {
+        if self.environments.is_some() {
+            Some(Message::Navigate(Navigation::Environment(
+                ice_desktop_environments::Event::Open(ice_desktop_environments::Mode::New),
+            )))
+        } else {
+            self.project.map(|_| Message::NewThread)
+        }
+    }
+
     pub fn project_icon<M: 'static>(&self, project: &Project) -> Element<'static, M> {
         style::project_icon_for(project, self.project_icons.get(&project.id)).into()
     }
 }
 
 pub struct Sidebar {
+    pub environment_width: Option<f32>,
     pub search: String,
     pub remote_hits: BTreeMap<String, super::search::Hit>,
     requests: BTreeMap<String, RequestKind>,
+    remote_children: BTreeSet<String>,
+    remote_running: BTreeMap<String, OffsetDateTime>,
+    running: usize,
     search_open: bool,
     jump_hint_at: Option<OffsetDateTime>,
     collapsed: bool,
@@ -167,9 +190,13 @@ pub struct Sidebar {
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
+            environment_width: None,
             search: String::new(),
             remote_hits: BTreeMap::new(),
             requests: BTreeMap::new(),
+            remote_children: BTreeSet::new(),
+            remote_running: BTreeMap::new(),
+            running: 0,
             search_open: false,
             jump_hint_at: None,
             collapsed: false,
@@ -221,7 +248,43 @@ pub fn listed_ancestor<'a>(workspace: &'a Workspace, thread_id: &'a str) -> &'a 
 }
 
 impl Sidebar {
+    pub fn running(&self) -> usize {
+        self.running
+    }
+
+    pub fn is_nested(&self, thread: &Thread) -> bool {
+        thread.is_subagent() || thread.is_side_chat() || self.remote_children.contains(&thread.id)
+    }
+
+    pub fn sync_remote(&mut self, threads: &BTreeMap<String, Observation>) {
+        self.remote_children.clear();
+        self.remote_running.clear();
+        self.sync_requests(
+            threads
+                .iter()
+                .filter_map(|(id, row)| row.pending_request(id)),
+        );
+        for (id, row) in threads {
+            if row.nested() {
+                self.remote_children.insert(id.clone());
+            } else if let Some(started) = row.active_since() {
+                self.remote_running.insert(id.clone(), started);
+            }
+        }
+        self.running = self.remote_running.len();
+    }
+
     pub fn sync_local_requests(&mut self, workspace: &Workspace) {
+        self.running = workspace
+            .threads
+            .values()
+            .filter(|thread| {
+                !thread.is_subagent()
+                    && !thread.is_side_chat()
+                    && thread.metadata.archived_at.is_none()
+                    && thread.runs.last().is_some_and(|run| run.status.is_active())
+            })
+            .count();
         self.sync_requests(workspace.threads.values().filter_map(|thread| {
             if thread.metadata.archived_at.is_some() {
                 return None;
@@ -320,7 +383,21 @@ impl Sidebar {
         });
     }
 
+    pub fn pending_requests(&self) -> usize {
+        self.requests.len()
+    }
+
+    pub fn width_limits(window_width: f32) -> (f32, f32) {
+        let scale = style::ui_scale();
+        let max = (570.0 * scale).min((window_width - 420.0 * scale).max(230.0));
+        ((244.0 * scale).min(max), max)
+    }
+
     fn expanded_width(&self, window_width: f32) -> f32 {
+        if let Some(width) = self.environment_width {
+            let (min, max) = Self::width_limits(window_width);
+            return width.clamp(min, max);
+        }
         let scale = style::ui_scale().clamp(1.0, 1.35);
         (window_width * 0.145).clamp(MIN_EXPANDED_WIDTH * scale, MAX_EXPANDED_WIDTH * scale)
     }
@@ -352,6 +429,12 @@ impl Sidebar {
             self.menu_presence.snap(false);
         }
         menu_open || dialog_open
+    }
+
+    pub fn reset_scope(&mut self) {
+        self.filter = None;
+        self.dismiss_popups();
+        self.dismiss();
     }
 
     pub fn dismiss(&mut self) -> bool {
@@ -405,6 +488,7 @@ impl Sidebar {
 
     pub fn update(&mut self, message: Message) -> Action {
         match message {
+            Message::Navigate(action) => return Action::Navigate(action),
             Message::Search(value) => {
                 self.search = value;
                 if !self.search.is_empty() && !self.search_open {
@@ -662,6 +746,7 @@ impl Sidebar {
 
     pub fn header<'a>(
         &'a self,
+        new_thread: Option<Message>,
         can_go_back: bool,
         can_go_forward: bool,
         width: f32,
@@ -690,18 +775,19 @@ impl Sidebar {
                 .height(Fill)
                 .align_x(Center)
                 .align_y(Center);
+            let compact_brand = (can_go_back || can_go_forward) && width < style::scaled(248.0);
             let brand = row![
                 brand::titlebar_icon(dark).opacity(brand_alpha),
-                text("Ice")
+                (!compact_brand).then(|| text("Ice")
                     .size(style::text_sm())
                     .font(shadcn_iced::font::semibold())
                     .color(cs.text.scale_alpha(brand_alpha))
-                    .wrapping(text::Wrapping::None),
-                text("Code")
+                    .wrapping(text::Wrapping::None)),
+                (!compact_brand).then(|| text("Code")
                     .size(style::text_sm())
                     .font(style::ui_font_medium())
                     .color(cs.muted.scale_alpha(brand_alpha))
-                    .wrapping(text::Wrapping::None),
+                    .wrapping(text::Wrapping::None)),
             ]
             .spacing(style::rem(0.25))
             .align_y(Center);
@@ -719,11 +805,17 @@ impl Sidebar {
                         can_go_forward.then_some(Message::Forward),
                     ));
             }
-            right_controls = right_controls.push(titlebar::brand_button(
-                lucide::SEARCH,
-                wt.search_placeholder,
-                Some(Message::FocusSearch),
-            ));
+            right_controls = right_controls
+                .push(titlebar::brand_button(
+                    lucide::SEARCH,
+                    wt.search_placeholder,
+                    Some(Message::FocusSearch),
+                ))
+                .push(titlebar::brand_button(
+                    lucide::SQUARE_PEN,
+                    wt.new_thread_shortcut,
+                    new_thread.clone(),
+                ));
             let rest = row![brand, Space::new().width(Fill), right_controls]
                 .spacing(2)
                 .align_y(Center)
@@ -784,7 +876,9 @@ impl Sidebar {
             .align_y(Center);
             let close =
                 titlebar::brand_button(lucide::X, ct.clear_search, Some(Message::CloseSearch));
-            let search_bar = row![field, close]
+            let compose =
+                titlebar::brand_button(lucide::SQUARE_PEN, wt.new_thread_shortcut, new_thread);
+            let search_bar = row![field, close, compose]
                 .spacing(4)
                 .align_y(Center)
                 .height(Fill)
@@ -869,7 +963,7 @@ impl Sidebar {
         let compose = rail_icon_button(
             lucide::SQUARE_PEN,
             wt.new_thread_shortcut,
-            view.project.map(|_| Message::NewThread),
+            view.new_thread(),
         );
         let settings =
             rail_icon_button(lucide::SETTINGS, wt.settings_title, Some(Message::Settings));
@@ -967,16 +1061,23 @@ impl Sidebar {
                 left: 8.0,
             })
             .width(Fill);
+        let strip = view.environments.as_ref().map(|overview| {
+            overview
+                .strip(self.last_expanded_width.get(), body_cs)
+                .map(|event| Message::Navigate(Navigation::Environment(event)))
+        });
         let footer = row![settings, usage, Space::new().width(Fill), update]
             .align_y(Center)
             .spacing(6)
             .padding([0, 12])
             .height(44);
         column![
+            strip,
             actions,
-            scrolling::vertical(self.list(view, now, body_cs).padding([6, 8]), |scroll| {
+            scrolling::vertical(self.list(view, now, body_cs).padding([0, 8]), |scroll| {
                 scroll.id("thread-list").width(Fill).height(Fill)
             }),
+            style::hairline_h(body_cs.sidebar_divider, 10.0),
             footer,
         ]
         .spacing(2)
@@ -1026,14 +1127,7 @@ impl Sidebar {
             Some(Message::OpenFolder),
             cs,
         );
-        let new_thread = section_action_button(
-            lucide::SQUARE_PEN,
-            wt.new_thread_shortcut,
-            view.project.map(|_| Message::NewThread),
-            cs,
-        );
-
-        let header_row = row![trigger, add_project, new_thread]
+        let header_row = row![trigger, add_project]
             .align_y(Center)
             .spacing(2)
             .width(Fill);

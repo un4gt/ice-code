@@ -27,18 +27,15 @@ use crate::{
     style::{self, Colors, Radius},
 };
 
-// Matches T3 Code's `SidebarThreadRow.tsx` (`sidebarCardHeightRem` = 4.875rem)
-// mapped through `ice-code`'s `rem(1.0) = 12.8px` logical pixel scale.
-const CARD_RADIUS: f32 = style::rem(0.375);
+const CARD_RADIUS: f32 = style::rem(0.5);
 const CARD_PADDING: Padding = Padding {
-    top: style::rem(0.5),
+    top: style::rem(0.5625),
     right: style::rem(0.625),
-    bottom: style::rem(0.5),
+    bottom: style::rem(0.5625),
     left: style::rem(0.625),
 };
-const HEADER_GAP: f32 = style::rem(0.375);
-const TITLE_TOP_GAP: f32 = style::rem(0.25);
-const META_TOP_GAP: f32 = style::rem(0.125);
+const ITEM_GAP: f32 = style::rem(0.375);
+const LINE_GAP: f32 = style::rem(0.1875);
 const TITLE_LINE_HEIGHT: f32 = 1.25 / 0.875;
 const META_LINE_HEIGHT: f32 = 1.0 / 0.75;
 
@@ -51,6 +48,7 @@ struct EllipsizedText {
     line_height: advanced_text::LineHeight,
     font: Font,
     width: Length,
+    reserve_end: f32,
 }
 
 #[derive(Default)]
@@ -80,6 +78,7 @@ impl<M> Widget<M, Theme, Renderer> for EllipsizedText {
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<EllipsizedState>();
+        let limits = limits.shrink(Size::new(self.reserve_end, 0.0));
         let width = limits.max().width;
         let format = advanced_text::Text {
             content: self.value.as_str(),
@@ -153,15 +152,15 @@ fn ellipsize_to_width(format: advanced_text::Text<&str>, width: f32) -> String {
         .map_or_else(String::new, |i| format!("{}…", &format.content[..ends[i]]))
 }
 
-fn ellipsized_label(value: &str, size: f32, font: Font, color: Color) -> Element<'static, Message> {
-    let clean = value.split_whitespace().collect::<Vec<_>>().join(" ");
+fn metadata_label(value: &str, color: Color, reserve_end: f32) -> Element<'static, Message> {
     Element::new(EllipsizedText {
-        value: clean,
+        value: value.split_whitespace().collect::<Vec<_>>().join(" "),
         color,
-        size,
+        size: style::text_xs(),
         line_height: advanced_text::LineHeight::Relative(META_LINE_HEIGHT),
-        font,
-        width: Fill,
+        font: style::ui_font(),
+        width: if reserve_end > 0.0 { Shrink } else { Fill },
+        reserve_end,
     })
 }
 
@@ -174,11 +173,12 @@ fn thread_title(value: &str, color: Color, emphasized: bool) -> Element<'static,
             size: style::text_sm(),
             line_height: advanced_text::LineHeight::Relative(TITLE_LINE_HEIGHT),
             font: if emphasized {
-                style::ui_font_medium()
+                style::ui_font_semibold()
             } else {
                 style::ui_font()
             },
             width: Fill,
+            reserve_end: 0.0,
         }),
         clean,
     )
@@ -199,17 +199,16 @@ struct CardState {
     showing_actions: bool,
 }
 
-/// Three-line sidebar thread card content that swaps the top-right metadata slot
-/// between idle timestamp/status and inline quick actions (`Snooze`, `Settle`)
-/// on hover or when pinned, with zero vertical layout shift.
+/// The heading keeps its full width while hover actions replace the provider
+/// icon on the project line. Reserve the taller slot even while it is hidden.
 struct CardContent<'a, Message> {
     drag_source: Option<(&'a std::cell::Cell<Option<String>>, &'a str)>,
-    header_left: Element<'a, Message>,
+    metadata: Element<'a, Message>,
     idle_trailing: Element<'a, Message>,
-    body: Element<'a, Message>,
+    heading: Element<'a, Message>,
     active_trailing: Option<Element<'a, Message>>,
     padding: Padding,
-    min_header_height: f32,
+    min_meta_height: f32,
     pin_actions: bool,
 }
 
@@ -231,9 +230,9 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
 
     fn children(&self) -> Vec<Tree> {
         let mut children = Vec::with_capacity(if self.active_trailing.is_some() { 4 } else { 3 });
-        children.push(Tree::new(&self.header_left));
+        children.push(Tree::new(&self.metadata));
         children.push(Tree::new(&self.idle_trailing));
-        children.push(Tree::new(&self.body));
+        children.push(Tree::new(&self.heading));
         if let Some(active_trailing) = &self.active_trailing {
             children.push(Tree::new(active_trailing));
         }
@@ -243,13 +242,13 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
     fn diff(&self, tree: &mut Tree) {
         if let Some(active_trailing) = &self.active_trailing {
             tree.diff_children(&[
-                &self.header_left,
+                &self.metadata,
                 &self.idle_trailing,
-                &self.body,
+                &self.heading,
                 active_trailing,
             ]);
         } else {
-            tree.diff_children(&[&self.header_left, &self.idle_trailing, &self.body]);
+            tree.diff_children(&[&self.metadata, &self.idle_trailing, &self.heading]);
         }
     }
 
@@ -268,7 +267,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         let inner = limits.width(Fill).shrink(self.padding);
         let content_width = inner.max().width.max(0.0);
 
-        let [header_tree, idle_tree, body_tree, active_rest @ ..] = tree.children.as_mut_slice()
+        let [meta_tree, idle_tree, heading_tree, active_rest @ ..] = tree.children.as_mut_slice()
         else {
             return layout::Node::new(Size::ZERO);
         };
@@ -299,54 +298,47 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
             idle_node.size()
         };
 
-        let left_width = (content_width - trailing_size.width - HEADER_GAP).max(0.0);
+        let left_width = (content_width - trailing_size.width - ITEM_GAP).max(0.0);
         let left_limits = layout::Limits::new(
             Size::new(left_width, 0.0),
             Size::new(left_width, f32::INFINITY),
         );
-        let mut header_node =
-            self.header_left
-                .as_widget_mut()
-                .layout(header_tree, renderer, &left_limits);
+        let mut meta_node = self
+            .metadata
+            .as_widget_mut()
+            .layout(meta_tree, renderer, &left_limits);
 
-        let header_height = header_node
+        let meta_height = meta_node
             .size()
             .height
             .max(idle_node.size().height)
             .max(active_height)
-            .max(self.min_header_height);
+            .max(self.min_meta_height);
 
-        let header_y = self.padding.top + (header_height - header_node.size().height) * 0.5;
-        header_node.move_to_mut(Point::new(self.padding.left, header_y));
-
-        let idle_x = self.padding.left + (content_width - idle_node.size().width).max(0.0);
-        let idle_y = self.padding.top + (header_height - idle_node.size().height) * 0.5;
-        idle_node.move_to_mut(Point::new(idle_x, idle_y));
-
-        if let Some(node) = &mut active_node {
-            let active_x = self.padding.left + (content_width - node.size().width).max(0.0);
-            let active_y = self.padding.top + (header_height - node.size().height) * 0.5;
-            node.move_to_mut(Point::new(active_x, active_y));
-        }
-
-        let body_limits = layout::Limits::new(
-            Size::new(content_width, 0.0),
-            Size::new(content_width, f32::INFINITY),
+        let mut heading_node = self.heading.as_widget_mut().layout(
+            heading_tree,
+            renderer,
+            &trailing_limits.width(Fill),
         );
-        let mut body_node = self
-            .body
-            .as_widget_mut()
-            .layout(body_tree, renderer, &body_limits);
-        body_node.move_to_mut(Point::new(
+        heading_node.move_to_mut(Point::new(self.padding.left, self.padding.top));
+
+        let meta_top = self.padding.top + heading_node.size().height + LINE_GAP;
+        let center_y = |height: f32| meta_top + (meta_height - height) * 0.5;
+        meta_node.move_to_mut(Point::new(
             self.padding.left,
-            self.padding.top + header_height + TITLE_TOP_GAP,
+            center_y(meta_node.size().height),
         ));
 
-        let total_height = self.padding.top
-            + header_height
-            + TITLE_TOP_GAP
-            + body_node.size().height
-            + self.padding.bottom;
+        let right_align = |node: &mut layout::Node| {
+            let x = self.padding.left + (content_width - node.size().width).max(0.0);
+            node.move_to_mut(Point::new(x, center_y(node.size().height)));
+        };
+        right_align(&mut idle_node);
+        if let Some(node) = &mut active_node {
+            right_align(node);
+        }
+
+        let total_height = meta_top + meta_height + self.padding.bottom;
         let total = limits.resolve(
             Fill,
             Shrink,
@@ -354,9 +346,9 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         );
 
         let mut nodes = Vec::with_capacity(if active_node.is_some() { 4 } else { 3 });
-        nodes.push(header_node);
+        nodes.push(meta_node);
         nodes.push(idle_node);
-        nodes.push(body_node);
+        nodes.push(heading_node);
         if let Some(node) = active_node {
             nodes.push(node);
         }
@@ -374,23 +366,20 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         let show_actions = self.show_actions(tree.state.downcast_ref::<CardState>());
         operation.traverse(&mut |operation| {
             let mut layouts = layout.children();
-            let (Some(header_layout), Some(idle_layout), Some(body_layout)) =
+            let (Some(meta_layout), Some(idle_layout), Some(heading_layout)) =
                 (layouts.next(), layouts.next(), layouts.next())
             else {
                 return;
             };
             let active_layout = layouts.next();
-            let [header_tree, idle_tree, body_tree, active_rest @ ..] =
+            let [meta_tree, idle_tree, heading_tree, active_rest @ ..] =
                 tree.children.as_mut_slice()
             else {
                 return;
             };
-            self.header_left.as_widget_mut().operate(
-                header_tree,
-                header_layout,
-                renderer,
-                operation,
-            );
+            self.metadata
+                .as_widget_mut()
+                .operate(meta_tree, meta_layout, renderer, operation);
             if show_actions
                 && let (Some(active), Some(active_layout), Some(active_tree)) = (
                     &mut self.active_trailing,
@@ -409,9 +398,9 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
                     operation,
                 );
             }
-            self.body
+            self.heading
                 .as_widget_mut()
-                .operate(body_tree, body_layout, renderer, operation);
+                .operate(heading_tree, heading_layout, renderer, operation);
         });
     }
 
@@ -428,13 +417,13 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
     ) {
         let show_actions = self.show_actions(tree.state.downcast_ref::<CardState>());
         let mut layouts = layout.children();
-        let (Some(header_layout), Some(idle_layout), Some(body_layout)) =
+        let (Some(meta_layout), Some(idle_layout), Some(heading_layout)) =
             (layouts.next(), layouts.next(), layouts.next())
         else {
             return;
         };
         let active_layout = layouts.next();
-        let [header_tree, idle_tree, body_tree, active_rest @ ..] = tree.children.as_mut_slice()
+        let [meta_tree, idle_tree, heading_tree, active_rest @ ..] = tree.children.as_mut_slice()
         else {
             return;
         };
@@ -469,20 +458,20 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
             );
         }
 
-        self.header_left.as_widget_mut().update(
-            header_tree,
+        self.metadata.as_widget_mut().update(
+            meta_tree,
             event,
-            header_layout,
+            meta_layout,
             cursor,
             renderer,
             clipboard,
             shell,
             viewport,
         );
-        self.body.as_widget_mut().update(
-            body_tree,
+        self.heading.as_widget_mut().update(
+            heading_tree,
             event,
-            body_layout,
+            heading_layout,
             cursor,
             renderer,
             clipboard,
@@ -529,7 +518,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
     ) -> mouse::Interaction {
         let show_actions = self.show_actions(tree.state.downcast_ref::<CardState>());
         let mut layouts = layout.children();
-        let (Some(header_layout), Some(idle_layout), Some(body_layout)) =
+        let (Some(meta_layout), Some(idle_layout), Some(heading_layout)) =
             (layouts.next(), layouts.next(), layouts.next())
         else {
             return mouse::Interaction::None;
@@ -563,10 +552,10 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
             }
         }
 
-        if let Some(header_tree) = tree.children.first() {
-            let interaction = self.header_left.as_widget().mouse_interaction(
-                header_tree,
-                header_layout,
+        if let Some(meta_tree) = tree.children.first() {
+            let interaction = self.metadata.as_widget().mouse_interaction(
+                meta_tree,
+                meta_layout,
                 cursor,
                 viewport,
                 renderer,
@@ -576,10 +565,10 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
             }
         }
 
-        if let Some(body_tree) = tree.children.get(2) {
-            return self.body.as_widget().mouse_interaction(
-                body_tree,
-                body_layout,
+        if let Some(heading_tree) = tree.children.get(2) {
+            return self.heading.as_widget().mouse_interaction(
+                heading_tree,
+                heading_layout,
                 cursor,
                 viewport,
                 renderer,
@@ -600,20 +589,20 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
     ) {
         let show_actions = self.show_actions(tree.state.downcast_ref::<CardState>());
         let mut layouts = layout.children();
-        let (Some(header_layout), Some(idle_layout), Some(body_layout)) =
+        let (Some(meta_layout), Some(idle_layout), Some(heading_layout)) =
             (layouts.next(), layouts.next(), layouts.next())
         else {
             return;
         };
         let active_layout = layouts.next();
 
-        if let Some(header_tree) = tree.children.first() {
-            self.header_left.as_widget().draw(
-                header_tree,
+        if let Some(meta_tree) = tree.children.first() {
+            self.metadata.as_widget().draw(
+                meta_tree,
                 renderer,
                 theme,
                 style,
-                header_layout,
+                meta_layout,
                 cursor,
                 viewport,
             );
@@ -647,13 +636,13 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
             );
         }
 
-        if let Some(body_tree) = tree.children.get(2) {
-            self.body.as_widget().draw(
-                body_tree,
+        if let Some(heading_tree) = tree.children.get(2) {
+            self.heading.as_widget().draw(
+                heading_tree,
                 renderer,
                 theme,
                 style,
-                body_layout,
+                heading_layout,
                 cursor,
                 viewport,
             );
@@ -670,21 +659,21 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let show_actions = self.show_actions(tree.state.downcast_ref::<CardState>());
         let mut layouts = layout.children();
-        let (Some(header_layout), Some(idle_layout), Some(body_layout)) =
+        let (Some(meta_layout), Some(idle_layout), Some(heading_layout)) =
             (layouts.next(), layouts.next(), layouts.next())
         else {
             return None;
         };
         let active_layout = layouts.next();
-        let [header_tree, idle_tree, body_tree, active_rest @ ..] = tree.children.as_mut_slice()
+        let [meta_tree, idle_tree, heading_tree, active_rest @ ..] = tree.children.as_mut_slice()
         else {
             return None;
         };
 
         let mut overlays = Vec::new();
-        if let Some(element) = self.header_left.as_widget_mut().overlay(
-            header_tree,
-            header_layout,
+        if let Some(element) = self.metadata.as_widget_mut().overlay(
+            meta_tree,
+            meta_layout,
             renderer,
             viewport,
             translation,
@@ -720,9 +709,9 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
             overlays.push(element);
         }
         tree.state.downcast_mut::<CardState>().active_overlay_open = active_overlay_open;
-        if let Some(element) = self.body.as_widget_mut().overlay(
-            body_tree,
-            body_layout,
+        if let Some(element) = self.heading.as_widget_mut().overlay(
+            heading_tree,
+            heading_layout,
             renderer,
             viewport,
             translation,
@@ -731,6 +720,53 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
         }
 
         (!overlays.is_empty()).then(|| overlay::Group::with_children(overlays).overlay())
+    }
+}
+
+impl View<'_> {
+    pub(super) fn thread_metadata(
+        &self,
+        context: &View<'_>,
+        project: &Project,
+        cs: Colors,
+    ) -> Element<'static, Message> {
+        let directory = project
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&project.title);
+        let environment = self.environments.as_ref().and_then(|overview| {
+            let id = context.environment?.id;
+            if overview.state.filter.is_some() || self.peers.is_empty() {
+                return None;
+            }
+            // An offline peer can still have cached rows in All. Keep those identifiable.
+            let item = overview.items.iter().find(|item| item.id == id)?;
+            (!item.online
+                || overview
+                    .items
+                    .iter()
+                    .any(|other| other.id != id && other.online))
+            .then_some(item)
+        });
+        let size = style::text_xs();
+        let color = cs.sidebar_muted;
+        let mut line = row![context.project_icon(project)]
+            .align_y(Center)
+            .spacing(ITEM_GAP)
+            .width(Fill);
+        if let Some(item) = environment {
+            // Use the actual remaining line width, including the current hover slot.
+            // Keep room for the environment glyph and a short name like Windows.
+            line = line
+                .push(metadata_label(directory, color, size * 6.0))
+                .push(style::ui_text("·").size(size).color(color))
+                .push(item.glyph().sized(style::scaled(11.0)).color(color))
+                .push(metadata_label(&item.name, color, 0.0));
+        } else {
+            line = line.push(metadata_label(directory, color, 0.0));
+        }
+        line.into()
     }
 }
 
@@ -743,6 +779,7 @@ pub(super) struct RowState {
 pub(super) fn view<'a>(
     entry: &super::list::Entry<'a>,
     context: &View<'a>,
+    metadata: Element<'a, Message>,
     now: OffsetDateTime,
     row_state: RowState,
     shortcut: Option<String>,
@@ -753,99 +790,83 @@ pub(super) fn view<'a>(
     let thread = entry.thread;
     let project = entry.project;
     let active = thread.runs.last().filter(|run| run.status.is_active());
-    let working = super::list::working_started(context.workspace, thread, now);
+    let working = entry.working;
     let regenerating = context.regenerating.contains(&thread.id);
     let selected = context.thread == Some(thread.id.as_str());
-    let is_busy = working.is_some() || regenerating || entry.request.is_some();
     let section = entry.section;
     let settled = section == ThreadSection::Settled || thread.metadata.settled_at.is_some();
     let archived = section == ThreadSection::Archived;
 
-    // Line 1: project badge + project directory + trailing timestamp/actions
-    let directory = project
-        .root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&project.title);
-
-    let header_left = row![
-        context.project_icon(project),
-        ellipsized_label(
-            directory,
-            style::text_xs(),
-            style::ui_font(),
-            cs.sidebar_muted
-        ),
-    ]
-    .align_y(Center)
-    .spacing(HEADER_GAP)
-    .width(Fill)
-    .into();
-
     let has_shortcut = shortcut.is_some();
-    let idle_trailing: Element<'a, Message> = match shortcut {
-        Some(label) => shortcut_badge(label),
-        None => {
-            let (hint, color, dot) = match &entry.request {
-                Some(RequestKind::Input) => {
-                    let indigo = if cs.dark {
-                        iced::color!(0xa5b4fc)
-                    } else {
-                        iced::color!(0x4338ca)
-                    };
-                    let color = indigo.scale_alpha(cs.opacity);
-                    (wt.awaiting_input.to_owned(), color, Some(status_dot(color)))
+    let status: Element<'a, Message> = if let Some(label) = shortcut {
+        shortcut_badge(label)
+    } else if let Some(request) = &entry.request {
+        let (label, color) = match request {
+            RequestKind::Input => {
+                let indigo = if cs.dark {
+                    iced::color!(0xa5b4fc)
+                } else {
+                    iced::color!(0x4338ca)
+                };
+                (wt.awaiting_input, indigo.scale_alpha(cs.opacity))
+            }
+            request => {
+                let color = if cs.dark {
+                    cs.warning
+                } else {
+                    iced::color!(0x92400e).scale_alpha(cs.opacity)
+                };
+                let label = match request {
+                    RequestKind::SubagentApproval(_) => wt.subagent_approval,
+                    RequestKind::SideChatApproval => wt.side_chat_approval,
+                    _ => wt.pending_approval,
+                };
+                (label, color)
+            }
+        };
+        let background = style::mix(color, cs.sidebar, if cs.dark { 0.18 } else { 0.10 });
+        let badge = style::ui_text(label)
+            .size(style::text_xs())
+            .wrapping(text::Wrapping::None)
+            .color(color);
+        style::surface(badge, background, Radius::SM)
+            .padding([1, 4])
+            .into()
+    } else {
+        let (hint, color, dot) = if working.is_some() || regenerating {
+            let hint = match working {
+                Some(started) if !regenerating => {
+                    let duration = locale.relative_elapsed((now - started).whole_seconds(), true);
+                    locale.working_elapsed(&duration)
                 }
-                Some(request) => {
-                    let color = if cs.dark {
-                        cs.warning
-                    } else {
-                        iced::color!(0x92400e).scale_alpha(cs.opacity)
-                    };
-                    let label = match request {
-                        RequestKind::SubagentApproval(_) => wt.subagent_approval,
-                        RequestKind::SideChatApproval => wt.side_chat_approval,
-                        _ => wt.pending_approval,
-                    };
-                    (label.to_owned(), color, Some(status_dot(cs.warning)))
-                }
-                None if is_busy => {
-                    let hint = match working {
-                        Some(started) if !regenerating => {
-                            let duration =
-                                locale.relative_elapsed((now - started).whole_seconds(), true);
-                            locale.working_elapsed(&duration)
-                        }
-                        _ => wt.regenerating_title.to_owned(),
-                    };
-                    (
-                        hint,
-                        cs.accent,
-                        Some(motion::breathing_dot(cs.accent, 5.0).halo(true).into()),
-                    )
-                }
-                None => (
-                    locale.relative_elapsed((now - thread.activity_at(now)).whole_seconds(), false),
-                    cs.sidebar_muted,
-                    thread.metadata.unread.then(|| status_dot(cs.accent)),
-                ),
+                _ => wt.regenerating_title.to_owned(),
             };
-            let stamp = style::ui_text(hint)
-                .size(style::text_xs())
-                .wrapping(text::Wrapping::None)
-                .color(color);
-            row![dot, stamp].align_y(Center).spacing(4).into()
-        }
+            (
+                hint,
+                cs.accent,
+                Some(motion::breathing_dot(cs.accent, 5.0).halo(true).into()),
+            )
+        } else {
+            (
+                locale.relative_elapsed((now - thread.activity_at(now)).whole_seconds(), false),
+                cs.sidebar_muted,
+                thread.metadata.unread.then(|| status_dot(cs.accent)),
+            )
+        };
+        let stamp = style::ui_text(hint)
+            .size(style::text_xs())
+            .wrapping(text::Wrapping::None)
+            .color(color);
+        row![dot, stamp].align_y(Center).spacing(4).into()
     };
 
     let active_trailing = (!archived && !has_shortcut).then(|| {
+        let action_icon_size = style::scaled(style::rem(0.9375));
         let snooze_blocked = active
             .is_some_and(|run| run.status == RunStatus::Starting || !run.approvals.is_empty());
         let snooze_button: Option<Element<'a, Message>> = if section == ThreadSection::Snoozed {
             Some(inline_action_button(
-                lucide::ALARM_CLOCK_OFF
-                    .sized(style::scaled(style::rem(0.75)))
-                    .into(),
+                lucide::ALARM_CLOCK_OFF.sized(action_icon_size).into(),
                 wt.menu_wake_thread,
                 false,
                 cs,
@@ -856,9 +877,7 @@ pub(super) fn view<'a>(
             ))
         } else if !snooze_blocked {
             let trigger = inline_action_button(
-                lucide::ALARM_CLOCK
-                    .sized(style::scaled(style::rem(0.75)))
-                    .into(),
+                lucide::ALARM_CLOCK.sized(action_icon_size).into(),
                 wt.menu_snooze,
                 row_state.snooze_open,
                 cs,
@@ -878,32 +897,17 @@ pub(super) fn view<'a>(
             None
         };
 
-        let action_icon_size = style::scaled(style::rem(0.875));
-        let (settle_icon, settle_text, settle_tip, settle_mutation) = if settled {
+        let (settle_icon, settle_tip, settle_mutation) = if settled {
             (
-                lucide::UNDO_2.sized(action_icon_size),
-                wt.quick_activate,
+                lucide::UNDO_2,
                 wt.menu_activate_thread,
                 ThreadMutation::Activate,
             )
         } else {
-            (
-                lucide::CHECK.sized(action_icon_size),
-                wt.quick_settle,
-                wt.menu_settle_thread,
-                ThreadMutation::Settle,
-            )
+            (lucide::CHECK, wt.menu_settle_thread, ThreadMutation::Settle)
         };
         let settle_button = inline_action_button(
-            row![
-                settle_icon,
-                style::ui_text(settle_text)
-                    .size(style::text_xs())
-                    .wrapping(text::Wrapping::None),
-            ]
-            .align_y(Center)
-            .spacing(style::rem(0.25))
-            .into(),
+            settle_icon.sized(action_icon_size).into(),
             settle_tip,
             false,
             cs,
@@ -913,75 +917,51 @@ pub(super) fn view<'a>(
             }),
         );
 
-        row![snooze_button, settle_button]
-            .align_y(Center)
-            .spacing(1)
-            .into()
+        row![
+            snooze_button,
+            container(settle_button).id(format!("thread-settle/{}", thread.id))
+        ]
+        .align_y(Center)
+        .spacing(1)
+        .into()
     });
 
-    // Line 2: full-width ellipsized thread title (+ optional full-width search snippet)
-    let title = thread_title(&thread.title, cs.sidebar_foreground, thread.metadata.unread);
-
-    // Line 3: hostname / environment + provider icon
-    let environment_name = context
-        .environment
-        .map(|identity| identity.name.trim())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(wt.local);
-    let environment_icon = if context.is_remote {
-        lucide::SERVER
-    } else {
-        lucide::MONITOR
-    };
     let provider = active.map_or(&thread.model, |run| &run.model);
-    // Use the existing metadata line height without growing the thread card.
     let provider_size = (style::text_xs() * META_LINE_HEIGHT).round().max(10.0) as u32;
-    let footer_line = row![
-        environment_icon
-            .sized(style::scaled(style::rem(0.875)))
-            .color(cs.sidebar_muted),
-        ellipsized_label(
-            environment_name,
-            style::text_xs(),
-            style::ui_font(),
-            cs.sidebar_muted
-        ),
-        brand::provider_icon_at_scale(
-            brand::driver_for(&provider.instance_id, context.providers),
-            cs.sidebar_foreground.scale_alpha(0.9),
-            provider_size,
-            context.window_scale_factor,
-        ),
+    let idle_trailing = brand::provider_icon_at_scale(
+        brand::driver_for(&provider.instance_id, context.providers),
+        cs.sidebar_foreground.scale_alpha(0.9),
+        provider_size,
+        context.window_scale_factor,
+    );
+    let title = thread_title(
+        &thread.title,
+        cs.sidebar_foreground,
+        selected || thread.metadata.unread,
+    );
+    let heading = column![
+        row![title, status]
+            .spacing(ITEM_GAP)
+            .align_y(Center)
+            .width(Fill),
+        entry
+            .hit
+            .as_ref()
+            .map(|hit| metadata_label(&hit.snippet, cs.sidebar_muted, 0.0)),
     ]
-    .align_y(Center)
-    .spacing(HEADER_GAP)
-    .width(Fill);
-
-    let body = column![
-        title,
-        entry.hit.as_ref().map(|h| {
-            ellipsized_label(
-                &h.snippet,
-                style::text_xs(),
-                style::ui_font(),
-                cs.sidebar_muted,
-            )
-        }),
-        footer_line,
-    ]
-    .spacing(META_TOP_GAP)
+    .spacing(LINE_GAP)
     .width(Fill)
     .into();
 
     let content = Element::new(CardContent {
         drag_source: Some((context.pressed_thread, &thread.id)),
-        header_left,
+        metadata,
         idle_trailing,
-        body,
+        heading,
         active_trailing,
         padding: CARD_PADDING,
-        min_header_height: style::scaled(style::rem(1.25)),
-        pin_actions: (selected && !is_busy) || row_state.menu_open || row_state.snooze_open,
+        min_meta_height: style::scaled(18.0),
+        pin_actions: row_state.menu_open || row_state.snooze_open,
     });
 
     container(pressable(
@@ -999,32 +979,13 @@ pub(super) fn view<'a>(
 pub(super) fn draft<'a>(
     draft: &DraftRow<'_>,
     project: &Project,
-    context: &View<'a>,
+    metadata: Element<'a, Message>,
     menu_open: bool,
     shortcut: Option<String>,
     cs: Colors,
 ) -> Element<'a, Message> {
     let wt = i18n::workbench();
-    let directory = project
-        .root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&project.title);
-    let header_left = row![
-        context.project_icon(project),
-        ellipsized_label(
-            directory,
-            style::text_xs(),
-            style::ui_font(),
-            cs.sidebar_muted
-        ),
-    ]
-    .align_y(Center)
-    .spacing(HEADER_GAP)
-    .width(Fill)
-    .into();
-
-    let idle_trailing: Element<'a, Message> = match shortcut {
+    let status: Element<'a, Message> = match shortcut {
         Some(label) => shortcut_badge(label),
         None => style::ui_text(wt.unsent_draft)
             .size(style::text_xs())
@@ -1033,42 +994,26 @@ pub(super) fn draft<'a>(
             .into(),
     };
 
-    let environment_name = context
-        .environment
-        .map(|identity| identity.name.trim())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(wt.local);
-    let footer_line = row![
-        lucide::SQUARE_PEN
-            .sized(style::scaled(style::rem(0.875)))
-            .color(cs.sidebar_muted),
-        ellipsized_label(
-            environment_name,
-            style::text_xs(),
-            style::ui_font(),
-            cs.sidebar_muted
-        ),
+    let heading = row![
+        thread_title(&draft.preview, cs.sidebar_foreground, draft.active),
+        status
     ]
+    .spacing(ITEM_GAP)
     .align_y(Center)
-    .spacing(HEADER_GAP)
-    .width(Fill);
-
-    let body = column![
-        thread_title(&draft.preview, cs.sidebar_foreground, false),
-        footer_line
-    ]
-    .spacing(META_TOP_GAP)
     .width(Fill)
     .into();
 
     let content = Element::new(CardContent {
         drag_source: None,
-        header_left,
-        idle_trailing,
-        body,
+        metadata,
+        idle_trailing: lucide::SQUARE_PEN
+            .sized(style::scaled(style::rem(0.875)))
+            .color(cs.sidebar_muted)
+            .into(),
+        heading,
         active_trailing: None,
         padding: CARD_PADDING,
-        min_header_height: style::scaled(style::rem(1.25)),
+        min_meta_height: style::scaled(18.0),
         pin_actions: false,
     });
 
@@ -1102,7 +1047,7 @@ fn inline_action_button<'a>(
     tooltip(
         ice_ui::blur_pointer_focus(
             Pressable::new(content)
-                .padding([1.0, style::rem(0.375)])
+                .padding([style::scaled(3.0), style::scaled(4.0)])
                 .focusable(false)
                 .style(move |_theme, status| {
                     let (background, text_color) = match status {
@@ -1226,12 +1171,12 @@ mod tests {
     fn make_card() -> Element<'static, ()> {
         Element::new(CardContent {
             drag_source: None,
-            header_left: Space::new().width(80.0).height(14.0).into(),
+            metadata: Space::new().width(80.0).height(14.0).into(),
             idle_trailing: Space::new().width(24.0).height(14.0).into(),
-            body: Space::new().width(160.0).height(32.0).into(),
+            heading: Space::new().width(160.0).height(32.0).into(),
             active_trailing: Some(Space::new().width(64.0).height(26.0).into()),
             padding: Padding::new(8.0),
-            min_header_height: 16.0,
+            min_meta_height: 16.0,
             pin_actions: false,
         })
     }

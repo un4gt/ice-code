@@ -224,6 +224,27 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub(super) fn unavailable_provider<'a>(
+        &self,
+        context: &super::Context<'a>,
+    ) -> Option<&'a ProviderCatalog> {
+        let catalogs = context.catalog?;
+        let selection = self
+            .model
+            .as_ref()
+            .or_else(|| context.thread.map(|thread| &thread.model))
+            .or_else(|| context.defaults.models().next());
+        if let Some(model) = selection {
+            return catalogs.get(&model.instance_id);
+        }
+        let project_id = context.defaults.project.map(|project| project.id.as_str());
+        let mut enabled = catalogs
+            .values()
+            .filter(|catalog| catalog.enabled_for(project_id));
+        let only = enabled.next()?;
+        enabled.next().is_none().then_some(only)
+    }
+
     fn model<'a>(&self, context: Context<'a>) -> Option<Model<'a>> {
         let selection = self
             .model

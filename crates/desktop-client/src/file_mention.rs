@@ -23,6 +23,7 @@ const DESTINATION: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
+#[derive(Clone)]
 pub struct FileMention {
     path: String,
     label: String,

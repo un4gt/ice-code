@@ -7,7 +7,11 @@ use std::{
     },
 };
 
-use ice_ui::Element;
+use ice_desktop_platform::file_actions;
+use ice_ui::{
+    Element, context_menu,
+    menu::{item, menu},
+};
 use ice_workspace::diff::{FileChange, FileList, FilePatch, FileStatus, PatchKind, Scope};
 use iced::{
     Center, Fill, Task,
@@ -29,6 +33,7 @@ pub enum Message {
     Select(usize),
     RetryPatch,
     OpenFile,
+    OpenInBrowser(PathBuf),
     Scrolled(bool, iced::widget::scrollable::AbsoluteOffset),
     FilesLoaded {
         request: u64,
@@ -44,6 +49,7 @@ pub enum Action {
     None,
     Task(Task<Message>),
     OpenFile(PathBuf),
+    OpenInBrowser(PathBuf),
 }
 
 #[derive(Default)]
@@ -168,6 +174,7 @@ impl Panel {
                     return Action::Task(self.load_patch(session, project_id, index));
                 }
             }
+            Message::OpenInBrowser(path) => return Action::OpenInBrowser(path),
             Message::OpenFile => {
                 if let Load::Ready(patch) = &self.patch
                     && let Some(path) = &patch.project_path
@@ -370,7 +377,8 @@ impl Panel {
                     body = body.push(notice(pt.no_changed_files, colors));
                 } else {
                     let files = column(list.files().iter().enumerate().map(|(index, file)| {
-                        file_row(index, file, self.selected == Some(index), colors)
+                        let row = file_row(index, file, self.selected == Some(index), colors);
+                        browser_menu(row, list, index, file)
                     }));
                     body = body.push(scrolling::vertical(files, |scroll| {
                         scroll
@@ -382,8 +390,10 @@ impl Panel {
                                     .min(style::scaled(192.0)),
                             )
                     }));
-                    if let Some(file) = self.selected.and_then(|index| list.files().get(index)) {
-                        body = body.push(self.patch_view(file, colors, layout));
+                    if let Some(index) = self.selected
+                        && let Some(file) = list.files().get(index)
+                    {
+                        body = body.push(self.patch_view(list, index, file, colors, layout));
                     } else {
                         body = body.push(notice(pt.select_file_for_diff, colors));
                     }
@@ -395,6 +405,8 @@ impl Panel {
 
     fn patch_view(
         &self,
+        list: &FileList,
+        index: usize,
         file: &FileChange,
         colors: Colors,
         layout: ice_desktop_client::preferences::DiffLayout,
@@ -443,7 +455,7 @@ impl Panel {
                 );
             }
         }
-        let mut body = column![header].spacing(5);
+        let mut body = column![browser_menu(header.into(), list, index, file)].spacing(5);
         match &self.patch {
             Load::Idle | Load::Loading => body = body.push(notice(pt.loading_patch, colors)),
             Load::Failed(error) => {
@@ -521,6 +533,28 @@ fn scope_button(scope: Scope, label: &'static str, active: Scope) -> Element<'st
         .text_size(style::scaled(12.0))
         .on_press(Message::SetScope(scope))
         .into()
+}
+
+fn browser_menu<'a>(
+    area: Element<'a, Message>,
+    list: &FileList,
+    index: usize,
+    file: &FileChange,
+) -> Element<'a, Message> {
+    if file
+        .new_path()
+        .and_then(ice_workspace::diff::native_path)
+        .is_some_and(file_actions::is_html)
+        && let Some(path) = list.working_file(index)
+    {
+        let options = menu().item(
+            item(i18n::transcript().open_in_browser)
+                .icon(lucide::GLOBE)
+                .on_select(Message::OpenInBrowser(path)),
+        );
+        return context_menu(area, options).into();
+    }
+    area
 }
 
 fn file_row(

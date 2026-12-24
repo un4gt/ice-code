@@ -296,7 +296,7 @@ impl Composer {
 
     pub(super) fn suggest(&mut self, context: Option<&Context<'_>>) -> Action {
         let text = &self.current().text;
-        let Some(token) = token(text).filter(|_| !text.at_mark_end()) else {
+        let Some(token) = token(text).filter(|_| !text.is_recalled() && !text.at_mark_end()) else {
             self.suggestions = None;
             return Action::None;
         };
@@ -533,6 +533,7 @@ impl Composer {
                 if token(&draft.text).as_ref() != Some(&original) {
                     return Action::None;
                 }
+                draft.text.checkpoint();
                 let mut cursor = draft.text.cursor();
                 let mut end = cursor.position;
                 cursor.position.column -= original.len();

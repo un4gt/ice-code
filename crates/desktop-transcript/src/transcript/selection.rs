@@ -34,6 +34,8 @@ pub(super) fn body_text<'a>(
     body
 }
 
+pub(super) struct PromptClip;
+
 #[derive(Clone, Default)]
 pub(super) struct Document(Rc<RefCell<HashMap<Id, Source>>>);
 

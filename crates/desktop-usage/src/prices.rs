@@ -304,7 +304,7 @@ impl Prices {
                 menu::panel_with(environment_menu(
                     &editor.environments,
                     &editor.available,
-                    None,
+                    |_| None,
                     |environment| Prices(Message::Environment(environment)),
                     cs,
                 )),

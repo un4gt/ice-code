@@ -163,6 +163,43 @@ mod tests {
                 .await
                 .ok_or_else(|| io::Error::other("Missing snapshot"))?
                 .map_err(io::Error::other)?;
+            let mut connections = Editor::default();
+            let _watch = connections.attach(remote.clone(), true, false);
+            let generation = *connections
+                .connections
+                .entries
+                .keys()
+                .next()
+                .ok_or_else(|| io::Error::other("Missing managed connection"))?;
+            connections
+                .receive(generation, Ok(Box::new(first.clone())))
+                .map_err(io::Error::other)?;
+            assert!(connections.connections.active.is_none());
+            let _open = connections.attach(remote.clone(), false, true);
+            assert_eq!(connections.connections.active, Some(generation));
+            assert_eq!(connections.connections.entries.len(), 1);
+            let _retry = connections
+                .receive(generation, Err("offline".into()))
+                .map_err(io::Error::other)?;
+            assert!(connections.connections.remote().is_none());
+            assert!(connections.connections.snapshot().is_some());
+            connections
+                .receive(generation, Ok(Box::new(first.clone())))
+                .map_err(io::Error::other)?;
+            assert!(connections.connections.remote().is_some());
+            connections.remove_connection(generation);
+            connections
+                .receive(generation, Ok(Box::new(first.clone())))
+                .map_err(io::Error::other)?;
+            assert!(connections.connections.entries.is_empty());
+            let isolated = remote.workspace_handle();
+            let stale = isolated.clone();
+            isolated.offline();
+            let error = stale
+                .request("server.getConfig", serde_json::json!({}))
+                .await
+                .expect_err("A stale workspace must not issue requests");
+            assert_eq!(error.kind(), io::ErrorKind::NotConnected);
             let patch = patch(
                 &first,
                 Change::Custom("claude".into(), "remote-model".into(), true),

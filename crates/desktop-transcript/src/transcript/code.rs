@@ -301,6 +301,7 @@ mod tests {
                     prompt_skills: None,
                     formulas: &[],
                     streaming_source: None,
+                    tables: Default::default(),
                 },
             )
         };

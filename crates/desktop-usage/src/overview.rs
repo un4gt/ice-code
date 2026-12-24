@@ -719,7 +719,7 @@ fn session_label(sessions: u64) -> String {
     i18n::current().usage_sessions(sessions, &count(sessions))
 }
 
-fn format_value(amount: f64, metric: Metric) -> String {
+pub(super) fn format_value(amount: f64, metric: Metric) -> String {
     if metric == Metric::Tokens {
         tokens(amount.round() as u64)
     } else {

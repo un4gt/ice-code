@@ -158,6 +158,11 @@ const ROWS: &[(Page, &[Row])] = &[
         Page::Appearance,
         &[
             row_entry("Themes", |l| l.settings().themes_group),
+            row_with_keywords(
+                "Chat background",
+                |l| l.settings().chat_background,
+                "wallpaper background image opacity chat 图片 壁纸 背景 透明度",
+            ),
             row_entry("Color mode", |l| l.settings().color_mode_group),
             row_with_keywords(
                 "Display language",

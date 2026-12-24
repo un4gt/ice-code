@@ -193,6 +193,7 @@ pub(super) struct Collect<'a> {
     offset: Vector,
     clip: Rectangle,
     scroll: Option<(Vector, Rectangle)>,
+    prompt_clip: Option<Rectangle>,
     code: Option<Code>,
     entering_code: Option<Code>,
     in_scroller: bool,
@@ -206,6 +207,7 @@ impl<'a> Collect<'a> {
             offset: Point::ORIGIN - bounds.position(),
             clip: Rectangle::with_size(bounds.size()),
             scroll: None,
+            prompt_clip: None,
             code: None,
             entering_code: None,
             in_scroller: false,
@@ -223,6 +225,12 @@ impl<'a> Collect<'a> {
 }
 
 impl Operation for Collect<'_> {
+    fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if state.is::<super::PromptClip>() {
+            self.prompt_clip = Some(bounds + self.offset);
+        }
+    }
+
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
         let Some(source) = id.and_then(|id| self.sources.get(id)) else {
             return;
@@ -281,6 +289,9 @@ impl Operation for Collect<'_> {
             .take()
             .map(|code| self.code.replace(code));
         let previous = (self.offset, self.clip, self.in_scroller);
+        if let Some(bounds) = self.prompt_clip.take() {
+            self.clip = self.clip.intersection(&bounds).unwrap_or_default();
+        }
         if let Some((translation, bounds)) = self.scroll.take() {
             self.offset -= translation;
             self.clip = self.clip.intersection(&bounds).unwrap_or_default();

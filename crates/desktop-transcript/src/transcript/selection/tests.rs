@@ -94,6 +94,7 @@ async fn dropped_thread_is_only_a_clickable_chip_above_the_prompt()
                 prompt_skills: Some(Default::default()),
                 formulas: &[],
                 streaming_source: None,
+                tables: Default::default(),
             },
         )
     };
@@ -136,6 +137,73 @@ async fn dropped_thread_is_only_a_clickable_chip_above_the_prompt()
 }
 
 #[tokio::test]
+async fn hyphenated_filename_is_one_link_alongside_inline_code()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::super::prose;
+
+    let mut ui = Interface::new(Size::new(480.0, 100.0)).await?;
+    let content = markdown::Content::parse("打开 [my-image-preview.png](preview.png) 和 `code`");
+    let document = Document::default();
+    let images = Default::default();
+    let workspace = Default::default();
+    let wraps = Default::default();
+    let view = || {
+        document.0.borrow_mut().clear();
+        prose::view(
+            content.items(),
+            uuid::Uuid::nil(),
+            prose::Context {
+                colors: Appearance::Light.colors(),
+                typography: Default::default(),
+                wrap_overrides: &wraps,
+                images: &images,
+                selection: &document,
+                workspace: &workspace,
+                environment_id: None,
+                prompt_skills: None,
+                formulas: &[],
+                streaming_source: None,
+                tables: Default::default(),
+            },
+        )
+    };
+    let (labels, _) = ui.prepare(view(), None);
+    let bounds = document
+        .0
+        .borrow()
+        .iter()
+        .find_map(|(id, source)| {
+            let Source::Rich { spans, .. } = source else {
+                return None;
+            };
+            let [span] = spans.as_ref() else { return None };
+            if span.link.as_deref() == Some("preview.png") && span.text == "my-image-preview.png" {
+                labels.containers.get(id).copied()
+            } else {
+                None
+            }
+        })
+        .ok_or("one complete link expected")?;
+    for x in [
+        bounds.x + 1.0,
+        bounds.center_x(),
+        bounds.x + bounds.width - 1.0,
+    ] {
+        let position = Point::new(x, bounds.center_y());
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        ui.prepare(view(), Some((press, position)));
+        let (_, messages) = ui.prepare(view(), Some((release, position)));
+        assert!(
+            matches!(messages.as_slice(), [Message::Inspect(selection)]
+            if selection.current().is_some_and(|item| item.name == "preview.png")),
+            "{bounds:?} {position:?} {messages:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn inline_code_reserves_width_without_changing_selection_offsets()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::super::prose;
@@ -160,6 +228,7 @@ async fn inline_code_reserves_width_without_changing_selection_offsets()
             prompt_skills: None,
             formulas: &[],
             streaming_source: None,
+            tables: Default::default(),
         },
     );
     let font = ui.renderer.default_font();
@@ -236,6 +305,7 @@ async fn copy_drag_across_wrapped_markdown_and_code_in_both_directions()
                 prompt_skills: None,
                 formulas: &[],
                 streaming_source: None,
+                tables: Default::default(),
             },
         );
         let end = document.plain("end", 16.0, Font::MONOSPACE, None);
@@ -306,6 +376,7 @@ async fn copy_mixed_text_and_math_preserves_latex_and_hard_breaks()
                 prompt_skills: None,
                 formulas: &content.formulas,
                 streaming_source: None,
+                tables: Default::default(),
             },
         );
         let end = document.plain("end", 16.0, Font::MONOSPACE, None);

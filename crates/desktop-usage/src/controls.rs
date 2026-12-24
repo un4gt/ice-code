@@ -132,13 +132,13 @@ pub(super) fn filter_label(label: impl iced::widget::text::IntoFragment<'static>
 pub(super) fn environment_menu<M: Clone + 'static>(
     selected: &BTreeSet<Environment>,
     available: &Environments,
-    status: Option<&'static str>,
+    status: impl Fn(&Environment) -> Option<&'static str>,
     toggle: fn(Option<Environment>) -> M,
     cs: Colors,
 ) -> listbox::Listbox<'static, M> {
     let all_label = i18n::usage().all_environments;
     let options = listbox::Listbox::new(menu::highlight)
-        .min_width(style::rem(if status.is_some() { 16.0 } else { 12.0 }))
+        .min_width(style::rem(17.0))
         .typeahead(true)
         .item(
             checked_row(
@@ -155,7 +155,7 @@ pub(super) fn environment_menu<M: Clone + 'static>(
             checked_row(
                 filter_label(name.clone()),
                 selected.contains(environment),
-                status.map(|status| {
+                status(environment).map(|status| {
                     text(status)
                         .size(style::text_xs())
                         .font(style::ui_font())
@@ -178,12 +178,12 @@ pub(super) fn environment_label(
     let ut = locale.usage();
     match selected.len() {
         0 => ut.no_environments.to_owned(),
-        count if count == available.len() => ut.all_environments.to_owned(),
         1 => selected
             .first()
             .and_then(|id| available.get(id))
             .cloned()
             .unwrap_or_default(),
+        count if count == available.len() => ut.all_environments.to_owned(),
         count => locale.usage_environments_count(count),
     }
 }

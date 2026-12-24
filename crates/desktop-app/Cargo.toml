@@ -13,6 +13,7 @@ tracing.workspace = true
 ice-code-server = { path = "../server" }
 ice-desktop-client = { path = "../desktop-client" }
 ice-desktop-composer = { path = "../desktop-composer" }
+ice-desktop-environments = { path = "../desktop-environments" }
 ice-desktop-i18n = { path = "../desktop-i18n" }
 ice-desktop-panels = { path = "../desktop-panels" }
 ice-desktop-platform = { path = "../desktop-platform" }

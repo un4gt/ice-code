@@ -38,7 +38,7 @@ pub struct PendingMessage {
     pub id: String,
     pub key: Uuid,
     pub prompt: String,
-    pub document: markdown::Content,
+    pub document: std::cell::OnceCell<markdown::Content>,
     pub time: String,
     pub files: Vec<DraftFile>,
 }

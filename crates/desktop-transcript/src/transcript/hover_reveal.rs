@@ -10,8 +10,8 @@ use iced::{
 use shadcn_iced::primitive::focus;
 
 /// Keeps `revealed` in layout (so height never jumps and keyboard focus works),
-/// but only paints it and exposes its overlays when hovered, focused within,
-/// or explicitly pinned via `always_visible`.
+/// but only paints it while hovered, focused within, explicitly pinned, or
+/// hosting an open overlay.
 pub(super) struct HoverReveal<'a, Message> {
     body: Element<'a, Message>,
     revealed: Element<'a, Message>,
@@ -75,11 +75,12 @@ impl<'a, Message> HoverReveal<'a, Message> {
 struct State {
     hovered: bool,
     focused: bool,
+    revealed_overlay_open: bool,
 }
 
 impl State {
     fn visible(&self, always_visible: bool) -> bool {
-        always_visible || self.hovered || self.focused
+        always_visible || self.hovered || self.focused || self.revealed_overlay_open
     }
 }
 
@@ -445,10 +446,7 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverReveal<'_, Message> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        let visible = tree
-            .state
-            .downcast_ref::<State>()
-            .visible(self.always_visible);
+        let state = tree.state.downcast_mut::<State>();
         let mut layouts = layout.children();
         let (Some(body_layout), Some(revealed_layout)) = (layouts.next(), layouts.next()) else {
             return None;
@@ -470,16 +468,18 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverReveal<'_, Message> {
         ) {
             overlays.push(element);
         }
-        if visible
-            && let Some(element) = self.revealed.as_widget_mut().overlay(
+        if state.visible(self.always_visible) {
+            // A modal menu takes the cursor away from its trigger during redraw.
+            // Keep routing its overlay until the menu itself dismisses it.
+            let revealed_overlay = self.revealed.as_widget_mut().overlay(
                 revealed_tree,
                 revealed_layout,
                 renderer,
                 viewport,
                 translation,
-            )
-        {
-            overlays.push(element);
+            );
+            state.revealed_overlay_open = revealed_overlay.is_some();
+            overlays.extend(revealed_overlay);
         }
         if let (Some(pinned), Some(pinned_layout), Some(pinned_tree)) =
             (&mut self.pinned, pinned_layout, pinned_rest.first_mut())

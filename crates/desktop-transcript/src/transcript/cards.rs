@@ -25,6 +25,7 @@ use super::{
 };
 mod activity;
 pub(super) mod mcp_presentation;
+mod prompt_body;
 pub(super) mod subagent;
 use crate::{
     i18n, motion,
@@ -41,6 +42,7 @@ pub(super) struct UserMessage<'a> {
 
 pub(super) struct Cards<'a> {
     pub(super) selection: &'a super::selection::Document,
+    pub(super) expanded: &'a HashSet<Disclosure>,
     pub(super) disclosures: &'a motion::SpringMap<Disclosure>,
     pub(super) attachments: &'a HashMap<Uuid, AttachmentPreview>,
     pub(super) preferences: Preferences,
@@ -218,6 +220,9 @@ impl Cards<'_> {
             } else {
                 Length::Shrink
             };
+            let key = Disclosure::Prompt(message.id.to_owned());
+            let expanded = self.expanded.contains(&key);
+            let body = prompt_body::view(body, key, expanded, cs);
             card = card.push(
                 container(body)
                     .width(bubble_width)

@@ -14,6 +14,8 @@ use iced::{
     widget::{Space, column, container, markdown, rich_text, row, text, text::Wrapping, tooltip},
 };
 use shadcn_iced::{font, icon::lucide, primitive::Pressable, tokens};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use super::{Message, math, media, mermaid};
@@ -45,6 +47,7 @@ pub(super) struct Context<'a, 's> {
     pub(super) images: &'a media::Images,
     pub(super) formulas: &'a [math::Formula],
     pub(super) streaming_source: Option<&'a str>,
+    pub(super) tables: super::table::Controls<'a>,
     pub(super) selection: &'s super::selection::Document,
     pub(super) workspace: &'a Workspace,
     pub(super) environment_id: Option<Uuid>,
@@ -93,7 +96,60 @@ fn refine_and_merge_spans(
             merged.push(span);
         }
     }
-    Arc::from(merged)
+    if !merged.iter().any(needs_upright_fallback) {
+        return Arc::from(merged);
+    }
+    let mut result = Vec::with_capacity(merged.len());
+    for mut span in merged {
+        if !needs_upright_fallback(&span) {
+            result.push(span);
+            continue;
+        }
+        // cosmic-text limits fallback to faces of the requested style. Most
+        // CJK fonts have no italic face. Keep Latin emphasis and font weight.
+        let text = std::mem::take(&mut span.text);
+        let mut start = 0;
+        let mut upright = true;
+        let mut push_run = |value: &str, upright: bool| {
+            let mut run = span.clone();
+            run.text = value.to_owned().into();
+            if upright && let Some(font) = &mut run.font {
+                font.style = iced::font::Style::Normal;
+            }
+            result.push(run);
+        };
+        // A link must remain one hover target even with a mixed-script label.
+        if span.link.is_none() {
+            for (offset, grapheme) in text.grapheme_indices(true) {
+                let wide = grapheme.width() == 2;
+                if offset > 0 && wide != upright {
+                    push_run(&text[start..offset], upright);
+                    start = offset;
+                }
+                upright = wide;
+            }
+        }
+        push_run(&text[start..], upright);
+    }
+    Arc::from(result)
+}
+
+fn needs_upright_fallback(span: &text::Span<'_, String>) -> bool {
+    span.font
+        .is_some_and(|font| font.style == iced::font::Style::Italic)
+        && span.text.graphemes(true).any(|g| g.width() == 2)
+}
+
+fn display_spans(spans: &Arc<[text::Span<'static, String>]>) -> Arc<[text::Span<'static, String>]> {
+    if !spans.last().is_some_and(|span| span.link.is_some()) {
+        return spans.clone();
+    }
+    // Iced 0.14 hit_span rejects the end-of-line cursor before applying its
+    // affinity. A zero-width word joiner keeps the last glyph's right half
+    // clickable. Selection and copy still use the original spans.
+    let mut display = spans.to_vec();
+    display.push(iced::widget::span("\u{2060}"));
+    display.into()
 }
 
 pub(super) fn view<'a>(
@@ -108,6 +164,7 @@ pub(super) fn view<'a>(
         images,
         formulas,
         streaming_source,
+        tables,
         selection,
         workspace,
         environment_id,
@@ -161,6 +218,7 @@ pub(super) fn view<'a>(
         formulas,
         images,
         streaming_source,
+        tables,
         gallery_items: gallery_items.clone(),
         prompt: prompt_skills.map(|skills| Prompt {
             skills,
@@ -226,6 +284,7 @@ struct Viewer<'a> {
     formulas: &'a [math::Formula],
     images: &'a media::Images,
     streaming_source: Option<&'a str>,
+    tables: super::table::Controls<'a>,
     prompt: Option<Prompt<'a>>,
     in_table: bool,
 }
@@ -258,12 +317,27 @@ impl<'a> Viewer<'a> {
     }
 
     fn links(&self, paragraph: Element<'a, String>, has_links: bool) -> Element<'a, Message> {
-        let root = self.images.directory.as_deref().filter(|_| has_links);
+        let remote = self.images.remote_thread();
+        let activate: fn(String) -> Message = if remote.is_some() {
+            |url| {
+                if url.starts_with("sandbox:/mnt/data/") {
+                    Message::OpenLink(url)
+                } else {
+                    <Self as markdown::Viewer<Message>>::on_link_click(url)
+                }
+            }
+        } else {
+            <Self as markdown::Viewer<Message>>::on_link_click
+        };
+        if !has_links {
+            return paragraph.map(activate);
+        }
         super::link_menu::wrap(
             paragraph,
-            root,
+            self.images.directory.as_deref(),
+            remote,
             self.message,
-            <Self as markdown::Viewer<Message>>::on_link_click,
+            activate,
         )
     }
 
@@ -715,7 +789,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             self.paragraph_content(spans, size)
         } else {
             let has_links = spans.iter().any(|span| span.link.is_some());
-            let title = rich_text(spans.clone())
+            let title = rich_text(display_spans(&spans))
                 .size(size)
                 .on_link_click(std::convert::identity);
             self.selection.rich(
@@ -907,6 +981,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             Some(media::ImageState::Ready(handle)) => {
                 return gallery::thumbnail(media::picture(handle, 560.0, 360.0), inspect);
             }
+            Some(media::ImageState::Deferred) => tt.load_external_image,
             Some(media::ImageState::Failed(_)) => tt.image_unavailable,
             _ => tt.loading_image,
         };
@@ -931,6 +1006,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     ) -> Element<'a, Message> {
         let cell_viewer = Self {
             in_table: true,
+            tables: self.tables.clone(),
             selection: self.selection.clone(),
             gallery_items: self.gallery_items.clone(),
             prompt: None,
@@ -943,10 +1019,10 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             spacing: Pixels(cell_spacing),
             ..settings
         };
-        container(markdown::table(&cell_viewer, cell_settings, columns, rows))
+        let body = container(markdown::table(&cell_viewer, cell_settings, columns, rows))
             .padding([4, 0])
-            .width(Fill)
-            .into()
+            .width(Fill);
+        self.tables.wrap(body.into(), self.message, self.colors)
     }
 }
 
@@ -980,6 +1056,64 @@ mod tests {
             code_block_font: font::mono(),
             link_color: colors.accent,
         }
+    }
+
+    #[test]
+    fn prompt_keeps_single_line_breaks_without_changing_replies_or_code() {
+        use crate::transcript::math::Document;
+
+        let source = "第一行\r\n**第二行**  \n第三行\n\n```rust\nlet x = 1;\nlet y = 2;\n```";
+        let paragraph = |doc: &Document| {
+            let [
+                markdown::Item::Paragraph(text),
+                markdown::Item::CodeBlock { code, .. },
+            ] = doc.content.items()
+            else {
+                panic!("expected paragraph followed by code");
+            };
+            assert_eq!(code.trim_end(), "let x = 1;\nlet y = 2;");
+            text.spans(prose_style())
+                .iter()
+                .map(|span| span.text.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(
+            paragraph(&Document::prompt(source)),
+            "第一行\n第二行\n第三行"
+        );
+        assert_eq!(paragraph(&Document::parse(source)), "第一行 第二行\n第三行");
+    }
+
+    #[test]
+    fn emphasis_keeps_latin_italics_and_uses_upright_cjk_fallback() {
+        use iced::font::{Style, Weight};
+        let italic = Font {
+            style: Style::Italic,
+            weight: Weight::Bold,
+            ..Font::DEFAULT
+        };
+        let mut text = iced::widget::span("注：CMYK颜色。");
+        text.font = Some(italic);
+        let mut link = iced::widget::span("概念-r2.png");
+        link.font = Some(italic);
+        link.link = Some("concept-r2.png".to_owned());
+        let spans =
+            refine_and_merge_spans(&[text, link], 14.0, &prose_style(), Font::DEFAULT, false);
+        let upright = Font {
+            style: Style::Normal,
+            ..italic
+        };
+        assert_eq!(spans.len(), 4);
+        for (span, (text, font)) in spans.iter().zip([
+            ("注：", upright),
+            ("CMYK", italic),
+            ("颜色。", upright),
+            ("概念-r2.png", upright),
+        ]) {
+            assert_eq!(span.text.as_ref(), text);
+            assert_eq!(span.font, Some(font));
+        }
+        assert_eq!(spans[3].link.as_deref(), Some("concept-r2.png"));
     }
 
     #[test]

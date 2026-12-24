@@ -18,6 +18,73 @@ fn paste(composer: &mut Composer, value: &str) {
     );
 }
 
+#[test]
+fn provider_notice_is_shown_once_and_retry_requires_an_unsent_message()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::Workspace;
+    use ice::provider::failure::{FailureCode, FailureStage, ProviderFailure};
+    use ice_desktop_i18n::Locale;
+
+    let mut workspace = Workspace::default();
+    workspace.add_project("p".into(), std::env::temp_dir(), "Project".into(), None)?;
+    let model = ModelSelection {
+        instance_id: "antigravity".into(),
+        model: "test".into(),
+    };
+    workspace.open_thread("t".into(), "p".into(), "Thread".into(), model)?;
+    let thread = workspace.thread_mut("t")?;
+    let mut notices = super::notifications::Notifications::default();
+    thread.begin("m".into(), "message".into(), None)?;
+    notices.observe_provider(Some(thread), None, None);
+    let failure = ProviderFailure::new(FailureCode::ModelOptionsUnavailable, FailureStage::Resume);
+    let run = &mut thread.runs[0];
+    let id = run.id;
+    run.finish(RunStatus::Failed, Some(failure.to_string()));
+    run.provider_failure = Some(failure);
+    let (title, hint) = Locale::ZhCn.provider_failure(failure);
+    assert_eq!(title, "恢复会话时未能获取模型选项");
+    assert!(hint.contains("尚未发送"));
+    notices.observe_provider(Some(thread), None, None);
+    let toast = notices.last_toast().ok_or("missing provider error")?;
+    let toast_id = toast.id;
+    assert!(matches!(&toast.action,
+        Some((_, super::Message::Transcript(super::transcript::Message::RetryUnsent { thread_id, run_id })))
+            if thread_id == "t" && *run_id == id
+    ));
+    thread.metadata.queue_held = true;
+    notices.observe_provider(Some(thread), None, None);
+    assert!(
+        notices
+            .last_toast()
+            .is_some_and(|toast| toast.id == toast_id && toast.action.is_none())
+    );
+    notices.dismiss(toast_id);
+    thread.metadata.queue_held = false;
+    notices.observe_provider(Some(thread), None, None);
+    notices.observe_provider(None, None, None);
+    notices.observe_provider(Some(thread), None, None);
+    assert!(notices.last_toast().is_none());
+
+    thread.begin("m2".into(), "second message".into(), None)?;
+    let run = &mut thread.runs[1];
+    let failure = ProviderFailure::new(FailureCode::AuthRequired, FailureStage::Prompt);
+    run.finish(RunStatus::Failed, Some(failure.to_string()));
+    run.provider_failure = Some(failure);
+    notices.observe_provider(Some(thread), None, None);
+    assert!(
+        notices
+            .last_toast()
+            .is_some_and(|toast| toast.action.is_none())
+    );
+    assert!(
+        !Locale::ZhCn
+            .provider_failure(failure)
+            .1
+            .contains("尚未发送")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn message_appears_before_dispatch_and_survives_either_confirmation_order()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -64,6 +131,9 @@ async fn message_appears_before_dispatch_and_survives_either_confirmation_order(
         };
         if new_thread {
             let _ = wb.update_composer(sent.clone(), &state, &settings);
+            // An unrelated snapshot can arrive before the new thread is listed.
+            let _ = wb.sync(&state);
+            assert_eq!(wb.thread.as_deref(), Some(thread.as_str()));
             assert!(render(&mut ui, &wb, &state).at("Starting…").is_some());
             state.workspace.open_thread(
                 thread.clone(),

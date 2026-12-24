@@ -122,6 +122,7 @@ pub struct Observation {
     parent: Option<String>,
     side_chat: bool,
     signal: Option<Signal>,
+    active_since: Option<time::OffsetDateTime>,
     archived: bool,
     wake: bool,
     quiet_completion: bool,
@@ -149,6 +150,14 @@ fn snoozed(until: Option<&str>, completed: Option<&str>) -> bool {
     })
 }
 impl Observation {
+    pub fn nested(&self) -> bool {
+        self.parent.is_some()
+    }
+
+    pub fn active_since(&self) -> Option<time::OffsetDateTime> {
+        self.active_since
+    }
+
     /// A remote shell can report a request without exposing the thread's messages.
     pub fn pending_request<'a>(&'a self, thread: &'a str) -> Option<(&'a str, RequestKind)> {
         if self.archived {
@@ -196,6 +205,7 @@ impl Observation {
             parent,
             side_chat: t.is_side_chat(),
             signal: next,
+            active_since: None,
             archived: t.metadata.archived_at.is_some(),
             wake: false,
             quiet_completion: latest.is_some_and(|run| run.stop_requested)
@@ -244,6 +254,17 @@ impl Observation {
         Self {
             title: t["title"].as_str().unwrap_or_default().into(),
             parent,
+            active_since: t["activeRunId"].as_str().and_then(|_| {
+                ["latestRunStartedAt", "latestRunRequestedAt", "updatedAt"]
+                    .iter()
+                    .find_map(|key| {
+                        time::OffsetDateTime::parse(
+                            t[*key].as_str()?,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()
+                    })
+            }),
             side_chat: lineage["sideChat"] == true,
             signal: next,
             archived: !t["archivedAt"].is_null(),
@@ -284,8 +305,11 @@ impl Notifications {
     pub fn clear(&mut self) {
         self.active.clear();
     }
-    pub fn forget_remote(&mut self, generation: Option<u64>) {
-        let keep = |key: &Target| !matches!(key,Target::Thread(Some(g),_)|Target::Guide(Some(g),_) if Some(*g)!=generation);
+    pub fn retain_remotes(&mut self, connected: impl Fn(u64) -> bool) {
+        let keep = |key: &Target| match key {
+            Target::Thread(Some(g), _) | Target::Guide(Some(g), _) => connected(*g),
+            _ => true,
+        };
         self.previous.retain(|k, _| keep(k));
         self.active.retain(|k, _| keep(k));
         self.delayed.retain(|k, _| keep(k));

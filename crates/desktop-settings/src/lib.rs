@@ -52,6 +52,7 @@ pub struct Context<'a> {
 }
 
 pub mod appearance;
+pub mod background;
 mod cli;
 pub mod keybindings;
 
@@ -212,6 +213,7 @@ pub enum Message {
     SendShortcut(SendShortcut),
     FollowUpBehavior(FollowUpBehavior),
     ChatWidth(ChatWidth),
+    Background(background::Message),
     Theme(appearance::Message),
     UiFont(typography::TextFont),
     UiFontSize(u8),
@@ -338,6 +340,7 @@ pub struct Settings {
     languages: languages::State,
     scheduled: scheduled::State,
     theme_editor: appearance::Editor,
+    background: background::State,
     thread_scope: Option<String>,
     writing_draft: Option<text_editor::Content>,
     presence: Presence,
@@ -382,12 +385,16 @@ struct DeviceSettings {
     default_projects_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     terminal_font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_background: Option<background::Config>,
     keybindings: keybindings::Keybindings,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct SavedState {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pinned_environments: Vec<Uuid>,
     #[cfg(windows)]
     wsl: sharing::wsl::Target,
     right_panel_tabs: Vec<SavedPanel>,
@@ -623,6 +630,7 @@ impl Settings {
             cli_command: cli::State::new(userdata),
             scheduled: scheduled::State::default(),
             theme_editor: appearance::Editor::default(),
+            background: background::State::new(userdata, saved.chat_background),
             thread_scope: None,
             writing_draft: None,
             presence: Presence::closed(SpringParams::GENTLE),
@@ -713,16 +721,34 @@ impl Settings {
         Ok(())
     }
 
+    pub fn pinned_environments(&self) -> &[Uuid] {
+        &self.state.pinned_environments
+    }
+
+    pub fn toggle_environment_pin(&mut self, id: Uuid) -> io::Result<()> {
+        let mut state = self.state.clone();
+        if state.pinned_environments.contains(&id) {
+            state.pinned_environments.retain(|key| *key != id);
+        } else {
+            state.pinned_environments.insert(0, id);
+        }
+        self.save_state(state)
+    }
+
     pub fn update(&mut self, message: Message) -> Action {
         match message {
             #[cfg(windows)]
             Message::Sharing(sharing::Message::Wsl(target)) => {
+                if target == self.state.wsl {
+                    return Action::None;
+                }
                 let mut saved = self.state.clone();
                 saved.wsl = target.clone();
                 if let Err(e) = self.save_state(saved) {
                     self.set_error(e.to_string());
                     return Action::None;
                 }
+                self.detach_wsl();
                 Action::Sharing(sharing::Message::Wsl(target))
             }
             Message::Sharing(message) => Action::Sharing(message),
@@ -1042,6 +1068,7 @@ impl Settings {
             Message::ChatWidth(width) => {
                 self.change(|device| device.preferences.chat_width = width)
             }
+            Message::Background(message) => self.update_background(message),
             Message::DiffLayout(layout) => {
                 self.change(|device| device.preferences.diff_layout = layout)
             }
@@ -1081,13 +1108,17 @@ impl Settings {
                 self.change(|device| device.preferences.typography.render_math = enabled)
             }
             Message::TitleModel(model) => self.change(|device| device.title_model = model),
-            Message::RestoreDefaults => self.change(|device| {
-                device.preferences = Preferences::DEFAULTS;
-                device.title_model = None;
-                device.keybindings.0.clear();
-                device.default_projects_dir = None;
-                device.terminal_font = None;
-            }),
+            Message::RestoreDefaults => {
+                self.background.cancel_import();
+                self.change(|device| {
+                    device.preferences = Preferences::DEFAULTS;
+                    device.title_model = None;
+                    device.keybindings.0.clear();
+                    device.default_projects_dir = None;
+                    device.terminal_font = None;
+                    device.chat_background = None;
+                })
+            }
         }
     }
 
@@ -1108,6 +1139,7 @@ impl Settings {
             keybindings: self.keybindings.clone(),
             default_projects_dir: self.default_projects_dir.clone(),
             terminal_font: self.terminal_font.clone(),
+            chat_background: self.background.saved,
         };
         let (device, ()) = self.config.update_section("desktop", initial, |device| {
             device.typography_scale_version = TYPOGRAPHY_SCALE_VERSION;
@@ -1121,6 +1153,7 @@ impl Settings {
         self.keybindings = device.keybindings;
         self.default_projects_dir = device.default_projects_dir;
         self.terminal_font = device.terminal_font;
+        self.background.sync(device.chat_background);
         i18n::set_active_locale(self.locale());
         self.preferences.typography.apply_ui();
         motion::set_enabled(self.preferences.animations);
@@ -1526,7 +1559,7 @@ impl Settings {
                         content_width,
                         viewport_height,
                     ));
-                if !self.provider_editor.use_remote {
+                if !self.remote_selected() {
                     body = body.push(group(
                         pt.usage_group,
                         setting_keyed(

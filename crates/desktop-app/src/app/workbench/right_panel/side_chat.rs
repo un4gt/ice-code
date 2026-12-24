@@ -181,7 +181,11 @@ impl Panel {
             let thread_id = id.to_owned();
             tasks.push(
                 pane.transcript
-                    .sync(thread, directory, session.map(Session::attachment_storage))
+                    .sync(
+                        thread,
+                        directory,
+                        session.map(|session| session.thread_storage(thread)),
+                    )
                     .map(move |message| Message::Transcript(thread_id.clone(), message)),
             );
         }
@@ -208,7 +212,11 @@ impl Panel {
         let id_focus = thread_id.to_owned();
         Task::batch([
             pane.transcript
-                .sync(thread, directory, session.map(Session::attachment_storage))
+                .sync(
+                    thread,
+                    directory,
+                    session.map(|session| session.thread_storage(thread)),
+                )
                 .map(move |message| Message::Transcript(id_sync.clone(), message)),
             pane.transcript
                 .resume()
@@ -246,7 +254,10 @@ impl Panel {
             .sync(
                 thread,
                 directory,
-                backend.session.as_ref().map(Session::attachment_storage),
+                backend
+                    .session
+                    .as_ref()
+                    .map(|session| session.thread_storage(thread)),
             )
             .map(move |message| Message::Transcript(sync_id.clone(), message));
         let focus_id = thread_id.to_owned();
@@ -298,7 +309,9 @@ impl Panel {
                 transcript::Message::Inspect(selection) => Action::Preview(Some(id), selection),
                 transcript::Message::OpenLink(_)
                 | transcript::Message::OpenThread(_)
+                | transcript::Message::TableCopyFailed(_)
                 | transcript::Message::OpenFileInEditor(_)
+                | transcript::Message::OpenInBrowser { .. }
                 | transcript::Message::RevealFile(_)
                 | transcript::Message::Html(_)
                 | transcript::Message::OpenVisualization(_) => Action::Transcript(msg),

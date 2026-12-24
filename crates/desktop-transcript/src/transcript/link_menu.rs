@@ -16,21 +16,26 @@ use iced::{
 use shadcn_iced::icon::lucide;
 use uuid::Uuid;
 
-use super::{super::file_actions::Link, Message};
+use super::{
+    super::file_actions::{self, Link},
+    Message,
+};
 use crate::i18n;
 
 pub(super) fn wrap<'a>(
     paragraph: Element<'a, String>,
     root: Option<&'a Path>,
+    remote_thread: Option<&'a str>,
     message: Uuid,
     activate: fn(String) -> Message,
 ) -> Element<'a, Message> {
-    let Some(root) = root else {
+    if root.is_none() && remote_thread.is_none() {
         return paragraph.map(activate);
-    };
+    }
     Element::new(Links {
         paragraph,
         root,
+        remote_thread,
         message,
         activate,
         menu: None,
@@ -39,7 +44,8 @@ pub(super) fn wrap<'a>(
 
 struct Links<'a> {
     paragraph: Element<'a, String>,
-    root: &'a Path,
+    root: Option<&'a Path>,
+    remote_thread: Option<&'a str>,
     message: Uuid,
     activate: fn(String) -> Message,
     menu: Option<Element<'static, Message>>,
@@ -48,11 +54,34 @@ struct Links<'a> {
 #[derive(Default)]
 struct State {
     message: Uuid,
-    target: Option<Link>,
+    target: Option<Target>,
 }
 
-fn actions(target: &Link) -> Element<'static, Message> {
+enum Target {
+    Local(Link),
+    RemoteHtml {
+        path: std::path::PathBuf,
+        thread: String,
+    },
+}
+
+fn actions(target: &Target) -> Element<'static, Message> {
     let tt = i18n::transcript();
+    let browser = |path, remote_thread| {
+        item(tt.open_in_browser)
+            .icon(lucide::GLOBE)
+            .on_select(Message::OpenInBrowser {
+                path,
+                remote_thread,
+            })
+    };
+    let target = match target {
+        Target::RemoteHtml { path, thread } => {
+            let options = menu().item(browser(path.clone(), Some(thread.clone())));
+            return context_menu(Space::new(), options).into();
+        }
+        Target::Local(target) => target,
+    };
     let mut options = menu()
         .item(
             item(tt.open_in_editor)
@@ -64,6 +93,9 @@ fn actions(target: &Link) -> Element<'static, Message> {
                 .icon(lucide::FOLDER_TREE)
                 .on_select(Message::RevealFile(target.absolute.clone())),
         );
+    if file_actions::is_html(&target.absolute) {
+        options = options.item(browser(target.absolute.clone(), None));
+    }
     if let Some(path) = &target.relative {
         let path = path
             .to_string_lossy()
@@ -177,11 +209,29 @@ impl Widget<Message, Theme, Renderer> for Links<'_> {
                     viewport,
                 );
             }
-            let Some(target) = links
-                .first()
-                .and_then(|href| Link::resolve(href, self.root))
-            else {
+            let Some(href) = links.first() else {
                 return;
+            };
+            let target = if let Some(thread) = self.remote_thread {
+                // A POSIX file URL from WSL is not a local Windows file URL.
+                let path = href
+                    .strip_prefix("file://")
+                    .filter(|value| value.starts_with('/'))
+                    .unwrap_or(href);
+                let Some((path, _)) =
+                    file_actions::parse_link(path).filter(|(path, _)| file_actions::is_html(path))
+                else {
+                    return;
+                };
+                Target::RemoteHtml {
+                    path,
+                    thread: thread.to_owned(),
+                }
+            } else {
+                let Some(link) = self.root.and_then(|root| Link::resolve(href, root)) else {
+                    return;
+                };
+                Target::Local(link)
             };
             let menu = actions(&target);
             tree.children[1] = Tree::new(&menu);
@@ -296,6 +346,7 @@ mod tests {
                 .on_link_click(std::convert::identity)
                 .into(),
                 Some(&root),
+                None,
                 uuid::Uuid::nil(),
                 Message::OpenLink,
             )
@@ -314,6 +365,7 @@ mod tests {
         let (_, messages) = ui.prepare(view(), Some((press(right), second)));
         assert!(messages.is_empty());
         let (labels, _) = ui.prepare(view(), None);
+        assert!(labels.at(i18n::transcript().open_in_browser).is_none());
         let copy = labels.at("Copy relative path").ok_or("missing link menu")?;
         ui.prepare(view(), Some((press(left), copy)));
         let (_, messages) = ui.prepare(view(), Some((release(left), copy)));
@@ -321,6 +373,74 @@ mod tests {
             matches!(messages.as_slice(), [Message::Copy(path)] if path == "sub/second file.rs:4:2"),
             "{messages:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn right_click_html_preserves_local_and_remote_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice_ui::test_interface::Interface;
+        use iced::{
+            Point,
+            widget::{rich_text, span},
+        };
+        let root = std::env::current_dir()?;
+        for (directory, thread, href, path) in [
+            (
+                Some(root.as_path()),
+                None,
+                "sub/demo%20%E9%B8%9F.HTML#L7",
+                root.join("sub/demo 鸟.HTML"),
+            ),
+            (
+                None,
+                Some("wsl"),
+                "file:///home/me/test.htm:2",
+                std::path::PathBuf::from("/home/me/test.htm"),
+            ),
+            (
+                None,
+                Some("agent"),
+                "sandbox:/mnt/data/plot.html",
+                std::path::PathBuf::from("plot.html"),
+            ),
+        ] {
+            let view = || {
+                wrap(
+                    rich_text(vec![span("Preview").link(href.to_owned())])
+                        .size(16)
+                        .on_link_click(std::convert::identity)
+                        .into(),
+                    directory,
+                    thread,
+                    Uuid::nil(),
+                    Message::OpenLink,
+                )
+            };
+            let mut ui = Interface::new(Size::new(600.0, 320.0)).await?;
+            let link = Point::new(15.0, 9.0);
+            let press = |b| Event::Mouse(mouse::Event::ButtonPressed(b));
+            let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+            ui.prepare(view(), Some((press(mouse::Button::Left), link)));
+            let (_, messages) = ui.prepare(view(), Some((release.clone(), link)));
+            assert!(matches!(messages.as_slice(), [Message::OpenLink(url)] if url == href));
+            ui.prepare(view(), Some((press(mouse::Button::Right), link)));
+            let (labels, _) = ui.prepare(view(), None);
+            let open = labels
+                .at(i18n::transcript().open_in_browser)
+                .ok_or("missing browser action")?;
+            assert_eq!(
+                labels.at(i18n::transcript().open_in_editor).is_some(),
+                directory.is_some()
+            );
+            ui.prepare(view(), Some((press(mouse::Button::Left), open)));
+            let (_, messages) = ui.prepare(view(), Some((release.clone(), open)));
+            assert!(
+                matches!(messages.as_slice(), [Message::OpenInBrowser { path: target, remote_thread }]
+                if target == &path && remote_thread.as_deref() == thread),
+                "{messages:?}"
+            );
+        }
         Ok(())
     }
 }

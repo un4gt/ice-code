@@ -13,7 +13,7 @@ use super::{Message, media};
 mod markdown;
 #[cfg(test)]
 mod tests;
-pub(super) use markdown::{Document, Formula, lookup};
+pub(super) use markdown::{Document, Formula, lookup, parser, prompt_content, protect};
 
 const MAX_SOURCE_BYTES: usize = 8192;
 const MAX_CACHE_BYTES: usize = 12 * 1024 * 1024;

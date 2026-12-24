@@ -5,11 +5,7 @@ use std::{
 };
 
 use ice::config::ConfigFile;
-use ice::{
-    environment::EnvironmentIdentity,
-    provider::{ProviderCatalogs, ProviderDriver},
-    usage::{PriceTable, Snapshot},
-};
+use ice::usage::{PriceTable, Snapshot};
 use ice_ui::Element;
 pub use ice_ui::usage::{Metric, Period, Preferences};
 use ice_ui::{breadcrumb, menu};
@@ -25,6 +21,7 @@ use shadcn_iced::{
 };
 use time::OffsetDateTime;
 
+use ice_desktop_client::remote::usage::Summary;
 use ice_desktop_i18n as i18n;
 use ice_ui::{
     motion::{self, Presence, SpringParams},
@@ -36,13 +33,16 @@ mod controls;
 mod data;
 mod overview;
 mod prices;
+mod sources;
+
+pub use sources::{Connection, Source, Sources};
 
 #[cfg(test)]
 mod tests;
 
 use self::{
     controls::{divider, dropdown, provider_mark, segmented, text_medium},
-    data::{Environment, Environments, Model, Provider, Query, ReportCache, Reports},
+    data::{Environment, Model, Provider, Query, ReportCache, Reports},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,24 +68,40 @@ pub enum Message {
     OpenPrices(Option<String>),
     Prices(prices::Message),
     Refresh,
-    Cached(u64, Result<(Snapshot, Arc<PriceTable>), String>),
-    Refreshed(u64, Result<Snapshot, String>),
-    Rates(Environment, Result<Arc<PriceTable>, String>),
+    Cached(
+        Environment,
+        u64,
+        Result<(Snapshot, Arc<PriceTable>), String>,
+    ),
+    Refreshed(Environment, u64, Result<Snapshot, String>),
+    RemoteSummary {
+        id: Environment,
+        revision: u64,
+        cached: bool,
+        result: Result<Arc<Summary>, String>,
+    },
+    Rates(Environment, u64, Result<Arc<PriceTable>, String>),
     Calculated(u64, Result<Arc<Reports>, String>),
 }
 
 pub enum Action {
     None,
     Task(Task<Message>),
-    Load { revision: u64, cached: bool },
+    Load {
+        revision: u64,
+        cached: bool,
+        task: Task<Message>,
+    },
 }
 
 pub struct Usage {
     presence: Presence,
     preferences: Preferences,
-    available: Environments,
+    sources: Sources,
+    follow_all: bool,
     environments: BTreeSet<Environment>,
     snapshots: BTreeMap<Environment, Snapshot>,
+    summaries: BTreeMap<Environment, Arc<Summary>>,
     rate_tables: BTreeMap<Environment, Arc<PriceTable>>,
     filter: Option<Filter>,
     by_time: bool,
@@ -93,14 +109,11 @@ pub struct Usage {
     model_presence: Presence,
     prices: prices::Prices,
     now: OffsetDateTime,
-    include_other_providers: bool,
-    enabled_providers: BTreeSet<Provider>,
     source_revision: u64,
-    refreshing: bool,
     report: Arc<Reports>,
     report_cache: Arc<Mutex<ReportCache>>,
     revision: u64,
-    calculating: bool,
+    calculating: Option<u64>,
     error: Option<String>,
     price_error: Option<String>,
 }
@@ -110,9 +123,11 @@ impl Default for Usage {
         Self {
             presence: Presence::closed(SpringParams::GENTLE),
             preferences: Preferences::default(),
-            available: Environments::new(),
+            sources: Sources::new(),
+            follow_all: true,
             environments: BTreeSet::new(),
             snapshots: BTreeMap::new(),
+            summaries: BTreeMap::new(),
             rate_tables: BTreeMap::new(),
             filter: None,
             by_time: false,
@@ -120,14 +135,11 @@ impl Default for Usage {
             model_presence: Presence::closed(SpringParams::GENTLE),
             prices: prices::Prices::default(),
             now: local_now(),
-            include_other_providers: false,
-            enabled_providers: BTreeSet::new(),
             source_revision: 0,
-            refreshing: false,
             report: Arc::default(),
             report_cache: Arc::default(),
             revision: 0,
-            calculating: false,
+            calculating: None,
             error: None,
             price_error: None,
         }
@@ -170,40 +182,30 @@ impl Usage {
         self.prices.advance_motion(dt);
     }
 
+    pub fn is_mounted(&self) -> bool {
+        self.presence.is_mounted()
+    }
+
     fn clear_cached_data(&mut self) {
-        self.source_revision = self.source_revision.wrapping_add(1);
         self.revision = self.revision.wrapping_add(1);
-        self.refreshing = false;
-        self.calculating = false;
+        self.calculating = None;
+        self.sources.clear();
         self.snapshots.clear();
+        self.summaries.clear();
+        self.rate_tables.clear();
+        self.error = None;
+        self.price_error = None;
         self.report = Arc::default();
         self.report_cache = Arc::default();
     }
 
-    pub fn sync_providers(&mut self, catalogs: Option<&ProviderCatalogs>) {
-        let Some(catalogs) = catalogs else {
-            return;
-        };
-        let mut enabled = BTreeSet::new();
-        for catalog in catalogs.values() {
-            if !catalog.enabled {
-                continue;
-            }
-            let provider = match catalog.driver {
-                ProviderDriver::Codex => Provider::Codex,
-                ProviderDriver::Claude => Provider::Claude,
-                ProviderDriver::OpenCode => Provider::OpenCode,
-                ProviderDriver::Antigravity => Provider::Antigravity,
-                ProviderDriver::Pi => Provider::Pi,
-                ProviderDriver::Acp => continue,
-            };
-            enabled.insert(provider);
-        }
-        self.enabled_providers = enabled;
-    }
-
     fn selectable_providers(&self) -> Vec<Provider> {
         let mut available = BTreeSet::new();
+        // Keep the provider filter stable while narrowing the environment filter.
+        for summary in self.summaries.values() {
+            available.extend(summary.sessions.keys().copied());
+            available.extend(summary.buckets.iter().map(|bucket| bucket.provider));
+        }
         for snapshot in self.snapshots.values() {
             available.extend(snapshot.providers.iter().copied());
             for (&provider, records) in &snapshot.records {
@@ -213,7 +215,9 @@ impl Usage {
             }
         }
         if available.is_empty() {
-            available.extend(self.enabled_providers.iter().copied());
+            for source in self.sources.values() {
+                available.extend(source.providers.iter().copied());
+            }
         }
         let selected: Vec<_> = Provider::READERS
             .into_iter()
@@ -226,70 +230,17 @@ impl Usage {
         }
     }
 
-    pub fn show(&mut self, environment: Option<&EnvironmentIdentity>) -> Action {
-        if self.presence.is_open() {
-            return Action::None;
-        }
-        self.presence.show();
-        self.environments = self.available.keys().copied().collect();
-        self.by_time = false;
-        self.now = local_now();
-        self.reload_sources(environment)
-    }
-
-    pub fn sync_source_scope(
-        &mut self,
-        include_other: bool,
-        environment: Option<&EnvironmentIdentity>,
-    ) -> Action {
-        if include_other == self.include_other_providers {
-            return Action::None;
-        }
-        self.include_other_providers = include_other;
-        self.reload_sources(environment)
-    }
-
-    pub fn reload_sources(&mut self, environment: Option<&EnvironmentIdentity>) -> Action {
-        self.clear_cached_data();
-        self.model = None;
-        self.model_presence.snap(false);
-        if self.presence.is_open() {
-            self.refresh(environment)
-        } else {
-            Action::None
-        }
-    }
-
-    pub fn refresh(&mut self, environment: Option<&EnvironmentIdentity>) -> Action {
-        let Some(identity) = environment else {
-            return Action::None;
-        };
-        let id = identity.id;
-        if self.available.insert(id, identity.name.clone()).is_none() {
-            self.environments.insert(id);
-        }
-        if self.refreshing {
-            return Action::None;
-        }
-        self.refreshing = true;
-        self.error = None;
-        Action::Load {
-            revision: self.source_revision,
-            cached: !self.snapshots.contains_key(&id),
-        }
-    }
-
     fn recalculate(&mut self) -> Task<Message> {
         self.revision = self.revision.wrapping_add(1);
-        if self.calculating {
+        if self.calculating.is_some() {
             return Task::none();
         }
         self.calculate()
     }
 
     fn calculate(&mut self) -> Task<Message> {
-        self.calculating = true;
         let revision = self.revision;
+        self.calculating = Some(revision);
         let query = Query {
             period: self.preferences.period,
             now: self.now,
@@ -298,6 +249,7 @@ impl Usage {
             model: self.model.clone(),
         };
         let snapshots = self.snapshots.clone();
+        let summaries = self.summaries.clone();
         let rates = self.rate_tables.clone();
         let prices = self.prices.overrides();
         let cache = Arc::clone(&self.report_cache);
@@ -306,7 +258,9 @@ impl Usage {
                 let mut cache = cache
                     .lock()
                     .map_err(|_| io::Error::other("Usage report cache is unavailable"))?;
-                Ok(Arc::new(cache.build(&query, &snapshots, &rates, &prices)))
+                Ok(Arc::new(
+                    cache.build(&query, &snapshots, &summaries, &rates, &prices),
+                ))
             }),
             move |result| Message::Calculated(revision, result),
         )
@@ -324,14 +278,13 @@ impl Usage {
         }
     }
 
-    pub fn update(
-        &mut self,
-        message: Message,
-        environment: Option<&EnvironmentIdentity>,
-    ) -> Action {
+    pub fn update(&mut self, message: Message) -> Action {
         match message {
             Message::Close => {
                 self.presence.hide();
+                for source in self.sources.values_mut() {
+                    source.request = None;
+                }
                 self.filter = None;
                 self.model = None;
                 self.model_presence.snap(false);
@@ -347,9 +300,13 @@ impl Usage {
                 self.model_presence.snap(false);
             }
             Message::Period(period) => {
+                let changed = self.preferences.period != period;
                 self.preferences.period = period;
                 self.filter = None;
-                return Action::Task(self.recalculate());
+                if changed {
+                    self.report = Arc::default();
+                    return self.reload_summaries();
+                }
             }
             Message::TimeBreakdown(by_time) => self.by_time = by_time,
             Message::OpenFilter(filter) => {
@@ -368,9 +325,11 @@ impl Usage {
                 controls::toggle(
                     &mut self.environments,
                     environment,
-                    self.available.keys().copied(),
+                    self.sources.keys().copied(),
                 );
-                return Action::Task(self.recalculate());
+                self.follow_all = self.environments.len() == self.sources.len();
+                self.report = Arc::default();
+                return self.load_selected();
             }
             Message::Provider(provider) => {
                 let selectable = self.selectable_providers();
@@ -408,41 +367,66 @@ impl Usage {
                 self.filter = None;
                 self.model = None;
                 self.model_presence.snap(false);
-                self.prices.open(
-                    self.available.clone(),
-                    self.environments.clone(),
-                    model.as_deref(),
-                );
+                self.prices
+                    .open(self.names(), self.environments.clone(), model.as_deref());
             }
             Message::Prices(message) => {
                 let saved = matches!(message, prices::Message::Save);
                 self.prices.update(message);
                 if saved {
-                    return Action::Task(self.recalculate());
+                    return self.reload_summaries();
                 }
             }
-            Message::Refresh => return self.refresh(environment),
-            Message::Cached(revision, Ok((snapshot, prices)))
-                if revision == self.source_revision =>
+            Message::Refresh => return self.refresh(),
+            Message::RemoteSummary {
+                id,
+                revision,
+                cached,
+                result,
+            } => {
+                let Some(source) = self.source_for(id, revision).filter(|s| s.pending) else {
+                    return Action::None;
+                };
+                if !cached {
+                    source.pending = false;
+                    source.request = None;
+                }
+                match result {
+                    Ok(summary) => {
+                        self.summaries.insert(id, summary);
+                        return Action::Task(self.recalculate());
+                    }
+                    Err(error) if !cached => source.error = Some(error),
+                    Err(_) => {}
+                }
+            }
+            Message::Cached(id, revision, Ok((snapshot, prices)))
+                if self.source_for(id, revision).is_some_and(|s| s.pending)
+                    && id == snapshot.environment.id =>
             {
-                let id = snapshot.environment.id;
                 self.rate_tables.entry(id).or_insert(prices);
                 self.snapshots.insert(id, snapshot);
                 return Action::Task(self.recalculate());
             }
-            Message::Refreshed(revision, result) if revision == self.source_revision => {
-                self.now = local_now();
-                self.refreshing = false;
+            Message::Cached(..) => {}
+            Message::Refreshed(id, revision, result) => {
+                let Some(source) = self.source_for(id, revision).filter(|s| s.pending) else {
+                    return Action::None;
+                };
+                source.pending = false;
                 match result {
-                    Ok(snapshot) => {
-                        self.snapshots.insert(snapshot.environment.id, snapshot);
+                    Ok(snapshot) if id == snapshot.environment.id => {
+                        self.snapshots.insert(id, snapshot);
                         return Action::Task(self.recalculate());
                     }
-                    Err(error) => self.error = Some(i18n::current().usage_refresh_error(&error)),
+                    Ok(_) => source.error = Some(i18n::usage().failed.to_owned()),
+                    Err(error) => source.error = Some(error),
                 }
             }
-            Message::Cached(..) | Message::Refreshed(..) => {}
-            Message::Rates(id, result) => {
+            Message::Rates(id, revision, result) => {
+                if self.source_for(id, revision).is_none() {
+                    return Action::None;
+                }
                 self.price_error = result
                     .as_ref()
                     .err()
@@ -460,7 +444,10 @@ impl Usage {
                 }
             }
             Message::Calculated(revision, result) => {
-                self.calculating = false;
+                if self.calculating != Some(revision) {
+                    return Action::None;
+                }
+                self.calculating = None;
                 if !self.presence.is_open() {
                     return Action::None;
                 }
@@ -471,6 +458,7 @@ impl Usage {
                     && self.report.model.as_ref().map(|(m, _)| m) == self.model.as_ref();
                 match result {
                     Ok(report) => {
+                        self.error = None;
                         self.report = report;
                         let has_model = self.model.is_some()
                             && self.report.model.as_ref().map(|(m, _)| m) == self.model.as_ref();
@@ -485,14 +473,7 @@ impl Usage {
         Action::None
     }
 
-    pub fn overlay<'a, Parent: Clone + 'a>(
-        &'a self,
-        map: fn(Message) -> Parent,
-        base: Element<'a, Parent>,
-        viewport: Size,
-        scale_factor: f32,
-        cs: Colors,
-    ) -> Element<'a, Parent> {
+    pub fn overlay(&self, viewport: Size, scale_factor: f32, cs: Colors) -> Element<'_, Message> {
         let inset: f32 = if viewport.width >= 1024.0 { 40.0 } else { 24.0 };
         let padding = Padding {
             top: inset.max(34.0),
@@ -501,7 +482,7 @@ impl Usage {
         let progress = self.presence.progress();
         let mounted = self.presence.is_mounted();
         let open = self.presence.is_open();
-        let panel: Element<'a, Message> = if mounted {
+        let panel: Element<'_, Message> = if mounted {
             let width = (viewport.width - inset * 2.0).min(1280.0);
             let modal_cs = cs.with_alpha(motion::modal_opacity(progress, open));
             motion::modal_reveal(
@@ -514,14 +495,83 @@ impl Usage {
             Space::new().into()
         };
         let dark = cs.dark;
-        Layer::new(base, panel.map(map), mounted)
+        Layer::new(Space::new().width(Fill).height(Fill), panel, mounted)
             .animation(Animation::None)
             .padding(padding)
             .backdrop_with(move |_| {
                 Color::BLACK.scale_alpha(motion::backdrop_alpha(progress, dark))
             })
-            .on_dismiss(map(Message::Close))
+            .on_dismiss(Message::Close)
             .into()
+    }
+
+    fn environment_totals(&self, cs: Colors) -> Element<'_, Message> {
+        use data::MetricValue;
+        let metric = self.preferences.metric;
+        let mut items = row![].spacing(20);
+        for (id, source) in self.selected_sources() {
+            let label = if let Some(amount) = self.report.environments.get(id) {
+                let value = overview::format_value(amount.value(metric), metric);
+                if source.error.is_some() {
+                    format!("{value} · {}", i18n::usage().cached)
+                } else if source.pending {
+                    format!("{value} · {}", i18n::usage().scanning)
+                } else {
+                    value
+                }
+            } else if !source.offline() && source.error.is_none() {
+                i18n::usage().updating.to_owned()
+            } else {
+                source.status().unwrap_or("—").to_owned()
+            };
+            items = items.push(
+                row![
+                    text(&source.name).size(12).color(cs.muted),
+                    text_medium(label, 12),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            );
+        }
+        items.wrap().into()
+    }
+
+    fn selected_sources(&self) -> impl Iterator<Item = (&Environment, &Source)> {
+        self.sources
+            .iter()
+            .filter(|(id, _)| self.environments.contains(*id))
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let mut warnings: Vec<_> = self.error.iter().cloned().collect();
+        for (id, source) in self.selected_sources() {
+            let mut add = |warning: &str| warnings.push(format!("{} · {warning}", source.name));
+            if source.offline() {
+                if self.environments.len() == 1 {
+                    add(i18n::usage().offline);
+                }
+                continue;
+            }
+            if let Some(error) = &source.error {
+                add(&i18n::current().usage_refresh_error(error));
+            }
+            if matches!(source.connection, Connection::Local)
+                && let Some(error) = &self.price_error
+            {
+                add(error);
+            }
+            if let Some(snapshot) = self.snapshots.get(id) {
+                for warning in &snapshot.warnings {
+                    add(warning);
+                }
+            }
+            if let Some(summary) = self.summaries.get(id) {
+                for warning in &summary.warnings {
+                    add(warning);
+                }
+            }
+        }
+        warnings
     }
 
     fn view(&self, width: f32, wide: bool, scale_factor: f32, cs: Colors) -> Element<'_, Message> {
@@ -531,7 +581,7 @@ impl Usage {
         let model_cs = cs.with_alpha(motion::modal_opacity(model_progress, model_open));
         let (body, model): (Element<'_, Message>, Option<Element<'_, Message>>) =
             if self.environments.is_empty() {
-                let message = if self.available.is_empty() {
+                let message = if self.sources.is_empty() {
                     ut.waiting_environment
                 } else {
                     ut.select_environment
@@ -555,18 +605,22 @@ impl Usage {
                     ))
                 });
                 let mut content = column![].spacing(14);
-                for warning in self.error.iter().chain(&self.price_error).chain(
-                    self.environments
-                        .iter()
-                        .filter_map(|id| self.snapshots.get(id))
-                        .flat_map(|snapshot| snapshot.warnings.iter()),
-                ) {
-                    content = content.push(text(warning.clone()).size(13).color(cs.muted));
+                if self.environments.len() > 1 {
+                    content = content.push(self.environment_totals(cs));
                 }
-                if report.models.is_empty() && (self.refreshing || self.calculating) {
+                for warning in self.warnings() {
+                    content = content.push(text(warning).size(13).color(cs.muted));
+                }
+                if report.models.is_empty() && (self.refreshing() || self.calculating.is_some()) {
                     content = content.push(text(ut.loading_history).size(14).color(cs.muted));
-                } else if report.models.is_empty() {
+                } else if report.models.is_empty()
+                    && self.environments.iter().any(|id| {
+                        self.snapshots.contains_key(id) || self.summaries.contains_key(id)
+                    })
+                {
                     content = content.push(text(ut.no_usage_in_range).size(14).color(cs.muted));
+                } else if report.models.is_empty() {
+                    content = content.push(text(ut.unavailable).size(14).color(cs.muted));
                 } else {
                     content = content.push(overview::view(
                         report,
@@ -646,23 +700,20 @@ impl Usage {
         let metric = self.preferences.metric;
         let period = self.preferences.period;
         let slash = || breadcrumb::slash(14.0);
+        let names = self.names();
         let breadcrumb = row![
             text_medium(ut.title, 14),
             slash(),
             dropdown(
-                controls::environment_label(&self.environments, &self.available),
+                controls::environment_label(&self.environments, &names),
                 self.filter == Some(Filter::Environments),
                 Message::OpenFilter(Filter::Environments),
                 Message::DismissFilter(Filter::Environments),
                 menu::panel_with(
                     controls::environment_menu(
                         &self.environments,
-                        &self.available,
-                        Some(if self.refreshing {
-                            ut.scanning
-                        } else {
-                            ut.ready
-                        }),
+                        &names,
+                        |id| self.sources.get(id).and_then(Source::status),
                         Message::Environment,
                         cs,
                     )
@@ -734,7 +785,7 @@ impl Usage {
         row![
             breadcrumb,
             Space::new().width(Fill),
-            (self.refreshing || self.calculating)
+            (self.refreshing() || self.calculating.is_some())
                 .then(|| text(ut.updating).size(11).color(cs.muted)),
             periods,
             metrics,
@@ -742,7 +793,7 @@ impl Usage {
                 lucide::REFRESH_CW,
                 ut.refresh_usage,
                 ButtonStyle::Quiet,
-                (!self.refreshing && !self.available.is_empty()).then_some(Message::Refresh)
+                self.can_refresh().then_some(Message::Refresh)
             ),
             style::icon_button(
                 lucide::X,

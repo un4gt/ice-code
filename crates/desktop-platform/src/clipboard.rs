@@ -10,6 +10,32 @@ use ice::client::MAX_ATTACHMENT_BYTES;
 use image::{DynamicImage, ImageDecoder, ImageFormat, Limits, codecs::bmp::BmpDecoder};
 
 use super::DraftFile;
+pub fn write_text(text: &str, html: Option<&str>) -> io::Result<()> {
+    let _clipboard = Clipboard::new_attempts(10).map_err(io::Error::other)?;
+    raw::set_string(text).map_err(io::Error::other)?;
+    if let Some(html) = html {
+        let format = raw::register_format("HTML Format").ok_or_else(io::Error::last_os_error)?;
+        raw::set_html(format.get(), html).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+pub fn write_image(image: &image::RgbImage) -> io::Result<()> {
+    let mut png = Cursor::new(Vec::new());
+    let mut bmp = Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, ImageFormat::Png)
+        .map_err(io::Error::other)?;
+    image
+        .write_to(&mut bmp, ImageFormat::Bmp)
+        .map_err(io::Error::other)?;
+    let format = raw::register_format("PNG").ok_or_else(io::Error::last_os_error)?;
+    let _clipboard = Clipboard::new_attempts(10).map_err(io::Error::other)?;
+    raw::empty().map_err(io::Error::other)?;
+    raw::set_without_clear(format.get(), png.get_ref()).map_err(io::Error::other)?;
+    // Windows applications that cannot paste PNG expect a headerless BMP.
+    raw::set_without_clear(formats::CF_DIB, &bmp.get_ref()[14..]).map_err(io::Error::other)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Source {

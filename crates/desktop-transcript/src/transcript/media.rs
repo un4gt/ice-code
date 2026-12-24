@@ -1,5 +1,7 @@
 use ice::http::{self, Client, Options};
 use ice_code_mcp::preview;
+use ice_desktop_client::remote::Remote;
+use ice_workspace::files::{ThreadImage, image_path};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -33,12 +35,15 @@ pub struct Images {
     pub(super) formulas: super::math::Cache,
     pub(super) highlights: super::code::Highlights,
     pub(super) userdata: Option<PathBuf>,
+    image_directories: Vec<PathBuf>,
+    remote: Option<(Remote, String)>,
     entries: HashMap<String, ImageState>,
     order: VecDeque<String>,
     cached_bytes: usize,
 }
 
 pub enum ImageState {
+    Deferred,
     Loading(Uuid),
     Ready(Handle),
     Failed(String),
@@ -58,16 +63,35 @@ pub(super) fn picture(handle: &Handle, width: f32, height: f32) -> Element<'_, M
 }
 
 impl Images {
+    pub(super) fn set_remote(&mut self, remote: Option<&Remote>, thread: &str) {
+        let unchanged = match (&self.remote, remote) {
+            (Some((previous, id)), Some(next)) => id == thread && previous.same_workspace(next),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            self.remote = remote.map(|client| (client.clone(), thread.to_owned()));
+            self.entries.clear();
+            self.order.clear();
+            self.cached_bytes = 0;
+        }
+    }
+
     pub(super) fn set_directories(
         &mut self,
         directory: Option<&Path>,
         userdata: Option<&Path>,
+        image_directories: Vec<PathBuf>,
     ) -> bool {
-        if self.directory.as_deref() == directory && self.userdata.as_deref() == userdata {
+        if self.directory.as_deref() == directory
+            && self.userdata.as_deref() == userdata
+            && self.image_directories == image_directories
+        {
             return false;
         }
         self.directory = directory.map(Path::to_path_buf);
         self.userdata = userdata.map(Path::to_path_buf);
+        self.image_directories = image_directories;
         self.entries.clear();
         self.diagrams = Default::default();
         self.formulas = Default::default();
@@ -75,6 +99,10 @@ impl Images {
         self.order.clear();
         self.cached_bytes = 0;
         true
+    }
+
+    pub(super) fn remote_thread(&self) -> Option<&str> {
+        self.remote.as_ref().map(|(_, thread)| thread.as_str())
     }
 
     pub fn get(&self, source: &str) -> Option<&ImageState> {
@@ -88,19 +116,37 @@ impl Images {
                 return Task::none();
             }
             Some(ImageState::Loading(_)) => return Task::none(),
-            Some(ImageState::Failed(_)) if !retry => return Task::none(),
+            Some(ImageState::Failed(_) | ImageState::Deferred) if !retry => return Task::none(),
             _ => {}
         }
         let source = source.to_owned();
         let target = source.clone();
         let directory = self.directory.clone();
         let userdata = self.userdata.clone();
+        let image_directories = self.image_directories.clone();
+        let remote = self.remote.clone();
+        if remote.is_some() && !retry && remote_url(source.as_str()).is_some() {
+            // Do not let remote Markdown issue unsolicited HTTP requests from the desktop.
+            self.entries.insert(source.clone(), ImageState::Deferred);
+            self.touch(&source);
+            self.evict_over_budget(None);
+            return Task::none();
+        }
         let request = Uuid::new_v4();
         self.remove_entry(&source);
         self.entries
             .insert(source.clone(), ImageState::Loading(request));
         Task::perform(
-            async move { load_image(&target, directory.as_deref(), userdata.as_deref()).await },
+            async move {
+                load_image(
+                    &target,
+                    directory.as_deref(),
+                    userdata.as_deref(),
+                    &image_directories,
+                    remote,
+                )
+                .await
+            },
             move |result| Message::ImageLoaded {
                 source,
                 request,
@@ -197,29 +243,31 @@ pub fn file_link_path(link: &str) -> Option<PathBuf> {
     super::super::file_actions::parse_link(link).map(|(path, _)| path)
 }
 
-pub(super) fn image_link(source: &str) -> bool {
-    let path = remote_url(source)
-        .map(|url| PathBuf::from(url.path()))
-        .or_else(|| file_link_path(source));
-    path.as_deref().is_some_and(image_path)
+// A Windows client cannot convert a WSL file URL with Url::to_file_path.
+// Accept the Unix form for link detection and remote requests only.
+fn remote_file_path(source: &str) -> Option<PathBuf> {
+    file_link_path(source).or_else(|| {
+        let raw = source.strip_prefix("file://")?;
+        if !raw.starts_with('/') || raw.starts_with("//") {
+            return None;
+        }
+        file_link_path(raw)
+    })
 }
 
-fn image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "bmp" | "gif" | "ico" | "jpg" | "jpeg" | "png" | "svg" | "webp"
-            )
-        })
+fn image_source_path(source: &str) -> Option<PathBuf> {
+    remote_url(source)
+        .map(|url| PathBuf::from(url.path()))
+        .or_else(|| remote_file_path(source))
+}
+
+pub(super) fn image_link(source: &str) -> bool {
+    image_source_path(source).as_deref().is_some_and(image_path)
 }
 
 pub(super) fn image_name(source: &str) -> String {
-    let path = remote_url(source)
-        .map(|url| PathBuf::from(url.path()))
-        .or_else(|| file_link_path(source));
-    path.as_deref()
+    image_source_path(source)
+        .as_deref()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
@@ -236,6 +284,8 @@ async fn load_image(
     source: &str,
     directory: Option<&Path>,
     userdata: Option<&Path>,
+    image_directories: &[PathBuf],
+    remote: Option<(Remote, String)>,
 ) -> Result<Handle, String> {
     static LOADERS: Semaphore = Semaphore::const_new(4);
     let _permit = LOADERS.acquire().await.map_err(|error| error.to_string())?;
@@ -259,9 +309,20 @@ async fn load_image(
         .await
         .map_err(|e| e.to_string())?;
     }
-    let (bytes, is_svg) = match remote_url(source) {
-        Some(url) => download(url).await?,
-        None => load_file(source, directory, userdata)
+    let (bytes, is_svg) = match (remote_url(source), remote) {
+        (Some(url), _) => download(url).await?,
+        (None, Some((client, thread))) => {
+            let path = remote_file_path(source).ok_or("Invalid remote image path")?;
+            let svg = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+            let bytes = client
+                .workspace_image(&thread, &path.to_string_lossy())
+                .await
+                .map_err(|error| error.to_string())?;
+            (bytes, svg)
+        }
+        (None, None) => load_file(source, directory, userdata, image_directories)
             .await
             .map_err(|error| error.to_string())?,
     };
@@ -315,9 +376,16 @@ async fn load_file(
     source: &str,
     directory: Option<&Path>,
     userdata: Option<&Path>,
+    image_directories: &[PathBuf],
 ) -> io::Result<(Vec<u8>, bool)> {
     let path = file_link_path(source).ok_or_else(|| io::Error::other("Invalid image path"))?;
     let unavailable = || io::Error::other("The image is unavailable in this workspace");
+    if let Some(image) = ThreadImage::resolve(image_directories, &path) {
+        let file = tokio::task::spawn_blocking(move || image.open())
+            .await
+            .map_err(io::Error::other)??;
+        return read_image(tokio::fs::File::from_std(file), &path).await;
+    }
     // preview_snapshot returns an absolute path outside the checkout. Accept
     // only the exact generated file under this local session's data directory.
     let resolved = if path.is_absolute()
@@ -407,6 +475,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_image_is_available_only_until_the_conversation_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = ice::workspace::open_directory(temp.path(), temp.path(), false)?;
+        let project = root.join("project");
+        let directory = root.join("conversation");
+        std::fs::create_dir(&project)?;
+        std::fs::create_dir(&directory)?;
+        let path = directory.join("my image.png");
+        std::fs::write(&path, png()?)?;
+        let url = Url::from_file_path(path).map_err(|_| "invalid image URL")?;
+        let source = url.as_str();
+        let mut images = Images::default();
+        images.set_directories(Some(&project), None, vec![directory]);
+        let handle = load_image(
+            source,
+            Some(&project),
+            None,
+            &images.image_directories,
+            None,
+        )
+        .await?;
+        assert_eq!(rgba_bytes(&handle), 44 * 32 * 4);
+        images
+            .entries
+            .insert(source.into(), ImageState::Ready(handle));
+        images.set_directories(Some(&project), None, vec![root.join("other")]);
+        assert!(images.get(source).is_none());
+        assert!(
+            load_file(source, Some(&project), None, &images.image_directories)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unix_image_urls_are_recognized_for_remote_conversations() {
+        let url = "file:///home/user/concept%20art.png";
+        assert!(image_link(url));
+        assert_eq!(image_name(url), "concept art.png");
+        assert_eq!(
+            remote_file_path(url).as_deref(),
+            Some(Path::new("/home/user/concept art.png"))
+        );
+        #[cfg(windows)]
+        assert!(file_link_path(url).is_none());
+    }
+
+    #[tokio::test]
     async fn local_markdown_image_paints_pixels_in_the_conversation()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -419,7 +537,7 @@ mod tests {
             file_link_path(file_url.as_str()).as_deref(),
             Some(path.as_path())
         );
-        let handle = load_image(source, Some(directory.path()), None).await?;
+        let handle = load_image(source, Some(directory.path()), None, &[], None).await?;
         let document = markdown::Content::parse(&format!("![Local image]({source})"));
         assert!(document.images().contains(source));
         let mut images = Images::default();
@@ -445,6 +563,7 @@ mod tests {
                 prompt_skills: None,
                 formulas: &[],
                 streaming_source: None,
+                tables: Default::default(),
             },
         );
         let mut renderer =
@@ -520,17 +639,17 @@ mod tests {
         let source = "target/ui/preview.png";
         let url = Url::from_file_path(project.join(source)).map_err(|_| "invalid fixture URL")?;
         for href in [source, url.as_str()] {
-            let image = load_image(href, Some(&project), None).await?;
+            let image = load_image(href, Some(&project), None, &[], None).await?;
             assert_eq!(rgba_bytes(&image), 44 * 32 * 4);
         }
-        assert!(load_file(source, Some(&other), None).await.is_err());
+        assert!(load_file(source, Some(&other), None, &[]).await.is_err());
         for outside in [
             cache.join("ui/preview.png"),
             "target/nested/outside.png".into(),
             "target/ui/../ui/preview.png".into(),
         ] {
             assert!(
-                load_file(&outside.to_string_lossy(), Some(&project), None)
+                load_file(&outside.to_string_lossy(), Some(&project), None, &[])
                     .await
                     .is_err()
             );
@@ -554,9 +673,9 @@ mod tests {
         let source = document.images().iter().next().ok_or("missing image")?;
         let project = Some(workspace.path());
         let local = Some(userdata.path());
-        let handle = load_image(source, project, local).await?;
+        let handle = load_image(source, project, local, &[], None).await?;
         assert_eq!(rgba_bytes(&handle), 44 * 32 * 4);
-        assert!(load_image(source, project, None).await.is_err());
+        assert!(load_image(source, project, None, &[], None).await.is_err());
 
         for outside in [
             root.join("other.png"),
@@ -564,7 +683,7 @@ mod tests {
         ] {
             std::fs::write(&outside, &bytes)?;
             assert!(
-                load_file(&outside.to_string_lossy(), project, local)
+                load_file(&outside.to_string_lossy(), project, local, &[])
                     .await
                     .is_err()
             );
@@ -596,7 +715,14 @@ mod tests {
             socket.write_all(headers.as_bytes()).await?;
             socket.write_all(&png).await
         });
-        let result = load_image(&format!("http://{address}/photo?size=44"), None, None).await;
+        let result = load_image(
+            &format!("http://{address}/photo?size=44"),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await;
         if result.is_err() {
             server.abort();
         }

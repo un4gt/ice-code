@@ -330,31 +330,31 @@ fn events(session: Session, initial_sequence: u64) -> impl Stream<Item = Message
 pub(super) use ice_desktop_platform::blocking;
 
 impl Backend {
-    pub(super) fn usage_environment(&self) -> Option<&ice::environment::EnvironmentIdentity> {
-        self.session.as_ref().map(Session::environment)
-    }
-
     pub(super) fn usage_task(&self, action: usage::Action) -> Task<usage::Message> {
-        let (revision, load_cached) = match action {
+        let (revision, load_cached, other_tasks) = match action {
             usage::Action::None => return Task::none(),
             usage::Action::Task(task) => return task,
-            usage::Action::Load { revision, cached } => (revision, cached),
+            usage::Action::Load {
+                revision,
+                cached,
+                task,
+            } => (revision, cached, task),
         };
         let Some(session) = self.session.clone() else {
-            return Task::none();
+            return other_tasks;
         };
         let id = session.environment().id;
         let cached = session.clone();
         let scanning = session.clone();
         let scan = Task::perform(blocking(move || scanning.usage(true)), move |result| {
-            usage::Message::Refreshed(revision, result)
+            usage::Message::Refreshed(id, revision, result)
         });
         let history = if !load_cached {
             scan
         } else {
             Task::perform(
                 blocking(move || Ok((cached.usage(false)?, cached.cached_usage_prices()))),
-                move |result| usage::Message::Cached(revision, result),
+                move |result| usage::Message::Cached(id, revision, result),
             )
             .chain(scan)
         };
@@ -365,9 +365,9 @@ impl Backend {
                     .await
                     .map_err(|error| error.to_string())
             },
-            move |result| usage::Message::Rates(id, result),
+            move |result| usage::Message::Rates(id, revision, result),
         );
-        Task::batch([history, rates])
+        Task::batch([other_tasks, history, rates])
     }
 }
 
@@ -408,6 +408,7 @@ impl Backend {
                 .filter(|_| settings.showing_access())
                 .map(|service| settings::sharing::Info {
                     label: service.label(),
+                    environments: service.destinations(),
                     local_address: service.local_address(),
                     address: service.address(),
                     public_origin: service.public_origin(),
@@ -436,7 +437,12 @@ impl Backend {
                 Operation::PublicOrigin(origin) => {
                     return service.set_public_origin(origin).map(|()| None);
                 }
-                Operation::Create(label, scopes) => Some(service.create(label, scopes)?),
+                Operation::Create {
+                    label,
+                    scopes,
+                    local,
+                    environments,
+                } => Some(service.create_for(label, scopes, local, environments)?),
                 Operation::Revoke(id) => {
                     service.revoke(id)?;
                     None

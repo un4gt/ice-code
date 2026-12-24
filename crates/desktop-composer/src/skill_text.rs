@@ -20,6 +20,8 @@ use iced::{
 };
 use std::{cell::RefCell, ops::Deref};
 
+mod history;
+
 // Reserve horizontal space in the shaped editor buffer so the overlaid skill
 // pill (icon + gap + horizontal padding + full display label) never clips.
 const SKILL_PREFIX: &str = "\u{2003}\u{2005}";
@@ -29,17 +31,20 @@ const SKILL_SUFFIX: &str = "\u{2002}";
 pub(super) struct DraftText {
     content: Content,
     marks: Vec<Mark>,
+    history: history::History,
     clicked_mark: Option<Position>,
     // iced's Content hides its shaped buffer. Keep the same layout for chip hit testing.
     layout: Option<RefCell<LayoutEditor>>,
 }
 
+#[derive(Clone)]
 struct Mark {
     start: Position,
     length: usize,
     kind: MarkKind,
 }
 
+#[derive(Clone)]
 pub(super) struct SkillMention {
     name: String,
     label: String,
@@ -85,6 +90,7 @@ impl SkillMention {
     }
 }
 
+#[derive(Clone)]
 enum MarkKind {
     Skill(SkillMention),
     File(FileMention),
@@ -294,6 +300,12 @@ impl DraftText {
             Action::Select(Motion::Down) => Action::Select(Motion::End),
             _ => return self.perform_edit_or_motion(action),
         };
+        if !self.move_vertical(action) {
+            self.perform_edit_or_motion(edge);
+        }
+    }
+
+    fn move_vertical(&mut self, action: Action) -> bool {
         let before = self.cursor();
         // A paste can leave the caret attached to a nonexistent following glyph
         // at line end. iced's move_to attaches it to the preceding glyph instead.
@@ -304,12 +316,9 @@ impl DraftText {
         {
             self.move_to(before);
         }
-        // Let iced navigate soft wraps and collapse selections before applying
-        // Home/End at the outermost visual row.
+        // Let iced handle soft wraps and selections before handling the outer rows.
         self.perform_edit_or_motion(action);
-        if self.cursor() == before {
-            self.perform_edit_or_motion(edge);
-        }
+        self.cursor() != before
     }
 
     pub(super) fn prompt(&self) -> String {
@@ -325,6 +334,8 @@ impl DraftText {
         if prefix.is_empty() {
             return;
         }
+        // Older snapshots predate the restored prompt and would silently drop it.
+        self.history = history::History::default();
         let mut cursor = self.cursor();
         self.move_to(Cursor {
             position: Position { line: 0, column: 0 },
@@ -376,6 +387,7 @@ impl DraftText {
             let leading = before.chars().last().is_some_and(|c| !c.is_whitespace());
             (leading, after.starts_with(' '))
         };
+        self.checkpoint();
         // Keep both sides of the caret, even when the editor had a selection.
         self.move_to(Cursor {
             position: start,
@@ -404,6 +416,7 @@ impl DraftText {
     }
 
     pub(super) fn append_file(&mut self, path: String) {
+        self.checkpoint();
         let line = self.line_count().saturating_sub(1);
         let (column, needs_space) = self
             .line(line)
@@ -428,6 +441,7 @@ impl DraftText {
         if text.is_empty() {
             return;
         }
+        self.checkpoint();
         let line = self.line_count().saturating_sub(1);
         let (column, needs_space) = self
             .line(line)

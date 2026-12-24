@@ -108,9 +108,9 @@ impl<'a> Viewer<'a> {
         }
         let mut template = span.clone();
         template.text = "".into();
-        // A CJK paragraph can have a break opportunity after every character.
-        // Let rich text wrap long runs and inline code as a unit.
-        if value.len() > 1024 || span.highlight.is_some() {
+        // Keep a link in one rich-text span. Splitting it at hyphens would
+        // give each word a separate hover target and underline.
+        if span.link.is_some() || value.len() > 1024 || span.highlight.is_some() {
             template.text = value.to_owned().into();
             let fragment = self.fragment([template].into(), size, *continuation);
             // Iced paints highlight padding outside the glyph bounds. Reserve
@@ -143,7 +143,7 @@ impl<'a> Viewer<'a> {
         continuation: bool,
     ) -> Element<'a, Message> {
         let has_links = spans.iter().any(|span| span.link.is_some());
-        let view = rich_text(spans.clone())
+        let view = rich_text(display_spans(&spans))
             .size(size)
             .line_height(LINE_HEIGHT)
             .wrapping(Wrapping::WordOrGlyph)

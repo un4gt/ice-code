@@ -97,13 +97,7 @@ async fn thread_switch_and_checkout_edits_keep_panels_and_selected_patch_in_sync
     backend.session = Some(session.clone());
     backend.workspace = ws.clone();
     let mut panel = RightPanel::default();
-    let select = |panel: &mut RightPanel, id| {
-        panel.sync(
-            Some((&project.id, id)),
-            backend.session.as_ref(),
-            &backend.workspace,
-        )
-    };
+    let select = |panel: &mut RightPanel, id| panel.sync(Some((&project.id, id)), &backend);
     let task = select(&mut panel, "a");
     drive(&mut panel, task, &backend, &settings).await;
     let task = panel

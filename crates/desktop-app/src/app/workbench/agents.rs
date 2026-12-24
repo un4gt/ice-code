@@ -139,7 +139,7 @@ impl Agents {
                         .sync(
                             self.thread.as_deref(),
                             directory,
-                            session.map(Session::attachment_storage),
+                            session.map(|session| session.thread_storage(self.thread.as_deref())),
                         )
                         .map(Message::Transcript);
                 }

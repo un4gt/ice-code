@@ -882,6 +882,84 @@ async fn chat_settings_offer_queue_then_steer_below_composer()
     Ok(())
 }
 
+#[test]
+fn aggregate_jumps_use_environment_identity_even_for_matching_thread_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::environment::EnvironmentIdentity;
+    use ice_desktop_platform::notifications::Observation;
+    use uuid::Uuid;
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.group_threads = true;
+    let mut local = Backend::default();
+    local.remote_environment = Some(EnvironmentIdentity {
+        id: Uuid::from_u128(1),
+        name: "same-host".into(),
+    });
+    local.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Project".into(),
+        None,
+    )?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "test".into(),
+    };
+    local.workspace.open_thread(
+        "shared".into(),
+        "project".into(),
+        "Local".into(),
+        model.clone(),
+    )?;
+    let mut remote = Backend::default();
+    let peer_id = Uuid::from_u128(2);
+    remote.remote_environment = Some(EnvironmentIdentity {
+        id: peer_id,
+        name: "same-host".into(),
+    });
+    remote.workspace = local.workspace.clone();
+    remote
+        .workspace
+        .open_thread("child".into(), "project".into(), "Child".into(), model)?;
+    let mut peer = Workbench::default();
+    let nested = Observation::shell(&serde_json::json!({
+        "lineage":{"relationshipToParent":"subagent", "parentThreadId":"shared"}
+    }));
+    peer.sidebar
+        .sync_remote(&[("child".to_owned(), nested)].into());
+    let mut owner = Workbench {
+        thread: Some("shared".into()),
+        ..Default::default()
+    };
+    let aggregate = |owner: &Workbench| {
+        let mut view = owner.sidebar_view(&local, &settings);
+        view.peers
+            .push((&peer.sidebar, peer.sidebar_view(&remote, &settings)));
+        (
+            owner.sidebar.step_thread(true, &view),
+            owner.sidebar.jump(2, &view),
+            owner.sidebar.jump(0, &view),
+        )
+    };
+    let (next, third, _) = aggregate(&owner);
+    assert!(third.is_none());
+    let is_peer = |event| {
+        matches!(event,
+            Some(sidebar::Message::Navigate(sidebar::Navigation::Scoped(id, message)))
+            if id == peer_id && matches!(*message, sidebar::Message::Thread(ref thread) if thread == "shared")
+        )
+    };
+    assert!(is_peer(next));
+    owner.sidebar.search = remote
+        .environment()
+        .ok_or("missing remote")?
+        .thread_reference("shared");
+    assert!(is_peer(aggregate(&owner).2));
+    Ok(())
+}
+
 #[tokio::test]
 async fn sidebar_collapsing_sections_renumbers_only_visible_threads()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -3976,6 +4054,8 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
     let empty_branches = std::collections::BTreeMap::new();
     let empty_regen = std::collections::BTreeSet::new();
     let sidebar_view = sidebar::View {
+        environments: None,
+        peers: Vec::new(),
         pressed_thread: &Default::default(),
         updates: &settings.desktop_updates,
         window_scale_factor: settings.window_scale_factor,
@@ -3994,7 +4074,6 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
         confirm_archive: false,
         confirm_delete: false,
         environment: None,
-        is_remote: false,
         auto_settle: false,
         branches: &empty_branches,
         regenerating: &empty_regen,
@@ -5621,7 +5700,7 @@ async fn sidebar_thread_drag_inserts_one_reference_and_keeps_the_current_draft()
 }
 
 #[tokio::test]
-async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions()
+async fn sidebar_thread_card_keeps_title_above_metadata_and_reveals_actions_on_hover()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let project_root = directory.path().join("network-check");
@@ -5664,23 +5743,23 @@ async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions(
             .map(|(_, bounds)| *bounds)
     };
 
-    let project_bounds = in_row("network-check").ok_or("missing project directory on line 1")?;
+    let project_bounds = in_row("network-check").ok_or("missing project directory on line 2")?;
     let title_bounds =
-        in_row("Inspect local bandwidth usage").ok_or("missing thread title on line 2")?;
-    let host_bounds = in_row(&expected_host).ok_or("missing environment hostname on line 3")?;
+        in_row("Inspect local bandwidth usage").ok_or("missing thread title on line 1")?;
     let badge_bounds = in_row("NC").ok_or("missing project initials badge")?;
-
     assert!(
-        project_bounds.y < title_bounds.y && title_bounds.y < host_bounds.y,
-        "thread card must stack project ({project_bounds:?}) -> title ({title_bounds:?}) -> host ({host_bounds:?})"
+        in_row(&expected_host).is_none(),
+        "a single source needs no hostname"
     );
+    assert!(title_bounds.y + title_bounds.height <= project_bounds.y);
+    assert!((project_bounds.center_y() - badge_bounds.center_y()).abs() < 1.0);
     assert!(
         (title_bounds.x - badge_bounds.x).abs() < 8.0,
         "thread title ({title_bounds:?}) must align with card left edge ({badge_bounds:?}) without badge indent"
     );
     assert!(
-        row_bounds.height <= 68.0,
-        "thread card height ({}) must stay aligned with T3 Code's 4.875rem (~62.4px logical) budget",
+        row_bounds.height <= 54.0,
+        "two-line thread card grew to {} logical pixels",
         row_bounds.height
     );
     assert!(
@@ -5689,8 +5768,26 @@ async fn sidebar_thread_card_shows_three_lines_and_inline_settle_snooze_actions(
         title_bounds.height
     );
 
-    // Selected idle thread pins inline Settle quick action on Line 1 without triggering thread switch.
-    let settle_point = labels.at("Settle").ok_or("missing inline Settle action")?;
+    let settle_id = Id::from("thread-settle/thread-1");
+    assert!(!labels.containers.contains_key(&settle_id));
+    let position = title_bounds.center();
+    ui.prepare(
+        wb.view(&state, &settings, ui.viewport, false),
+        Some((
+            Event::Mouse(mouse::Event::CursorMoved { position }),
+            position,
+        )),
+    );
+    let (hovered, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let settle_point = hovered
+        .containers
+        .get(&settle_id)
+        .ok_or("missing inline Settle button after hover")?
+        .center();
+    assert!((settle_point.y - project_bounds.center_y()).abs() < 1.0);
+    assert!(hovered.text.iter().any(|(text, bounds)| {
+        text == "Inspect local bandwidth usage" && *bounds == title_bounds
+    }));
     let mut emitted = Vec::new();
     for event in [
         mouse::Event::CursorMoved {

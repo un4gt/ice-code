@@ -120,6 +120,8 @@ impl Gallery {
                 .content_fit(ContentFit::ScaleDown)
                 .border_radius(8)
                 .into()
+        } else if matches!(markdown, Some(ImageState::Deferred)) {
+            control(text(i18n::transcript().load_external_image), Event::Retry).into()
         } else if let Some(ImageState::Failed(error)) = markdown {
             column![
                 text(error).color(Color::WHITE),

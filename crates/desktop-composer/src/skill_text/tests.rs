@@ -110,6 +110,204 @@ fn pasted_mentions_remain_atomic_through_selection_deletion_and_multiline_edits(
     Ok(())
 }
 
+#[test]
+fn undo_restores_selection_references_and_trailing_newlines()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut draft = DraftText::default();
+    for c in "abc".chars() {
+        draft.edit(Action::Edit(Edit::Insert(c)));
+    }
+    assert!(draft.restore_edit(false));
+    assert_eq!(draft.prompt(), "");
+    assert!(draft.restore_edit(true));
+    assert_eq!(draft.prompt(), "abc");
+    draft.append_file("src/main.rs".into());
+    draft.edit(Action::Edit(Edit::Paste("$git-commit".to_owned().into())));
+    draft.resolve(&[skill()?]);
+    draft.edit(Action::Edit(Edit::Enter));
+    let original = draft.prompt();
+    assert_eq!(original, "abc [main.rs](src/main.rs) $git-commit\n");
+    draft.edit(Action::SelectAll);
+    let cursor = draft.cursor();
+    draft.edit(Action::Edit(Edit::Paste("替换".to_owned().into())));
+    assert!(draft.restore_edit(false));
+    assert_eq!(draft.prompt(), original);
+    assert_eq!(draft.cursor(), cursor);
+    assert_eq!(draft.selected_source(), Some(original.clone()));
+    assert!(draft.restore_edit(true));
+    assert_eq!(draft.prompt(), "替换");
+    assert!(draft.restore_edit(false));
+    draft.edit(Action::Edit(Edit::Insert('新')));
+    assert!(!draft.restore_edit(true));
+    assert_eq!(draft.prompt(), "新");
+    Ok(())
+}
+
+#[tokio::test]
+async fn focused_editor_browses_only_its_thread_and_keeps_edited_drafts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{Composer, Context, Defaults, FollowUpBehavior, Service, ViewSettings};
+    use ice::{
+        config::ConfigFile,
+        orchestration::{ModelSelection, Run, RunStatus, SteeredMessage, Workspace},
+    };
+    use ice_code_server::local::Session;
+    use ice_ui::{style::Appearance, test_interface::Interface};
+    use iced::{
+        Event,
+        keyboard::{self, Key, Modifiers, key::Named},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let session =
+        Session::open_with_config(dir.path(), ConfigFile::new(dir.path().join("config.toml")))?;
+    let mut workspace = Workspace::default();
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "m".into(),
+    };
+    workspace.add_project("p".into(), dir.path().into(), "project".into(), None)?;
+    workspace.open_thread("t".into(), "p".into(), "thread".into(), model.clone())?;
+    let thread = workspace.thread_mut("t")?;
+    let mut run = Run::new(
+        model.clone(),
+        Default::default(),
+        "first".into(),
+        "早先".into(),
+        vec![],
+    );
+    run.finish(RunStatus::Completed, None);
+    run.steering.push(SteeredMessage {
+        id: "steer".into(),
+        text: "后来\n补充".into(),
+        attachments: vec![],
+        created_at: String::new(),
+    });
+    thread.runs.push(run);
+    for (id, prompt) in [
+        ("duplicate", "后来\n补充"),
+        ("empty", ""),
+        ("auto", "自动任务"),
+    ] {
+        let mut run = Run::new(
+            model.clone(),
+            Default::default(),
+            id.into(),
+            prompt.into(),
+            vec![],
+        );
+        if id == "auto" {
+            run.scheduled_task = Some(uuid::Uuid::nil());
+        }
+        run.finish(RunStatus::Completed, None);
+        thread.runs.push(run);
+    }
+    let thread = &workspace.threads["t"];
+    let mut composer = Composer::default();
+    composer.select(Some("p"), Some("t"));
+    let bindings = ice_desktop_client::keybindings::Keybindings::default();
+    let settings = ViewSettings {
+        preferences: Default::default(),
+        favorite_models: &[],
+        keybindings: &bindings,
+    };
+    let size = Size::new(600., 320.);
+    let mut ui = Interface::new(size).await?;
+    let mut frame = |composer: &Composer, event| {
+        let view = composer.view(
+            None,
+            Some(thread),
+            settings,
+            Defaults::new(&workspace, Some("p")),
+            size,
+            Appearance::Light.colors(),
+        );
+        ui.prepare(view, event)
+    };
+    let point = frame(&composer, None)
+        .0
+        .composer_editor
+        .ok_or("editor")?
+        .center();
+    let mut dispatch = |composer: &mut Composer, event| {
+        let (_, messages) = frame(composer, Some((event, point)));
+        for message in messages {
+            let _ = composer.update(
+                message,
+                Some(Context {
+                    service: Service::Local(&session),
+                    catalog: None,
+                    thread: Some(thread),
+                    favorites: &[],
+                    side_chat: false,
+                    follow_up_behavior: FollowUpBehavior::Steer,
+                    slash_skills: false,
+                    title_model: None,
+                    directory: Some(dir.path()),
+                    defaults: Defaults::new(&workspace, Some("p")),
+                }),
+            );
+        }
+    };
+    for event in [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        dispatch(&mut composer, Event::Mouse(event));
+    }
+    let press = |key: Key, modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            modifiers,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            text: None,
+            repeat: false,
+        })
+    };
+    let up = || press(Key::Named(Named::ArrowUp), Modifiers::empty());
+    let down = || press(Key::Named(Named::ArrowDown), Modifiers::empty());
+    dispatch(&mut composer, up());
+    assert_eq!(composer.text(), "后来\n补充");
+    dispatch(&mut composer, up());
+    assert_eq!(composer.current().text.cursor().position.line, 0);
+    assert_eq!(composer.text(), "后来\n补充");
+    dispatch(&mut composer, up());
+    assert_eq!(composer.text(), "早先");
+    dispatch(&mut composer, down());
+    assert_eq!(composer.text(), "后来\n补充");
+    dispatch(&mut composer, down());
+    assert_eq!(composer.text(), "");
+    dispatch(&mut composer, up());
+    dispatch(
+        &mut composer,
+        Event::InputMethod(iced::advanced::input_method::Event::Commit("修改".into())),
+    );
+    dispatch(&mut composer, up());
+    dispatch(&mut composer, up());
+    assert_eq!(composer.text(), "后来\n补充修改");
+    dispatch(
+        &mut composer,
+        press(Key::Character("z".into()), Modifiers::COMMAND),
+    );
+    assert_eq!(composer.text(), "后来\n补充");
+    dispatch(
+        &mut composer,
+        press(Key::Character("y".into()), Modifiers::COMMAND),
+    );
+    assert_eq!(composer.text(), "后来\n补充修改");
+
+    composer.select(Some("p"), Some("other"));
+    let _ = composer.update(Message::Undo, None);
+    assert_eq!(composer.text(), "");
+    composer.select(Some("p"), Some("t"));
+    assert_eq!(composer.text(), "后来\n补充修改");
+    Ok(())
+}
+
 #[tokio::test]
 async fn vertical_arrows_reach_the_edges_only_after_the_last_visual_step()
 -> Result<(), Box<dyn std::error::Error>> {

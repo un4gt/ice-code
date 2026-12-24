@@ -15,7 +15,7 @@ use ice::{
 };
 use ice_ui::Element;
 use ice_workspace::{
-    attachments::Storage,
+    attachments::{Storage, ThreadStorage},
     diff::{self, PatchKind},
 };
 use iced::{
@@ -47,6 +47,7 @@ mod mermaid;
 pub mod navigation;
 mod prose;
 mod selection;
+mod table;
 mod visualization;
 
 pub const RAIL_WIDTH: f32 = navigation::WIDTH;
@@ -76,6 +77,8 @@ impl MessageColumn {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Disclosure {
+    Prompt(String),
+    ProviderFailure(Uuid),
     TurnWork(Uuid),
     Work(Uuid, usize),
     Activity(Uuid, String),
@@ -104,7 +107,15 @@ pub enum Message {
     },
     Latest,
     Copy(String),
+    CopyTable(table::Key, table::Format, String),
+    TableCopied(table::Key),
+    ClearTableCopy(table::Key, Uuid),
+    TableCopyFailed(String),
     CopyTurn(Uuid),
+    RetryUnsent {
+        thread_id: String,
+        run_id: Uuid,
+    },
     Fork {
         thread_id: String,
         run_id: Uuid,
@@ -112,6 +123,10 @@ pub enum Message {
     OpenLink(String),
     OpenThread(String),
     OpenFileInEditor(super::file_actions::Link),
+    OpenInBrowser {
+        path: PathBuf,
+        remote_thread: Option<String>,
+    },
     RevealFile(std::path::PathBuf),
     Toggle(Disclosure),
     WrapCode(prose::CodeKey),
@@ -334,6 +349,7 @@ pub struct Transcript {
     disclosure_springs: motion::SpringMap<Disclosure>,
     jump_latest: motion::Presence,
     wrap_overrides: HashSet<prose::CodeKey>,
+    copied_table: Option<(table::Key, Uuid)>,
     preview: Option<Preview>,
     closing_preview: Option<Preview>,
     preview_presence: motion::Presence,
@@ -359,6 +375,7 @@ impl Default for Transcript {
             disclosure_springs: motion::SpringMap::new(motion::SpringParams::SNAPPY),
             jump_latest: motion::Presence::closed(motion::SpringParams::MICRO),
             wrap_overrides: HashSet::new(),
+            copied_table: None,
             preview: None,
             closing_preview: None,
             preview_presence: motion::Presence::closed(motion::SpringParams::SNAPPY),
@@ -409,7 +426,7 @@ impl Transcript {
         &mut self,
         thread: Option<&Thread>,
         directory: Option<&Path>,
-        session: Option<Storage<'_>>,
+        session: Option<ThreadStorage<'_>>,
     ) -> Task<Message> {
         self.sync_conversation(thread, directory, session, None)
     }
@@ -426,7 +443,7 @@ impl Transcript {
         &mut self,
         thread: Option<&Thread>,
         directory: Option<&Path>,
-        session: Option<Storage<'_>>,
+        session: Option<ThreadStorage<'_>>,
         remote: Option<&ice_desktop_client::remote::Remote>,
     ) -> Task<Message> {
         if self.thread.as_deref() != thread.map(|thread| thread.id.as_str()) {
@@ -436,11 +453,18 @@ impl Transcript {
         let Some(thread) = thread else {
             return Task::none();
         };
+        let (session, image_directories) = match session {
+            Some(storage) => (Some(storage.attachments), storage.image_directories),
+            None => (None, Vec::new()),
+        };
         let userdata = session.map(|storage| storage.userdata);
-        if self.images.set_directories(directory, userdata) {
+        if self
+            .images
+            .set_directories(directory, userdata, image_directories)
+        {
             self.charts = Default::default();
         }
-        let load_images = remote.is_none();
+        self.images.set_remote(remote, &thread.id);
         let mut attachment_loads = Vec::new();
         for run in &thread.runs {
             if run.chat_message_id().is_none() {
@@ -449,9 +473,9 @@ impl Transcript {
             if !run.is_system_delivery() {
                 self.prompts
                     .entry(run.message_id.clone())
-                    .or_insert_with(|| (run.id, math::Document::parse(&run.prompt)));
+                    .or_insert_with(|| (run.id, math::Document::prompt(&run.prompt)));
             }
-            if load_images && let Some(session) = session {
+            if let Some(session) = session {
                 for attachment in &run.attachments {
                     attachment_loads.push(self.attachments.load(attachment, session));
                 }
@@ -459,7 +483,7 @@ impl Transcript {
             for steer in &run.steering {
                 self.prompts
                     .entry(steer.id.clone())
-                    .or_insert_with(|| (Uuid::new_v4(), math::Document::parse(&steer.text)));
+                    .or_insert_with(|| (Uuid::new_v4(), math::Document::prompt(&steer.text)));
             }
             // Providers can replace the patch several times before the turn settles.
             if let Some(source) = run.diff.as_ref().filter(|_| !run.status.is_active()) {
@@ -502,7 +526,6 @@ impl Transcript {
             .chain(self.replies.values().flat_map(|reply| reply.documents()));
         let images = Task::batch(
             sources
-                .filter(|_| load_images)
                 .flat_map(|document| document.images())
                 .map(|source| self.images.load(source, false)),
         );
@@ -635,6 +658,9 @@ impl Transcript {
                     {
                         self.expanded.insert(Disclosure::TurnWork(run.id));
                     }
+                    if self.prompts.contains_key(&message) {
+                        self.expanded.insert(Disclosure::Prompt(message.clone()));
+                    }
                     let task = navigation::jump(thread_id, &message);
                     self.set_follow(false);
                     self.pending_jump = Some(message);
@@ -664,6 +690,21 @@ impl Transcript {
                 }
             }
             Message::Copy(text) => return clipboard::write(text),
+            Message::CopyTable(key, format, source) => return table::copy(key, format, source),
+            Message::TableCopied(key) => {
+                let request = Uuid::new_v4();
+                self.copied_table = Some((key, request));
+                return Task::perform(
+                    async { tokio::time::sleep(std::time::Duration::from_millis(1200)).await },
+                    move |()| Message::ClearTableCopy(key, request),
+                );
+            }
+            Message::ClearTableCopy(key, request) => {
+                if self.copied_table == Some((key, request)) {
+                    self.copied_table = None;
+                }
+            }
+            Message::TableCopyFailed(_) => {}
             Message::CopyTurn(id) => {
                 if let Some(run) = thread.and_then(|thread| {
                     thread
@@ -684,11 +725,18 @@ impl Transcript {
                 }
             }
             Message::OpenFileInEditor(_)
+            | Message::OpenInBrowser { .. }
             | Message::OpenVisualization(_)
             | Message::RevealFile(_)
             | Message::OpenLink(_)
             | Message::OpenThread(_)
+            | Message::RetryUnsent { .. }
             | Message::Fork { .. } => {}
+            Message::Toggle(key @ Disclosure::Prompt(_)) => {
+                if !self.expanded.remove(&key) {
+                    self.expanded.insert(key);
+                }
+            }
             Message::Toggle(key) => {
                 if self.expanded.remove(&key) {
                     self.disclosure_springs.animate_to(key, 1.0, 0.0);
@@ -915,6 +963,7 @@ impl Transcript {
         let selection = selection::Document::default();
         let cards = cards::Cards {
             selection: &selection,
+            expanded: &self.expanded,
             disclosures: &self.disclosure_springs,
             attachments: &self.attachments.entries,
             preferences,
@@ -928,7 +977,8 @@ impl Transcript {
             &cached_skills,
             preferred_instance,
         ));
-        let formatted = |id: &str| {
+        let copied = self.copied_table.map(|(key, _)| key);
+        let formatted = |id: &str, source: &'a str| {
             let (key, document) = self.prompts.get(id)?;
             let items = document.content.items();
             (!items.is_empty()).then(|| {
@@ -946,6 +996,7 @@ impl Transcript {
                         prompt_skills: Some(prompt_skills.clone()),
                         formulas: &document.formulas,
                         streaming_source: None,
+                        tables: table::Controls::new(source, copied),
                     },
                 )
             })
@@ -973,7 +1024,7 @@ impl Transcript {
                         attachments: &run.attachments,
                         show_steer_marker: false,
                     },
-                    formatted(&run.message_id),
+                    formatted(&run.message_id, &run.prompt),
                     session,
                 ));
             }
@@ -1034,7 +1085,7 @@ impl Transcript {
                             attachments: &message.attachments,
                             show_steer_marker,
                         },
-                        formatted(&message.id),
+                        formatted(&message.id, &message.text),
                         session,
                     ),
                     RunItemView::ActivityGroup(actions) => {
@@ -1192,14 +1243,54 @@ impl Transcript {
                 assistant_has_items = true;
             }
             if let Some(error) = &run.error {
+                let body = if let Some(failure) = run.provider_failure {
+                    let (title, hint) = i18n::current().provider_failure(failure);
+                    let key = Disclosure::ProviderFailure(run.id);
+                    let details = style::control(tt.details, ButtonStyle::Quiet)
+                        .text_size(12.0)
+                        .on_press(Message::Toggle(key.clone()));
+                    let mut actions = row![details].spacing(6);
+                    if !side_chat_embedded
+                        && thread.is_some_and(|t| {
+                            !t.is_subagent()
+                                && t.retryable_unsent().is_some_and(|last| last.id == run.id)
+                        })
+                    {
+                        actions = actions.push(
+                            style::control(i18n::common().retry, ButtonStyle::Quiet)
+                                .text_size(12.0)
+                                .on_press(Message::RetryUnsent {
+                                    thread_id: thread_id.to_owned(),
+                                    run_id: run.id,
+                                }),
+                        );
+                    }
+                    let mut body = column![
+                        selection.plain(&title, 13.0, style::ui_font_semibold(), Some(cs.danger)),
+                        selection.plain(&hint, 13.0, iced::Font::DEFAULT, Some(cs.text)),
+                        actions,
+                    ]
+                    .spacing(4);
+                    if self.expanded.contains(&key) {
+                        let diagnostic = format!(
+                            "{error}\n{} · {}\nrun_id={}",
+                            run.model.instance_id, run.model.model, run.id
+                        );
+                        body = body.push(selection.plain(
+                            &diagnostic,
+                            12.0,
+                            iced::Font::DEFAULT,
+                            Some(cs.muted),
+                        ));
+                    }
+                    body.into()
+                } else {
+                    selection.plain(error, 13.0, iced::Font::DEFAULT, Some(cs.danger))
+                };
                 assistant = assistant.push(
-                    style::surface(
-                        selection.plain(error, 13.0, iced::Font::DEFAULT, Some(cs.danger)),
-                        cs.danger.scale_alpha(0.10),
-                        8.0,
-                    )
-                    .padding([8, 11])
-                    .width(Fill),
+                    style::surface(body, cs.danger.scale_alpha(0.10), 8.0)
+                        .padding([8, 11])
+                        .width(Fill),
                 );
                 assistant_has_items = true;
             }
@@ -1223,13 +1314,15 @@ impl Transcript {
             turns = turns.push(content);
         }
         if let Some(pending) = pending {
-            let items = pending.document.items();
-            let pending_formatted = (!items.is_empty()
-                && (pending.prompt.contains("](ice-thread://")
-                    || pending.prompt.contains("](t3-thread://")
-                    || (!prompt_skills.is_empty()
-                        && prose::has_skill_mention(&pending.prompt, &prompt_skills))))
-            .then(|| {
+            let needs_chips = pending.prompt.contains("](ice-thread://")
+                || pending.prompt.contains("](t3-thread://")
+                || (!prompt_skills.is_empty()
+                    && prose::has_skill_mention(&pending.prompt, &prompt_skills));
+            let pending_formatted = needs_chips.then(|| {
+                let items = pending
+                    .document
+                    .get_or_init(|| math::prompt_content(&pending.prompt))
+                    .items();
                 prose::view(
                     items,
                     pending.key,
@@ -1244,6 +1337,7 @@ impl Transcript {
                         prompt_skills: Some(prompt_skills.clone()),
                         formulas: &[],
                         streaming_source: None,
+                        tables: table::Controls::new(&pending.prompt, copied),
                     },
                 )
             });
@@ -1328,6 +1422,7 @@ impl Transcript {
         workspace: &'a Workspace,
         environment_id: Option<Uuid>,
     ) -> Element<'a, Message> {
+        let tables = table::Controls::new(&reply.text, self.copied_table.map(|(key, _)| key));
         let body = match self.replies.get(&reply.id) {
             Some(cached) if !cached.blocks.is_empty() => column(
                 cached
@@ -1349,6 +1444,7 @@ impl Transcript {
                                 prompt_skills: None,
                                 formulas: &document.formulas,
                                 streaming_source: cached.streaming_source.as_deref(),
+                                tables: tables.clone(),
                             },
                         ),
                         Block::Chart {

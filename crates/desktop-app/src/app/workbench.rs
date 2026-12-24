@@ -28,7 +28,6 @@ use super::{
     settings::{self, Settings},
     style::{self, Appearance, ButtonStyle, Colors},
     titlebar,
-    usage::{self, Usage},
     windows::Shortcut,
 };
 
@@ -235,7 +234,6 @@ pub(super) enum Message {
     Terminal(terminal::Message),
     ThreadActions(thread_actions::Message),
     Titlebar(titlebar::Message),
-    Usage(usage::Message),
     Settings(settings::Message),
     ProjectOpened {
         path: PathBuf,
@@ -244,12 +242,15 @@ pub(super) enum Message {
     FileOpened(Result<(), String>),
     OpenSideChatInPanel(String),
     DismissNotification(u64),
+    RetryFinished(String, Result<(), String>),
     Dismiss,
     Retry,
 }
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Action {
+    OpenUsage,
+    Navigate(sidebar::Navigation),
     Task(Task<Message>),
     Settings(settings::Action),
     Titlebar(titlebar::Message),
@@ -260,7 +261,7 @@ pub(super) enum Action {
 #[derive(Default)]
 pub(super) struct Workbench {
     pressed_thread: std::cell::Cell<Option<String>>,
-    sidebar: sidebar::Sidebar,
+    pub(super) sidebar: sidebar::Sidebar,
     search: search::Search,
     picker: Option<picker::Picker>,
     composer: composer::Composer,
@@ -274,11 +275,12 @@ pub(super) struct Workbench {
     history: navigation::History,
     thread_actions: thread_actions::ThreadActions,
     notifications: notifications::Notifications,
-    usage: Usage,
     requested: Option<PathBuf>,
     requested_create: bool,
     project: Option<Project>,
     thread: Option<String>,
+    // A new thread or fork may be selected before its first workspace snapshot.
+    selection_confirmed: bool,
     error: Option<String>,
     draft_dock: DraftDock,
 }
@@ -294,8 +296,6 @@ impl Workbench {
     pub(super) fn restore(&mut self, settings: &Settings) {
         self.right_panel.restore(settings.right_panel_tabs());
         self.details.restore(settings.preferences.show_details);
-        self.usage.restore(settings.usage_preferences().clone());
-        self.usage.restore_prices(settings.usage_config());
     }
 
     pub(super) fn saved_right_panel(&self, workspace: &Workspace) -> Vec<SavedPanel> {
@@ -310,7 +310,6 @@ impl Workbench {
             || self.details.is_animating()
             || self.right_panel.is_animating()
             || self.terminal.is_animating()
-            || self.usage.is_animating()
             || self.draft_dock.is_animating()
     }
 
@@ -330,7 +329,6 @@ impl Workbench {
         self.details.advance_motion(dt);
         self.right_panel.advance_motion(dt);
         self.terminal.advance_motion(dt);
-        self.usage.advance_motion(dt);
         let had_exiting_thread = self.draft_dock.exiting_thread.is_some();
         self.draft_dock.advance_motion(dt);
         if had_exiting_thread && self.draft_dock.exiting_thread.is_none() && self.thread.is_none() {
@@ -457,46 +455,100 @@ impl Workbench {
                 )
                 .map(Message::Terminal),
             self.right_panel
-                .sync(None, backend.session.as_ref(), &backend.workspace)
+                .sync(None, backend)
                 .map(Message::RightPanel),
             self.connect(backend),
         ])
     }
 
     pub(super) fn connect(&self, state: &Backend) -> Task<Message> {
-        let usage = if self.usage.is_open() && state.session.is_some() {
-            Task::done(Message::Usage(usage::Message::Refresh))
-        } else {
-            Task::none()
-        };
         let (Some(path), Some(session)) = (self.requested.clone(), state.session.clone()) else {
-            return usage;
+            return Task::none();
         };
         let cwd = std::env::current_dir().unwrap_or_default();
         let lookup = path.clone();
         let create = self.requested_create;
-        Task::batch([
-            usage,
-            Task::perform(
-                backend::blocking(move || {
-                    session
-                        .open_or_create_project(&lookup, &cwd, create)
-                        .map(Box::new)
-                }),
-                move |result| Message::ProjectOpened { path, result },
-            ),
-        ])
+        Task::perform(
+            backend::blocking(move || {
+                session
+                    .open_or_create_project(&lookup, &cwd, create)
+                    .map(Box::new)
+            }),
+            move |result| Message::ProjectOpened { path, result },
+        )
     }
 
     pub(super) fn sync(&mut self, state: &Backend) -> Task<Message> {
+        self.sync_workspace(
+            state,
+            ice_desktop_client::preferences::Preferences::default().auto_settle_threads,
+        )
+    }
+
+    pub(super) fn sync_workspace(&mut self, state: &Backend, auto_settle: bool) -> Task<Message> {
         if state.remote.is_none() {
             self.sidebar.sync_local_requests(&state.workspace);
         }
         let previous_project = self.project.clone();
         let previous_thread = self.thread.clone();
+        let workspace = &state.workspace;
+        if self.selection_confirmed
+            && let Some(project) = &previous_project
+        {
+            let project_removed = !workspace.projects.contains_key(&project.id);
+            let removed = previous_thread
+                .as_deref()
+                .filter(|id| !workspace.threads.contains_key(*id));
+            if project_removed || removed.is_some() {
+                // Reconcile in place. A background environment must not grab focus
+                // or mark another conversation as read when a web client deletes one.
+                self.agents.reset();
+                self.gallery = None;
+                self.html_dialog = None;
+                self.search = search::Search::Closed;
+                self.transcript.reset();
+                if project_removed {
+                    self.project = None;
+                    self.thread = None;
+                } else if let Some(id) = removed {
+                    let (project, next) = Self::after_leaving(project, id, workspace, auto_settle);
+                    self.project = Some(project);
+                    self.thread = next;
+                    self.record_location();
+                }
+            }
+        }
         let task = self.sync_inner(state, false);
         self.sync_draft_dock(previous_project.as_ref(), previous_thread.as_deref(), None);
         task
+    }
+
+    fn after_leaving(
+        project: &Project,
+        leaving: &str,
+        workspace: &Workspace,
+        auto_settle: bool,
+    ) -> (Project, Option<String>) {
+        let now = OffsetDateTime::now_utc();
+        let next = workspace
+            .threads
+            .values()
+            .filter(|thread| {
+                !thread.is_side_chat()
+                    && !thread.is_subagent()
+                    && thread.project_id == project.id
+                    && thread.id != leaving
+                    && matches!(
+                        thread.section(now, auto_settle),
+                        ThreadSection::Pinned | ThreadSection::Active
+                    )
+            })
+            .max_by_key(|thread| thread.activity_at(now));
+        if let Some(thread) = next {
+            return (project.clone(), Some(thread.id.clone()));
+        }
+        let recent = sidebar::recent_project(workspace, now, Some(leaving)).unwrap_or(project);
+        (recent.clone(), None)
     }
 
     fn sync_inner(&mut self, state: &Backend, keep_exiting_transcript: bool) -> Task<Message> {
@@ -513,8 +565,7 @@ impl Workbench {
                 .values()
                 .filter(|thread| {
                     state.workspace.projects.contains_key(&thread.project_id)
-                        && !thread.is_side_chat()
-                        && !thread.is_subagent()
+                        && !self.sidebar.is_nested(thread)
                         && !matches!(
                             thread.section(now, false),
                             ThreadSection::Archived | ThreadSection::Snoozed
@@ -533,21 +584,42 @@ impl Workbench {
             .as_ref()
             .and_then(|id| state.workspace.threads.get(id))
             .map(std::sync::Arc::as_ref);
+        self.selection_confirmed = self.project.as_ref().is_some_and(|project| {
+            state.workspace.projects.contains_key(&project.id)
+                && (self.thread.is_none() || thread.is_some())
+        });
         self.composer.select(
             self.project.as_ref().map(|project| project.id.as_str()),
             self.thread.as_deref(),
         );
+        self.notifications.observe_provider(
+            thread.filter(|t| {
+                !self.agents.active() && (state.remote.is_none() || !t.runs.is_empty())
+            }),
+            state.providers.as_ref(),
+            self.composer.pending().map(|p| p.id.as_str()),
+        );
         self.composer.sync(thread, &state.workspace);
         let preserve_transcript = keep_exiting_transcript
             || (thread.is_none() && self.draft_dock.exiting_thread.is_some());
+        let surface_target = self
+            .project
+            .as_ref()
+            .zip(self.composer.thread_id())
+            .map(|(project, thread)| (project.id.as_str(), thread));
+        let right_panel = self
+            .right_panel
+            .sync(surface_target, state)
+            .map(Message::RightPanel);
         if state.remote.is_some() {
-            return if preserve_transcript {
+            let transcript = if preserve_transcript {
                 Task::none()
             } else {
                 self.transcript
                     .sync_remote(thread, state.remote.as_ref())
                     .map(Message::Transcript)
             };
+            return Task::batch([transcript, right_panel]);
         }
         let terminal_target =
             self.project
@@ -559,23 +631,6 @@ impl Workbench {
                         .unwrap_or(&project.root);
                     (id, path)
                 });
-        let surface_target = self
-            .project
-            .as_ref()
-            .zip(self.composer.thread_id())
-            .map(|(project, thread)| (project.id.as_str(), thread));
-        self.usage.sync_providers(state.providers.as_ref());
-        let usage = state
-            .usage_task(
-                self.usage.sync_source_scope(
-                    state
-                        .workspace
-                        .environment_preferences
-                        .include_other_provider_usage,
-                    state.usage_environment(),
-                ),
-            )
-            .map(Message::Usage);
         let transcript = if preserve_transcript {
             Task::none()
         } else {
@@ -583,7 +638,10 @@ impl Workbench {
                 .sync(
                     thread,
                     conversation_directory(self.project.as_ref(), thread),
-                    state.session.as_ref().map(Session::attachment_storage),
+                    state
+                        .session
+                        .as_ref()
+                        .map(|session| session.thread_storage(thread)),
                 )
                 .map(Message::Transcript)
         };
@@ -603,10 +661,6 @@ impl Workbench {
                 terminal_connection::connector(state.session.as_ref()),
             )
             .map(Message::Terminal);
-        let right_panel = self
-            .right_panel
-            .sync(surface_target, state.session.as_ref(), &state.workspace)
-            .map(Message::RightPanel);
         if !state.workspace.projects.is_empty() {
             let workspace = &state.workspace;
             let composer = &self.composer;
@@ -615,7 +669,7 @@ impl Workbench {
             self.right_panel
                 .prune(|id| workspace.threads.contains_key(id) || composer.has_draft_id(id));
         }
-        Task::batch([usage, transcript, details, terminal, right_panel])
+        Task::batch([transcript, details, terminal, right_panel])
     }
 
     pub(super) fn find_bar_open(&self) -> bool {
@@ -626,19 +680,22 @@ impl Workbench {
         self.search.is_palette()
     }
 
-    pub(super) fn usage_open(&self) -> bool {
-        self.usage.is_open()
-    }
-
+    #[cfg(test)]
     pub(super) fn shortcut(
         &self,
         shortcut: Shortcut,
         state: &Backend,
         settings: &Settings,
     ) -> Option<Message> {
-        if self.usage.is_open() {
-            return self.usage.shortcut(shortcut).map(Message::Usage);
-        }
+        self.shortcut_with_sidebar(shortcut, state, &self.sidebar_view(state, settings))
+    }
+
+    pub(super) fn shortcut_with_sidebar(
+        &self,
+        shortcut: Shortcut,
+        state: &Backend,
+        view: &sidebar::View<'_>,
+    ) -> Option<Message> {
         if let Some(picker) = &self.picker {
             return match shortcut {
                 Shortcut::Escape if !picker.is_busy() => {
@@ -664,18 +721,14 @@ impl Workbench {
             Shortcut::Palette => return Some(Message::Search(search::Event::Palette)),
             Shortcut::Search => sidebar::Message::FocusSearch,
             Shortcut::Sidebar => sidebar::Message::Toggle,
-            Shortcut::NewThread => sidebar::Message::NewThread,
+            Shortcut::NewThread => view.new_thread().unwrap_or(sidebar::Message::NewThread),
             Shortcut::OpenFolder => sidebar::Message::OpenFolder,
             Shortcut::Settings => sidebar::Message::Settings,
             Shortcut::Usage => sidebar::Message::Usage,
             Shortcut::Back => sidebar::Message::Back,
             Shortcut::Forward => sidebar::Message::Forward,
-            Shortcut::PreviousThread => self
-                .sidebar
-                .step_thread(false, &self.sidebar_view(state, settings))?,
-            Shortcut::NextThread => self
-                .sidebar
-                .step_thread(true, &self.sidebar_view(state, settings))?,
+            Shortcut::PreviousThread => self.sidebar.step_thread(false, view)?,
+            Shortcut::NextThread => self.sidebar.step_thread(true, view)?,
             Shortcut::RightPanel if self.picker.is_none() && self.project.is_some() => {
                 return Some(Message::RightPanel(right_panel::Message::Toggle));
             }
@@ -722,9 +775,7 @@ impl Workbench {
                 }));
             }
             Shortcut::Surface(_) => return None,
-            Shortcut::NumberedJump(index) if self.can_jump() => self
-                .sidebar
-                .jump(index, &self.sidebar_view(state, settings))?,
+            Shortcut::NumberedJump(index) if self.can_jump() => self.sidebar.jump(index, view)?,
             Shortcut::ModelPicker | Shortcut::NumberedJump(_) | Shortcut::ModelPickerStep(_) => {
                 if self.picker.is_some() || self.agents.active() {
                     return None;
@@ -820,25 +871,11 @@ impl Workbench {
             }
             Message::Settings(message) => {
                 let before = settings.preferences.show_details;
-                let provider_saved = matches!(
-                    &message,
-                    settings::Message::Provider(settings::providers::Message::Saved(
-                        Some(_),
-                        Ok(())
-                    ))
-                );
                 let action = settings.update(message);
                 if before != settings.preferences.show_details {
                     self.details.use_preference(
                         self.details_default(before),
                         self.details_default(settings.preferences.show_details),
-                    );
-                }
-                if provider_saved {
-                    return Action::Task(
-                        state
-                            .usage_task(self.usage.reload_sources(state.usage_environment()))
-                            .map(Message::Usage),
                     );
                 }
                 return Action::Settings(action);
@@ -849,12 +886,11 @@ impl Workbench {
                 return Action::Task(Task::done(Message::Sidebar(action)));
             }
             Message::Search(search::Event::OpenFile(path)) => {
-                if matches!(self.search, search::Search::Files(_))
-                    && let Some(session) = &state.session
+                if matches!(self.search, search::Search::Files(_)) && state.environment().is_some()
                 {
                     self.search = search::Search::Closed;
                     self.right_panel
-                        .show_project_file(session, path.into())
+                        .show_project_file(state, path.into())
                         .map(Message::RightPanel)
                 } else {
                     Task::none()
@@ -883,6 +919,7 @@ impl Workbench {
                 ))))
             }
             Message::Sidebar(message) => match self.sidebar.update(message) {
+                sidebar::Action::Navigate(action) => return Action::Navigate(action),
                 sidebar::Action::Update(command) => {
                     return Action::Settings(settings::Action::DesktopUpdate(command));
                 }
@@ -910,25 +947,20 @@ impl Workbench {
                             workspace.threads.contains_key(id) || composer.has_draft_id(id)
                         });
                     }
-                    self.usage.sync_providers(state.providers.as_ref());
-                    state
-                        .usage_task(self.usage.show(state.usage_environment()))
-                        .map(Message::Usage)
+                    return Action::OpenUsage;
                 }
                 sidebar::Action::Task(task) => task.map(Message::Sidebar),
-                sidebar::Action::History { forward } => match self.history.step(forward) {
-                    Some(navigation::Location::Workspace { project, thread }) => {
-                        match state.workspace.projects.get(&project) {
-                            Some(project) => {
-                                let thread =
-                                    thread.filter(|id| state.workspace.threads.contains_key(id));
-                                self.activate(project.clone(), thread, state)
+                sidebar::Action::History { forward } => {
+                    match self.history.step(forward, &state.workspace) {
+                        Some(navigation::Location::Workspace { project, thread }) => {
+                            match state.workspace.projects.get(&project) {
+                                Some(project) => self.activate(project.clone(), thread, state),
+                                None => Task::none(),
                             }
-                            None => Task::none(),
                         }
+                        None => Task::none(),
                     }
-                    None => Task::none(),
-                },
+                }
                 sidebar::Action::OpenFolder => self.open_picker(state, settings),
                 sidebar::Action::NewThread => match self.project.clone() {
                     Some(project) => self.select(project, None, state),
@@ -1025,35 +1057,15 @@ impl Workbench {
                 Some(thread_actions::Action::Leave(leaving))
                     if self.thread.as_deref() == Some(&leaving) =>
                 {
-                    let Some(project) = self.project.clone() else {
+                    let Some(project) = &self.project else {
                         return Action::Task(Task::none());
                     };
-                    let now = OffsetDateTime::now_utc();
-                    let next = state
-                        .workspace
-                        .threads
-                        .values()
-                        .filter(|thread| {
-                            !thread.is_side_chat()
-                                && !thread.is_subagent()
-                                && thread.project_id == project.id
-                                && thread.id != leaving
-                        })
-                        .filter(|thread| {
-                            matches!(
-                                thread.section(now, settings.preferences.auto_settle_threads),
-                                ThreadSection::Pinned | ThreadSection::Active
-                            )
-                        })
-                        .max_by_key(|thread| thread.activity_at(now))
-                        .map(|thread| thread.id.clone());
-                    let project = if next.is_none() {
-                        sidebar::recent_project(&state.workspace, now, Some(&leaving))
-                            .cloned()
-                            .unwrap_or(project)
-                    } else {
-                        project
-                    };
+                    let (project, next) = Self::after_leaving(
+                        project,
+                        &leaving,
+                        &state.workspace,
+                        settings.preferences.auto_settle_threads,
+                    );
                     self.select(project, next, state)
                 }
                 Some(thread_actions::Action::Failed { title, detail }) => {
@@ -1067,16 +1079,6 @@ impl Workbench {
                 }
                 _ => Task::none(),
             },
-            Message::Usage(message) => {
-                let task = state
-                    .usage_task(self.usage.update(message, state.usage_environment()))
-                    .map(Message::Usage);
-                settings.save_usage_preferences(self.usage.preferences());
-                if let Some(error) = settings.take_error() {
-                    self.show_settings_error(error);
-                }
-                task
-            }
             Message::Dismiss if self.picker.is_some() => {
                 if self.picker.as_ref().is_some_and(|picker| !picker.is_busy()) {
                     self.picker = None;
@@ -1117,6 +1119,14 @@ impl Workbench {
                 }
                 Task::none()
             }
+            Message::Transcript(transcript::Message::TableCopyFailed(error))
+            | Message::Agents(agents::Message::Transcript(transcript::Message::TableCopyFailed(
+                error,
+            ))) => {
+                self.notifications
+                    .show_error_message(i18n::transcript().table_copy_failed, error);
+                Task::none()
+            }
             Message::Transcript(transcript::Message::OpenVisualization(document))
             | Message::Agents(agents::Message::Transcript(
                 transcript::Message::OpenVisualization(document),
@@ -1124,6 +1134,14 @@ impl Workbench {
                 crate::app::backend::blocking(move || document.open()),
                 Message::FileOpened,
             ),
+            Message::Transcript(transcript::Message::OpenInBrowser {
+                path,
+                remote_thread,
+            })
+            | Message::Agents(agents::Message::Transcript(transcript::Message::OpenInBrowser {
+                path,
+                remote_thread,
+            })) => Self::open_html(state, path, remote_thread),
             Message::Transcript(transcript::Message::OpenFileInEditor(link))
             | Message::Agents(agents::Message::Transcript(
                 transcript::Message::OpenFileInEditor(link),
@@ -1139,6 +1157,41 @@ impl Workbench {
             Message::Transcript(transcript::Message::OpenThread(id))
             | Message::Agents(agents::Message::Transcript(transcript::Message::OpenThread(id))) => {
                 self.open_thread_by_id(id, state)
+            }
+            Message::RetryFinished(thread_id, result) => {
+                if self.thread.as_ref() == Some(&thread_id)
+                    && let Err(error) = result
+                {
+                    self.notifications
+                        .show_error_message(i18n::composer().send_failed, error);
+                }
+                Task::none()
+            }
+            Message::Transcript(transcript::Message::RetryUnsent { thread_id, run_id }) => {
+                let current = state.workspace.threads.get(&thread_id);
+                if self.thread.as_ref() != Some(&thread_id)
+                    || self.agents.active()
+                    || current
+                        .and_then(|t| t.retryable_unsent())
+                        .is_none_or(|run| run.id != run_id)
+                {
+                    return Action::Task(Task::none());
+                }
+                let remote = state.remote.clone();
+                let session = state.session.clone();
+                Task::future(async move {
+                    let result = if let Some(remote) = remote {
+                        remote.retry_unsent(&thread_id, run_id).await
+                    } else if let Some(session) = session {
+                        session.retry_unsent(&thread_id, run_id)
+                    } else {
+                        return Message::RetryFinished(
+                            thread_id,
+                            Err(i18n::composer().workspace_unavailable.into()),
+                        );
+                    };
+                    Message::RetryFinished(thread_id, result.map_err(|error| error.to_string()))
+                })
             }
             Message::Transcript(transcript::Message::Fork { thread_id, run_id }) => {
                 if self.thread.as_deref() == Some(&thread_id)
@@ -1644,12 +1697,22 @@ impl Workbench {
                 };
                 self.open_gallery(selection, origin)
             }
+            right_panel::Effect::OpenInBrowser(path) => Self::open_html(state, path, None),
             right_panel::Effect::Transcript(msg) => match msg {
+                transcript::Message::TableCopyFailed(error) => {
+                    self.notifications
+                        .show_error_message(i18n::transcript().table_copy_failed, error);
+                    Task::none()
+                }
                 transcript::Message::Html(event) => self.html_event(event, state),
                 transcript::Message::OpenVisualization(document) => Task::perform(
                     crate::app::backend::blocking(move || document.open()),
                     Message::FileOpened,
                 ),
+                transcript::Message::OpenInBrowser {
+                    path,
+                    remote_thread,
+                } => Self::open_html(state, path, remote_thread),
                 transcript::Message::OpenFileInEditor(link) => self.open_file_in_editor(link),
                 transcript::Message::RevealFile(path) => {
                     Task::perform(file_actions::Open::Reveal.run(path), Message::FileOpened)
@@ -1735,6 +1798,27 @@ impl Workbench {
         Task::none()
     }
 
+    fn open_html(
+        state: &Backend,
+        path: std::path::PathBuf,
+        remote_thread: Option<String>,
+    ) -> Task<Message> {
+        match (state.remote.as_ref(), remote_thread) {
+            (None, None) => {
+                Task::perform(file_actions::Open::Browser.run(path), Message::FileOpened)
+            }
+            (Some(client), Some(thread)) => {
+                let client = client.clone();
+                Task::perform(
+                    async move { client.open_html(&thread, &path).await },
+                    Message::FileOpened,
+                )
+            }
+            // Discard a stale click if the user has switched environments.
+            _ => Task::none(),
+        }
+    }
+
     fn open_transcript_link(
         &mut self,
         link: &str,
@@ -1760,19 +1844,56 @@ impl Workbench {
             }
             return Task::none();
         }
-        let (Some(project), Some(session)) = (&self.project, &state.session) else {
+        let Some(project) = &self.project else {
             return Task::none();
         };
-        let checkout = self.checkout_path(state);
-        let Some(target) = file_actions::Link::resolve(link, checkout.unwrap_or(&project.root))
-        else {
+        let root = self.checkout_path(state).unwrap_or(&project.root);
+        if let Some(remote) = &state.remote {
+            let href = link
+                .strip_prefix("file://")
+                .filter(|s| s.starts_with('/'))
+                .unwrap_or(link);
+            let Some((path, position)) = file_actions::parse_link(href) else {
+                self.notifications
+                    .show_warning_message(i18n::workbench().could_not_open_link);
+                return Task::none();
+            };
+            if link.starts_with("sandbox:/mnt/data/")
+                && let Some(thread) = self.thread.clone()
+            {
+                return Task::perform(
+                    ice_desktop_panels::files::save_remote_file(remote.clone(), thread, path),
+                    Message::FileOpened,
+                );
+            }
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            if relative.components().any(|part| {
+                !matches!(
+                    part,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            }) {
+                self.notifications
+                    .show_warning_message(i18n::workbench().could_not_open_file);
+                return Task::none();
+            }
+            return self
+                .right_panel
+                .show_project_file_at(
+                    state,
+                    relative.to_owned(),
+                    file_actions::location(&position),
+                )
+                .map(Message::RightPanel);
+        }
+        let Some(target) = file_actions::Link::resolve(link, root) else {
             return Task::none();
         };
         let Some(path) = target.relative else {
             return self.open_file_in_editor(target);
         };
         self.right_panel
-            .show_project_file(session, path)
+            .show_project_file_at(state, path, file_actions::location(&target.position))
             .map(Message::RightPanel)
     }
 
@@ -1963,8 +2084,27 @@ impl Workbench {
         }
     }
 
-    fn sidebar_view<'a>(&'a self, state: &'a Backend, settings: &'a Settings) -> sidebar::View<'a> {
+    pub(super) fn focus_composer(&self) -> Task<Message> {
+        self.composer.focus().map(Message::Composer)
+    }
+
+    pub(super) fn last_thread(&self, state: &Backend) -> String {
+        self.thread
+            .as_ref()
+            .and_then(|id| state.workspace.threads.get(id))
+            .map(|thread| thread.title.clone())
+            .or_else(|| self.project.as_ref().map(|project| project.title.clone()))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn sidebar_view<'a>(
+        &'a self,
+        state: &'a Backend,
+        settings: &'a Settings,
+    ) -> sidebar::View<'a> {
         sidebar::View {
+            environments: None,
+            peers: Vec::new(),
             pressed_thread: &self.pressed_thread,
             updates: &settings.desktop_updates,
             window_scale_factor: settings.window_scale_factor,
@@ -1988,7 +2128,6 @@ impl Workbench {
             confirm_archive: settings.preferences.confirm_archive,
             confirm_delete: settings.preferences.confirm_delete,
             environment: state.environment(),
-            is_remote: state.remote.is_some(),
             auto_settle: settings.preferences.auto_settle_threads,
             branches: &self.thread_actions.branches,
             regenerating: &self.thread_actions.regenerating,
@@ -2003,7 +2142,6 @@ impl Workbench {
                 self.search,
                 search::Search::Closed | search::Search::Find { .. }
             )
-            && !self.usage.is_open()
             && self.picker.is_none()
             && self.gallery.is_none()
     }
@@ -2023,6 +2161,7 @@ impl Workbench {
         self.view_with_colors(state, settings, appearance, cs, viewport, maximized)
     }
 
+    #[cfg(test)]
     pub(super) fn view_with_colors<'a>(
         &'a self,
         state: &'a Backend,
@@ -2031,6 +2170,28 @@ impl Workbench {
         cs: Colors,
         viewport: Viewport,
         maximized: bool,
+    ) -> Element<'a, Message> {
+        self.view_with_sidebar(
+            state,
+            settings,
+            appearance,
+            cs,
+            viewport,
+            maximized,
+            self.sidebar_view(state, settings),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn view_with_sidebar<'a>(
+        &'a self,
+        state: &'a Backend,
+        settings: &'a Settings,
+        appearance: Appearance,
+        cs: Colors,
+        viewport: Viewport,
+        maximized: bool,
+        sidebar_view: sidebar::View<'a>,
     ) -> Element<'a, Message> {
         html_render::scale_factor(settings.window_scale_factor);
         let mut preferences = settings.preferences;
@@ -2086,115 +2247,136 @@ impl Workbench {
         let right_header = |header_width| {
             self.right_header(&state.workspace, maximized, surfaces, header_width, cs)
         };
-        let (header, body): (Element<'a, Message>, Element<'a, Message>) =
-            if layout == right_panel::Layout::Expanded && !right_animating {
-                (
-                    right_header(width),
-                    split_slot::second_only(self.with_bottom_terminal(
-                        self.right_surface(
-                            state,
-                            settings,
-                            surfaces,
-                            preferences,
-                            right_panel_width,
-                            viewport,
-                            cs,
-                        ),
-                        settings,
-                        appearance,
-                        cs,
-                    ))
-                    .into(),
-                )
-            } else {
-                let sidebar_view = self.sidebar_view(state, settings);
-                let sidebar = self
-                    .sidebar
-                    .view(&sidebar_view, sidebar_width, cs)
-                    .map(Message::Sidebar);
-                let header_window_controls = layout == right_panel::Layout::Closed;
-                let header = self.header(
-                    (&sidebar_view, sidebar_width),
-                    thread,
-                    show_details,
-                    header_window_controls,
-                    cs,
-                    maximized,
-                    conversation_width,
-                );
-                let body = if project.is_some() {
-                    self.conversation(
+        let (header, body): (Element<'a, Message>, Element<'a, Message>) = if layout
+            == right_panel::Layout::Expanded
+            && !right_animating
+        {
+            (
+                right_header(width),
+                split_slot::second_only(self.with_bottom_terminal(
+                    self.right_surface(
                         state,
                         settings,
-                        appearance,
+                        surfaces,
+                        preferences,
+                        right_panel_width,
+                        viewport,
                         cs,
-                        thread,
-                        details_open,
-                        details_progress,
-                        Viewport::new(conversation_width, viewport.height),
-                    )
-                } else {
-                    self.empty(state, cs)
-                };
-                let left = motion::inert(
-                    layout != right_panel::Layout::Expanded,
-                    row![sidebar, body].width(Fill).height(Fill),
-                );
-                if show_split {
-                    let left_header_width =
-                        workspace_width.min((width - RIGHT_HEADER_MIN_WIDTH).max(0.0));
-                    let header = if layout == right_panel::Layout::Closed {
-                        header
-                    } else if right_animating {
-                        let layout_width = (width * split_ratio).max(sidebar_width);
-                        row![
-                            motion::clipped_width(left_header_width, layout_width, header)
-                                .height(titlebar::HEIGHT)
-                                .interactive(layout != right_panel::Layout::Expanded),
-                            right_header(width - left_header_width),
-                        ]
-                        .width(Fill)
-                        .into()
-                    } else {
-                        row![
-                            container(header).width(left_header_width),
-                            right_header(width - left_header_width),
-                        ]
-                        .width(Fill)
-                        .into()
-                    };
-                    let (min_limit, max_limit) = if right_animating {
-                        (lower.min(active_ratio), upper.max(active_ratio))
-                    } else {
-                        (lower, upper)
-                    };
-                    let right = motion::inert(
-                        layout != right_panel::Layout::Closed,
-                        self.right_surface(
-                            state,
-                            settings,
-                            surfaces,
-                            preferences,
-                            right_panel_width,
-                            viewport,
-                            cs,
-                        ),
-                    );
-                    let body = split_slot::split(
-                        resizable(left, right)
-                            .axis(Axis::Horizontal)
-                            .ratio(active_ratio)
-                            .limits(min_limit, max_limit)
-                            .grip(true)
-                            .on_resize(|ratio| {
-                                Message::RightPanel(right_panel::Message::Resize(ratio))
-                            }),
-                    );
-                    (header, body.into())
-                } else {
-                    (header, split_slot::first_only(left).into())
-                }
+                    ),
+                    settings,
+                    appearance,
+                    cs,
+                ))
+                .into(),
+            )
+        } else {
+            let sidebar = self
+                .sidebar
+                .view(&sidebar_view, sidebar_width, cs)
+                .map(Message::Sidebar);
+            let header_window_controls = layout == right_panel::Layout::Closed;
+            let header = self.header(
+                (&sidebar_view, sidebar_width),
+                thread,
+                show_details,
+                header_window_controls,
+                cs,
+                maximized,
+                conversation_width,
+            );
+            let body = if project.is_some() {
+                self.conversation(
+                    state,
+                    settings,
+                    appearance,
+                    cs,
+                    thread,
+                    details_open,
+                    details_progress,
+                    Viewport::new(conversation_width, viewport.height),
+                )
+            } else {
+                self.empty(state, cs)
             };
+            let (min, max) = sidebar::Sidebar::width_limits(workspace_width);
+            let left: Element<'_, Message> = if sidebar_view.environments.is_some()
+                && sidebar_width >= min
+                && sidebar_width <= max
+                && min < max
+                && !right_animating
+            {
+                resizable(sidebar, body)
+                    .axis(Axis::Horizontal)
+                    .ratio(sidebar_width / workspace_width)
+                    .limits(min / workspace_width, max / workspace_width)
+                    .grip(true)
+                    .on_resize(move |ratio| {
+                        Message::Sidebar(sidebar::Message::Navigate(
+                            sidebar::Navigation::Environment(
+                                ice_desktop_environments::Event::Resize(ratio * workspace_width),
+                            ),
+                        ))
+                    })
+                    .into()
+            } else {
+                row![sidebar, body].width(Fill).height(Fill).into()
+            };
+            let left = motion::inert(layout != right_panel::Layout::Expanded, left);
+            if show_split {
+                let left_header_width =
+                    workspace_width.min((width - RIGHT_HEADER_MIN_WIDTH).max(0.0));
+                let header = if layout == right_panel::Layout::Closed {
+                    header
+                } else if right_animating {
+                    let layout_width = (width * split_ratio).max(sidebar_width);
+                    row![
+                        motion::clipped_width(left_header_width, layout_width, header)
+                            .height(titlebar::HEIGHT)
+                            .interactive(layout != right_panel::Layout::Expanded),
+                        right_header(width - left_header_width),
+                    ]
+                    .width(Fill)
+                    .into()
+                } else {
+                    row![
+                        container(header).width(left_header_width),
+                        right_header(width - left_header_width),
+                    ]
+                    .width(Fill)
+                    .into()
+                };
+                let (min_limit, max_limit) = if right_animating {
+                    (lower.min(active_ratio), upper.max(active_ratio))
+                } else {
+                    (lower, upper)
+                };
+                let right = motion::inert(
+                    layout != right_panel::Layout::Closed,
+                    self.right_surface(
+                        state,
+                        settings,
+                        surfaces,
+                        preferences,
+                        right_panel_width,
+                        viewport,
+                        cs,
+                    ),
+                );
+                let body = split_slot::split(
+                    resizable(left, right)
+                        .axis(Axis::Horizontal)
+                        .ratio(active_ratio)
+                        .limits(min_limit, max_limit)
+                        .grip(true)
+                        .on_resize(|ratio| {
+                            Message::RightPanel(right_panel::Message::Resize(ratio))
+                        }),
+                );
+                (header, body.into())
+            } else {
+                (header, split_slot::first_only(left).into())
+            }
+        };
         let content = container(column![header, body].width(Fill).height(Fill))
             .width(Fill)
             .height(Fill)
@@ -2204,23 +2386,17 @@ impl Workbench {
         if !maximized {
             layers = layers.push(titlebar::resize_border().map(Message::Titlebar));
         }
-        let base = self.usage.overlay(
-            Message::Usage,
-            self.search.palette(
-                layers.into(),
-                search::PaletteContext {
-                    workspace: &state.workspace,
-                    project: self.project.as_ref(),
-                    can_find: self.thread.is_some() && !self.agents.active(),
-                    bindings: &settings.keybindings,
-                },
-                viewport,
-                cs,
-                Message::Search,
-            ),
+        let base = self.search.palette(
+            layers.into(),
+            search::PaletteContext {
+                workspace: &state.workspace,
+                project: self.project.as_ref(),
+                can_find: self.thread.is_some() && !self.agents.active(),
+                bindings: &settings.keybindings,
+            },
             viewport,
-            settings.window_scale_factor,
             cs,
+            Message::Search,
         );
         let base =
             picker::Picker::overlay(self.picker.as_ref(), base, viewport, cs, Message::Picker);
@@ -2271,8 +2447,9 @@ impl Workbench {
         let brand = self
             .sidebar
             .header(
-                self.history.can_go_back(),
-                self.history.can_go_forward(),
+                sidebar_view.new_thread(),
+                self.history.can_go_back(sidebar_view.workspace),
+                self.history.can_go_forward(sidebar_view.workspace),
                 sidebar_width,
                 cs,
             )
@@ -2311,7 +2488,7 @@ impl Workbench {
                 style::control_with(label, ButtonStyle::Quiet)
                     .size(Size::Xs)
                     .padding_x(4.0)
-                    .on_press_maybe(project.map(|_| Message::Sidebar(sidebar::Message::NewThread))),
+                    .on_press_maybe(sidebar_view.new_thread().map(Message::Sidebar)),
             );
         }
         if let (Some(thread), Some(project)) = (thread, project) {
@@ -2403,8 +2580,20 @@ impl Workbench {
                 .push(self.terminal_toggle())
                 .push(self.right_panel_toggle());
         }
+        let environment = sidebar_view
+            .environments
+            .as_ref()
+            .and_then(|overview| overview.title(width, cs))
+            .map(|title| {
+                title.map(|event| {
+                    Message::Sidebar(sidebar::Message::Navigate(
+                        sidebar::Navigation::Environment(event),
+                    ))
+                })
+            });
         let main_bar = row![
             trail,
+            environment,
             panels.padding([0, 8]),
             window_controls.then(|| titlebar::divider(cs)),
             window_controls.then(|| titlebar::window_buttons(maximized, cs).map(Message::Titlebar)),
@@ -2441,7 +2630,7 @@ impl Workbench {
             });
         right_panel::Availability {
             terminal: self.terminal_available(),
-            files: workspace_ready,
+            files: self.picker.is_none() && self.project.is_some() && state.environment().is_some(),
             git: workspace_ready && self.right_panel.git_available(),
             side_chat: workspace_ready && side_chat,
         }
@@ -2891,7 +3080,11 @@ impl Workbench {
         .into();
 
         // Keep the Scrollable in the same widget tree when the floating details card appears or disappears.
-        let mut conversation = Stack::new().push(main_stage).width(Fill).height(Fill);
+        let mut conversation = Stack::new()
+            .push(settings.chat_background())
+            .push(main_stage)
+            .width(Fill)
+            .height(Fill);
         if details_open || details_progress > 0.001 {
             let opacity = motion::popover_opacity(details_progress, details_open);
             let details_cs = cs.with_alpha(opacity);

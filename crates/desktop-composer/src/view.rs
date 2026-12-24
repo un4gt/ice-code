@@ -4,7 +4,7 @@ use ice::provider::ProviderCatalogs;
 use ice_ui::Element;
 use iced::{
     Border, Center, Color, Fill, Pixels, Shadow, Size, Vector, border,
-    keyboard::{Key, key::Named},
+    keyboard::{Key, Modifiers, key::Named},
     widget::{Space, column, container, row, text, text_editor},
 };
 use shadcn_iced::{
@@ -421,6 +421,31 @@ fn editor<'a>(
                 })
             {
                 return None;
+            }
+            if matches!(key.status, text_editor::Status::Focused { .. }) && !is_composing() {
+                let shortcut = key.key.to_latin(key.physical_key);
+                if key.modifiers == Modifiers::COMMAND {
+                    match shortcut {
+                        Some('z') => return Some(text_editor::Binding::Custom(Message::Undo)),
+                        Some('y') => return Some(text_editor::Binding::Custom(Message::Redo)),
+                        _ => {}
+                    }
+                }
+                if key.modifiers == Modifiers::COMMAND | Modifiers::SHIFT && shortcut == Some('z') {
+                    return Some(text_editor::Binding::Custom(Message::Redo));
+                }
+                if key.modifiers.is_empty()
+                    && suggesting.is_none()
+                    && draft.files.is_empty()
+                    && let Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) = key.key
+                    && draft.text.cursor().selection.is_none()
+                    && (draft.text.is_recalled()
+                        || (arrow == Named::ArrowUp && draft.text.is_empty()))
+                {
+                    return Some(text_editor::Binding::Custom(Message::Recall {
+                        newer: arrow == Named::ArrowDown,
+                    }));
+                }
             }
             let binding = text_editor::Binding::from_key_press(key);
             if matches!(
