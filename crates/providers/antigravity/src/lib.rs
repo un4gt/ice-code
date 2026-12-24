@@ -10,6 +10,7 @@ use ice::{
     orchestration::Subagent,
     provider::{
         AuthStatus, ProviderRuntime, UsageLimits,
+        failure::{FailureCode, FailureStage, ProviderFailure},
         instance::{AntigravityAuth, Settings},
         inventory::Inventory,
     },
@@ -449,9 +450,16 @@ impl acp::Extension for Launch {
 
 fn auth_error(error: acp::RpcError, google_account: bool) -> io::Error {
     match error {
-        acp::RpcError::NoBrowser | acp::RpcError::Code(acp::AUTH_REQUIRED) if google_account => {
-            io::Error::new(io::ErrorKind::PermissionDenied, "Sign-in required")
-        }
+        // Only the Google login flow uses a browser. The same RPC code on
+        // its own does not establish that a user needs to sign in.
+        acp::RpcError::NoBrowser if google_account => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            ProviderFailure {
+                code: FailureCode::AuthRequired,
+                stage: FailureStage::Connect,
+                rpc_code: Some(-32603),
+            },
+        ),
         acp::RpcError::Code(-32603) | acp::RpcError::NoBrowser => {
             let credential = if google_account {
                 "Google Account"

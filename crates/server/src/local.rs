@@ -242,30 +242,19 @@ impl Session {
     }
 
     pub fn usage(&self, refresh: bool) -> io::Result<crate::usage::Snapshot> {
-        let (include_other, used) = self.0.read(|workspace| {
-            let include_other = workspace
-                .environment_preferences
-                .include_other_provider_usage;
-            let mut used = std::collections::BTreeSet::new();
-            if !include_other {
-                for thread in workspace.threads.values() {
-                    if thread.native_id.is_some() {
-                        used.insert(thread.model.instance_id.clone());
-                    }
-                    for run in &thread.runs {
-                        if run.provider_thread_id.is_some() || run.provider_turn_id.is_some() {
-                            used.insert(run.model.instance_id.clone());
-                        }
-                    }
-                }
-            }
-            (include_other, used)
+        let (include_other, threads) = self.0.read(|workspace| {
+            (
+                workspace
+                    .environment_preferences
+                    .include_other_provider_usage,
+                workspace.threads.clone(),
+            )
         })?;
         self.0.usage.snapshot(
             self.data_directory(),
             &self.0.config,
             self.environment(),
-            &used,
+            &threads,
             include_other,
             refresh,
         )
@@ -605,6 +594,10 @@ impl Session {
         title_model: Option<String>,
     ) -> io::Result<String> {
         self.send_with_attachments(target, model, text, options, title_model, Vec::new())
+    }
+
+    pub fn retry_unsent(&self, thread_id: &str, run_id: Uuid) -> io::Result<()> {
+        self.0.retry_unsent(thread_id, run_id).map(|_| ())
     }
 
     pub fn send_with_attachments(

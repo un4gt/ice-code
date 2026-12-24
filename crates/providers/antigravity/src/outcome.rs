@@ -78,10 +78,12 @@ impl Baseline {
         {
             return Some(TurnStatus::InvalidHistory{message:"Antigravity rejected the saved thinking history. The next turn will start a fresh session.".into()});
         }
-        let message = if error.contains("UNAVAILABLE") || error.contains("INTERNAL") {
-            "Antigravity reported a temporary service failure. Retry the request."
+        let message = if error.contains("UNAVAILABLE") {
+            "Antigravity reported that the service was unavailable. Check the service status before retrying."
+        } else if error.contains("INTERNAL") {
+            "Antigravity reported an internal error while generating the response. Check the CLI log for this request."
         } else {
-            "Antigravity recorded an error while generating this response"
+            "Antigravity recorded an error while generating the response. Check the CLI log for this request."
         };
         Some(TurnStatus::Failed {
             message: Some(message.into()),

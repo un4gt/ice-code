@@ -51,6 +51,7 @@ pub struct Config {
 }
 
 pub struct Claude {
+    context: ice_provider::ContextState,
     pub mcp_servers: Value,
     pub orchestration_instructions: Option<String>,
     background_replies: HashMap<Uuid, BackgroundReply>,
@@ -98,6 +99,7 @@ impl Claude {
         )
         .await?;
         Ok(Self {
+            context: Default::default(),
             transport,
             cwd,
             thread: None,
@@ -123,7 +125,7 @@ impl Claude {
             &mut Default::default(),
         )
         .await?;
-        let frame = receive_before(&mut transport, deadline).await;
+        let frame = receive_before(&mut transport, deadline, "loading commands and skills").await;
         let closed = transport.shutdown().await;
         let Frame::Models {
             commands, skills, ..
@@ -170,7 +172,8 @@ impl Claude {
     ) -> io::Result<Vec<ProviderModel>> {
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let mut transport = boot(config, &working_directory(cwd)?, true, deadline, runtime).await?;
-        let result = match receive_before(&mut transport, deadline).await {
+        let result = match receive_before(&mut transport, deadline, "loading the model list").await
+        {
             Ok(Frame::Models {
                 models, auth_label, ..
             }) => {
@@ -357,6 +360,10 @@ impl ActiveTurn {
 }
 
 impl Provider for Claude {
+    fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage> {
+        self.context.get(thread_id)
+    }
+
     fn background(&mut self, turn: &Turn, command: BackgroundCommand, reply: BackgroundReply) {
         let request_id = Uuid::new_v4();
         match self.transport.send(Command::Background {
@@ -404,6 +411,7 @@ impl Provider for Claude {
                 }
             };
             let id = thread.id.clone();
+            self.context.open(&id, thread.model.as_deref());
             self.thread = Some(thread);
             Ok(id)
         })
@@ -472,6 +480,8 @@ impl Provider for Claude {
                 system_instructions: self.orchestration_instructions.as_deref(),
                 output_instructions: request.output_instructions,
             })?;
+            self.context
+                .start(&turn, request.model.or(thread.model.as_deref()));
             self.active = Some(ActiveTurn {
                 turn: turn.clone(),
                 stop_deadline: None,
@@ -534,7 +544,7 @@ impl Provider for Claude {
         Box::pin(async move {
             loop {
                 if let Some(event) = self.events.pop_front() {
-                    return Ok(event);
+                    return Ok(self.context.observe(event));
                 }
                 if self.failure.is_some() {
                     let result = self.transport.shutdown().await;
@@ -671,7 +681,7 @@ async fn boot(
             auto_compact_window: config.settings.claude.auto_compact_window.parse().ok(),
             idle_compaction: config.settings.claude.idle_compaction,
         })?;
-        match receive_before(&mut transport, deadline).await? {
+        match receive_before(&mut transport, deadline, "starting the Claude runtime").await? {
             Frame::Hello {
                 sdk_version,
                 cli_version,
@@ -697,13 +707,17 @@ async fn boot(
     Ok(transport)
 }
 
-async fn receive_before(transport: &mut Transport, deadline: Instant) -> io::Result<Frame> {
+async fn receive_before(
+    transport: &mut Transport,
+    deadline: Instant,
+    operation: &str,
+) -> io::Result<Frame> {
     let frame = timeout_at(deadline, transport.receive())
         .await
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Claude sidecar initialization timed out",
+                format!("Claude timed out while {operation}. Check the Claude runtime and retry."),
             )
         })??;
     check_error(frame)

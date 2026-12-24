@@ -20,6 +20,105 @@ async fn command_update_before_session_reply_populates_both_menus() -> io::Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn inline_command_preserves_quoted_arguments_without_repeating_saved_args() -> io::Result<()>
+{
+    let mut mock = Mock::new("happy")?;
+    let command = mock.config.command.get_or_insert_default();
+    for argument in &mock.config.args {
+        command.push_str(" \"");
+        command.push_str(&argument.replace('"', "\\\""));
+        command.push('"');
+    }
+    // The fixture validates the entire argv, including its Unicode cwd and literal quotes.
+    let models = mock.probe().await?;
+    assert!(models.iter().any(|m| m.slug == "portable"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn freehand_names_the_default_from_the_probed_session_only() -> io::Result<()> {
+    let mut mock = Mock::new("freehand")?;
+    let home = mock.root.path().join("agent");
+    mock.config
+        .env
+        .insert("FREEHAND_HOME".into(), home.to_string_lossy().into_owned());
+    let session = home.join("sessions/20261221-123456-abcdef");
+    fs::create_dir_all(&session)?;
+    let settings = session.join("config.json");
+    let write = |cwd: &Path| {
+        fs::write(
+            &settings,
+            json!({"workdir":cwd, "model":"gateway/selected", "reasoning_effort":"high"})
+                .to_string(),
+        )
+    };
+    write(mock.root.path())?;
+    let unrelated = mock.probe().await?;
+    assert_eq!(unrelated[0].name, "Agent default");
+    write(&mock.cwd)?;
+    let models = mock.probe().await?;
+    assert!(
+        matches!(models.as_slice(), [model] if model.name == "gateway/selected"
+        && model.slug == "default" && model.is_default && model.reasoning_efforts.is_empty())
+    );
+    // When an agent version advertises an ACP selector it remains authoritative.
+    mock.config
+        .env
+        .insert("ICE_ACP_MOCK_ADVERTISE_MODEL".into(), "1".into());
+    let advertised = mock.probe().await?;
+    assert!(advertised.iter().any(|m| m.slug == "portable"));
+    assert!(!advertised.iter().any(|m| m.name == "gateway/selected"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "Requires the FreeHand Python CLI. Only uses isolated sessions, without inference."]
+async fn freehand_effort_is_selectable_on_new_and_resumed_sessions() -> io::Result<()> {
+    let mut mock = Mock::new("freehand")?;
+    let home = mock.root.path().join("freehand");
+    fs::create_dir(&home)?;
+    let settings = home.join("config.json");
+    let original = json!({"model": "ice-test-model", "reasoning_effort": "high"}).to_string();
+    fs::write(&settings, &original)?;
+    mock.config = Config {
+        command: Some("freehand acp".into()),
+        env: BTreeMap::from([("FREEHAND_HOME".into(), home.to_string_lossy().into_owned())]),
+        ..Config::default()
+    };
+
+    let models = mock.probe().await?;
+    let [model] = models.as_slice() else {
+        return Err(io::Error::other(
+            "Expected the single FreeHand session model",
+        ));
+    };
+    assert_eq!(model.name, "ice-test-model");
+    assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+    assert!(model.reasoning_efforts.iter().any(|effort| effort == "low"));
+
+    let mut agent = mock.connect().await?;
+    let id = mock.open(&mut agent).await?;
+    agent.configure("low", Options::effort_change).await?;
+    assert!(
+        agent
+            .configure("unknown", Options::effort_change)
+            .await
+            .is_err()
+    );
+    agent.shutdown().await?;
+
+    let mut agent = mock.connect().await?;
+    agent
+        .open_thread(ThreadRequest::Resume { thread_id: &id })
+        .await?;
+    agent.configure("medium", Options::effort_change).await?;
+    agent.shutdown().await?;
+    assert_eq!(fs::read_to_string(settings)?, original);
+    Ok(())
+}
+
 struct Mock {
     root: tempfile::TempDir,
     cwd: PathBuf,
@@ -171,10 +270,70 @@ async fn explicit_agent_auth_retries_setup_only() -> io::Result<()> {
     let turn = start(&mut acp, &session_id, "prompt must not retry").await?;
     assert!(matches!(
         next(&mut acp).await?,
-        ProviderEvent::TurnFinished { turn: actual, status: TurnStatus::Failed { message: Some(message) } }
-            if actual == turn && message.contains("session/prompt") && message.contains("-32000")
+        ProviderEvent::TurnFinished { turn: actual, status: TurnStatus::ProviderFailed(failure) }
+            if actual == turn && failure.stage == FailureStage::Prompt
+                && failure.code == FailureCode::AuthRequired
+                && failure.rpc_code == Some(-32000) && !failure.retryable_before_prompt()
     ));
     acp.shutdown().await
+}
+
+#[tokio::test]
+async fn resume_without_options_does_not_send_or_silently_switch_model() -> io::Result<()> {
+    let mock = Mock::new("resume-no-options")?;
+    let mut agent = mock.connect().await?;
+    agent
+        .open_thread(ThreadRequest::Resume { thread_id: SESSION })
+        .await?;
+    let error = agent
+        .start_turn(TurnRequest {
+            thread_id: SESSION,
+            text: "must not reach the agent",
+            files: &[],
+            model: Some("precise"),
+            workspace: None,
+            options: &TurnOptions::default(),
+            output_instructions: None,
+            context: &[],
+        })
+        .await
+        .expect_err("missing model options");
+    assert_eq!(
+        ProviderFailure::from_io(&error),
+        Some(ProviderFailure::new(
+            FailureCode::ModelOptionsUnavailable,
+            FailureStage::Resume
+        ))
+    );
+    assert!(agent.active.is_none());
+    agent.shutdown().await
+}
+
+#[test]
+fn selector_missing_empty_and_unlisted_are_distinct() -> io::Result<()> {
+    let missing = Options::default();
+    assert_eq!(missing.model_change("default"), Ok(None));
+    assert_eq!(
+        missing.effort_change("high"),
+        Err(FailureCode::ReasoningOptionsUnavailable)
+    );
+    let empty = Options::parse(vec![json!({
+        "type":"select", "id":"model", "currentValue":"x", "options":[]
+    })])?;
+    assert_eq!(
+        empty.model_change("y"),
+        Err(FailureCode::ModelOptionsUnavailable)
+    );
+    let options = Options::parse(vec![
+        json!({"type":"select","id":"model","currentValue":"x","options":[{"value":"x","name":"X"}]}),
+        json!({"type":"select","id":"effort","category":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"}]}),
+    ])?;
+    assert_eq!(options.model_change("y"), Err(FailureCode::ModelNotOffered));
+    assert_eq!(
+        options.effort_change("high"),
+        Err(FailureCode::ReasoningNotOffered)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -325,6 +484,8 @@ async fn same_connection_reuse_and_resume_after_reconnect() -> io::Result<()> {
         let mock = Mock::new(scenario)?;
         let mut acp = mock.connect().await?;
         let id = mock.open(&mut acp).await?;
+        assert_eq!(acp.context_usage(&id).map(|u| u.used_tokens), Some(11));
+        assert!(acp.context_usage("different-session").is_none());
         acp.shutdown().await?;
         let mut acp = mock.connect().await?;
         assert_eq!(
@@ -332,6 +493,7 @@ async fn same_connection_reuse_and_resume_after_reconnect() -> io::Result<()> {
                 .await?,
             id
         );
+        assert_eq!(acp.context_usage(&id).map(|u| u.used_tokens), Some(22));
         let turn = acp
             .start_turn(TurnRequest {
                 thread_id: &id,
@@ -347,14 +509,31 @@ async fn same_connection_reuse_and_resume_after_reconnect() -> io::Result<()> {
                 context: &[],
             })
             .await?;
+        assert_eq!(acp.context_usage(&id).map(|u| u.used_tokens), Some(33));
+        assert!(matches!(next(&mut acp).await?,
+            ProviderEvent::ContextUsage { turn: owner, usage } if owner == turn && usage.used_tokens == 44));
+        assert_eq!(acp.context_usage(&id).map(|u| u.used_tokens), Some(44));
         assert!(matches!(
             next(&mut acp).await?,
             ProviderEvent::TextDelta { turn: actual, delta, .. } if actual == turn && delta == "new turn"
+        ));
+        assert!(matches!(
+            next(&mut acp).await?,
+            ProviderEvent::Usage { turn: owner, total, last }
+                if owner == turn && total == last && last.input_tokens == 71 &&
+                    last.output_tokens == 9 && last.cached_input_tokens == 25 &&
+                    last.cache_creation_tokens == 4 && last.reasoning_tokens == 3
         ));
         assert_eq!(
             next(&mut acp).await?,
             finished(&turn, TurnStatus::Completed)
         );
+        for advertised in [false, true] {
+            assert!(matches!(timeout(TEST_TIMEOUT, acp.idle_event()).await??,
+                Some(ProviderEvent::SessionContextUsage { thread_id, model, usage }) if thread_id == id && model.as_deref() == Some("precise")
+                    && usage.used_tokens == 55 && usage.max_tokens == Some(2000)
+                    && usage.compact_advertised == advertised));
+        }
         acp.shutdown().await?;
     }
     let mock = Mock::new("resume")?;

@@ -268,6 +268,11 @@ pub struct Run {
     pub diff: Option<Arc<str>>,
     pub status: RunStatus,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<crate::provider::failure::ProviderFailure>,
+    /// Server-side restrictions such as scheduled tasks are not projected to clients.
+    #[serde(skip)]
+    pub remote_retry_blocked: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_limit_reached: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -408,6 +413,24 @@ pub struct ContextUsage {
     pub compact_advertised: bool,
 }
 
+impl ContextUsage {
+    /// Partial live samples can omit limits. Only inherit them within the
+    /// same model, native session and compaction boundary.
+    pub fn retain_window(&mut self, previous: Option<&Self>) {
+        self.max_tokens = self.max_tokens.filter(|limit| *limit > 0);
+        if let Some(previous) = previous {
+            self.max_tokens = self
+                .max_tokens
+                .or(previous.max_tokens.filter(|limit| *limit > 0));
+            if self.max_tokens == previous.max_tokens {
+                self.auto_compact_threshold = self
+                    .auto_compact_threshold
+                    .or(previous.auto_compact_threshold);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ContextCost {
     pub amount: serde_json::Number,
@@ -417,9 +440,15 @@ pub struct ContextCost {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
+    /// Total input including cache reads and writes.
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    /// Total output including reasoning.
     pub output_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
 }
 
 impl TokenUsage {
@@ -428,11 +457,33 @@ impl TokenUsage {
         self.cached_input_tokens = self
             .cached_input_tokens
             .saturating_add(usage.cached_input_tokens);
+        self.cache_creation_tokens = self
+            .cache_creation_tokens
+            .saturating_add(usage.cache_creation_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(usage.reasoning_tokens);
     }
 
     pub fn total(self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Only the input and output totals establish a reset. Optional cache
+    /// and reasoning details may be omitted on a later sample.
+    pub fn delta_since(self, previous: Self) -> Option<Self> {
+        Some(Self {
+            input_tokens: self.input_tokens.checked_sub(previous.input_tokens)?,
+            cached_input_tokens: self
+                .cached_input_tokens
+                .saturating_sub(previous.cached_input_tokens),
+            cache_creation_tokens: self
+                .cache_creation_tokens
+                .saturating_sub(previous.cache_creation_tokens),
+            output_tokens: self.output_tokens.checked_sub(previous.output_tokens)?,
+            reasoning_tokens: self
+                .reasoning_tokens
+                .saturating_sub(previous.reasoning_tokens),
+        })
     }
 }
 
@@ -719,6 +770,31 @@ impl Thread {
         &self.runs[self.metadata.inherited_runs.min(self.runs.len())..]
     }
 
+    /// Only a user's latest, unsubmitted message can be retried in place.
+    pub fn retryable_unsent(&self) -> Option<&Run> {
+        let run = self.local_runs().last()?;
+        (run.status == RunStatus::Failed
+            && run.provider_failure?.retryable_before_prompt()
+            && !run.remote_retry_blocked
+            && !self.is_subagent()
+            && !self.is_side_chat()
+            && run.provider_turn_id.is_none()
+            && run.started_at.is_none()
+            && run.items.is_empty()
+            && run.replies.is_empty()
+            && run.activities.is_empty()
+            && run.steering.is_empty()
+            && run.scheduled_task.is_none()
+            && run.restart_of.is_none()
+            && !run.is_system_delivery()
+            && !run.stop_requested
+            && run.model == self.model
+            && self.queued.is_empty()
+            && !self.metadata.queue_held
+            && self.metadata.archived_at.is_none())
+        .then_some(run)
+    }
+
     pub fn select_model(&mut self, model: ModelSelection) -> io::Result<()> {
         if model.instance_id != self.model.instance_id && self.native_id.is_some() {
             return Err(io::Error::new(
@@ -914,6 +990,8 @@ impl Run {
             usage_limit_reached: false,
             stop_requested: false,
             error: None,
+            provider_failure: None,
+            remote_retry_blocked: false,
             requested_at: timestamp(),
             started_at: None,
             completed_at: None,
@@ -1048,6 +1126,7 @@ impl Run {
         }
         self.status = status;
         self.error = error;
+        self.provider_failure = None;
         self.completed_at = Some(timestamp());
         self.approvals.clear();
         if status == RunStatus::Completed {

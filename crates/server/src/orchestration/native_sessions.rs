@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{Job, Orchestration, RunControl};
 use crate::provider::{
-    ThreadRequest, TurnStatus,
+    ProviderEvent, ThreadRequest, TurnStatus,
     native::Connected,
     registry::{self, ProviderDriver, ProviderInstanceConfig},
 };
@@ -41,22 +41,15 @@ pub(super) struct LiveAcp {
     _timer: TimerGuard,
 }
 
-enum IdleConnection {
-    Parked(Box<Connected>),
-    Listening {
-        take: tokio::sync::oneshot::Sender<()>,
-        worker: tokio::task::JoinHandle<io::Result<Connected>>,
-    },
+struct IdleConnection {
+    take: tokio::sync::oneshot::Sender<()>,
+    worker: tokio::task::JoinHandle<io::Result<Connected>>,
 }
+
 impl IdleConnection {
     async fn take(self) -> io::Result<Connected> {
-        match self {
-            Self::Parked(connection) => Ok(*connection),
-            Self::Listening { take, worker } => {
-                let _ = take.send(());
-                worker.await.map_err(io::Error::other)?
-            }
-        }
+        let _ = self.take.send(());
+        self.worker.await.map_err(io::Error::other)?
     }
 }
 impl LiveAcp {
@@ -80,7 +73,7 @@ impl Orchestration {
         let mut configuration = registry::instances(&self.config)?
             .remove(&job.instance_id)
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "Provider instance unavailable")
+                io::Error::new(io::ErrorKind::NotFound, "The selected provider is missing from the current environment configuration. Refresh the provider list.")
             })?;
         if configuration.driver == ProviderDriver::Claude {
             let mut settings = configuration.resolved_instance_settings()?;
@@ -159,14 +152,7 @@ impl Orchestration {
             let turn = acp.continue_wake(job.options.permissions)?;
             self.edit(|workspace| {
                 let thread = workspace.thread_mut(&job.thread_id)?;
-                thread.start_run()?;
-                let run = thread
-                    .runs
-                    .last_mut()
-                    .ok_or_else(|| io::Error::other("Background run is unavailable"))?;
-                run.provider_turn_id = Some(turn.turn_id.clone());
-                run.provider_thread_id = Some(turn.thread_id.clone());
-                Ok(())
+                super::start_provider_turn(thread, acp.as_ref(), &turn)
             })?;
             self.observe_turn(acp.as_mut(), turn, job, stop, commands)
                 .await
@@ -187,11 +173,11 @@ impl Orchestration {
                     .get(&job.thread_id)
                     .is_some_and(|thread| thread.metadata.archived_at.is_none())
             {
-                let connection = if configuration.driver == ProviderDriver::Antigravity {
-                    self.listen_antigravity(connection, job)
-                } else {
-                    IdleConnection::Parked(Box::new(connection))
-                };
+                let connection = self.listen_acp(
+                    connection,
+                    job,
+                    configuration.driver == ProviderDriver::Antigravity,
+                );
                 let parked_at = Instant::now();
                 let deadline = parked_at + IDLE_ACP_TIMEOUT;
                 let service = Arc::downgrade(self);
@@ -259,10 +245,11 @@ impl Orchestration {
         outcome
     }
 
-    fn listen_antigravity(
+    fn listen_acp(
         self: &Arc<Self>,
         mut connection: Connected,
         job: &Job,
+        allow_wake: bool,
     ) -> IdleConnection {
         let service = Arc::downgrade(self);
         let thread = job.thread_id.clone();
@@ -272,7 +259,7 @@ impl Orchestration {
         let (take, mut requested) = tokio::sync::oneshot::channel();
         let worker = self.runtime.spawn(async move {
             let Connected::Acp(acp) = &mut connection else {
-                return Err(io::Error::other("Expected an Antigravity session"));
+                return Err(io::Error::other("Expected an ACP session"));
             };
             'listen: loop {
                 let event = tokio::select! {
@@ -284,9 +271,30 @@ impl Orchestration {
                     break;
                 };
                 if let Some(event) = event {
-                    if event.timeline_turn().is_some() {
-                        service.background_event(&thread, &instance, event)?;
+                    match event {
+                        ProviderEvent::SessionContextUsage {
+                            thread_id,
+                            model,
+                            usage,
+                        } => {
+                            service.idle_context(
+                                &thread,
+                                &instance,
+                                previous,
+                                &thread_id,
+                                model.as_deref(),
+                                usage,
+                            )?;
+                        }
+                        event if allow_wake && event.timeline_turn().is_some() => {
+                            service.background_event(&thread, &instance, event)?;
+                        }
+                        _ => {}
                     }
+                    continue;
+                }
+                if !allow_wake {
+                    acp.dismiss_wake()?;
                     continue;
                 }
                 // A wake can arrive before execute() publishes the previous run's result.
@@ -306,7 +314,46 @@ impl Orchestration {
             }
             Ok(connection)
         });
-        IdleConnection::Listening { take, worker }
+        IdleConnection { take, worker }
+    }
+
+    fn idle_context(
+        &self,
+        thread_id: &str,
+        instance: &str,
+        owner: Uuid,
+        native: &str,
+        model: Option<&str>,
+        usage: ice::orchestration::ContextUsage,
+    ) -> io::Result<()> {
+        let mut store = self.lock()?;
+        // A new run can take the connection while its listener is waiting
+        // for the store lock. Never assign that last frame to the new owner.
+        let Some(live) = store.idle_acp.get(thread_id) else {
+            return Ok(());
+        };
+        if live.run_id != owner || live.instance != instance || live.native_id != native {
+            return Ok(());
+        }
+        let Some(thread) = store.workspace.threads.get(thread_id) else {
+            return Ok(());
+        };
+        if thread.model.instance_id != instance
+            || thread.native_id.as_deref() != Some(native)
+            || model.is_some_and(|m| thread.model.model != "default" && thread.model.model != m)
+            || !thread.local_runs().last().is_some_and(|run| {
+                run.id == owner
+                    && run.model == thread.model
+                    && run.provider_thread_id.as_deref() == Some(native)
+            })
+        {
+            return Ok(());
+        }
+        let mut draft = store.workspace.clone();
+        if super::record_context(draft.thread_mut(thread_id)?, usage) {
+            self.commit(&mut store, draft)?;
+        }
+        Ok(())
     }
 
     fn start_antigravity_wake(

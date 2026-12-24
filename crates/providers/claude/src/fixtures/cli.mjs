@@ -46,6 +46,8 @@ if (args[0] === "--version") {
           models: [{ value: "sonnet", displayName: "Sonnet", supportsEffort: true, supportedEffortLevels: ["high", "xhigh"] }],
           account: { apiProvider: "firstParty" },
         });
+      } else if (frame.request.subtype === "get_context_usage") {
+        answer(frame.request_id, { totalTokens: 2450, maxTokens: 200000, autoCompactThreshold: 167000 });
       } else if (frame.request.subtype === "reload_skills") {
         answer(frame.request_id, { skills: [{ name: "review", description: "Review changes", argumentHint: "" }] });
       } else if (frame.request.subtype === "interrupt") {

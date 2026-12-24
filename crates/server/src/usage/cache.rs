@@ -33,6 +33,7 @@ struct SourceScanStats {
 }
 
 pub(super) struct Cache {
+    pub(super) workspace: super::workspace::Index,
     connection: Connection,
     files: BTreeMap<FileKey, CachedFile>,
     sources: BTreeSet<Source>,
@@ -222,6 +223,7 @@ impl Cache {
             .optional()
             .map_err(io::Error::other)?;
         Ok(Self {
+            workspace: super::workspace::Index::default(),
             connection,
             files,
             sources: BTreeSet::new(),

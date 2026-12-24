@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use serde::{Deserialize, Serialize};
 
 pub mod common;
+mod provider_failure;
 pub mod settings;
 pub mod updates;
 pub mod usage;

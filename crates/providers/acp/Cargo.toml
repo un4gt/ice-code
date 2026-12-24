@@ -10,6 +10,7 @@ ice-provider = { path = "../common" }
 jsonschema = { version = "0.33.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+time = { version = "0.3", features = ["parsing"] }
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 url.workspace = true
 uuid = { version = "1", features = ["v4"] }

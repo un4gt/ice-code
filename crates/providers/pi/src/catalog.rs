@@ -1,6 +1,7 @@
 use std::io;
 
 use ice::orchestration::{FastServiceTier, ProviderModel};
+use ice::provider::failure::{FailureCode, FailureStage, ProviderFailure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,7 +19,7 @@ pub(super) struct ModelId {
 #[derive(Deserialize)]
 pub(super) struct Model {
     #[serde(flatten)]
-    identity: ModelId,
+    pub(super) identity: ModelId,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -51,7 +52,7 @@ impl Model {
 }
 
 impl ModelId {
-    fn slug(&self) -> String {
+    pub(super) fn slug(&self) -> String {
         // Escape the provider component so e.g. ("a/b", "c") and ("a", "b/c") differ.
         format!(
             "{}/{}",
@@ -156,30 +157,50 @@ pub(super) async fn configure(
     effort: Option<&str>,
 ) -> io::Result<Model> {
     let models = available(rpc).await?;
+    if models.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            ProviderFailure::new(
+                FailureCode::ModelOptionsUnavailable,
+                FailureStage::Configure,
+            ),
+        ));
+    }
+    let selected = slug.filter(|v| *v != "default");
     let model = models
         .into_iter()
-        .find(|model| match slug.filter(|v| *v != "default") {
+        .find(|model| match selected {
             Some(slug) => model.identity.slug() == slug,
             None => state.model.as_ref() == Some(&model.identity),
         })
         .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "The selected or default Pi model is unavailable",
-            )
+            if selected.is_some() {
+                return io::Error::new(
+                    io::ErrorKind::NotFound,
+                    ProviderFailure::new(FailureCode::ModelNotOffered, FailureStage::Configure),
+                );
+            }
+            let reason = if state.model.is_none() {
+                "Pi did not report a current model. Select a model before sending."
+            } else {
+                "Pi's current model is not in its available model list. Select another model."
+            };
+            io::Error::new(io::ErrorKind::NotFound, reason)
         })?;
     if state.model.as_ref() != Some(&model.identity) {
         model.identity.select(rpc).await?.data("set_model")?;
     }
     if let Some(effort) = effort {
-        if !thinking_levels(rpc)
-            .await?
-            .iter()
-            .any(|level| level == effort)
-        {
+        let levels = thinking_levels(rpc).await?;
+        if !levels.iter().any(|level| level == effort) {
+            let code = if levels.is_empty() {
+                FailureCode::ReasoningOptionsUnavailable
+            } else {
+                FailureCode::ReasoningNotOffered
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Thinking level is unavailable for the selected Pi model",
+                ProviderFailure::new(code, FailureStage::Configure),
             ));
         }
         rpc.call(json!({"type":"set_thinking_level", "level":effort}))

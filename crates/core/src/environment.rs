@@ -17,7 +17,7 @@ pub trait EnvironmentSource: Send + Sync {
     fn identity(&self) -> &EnvironmentIdentity;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EnvironmentIdentity {
     pub id: Uuid,
     pub name: String,

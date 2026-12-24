@@ -9,7 +9,10 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use ice::orchestration::{InteractionMode, ModelSpeed, PermissionMode, ProviderModel};
+use ice::orchestration::{
+    ContextUsage, InteractionMode, ModelSpeed, PermissionMode, ProviderModel,
+};
+use ice::provider::failure::{FailureCode, FailureStage, ProviderFailure};
 use ice_provider::{
     FileInput, Provider, ProviderEvent, RequestId, ThreadRequest, Turn, TurnRequest, TurnStatus,
 };
@@ -20,9 +23,11 @@ use uuid::Uuid;
 
 mod connection;
 mod extension;
+mod freehand;
 mod question;
 mod session;
 mod updates;
+pub mod usage;
 
 pub use connection::RpcError;
 pub use extension::{Extension, Profile, TurnOutcome};
@@ -51,6 +56,9 @@ pub struct Config {
     pub command: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Required exported names. Only missing values are read from the user's shell.
+    #[serde(alias = "shellEnv")]
+    pub shell_env: Vec<String>,
     #[serde(alias = "authMethodId")]
     pub auth_method_id: Option<String>,
     #[serde(alias = "defaultModel")]
@@ -60,9 +68,13 @@ pub struct Config {
 /// Owns the agent process and one session. Keep it with the local thread to
 /// continue conversations with agents that have no cross-connection recovery.
 pub struct Acp {
+    context: ice_provider::ContextState,
+    opening_usage: BTreeMap<String, ContextUsage>,
+    idle_usage_changed: bool,
     servers: Vec<Value>,
     connection: Connection,
     cwd: PathBuf,
+    agent_name: Option<String>,
     capabilities: Capabilities,
     auth_methods: Vec<AuthMethod>,
     auth_method_id: Option<String>,
@@ -188,7 +200,11 @@ impl Acp {
             .map(|_| std::time::SystemTime::now());
         let connection = Connection::spawn(config, &profile, &cwd).await?;
         let mut acp = Self {
+            context: Default::default(),
+            opening_usage: BTreeMap::new(),
+            idle_usage_changed: false,
             connection,
+            agent_name: None,
             cwd,
             capabilities: Capabilities::default(),
             servers: Vec::new(),
@@ -255,12 +271,7 @@ impl Acp {
             .open_thread(ThreadRequest::New { cwd, model: None })
             .await
         {
-            Ok(_) if acp.profile.probe_model_efforts => acp.probe_model_efforts().await,
-            Ok(_) => acp
-                .session
-                .as_ref()
-                .map(|session| session.options.catalog())
-                .ok_or_else(|| invalid("session is unavailable")),
+            Ok(_) => acp.probe_models(config).await,
             Err(error) => Err(error),
         };
         let shutdown = acp.shutdown().await;
@@ -269,13 +280,24 @@ impl Acp {
         Ok(models)
     }
 
-    async fn probe_model_efforts(&mut self) -> io::Result<Vec<ProviderModel>> {
-        let mut models = self
+    async fn probe_models(&mut self, config: &Config) -> io::Result<Vec<ProviderModel>> {
+        let session = self
             .session
             .as_ref()
-            .ok_or_else(|| invalid("session is unavailable"))?
-            .options
-            .catalog();
+            .ok_or_else(|| invalid("The ACP session closed before model discovery"))?;
+        let mut models = session.options.catalog();
+        if !self.profile.probe_model_efforts {
+            if self.agent_name.as_deref() == Some("freehand")
+                && session.options.current_model().is_none()
+                && let [default] = models.as_mut_slice()
+                && let Some(name) = freehand::session_model(config, session).await
+            {
+                // FreeHand selects on launch. Keep the "default" wire ID so that
+                // existing threads never request an unsupported model switch.
+                default.name = name;
+            }
+            return Ok(models);
+        }
         let Some(default) = models
             .iter()
             .find(|m| m.is_default && !m.reasoning_efforts.is_empty())
@@ -355,6 +377,7 @@ impl Acp {
             self.profile.init_timeout,
             None,
         ).await?.map_err(|error| error.for_method(method))?;
+        self.agent_name = reply["agentInfo"]["name"].as_str().map(str::to_owned);
         let initialized: Initialize =
             serde_json::from_value(reply).map_err(|_| invalid("malformed initialize response"))?;
         if initialized.protocol_version != PROTOCOL_VERSION {
@@ -378,7 +401,25 @@ impl Acp {
         limit: Duration,
         mut replay: Option<&mut Session>,
     ) -> io::Result<Result<Value, RpcError>> {
-        let id = self.connection.request(method, params)?;
+        let stage = connection::request_stage(method);
+        let classify_disconnect = |error: io::Error| {
+            if let Some(stage) = stage
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+                )
+            {
+                return io::Error::new(
+                    error.kind(),
+                    ProviderFailure::new(FailureCode::AgentDisconnected, stage),
+                );
+            }
+            error
+        };
+        let id = self
+            .connection
+            .request(method, params)
+            .map_err(classify_disconnect)?;
         self.control_in_flight = true;
         let reply = timeout(limit, async {
             loop {
@@ -393,12 +434,19 @@ impl Acp {
         })
         .await
         .map_err(|_| {
+            if let Some(stage) = stage {
+                return io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    ProviderFailure::new(FailureCode::RequestTimeout, stage),
+                );
+            }
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("ACP agent did not reply to {method} before the deadline"),
             )
         })
-        .and_then(|result| result);
+        .and_then(|result| result)
+        .map_err(classify_disconnect);
         self.control_in_flight = false;
         if reply.is_err() {
             self.connection.begin_shutdown();
@@ -462,6 +510,7 @@ impl Acp {
             self.authenticate(method, RpcError::Code(AUTH_REQUIRED))
                 .await?;
             session.options = Options::default();
+            self.opening_usage.clear();
             reply = self
                 .request(method, params, REQUEST_TIMEOUT, Some(session))
                 .await?;
@@ -533,12 +582,23 @@ impl Acp {
             id,
             cwd,
             options: Options::default(),
+            options_stage: if method == "session/new" {
+                FailureStage::New
+            } else {
+                FailureStage::Resume
+            },
         };
         if let Err(error) = self.setup(method, &mut session).await {
             self.connection.begin_shutdown();
             return Err(error);
         }
         let id = session.id.clone();
+        self.context.open(&id, session.options.current_model());
+        if let Some(mut usage) = self.opening_usage.remove(&id) {
+            usage.compact_advertised = self.compact_advertised();
+            self.context.update(&id, usage);
+        }
+        self.opening_usage.clear();
         self.session = Some(session);
         if let Some(model) = model
             && let Err(error) = self.configure(&model, Options::model_change).await
@@ -552,16 +612,28 @@ impl Acp {
     async fn configure(
         &mut self,
         value: &str,
-        change: fn(&Options, &str) -> io::Result<Option<String>>,
+        change: fn(&Options, &str) -> Result<Option<String>, FailureCode>,
     ) -> io::Result<()> {
         let session = self
             .session
             .as_ref()
-            .ok_or_else(|| invalid("session is unavailable"))?;
-        let Some(id) = change(&session.options, value)? else {
+            .ok_or_else(|| invalid("No ACP session is open for changing settings"))?;
+        let Some(id) = change(&session.options, value).map_err(|code| {
+            let kind = match code {
+                FailureCode::ModelNotOffered | FailureCode::ReasoningNotOffered => {
+                    io::ErrorKind::InvalidInput
+                }
+                _ => io::ErrorKind::Unsupported,
+            };
+            io::Error::new(kind, ProviderFailure::new(code, session.options_stage))
+        })?
+        else {
             return Ok(());
         };
         let params = json!({"sessionId": session.id, "configId": id, "value": value});
+        // Usage can arrive before the configuration response. Discard the
+        // previous selection before accepting samples for the new one.
+        self.context.open(&session.id, None);
         let method = "session/set_config_option";
         let reply = self
             .request(method, params, REQUEST_TIMEOUT, None)
@@ -569,16 +641,21 @@ impl Acp {
             .map_err(|error| error.for_method(method))?;
         let response: SetupResponse = serde_json::from_value(reply)
             .map_err(|_| invalid("malformed session config response"))?;
-        let options = response
-            .config_options
-            .ok_or_else(|| invalid("config response omitted configOptions"))?;
+        let unconfirmed = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                ProviderFailure::new(FailureCode::SettingNotApplied, FailureStage::Configure),
+            )
+        };
+        let options = response.config_options.ok_or_else(unconfirmed)?;
         let session = self
             .session
             .as_mut()
-            .ok_or_else(|| invalid("session is unavailable"))?;
+            .ok_or_else(|| invalid("The ACP session closed before the setting was confirmed"))?;
         session.options = Options::parse(options)?;
+        session.options_stage = FailureStage::Configure;
         if !matches!(change(&session.options, value), Ok(None)) {
-            return Err(invalid("agent did not apply the requested session setting"));
+            return Err(unconfirmed());
         }
         Ok(())
     }
@@ -653,18 +730,29 @@ impl Acp {
             .as_ref()
             .filter(|session| session.id == request.thread_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ACP session is not open"))?;
-        if (!self.profile.allow_permission_modes
+        if !self.profile.allow_permission_modes
             && !matches!(
                 request.options.permissions,
                 None | Some(PermissionMode::Supervised)
-            ))
-            || (!self.profile.allow_plan_mode
-                && request.options.interaction_mode != InteractionMode::Default)
-            || request.options.speed == Some(ModelSpeed::Fast)
+            )
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "ACP supports supervised approvals, default interaction and agent-selected speed",
+                "This ACP provider requires supervised approvals. Select Supervised and send again.",
+            ));
+        }
+        if !self.profile.allow_plan_mode
+            && request.options.interaction_mode != InteractionMode::Default
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This ACP provider does not support plan mode. Switch to the default interaction mode.",
+            ));
+        }
+        if request.options.speed == Some(ModelSpeed::Fast) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This ACP provider cannot request Fast mode. Turn off Fast and send again.",
             ));
         }
         if request.output_instructions.is_some() {
@@ -762,6 +850,11 @@ impl Acp {
         mode: Option<PermissionMode>,
         baseline: Option<Box<dyn TurnOutcome>>,
     ) {
+        self.context.start(&turn, None);
+        if let Some(session) = &mut self.session {
+            session.options_stage = FailureStage::Configure;
+        }
+        self.idle_usage_changed = false;
         let continuation = request_id.is_none();
         if let Some((owner, updates)) = self.idle_updates.take() {
             for (id, tool) in updates.tools {
@@ -792,6 +885,16 @@ impl Acp {
         loop {
             if let Some(event) = self.events.pop_front() {
                 return Ok(Some(event));
+            }
+            if std::mem::take(&mut self.idle_usage_changed)
+                && let Some(session) = &self.session
+                && let Some(usage) = self.context.get(&session.id)
+            {
+                return Ok(Some(ProviderEvent::SessionContextUsage {
+                    thread_id: session.id.clone(),
+                    model: session.options.current_model().map(str::to_owned),
+                    usage: usage.clone(),
+                }));
             }
             let frame = self.connection.receive().await?;
             let candidate = match &frame {
@@ -937,7 +1040,7 @@ impl Acp {
         self.check_control()?;
         loop {
             if let Some(event) = self.events.pop_front() {
-                return Ok(event);
+                return Ok(self.context.observe(event));
             }
             let deadline = self
                 .active
@@ -997,7 +1100,7 @@ impl Acp {
                     .is_some_and(|active| active.request_id.as_ref() == Some(&id))
                 {
                     if let (Some(active), Ok(response)) = (&self.active, &outcome)
-                        && let Some(last) = parse_usage(response.get("usage"))
+                        && let Some(last) = usage::prompt_usage(&response["usage"])
                     {
                         self.events.push_back(ProviderEvent::Usage {
                             turn: active.turn.clone(),
@@ -1050,6 +1153,63 @@ impl Acp {
                 self.ask(id, &params, question, title)
             }
             Message::Call(id, _, _) => self.connection.reject(&id, -32601, "Method not found"),
+        }
+    }
+
+    fn compact_advertised(&self) -> bool {
+        self.inventory.as_ref().is_some_and(|inventory| {
+            inventory
+                .slash_commands
+                .iter()
+                .any(|cmd| cmd.name.trim_start_matches('/') == "compact")
+        })
+    }
+
+    fn publish_context(&mut self, id: &str, usage: ContextUsage) {
+        if let Some(active) = &self.active {
+            self.events.push_back(ProviderEvent::ContextUsage {
+                turn: active.turn.clone(),
+                usage,
+            });
+        } else if self.context.update(id, usage) {
+            self.idle_usage_changed = true;
+        }
+    }
+
+    fn receive_context(&mut self, id: &str, update: &Value, opening: Option<&Session>) {
+        let Some(used_tokens) = update["used"].as_u64() else {
+            return;
+        };
+        let mut usage = ContextUsage {
+            used_tokens,
+            max_tokens: update["size"].as_u64().filter(|size| *size > 0),
+            compact_advertised: self.compact_advertised(),
+            cost: serde_json::from_value::<ice::orchestration::ContextCost>(update["cost"].clone())
+                .ok()
+                .filter(|cost| {
+                    cost.amount.as_f64().is_some_and(|v| v >= 0.0)
+                        && !cost.currency.trim().is_empty()
+                        && cost.currency.len() <= 32
+                }),
+            ..Default::default()
+        };
+        if let Some(opening) = opening {
+            // session/new has no ID until its reply. Only the confirmed
+            // session will retain samples received during this handshake.
+            if !opening.id.is_empty() && opening.id != id {
+                return;
+            }
+            let previous = self.opening_usage.get(id);
+            if previous.is_some() || self.opening_usage.len() < connection::QUEUE_SIZE {
+                usage.retain_window(previous);
+                self.opening_usage.insert(id.to_owned(), usage);
+            }
+        } else if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.id == id)
+        {
+            self.publish_context(id, usage);
         }
     }
 
@@ -1124,7 +1284,19 @@ impl Acp {
                         }
                     }
                     self.inventory = Some(inventory);
+                    if let Some(mut usage) = self.context.get(id).cloned()
+                        && usage.compact_advertised != self.compact_advertised()
+                    {
+                        usage.compact_advertised = self.compact_advertised();
+                        self.publish_context(id, usage);
+                    }
                     return Ok(());
+                }
+                let update = &params["update"];
+                if update["sessionUpdate"] == "usage_update"
+                    && let Some(id) = params["sessionId"].as_str().filter(|id| !id.is_empty())
+                {
+                    self.receive_context(id, update, replay.as_deref());
                 }
                 let is_replay = replay.is_some();
                 let Some(session) = replay.or(self.session.as_mut()) else {
@@ -1133,45 +1305,16 @@ impl Acp {
                 if params["sessionId"].as_str() != Some(&session.id) {
                     return Ok(());
                 }
-                let update = &params["update"];
                 if update["sessionUpdate"] == "usage_update"
                     && let Some(active) = &self.active
+                    && let Some(last) = usage::prompt_usage(&update["usage"])
+                        .or_else(|| usage::prompt_usage(update))
                 {
-                    if let Some(used_tokens) = update["used"].as_u64() {
-                        self.events.push_back(ProviderEvent::ContextUsage {
-                            turn: active.turn.clone(),
-                            usage: ice::orchestration::ContextUsage {
-                                used_tokens,
-                                max_tokens: update["size"].as_u64().filter(|size| *size > 0),
-                                compact_advertised: self.inventory.as_ref().is_some_and(
-                                    |inventory| {
-                                        inventory.slash_commands.iter().any(|cmd| {
-                                            cmd.name.trim_start_matches('/') == "compact"
-                                        })
-                                    },
-                                ),
-                                cost: serde_json::from_value::<ice::orchestration::ContextCost>(
-                                    update["cost"].clone(),
-                                )
-                                .ok()
-                                .filter(|cost| {
-                                    cost.amount.as_f64().is_some_and(|v| v >= 0.0)
-                                        && !cost.currency.trim().is_empty()
-                                        && cost.currency.len() <= 32
-                                }),
-                                ..Default::default()
-                            },
-                        });
-                    }
-                    if let Some(last) =
-                        parse_usage(update.get("usage")).or_else(|| parse_usage(Some(update)))
-                    {
-                        self.events.push_back(ProviderEvent::Usage {
-                            turn: active.turn.clone(),
-                            total: last,
-                            last,
-                        });
-                    }
+                    self.events.push_back(ProviderEvent::Usage {
+                        turn: active.turn.clone(),
+                        total: last,
+                        last,
+                    });
                 }
                 if let Some(active) = &mut self.active
                     && active.settled_activity.is_some()
@@ -1198,8 +1341,18 @@ impl Acp {
                     let prev_model = session.options.current_model().map(str::to_owned);
                     let prev_effort = session.options.current_effort().map(str::to_owned);
                     session.options = Options::parse(options.clone())?;
+                    if !is_replay {
+                        session.options_stage = FailureStage::Configure;
+                    }
                     let new_model = session.options.current_model().map(str::to_owned);
                     let new_effort = session.options.current_effort().map(str::to_owned);
+                    if !is_replay
+                        && self.active.is_none()
+                        && new_model != prev_model
+                        && !self.control_in_flight
+                    {
+                        self.context.open(&session.id, new_model.as_deref());
+                    }
                     if !is_replay
                         && let Some(active) = &self.active
                         && (new_model != prev_model || new_effort != prev_effort)
@@ -1423,6 +1576,10 @@ impl Acp {
 }
 
 impl Provider for Acp {
+    fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage> {
+        self.context.get(thread_id)
+    }
+
     fn open_thread<'a>(
         &'a mut self,
         request: ThreadRequest<'a>,
@@ -1529,25 +1686,14 @@ impl Provider for Acp {
     }
 }
 
-fn parse_usage(value: Option<&Value>) -> Option<ice::orchestration::TokenUsage> {
-    let usage = value?;
-    let input = usage["inputTokens"].as_u64()?;
-    let output = usage["outputTokens"].as_u64()?;
-    Some(ice::orchestration::TokenUsage {
-        input_tokens: input,
-        output_tokens: output,
-        cached_input_tokens: usage["cachedReadTokens"].as_u64().unwrap_or_default(),
-    })
-}
-
 fn prompt_status(reply: Result<Value, RpcError>) -> io::Result<TurnStatus> {
     let response = match reply {
         Ok(response) => response,
         Err(RpcError::Code(-32800)) => return Ok(TurnStatus::Interrupted),
         Err(error) => {
-            return Ok(TurnStatus::Failed {
-                message: Some(error.for_method("session/prompt").to_string()),
-            });
+            return Ok(TurnStatus::ProviderFailed(
+                error.failure(FailureStage::Prompt),
+            ));
         }
     };
     let failure = match response["stopReason"].as_str() {

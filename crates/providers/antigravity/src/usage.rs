@@ -107,7 +107,7 @@ pub(super) async fn read(launch: &Launch) -> io::Result<UsageLimits> {
                     "Sign in to this instance to check subscription quota",
                 ));
             }
-            return Err(io::Error::other("Antigravity quota command failed"));
+            return Err(io::Error::other("Antigravity's usage command exited unsuccessfully. Check its CLI log and retry the quota refresh."));
         }
         parse(&bytes)
     })
@@ -134,8 +134,16 @@ fn parse(data: &[u8]) -> io::Result<UsageLimits> {
             "Antigravity quota command returned invalid JSON or missing fields",
         )
     })?;
-    if output.status != "SUCCESS" || output.command.name != "usage" {
-        return Err(io::Error::other("Antigravity quota unavailable"));
+    if output.command.name != "usage" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The Antigravity CLI returned a different command's result instead of quota data.",
+        ));
+    }
+    if output.status != "SUCCESS" {
+        return Err(io::Error::other(
+            "Antigravity reported that the quota lookup failed. Check the CLI log and retry.",
+        ));
     }
     let description = non_empty(output.command.data.description);
     let mut windows = Vec::new();

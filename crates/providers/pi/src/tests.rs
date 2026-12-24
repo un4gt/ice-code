@@ -234,9 +234,14 @@ async fn workspace_skill_and_compaction_use_pi_controls() -> io::Result<()> {
     let (mut pi, id) = fixture.fresh().await?;
     let prompt = pi.skill_prompt("See $guide").await?;
     assert!(prompt.contains("Follow this guide.") && !prompt.contains("---"));
+    assert_eq!(
+        pi.context_usage(&id).map(|usage| usage.used_tokens),
+        Some(0)
+    );
     let turn = start(&mut pi, &id, "/compact retain decisions").await?;
     let (events, status) = terminal(&mut pi, &turn).await?;
     assert_eq!(status, TurnStatus::Completed);
+    assert!(pi.context_usage(&id).is_none());
     let compactions: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -476,6 +481,12 @@ async fn delivers_questions_before_prompt_ack_and_reconciles_streamed_items() ->
     );
     let (events, status) = terminal(&mut pi, &turn).await?;
     assert_eq!(status, TurnStatus::Completed);
+    let usage = pi.context_usage(&id).expect("Pi session stats");
+    assert_eq!(
+        (usage.used_tokens, usage.max_tokens),
+        (321, Some(1_000_000))
+    );
+    assert!(pi.context_usage("other-session").is_none());
     let deltas: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -500,7 +511,16 @@ async fn delivers_questions_before_prompt_ack_and_reconciles_streamed_items() ->
             .count(),
         1
     );
-    assert!(events.iter().any(|event| matches!(event, ProviderEvent::Usage { last, .. } if *last == TokenUsage { input_tokens: 10, cached_input_tokens: 2, output_tokens: 3 })));
+    let expected_usage = TokenUsage {
+        input_tokens: 10,
+        cached_input_tokens: 2,
+        cache_creation_tokens: 1,
+        output_tokens: 3,
+        reasoning_tokens: 0,
+    };
+    assert!(events.iter().any(
+        |event| matches!(event, ProviderEvent::Usage { last, .. } if *last == expected_usage)
+    ));
     assert!(events.iter().any(|event| matches!(event, ProviderEvent::Activity { item, .. } if item.status == ActivityStatus::Completed && item.detail.as_deref() == Some("-旧\n+新"))));
     assert!(events.iter().any(|event| matches!(event, ProviderEvent::Activity { item, .. } if item.status == ActivityStatus::Completed && item.detail.as_deref() == Some("完整思考"))));
     assert!(
@@ -648,6 +668,8 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
         let thread = pi
             .open_thread(ThreadRequest::New { cwd, model: None })
             .await?;
+        let initial = pi.context_usage(&thread).expect("initial native Pi stats");
+        assert_eq!((initial.used_tokens, initial.max_tokens), (0, Some(16384)));
         let options = TurnOptions {
             speed: Some(ModelSpeed::Fast),
             ..full_access()
@@ -669,6 +691,8 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
         assert!(events.iter().any(
             |event| matches!(event, ProviderEvent::TextCompleted { text, .. } if text == "原生首轮")
         ));
+        let usage = pi.context_usage(&thread).cloned().expect("native Pi stats");
+        assert_eq!(usage.max_tokens, Some(16384));
         pi.shutdown().await?;
 
         let mut resumed = Pi::connect(&config, cwd, cwd, INSTANCE).await?;
@@ -678,6 +702,7 @@ async fn real_pi_rpc_discovers_models_and_restores_context() -> io::Result<()> {
                 .await?,
             thread
         );
+        assert_eq!(resumed.context_usage(&thread), Some(&usage));
         let turn = start(&mut resumed, &thread, "native-next").await?;
         let (events, status) = terminal(&mut resumed, &turn).await?;
         assert_eq!(status, TurnStatus::Completed);

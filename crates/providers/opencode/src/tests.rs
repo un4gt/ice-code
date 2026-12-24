@@ -292,8 +292,8 @@ async fn route(
                 json!([])
             } else {
                 json!([
-                    {"id":"family/model","providerID":"fake","name":"Fixture Model","variants":[{"id":"high"}],"enabled":true},
-                    {"id":"speed-route-42","providerID":"fake","name":"Fixture Fast","variants":[{"id":"high"}],"enabled":true,
+                    {"id":"family/model","providerID":"fake","name":"Fixture Model","limit":{"context":32000},"variants":[{"id":"high"}],"enabled":true},
+                    {"id":"speed-route-42","providerID":"fake","name":"Fixture Fast","limit":{"context":128000,"input":96000},"variants":[{"id":"high"}],"enabled":true,
                      "experimental":{"speed":{"base":"family/model","id":"fast","faster":true}}},
                     {"id":"family/model","providerID":"other","name":"Variant only","variants":[{"id":"fast"}],"enabled":true},
                     {"id":"hidden","providerID":"fake","name":"Disabled","variants":[],"enabled":false}
@@ -639,6 +639,11 @@ async fn location_catalog_prompt_approvals_and_final_events() -> io::Result<()> 
     fixture.emit("session.execution.succeeded", json!({"sessionID":session}));
     let (status, events) = settle(&mut provider).await?;
     assert_eq!(status, TurnStatus::Completed);
+    let usage = provider
+        .context_usage(&session)
+        .expect("last successful step");
+    assert_eq!((usage.used_tokens, usage.max_tokens), (13, Some(96000)));
+    assert!(provider.context_usage("ses_other").is_none());
     let standard = TurnOptions {
         speed: Some(ModelSpeed::Standard),
         ..Default::default()
@@ -661,7 +666,7 @@ async fn location_catalog_prompt_approvals_and_final_events() -> io::Result<()> 
     );
     assert!(events.iter().any(
         |event| matches!(event, ProviderEvent::Usage { last, .. } if *last ==
-        TokenUsage { input_tokens: 7, cached_input_tokens: 2, output_tokens: 7 })
+        TokenUsage { input_tokens: 7, cached_input_tokens: 2, cache_creation_tokens: 1, output_tokens: 7, reasoning_tokens: 1 })
     ));
     let patch = events
         .iter()
@@ -907,6 +912,18 @@ async fn native_stdio_handshake_and_persistent_resume() -> io::Result<()> {
         models.len()
     );
     let mut provider = owned.attach(&cwd).await?;
+    let mut with_window = 0;
+    for model in &models {
+        let selected = ModelRef::parse(&model.slug, None)?;
+        if owned
+            .context_window(&provider.cwd, &selected)
+            .await
+            .is_some()
+        {
+            with_window += 1;
+        }
+    }
+    eprintln!("{with_window} models reported a context window");
     let mut events = Stream::subscribe(&owned.api).await?;
     let session = provider
         .open_thread(ThreadRequest::New {

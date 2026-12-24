@@ -525,12 +525,18 @@ impl Orchestration {
         enabled: Option<bool>,
     ) -> io::Result<()> {
         if !registry::instances(&self.config)?.contains_key(id) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "Unknown provider"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Cannot update project settings. The selected provider is missing from this environment. Refresh the provider list.",
+            ));
         }
         self.update_environment(|workspace, settings| {
             for project in projects {
                 if !workspace.projects.contains_key(project) {
-                    return Err(io::Error::new(io::ErrorKind::NotFound, "Unknown project"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "Cannot update provider settings. The project was not found in the current environment.",
+                    ));
                 }
                 let overrides = &mut settings.preferences.project_settings_overrides;
                 let record = overrides.entry(project.clone()).or_default();
@@ -556,7 +562,10 @@ impl Orchestration {
             let mut changed = BTreeMap::new();
             for (project, entry) in patch {
                 if !workspace.projects.contains_key(&project) {
-                    return Err(io::Error::new(io::ErrorKind::NotFound, "Unknown project"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "Cannot update provider settings. The project was not found in the current environment.",
+                    ));
                 }
                 let overrides = &mut settings.preferences.project_settings_overrides;
                 let previous = overrides.get(&project).cloned().unwrap_or_default();

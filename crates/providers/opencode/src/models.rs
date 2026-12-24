@@ -19,8 +19,15 @@ pub(super) struct ModelInfo {
     name: String,
     pub(super) enabled: bool,
     variants: Vec<Variant>,
+    limit: Option<Limit>,
     #[serde(default)]
     experimental: Experimental,
+}
+
+#[derive(Deserialize)]
+struct Limit {
+    input: Option<u64>,
+    context: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -74,7 +81,7 @@ impl ModelRef {
         self.provider_id == other.provider_id && self.id != other.id
     }
 
-    fn slug(&self) -> String {
+    pub(super) fn slug(&self) -> String {
         format!("{}/{}", self.provider_id, self.id)
     }
 }
@@ -95,6 +102,15 @@ pub(super) struct Models {
 }
 
 impl Models {
+    pub(super) fn window(&self, model: &ModelRef) -> Option<u64> {
+        let index = self.by_slug.get(&model.slug())?;
+        let limit = self.entries[*index].limit.as_ref()?;
+        limit
+            .input
+            .filter(|n| *n > 0)
+            .or_else(|| limit.context.filter(|n| *n > 0))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -175,7 +191,10 @@ impl Models {
             ModelSpeed::Fast => self.fast_by_base.get(base.as_ref().unwrap_or(&slug)),
         }
         .ok_or_else(|| {
-            super::invalid("The selected OpenCode speed is unavailable for this model")
+            super::invalid(match speed {
+                ModelSpeed::Standard => "OpenCode did not list the base model for this Fast variant. Refresh models or choose a standard model.",
+                ModelSpeed::Fast => "OpenCode did not list a Fast variant for this model. Turn off Fast or choose another model.",
+            })
         })?;
         self.entries[*target].select(model)
     }

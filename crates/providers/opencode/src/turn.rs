@@ -64,14 +64,14 @@ struct Cursor {
 }
 
 impl ActiveTurn {
-    pub(super) fn new(turn: Turn, stream: Stream) -> Self {
+    pub(super) fn new(turn: Turn, stream: Stream, window: Option<u64>) -> Self {
         let pending_input = HashSet::from([turn.turn_id.clone()]);
         Self {
             turn,
             requests: Pending::default(),
             events: VecDeque::new(),
             stream: Some(stream),
-            projection: Projection::default(),
+            projection: Projection::new(window),
             pending_input,
             command_boundary: None,
             snapshot_at: Some(Instant::now() + DELIVERY_CHECK),

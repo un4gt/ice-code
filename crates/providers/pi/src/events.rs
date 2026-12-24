@@ -265,7 +265,9 @@ impl Transcript {
                 .saturating_add(cached)
                 .saturating_add(usage["cacheWrite"].as_u64().unwrap_or_default()),
             cached_input_tokens: cached,
+            cache_creation_tokens: usage["cacheWrite"].as_u64().unwrap_or_default(),
             output_tokens: usage["output"].as_u64().unwrap_or_default(),
+            reasoning_tokens: 0,
         };
         if last != TokenUsage::default() {
             self.usage.add(last);
@@ -291,7 +293,9 @@ impl Transcript {
                 if let Some(detail) = detail {
                     self.status = Some(failure(&detail));
                 } else if !matches!(self.status, Some(TurnStatus::Failed { message: Some(_) })) {
-                    self.status = Some(failure("Pi reported a model error"));
+                    self.status = Some(failure(
+                        "Pi stopped generation without a shareable error detail. Check the Pi provider logs for this turn.",
+                    ));
                 }
             }
             Some("length") => self.status = Some(failure("Pi reached the model output limit")),

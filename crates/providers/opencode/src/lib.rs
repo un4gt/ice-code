@@ -85,6 +85,7 @@ impl Config {
 }
 
 pub struct OpenCode {
+    context: ice_provider::ContextState,
     managed_servers: Vec<String>,
     instance: Option<Arc<Instance>>,
     cwd: PathBuf,
@@ -171,6 +172,7 @@ impl OpenCode {
 
     fn attached(instance: Arc<Instance>, cwd: PathBuf) -> Self {
         Self {
+            context: Default::default(),
             instance: Some(instance),
             managed_servers: Vec::new(),
             cwd,
@@ -243,7 +245,11 @@ impl OpenCode {
         Ok(info)
     }
 
-    async fn prepare_turn(&self, instance: &Instance, request: &TurnRequest<'_>) -> io::Result<()> {
+    async fn prepare_turn(
+        &self,
+        instance: &Instance,
+        request: &TurnRequest<'_>,
+    ) -> io::Result<Option<ModelRef>> {
         let session = request.thread_id;
         if self
             .session
@@ -313,40 +319,42 @@ impl OpenCode {
         }
 
         let effort = request.options.reasoning_effort.as_deref();
-        let model = match request.model {
-            Some(model) => Some(ModelRef::parse(model, effort)?),
+        let mut model = match request.model {
+            Some(model) => ModelRef::parse(model, effort)?,
             None if effort.is_some() || request.options.speed.is_some() => {
                 let mut model = match info.model {
                     Some(model) => model,
                     None => instance
                         .default_model(&self.cwd)
                         .await?
-                        .ok_or_else(|| invalid("OpenCode has no default model"))?,
+                        .ok_or_else(|| invalid("OpenCode returned no session or project default model. Select a model before changing speed or reasoning."))?,
                 };
                 if let Some(effort) = effort {
                     model.variant = Some(effort.to_owned());
                 }
-                Some(model)
+                model
             }
-            None => None,
+            None => return Ok(info.model),
         };
-        if let Some(mut model) = model {
-            if request.options.speed.is_some() || request.model.is_some() {
-                instance
-                    .apply_speed(&self.cwd, &mut model, request.options.speed)
-                    .await?;
-            }
-            Api::empty(
-                api.request(Method::POST, &["session", session, "model"])
-                    .json(&json!({"model": model})),
-            )
-            .await?;
+        if request.options.speed.is_some() || request.model.is_some() {
+            instance
+                .apply_speed(&self.cwd, &mut model, request.options.speed)
+                .await?;
         }
-        Ok(())
+        Api::empty(
+            api.request(Method::POST, &["session", session, "model"])
+                .json(&json!({"model": model})),
+        )
+        .await?;
+        Ok(Some(model))
     }
 }
 
 impl Provider for OpenCode {
+    fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage> {
+        self.context.get(thread_id)
+    }
+
     fn open_thread<'a>(
         &'a mut self,
         request: ThreadRequest<'a>,
@@ -394,6 +402,7 @@ impl Provider for OpenCode {
             {
                 self.session = Some(instance.bind(info.id.clone())?);
             }
+            self.context.open(&info.id, None);
             Ok(info.id)
         })
     }
@@ -402,8 +411,14 @@ impl Provider for OpenCode {
         Box::pin(async move {
             let instance = self.instance()?;
             let files = attachments(request.files).await?;
-            self.prepare_turn(&instance, &request).await?;
-            let stream = Stream::subscribe(&instance.api).await?;
+            let model = self.prepare_turn(&instance, &request).await?;
+            let (stream, window) = tokio::join!(Stream::subscribe(&instance.api), async {
+                match &model {
+                    Some(model) => instance.context_window(&self.cwd, model).await,
+                    None => None,
+                }
+            });
+            let stream = stream?;
             let turn = Turn {
                 thread_id: request.thread_id.to_owned(),
                 turn_id: format!("msg_{}", Uuid::new_v4().simple()),
@@ -451,7 +466,7 @@ impl Provider for OpenCode {
                     .first()
                     .and_then(|m| m["id"].as_str())
                     .map(str::to_owned);
-                self.active = Some(ActiveTurn::new(turn.clone(), stream));
+                self.active = Some(ActiveTurn::new(turn.clone(), stream, window));
                 self.active(&turn)?.command(boundary, endpoint == "compact");
                 Api::send(
                     instance
@@ -462,7 +477,7 @@ impl Provider for OpenCode {
                 .await
                 .map(|_| ())
             } else {
-                self.active = Some(ActiveTurn::new(turn.clone(), stream));
+                self.active = Some(ActiveTurn::new(turn.clone(), stream, window));
                 submit(
                     &instance.api,
                     &turn,
@@ -483,6 +498,8 @@ impl Provider for OpenCode {
                 // input. Keep the same ID for history/inbox reconciliation.
                 self.active(&turn)?.check_delivery();
             }
+            self.context
+                .start(&turn, model.as_ref().map(ModelRef::slug).as_deref());
             Ok(turn)
         })
     }
@@ -576,7 +593,7 @@ impl Provider for OpenCode {
             if matches!(result, ProviderEvent::TurnFinished { .. }) {
                 self.active = None;
             }
-            Ok(result)
+            Ok(self.context.observe(result))
         })
     }
 }

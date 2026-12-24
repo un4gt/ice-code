@@ -1,10 +1,11 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs, io,
     path::{Path, PathBuf},
 };
 
 use ice::{config::ConfigFile, provider::instance::AntigravityAuth, runtime::resolve_path};
+use ice_provider_acp::usage::Scope;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::{
@@ -24,6 +25,7 @@ pub(super) enum Format {
 pub(super) struct Discovered {
     pub(super) sources: BTreeSet<Source>,
     pub(super) providers: BTreeSet<Provider>,
+    pub(super) acp: BTreeMap<String, Scope>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -100,6 +102,13 @@ impl Source {
                     continue;
                 };
                 if kind.is_dir() && self.format != Format::Database {
+                    if self.provider == Provider::FreeHand
+                        && !is_root
+                        && (directory.parent() != Some(self.root.as_path())
+                            || child.file_name() != "log")
+                    {
+                        continue;
+                    }
                     if self.provider == Provider::Antigravity
                         && child
                             .file_name()
@@ -132,6 +141,13 @@ impl Source {
 
     fn matches(&self, path: &Path) -> bool {
         match self.format {
+            Format::Jsonl if self.provider == Provider::FreeHand => {
+                path.file_name().is_some_and(|name| name == "journal.jsonl")
+                    && path.parent().is_some_and(|parent| {
+                        parent.ends_with("log")
+                            && parent.parent().and_then(Path::parent) == Some(&self.root)
+                    })
+            }
             Format::Jsonl if self.provider == Provider::Antigravity => {
                 path.file_name().and_then(|name| name.to_str()) == Some("transcript.jsonl")
             }
@@ -164,6 +180,7 @@ pub(super) fn discover(
     let home = resolve_path(Path::new("~")).ok();
     let mut sources = BTreeSet::new();
     let mut providers = BTreeSet::new();
+    let mut acp = BTreeMap::new();
     let mut denied = BTreeSet::new();
     for (id, instance) in instances {
         if instance.driver == ProviderDriver::Claude
@@ -185,18 +202,23 @@ pub(super) fn discover(
         if !include_other && !in_scope {
             continue;
         }
-        let provider = match instance.driver {
-            ProviderDriver::Codex => Provider::Codex,
-            ProviderDriver::Claude => Provider::Claude,
-            ProviderDriver::OpenCode => Provider::OpenCode,
-            ProviderDriver::Antigravity => Provider::Antigravity,
-            ProviderDriver::Pi => Provider::Pi,
-            ProviderDriver::Acp => continue,
-        };
+        let provider = Provider::for_driver(instance.driver, instance.command());
         if in_scope {
             providers.insert(provider);
         }
         match provider {
+            Provider::Acp => {
+                let scope = match instance
+                    .options
+                    .get("usage_scope")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some("prompt") => Scope::Prompt,
+                    _ => Scope::Session,
+                };
+                acp.insert(id, scope);
+                continue;
+            }
             Provider::OpenCode => {
                 add_managed_opencode(&mut sources, opencode::data_directory(userdata, &id))
             }
@@ -219,13 +241,18 @@ pub(super) fn discover(
             }
             _ => {}
         }
-        if include_other || matches!(provider, Provider::Codex | Provider::Claude) {
+        if include_other
+            || matches!(
+                provider,
+                Provider::Codex | Provider::Claude | Provider::FreeHand
+            )
+        {
             add_provider(&mut sources, provider, home.as_deref(), Some(&instance))?;
         }
     }
     if include_other {
         for provider in Provider::READERS {
-            if provider == Provider::Claude {
+            if matches!(provider, Provider::Claude | Provider::Acp) {
                 continue;
             }
             add_provider(&mut sources, provider, home.as_deref(), None)?;
@@ -258,7 +285,11 @@ pub(super) fn discover(
                     && source.root.starts_with(&other.root)
             })
     });
-    Ok(Discovered { sources, providers })
+    Ok(Discovered {
+        sources,
+        providers,
+        acp,
+    })
 }
 
 fn antigravity_profiles(root: &Path) -> io::Result<Vec<PathBuf>> {
@@ -369,6 +400,17 @@ fn add_provider(
     };
     let from_env = |name| environment(name).as_deref().and_then(path);
     match provider {
+        Provider::FreeHand => {
+            let directory = from_env("FREEHAND_HOME").or_else(|| {
+                provider_home
+                    .as_deref()
+                    .or(home)
+                    .map(|home| home.join(".freehand"))
+            });
+            if let Some(directory) = directory {
+                push(sources, provider, directory.join("sessions"), Format::Jsonl);
+            }
+        }
         Provider::Codex | Provider::Claude => {
             let (variable, default, child) = if provider == Provider::Codex {
                 ("CODEX_HOME", ".codex", "sessions")

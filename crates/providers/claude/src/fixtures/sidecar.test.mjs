@@ -188,7 +188,11 @@ test("streams attachments and maps SDK approvals, answers, interrupt and resume"
 
   const session = randomUUID();
   const first = start(host, session, "image", { files: [{ path: picture, image: true }, { path: file, image: false }] });
-  await finish(host, first, "completed");
+  const firstEvents = await finish(host, first, "completed");
+  const result = firstEvents.find(event => event.message?.type === "result");
+  assert.deepEqual(result.message.iceContextUsage, {
+    totalTokens: 2450, maxTokens: 200000, autoCompactThreshold: 167000,
+  });
   const prompt = await jsonFile(cwd, "fixture-prompt.json");
   assert.equal(prompt.uuid, first);
   assert.deepEqual(prompt.message.content[0], {

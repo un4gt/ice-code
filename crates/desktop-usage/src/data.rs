@@ -26,6 +26,8 @@ pub(super) fn provider_color(provider: Provider, cs: Colors) -> Color {
         Provider::Antigravity => color!(0x8c7bd1).scale_alpha(cs.opacity),
         Provider::Pi => color!(0x4d9f8a).scale_alpha(cs.opacity),
         Provider::Muse => color!(0x0866ff).scale_alpha(cs.opacity),
+        Provider::FreeHand => color!(0x9b72d8).scale_alpha(cs.opacity),
+        Provider::Acp => color!(0x309baf).scale_alpha(cs.opacity),
     }
 }
 

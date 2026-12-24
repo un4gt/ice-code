@@ -44,6 +44,7 @@ let sessionFile = probing ? undefined : path.join(args[args.indexOf("--session-d
 let model;
 let thinkingLevel = "off";
 let busy = false;
+let compacted = false;
 let resumed = false;
 let hung = false;
 let prompt;
@@ -64,6 +65,7 @@ function writeSession(message) {
 }
 
 function start(request) {
+  compacted = false;
   busy = true;
   reply(request, { disposition: "started" });
   event("agent_start");
@@ -122,7 +124,14 @@ input.on("line", async (line) => {
       ] });
       break;
     case "compact":
+      compacted = true;
       reply(request, { summary: "Fixture summary" });
+      break;
+    case "get_session_stats":
+      reply(request, { sessionId, contextUsage: {
+        tokens: compacted ? null : fs.existsSync(sessionFile) ? 321 : 0,
+        contextWindow: model === models[0] ? 1000000 : 200000,
+      } });
       break;
     case "get_state":
       if (process.env.ICE_PI_FIXTURE_GATE) {

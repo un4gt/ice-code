@@ -10,6 +10,10 @@ pub(super) struct TestProvider {
 }
 
 impl Provider for TestProvider {
+    fn context_usage(&self, _: &str) -> Option<&ice::orchestration::ContextUsage> {
+        None
+    }
+
     fn steer_turn<'a>(
         &'a mut self,
         _: &'a Turn,

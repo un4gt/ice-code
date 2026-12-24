@@ -12,6 +12,8 @@ use ice::orchestration::{
 use serde::{Deserialize, Serialize};
 
 pub mod command;
+mod context;
+pub use context::ContextState;
 pub mod discovery;
 #[cfg(windows)]
 pub mod process_tree;
@@ -31,6 +33,9 @@ pub type BackgroundReply = tokio::sync::oneshot::Sender<io::Result<serde_json::V
 /// A connected provider. The caller selects and connects the adapter before
 /// calling these methods, so provider-specific configuration stays local.
 pub trait Provider: Send {
+    /// Latest confirmed window for this native session. Never performs I/O.
+    fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage>;
+
     fn background(&mut self, _turn: &Turn, _command: BackgroundCommand, reply: BackgroundReply) {
         let _ = reply.send(Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -153,6 +158,11 @@ pub enum ProviderEvent {
         turn: Turn,
         usage: ice::orchestration::ContextUsage,
     },
+    SessionContextUsage {
+        thread_id: String,
+        model: Option<String>,
+        usage: ice::orchestration::ContextUsage,
+    },
     Usage {
         turn: Turn,
         total: TokenUsage,
@@ -236,6 +246,7 @@ impl ProviderEvent {
 pub enum TurnStatus {
     Completed,
     Interrupted,
+    ProviderFailed(ice::provider::failure::ProviderFailure),
     Failed { message: Option<String> },
     UsageLimit { message: String },
     InvalidHistory { message: String },

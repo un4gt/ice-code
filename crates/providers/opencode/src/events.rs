@@ -16,9 +16,17 @@ pub(super) struct Projection {
     snapshot_tools: HashSet<String>,
     usage_steps: HashSet<String>,
     usage: TokenUsage,
+    window: Option<u64>,
 }
 
 impl Projection {
+    pub(super) fn new(window: Option<u64>) -> Self {
+        Self {
+            window,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn compaction_started(&mut self, turn: &Turn, out: &mut VecDeque<ProviderEvent>) {
         if self.active_compaction.is_some() {
             return;
@@ -85,7 +93,8 @@ impl Projection {
         let status = match status {
             TurnStatus::Completed => ActivityStatus::Completed,
             TurnStatus::Interrupted => ActivityStatus::Interrupted,
-            TurnStatus::Failed { .. }
+            TurnStatus::ProviderFailed(_)
+            | TurnStatus::Failed { .. }
             | TurnStatus::UsageLimit { .. }
             | TurnStatus::InvalidHistory { .. } => ActivityStatus::Failed,
         };
@@ -156,9 +165,13 @@ impl Projection {
                     }
                 }
             }
-            "session.step.ended" | "session.step.failed" => {
-                self.usage(turn, message, &data["tokens"], out)
-            }
+            "session.step.ended" | "session.step.failed" => self.usage(
+                turn,
+                message,
+                &data["tokens"],
+                event.kind == "session.step.ended",
+                out,
+            ),
             kind if kind.starts_with("session.tool.") => {
                 if let Some(id) = data["id"].as_str() {
                     self.tool_event(turn, format!("{message}/tool/{id}"), kind, data, out);
@@ -179,6 +192,7 @@ impl Projection {
         let Some(id) = message["id"].as_str() else {
             return;
         };
+        let mut compacted = false;
         let mut texts = 0;
         let mut thoughts = 0;
         for part in message["content"].as_array().into_iter().flatten() {
@@ -208,17 +222,26 @@ impl Projection {
                     thoughts += 1;
                 }
                 Some("tool") => self.tool_history(turn, id, part, out),
-                Some("compaction") => self.compaction_finished(
-                    turn,
-                    Some(format!("{id}/compaction")),
-                    ActivityStatus::Completed,
-                    part["summary"].as_str().or_else(|| part["text"].as_str()),
-                    out,
-                ),
+                Some("compaction") => {
+                    compacted = true;
+                    self.compaction_finished(
+                        turn,
+                        Some(format!("{id}/compaction")),
+                        ActivityStatus::Completed,
+                        part["summary"].as_str().or_else(|| part["text"].as_str()),
+                        out,
+                    );
+                }
                 _ => {}
             }
         }
-        self.usage(turn, id, &message["tokens"], out);
+        self.usage(
+            turn,
+            id,
+            &message["tokens"],
+            !compacted && message["error"].is_null(),
+            out,
+        );
     }
 
     fn text(&mut self, turn: &Turn, item_id: String, text: &str) -> ProviderEvent {
@@ -372,6 +395,7 @@ impl Projection {
         turn: &Turn,
         assistant: &str,
         tokens: &Value,
+        succeeded: bool,
         out: &mut VecDeque<ProviderEvent>,
     ) {
         if !tokens.is_object() || !self.usage_steps.insert(assistant.into()) {
@@ -383,7 +407,9 @@ impl Projection {
                 .saturating_add(cache_read)
                 .saturating_add(count(&tokens["cache"]["write"])),
             cached_input_tokens: cache_read,
+            cache_creation_tokens: count(&tokens["cache"]["write"]),
             output_tokens: count(&tokens["output"]).saturating_add(count(&tokens["reasoning"])),
+            reasoning_tokens: count(&tokens["reasoning"]),
         };
         self.usage.add(last);
         out.push_back(ProviderEvent::Usage {
@@ -391,6 +417,18 @@ impl Projection {
             last,
             total: self.usage,
         });
+        if succeeded && tokens["input"].is_u64() {
+            // Reasoning is part of the native output budget. The accounting
+            // event above keeps its own (cumulative) billing semantics.
+            out.push_back(ProviderEvent::ContextUsage {
+                turn: turn.clone(),
+                usage: ice::orchestration::ContextUsage {
+                    used_tokens: last.input_tokens.saturating_add(count(&tokens["output"])),
+                    max_tokens: self.window,
+                    ..Default::default()
+                },
+            });
+        }
     }
 }
 

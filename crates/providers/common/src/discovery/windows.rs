@@ -76,7 +76,7 @@ pub async fn apply_codex_profile(command: &mut Command, workspace: &McpEnvironme
         let key = (shell, missing);
         let mut cache = MCP.lock().await;
         if !cache.contains_key(&key)
-            && let Some(values) = capture_mcp_variables(&key.0, &key.1).await
+            && let Some(values) = capture_named_variables(&key.0, &key.1).await
         {
             cache.insert(key.clone(), values);
         }
@@ -93,7 +93,30 @@ pub async fn apply_codex_profile(command: &mut Command, workspace: &McpEnvironme
     }
 }
 
-async fn capture_mcp_variables(shell: &Path, names: &[String]) -> Option<McpEnvironment> {
+pub(super) async fn read_shell_variables(names: &[String]) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    for shell in shells(&[]) {
+        if shell
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
+        {
+            continue;
+        }
+        if let Some(found) = capture_named_variables(&shell, names).await {
+            for (name, value) in found.0 {
+                if !value.is_empty() {
+                    values.entry(name).or_insert(value);
+                }
+            }
+        }
+        if values.len() == names.len() {
+            break;
+        }
+    }
+    values
+}
+
+async fn capture_named_variables(shell: &Path, names: &[String]) -> Option<McpEnvironment> {
     // Transport names as data. Profile chatter and stderr never become provider diagnostics.
     use base64::{Engine, engine::general_purpose::STANDARD};
     let encoded = STANDARD.encode(serde_json::to_vec(names).ok()?);

@@ -60,9 +60,29 @@ async fn acp_thread_keeps_its_instance_and_live_session_across_turns() -> io::Re
         )?;
         let first = completed(&service, &thread_id).await?;
         assert_eq!(first, "acp/mock-session");
+        let mut changes = service.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if service
+                    .read(|workspace| workspace.threads[&thread_id].context_usage())?
+                    .is_some_and(|usage| usage.used_tokens == 121 && usage.max_tokens == Some(4096))
+                {
+                    return Ok::<_, io::Error>(());
+                }
+                changes.changed().await.map_err(io::Error::other)?;
+            }
+        })
+        .await??;
         service.send(&thread_id, prompt("Second turn"))?;
         let second = completed(&service, &thread_id).await?;
         assert_eq!(first, second);
+        let runs = service.read(|workspace| workspace.threads[&thread_id].runs.clone())?;
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| {
+            run.context_usage
+                .as_ref()
+                .is_some_and(|usage| usage.used_tokens == 121)
+        }));
         let model = service.read(|workspace| workspace.threads[&thread_id].model.clone())?;
         assert_eq!(model.instance_id, "fixture");
         Ok(())
@@ -84,6 +104,86 @@ fn prompt(text: &str) -> Prompt {
         },
         output_schema: None,
     }
+}
+
+#[tokio::test]
+async fn missing_resume_options_allow_one_explicit_retry_without_duplicating_the_message()
+-> io::Result<()> {
+    use ice::provider::failure::{FailureCode, FailureStage, ProviderFailure};
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let config = ConfigFile::new(dir.join("config.toml"));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/acp/src/mock_agent.py");
+    let providers = json!({
+        "codex":{"driver":"codex","enabled":false},
+        "claude":{"driver":"claude","enabled":false},
+        "opencode":{"driver":"opencode","enabled":false},
+        "pi":{"driver":"pi","enabled":false},
+        "antigravity":{"driver":"antigravity","enabled":false},
+        "fixture":{
+            "driver":"acp",
+            "command": if cfg!(windows) { "python" } else { "python3" },
+            "args":["-I","-S","-B","-u","-X","utf8",fixture,"resume-no-options",dir,"空格 & quoted \"argv\""],
+            "env":{"ICE_ACP_MOCK":"explicit child environment"}
+        }
+    });
+    config.update_section("providers", providers, |_| Ok(()))?;
+    let service = Orchestration::open_with_config(dir, config)?;
+    let result = async {
+        service.refresh_catalog().await;
+        let model = ModelSelection {
+            instance_id: "fixture".into(),
+            model: "precise".into(),
+        };
+        service.edit(|ws| {
+            ws.add_project("p".into(), dir.into(), "Project".into(), None)?;
+            ws.open_thread("t".into(), "p".into(), "Thread".into(), model.clone())?;
+            ws.thread_mut("t")?.native_id = Some("acp/mock-session".into());
+            Ok(())
+        })?;
+        let message = prompt("Keep my selection");
+        let message_id = message.id.clone();
+        service.send("t", message)?;
+        let error = completed(&service, "t")
+            .await
+            .expect_err("missing selector");
+        assert!(error.to_string().contains("Model options"), "{error}");
+        let thread = service.read(|ws| ws.threads["t"].clone())?;
+        let run = thread
+            .retryable_unsent()
+            .ok_or_else(|| io::Error::other("missing retry action"))?;
+        assert_eq!(
+            run.provider_failure,
+            Some(ProviderFailure::new(
+                FailureCode::ModelOptionsUnavailable,
+                FailureStage::Resume
+            ))
+        );
+        assert_eq!(run.model, model);
+        assert_eq!(thread.native_id.as_deref(), Some("acp/mock-session"));
+        let received = dir.join("received-prompts");
+        assert!(!received.try_exists()?);
+        fs::write(dir.join("models-ready"), "")?;
+        service.retry_unsent("t", run.id)?;
+        assert!(service.retry_unsent("t", run.id).is_err());
+        assert_eq!(completed(&service, "t").await?, "acp/mock-session");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(received)?)?,
+            json!(["precise", "Keep my selection"])
+        );
+        let retried = service.read(|ws| ws.threads["t"].clone())?;
+        assert_eq!(retried.runs.len(), 1);
+        assert_ne!(retried.runs[0].id, run.id);
+        assert_eq!(retried.runs[0].message_id, message_id);
+        assert_eq!(retried.runs[0].model, model);
+        assert_eq!(retried.runs[0].options, run.options);
+        assert!(retried.runs[0].provider_failure.is_none());
+        assert!(retried.retryable_unsent().is_none());
+        Ok(())
+    }
+    .await;
+    service.shutdown().await;
+    result
 }
 
 async fn completed(service: &Orchestration, thread_id: &str) -> io::Result<String> {

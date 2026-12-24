@@ -136,6 +136,8 @@ fn read_line(
 struct State {
     session: String,
     codex: Codex,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    freehand_model: String,
 }
 
 fn parse(
@@ -169,6 +171,9 @@ fn parse(
             contains(line, b"\"input_tokens\"") || contains(line, b"\"output_tokens\"")
         }
         Provider::Pi => contains(line, b"\"usage\"") || contains(line, b"\"session\""),
+        Provider::FreeHand => {
+            contains(line, b"\"model_call\"") || contains(line, b"\"cache_keepalive\"")
+        }
         _ => false,
     };
     if !relevant {
@@ -184,6 +189,17 @@ fn parse(
         Provider::Claude => parse_claude(&value, records),
         Provider::Antigravity => parse_antigravity(&value, records),
         Provider::Pi => parse_pi(&value, state, records),
+        Provider::FreeHand => {
+            if let Some(record) =
+                ice_provider_acp::usage::freehand_record(&value, &mut state.freehand_model)
+            {
+                records.push(record);
+            } else if value["kind"] == "model_call"
+                || (value["kind"] == "cache_keepalive" && value["ok"] == true)
+            {
+                *malformed_lines = malformed_lines.saturating_add(1);
+            }
+        }
         _ => {}
     }
     // Keep carrying metadata and counters across dates even when their usage has expired.

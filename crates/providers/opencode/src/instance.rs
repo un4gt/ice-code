@@ -29,6 +29,7 @@ pub struct Instance {
     version: String,
     process: Process,
     sessions: Arc<Mutex<HashSet<String>>>,
+    recent_catalog: Mutex<Option<(PathBuf, std::time::Instant, Arc<Models>)>>,
 }
 
 pub(super) struct SessionLease {
@@ -117,6 +118,7 @@ impl Instance {
             version,
             process,
             sessions: Arc::default(),
+            recent_catalog: Mutex::default(),
         }))
     }
 
@@ -174,7 +176,7 @@ impl Instance {
         Ok(inventory)
     }
 
-    async fn enabled_models(&self, directory: &Path) -> io::Result<Models> {
+    async fn enabled_models(&self, directory: &Path) -> io::Result<Arc<Models>> {
         let directory_arg = wire_path(directory)?;
         let mut models = Vec::new();
         for attempt in 0..CATALOG_ATTEMPTS {
@@ -194,7 +196,32 @@ impl Instance {
             }
             sleep(Duration::from_millis(500)).await;
         }
-        Ok(Models::new(models))
+        let models = Arc::new(Models::new(models));
+        if let Ok(mut recent) = self.recent_catalog.lock() {
+            *recent = Some((
+                directory.to_owned(),
+                std::time::Instant::now(),
+                models.clone(),
+            ));
+        }
+        Ok(models)
+    }
+
+    pub(super) async fn context_window(&self, directory: &Path, model: &ModelRef) -> Option<u64> {
+        // Reuse the catalog used to select the speed route, including its
+        // actual provider/model ID. Never reuse limits across directories.
+        if let Ok(recent) = self.recent_catalog.lock()
+            && let Some((path, time, models)) = recent.as_ref()
+            && path == directory
+            && time.elapsed() < Duration::from_secs(60)
+        {
+            return models.window(model);
+        }
+        timeout(Duration::from_millis(800), self.enabled_models(directory))
+            .await
+            .ok()?
+            .ok()?
+            .window(model)
     }
 
     pub async fn catalog(&self, cwd: &Path) -> io::Result<Vec<ProviderModel>> {

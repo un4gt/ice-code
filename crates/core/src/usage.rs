@@ -1,5 +1,5 @@
 //! Usage records, snapshots and pricing shared by clients and collectors.
-use crate::environment::EnvironmentIdentity;
+use crate::{environment::EnvironmentIdentity, provider::ProviderDriver};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,14 +17,18 @@ pub enum Provider {
     Claude,
     Grok,
     Cursor,
+    #[serde(alias = "opencode")]
     OpenCode,
     Antigravity,
     Pi,
     Muse,
+    #[serde(rename = "freehand")]
+    FreeHand,
+    Acp,
 }
 
 impl Provider {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Codex,
         Self::Claude,
         Self::Grok,
@@ -33,14 +37,37 @@ impl Provider {
         Self::Antigravity,
         Self::Pi,
         Self::Muse,
+        Self::FreeHand,
+        Self::Acp,
     ];
-    pub const READERS: [Self; 5] = [
+    pub const READERS: [Self; 7] = [
         Self::Codex,
         Self::Claude,
         Self::OpenCode,
         Self::Antigravity,
         Self::Pi,
+        Self::FreeHand,
+        Self::Acp,
     ];
+
+    /// Select one authoritative history per driver, even if it also speaks ACP.
+    pub fn for_driver(driver: ProviderDriver, command: Option<&str>) -> Self {
+        match driver {
+            ProviderDriver::Codex => Self::Codex,
+            ProviderDriver::Claude => Self::Claude,
+            ProviderDriver::OpenCode => Self::OpenCode,
+            ProviderDriver::Antigravity => Self::Antigravity,
+            ProviderDriver::Pi => Self::Pi,
+            ProviderDriver::Acp => {
+                let program = command.unwrap_or_default().trim().trim_matches('"');
+                let binary = program.rsplit(['/', '\\']).next().unwrap_or_default();
+                match binary.to_ascii_lowercase().as_str() {
+                    "freehand" | "freehand.exe" | "freehand.cmd" | "freehand.bat" => Self::FreeHand,
+                    _ => Self::Acp,
+                }
+            }
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -52,6 +79,8 @@ impl Provider {
             Self::Antigravity => "Antigravity",
             Self::Pi => "Pi",
             Self::Muse => "Muse Code",
+            Self::FreeHand => "FreeHand",
+            Self::Acp => "ACP",
         }
     }
 }

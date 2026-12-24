@@ -89,7 +89,8 @@ impl Updates {
         let final_status = match status {
             TurnStatus::Completed => ActivityStatus::Completed,
             TurnStatus::Interrupted => ActivityStatus::Interrupted,
-            TurnStatus::Failed { .. }
+            TurnStatus::ProviderFailed(_)
+            | TurnStatus::Failed { .. }
             | TurnStatus::UsageLimit { .. }
             | TurnStatus::InvalidHistory { .. } => ActivityStatus::Failed,
         };

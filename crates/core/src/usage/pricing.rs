@@ -14,6 +14,28 @@ pub struct PriceOverride {
 }
 
 impl PriceOverride {
+    pub fn resolve<'a>(
+        overrides: Option<&'a BTreeMap<String, Self>>,
+        model: &'a str,
+    ) -> (&'a str, Option<&'a Self>) {
+        let Some(overrides) = overrides else {
+            return (model, None);
+        };
+        let mut target = model;
+        let mut remaining = overrides.len();
+        while let Some(price) = overrides.get(target) {
+            let Some(mapped) = price.map_to.as_deref() else {
+                return (target, Some(price));
+            };
+            if remaining == 0 {
+                return (model, None);
+            }
+            remaining -= 1;
+            target = mapped;
+        }
+        (target, None)
+    }
+
     fn rates(&self) -> Option<Rates> {
         let valid = |value: Option<f64>| value.filter(|value| value.is_finite() && *value >= 0.0);
         let input = valid(self.input)?;

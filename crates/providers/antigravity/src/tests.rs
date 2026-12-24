@@ -47,7 +47,11 @@ async fn default_provider_uses_the_environment_login_and_quota() -> io::Result<(
         .await
         .expect_err("missing login");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(error.to_string(), "Sign-in required");
+    assert_eq!(
+        ProviderFailure::from_io(&error).map(|f| f.code),
+        Some(FailureCode::AuthRequired)
+    );
+    assert!(!error.to_string().contains("message was not sent"));
     let cmd = launch.acp_command()?;
     let ssh = cmd
         .as_std()
@@ -164,7 +168,10 @@ async fn account_login_and_quota_are_scoped_to_profile() -> io::Result<()> {
         .expect_err("signed-out Google Account should require sign-in");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
     assert_eq!(signed_out.auth, AuthStatus::Unauthenticated);
-    assert_eq!(error.to_string(), "Sign-in required");
+    assert_eq!(
+        ProviderFailure::from_io(&error).map(|f| f.code),
+        Some(FailureCode::AuthRequired)
+    );
     let logins = login::Logins::default();
     let flow = logins.start("personal", &a, Some("desktop")).await?;
     assert!(
@@ -600,9 +607,17 @@ async fn antigravity_model_switch_compaction_and_checkpoint_fallback_emit_events
         .await?;
 
     let mut saw_model_change = false;
+    let mut samples = Vec::new();
     let mut compactions = Vec::new();
     loop {
         match agent.next_event().await? {
+            ProviderEvent::ContextUsage {
+                turn: actual,
+                usage,
+            } if actual == turn => {
+                assert_eq!(agent.context_usage(&native), Some(&usage));
+                samples.push((usage.used_tokens, usage.max_tokens));
+            }
             ProviderEvent::ModelChanged {
                 turn: actual,
                 model,
@@ -610,6 +625,7 @@ async fn antigravity_model_switch_compaction_and_checkpoint_fallback_emit_events
             } if actual == turn => {
                 assert_eq!(model.as_deref(), Some("alternate"));
                 assert_eq!(reasoning_effort, Some(Some("medium".into())));
+                assert!(agent.context_usage(&native).is_none());
                 saw_model_change = true;
             }
             ProviderEvent::Activity { turn: actual, item }
@@ -624,6 +640,8 @@ async fn antigravity_model_switch_compaction_and_checkpoint_fallback_emit_events
             _ => {}
         }
     }
+    assert_eq!(samples, [(77, Some(1000)), (88, Some(2000))]);
+    assert!(agent.context_usage(&native).is_none());
     agent.shutdown().await?;
     assert!(saw_model_change);
     assert_eq!(compactions.len(), 2);

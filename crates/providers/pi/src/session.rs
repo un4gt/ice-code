@@ -45,7 +45,7 @@ impl State {
 /// The opaque thread ID stored by Ice. Pi owns the referenced JSONL file.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Session {
-    id: Uuid,
+    pub(super) id: Uuid,
     path: PathBuf,
 }
 

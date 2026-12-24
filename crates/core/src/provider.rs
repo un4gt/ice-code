@@ -1,5 +1,6 @@
 pub mod antigravity;
 pub mod claude;
+pub mod failure;
 pub mod instance;
 pub mod inventory;
 pub mod mcp_environment;

@@ -142,7 +142,9 @@ for line in sys.stdin:
             emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
             continue
         if text == "switch-and-compact":
+            update("usage_update", used=77, size=1000)
             update("config_option_update", configOptions=options("alternate"))
+            update("usage_update", used=88, size=2000)
             update("compaction_update", compactionId="cmp-agy", status="in_progress")
             update("compaction_update", compactionId="cmp-agy", status="completed", summary="Kept active edits")
             emit({"id":message["id"],"result":{"stopReason":"end_turn"}})

@@ -11,6 +11,7 @@ use std::{
 use chrono::{DateTime, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use ice::orchestration::timestamp;
+use ice::usage::PriceOverride;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -57,9 +58,10 @@ struct UsageSummaryInput {
     #[serde(default)]
     provisional: bool,
     model_filter: Option<ModelFilter>,
+    price_overrides: Option<BTreeMap<String, PriceOverride>>,
 }
 
-pub(super) async fn get_summary(state: &ServerState, payload: Value) -> io::Result<Value> {
+pub(crate) async fn get_summary(state: &ServerState, payload: Value) -> io::Result<Value> {
     let input: UsageSummaryInput = decode(payload)?;
     let since_day = parse_day(&input.since_day, "sinceDay")?;
     let until_day = parse_day(&input.until_day, "untilDay")?;
@@ -139,6 +141,7 @@ pub(super) async fn get_summary(state: &ServerState, payload: Value) -> io::Resu
             since_ms,
             until_ms,
             model_filter: input.model_filter.as_ref(),
+            price_overrides: input.price_overrides.as_ref(),
             scan_duration_ms,
             mark_refreshing,
         },
@@ -165,6 +168,7 @@ struct SummaryWindow<'a> {
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     model_filter: Option<&'a ModelFilter>,
+    price_overrides: Option<&'a BTreeMap<String, PriceOverride>>,
     scan_duration_ms: u64,
     mark_refreshing: bool,
 }
@@ -226,8 +230,11 @@ fn build_summary(
             if day_date < window.since_day || day_date > window.until_day {
                 continue;
             }
-            let model = normalize_model_label(&record.model);
-            let priced = prices.price(record, model, None);
+            let (model, custom) = PriceOverride::resolve(
+                window.price_overrides,
+                normalize_model_label(&record.model),
+            );
+            let priced = prices.price(record, model, custom);
             let entry = buckets
                 .entry((
                     day,
@@ -241,7 +248,7 @@ fn build_summary(
             entry.records = entry.records.saturating_add(1);
             if priced.is_unpriced() {
                 entry.unpriced_records = entry.unpriced_records.saturating_add(1);
-            } else if record.reported_cost.is_some() {
+            } else if record.reported_cost.is_some() && custom.is_none() {
                 entry.provider_reported_records = entry.provider_reported_records.saturating_add(1);
             } else {
                 entry.model_priced_records = entry.model_priced_records.saturating_add(1);
@@ -572,6 +579,8 @@ fn provider_wire_name(provider: Provider) -> &'static str {
         Provider::Antigravity => "antigravity",
         Provider::Pi => "pi",
         Provider::Muse => "muse",
+        Provider::FreeHand => "freehand",
+        Provider::Acp => "acp",
     }
 }
 
@@ -723,6 +732,7 @@ mod tests {
                 since_ms: None,
                 until_ms: None,
                 model_filter: None,
+                price_overrides: None,
                 scan_duration_ms: 5,
                 mark_refreshing: true,
             },

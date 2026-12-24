@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlparse
 
 
 SCENARIO, CWD, ARGUMENT = sys.argv[1:]
-SESSION = "acp/mock-session"
+SESSION = "20261221-123456-abcdef" if SCENARIO == "freehand" else "acp/mock-session"
 assert ARGUMENT == '空格 & quoted "argv"'
 assert os.environ["ICE_ACP_MOCK"] == "explicit child environment"
 assert os.path.samefile(CWD, os.getcwd())
@@ -179,8 +179,13 @@ def prompt(request, params):
         sys.stdout.flush()
         return
     elif SCENARIO in ("resume", "resume-only"):
+        update("usage_update", used=999, size=2000, session="different-session")
+        update("usage_update", used=44, size=2000)
         assert model == "precise" and effort == "max", (model, effort)
         chunk("new turn")
+    elif SCENARIO == "resume-no-options":
+        with open("received-prompts", "a", encoding="utf-8", newline="\n") as received:
+            received.write(json.dumps([model, text]) + "\n")
     elif SCENARIO == "auth-on-prompt":
         error(request, -32000)
         return
@@ -201,7 +206,18 @@ def prompt(request, params):
             chunk("still running")
         time.sleep(20)
         return
-    reply(request, stopReason="end_turn")
+    if SCENARIO in ("resume", "resume-only"):
+        reply(request, stopReason="end_turn", usage={
+            "inputTokens": 71, "outputTokens": 9, "totalTokens": 80,
+            "cachedReadTokens": 25, "cachedWriteTokens": 4, "thoughtTokens": 3,
+        })
+    else:
+        reply(request, stopReason="end_turn")
+    if SCENARIO == "no-load" and text == "First turn":
+        update("usage_update", used=121, size=4096)
+    if SCENARIO in ("resume", "resume-only"):
+        update("usage_update", used=55)
+        update("available_commands_update", availableCommands=[{"name": "compact"}])
     if SCENARIO == "happy":
         # Deliberate duplicate response exercises response ID correlation.
         reply(request, stopReason="end_turn")
@@ -213,15 +229,16 @@ assert first["params"]["protocolVersion"] == 1
 assert first["params"]["clientCapabilities"] == {}
 assert first["params"]["clientInfo"]["name"] == "ice_code"
 capabilities = {"sessionCapabilities": {"close": {}}}
-if SCENARIO != "no-load" and SCENARIO != "resume-only":
+if SCENARIO not in ("no-load", "resume-only", "resume-no-options"):
     capabilities["loadSession"] = True
-if SCENARIO == "resume-only":
+if SCENARIO in ("resume-only", "resume-no-options"):
     capabilities["sessionCapabilities"]["resume"] = {}
 auth_methods = [
     {"id": "mock-terminal", "name": "Terminal login", "type": "terminal"},
     {"id": "mock-login", "name": "Agent login"},
 ] if SCENARIO.startswith("auth") else []
 reply(first, protocolVersion=2 if SCENARIO == "bad-version" else 1,
+      agentInfo={"name": "freehand" if SCENARIO == "freehand" else "mock"},
       agentCapabilities=capabilities, authMethods=auth_methods)
 
 while (message := read()) is not None:
@@ -240,12 +257,17 @@ while (message := read()) is not None:
             continue
         if method == "session/new":
             session_open = True
+            if SCENARIO in ("resume", "resume-only"):
+                update("usage_update", used=11, size=2000)
+                update("usage_update", used=999, size=2000, session="different-session")
             if SCENARIO == "inventory":
                 update("available_commands_update", availableCommands=[
                     {"name": "plan", "description": "Make a plan", "input": {"hint": "Topic"}},
                     {"name": "$guide", "description": "Workspace skill"},
                 ])
-            if SCENARIO == "no-load":
+            if SCENARIO == "no-load" or (
+                SCENARIO == "freehand" and not os.environ.get("ICE_ACP_MOCK_ADVERTISE_MODEL")
+            ):
                 reply(message, sessionId=SESSION)
             else:
                 reply(message, sessionId=SESSION, configOptions=configs())
@@ -255,6 +277,7 @@ while (message := read()) is not None:
                 continue
             session_open = True
             model, effort = "precise", "high"
+            update("usage_update", used=22, size=2000)
             if method == "session/load":
                 assert SCENARIO == "resume", method
                 chunk("old user input", "user_message_chunk")
@@ -265,8 +288,9 @@ while (message := read()) is not None:
                 permission_reply("replay-request")
                 reply(message)
             else:
-                assert SCENARIO == "resume-only", method
-                reply(message, configOptions=configs())
+                assert SCENARIO in ("resume-only", "resume-no-options"), method
+                missing = SCENARIO == "resume-no-options" and not os.path.exists("models-ready")
+                reply(message, configOptions=[] if missing else configs())
     elif method == "session/set_config_option":
         assert session_open and params["sessionId"] == SESSION
         if params["configId"] == "actual-model-key":
@@ -277,6 +301,8 @@ while (message := read()) is not None:
             assert params["configId"] == "actual-effort-key"
             assert model == "precise" and params["value"] == "max"
             effort = params["value"]
+        if SCENARIO in ("resume", "resume-only"):
+            update("usage_update", used=33, size=2000)
         reply(message, configOptions=configs())
     elif method == "session/prompt":
         prompt(message, params)

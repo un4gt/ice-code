@@ -189,25 +189,30 @@ impl Rpc {
         Err(closed())
     }
 
+    pub(super) async fn receive_reply(&mut self, id: &str, command: &str) -> io::Result<Reply> {
+        loop {
+            let frame = self.next().await?;
+            if frame["type"] == "response" && frame["id"] == id {
+                return Reply::parse(frame, command);
+            }
+            if super::ui::is_dialog(&frame)
+                && let Some(id) = frame["id"].as_str()
+            {
+                self.send(super::ui::cancel(id))?;
+            }
+        }
+    }
+
     pub(super) async fn call(&mut self, request: Value) -> io::Result<Reply> {
         let command = request["type"]
             .as_str()
             .ok_or_else(|| invalid("Missing Pi RPC command"))?
             .to_owned();
         let id = self.submit(request)?;
-        let result = timeout_at(Instant::now() + COMMAND_TIMEOUT, async {
-            loop {
-                let frame = self.next().await?;
-                if frame["type"] == "response" && frame["id"] == id {
-                    return Reply::parse(frame, &command);
-                }
-                if super::ui::is_dialog(&frame)
-                    && let Some(id) = frame["id"].as_str()
-                {
-                    self.send(super::ui::cancel(id))?;
-                }
-            }
-        })
+        let result = timeout_at(
+            Instant::now() + COMMAND_TIMEOUT,
+            self.receive_reply(&id, &command),
+        )
         .await;
         match result {
             Ok(Ok(reply)) => Ok(reply),

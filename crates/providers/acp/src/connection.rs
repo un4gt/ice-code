@@ -1,6 +1,6 @@
 use std::{
-    env, io,
-    path::{Path, PathBuf},
+    io,
+    path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
 };
@@ -14,7 +14,9 @@ use tokio::{
     time::timeout,
 };
 
-use ice_provider::{RequestId, command};
+use ice::provider::failure::{FailureCode, FailureStage, ProviderFailure};
+use ice::provider::instance::launch_arguments;
+use ice_provider::{RequestId, command, discovery};
 
 use super::{Config, Profile};
 
@@ -66,7 +68,34 @@ pub enum RpcError {
     NoBrowser,
 }
 
+pub(super) fn request_stage(method: &str) -> Option<FailureStage> {
+    match method {
+        "initialize" | "authenticate" => Some(FailureStage::Connect),
+        "session/new" => Some(FailureStage::New),
+        "session/resume" | "session/load" => Some(FailureStage::Resume),
+        "session/set_config_option" => Some(FailureStage::Configure),
+        _ => None,
+    }
+}
+
 impl RpcError {
+    pub(super) fn failure(self, stage: FailureStage) -> ProviderFailure {
+        let rpc_code = match self {
+            Self::Code(code) => code,
+            Self::NoBrowser => -32603,
+        };
+        let code = match rpc_code {
+            -32000 => FailureCode::AuthRequired,
+            -32002 if stage == FailureStage::Resume => FailureCode::SessionNotFound,
+            _ => FailureCode::AgentError,
+        };
+        ProviderFailure {
+            code,
+            stage,
+            rpc_code: Some(rpc_code),
+        }
+    }
+
     pub fn for_method(self, method: &str) -> io::Error {
         let code = match self {
             Self::Code(code) => code,
@@ -74,7 +103,10 @@ impl RpcError {
         };
         let (kind, explanation) = match code {
             -32000 => (io::ErrorKind::PermissionDenied, "requires authentication"),
-            -32002 => (io::ErrorKind::NotFound, "could not find the session"),
+            -32002 => (
+                io::ErrorKind::NotFound,
+                "could not find the requested resource",
+            ),
             -32601 => (io::ErrorKind::Unsupported, "is unsupported by the agent"),
             -32602 => (
                 io::ErrorKind::InvalidInput,
@@ -84,6 +116,11 @@ impl RpcError {
             _ => (io::ErrorKind::Other, "failed"),
         };
         // Agent diagnostics can include credentials or user data.
+        if code != -32800
+            && let Some(stage) = request_stage(method)
+        {
+            return io::Error::new(kind, self.failure(stage));
+        }
         io::Error::new(
             kind,
             format!("ACP {method} {explanation} (JSON-RPC {code})"),
@@ -107,10 +144,7 @@ impl Connection {
         let mut command = if let Some(extension) = &config.extension {
             extension.spawn_command()?
         } else {
-            let program = executable(config)?;
-            let mut command = command::configured(program.as_os_str())?;
-            command.args(&config.args).envs(&config.env);
-            command
+            agent_command(config).await?
         };
         #[cfg(unix)]
         command.process_group(0);
@@ -254,44 +288,84 @@ impl Connection {
     }
 }
 
-fn executable(config: &Config) -> io::Result<PathBuf> {
-    let name = config
-        .command
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
+async fn agent_command(config: &Config) -> io::Result<tokio::process::Command> {
+    let input = config.command.as_deref().unwrap_or_default().trim();
+    let mut tokens = launch_arguments(input);
+    // Preserve existing unquoted paths with spaces. Only check explicit paths,
+    // never resolve a bare name against the current directory.
+    if let Some(first) = tokens.first()
+        && first != input
+        && Path::new(first).components().count() > 1
+        && !input.starts_with(['"', '\''])
+    {
+        let path = Path::new(input);
+        if path.is_file()
+            || (cfg!(windows) && path.extension().is_none() && path.with_extension("exe").is_file())
+        {
+            tokens = vec![input.to_owned()];
+        }
+    }
+    let (name, inline) = tokens
+        .split_first()
+        .filter(|(name, _)| !name.is_empty())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Configure a command for this ACP provider",
             )
         })?;
-    let mut program = PathBuf::from(name);
+    let program = Path::new(name);
     #[cfg(windows)]
-    match program.extension().and_then(|extension| extension.to_str()) {
-        None => {
-            program.set_extension("exe");
-        }
-        Some(extension) if extension.eq_ignore_ascii_case("exe") => {}
-        Some(_) => {
+    {
+        if program
+            .extension()
+            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ACP on Windows requires a native .exe command. Pass scripts as arguments to their interpreter.",
             ));
         }
+        // A missing C:\Program Files\... must never silently launch C:\Program.exe.
+        if !inline.is_empty()
+            && program.components().count() > 1
+            && program.extension().is_none()
+            && !input.starts_with(['"', '\''])
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Quote the ACP executable path or include its .exe extension before arguments",
+            ));
+        }
     }
-    if program.file_name().is_some() && program.parent() == Some(Path::new("")) {
-        // Search only the existing PATH. The project and child environment
-        // must not change which executable the user configured.
-        let path = env::var_os("PATH").unwrap_or_default();
-        return env::split_paths(&path)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(&program))
-            .find(|candidate| candidate.is_file())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "ACP command was not found on PATH")
-            });
+    let mut program = program.to_owned();
+    #[cfg(windows)]
+    if program.components().count() > 1 && program.extension().is_none() {
+        program.set_extension("exe");
     }
-    std::path::absolute(program)
+    if let Ok(relative) = program.strip_prefix("~")
+        && let Some(home) = std::env::home_dir()
+    {
+        program = home.join(relative);
+    }
+    // Resolve before applying the project cwd or the agent's environment.
+    let executable = discovery::resolve(&program, None, &["exe"]).await?;
+    // A pasted command line is complete. Only fall back to the separate args
+    // for a program-only command, so an existing "acp" isn't passed twice.
+    let args = if inline.is_empty() {
+        &config.args[..]
+    } else {
+        inline
+    };
+    let mut command = command::new(&executable.program);
+    #[cfg(unix)]
+    if let Some(bridge) = super::freehand::acp_command(&executable.program, args) {
+        command = bridge;
+    }
+    executable.apply(&mut command);
+    command.args(args).envs(&config.env);
+    discovery::apply_shell_env(&mut command, &config.shell_env).await?;
+    Ok(command)
 }
 
 fn disconnected() -> io::Error {

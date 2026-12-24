@@ -33,6 +33,11 @@ fn cache_expiry_tracks_the_latest_request_start_and_its_own_usage() {
         } else {
             assert_eq!(expires_at, None);
         }
+        if let Some(event) = events.pop_front() {
+            assert!(
+                matches!(event, ProviderEvent::ContextUsage { turn: owner, .. } if owner == turn)
+            );
+        }
     };
     let start = |id, usage| json!({"type":"stream_event","event":{"type":"message_start","message":{"id":id,"usage":usage}}});
     check(
@@ -232,7 +237,8 @@ async fn streams_once_and_resumes_in_the_connected_working_directory() -> io::Re
             last: TokenUsage {
                 input_tokens: 9,
                 cached_input_tokens: 2,
-                output_tokens: 5
+                output_tokens: 5,
+                ..
             },
             ..
         }
@@ -247,7 +253,13 @@ async fn streams_once_and_resumes_in_the_connected_working_directory() -> io::Re
     let first_event = timeout(EVENT_TIMEOUT, claude.next_event())
         .await
         .map_err(io::Error::other)??;
-    assert!(matches!(first_event, ProviderEvent::TextDelta { .. }));
+    assert!(
+        matches!(first_event, ProviderEvent::ClaudeCache { turn, used_tokens: 0, .. } if turn == second)
+    );
+    let delta = timeout(EVENT_TIMEOUT, claude.next_event())
+        .await
+        .map_err(io::Error::other)??;
+    assert!(matches!(delta, ProviderEvent::TextDelta { turn, .. } if turn == second));
     // The fixture has already produced the result. A stop arriving before its
     // event is read still preserves that result.
     claude.interrupt_turn(&second).await?;

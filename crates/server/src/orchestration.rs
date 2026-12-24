@@ -14,10 +14,11 @@ use std::{
 use ice::{
     environment::{EnvironmentIdentity, EnvironmentSource},
     orchestration::{
-        ActivityKind, ActivityStatus, Attachment, AttachmentKind, ModelSelection, ModelSpeed,
-        PendingApproval, PendingQuestion, Run, RunStatus, SteeredMessage, Subagent, Thread,
-        TokenUsage, TurnOptions, Workspace, record_subagents, timestamp,
+        ActivityKind, ActivityStatus, Attachment, AttachmentKind, ContextUsage, ModelSelection,
+        ModelSpeed, PendingApproval, PendingQuestion, Run, RunStatus, SteeredMessage, Subagent,
+        Thread, TurnOptions, Workspace, record_subagents, timestamp,
     },
+    provider::failure::ProviderFailure,
     terminal::Key,
     workspace,
 };
@@ -42,6 +43,36 @@ use crate::{
     terminal::{self, Launch, OpenMode, Opened},
 };
 use futures_util::{StreamExt, stream};
+
+fn start_provider_turn(
+    thread: &mut Thread,
+    provider: &dyn Provider,
+    turn: &crate::provider::Turn,
+) -> io::Result<()> {
+    thread.start_run()?;
+    let run = thread
+        .runs
+        .last_mut()
+        .ok_or_else(|| io::Error::other("Missing active run"))?;
+    run.provider_turn_id = Some(turn.turn_id.clone());
+    run.provider_thread_id = Some(turn.thread_id.clone());
+    if let Some(usage) = provider.context_usage(&turn.thread_id) {
+        record_context(thread, usage.clone());
+    }
+    Ok(())
+}
+
+fn record_context(thread: &mut Thread, mut usage: ContextUsage) -> bool {
+    usage.retain_window(thread.context_usage().as_ref());
+    let Some(run) = thread.runs.last_mut() else {
+        return false;
+    };
+    if run.context_usage.as_ref() == Some(&usage) {
+        return false;
+    }
+    run.context_usage = Some(usage);
+    true
+}
 
 mod agent_history;
 mod codex_sessions;
@@ -817,17 +848,25 @@ impl Orchestration {
         }
         let catalogs = self.catalog.borrow();
         let catalog = catalogs.get(&selection.instance_id).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "Provider instance unavailable")
+            io::Error::new(io::ErrorKind::NotFound, "The selected provider instance is missing from this environment. Choose a configured instance.")
         })?;
         if !catalog.enabled_for(project) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("{} is disabled", catalog.display_name),
+                format!(
+                    "{} is disabled for this project. Enable it in provider settings or choose a different provider.",
+                    catalog.display_name
+                ),
             ));
         }
         if !catalog.available {
             return Err(io::Error::other(catalog.error.clone().unwrap_or_else(
-                || format!("{} is unavailable", catalog.display_name),
+                || {
+                    format!(
+                        "{} has not reported a ready status. Refresh it in provider settings.",
+                        catalog.display_name
+                    )
+                },
             )));
         }
         Ok(())
@@ -851,7 +890,7 @@ impl Orchestration {
     ) -> io::Result<()> {
         let catalogs = self.catalog.borrow();
         let catalog = catalogs.get(&selection.instance_id).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "Provider instance unavailable")
+            io::Error::new(io::ErrorKind::NotFound, "Cannot check model settings because the selected provider is missing from this environment.")
         })?;
         let permission = options
             .permissions
@@ -866,20 +905,25 @@ impl Orchestration {
             .models
             .iter()
             .find(|model| model.matches_slug(&selection.model));
-        if let Some(effort) = &options.reasoning_effort
-            && model.is_none_or(|model| !model.reasoning_efforts.contains(effort))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "This model no longer offers the selected reasoning level",
-            ));
-        }
-        if options.speed == Some(ModelSpeed::Fast) && model.is_none_or(|model| !model.supports_fast)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "This model does not offer Fast",
-            ));
+        if options.reasoning_effort.is_some() || options.speed == Some(ModelSpeed::Fast) {
+            let model = model.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
+                "The provider catalog does not list the selected model. Refresh the model list before choosing reasoning or speed."))?;
+            if let Some(effort) = &options.reasoning_effort
+                && !model.reasoning_efforts.contains(effort)
+            {
+                let reason = if model.reasoning_efforts.is_empty() {
+                    "No reasoning levels were reported for this model. Refresh its options or use the default level."
+                } else {
+                    "The requested reasoning level is not listed for this model. Choose an available level."
+                };
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+            }
+            if options.speed == Some(ModelSpeed::Fast) && !model.supports_fast {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Fast mode is not listed for the selected model. Turn off Fast or select another model.",
+                ));
+            }
         }
         Ok(())
     }
@@ -917,6 +961,42 @@ impl Orchestration {
 
     pub(super) fn send(self: &Arc<Self>, thread_id: &str, prompt: Prompt) -> io::Result<u64> {
         self.send_with(thread_id, prompt, |_, _| Ok(()))
+    }
+
+    pub(crate) fn retry_unsent(self: &Arc<Self>, thread_id: &str, run_id: Uuid) -> io::Result<u64> {
+        let mut store = self.lock()?;
+        let mut draft = store.workspace.clone();
+        let thread = draft.thread_mut(thread_id)?;
+        if store.active.contains_key(&run_id)
+            || thread.retryable_unsent().is_none_or(|run| run.id != run_id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "This message can no longer be retried. Check the latest turn and queue.",
+            ));
+        }
+        // Replace only the unsubmitted attempt. Keep its message ID and staged
+        // attachments, and issue a new run ID so stale clicks cannot send twice.
+        let previous = thread
+            .runs
+            .pop()
+            .ok_or_else(|| io::Error::other("Missing failed turn"))?;
+        let prompt = Prompt {
+            id: previous.message_id,
+            text: previous.prompt,
+            attachments: previous.attachments,
+            model: Some(previous.model),
+            options: previous.options,
+            output_schema: previous.output_schema,
+        };
+        self.apply_prompt(
+            &mut store,
+            draft,
+            thread_id,
+            Some(prompt),
+            previous.fresh_context,
+        )
+        .map(|(_, sequence)| sequence)
     }
 
     pub(super) fn send_with(
@@ -1182,7 +1262,11 @@ impl Orchestration {
         let outcome = if !enabled {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Provider disabled for this project",
+                if driver.is_none() {
+                    "The selected provider was missing from this environment when the turn started. Refresh the provider list."
+                } else {
+                    "The selected provider is disabled for this project. Enable it in provider settings."
+                },
             ))
         } else if job.instance_id == CODEX_INSTANCE {
             self.run_codex(&job, &mut stop, &mut commands).await
@@ -1191,19 +1275,38 @@ impl Orchestration {
         };
         let invalid_history = matches!(&outcome, Ok(TurnStatus::InvalidHistory { .. }));
         let usage_limit_reached = matches!(&outcome, Ok(TurnStatus::UsageLimit { .. }));
+        let failure = match &outcome {
+            Ok(TurnStatus::ProviderFailed(failure)) => Some(*failure),
+            Err(error) => ProviderFailure::from_io(error),
+            _ => None,
+        };
+        if let Some(reason) = failure {
+            tracing::warn!(?driver, stage = ?reason.stage, code = ?reason.code,
+                rpc_code = reason.rpc_code, "provider operation failed");
+        }
         let (status, error) = match outcome {
             Ok(TurnStatus::Completed) => (RunStatus::Completed, None),
             Ok(TurnStatus::Interrupted) => (RunStatus::Interrupted, None),
             Ok(TurnStatus::UsageLimit { message } | TurnStatus::InvalidHistory { message }) => {
                 (RunStatus::Failed, Some(message))
             }
-            Ok(TurnStatus::Failed { message }) => (
-                RunStatus::Failed,
-                message.or_else(|| Some("The provider turn failed".into())),
-            ),
+            Ok(TurnStatus::ProviderFailed(reason)) => (RunStatus::Failed, Some(reason.to_string())),
+            Ok(TurnStatus::Failed { message }) => {
+                let detail = message.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| {
+                    "The provider ended this turn without reporting a reason. Check the provider logs for this run.".into()
+                });
+                (RunStatus::Failed, Some(detail))
+            }
             Err(error) => {
-                tracing::warn!(kind = ?error.kind(), "provider execution error");
-                (RunStatus::Failed, Some(error.to_string()))
+                let mut detail = error.to_string();
+                if let Some(reason) = failure {
+                    if reason.stage != ice::provider::failure::FailureStage::Prompt {
+                        detail.push_str(" The message was not sent.");
+                    }
+                } else {
+                    tracing::warn!(kind = ?error.kind(), "provider execution error");
+                }
+                (RunStatus::Failed, Some(detail))
             }
         };
         let elapsed_ms = started.elapsed().as_millis();
@@ -1228,6 +1331,7 @@ impl Orchestration {
                     .get(&job.instance_id)
                     .is_some_and(|catalog| catalog.driver == ProviderDriver::Antigravity);
                 run.finish_with_background_tools(status, error, background);
+                run.provider_failure = failure;
                 run.usage_limit_reached = usage_limit_reached;
                 run.stop_requested = *stop.borrow();
                 let scheduled = run.scheduled_task.map(|id| (id, run.error.clone()));
@@ -1356,10 +1460,7 @@ impl Orchestration {
             .await?;
         self.edit(|workspace| {
             let target = workspace.thread_mut(&job.thread_id)?;
-            target.start_run()?;
-            let run = target.runs.last_mut().expect("started run");
-            run.provider_turn_id = Some(turn.turn_id.clone());
-            run.provider_thread_id = Some(turn.thread_id.clone());
+            start_provider_turn(target, provider, &turn)?;
             for transfer in &mut workspace.context_transfers {
                 if context.iter().any(|(id, _)| *id == transfer.id) {
                     transfer.status = "consumed".into();
@@ -1515,22 +1616,14 @@ impl Orchestration {
                     expires_at,
                 } if current == turn => {
                     run.claude_cache_expires_at = expires_at.filter(|_| used_tokens >= 200_000);
-                    if used_tokens > 0 {
-                        run.context_usage = Some(ice::orchestration::ContextUsage {
-                            used_tokens,
-                            max_tokens: None,
-                            ..Default::default()
-                        });
-                    }
                 }
                 ProviderEvent::ContextUsage {
                     turn: current,
                     usage,
                 } if current == turn => {
-                    if run.context_usage.as_ref() == Some(&usage) {
+                    if !record_context(thread, usage) {
                         continue;
                     }
-                    run.context_usage = Some(usage);
                 }
                 ProviderEvent::Usage {
                     turn: current,
@@ -1542,7 +1635,7 @@ impl Orchestration {
                         continue;
                     }
                     let delta = baseline
-                        .and_then(|previous| usage_delta(previous, total))
+                        .and_then(|previous| total.delta_since(previous))
                         .unwrap_or(last);
                     run.token_usage.get_or_insert_default().add(delta);
                 }
@@ -1735,18 +1828,6 @@ fn file_inputs(root: &Path, attachments: &[Attachment]) -> io::Result<Vec<FileIn
             })
         })
         .collect()
-}
-
-// Codex reports a thread-wide total and the last request's usage. A newly
-// connected provider or a reset of that total starts a new baseline.
-fn usage_delta(previous: TokenUsage, current: TokenUsage) -> Option<TokenUsage> {
-    Some(TokenUsage {
-        input_tokens: current.input_tokens.checked_sub(previous.input_tokens)?,
-        cached_input_tokens: current
-            .cached_input_tokens
-            .checked_sub(previous.cached_input_tokens)?,
-        output_tokens: current.output_tokens.checked_sub(previous.output_tokens)?,
-    })
 }
 
 fn failed_catalog(mut catalog: ProviderCatalog, error: io::Error) -> ProviderCatalog {

@@ -295,12 +295,15 @@ pub(super) fn find(paths: &[PathBuf], program: &Path, extensions: &[&str]) -> Op
 
 async fn capture_output(shell: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut command = Command::new(shell);
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     #[cfg(unix)]
     command.process_group(0);
+    capture_command(command.args(args)).await
+}
+
+async fn capture_command(command: &mut Command) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let mut child = command
-        .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -338,6 +341,64 @@ async fn capture_output(shell: &Path, args: &[&str]) -> Option<Vec<u8>> {
         let _ = child.wait().await;
         None
     }
+}
+
+/// Resolve only the names requested by this provider. Never modify the server
+/// environment or cache credentials across launches.
+pub async fn apply_shell_env(command: &mut Command, names: &[String]) -> io::Result<()> {
+    let mut missing = Vec::new();
+    for name in names {
+        if name.is_empty()
+            || name.starts_with(|ch: char| ch.is_ascii_digit())
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid variable name in shell_env",
+            ));
+        }
+        let explicit = command.as_std().get_envs().find(|(key, _)| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case(name)
+            } else {
+                key == &OsStr::new(name)
+            }
+        });
+        if let Some((_, value)) = explicit {
+            if value.is_none_or(OsStr::is_empty) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Empty provider variable {name}"),
+                ));
+            }
+        } else if env::var_os(name).is_none_or(|value| value.is_empty()) && !missing.contains(name)
+        {
+            missing.push(name.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let mut values = unix::read_shell_variables(&missing)
+        .await
+        .unwrap_or_default();
+    #[cfg(windows)]
+    let mut values = windows::read_shell_variables(&missing).await;
+    for name in missing {
+        let Some(value) = values.remove(&name).filter(|value| !value.is_empty()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Missing provider variable {name}. Export it in your shell or set it in the provider environment."
+                ),
+            ));
+        };
+        command.env(name, value);
+    }
+    Ok(())
 }
 
 pub fn apply_environment(
@@ -378,6 +439,24 @@ pub fn apply_environment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shell_env_validates_names_and_preserves_provider_overrides() -> io::Result<()> {
+        let mut command = Command::new("unused");
+        command.env("CUSTOM_PROVIDER_KEY", "explicit");
+        apply_shell_env(&mut command, &["CUSTOM_PROVIDER_KEY".into()]).await?;
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "CUSTOM_PROVIDER_KEY" && value == Some(OsStr::new("explicit"))
+        }));
+        for invalid in ["", "1INVALID", "A=B", "X; false", "A$(id)", "A\nB"] {
+            let error = apply_shell_env(&mut command, &[invalid.to_owned()])
+                .await
+                .expect_err("invalid names must be rejected before running a shell");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "Invalid variable name in shell_env");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn installing_a_higher_priority_binary_changes_the_next_launch() -> io::Result<()> {

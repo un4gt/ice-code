@@ -1,6 +1,7 @@
 use std::{io, path::PathBuf};
 
 use ice::orchestration::ProviderModel;
+use ice::provider::failure::{FailureCode, FailureStage};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -89,6 +90,7 @@ pub(super) struct Session {
     pub(super) id: String,
     pub(super) cwd: PathBuf,
     pub(super) options: Options,
+    pub(super) options_stage: FailureStage,
 }
 
 #[derive(Deserialize)]
@@ -133,17 +135,22 @@ impl Select {
         })
     }
 
-    fn change(&self, value: &str, label: &str) -> io::Result<Option<String>> {
+    fn change(
+        &self,
+        value: &str,
+        unavailable: FailureCode,
+        not_offered: FailureCode,
+    ) -> Result<Option<String>, FailureCode> {
         if value == self.current_value {
             return Ok(None);
         }
         if self.choices().any(|choice| choice.value == value) {
             return Ok(Some(self.id.clone()));
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("ACP agent did not offer the requested {label} in this session"),
-        ))
+        if self.choices().next().is_none() {
+            return Err(unavailable);
+        }
+        Err(not_offered)
     }
 }
 
@@ -183,27 +190,27 @@ impl Options {
             .map(|selector| selector.current_value.as_str())
     }
 
-    pub(super) fn model_change(&self, value: &str) -> io::Result<Option<String>> {
+    pub(super) fn model_change(&self, value: &str) -> Result<Option<String>, FailureCode> {
         match &self.model {
-            Some(selector) => selector.change(value, "model"),
+            Some(selector) => selector.change(
+                value,
+                FailureCode::ModelOptionsUnavailable,
+                FailureCode::ModelNotOffered,
+            ),
             None if value == DEFAULT_MODEL => Ok(None),
-            None => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "ACP agent only offers its default model",
-            )),
+            None => Err(FailureCode::ModelOptionsUnavailable),
         }
     }
 
-    pub(super) fn effort_change(&self, value: &str) -> io::Result<Option<String>> {
+    pub(super) fn effort_change(&self, value: &str) -> Result<Option<String>, FailureCode> {
         self.thought_level
             .as_ref()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "ACP agent did not offer reasoning levels for this model",
-                )
-            })?
-            .change(value, "reasoning level")
+            .ok_or(FailureCode::ReasoningOptionsUnavailable)?
+            .change(
+                value,
+                FailureCode::ReasoningOptionsUnavailable,
+                FailureCode::ReasoningNotOffered,
+            )
     }
 
     pub(super) fn catalog(&self) -> Vec<ProviderModel> {

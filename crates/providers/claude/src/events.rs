@@ -14,6 +14,8 @@ pub(super) struct Projection {
     request_ttl: Option<i64>,
     request_input: u64,
     request_output: u64,
+    request_model: Option<String>,
+    last_input: Option<u64>,
     text: BTreeMap<(String, u64), TextBlock>,
     tools: BTreeMap<String, Activity>,
     active_subagents: BTreeMap<String, Subagent>,
@@ -74,6 +76,7 @@ impl Projection {
                     } else if message["status"].is_null()
                         && let Some(id) = self.active_compaction.take()
                     {
+                        self.last_input = None;
                         self.settled_compaction = Some(id.clone());
                         events.push_back(ProviderEvent::Activity {
                             turn: turn.clone(),
@@ -89,6 +92,7 @@ impl Projection {
                     }
                 }
                 Some("compact_boundary") => {
+                    self.last_input = None;
                     let id = self
                         .active_compaction
                         .take()
@@ -176,6 +180,24 @@ impl Projection {
                         text: text.to_owned(),
                     });
                 }
+                let summary = &message["iceContextUsage"];
+                if let Some(used_tokens) = summary["totalTokens"].as_u64().or(self.last_input) {
+                    let max_tokens = summary["maxTokens"]
+                        .as_u64()
+                        .filter(|limit| *limit > 0)
+                        .or_else(|| self.model_window(&message["modelUsage"]));
+                    events.push_back(ProviderEvent::ContextUsage {
+                        turn: turn.clone(),
+                        usage: ice::orchestration::ContextUsage {
+                            used_tokens,
+                            max_tokens,
+                            auto_compact_threshold: summary["autoCompactThreshold"]
+                                .as_u64()
+                                .filter(|limit| *limit > 0),
+                            ..Default::default()
+                        },
+                    });
+                }
                 if let Some(usage) = usage(&message["usage"]) {
                     events.push_back(ProviderEvent::Usage {
                         turn: turn.clone(),
@@ -188,10 +210,22 @@ impl Projection {
         }
     }
 
+    fn model_window(&self, models: &Value) -> Option<u64> {
+        let models = models.as_object()?;
+        let main = match &self.request_model {
+            Some(model) => models.get(model)?,
+            None if models.len() == 1 => models.values().next()?,
+            None => return None,
+        };
+        main["contextWindow"].as_u64().filter(|limit| *limit > 0)
+    }
+
     fn stream(&mut self, turn: &Turn, event: &Value, events: &mut VecDeque<ProviderEvent>) {
         let text = match event["type"].as_str() {
             Some("message_start") => {
                 self.message_id = event["message"]["id"].as_str().map(str::to_owned);
+                self.request_model = event["message"]["model"].as_str().map(str::to_owned);
+                self.last_input = None;
                 self.request_started = chrono::Utc::now().timestamp();
                 self.request_ttl = None;
                 self.request_input = 0;
@@ -233,7 +267,8 @@ impl Projection {
         let last_message = report["iterations"]
             .as_array()
             .and_then(|items| items.iter().rev().find(|i| i["type"] == "message"));
-        if let Some(sample) = usage(last_message.unwrap_or(report)) {
+        let latest = last_message.unwrap_or(report);
+        if let Some(sample) = usage(latest) {
             // Stream deltas can omit input, and assistant snapshots sometimes repeat it as zero.
             self.request_input = self.request_input.max(sample.input_tokens);
             self.request_output = self.request_output.max(sample.output_tokens);
@@ -251,10 +286,27 @@ impl Projection {
             used_tokens: self.request_input.saturating_add(self.request_output),
             expires_at: self.request_ttl.map(|s| self.request_started + s),
         });
+        if self.request_input > 0 && self.last_input != Some(self.request_input) {
+            self.publish_input(turn, self.request_input, events);
+        }
+    }
+
+    fn publish_input(&mut self, turn: &Turn, tokens: u64, events: &mut VecDeque<ProviderEvent>) {
+        self.last_input = Some(tokens);
+        events.push_back(ProviderEvent::ContextUsage {
+            turn: turn.clone(),
+            usage: ice::orchestration::ContextUsage {
+                used_tokens: tokens,
+                ..Default::default()
+            },
+        });
     }
 
     fn assistant(&mut self, turn: &Turn, frame: &Value, events: &mut VecDeque<ProviderEvent>) {
         let message = &frame["message"];
+        if let Some(model) = message["model"].as_str() {
+            self.request_model = Some(model.to_owned());
+        }
         if self.message_id.is_some() && self.message_id.as_deref() == message["id"].as_str() {
             self.cache_usage(turn, &message["usage"], events);
         } else {
@@ -264,6 +316,10 @@ impl Projection {
                 used_tokens: 0,
                 expires_at: None,
             });
+            if let Some(sample) = usage(&message["usage"]).filter(|sample| sample.input_tokens > 0)
+            {
+                self.publish_input(turn, sample.input_tokens, events);
+            }
         }
         let Some(content) = message["content"].as_array() else {
             return;
@@ -420,7 +476,8 @@ impl Projection {
                 item.status = match status {
                     TurnStatus::Completed => ActivityStatus::Completed,
                     TurnStatus::Interrupted => ActivityStatus::Interrupted,
-                    TurnStatus::Failed { .. }
+                    TurnStatus::ProviderFailed(_)
+                    | TurnStatus::Failed { .. }
                     | TurnStatus::UsageLimit { .. }
                     | TurnStatus::InvalidHistory { .. } => ActivityStatus::Failed,
                 };
@@ -434,7 +491,8 @@ impl Projection {
             let final_status = match status {
                 TurnStatus::Completed => SubagentStatus::Completed,
                 TurnStatus::Interrupted => SubagentStatus::Interrupted,
-                TurnStatus::Failed { .. }
+                TurnStatus::ProviderFailed(_)
+                | TurnStatus::Failed { .. }
                 | TurnStatus::UsageLimit { .. }
                 | TurnStatus::InvalidHistory { .. } => SubagentStatus::Failed,
             };
@@ -456,7 +514,8 @@ impl Projection {
             let final_status = match status {
                 TurnStatus::Completed => ActivityStatus::Completed,
                 TurnStatus::Interrupted => ActivityStatus::Interrupted,
-                TurnStatus::Failed { .. }
+                TurnStatus::ProviderFailed(_)
+                | TurnStatus::Failed { .. }
                 | TurnStatus::UsageLimit { .. }
                 | TurnStatus::InvalidHistory { .. } => ActivityStatus::Failed,
             };
@@ -519,7 +578,9 @@ fn usage(usage: &Value) -> Option<TokenUsage> {
             .saturating_add(cached)
             .saturating_add(tokens("cache_creation_input_tokens")),
         cached_input_tokens: cached,
+        cache_creation_tokens: tokens("cache_creation_input_tokens"),
         output_tokens: tokens("output_tokens"),
+        reasoning_tokens: 0,
     })
 }
 
@@ -527,6 +588,60 @@ fn usage(usage: &Value) -> Option<TokenUsage> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_prefers_summary_and_never_sums_child_models_or_billing_totals() {
+        let turn = Turn {
+            thread_id: "main".into(),
+            turn_id: "turn".into(),
+        };
+        for summary in [
+            Value::Null,
+            json!({"totalTokens":2450, "maxTokens":200000, "autoCompactThreshold":167000}),
+        ] {
+            let mut projection = Projection::default();
+            let mut events = VecDeque::new();
+            projection.message(
+                &turn,
+                json!({
+                    "type":"assistant","message":{"model":"primary", "usage":{
+                        "input_tokens":1000, "cache_read_input_tokens":1100,
+                        "cache_creation_input_tokens":150, "output_tokens":540
+                    }}
+                }),
+                &mut events,
+            );
+            projection.message(&turn, json!({
+                "type":"assistant","parent_tool_use_id":"child","message":{"model":"child","usage":{"input_tokens":90000}}
+            }), &mut events);
+            projection.message(&turn, json!({
+                "type":"result","usage":{"input_tokens":99000},
+                "modelUsage":{"primary":{"contextWindow":128000},"child":{"contextWindow":1000000}},
+                "iceContextUsage":summary
+            }), &mut events);
+            let usage = events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    ProviderEvent::ContextUsage { usage, .. } => Some(usage),
+                    _ => None,
+                })
+                .expect("window");
+            let expected = if summary.is_null() {
+                (2250, Some(128000), None)
+            } else {
+                (2450, Some(200000), Some(167000))
+            };
+            assert_eq!(
+                (
+                    usage.used_tokens,
+                    usage.max_tokens,
+                    usage.auto_compact_threshold
+                ),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn compaction_status_and_boundary_share_one_activity() {

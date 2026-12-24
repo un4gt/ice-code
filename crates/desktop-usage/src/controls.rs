@@ -247,6 +247,13 @@ pub(super) fn provider_mark<M: 'static>(
         OpenCode => tinted_mark!("opencode"),
         Pi => tinted_mark!("pi"),
         Muse => color_mark!("muse"),
+        Acp | FreeHand => {
+            return ice_ui::brand::provider_icon(
+                Some(ice::provider::ProviderDriver::Acp),
+                super::data::provider_color(provider, cs),
+                size,
+            );
+        }
         Antigravity => return ice_ui::brand::antigravity_icon(size, cs.opacity),
     };
     image::Image::new(handle)

@@ -43,6 +43,8 @@ use session::{Session, State, absolute_dir, ensure_cwd};
 use turn::{Progress, Run};
 
 pub struct Pi {
+    context: ice_provider::ContextState,
+    stats: Option<(String, tokio::time::Instant)>,
     config: Config,
     skills: Option<Vec<ice::provider::inventory::Skill>>,
     rpc: Rpc,
@@ -106,6 +108,8 @@ impl Pi {
             }
         };
         Ok(Self {
+            context: Default::default(),
+            stats: None,
             config: config.clone(),
             skills: None,
             rpc,
@@ -312,6 +316,42 @@ impl Pi {
         Ok(())
     }
 
+    // Query only at idle boundaries. A timeout or an older Pi without this
+    // command must leave the transport and the terminal event intact.
+    fn request_stats(&mut self) {
+        self.stats = self
+            .rpc
+            .submit(serde_json::json!({"type":"get_session_stats"}))
+            .ok()
+            .map(|id| (id, tokio::time::Instant::now() + Duration::from_millis(750)));
+    }
+
+    async fn receive_stats(&mut self) -> Option<ice::orchestration::ContextUsage> {
+        let (id, deadline) = self.stats.as_ref()?;
+        let reply =
+            tokio::time::timeout_at(*deadline, self.rpc.receive_reply(id, "get_session_stats"))
+                .await;
+        self.stats = None;
+        let data = reply.ok()?.ok()?.data("get_session_stats").ok()?;
+        let (_, session) = self.opened.as_ref()?;
+        if data["sessionId"] != session.id.to_string() {
+            return None;
+        }
+        let usage = &data["contextUsage"];
+        Some(ice::orchestration::ContextUsage {
+            used_tokens: usage["tokens"].as_u64()?,
+            max_tokens: usage["contextWindow"].as_u64().filter(|n| *n > 0),
+            ..Default::default()
+        })
+    }
+
+    async fn refresh_context(&mut self, thread_id: &str) {
+        self.request_stats();
+        if let Some(usage) = self.receive_stats().await {
+            self.context.update(thread_id, usage);
+        }
+    }
+
     async fn open(&mut self, request: ThreadRequest<'_>) -> io::Result<String> {
         if let Some((native_id, session)) = &self.opened {
             if matches!(request, ThreadRequest::Resume { thread_id } if native_id == thread_id)
@@ -359,15 +399,24 @@ impl Pi {
             if !session.matches(&state, &self.session_dir) || !state.idle() {
                 return Err(invalid("Pi did not open the expected idle session"));
             }
-            if model.is_some() {
-                catalog::configure(&mut self.rpc, &state, model, None).await?;
-            }
-            session.encode()
+            let selected = if model.is_some() {
+                Some(
+                    catalog::configure(&mut self.rpc, &state, model, None)
+                        .await?
+                        .identity
+                        .slug(),
+                )
+            } else {
+                state.model.map(|model| model.slug())
+            };
+            Ok((session.encode()?, selected))
         }
         .await;
         match result {
-            Ok(id) => {
+            Ok((id, selected)) => {
                 self.opened = Some((id.clone(), session));
+                self.context.open(&id, selected.as_deref());
+                self.refresh_context(&id).await;
                 Ok(id)
             }
             Err(error) => {
@@ -415,6 +464,9 @@ impl Pi {
             }
         };
         if let Some(run) = self.active.take() {
+            if matches!(status, TurnStatus::Completed) {
+                self.request_stats();
+            }
             run.finish(status, &mut self.events);
         }
     }
@@ -431,8 +483,22 @@ impl Pi {
 
     async fn next(&mut self) -> io::Result<ProviderEvent> {
         loop {
+            if self.stats.is_some()
+                && matches!(
+                    self.events.front(),
+                    Some(ProviderEvent::TurnFinished { .. })
+                )
+                && let Some(usage) = self.receive_stats().await
+                && let Some(ProviderEvent::TurnFinished { turn, .. }) = self.events.front()
+                && self.context.get(&turn.thread_id) != Some(&usage)
+            {
+                return Ok(self.context.observe(ProviderEvent::ContextUsage {
+                    turn: turn.clone(),
+                    usage,
+                }));
+            }
             if let Some(event) = self.events.pop_front() {
-                return Ok(event);
+                return Ok(self.context.observe(event));
             }
             if self.retiring.is_some() {
                 let _ = self.rpc.shutdown().await;
@@ -475,6 +541,10 @@ impl Pi {
 }
 
 impl Provider for Pi {
+    fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage> {
+        self.context.get(thread_id)
+    }
+
     fn open_thread<'a>(
         &'a mut self,
         request: ThreadRequest<'a>,
@@ -495,12 +565,16 @@ impl Provider for Pi {
                     "Pi does not support the selected permissions",
                 ));
             }
-            if request.options.interaction_mode != InteractionMode::Default
-                || request.output_instructions.is_some()
-            {
+            if request.options.interaction_mode != InteractionMode::Default {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "Pi does not support plan mode or Ice structured output",
+                    "Pi does not support plan mode. Switch to the default interaction mode.",
+                ));
+            }
+            if request.output_instructions.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Pi cannot apply the requested structured output schema.",
                 ));
             }
             if self.active.is_some() || !self.events.is_empty() {
@@ -528,6 +602,11 @@ impl Provider for Pi {
                 request.options.reasoning_effort.as_deref(),
             )
             .await?;
+            let slug = model.identity.slug();
+            if state.model.as_ref() != Some(&model.identity) {
+                self.context.select_model(&slug);
+                self.refresh_context(request.thread_id).await;
+            }
             self.configure_extension(&model, request.options.speed, permission)
                 .await?;
             let (command, args) = request
@@ -547,6 +626,7 @@ impl Provider for Pi {
                 let mut run = Run::start(turn.clone(), false, permission, &mut self.rpc, params)?;
                 run.start_compaction(&mut self.events);
                 self.active = Some(run);
+                self.context.start(&turn, Some(&slug));
                 return Ok(turn);
             }
             let accepts_images = model.has_images();
@@ -570,6 +650,7 @@ impl Provider for Pi {
                 &mut self.rpc,
                 prompt,
             )?);
+            self.context.start(&turn, Some(&slug));
             Ok(turn)
         })
     }

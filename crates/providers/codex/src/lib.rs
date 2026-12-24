@@ -36,6 +36,7 @@ struct IceTools {
 
 /// A connected Codex app-server child process.
 pub struct Codex {
+    context: ice_provider::ContextState,
     connection: Connection,
     approvals: approval::Approvals,
     pending: std::collections::VecDeque<ProviderEvent>,
@@ -57,6 +58,7 @@ impl Codex {
     pub async fn connect_command(command: tokio::process::Command) -> io::Result<Self> {
         let connection = Connection::connect(command).await?;
         Ok(Self {
+            context: Default::default(),
             connection,
             approvals: approval::Approvals::default(),
             pending: Default::default(),
@@ -88,6 +90,7 @@ impl Codex {
             side_chat::SideChatSession::connect(program, data, workspace, context, read_file)
                 .await?;
         Ok(Self {
+            context: Default::default(),
             connection,
             approvals: approval::Approvals::default(),
             pending: Default::default(),
@@ -107,6 +110,7 @@ impl Codex {
 
     pub async fn detach_thread(&mut self) -> io::Result<()> {
         self.connection.check_running()?;
+        self.context = Default::default();
         self.active_turn = None;
         self.pending.clear();
         self.approvals = approval::Approvals::default();
@@ -385,6 +389,10 @@ impl From<CodexModel> for ProviderModel {
 }
 
 impl Provider for Codex {
+    fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage> {
+        self.context.get(thread_id)
+    }
+
     fn open_thread<'a>(
         &'a mut self,
         request: ThreadRequest<'a>,
@@ -421,6 +429,7 @@ impl Provider for Codex {
                     "Codex resumed a different thread",
                 ));
             }
+            self.context.open(&id, None);
             self.native_thread = Some(id.clone());
             Ok(id)
         })
@@ -466,7 +475,9 @@ impl Provider for Codex {
             if self.side_chat.is_none() && request.files.is_empty() {
                 let prompt = request.text.trim();
                 if prompt == "/compact" {
-                    return self.compact(request.thread_id).await;
+                    let turn = self.compact(request.thread_id).await?;
+                    self.context.start(&turn, request.model);
+                    return Ok(turn);
                 }
                 let (command, argument) = prompt
                     .split_once(char::is_whitespace)
@@ -474,7 +485,9 @@ impl Provider for Codex {
                 if command == "/goal" {
                     match self.goal(request.thread_id, argument.trim()).await? {
                         slash::GoalAction::Complete(message) => {
-                            return Ok(self.command_result(request.thread_id, message));
+                            let turn = self.command_result(request.thread_id, message);
+                            self.context.start(&turn, request.model);
+                            return Ok(turn);
                         }
                         slash::GoalAction::Activate(input) => {
                             activate_goal = true;
@@ -513,6 +526,7 @@ impl Provider for Codex {
                 let _ = self.interrupt_turn(&turn).await;
                 return Err(error);
             }
+            self.context.start(&turn, request.model);
             self.active_turn = Some((
                 turn.clone(),
                 request.options.permissions == Some(PermissionMode::FullAccess),
@@ -592,7 +606,7 @@ impl Provider for Codex {
     fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>> {
         Box::pin(async move {
             if let Some(event) = self.pending.pop_front() {
-                return Ok(event);
+                return Ok(self.context.observe(event));
             }
             loop {
                 match self.connection.next_event().await? {
@@ -720,7 +734,7 @@ impl Provider for Codex {
                             if let Some(phase_event) = phase {
                                 self.pending.push_back(phase_event);
                             }
-                            return Ok(event);
+                            return Ok(self.context.observe(event));
                         }
                     }
                 }
@@ -930,7 +944,9 @@ fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent
                         }
                     }
                     error => TurnStatus::Failed {
-                        message: error.map(|error| error.message),
+                        message: Some(error.map(|error| error.message)
+                            .filter(|text| !text.trim().is_empty())
+                            .unwrap_or_else(|| "Codex marked the turn as failed without an error message. Check the app-server logs for this turn.".into())),
                     },
                 },
                 unknown => {

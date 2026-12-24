@@ -232,6 +232,30 @@ function sdkMessage(run, start, message) {
   }
 }
 
+// The summary is computed locally from the last response. A full breakdown
+// can make a separate count_tokens request and isn't needed for the meter.
+async function contextSummary(runtime) {
+  if (typeof runtime.getContextUsage !== "function") return;
+  let timer;
+  try {
+    const summary = await Promise.race([
+      runtime.getContextUsage({ detail: "summary" }),
+      new Promise(resolve => { timer = setTimeout(resolve, 1000); }),
+    ]);
+    if (!Number.isSafeInteger(summary?.totalTokens) || summary.totalTokens < 0) return;
+    return {
+      totalTokens: summary.totalTokens,
+      maxTokens: summary.maxTokens,
+      autoCompactThreshold: summary.autoCompactEnabled === false ? undefined : summary.autoCompactThreshold,
+    };
+  } catch {
+    // Older CLIs can reject this optional control request.
+    return;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function resultStatus(result) {
   if (result.subtype === "success" && !result.is_error) return { status: "completed" };
   const message = result.errors?.join("\n") || result.result || `Claude ended with ${result.subtype}`;
@@ -276,10 +300,14 @@ async function turn(sdk, run, start) {
       if (!next) break;
       if (next.done) throw new Error("Claude CLI closed the stream before sending a result");
       const message = next.value;
-      sdkMessage(run, start, message);
       if (message.type === "result") {
+        if (message.parent_tool_use_id != null || message.isReplay === true) continue;
         run.resultSeen = true;
+        const context = run.stopping || message.is_error ? undefined : await contextSummary(run.query.runtime);
+        sdkMessage(run, start, { ...message, iceContextUsage: context });
         result = run.stopping ? { status: "interrupted" } : resultStatus(message);
+      } else {
+        sdkMessage(run, start, message);
       }
       if (result && (!run.awaited.size || run.stopping)) break;
       if (process.stdout.writableNeedDrain) await once(process.stdout, "drain", { signal: host.signal });

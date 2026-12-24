@@ -359,7 +359,10 @@ pub(crate) fn remove_instance(file: &ConfigFile, id: &str) -> io::Result<()> {
         BTreeMap::new(),
         |configured| {
             let removed = configured.remove(id).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "Provider instance not found")
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Cannot remove this provider. The instance is missing from this environment. Refresh the provider list.",
+                )
             })?;
             Ok(removed.secret_snapshot)
         },

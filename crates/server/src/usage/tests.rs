@@ -559,3 +559,150 @@ fn pi_message(id: &str, timestamp: DateTime<Utc>, input: u64) -> Value {
         "message":{"role":"assistant", "provider":"anthropic", "model":"alias", "responseModel":"actual",
             "usage":{"input":input, "cacheRead":3, "output":2, "cost":{"total":0.05}}}})
 }
+
+#[test]
+fn freehand_journals_share_the_incremental_index_and_deduplicate_forks() -> io::Result<()> {
+    use crate::provider::registry::{ProviderDriver, ProviderInstanceConfig};
+    let directory = tempfile::tempdir()?;
+    let config = ConfigFile::new(directory.path().join("config.toml"));
+    let home = directory.path().join("freehand-data");
+    let mut instance = ProviderInstanceConfig::builtin(ProviderDriver::Acp);
+    instance.enabled = Some(true);
+    instance.set_command("/bin/freehand".into());
+    instance
+        .options
+        .insert("env".into(), json!({"FREEHAND_HOME": home}));
+    config.update_section("providers", BTreeMap::new(), |providers| {
+        providers.insert("custom-name".to_owned(), instance);
+        Ok(())
+    })?;
+    let discovered = sources::discover(directory.path(), &config, &BTreeSet::new(), false)?;
+    assert!(discovered.acp.is_empty());
+    assert_eq!(discovered.providers, BTreeSet::from([Provider::FreeHand]));
+    let now = Utc::now().timestamp_millis();
+    let mut call = json!({
+        "kind":"model_call", "ts": now as f64 / 1000.0, "turn":1, "request":1,
+        "model":"alias", "request_model":"charged", "input_tokens":100, "cached_tokens":70,
+        "cache_write_tokens":10, "output_tokens":25, "reasoning_tokens":12, "cost_usd":0.025
+    });
+    let logs = home.join("sessions/a/log");
+    let fork = home.join("sessions/b/log");
+    fs::create_dir_all(&logs)?;
+    fs::create_dir_all(&fork)?;
+    let journal = logs.join("journal.jsonl");
+    fs::write(&journal, format!("{call}\n"))?;
+    fs::copy(&journal, fork.join("journal.jsonl"))?;
+    call["request"] = json!(2);
+    fs::write(logs.join("trace.jsonl"), format!("{call}\n"))?;
+    let mut index = Cache::open(directory.path())?;
+    index.refresh(discovered.sources.clone(), now)?;
+    let first = snapshot(&index);
+    let entries = &first.records[&Provider::FreeHand];
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].tokens, [20, 70, 10, 25]);
+    assert_eq!(entries[0].reasoning, 12);
+    assert_eq!(entries[0].reported_cost, Some(0.025));
+    drop(index);
+    let keepalive = json!({"kind":"cache_keepalive","ok":true,"ts":now as f64 / 1000.0,
+        "input_tokens":12,"cached_tokens":12,"output_tokens":0});
+    writeln!(
+        OpenOptions::new().append(true).open(&journal)?,
+        "{keepalive}"
+    )?;
+    let mut reopened = Cache::open(directory.path())?;
+    reopened.select_sources(discovered.sources.clone(), now);
+    assert_eq!(snapshot(&reopened).records[&Provider::FreeHand].len(), 1);
+    reopened.refresh(discovered.sources, now)?;
+    let second = snapshot(&reopened);
+    let entries = &second.records[&Provider::FreeHand];
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].tokens, [0, 12, 0, 0]);
+    assert_eq!(entries[1].model, "charged");
+    Ok(())
+}
+
+#[test]
+fn acp_workspace_counts_only_local_runs_and_keeps_instances_and_scopes_separate() -> io::Result<()>
+{
+    use crate::provider::registry::{ProviderDriver, ProviderInstanceConfig};
+    use ice::orchestration::{ModelSelection, Run, Workspace};
+    use ice_provider_acp::usage::prompt_usage;
+
+    let directory = tempfile::tempdir()?;
+    let home = directory.path();
+    let config = ConfigFile::new(home.join("config.toml"));
+    config.update_section("providers", BTreeMap::new(), |providers| {
+        let mut instance = ProviderInstanceConfig::builtin(ProviderDriver::Acp);
+        instance.enabled = Some(true);
+        instance.set_command("generic".into());
+        providers.insert("cumulative".to_owned(), instance.clone());
+        instance
+            .options
+            .insert("usage_scope".into(), json!("prompt"));
+        providers.insert("individual".to_owned(), instance);
+        Ok(())
+    })?;
+    let env = EnvironmentIdentity {
+        id: uuid::Uuid::nil(),
+        name: "Test".into(),
+    };
+    let mut ws = Workspace::default();
+    ws.add_project("p".into(), home.into(), "Test".into(), None)?;
+    let sample = |id: &str, input: u64| {
+        let model = ModelSelection {
+            instance_id: id.into(),
+            model: "test".into(),
+        };
+        let mut run = Run::new(
+            model,
+            Default::default(),
+            "msg".into(),
+            "hello".into(),
+            vec![],
+        );
+        run.provider_thread_id = Some("same-id".into());
+        run.token_usage = prompt_usage(&json!({"inputTokens":input, "outputTokens":4,
+            "cachedReadTokens":3, "cachedWriteTokens":2, "thoughtTokens":1}));
+        run
+    };
+    assert!(prompt_usage(&json!({"used":99,"size":100})).is_none());
+    let inherited = sample("cumulative", 500);
+    ws.open_thread(
+        "a".into(),
+        "p".into(),
+        "Test".into(),
+        inherited.model.clone(),
+    )?;
+    let thread = ws.thread_mut("a")?;
+    thread.metadata.inherited_runs = 1;
+    // Run::new timestamps each turn. Construct them in the same order as the history.
+    let first_local = sample("cumulative", 10);
+    let mut without_details = sample("cumulative", 15);
+    without_details.token_usage = prompt_usage(&json!({"inputTokens":15, "outputTokens":4}));
+    thread.runs = vec![
+        inherited,
+        first_local,
+        without_details,
+        sample("cumulative", 15),
+        sample("individual", 10),
+        sample("individual", 15),
+    ];
+    let service = Service::default();
+    let read = |ws: &Workspace| service.snapshot(home, &config, &env, &ws.threads, false, true);
+    let first = read(&ws)?;
+    let records = &first.records[&Provider::Acp];
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0].tokens, [5, 3, 2, 4]);
+    assert_eq!(records[1].tokens, [5, 0, 0, 0]);
+    assert_eq!(records[3].tokens, [10, 3, 2, 4]);
+    assert_ne!(records[0].session, records[2].session);
+    assert!(Arc::ptr_eq(records, &read(&ws)?.records[&Provider::Acp]));
+    ws.thread_mut("a")?.runs.push(sample("cumulative", 7));
+    let changed = read(&ws)?;
+    assert_eq!(changed.sources.len(), 1);
+    assert_eq!(changed.sources[0].records.len(), 5);
+    assert_eq!(changed.sources[0].records[4].tokens, [2, 3, 2, 4]);
+    ws.threads.clear();
+    assert!(read(&ws)?.records[&Provider::Acp].is_empty());
+    Ok(())
+}
