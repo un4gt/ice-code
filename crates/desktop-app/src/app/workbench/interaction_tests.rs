@@ -29,6 +29,71 @@ fn load_desktop_fonts() -> Result<(), &'static str> {
 }
 
 #[tokio::test]
+async fn worktree_draft_and_delayed_fork_stay_with_their_origin()
+-> Result<(), Box<dyn std::error::Error>> {
+    use checkout::Event as Choice;
+    let dir = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(dir.path());
+    let mut state = Backend::default();
+    state.remote_worktree = true;
+    state.remote_fork = true;
+    state
+        .workspace
+        .add_project("p".into(), dir.path().into(), "Project".into(), None)?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "test".into(),
+    };
+    state
+        .workspace
+        .open_thread("source".into(), "p".into(), "Chat".into(), model.clone())?;
+    let project = state.workspace.projects["p"].clone();
+    let mut wb = Workbench::default();
+    let _ = wb.select(project.clone(), None, &state);
+    let mut ui = Interface::new(Size::new(1100.0, 720.0)).await?;
+    let _ = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    for event in [
+        Choice::Open,
+        Choice::Independent(true),
+        Choice::Base("main".into()),
+        Choice::Branch(" ice/demo ".into()),
+    ] {
+        let _ = wb.update(Message::Checkout(event), &state, &mut settings);
+    }
+    let _ = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    state.remote_worktree = false;
+    let _ = wb.update_checkout(Choice::Confirm, &state);
+    assert!(wb.checkout.is_some());
+    state.remote_worktree = true;
+    let _ = wb.update_checkout(Choice::Confirm, &state);
+    assert_eq!(wb.draft_checkout(&state, "p"), (true, "main", "ice/demo"));
+
+    for (target, leave) in [("first", true), ("second", false)] {
+        let _ = wb.select(project.clone(), Some("source".into()), &state);
+        let _ = wb.update(
+            Message::ThreadActions(thread_actions::Message::ForkFinished {
+                source: "source".into(),
+                result: Ok(target.into()),
+            }),
+            &state,
+            &mut settings,
+        );
+        assert_eq!(wb.thread.as_deref(), Some("source"));
+        if leave {
+            let _ = wb.select(project.clone(), None, &state);
+            assert_eq!(wb.draft_checkout(&state, "p"), (true, "main", "ice/demo"));
+        }
+        state
+            .workspace
+            .open_thread(target.into(), "p".into(), target.into(), model.clone())?;
+        let _ = wb.sync(&state);
+        assert_eq!(wb.thread.as_deref(), (!leave).then_some(target));
+        assert!(wb.pending_fork.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn late_command_updates_keep_the_live_indicator_after_the_reply()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::orchestration::{Activity, ActivityKind, ActivityStatus, RunStatus};

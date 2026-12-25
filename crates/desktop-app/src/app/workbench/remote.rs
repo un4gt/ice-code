@@ -42,6 +42,8 @@ impl Workspace {
     pub fn offline(&mut self) {
         self.workbench.terminal.disconnect();
         self.offline = true;
+        self.backend.remote_fork = false;
+        self.backend.remote_worktree = false;
         self.watched = None;
         self.retrying = false;
         self.search_request = None;
@@ -64,6 +66,10 @@ impl Workspace {
         }
         self.generation = generation;
         self.offline = false;
+        let operate = remote.allows("orchestration:operate");
+        self.backend.remote_fork = operate && snapshot.thread_fork;
+        self.backend.remote_worktree =
+            operate && snapshot.worktree_launch && remote.allows("source-control:write");
         self.backend.remote_environment =
             snapshot
                 .environment_id
@@ -78,6 +84,7 @@ impl Workspace {
         {
             let header = std::sync::Arc::make_mut(header);
             let previous = std::sync::Arc::make_mut(previous);
+            header.metadata.inherited_runs = previous.metadata.inherited_runs;
             header.runs = std::mem::take(&mut previous.runs);
             header.subagents = std::mem::take(&mut previous.subagents);
             header.queued = std::mem::take(&mut previous.queued);
@@ -532,6 +539,132 @@ async fn remote_queue_reuses_uploaded_files_and_rejects_read_only_cancellation()
     assert_eq!(queued.attachments[1].kind, AttachmentKind::Image);
     remote.update_queued("t", id, QueueUpdate::Cancel).await?;
     assert!(session.snapshot()?.threads["t"].queued.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::client::WorkspaceStrategy;
+    use ice::orchestration::{ModelSelection, RunStatus};
+    use ice_code_server::{local::Session, sharing::Sharing};
+    use iced::futures::StreamExt;
+    use serde_json::json;
+    use std::{fs, process::Command, time::Duration};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo");
+    fs::create_dir(&root)?;
+    let git = |args: &[&str]| -> std::io::Result<()> {
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::other(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ));
+        }
+        Ok(())
+    };
+    git(&["init", "-b", "main"])?;
+    fs::write(root.join("sample"), "committed")?;
+    git(&["add", "sample"])?;
+    git(&["commit", "-m", "initial"])?;
+    fs::write(root.join("sample"), "dirty")?;
+
+    let mut ws = ice::orchestration::Workspace::default();
+    ws.add_project("p".into(), root.clone(), "Project".into(), None)?;
+    ws.open_thread(
+        "t".into(),
+        "p".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let source = ws.thread_mut("t")?;
+    source.branch = Some("main".into());
+    for message in ["first", "second"] {
+        source.begin(message.into(), message.into(), None)?;
+        let run = source.runs.last_mut().ok_or("missing run")?;
+        run.update_reply(format!("reply-{message}"), message, true);
+        run.finish(RunStatus::Completed, None);
+    }
+    let run = source.runs[0].id;
+    fs::write(temp.path().join("workspace.json"), serde_json::to_vec(&ws)?)?;
+    let session = Session::open_with_config(
+        temp.path(),
+        ice::config::ConfigFile::new(temp.path().join("config.toml")),
+    )?;
+    let sharing = Sharing::start(&session, temp.path())?;
+    let full = sharing.create("Owner", &ice::sharing::standard_scopes())?;
+    let limited = sharing.create(
+        "Chat",
+        &["orchestration:read".into(), "orchestration:operate".into()],
+    )?;
+    let owner = Remote::pair(full.url(sharing.local_address())).await?;
+    let chat = Remote::pair(limited.url(sharing.local_address())).await?;
+    let mut snapshots = Box::pin(owner.clone().watch());
+    let snapshot = tokio::time::timeout(Duration::from_secs(10), snapshots.next())
+        .await?
+        .ok_or("missing snapshot")??;
+    assert!(snapshot.thread_fork && snapshot.worktree_launch);
+    let separate = WorkspaceStrategy::worktree("HEAD".into(), Some("ice/test".into()));
+    assert!(
+        chat.fork_thread("t", run, Some(separate.clone()))
+            .await
+            .is_err()
+    );
+    assert!(owner.fork_thread("t", Uuid::new_v4(), None).await.is_err());
+    let same = chat.fork_thread("t", run, None).await?;
+    let target = owner.fork_thread("t", run, Some(separate)).await?;
+    assert!(
+        owner
+            .request(
+                "orchestration.dispatchCommand",
+                json!({
+                    "type":"thread.fork", "sourceThreadId":"t", "targetThreadId":target,
+                    "sourcePoint":{"type":"run","runId":run}
+                })
+            )
+            .await
+            .is_err()
+    );
+    let mut projections = Box::pin(owner.clone().thread(target.clone()));
+    let fork = tokio::time::timeout(Duration::from_secs(10), projections.next())
+        .await?
+        .ok_or("missing remote fork")??;
+    assert_eq!(fork.id, target);
+    assert_eq!(fork.metadata.parent_thread.as_deref(), Some("t"));
+    assert_eq!(fork.metadata.inherited_runs, 1);
+    assert_eq!(fork.runs.len(), 1);
+    assert_eq!(fork.runs[0].id, run);
+    assert!(fork.local_runs().is_empty());
+    assert_eq!(fork.branch.as_deref(), Some("ice/test"));
+    let checkout = fork.metadata.worktree_path.ok_or("missing worktree")?;
+    assert_eq!(fs::read_to_string(checkout.join("sample"))?, "committed");
+    fs::write(checkout.join("sample"), "isolated")?;
+    assert_eq!(fs::read_to_string(root.join("sample"))?, "dirty");
+    let saved = session.snapshot()?;
+    assert_eq!(saved.threads.len(), 3);
+    assert_eq!(saved.threads["t"].runs.len(), 2);
+    assert_eq!(saved.threads[&same].branch.as_deref(), Some("main"));
+    assert!(saved.threads[&same].metadata.worktree_path.is_none());
+    drop(projections);
+    drop(snapshots);
+    drop(sharing);
+    session.shutdown().await;
     Ok(())
 }
 

@@ -237,6 +237,8 @@ pub(crate) fn state_for(
             "connectionProbe": true,
             "fileAttachments": { "maxUploadBytes": crate::local::MAX_ATTACHMENT_BYTES },
             "freshContext": true,
+            "threadFork": true,
+            "worktreeLaunch": true,
             "sideChats": true,
             "providerWorkspaceSnapshotsOnDemand": true,
             "vcsBranchStatus": true

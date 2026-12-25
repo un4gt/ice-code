@@ -34,6 +34,7 @@ use super::{
 #[cfg(windows)]
 pub(in crate::app) mod accessible;
 mod agents;
+mod checkout;
 mod checkout_watch;
 use ice_desktop_composer as composer;
 use sidebar::listed_ancestor;
@@ -228,11 +229,13 @@ pub(super) enum Message {
     Transcript(transcript::Message),
     Agents(agents::Message),
     Details(details::Message),
+    Checkout(checkout::Event),
     CheckoutWatchReady,
     CheckoutChanged(PathBuf, CheckoutStats),
     RightPanel(right_panel::Message),
     Terminal(terminal::Message),
     ThreadActions(thread_actions::Message),
+    ForkSnapshotTimeout(String),
     Titlebar(titlebar::Message),
     Settings(settings::Message),
     ProjectOpened {
@@ -267,6 +270,8 @@ pub(super) struct Workbench {
     composer: composer::Composer,
     gallery: Option<gallery::Gallery>,
     html_dialog: Option<HtmlDialog>,
+    checkout: Option<checkout::Dialog>,
+    pending_fork: Option<(String, String)>,
     transcript: transcript::Transcript,
     agents: agents::Agents,
     details: details::Details,
@@ -502,6 +507,8 @@ impl Workbench {
                 self.agents.reset();
                 self.gallery = None;
                 self.html_dialog = None;
+                self.checkout = None;
+                self.pending_fork = None;
                 self.search = search::Search::Closed;
                 self.transcript.reset();
                 if project_removed {
@@ -515,7 +522,19 @@ impl Workbench {
                 }
             }
         }
-        let task = self.sync_inner(state, false);
+        // A command reply and its shell snapshot travel on different connections.
+        // Keep the source visible until the new thread is actually selectable.
+        let task = if let Some((source, target)) = &self.pending_fork
+            && workspace.threads.contains_key(target)
+            && self.thread.as_ref() == Some(source)
+            && self.picker.is_none()
+            && !self.agents.active()
+            && let Some(project) = self.project.clone()
+        {
+            self.select(project, Some(target.clone()), state)
+        } else {
+            self.sync_inner(state, false)
+        };
         self.sync_draft_dock(previous_project.as_ref(), previous_thread.as_deref(), None);
         task
     }
@@ -693,6 +712,10 @@ impl Workbench {
         state: &Backend,
         view: &sidebar::View<'_>,
     ) -> Option<Message> {
+        if self.checkout.is_some() {
+            return matches!(shortcut, Shortcut::Escape)
+                .then_some(Message::Checkout(checkout::Event::Cancel));
+        }
         if let Some(picker) = &self.picker {
             return match shortcut {
                 Shortcut::Escape if !picker.is_busy() => {
@@ -1026,15 +1049,35 @@ impl Workbench {
             Message::Composer(message) => {
                 return self.update_composer(message, state, settings);
             }
+            Message::ForkSnapshotTimeout(target) => {
+                if self
+                    .pending_fork
+                    .as_ref()
+                    .is_some_and(|(_, id)| id == &target)
+                {
+                    self.pending_fork = None;
+                    self.notifications
+                        .show_warning_message(i18n::workbench().fork_snapshot_timeout);
+                }
+                Task::none()
+            }
             Message::ThreadActions(message) => match self.thread_actions.update(message) {
                 Some(thread_actions::Action::OpenFork { source, target })
                     if self.thread.as_deref() == Some(&source)
                         && !self.agents.active()
                         && self.picker.is_none() =>
                 {
-                    self.project.clone().map_or_else(Task::none, |project| {
-                        self.select(project, Some(target), state)
-                    })
+                    if state.workspace.threads.contains_key(&target) {
+                        self.project.clone().map_or_else(Task::none, |project| {
+                            self.select(project, Some(target), state)
+                        })
+                    } else {
+                        self.pending_fork = Some((source, target.clone()));
+                        Task::future(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            Message::ForkSnapshotTimeout(target)
+                        })
+                    }
                 }
                 Some(thread_actions::Action::Leave(leaving))
                     if self.thread.as_deref() == Some(&leaving) =>
@@ -1197,16 +1240,16 @@ impl Workbench {
                     Message::RetryFinished(thread_id, result.map_err(|error| error.to_string()))
                 })
             }
+            Message::Checkout(event) => self.update_checkout(event, state),
             Message::Transcript(transcript::Message::Fork { thread_id, run_id }) => {
-                if self.thread.as_deref() == Some(&thread_id)
-                    && let Some(session) = state.session.as_ref()
+                if self.thread.as_ref() == Some(&thread_id)
+                    && state.can_fork()
+                    && !self.thread_actions.forking.contains(&thread_id)
                 {
-                    self.thread_actions
-                        .fork(session, thread_id, run_id)
-                        .map(Message::ThreadActions)
-                } else {
-                    Task::none()
+                    self.composer.close_picker();
+                    self.checkout = Some(checkout::Dialog::fork(thread_id, run_id));
                 }
+                Task::none()
             }
             Message::Transcript(message) => {
                 let thread = self
@@ -1464,6 +1507,8 @@ impl Workbench {
         thread: Option<String>,
         state: &Backend,
     ) -> Task<Message> {
+        self.checkout = None;
+        self.pending_fork = None;
         self.sidebar.dismiss();
         let mark_read = thread
             .as_ref()
@@ -2176,6 +2221,7 @@ impl Workbench {
 
     fn can_jump(&self) -> bool {
         self.sidebar.can_jump()
+            && self.checkout.is_none()
             && self.right_panel.layout() != right_panel::Layout::Expanded
             && !self.composer.picker_open()
             && matches!(
@@ -2410,8 +2456,9 @@ impl Workbench {
         if !maximized {
             layers = layers.push(titlebar::resize_border().map(Message::Titlebar));
         }
+        let base = self.checkout_overlay(layers.into(), state, cs);
         let base = self.search.palette(
-            layers.into(),
+            base,
             search::PaletteContext {
                 workspace: &state.workspace,
                 project: self.project.as_ref(),
@@ -3015,7 +3062,7 @@ impl Workbench {
                 let context = self.execution_context(
                     draft_chat_width,
                     state,
-                    None,
+                    &project.id,
                     &settings.favorite_models,
                     starters_cs,
                 );
@@ -3038,9 +3085,14 @@ impl Workbench {
             } else {
                 let fork = match displayed {
                     Some(thread)
-                        if !viewing_agent && !thread.is_side_chat() && state.session.is_some() =>
+                        if !viewing_agent && !thread.is_side_chat() && state.can_fork() =>
                     {
-                        if self.thread_actions.forking.contains(&thread.id) {
+                        if self.thread_actions.forking.contains(&thread.id)
+                            || self
+                                .pending_fork
+                                .as_ref()
+                                .is_some_and(|(source, _)| source == &thread.id)
+                        {
                             transcript::ForkButton::Pending
                         } else {
                             transcript::ForkButton::Ready
@@ -3164,14 +3216,22 @@ impl Workbench {
         &self,
         width: f32,
         backend: &Backend,
-        thread: Option<&Thread>,
+        project: &str,
         favorites: &[ice::orchestration::ModelSelection],
         cs: Colors,
     ) -> Element<'_, Message> {
         let wt = i18n::workbench();
-        let mut context = row![
-            lucide::MONITOR.sized(13).color(cs.muted),
-            style::ui_text(if backend.remote.is_some() {
+        let (independent, base, branch) = self.draft_checkout(backend, project);
+        let icon = if independent {
+            lucide::GIT_BRANCH
+        } else {
+            lucide::MONITOR
+        };
+        let label = row![
+            icon.sized(13).color(cs.muted),
+            style::ui_text(if independent {
+                wt.new_worktree
+            } else if backend.remote.is_some() {
                 wt.remote_checkout
             } else if width >= 420.0 {
                 wt.current_checkout
@@ -3183,7 +3243,22 @@ impl Workbench {
         ]
         .spacing(6)
         .align_y(Center);
-        if let Some(branch) = self.details.branch() {
+        // This row is also the outgoing draft during the dock animation.
+        // Keep its height and contents stable until that transition finishes.
+        let picker = style::control_with(
+            label.push(lucide::CHEVRON_DOWN.sized(12).color(cs.muted)),
+            ButtonStyle::Quiet,
+        )
+        .size(Size::Sm)
+        .padding_x(5.0)
+        .on_press(Message::Checkout(checkout::Event::Open));
+        let mut context = row![picker].spacing(6).align_y(Center);
+        let branch = if independent {
+            Some(if branch.is_empty() { base } else { branch })
+        } else {
+            self.details.branch()
+        };
+        if let Some(branch) = branch {
             context = context
                 .push(lucide::GIT_BRANCH.sized(13).color(cs.muted))
                 .push(
@@ -3198,12 +3273,9 @@ impl Workbench {
                 self.composer
                     .workspace_access(
                         backend.providers.as_ref(),
-                        thread,
+                        None,
                         favorites,
-                        composer::Defaults::new(
-                            &backend.workspace,
-                            self.project.as_ref().map(|project| project.id.as_str()),
-                        ),
+                        composer::Defaults::new(&backend.workspace, Some(project)),
                         cs,
                     )
                     .map(Message::Composer),

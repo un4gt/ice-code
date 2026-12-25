@@ -70,9 +70,16 @@ pub(super) async fn call(context: &Context<'_>, input: Input) -> Result<Value> {
     if matches!(input.action, Action::Fork) {
         let (target, sequence) = context
             .service
-            .fork_thread(id, run_id, input.title, true, |workspace| {
-                context.write_thread(workspace, id).map(|_| ())
-            })
+            .fork_thread(
+                id,
+                crate::orchestration::transfer::ForkRequest {
+                    run_id,
+                    title: input.title,
+                    created_by_agent: true,
+                    ..Default::default()
+                },
+                |workspace| context.write_thread(workspace, id).map(|_| ()),
+            )
             .await?;
         return Ok(json!({"sequence":sequence,"targetThreadId":target}));
     }

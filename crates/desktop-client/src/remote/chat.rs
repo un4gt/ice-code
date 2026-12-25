@@ -28,6 +28,7 @@ fn project(p: &Value) -> io::Result<ice::orchestration::Project> {
     let mut project = serde_json::from_value::<ice::orchestration::Project>(json!({
         "id":p["id"], "title":p["title"], "root":p["workspaceRoot"],
         "default_model":p["defaultModelSelection"], "archived_at":p["archivedAt"],
+        "default_thread_env_mode":p["defaultThreadEnvMode"],
         "created_at":p["createdAt"], "updated_at":p["updatedAt"]
     }))?;
     if !p["defaultModelSelection"].is_null() {
@@ -58,6 +59,7 @@ fn thread_header(header: &Value) -> io::Result<Thread> {
         "metadata":{"model_options":options, "archived_at":header["archivedAt"], "settled_at":header["settledAt"],
             "activated_at":header["unsettledAt"],"pinned_at":header["pinnedAt"],
             "worktree_path":header["worktreePath"],
+            "parent_thread":header["forkedFrom"]["threadId"],
             "snoozed_at":header["snoozedAt"],"snoozed_until":header["snoozedUntil"],
             "last_visited_at":header["lastVisitedAt"],
             "title_regeneration":header["titleRegeneration"], "last_title_regeneration":header["lastTitleRegeneration"]}
@@ -211,6 +213,11 @@ fn projection(value: &Value) -> io::Result<Thread> {
             thread.runs.push(run);
         }
     }
+    thread.metadata.inherited_runs = value["iceInheritedRunCount"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or_default()
+        .min(thread.runs.len());
     Ok(thread)
 }
 
@@ -427,12 +434,32 @@ impl Remote {
             "commandId":command,"threadId":target.draft_id,"projectId":target.project_id,
             "title":text.lines().next().unwrap_or("New thread").chars().take(80).collect::<String>(),
             "modelSelection":selection,"runtimeMode":options.permissions,"interactionMode":options.interaction_mode,
-            "workspaceStrategy":{"type":"root"},"initialMessage":message,"generateTitle":true
+            "workspaceStrategy":target.workspace_strategy.unwrap_or(ice::client::WorkspaceStrategy::Root { branch: None }),
+            "initialMessage":message,"generateTitle":true
         })).await?;
         result["threadId"]
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("Remote server omitted thread ID"))
+    }
+
+    pub async fn fork_thread(
+        &self,
+        source: &str,
+        run: Uuid,
+        strategy: Option<ice::client::WorkspaceStrategy>,
+    ) -> io::Result<String> {
+        let target = Uuid::new_v4().to_string();
+        self.call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type":"thread.fork", "commandId":Uuid::new_v4(),
+                "sourceThreadId":source, "targetThreadId":target,
+                "sourcePoint":{"type":"run","runId":run}, "workspaceStrategy":strategy
+            }),
+        )
+        .await?;
+        Ok(target)
     }
 
     pub async fn retry_unsent(&self, thread: &str, run: Uuid) -> io::Result<()> {

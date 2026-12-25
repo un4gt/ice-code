@@ -82,7 +82,7 @@ pub(super) fn project(
     }]);
     projection["providerSessions"] = json!([{
         "id":session, "driver":driver, "providerInstanceId":instance, "status":"running",
-        "cwd":cwd, "model":run.model.model, "capabilities":capabilities(catalog.driver),
+        "cwd":cwd, "model":run.model.model, "capabilities":capabilities(catalog.driver, instance),
         "createdAt":run.requested_at, "updatedAt":thread.updated_at, "lastError":null
     }]);
     projection["providerTurns"] = json!([{
@@ -98,8 +98,10 @@ pub(super) fn project(
 
 // The V2 client requires a complete capability set. Advertise only operations
 // available through this server. Compaction-time steering is buffered by delivery.
-fn capabilities(driver: ProviderDriver) -> Value {
+fn capabilities(driver: ProviderDriver, instance: &str) -> Value {
     let codex = driver == ProviderDriver::Codex;
+    // Other instances can still fork through the environment's portable handoff.
+    let native_fork = codex && instance == crate::orchestration::CODEX_INSTANCE;
     let steer = driver.supports_steer();
     json!({
         "sessions": {
@@ -109,7 +111,7 @@ fn capabilities(driver: ProviderDriver) -> Value {
         },
         "threads": {
             "canCreateEmptyThread":false, "canReadThreadSnapshot":false, "canRollbackThread":false,
-            "canForkThread":false, "canForkFromTurn":false, "canForkFromSubagentThread":false,
+            "canForkThread":native_fork, "canForkFromTurn":native_fork, "canForkFromSubagentThread":false,
             "exposesNativeThreadId":true
         },
         "turns": {

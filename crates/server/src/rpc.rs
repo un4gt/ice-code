@@ -762,6 +762,13 @@ async fn reply(
             if !client.allows(required) {
                 return Some(defect(id, format!("Permission required: {required}")));
             }
+            if (tag == "orchestration.launchThread"
+                || (tag == "orchestration.dispatchCommand" && payload["type"] == "thread.fork"))
+                && payload["workspaceStrategy"]["type"] == "worktree"
+                && !client.allows("source-control:write")
+            {
+                return Some(defect(id, "Permission required: source-control:write"));
+            }
             let subscription = match tag.as_str() {
                 "subscribeVcsStatus" | "subscribeVcsBranch" => {
                     match vcs::subscribe(state, payload, tag == "subscribeVcsBranch") {
@@ -869,7 +876,7 @@ async fn reply(
                 }
                 "filesystem.browse" => commands::browse(state, payload).await,
                 "projects.mutate" => commands::project(state, payload).await,
-                "orchestration.launchThread" => commands::launch(state, payload, &client.id),
+                "orchestration.launchThread" => commands::launch(state, payload, &client.id).await,
                 "orchestration.dispatchCommand" => {
                     commands::dispatch(state, payload, &client.id).await
                 }

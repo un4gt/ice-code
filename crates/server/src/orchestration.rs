@@ -75,6 +75,7 @@ fn record_context(thread: &mut Thread, mut usage: ContextUsage) -> bool {
 }
 
 mod agent_history;
+mod checkout;
 mod codex_sessions;
 mod delegation;
 mod delivery;

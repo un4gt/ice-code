@@ -18,6 +18,45 @@ pub struct MessageTarget {
     pub project_id: String,
     pub thread_id: Option<String>,
     pub draft_id: Option<String>,
+    pub workspace_strategy: Option<WorkspaceStrategy>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum WorkspaceStrategy {
+    Root {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+    ExistingWorktree {
+        worktree_path: PathBuf,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+    Worktree {
+        base_ref: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_from_origin: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repositories: Option<Vec<serde_json::Value>>,
+    },
+}
+
+impl WorkspaceStrategy {
+    pub fn worktree(base_ref: String, branch: Option<String>) -> Self {
+        Self::Worktree {
+            base_ref,
+            branch,
+            start_from_origin: None,
+            repositories: None,
+        }
+    }
 }
 
 pub struct OutgoingMessage {

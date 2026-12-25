@@ -68,6 +68,13 @@ impl<'a> Defaults<'a> {
         }
     }
 
+    pub fn worktree_by_default(self) -> bool {
+        self.project
+            .and_then(|project| project.default_thread_env_mode)
+            .or(self.environment.default_thread_env_mode)
+            == Some(ice::environment::ThreadEnvironmentMode::Worktree)
+    }
+
     fn options(self, selected: Model<'_>) -> Option<&'a TurnOptions> {
         self.project
             .filter(|project| {

@@ -718,6 +718,94 @@ async fn thread_and_project_mutations_and_queries_round_trip() -> io::Result<()>
 }
 
 #[actix_web::test]
+async fn worktree_launch_never_sends_to_the_root_and_cleans_up_failed_creations() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let project = root.join("repo");
+    let repo = git2::Repository::init(&project).map_err(io::Error::other)?;
+    let signature = git2::Signature::now("Test", "test@example.com").map_err(io::Error::other)?;
+    let tree = repo
+        .treebuilder(None)
+        .and_then(|builder| builder.write())
+        .and_then(|id| repo.find_tree(id))
+        .map_err(io::Error::other)?;
+    repo.commit(Some("HEAD"), &signature, &signature, "Initial", &tree, &[])
+        .map_err(io::Error::other)?;
+    let service = Orchestration::open(root)?;
+    service.catalog.send_modify(|catalogs| {
+        if let Some(catalog) = catalogs.get_mut("codex") {
+            catalog.available = true;
+        }
+    });
+    service.edit(|ws| ws.add_project("p".into(), project.clone(), "Project".into(), None))?;
+    let state = launch::state_for(
+        ([127, 0, 0, 1], 3822).into(),
+        service.clone(),
+        auth::BrowserAuth::open(root, 3822, None)?,
+        root,
+        root.into(),
+        false,
+    )?;
+    let mut launch = json!({
+        "threadId":"new", "projectId":"p", "title":"Draft",
+        "modelSelection":{"instanceId":"codex","model":"test"},
+        "workspaceStrategy":{"type":"worktree","baseRef":"missing","branch":"ice/launch"},
+        "initialMessage":{"messageId":"m","text":"must not run"}
+    });
+    let mut restricted = test_client("chat");
+    restricted
+        .scopes
+        .retain(|scope| scope != "source-control:write");
+    let denied = reply(
+        ClientMessage::Request {
+            id: RequestId::Number(1),
+            tag: "orchestration.launchThread".into(),
+            payload: launch.clone(),
+            is_notification: false,
+        },
+        &restricted,
+        &state,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+    )
+    .await;
+    assert!(denied.is_some_and(|error| error.to_string().contains("source-control:write")));
+    assert!(
+        commands::launch(&state, launch.clone(), "owner")
+            .await
+            .is_err()
+    );
+    assert!(service.read(|ws| ws.threads.is_empty())?);
+    launch["workspaceStrategy"]["baseRef"] = json!("HEAD");
+    launch["title"] = json!("");
+    assert!(
+        commands::launch(&state, launch.clone(), "owner")
+            .await
+            .is_err()
+    );
+    assert!(service.read(|ws| ws.threads.is_empty())?);
+    assert!(repo.find_reference("refs/heads/ice/launch").is_err());
+    assert!(repo.worktrees().map_err(io::Error::other)?.is_empty());
+
+    launch["title"] = json!("New worktree");
+    launch["initialMessage"] = Value::Null;
+    let created = commands::launch(&state, launch.clone(), "owner").await?;
+    assert_eq!(created["threadId"], "new");
+    assert_eq!(created["projection"]["thread"]["branch"], "ice/launch");
+    let path = service
+        .read(|ws| ws.threads["new"].metadata.worktree_path.clone())?
+        .ok_or_else(|| io::Error::other("missing checkout"))?;
+    assert_ne!(path, project);
+    assert!(path.join(".git").is_file());
+    launch["initialMessage"] = json!({"text":"duplicate target"});
+    assert!(commands::launch(&state, launch, "owner").await.is_err());
+    assert!(service.read(|ws| ws.threads["new"].runs.is_empty())?);
+    service.shutdown().await;
+    Ok(())
+}
+
+#[actix_web::test]
 async fn web_vcs_streams_branch_and_worktree_changes_only_for_known_projects() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

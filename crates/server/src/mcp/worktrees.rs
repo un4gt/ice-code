@@ -21,27 +21,7 @@ use crate::{
     terminal::{Launch, OpenMode},
 };
 
-#[derive(Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub(crate) enum Strategy {
-    Root {
-        branch: Option<String>,
-    },
-    ExistingWorktree {
-        worktree_path: PathBuf,
-        branch: Option<String>,
-    },
-    Worktree {
-        base_ref: String,
-        branch: Option<String>,
-        start_from_origin: Option<bool>,
-        repositories: Option<Vec<Value>>,
-    },
-}
+pub(crate) use ice::client::WorkspaceStrategy as Strategy;
 
 pub(crate) struct Checkout {
     pub(crate) path: Option<PathBuf>,
@@ -234,6 +214,11 @@ fn resolve_commit(root: &Path, base: &str) -> io::Result<String> {
 }
 
 fn fetch_base(root: &Path, base: &str) -> io::Result<Option<String>> {
+    // HEAD is the current checkout's commit. origin/HEAD is usually a symbolic
+    // ref to the default branch, not a fetchable refs/heads/HEAD branch.
+    if base == "HEAD" {
+        return Ok(None);
+    }
     let remotes = git(root, &["remote"])?;
     let remotes: Vec<_> = remotes.lines().collect();
     let base = base.strip_prefix("refs/remotes/").unwrap_or(base);

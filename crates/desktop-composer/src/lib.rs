@@ -197,6 +197,7 @@ pub use ice_desktop_platform::DraftFile;
 
 #[derive(Default)]
 struct Draft {
+    workspace_strategy: Option<ice::client::WorkspaceStrategy>,
     references: Vec<Reference>,
     fresh_context: bool,
     command_notice: Option<String>,
@@ -616,6 +617,33 @@ impl Composer {
     #[cfg(any(windows, test, feature = "test-support"))]
     pub fn text(&self) -> String {
         self.current().text.text()
+    }
+
+    pub fn workspace_strategy(&self, project: &str) -> Option<&ice::client::WorkspaceStrategy> {
+        let target = self
+            .active
+            .as_ref()
+            .filter(|target| target.thread.is_none() && target.project == project);
+        let draft = match target {
+            Some(target) => self.drafts.get(target),
+            None => self.drafts.get(&Target {
+                project: project.to_owned(),
+                thread: None,
+            }),
+        }?;
+        draft.workspace_strategy.as_ref()
+    }
+
+    pub fn set_workspace_strategy(&mut self, strategy: ice::client::WorkspaceStrategy) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|target| target.thread.is_none())
+            && let Some(draft) = self.edit()
+            && !draft.sending
+        {
+            draft.workspace_strategy = Some(strategy);
+        }
     }
 
     fn current(&self) -> &Draft {
@@ -1070,6 +1098,7 @@ impl Composer {
         }
         draft.fresh_context = false;
         draft.command_notice = None;
+        draft.workspace_strategy = None;
         let active = self.active.as_ref() == Some(&target);
         if target.thread.is_none() {
             let new_target = Target {
@@ -1239,6 +1268,12 @@ impl Composer {
             project_id: target.project.clone(),
             thread_id: target.thread.clone(),
             draft_id: draft.id.clone(),
+            workspace_strategy: draft.workspace_strategy.clone().or_else(|| {
+                (target.thread.is_none()
+                    && matches!(context.service, Service::Remote(_))
+                    && context.defaults.worktree_by_default())
+                .then(|| ice::client::WorkspaceStrategy::worktree("HEAD".into(), None))
+            }),
         };
         let files = draft.files.clone();
         let active = active_run(context.thread);

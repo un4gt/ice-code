@@ -224,6 +224,7 @@ impl Composer {
                     project_id: target.project.clone(),
                     thread_id: Some(thread_id),
                     draft_id: None,
+                    workspace_strategy: None,
                 };
                 Task::future(async move {
                     remote

@@ -45,6 +45,8 @@ pub(super) struct Backend {
     pub clients: Vec<ice::sharing::Client>,
     pub remote: Option<super::settings::providers::remote::Remote>,
     pub remote_environment: Option<ice::environment::EnvironmentIdentity>,
+    pub remote_fork: bool,
+    pub remote_worktree: bool,
     pub workspace: Workspace,
     pub project_icons: BTreeMap<String, image::Handle>,
     pub providers: Option<ProviderCatalogs>,
@@ -53,6 +55,14 @@ pub(super) struct Backend {
 }
 
 impl Backend {
+    pub(super) fn can_fork(&self) -> bool {
+        self.session.is_some() || self.remote_fork
+    }
+
+    pub(super) fn can_create_worktree(&self) -> bool {
+        self.session.is_some() || self.remote_worktree
+    }
+
     pub(super) fn environment(&self) -> Option<&ice::environment::EnvironmentIdentity> {
         self.session
             .as_ref()

@@ -8,6 +8,16 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{CODEX_INSTANCE, Orchestration};
+use crate::mcp::worktrees;
+
+#[derive(Default)]
+pub(crate) struct ForkRequest {
+    pub target_id: Option<String>,
+    pub run_id: Option<Uuid>,
+    pub title: Option<String>,
+    pub created_by_agent: bool,
+    pub strategy: Option<worktrees::Strategy>,
+}
 
 const HANDOFF_BYTE_CAP: usize = 64_000;
 
@@ -72,13 +82,29 @@ impl Orchestration {
     pub(crate) async fn fork_thread(
         self: &Arc<Self>,
         source_id: &str,
-        run_id: Option<Uuid>,
-        title: Option<String>,
-        created_by_agent: bool,
+        request: ForkRequest,
         authorize: impl Fn(&Workspace) -> io::Result<()>,
     ) -> io::Result<(String, u64)> {
-        let (source, cwd) = self.read(|workspace| {
+        let ForkRequest {
+            target_id,
+            run_id,
+            title,
+            created_by_agent,
+            strategy,
+        } = request;
+        let target = target_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let check_target = |workspace: &Workspace| {
             authorize(workspace)?;
+            if workspace.threads.contains_key(&target) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Target thread ID is already in use",
+                ));
+            }
+            Ok(())
+        };
+        let (source, root, preferences) = self.read(|workspace| {
+            check_target(workspace)?;
             let source = source_thread(workspace, source_id)?;
             let project = workspace.projects.get(&source.project_id).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "The source project was not found.")
@@ -88,10 +114,13 @@ impl Orchestration {
                 .worktree_path
                 .as_ref()
                 .unwrap_or(&project.root);
-            Ok::<_, io::Error>((source.clone(), cwd.clone()))
+            Ok::<_, io::Error>((
+                source.clone(),
+                cwd.clone(),
+                workspace.environment_preferences.clone(),
+            ))
         })??;
         let snapshot = stable_runs(&source, run_id)?;
-        let target = Uuid::new_v4().to_string();
         let title = title.unwrap_or_else(|| format!("Fork of {}", source.title));
         let title = title.trim();
         if title.is_empty() || title.encode_utf16().count() > 512 {
@@ -100,6 +129,29 @@ impl Orchestration {
                 "title must be nonempty and at most 512 characters",
             ));
         }
+        let checkout = match strategy {
+            None | Some(worktrees::Strategy::Root { .. }) => None,
+            Some(strategy @ worktrees::Strategy::Worktree { .. }) => {
+                let data = self.userdata().to_owned();
+                let base = root.clone();
+                let checkout = tokio::task::spawn_blocking(move || {
+                    worktrees::prepare(&base, &data, strategy, &preferences)
+                })
+                .await
+                .map_err(io::Error::other)??;
+                Some(checkout)
+            }
+            Some(worktrees::Strategy::ExistingWorktree { .. }) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Keep the source folder or create a new worktree.",
+                ));
+            }
+        };
+        let cwd = checkout
+            .as_ref()
+            .and_then(|checkout| checkout.path.as_ref())
+            .unwrap_or(&root);
         let options = thread_options(&source);
         let native = if source.model.instance_id == CODEX_INSTANCE
             && let Some(run) = snapshot.last()
@@ -118,7 +170,7 @@ impl Orchestration {
                 crate::mcp::instructions(),
             );
             let result = provider
-                .fork_thread(native, turn, &cwd, &source.model.model)
+                .fork_thread(native, turn, cwd, &source.model.model)
                 .await;
             let _ = provider.shutdown().await;
             Some(result?)
@@ -133,8 +185,27 @@ impl Orchestration {
             "resolved_portable"
         };
         let (_, sequence) = self.edit(|workspace| {
-            authorize(workspace)?;
-            source_thread(workspace, source_id)?;
+            check_target(workspace)?;
+            let current = source_thread(workspace, source_id)?;
+            let current_root = current.metadata.worktree_path.as_ref().or_else(|| {
+                workspace
+                    .projects
+                    .get(&current.project_id)
+                    .map(|project| &project.root)
+            });
+            if current.project_id != source.project_id
+                || current_root != Some(&root)
+                || !current
+                    .runs
+                    .iter()
+                    .take(snapshot.len())
+                    .map(|run| run.id)
+                    .eq(snapshot.iter().map(|run| run.id))
+            {
+                return Err(io::Error::other(
+                    "The source thread or its workspace changed. Try again.",
+                ));
+            }
             workspace.open_thread(
                 target.clone(),
                 source.project_id.clone(),
@@ -143,11 +214,16 @@ impl Orchestration {
             )?;
             let thread = workspace.thread_mut(&target)?;
             thread.native_id = native;
-            thread.branch.clone_from(&source.branch);
-            thread
-                .metadata
-                .worktree_path
-                .clone_from(&source.metadata.worktree_path);
+            if let Some(checkout) = &checkout {
+                thread.branch.clone_from(&checkout.branch);
+                thread.metadata.worktree_path.clone_from(&checkout.path);
+            } else {
+                thread.branch.clone_from(&source.branch);
+                thread
+                    .metadata
+                    .worktree_path
+                    .clone_from(&source.metadata.worktree_path);
+            }
             thread.metadata.parent_thread = Some(source_id.to_owned());
             thread.metadata.inherited_runs = snapshot.len();
             thread.metadata.created_by_agent = created_by_agent;
@@ -166,6 +242,9 @@ impl Orchestration {
             });
             Ok(())
         })?;
+        if let Some(checkout) = checkout {
+            checkout.keep();
+        }
         Ok((target, sequence))
     }
 }
@@ -423,7 +502,14 @@ mod tests {
         })?;
 
         let (target, _) = service
-            .fork_thread("source", Some(selected), None, false, |_| Ok(()))
+            .fork_thread(
+                "source",
+                ForkRequest {
+                    run_id: Some(selected),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
             .await?;
         let workspace = service.read(Clone::clone)?;
         let thread = source_thread(&workspace, &target)?;

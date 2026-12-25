@@ -183,6 +183,16 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
         .as_ref()
         .map(|s| s.parent_id.as_str())
         .or(thread.metadata.parent_thread.as_deref());
+    let forked_from = thread
+        .metadata
+        .parent_thread
+        .as_ref()
+        .filter(|_| !thread.is_side_chat() && thread.metadata.delegated_task.is_none())
+        .and_then(|parent| {
+            let last = thread.metadata.inherited_runs.checked_sub(1)?;
+            let run = thread.runs.get(last)?;
+            Some(json!({"type":"run","threadId":parent,"runId":run.id}))
+        });
     let settled_override = if thread.metadata.settled_at.is_some() {
         Some("settled")
     } else if thread.metadata.activated_at.is_some() {
@@ -205,7 +215,7 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
         "branch": thread.branch, "worktreePath": thread.metadata.worktree_path,
         "lineage": { "parentThreadId": parent, "relationshipToParent": parent.map(|_| if thread.metadata.delegated_task.is_some() {"subagent"} else {"fork"}),
             "rootThreadId": parent.unwrap_or(&thread.id), "sideChat":thread.is_side_chat() },
-        "activeProviderThreadId": thread.native_id, "forkedFrom": null, "createdAt": thread.created_at,
+        "activeProviderThreadId": thread.native_id, "forkedFrom": forked_from, "createdAt": thread.created_at,
         "updatedAt": thread.updated_at, "archivedAt": thread.metadata.archived_at,
         "settledOverride": settled_override,
         "titleRegeneration":thread.metadata.title_regeneration,
@@ -753,6 +763,8 @@ pub(super) fn thread_projection(
     }
     let mut projection = json!({
         "thread": thread_header(thread, catalogs),
+        "iceInheritedRunCount": thread.runs.iter().take(thread.metadata.inherited_runs)
+            .filter(|run| run.chat_message_id().is_some()).count(),
         "iceSubagents":thread.subagents, "runs": runs, "messages": messages, "turnItems": turns, "visibleTurnItems": visible,
         "attempts": [], "nodes": [], "subagents": subagents, "providerSessions": [],
         "providerThreads": [], "providerTurns": [], "runtimeRequests": requests, "plans": [],

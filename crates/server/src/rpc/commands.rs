@@ -1,6 +1,7 @@
 use std::{io, path::PathBuf, sync::Arc};
 
 use ice::{
+    client::WorkspaceStrategy,
     environment::ThreadEnvironmentMode,
     orchestration::{
         InteractionMode, ModelSelection, PermissionMode, ThreadMutation, TurnOptions, timestamp,
@@ -381,36 +382,39 @@ enum ProjectCommand {
     },
 }
 
-pub(super) fn launch(state: &ServerState, payload: Value, client: &str) -> io::Result<Value> {
+pub(super) async fn launch(state: &ServerState, payload: Value, client: &str) -> io::Result<Value> {
     let input: Launch = decode(payload)?;
-    if input.workspace_strategy.kind != "root" {
-        return Err(unsupported(
-            "Choose the project's local folder for this thread",
-        ));
-    }
     let mut options = input.model_selection.turn_options(input.runtime_mode)?;
     options.interaction_mode = input.interaction_mode;
-    let (prompt, claims) = input
-        .initial_message
-        .map(|message| message.into_prompt(None, options, state, client))
-        .transpose()?
-        .unzip();
-    let generate_title = input.generate_title && prompt.is_some();
-    let (thread, sequence) = state.orchestration.open_thread(
-        NewThread {
-            id: input
-                .thread_id
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            project_id: input.project_id,
-            title: input.title,
-            model: input.model_selection.selection,
-            branch: None,
-        },
-        prompt,
-    )?;
-    if let Some(claims) = claims {
-        claims.keep();
-    }
+    let generate_title = input.generate_title && input.initial_message.is_some();
+    let service = state.orchestration.clone();
+    let client = client.to_owned();
+    let (thread, sequence) = tokio::task::spawn_blocking(move || {
+        let (prompt, claims) = input
+            .initial_message
+            .map(|message| message.into_prompt(None, options, &service, &client))
+            .transpose()?
+            .unzip();
+        let result = service.launch_thread(
+            NewThread {
+                id: input
+                    .thread_id
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                project_id: input.project_id,
+                title: input.title,
+                model: input.model_selection.selection,
+                branch: None,
+            },
+            prompt,
+            Some(input.workspace_strategy),
+        )?;
+        if let Some(claims) = claims {
+            claims.keep();
+        }
+        Ok::<_, io::Error>(result)
+    })
+    .await
+    .map_err(io::Error::other)??;
     if generate_title {
         state.orchestration.start_initial_title(&thread.id, None);
     }
@@ -437,12 +441,6 @@ struct Launch {
 }
 
 #[derive(Deserialize)]
-struct WorkspaceStrategy {
-    #[serde(rename = "type")]
-    kind: String,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TextInput {
     message_id: Option<String>,
@@ -457,14 +455,11 @@ impl TextInput {
         self,
         model: Option<ModelSelection>,
         options: TurnOptions,
-        state: &'a ServerState,
+        service: &'a crate::orchestration::Orchestration,
         client: &str,
     ) -> io::Result<(Prompt, crate::mcp::attachments::Claims<'a>)> {
-        let claims = crate::mcp::attachments::claim_for_client(
-            &state.orchestration.uploads,
-            client,
-            self.attachments,
-        )?;
+        let claims =
+            crate::mcp::attachments::claim_for_client(&service.uploads, client, self.attachments)?;
         Ok((
             Prompt {
                 id: self
@@ -543,17 +538,43 @@ pub(super) async fn dispatch(
         ThreadCommand::Fork {
             source_thread_id,
             target_thread_id,
-            side_chat: true,
+            side_chat,
             source_point,
-        } if source_point["type"] == "latest_stable" => {
-            Uuid::parse_str(&target_thread_id).map_err(|_| missing("Valid side chat ID"))?;
-            service.side_chat_availability().await?;
-            service.fork_side_chat(&source_thread_id, &target_thread_id)?
-        }
-        ThreadCommand::Fork { .. } => {
-            return Err(unsupported(
-                "Only latest-stable side chat forks are supported here",
-            ));
+            title,
+            workspace_strategy,
+        } => {
+            Uuid::parse_str(&target_thread_id).map_err(|_| missing("Valid target thread ID"))?;
+            if side_chat {
+                if source_point["type"] != "latest_stable" || workspace_strategy.is_some() {
+                    return Err(unsupported(
+                        "Side chats require the latest stable turn and the same workspace",
+                    ));
+                }
+                service.side_chat_availability().await?;
+                service.fork_side_chat(&source_thread_id, &target_thread_id)?
+            } else {
+                let run_id = match source_point["type"].as_str() {
+                    Some("run") => Some(
+                        source_point["runId"]
+                            .as_str()
+                            .and_then(|value| Uuid::parse_str(value).ok())
+                            .ok_or_else(|| invalid("Choose a valid source run ID."))?,
+                    ),
+                    Some("latest_stable") => None,
+                    _ => return Err(invalid("Choose a run or the latest stable turn.")),
+                };
+                let request = crate::orchestration::transfer::ForkRequest {
+                    target_id: Some(target_thread_id),
+                    run_id,
+                    title,
+                    strategy: workspace_strategy,
+                    created_by_agent: false,
+                };
+                service
+                    .fork_thread(&source_thread_id, request, |_| Ok(()))
+                    .await?
+                    .1
+            }
         }
         ThreadCommand::RuntimeMode {
             thread_id,
@@ -850,7 +871,7 @@ pub(super) async fn dispatch(
             let (prompt, claims) = message.into_prompt(
                 model_selection.map(|model| model.selection),
                 options,
-                state,
+                service,
                 client,
             )?;
             use crate::orchestration::DeliveryMode;
@@ -1088,6 +1109,8 @@ enum ThreadCommand {
         #[serde(default)]
         side_chat: bool,
         source_point: Value,
+        title: Option<String>,
+        workspace_strategy: Option<WorkspaceStrategy>,
     },
     #[serde(rename = "thread.runtime-mode.set")]
     RuntimeMode {

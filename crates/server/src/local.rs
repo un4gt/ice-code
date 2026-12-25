@@ -21,7 +21,6 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::mcp::worktrees;
 use crate::orchestration::{CODEX_INSTANCE, NewThread, Orchestration, Prompt};
 
 pub use crate::mcp::peer::{HandoffDecision, LinkDecision};
@@ -289,10 +288,21 @@ impl Session {
     }
 
     pub async fn fork_thread(&self, thread_id: &str, run_id: Uuid) -> io::Result<String> {
-        let (target, _) = self
-            .0
-            .fork_thread(thread_id, Some(run_id), None, false, |_| Ok(()))
-            .await?;
+        self.fork_thread_in(thread_id, run_id, None).await
+    }
+
+    pub async fn fork_thread_in(
+        &self,
+        thread_id: &str,
+        run_id: Uuid,
+        strategy: Option<ice::client::WorkspaceStrategy>,
+    ) -> io::Result<String> {
+        let request = crate::orchestration::transfer::ForkRequest {
+            run_id: Some(run_id),
+            strategy,
+            ..Default::default()
+        };
+        let (target, _) = self.0.fork_thread(thread_id, request, |_| Ok(())).await?;
         Ok(target)
     }
 
@@ -577,6 +587,7 @@ impl Session {
                 project_id,
                 thread_id,
                 draft_id: None,
+                workspace_strategy: None,
             },
             model,
             text,
@@ -652,66 +663,17 @@ impl Session {
         let id = target
             .draft_id
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let (root, worktree, preferences) = self.0.read(|workspace| {
-            let project = workspace
-                .projects
-                .get(&target.project_id)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Project does not exist"))?;
-            let preferences = &workspace.environment_preferences;
-            let mode = project
-                .default_thread_env_mode
-                .or(preferences.default_thread_env_mode);
-            Ok::<_, io::Error>((
-                project.root.clone(),
-                mode == Some(ThreadEnvironmentMode::Worktree)
-                    && !workspace.threads.contains_key(&id),
-                preferences.clone(),
-            ))
-        })??;
-        let branch = repository::current_branch(&root);
-        let checkout = if worktree {
-            self.0.validate_model(&model, Some(&target.project_id))?;
-            self.0.validate_options(&model, &prompt.options)?;
-            Some(worktrees::prepare(
-                &root,
-                self.data_directory(),
-                worktrees::Strategy::Worktree {
-                    base_ref: branch.clone().unwrap_or_else(|| "HEAD".to_owned()),
-                    branch: None,
-                    start_from_origin: None,
-                    repositories: None,
-                },
-                &preferences,
-            )?)
-        } else {
-            None
-        };
-        let worktree_path = checkout.as_ref().and_then(|checkout| checkout.path.clone());
-        let branch = checkout
-            .as_ref()
-            .and_then(|checkout| checkout.branch.clone())
-            .or(branch);
-        let (thread, _) = self.0.open_thread_with(
+        let (thread, _) = self.0.launch_thread(
             NewThread {
-                id: id.clone(),
+                id,
                 project_id: target.project_id,
                 title,
                 model,
-                branch,
+                branch: None,
             },
             Some(prompt),
-            |workspace, created| {
-                if created {
-                    workspace.thread_mut(&id)?.metadata.worktree_path = worktree_path;
-                }
-                Ok(())
-            },
+            target.workspace_strategy,
         )?;
-        if let Some(checkout) = checkout
-            && thread.metadata.worktree_path == checkout.path
-        {
-            checkout.keep();
-        }
         staged.keep();
         self.0.start_initial_title(&thread.id, title_model);
         Ok(thread.id)

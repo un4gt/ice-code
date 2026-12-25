@@ -49,6 +49,8 @@ pub struct Snapshot {
         Option<BTreeMap<String, ice_desktop_platform::notifications::Observation>>,
     pub label: String,
     pub project_provider_mutation: bool,
+    pub thread_fork: bool,
+    pub worktree_launch: bool,
     pub preferences: Preferences,
     pub providers: ProviderCatalogs,
     pub workspace: ice::orchestration::Workspace,
@@ -377,9 +379,10 @@ impl Remote {
                             state.environment_id = config["environment"]["environmentId"]
                                 .as_str()
                                 .and_then(|id| uuid::Uuid::parse_str(id).ok());
-                            state.project_provider_mutation = config["environment"]["capabilities"]
-                                ["projectProviderMutation"]
-                                == true;
+                            let capabilities = &config["environment"]["capabilities"];
+                            state.project_provider_mutation = capabilities["projectProviderMutation"] == true;
+                            state.thread_fork = capabilities["threadFork"] == true;
+                            state.worktree_launch = capabilities["worktreeLaunch"] == true;
                             state.label = self.display_label.as_deref()
                                 .or_else(|| config["environment"]["label"].as_str())
                                 .unwrap_or("Remote environment")

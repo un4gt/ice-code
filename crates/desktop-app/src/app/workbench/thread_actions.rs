@@ -122,18 +122,27 @@ impl ThreadActions {
         )
     }
 
-    pub(super) fn fork(&mut self, session: &Session, source: String, run: Uuid) -> Task<Message> {
+    pub(super) fn fork(
+        &mut self,
+        backend: &backend::Backend,
+        source: String,
+        run: Uuid,
+        strategy: Option<ice::client::WorkspaceStrategy>,
+    ) -> Task<Message> {
         if !self.forking.insert(source.clone()) {
             return Task::none();
         }
-        let session = session.clone();
+        let session = backend.session.clone();
+        let remote = backend.remote.clone();
         let thread_id = source.clone();
         Task::perform(
             async move {
-                session
-                    .fork_thread(&thread_id, run)
-                    .await
-                    .map_err(|error| error.to_string())
+                match (remote, session) {
+                    (Some(remote), _) => remote.fork_thread(&thread_id, run, strategy).await,
+                    (_, Some(session)) => session.fork_thread_in(&thread_id, run, strategy).await,
+                    _ => Err(std::io::Error::other("Workspace disconnected")),
+                }
+                .map_err(|error| error.to_string())
             },
             move |result| Message::ForkFinished { source, result },
         )
