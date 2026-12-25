@@ -146,6 +146,10 @@ impl Orchestration {
                             .is_some_and(|p| p.driver.supports_steer());
                         match preferred {
                             FollowUp::Steer if native && model == &run.model => DeliveryMode::Steer,
+                            // A saved preference cannot decide a pending approval.
+                            FollowUp::Restart if intent.is_none() && !run.approvals.is_empty() => {
+                                DeliveryMode::Queue
+                            }
                             FollowUp::Restart => DeliveryMode::Restart,
                             _ => DeliveryMode::Queue,
                         }
@@ -895,9 +899,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_stop_and_automatic_follow_up_leave_the_current_approval_pending() -> io::Result<()>
+    {
+        use ice::orchestration::{ApprovalKind, ApprovalPrompt, PendingApproval};
+        use ice::provider::{FollowUp, ModelPreferencesPatch};
+
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread {
+            id,
+            stopped,
+            requests,
+        } = start_active(&service, dir.path())?;
+        let pending = PendingApproval {
+            id: Uuid::new_v4(),
+            created_at: timestamp(),
+            prompt: ApprovalPrompt {
+                kind: ApprovalKind::Command,
+                detail: Some("git status".into()),
+                directory: None,
+                reason: None,
+                can_approve: true,
+            },
+        };
+        let (previous, _) = service.edit(|ws| {
+            ModelPreferencesPatch {
+                set_provider_follow_up: [("codex".into(), FollowUp::Restart)].into(),
+                ..Default::default()
+            }
+            .apply(&mut ws.environment_preferences);
+            let thread = ws.thread_mut("t")?;
+            let mut earlier = Run::new(
+                thread.model.clone(),
+                Default::default(),
+                "previous".into(),
+                "Previous".into(),
+                vec![],
+            );
+            earlier.finish(RunStatus::Completed, None);
+            let previous = earlier.id;
+            thread.runs[0].approvals.push(pending.clone());
+            thread.runs.insert(0, earlier);
+            Ok(previous)
+        })?;
+        service.interrupt("t", previous)?;
+        let follow_up = service
+            .deliver(
+                "t",
+                prompt("follow up"),
+                DeliveryMode::ClientIntent(None),
+                false,
+                |_| Ok(()),
+            )
+            .await?;
+        assert_eq!(follow_up.delivery, MessageDelivery::Queued);
+        assert!(!*stopped.borrow());
+        assert!(requests.is_empty());
+        service.read(|ws| {
+            let thread = &ws.threads["t"];
+            assert_eq!(thread.runs[1].approvals, [pending]);
+            assert_eq!(thread.queued[0].run.id, follow_up.run_id);
+        })?;
+        service.interrupt("t", id)?;
+        assert!(*stopped.borrow());
+        service.lock()?.active.remove(&id);
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn compaction_flushes_only_follow_ups_for_this_turn_once() -> io::Result<()> {
         use crate::orchestration::test_provider::TestProvider;
         use crate::provider::Turn;
+        use ice::client::{ChatService, QueueUpdate};
         use ice::orchestration::Activity;
 
         let dir = tempfile::tempdir()?;
@@ -937,17 +1011,39 @@ mod tests {
             let manual = send("manual", desktop).await?;
             let edit = send("desktop", desktop).await?;
             assert_eq!(edit.status, "queued");
-            service.change_queued(
+            let session = crate::local::Session(service.clone());
+            let file = dir.path().join("note.txt");
+            std::fs::write(&file, "retain this attachment")?;
+            session.update_queued(
                 "t",
                 edit.run_id,
-                QueueChange::Edit {
-                    text: "edited".into(),
-                    attachments: None,
+                QueueUpdate::Edit {
+                    text: "intermediate".into(),
+                    retained: Vec::new(),
+                    files: vec![file.clone()],
                 },
-                |_| Ok(()),
+            )?;
+            std::fs::remove_file(file)?;
+            let retained = service
+                .read(|ws| {
+                    ws.threads["t"]
+                        .queued
+                        .last()
+                        .map(|q| q.run.attachments.clone())
+                })?
+                .ok_or_else(|| io::Error::other("missing queued edit"))?;
+            assert_eq!(retained.len(), 1);
+            session.update_queued(
+                "t",
+                edit.run_id,
+                QueueUpdate::Edit {
+                    text: "edited".into(),
+                    retained,
+                    files: Vec::new(),
+                },
             )?;
             let cancelled = send("cancel", web).await?;
-            service.change_queued("t", cancelled.run_id, QueueChange::Cancel, |_| Ok(()))?;
+            session.update_queued("t", cancelled.run_id, QueueUpdate::Cancel)?;
             Ok::<_, io::Error>(manual.run_id)
         })
         .await
@@ -979,6 +1075,7 @@ mod tests {
             let thread = &ws.threads["t"];
             assert_eq!(thread.runs.len(), 1);
             assert_eq!(thread.runs[0].steering.len(), 3);
+            assert_eq!(thread.runs[0].steering[2].attachments[0].name, "note.txt");
             assert_eq!(thread.queued.len(), 1);
             assert_eq!(thread.queued[0].run.prompt, "explicit");
         })?;

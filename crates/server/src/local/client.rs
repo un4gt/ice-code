@@ -1,6 +1,7 @@
 //! Local implementations of the service boundaries used by the desktop views.
 use super::*;
-use ice::client::{ChatService, ProjectService};
+use crate::orchestration::QueueChange;
+use ice::client::{ChatService, ProjectService, QueueUpdate};
 
 #[async_trait::async_trait]
 impl ChatService for Session {
@@ -52,6 +53,49 @@ impl ChatService for Session {
         } else {
             self.0.start_queued(thread_id, queued)?;
         }
+        Ok(())
+    }
+
+    fn update_queued(&self, thread_id: &str, queued: Uuid, update: QueueUpdate) -> io::Result<()> {
+        let QueueUpdate::Edit {
+            text,
+            retained,
+            files,
+        } = update
+        else {
+            self.0
+                .change_queued(thread_id, queued, QueueChange::Cancel, |_| Ok(()))?;
+            return Ok(());
+        };
+        if retained.len() + files.len() > MAX_ATTACHMENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Too many attachments",
+            ));
+        }
+        let staged = attachments::StagedAttachments::stage(&self.0.attachment_root(), files)?;
+        let change = QueueChange::Edit {
+            text,
+            attachments: Some(retained.iter().chain(&staged.files).cloned().collect()),
+        };
+        self.0
+            .change_queued(thread_id, queued, change, |workspace| {
+                let original = workspace
+                    .threads
+                    .get(thread_id)
+                    .and_then(|thread| thread.queued.iter().find(|item| item.run.id == queued))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "The queued message was not found.")
+                    })?;
+                if retained
+                    .iter()
+                    .any(|file| !original.run.attachments.contains(file))
+                {
+                    return Err(io::Error::other("The queued attachments have changed."));
+                }
+                Ok(())
+            })?;
+        staged.keep();
         Ok(())
     }
 

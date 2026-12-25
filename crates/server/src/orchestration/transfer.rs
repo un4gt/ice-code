@@ -250,7 +250,7 @@ fn portable_run_entry(run: &Run) -> Value {
         let inputs = run
             .steering
             .iter()
-            .map(|m| truncate_chars(&m.text, 1_500))
+            .map(|m| truncate_chars(&ice::prompt_context::readable(&m.text), 1_500))
             .collect::<Vec<_>>();
         let replies = run
             .chat_timeline()
@@ -263,12 +263,18 @@ fn portable_run_entry(run: &Run) -> Value {
             .join("\n\n");
         return json!({"followUps":inputs, "reply":truncate_chars(&replies,6_000)});
     }
-    entry.insert("prompt".into(), json!(truncate_chars(&run.prompt, 3_000)));
+    entry.insert(
+        "prompt".into(),
+        json!(truncate_chars(
+            &ice::prompt_context::readable(&run.prompt),
+            3_000
+        )),
+    );
     if !run.steering.is_empty() {
         let follow_ups: Vec<_> = run
             .steering
             .iter()
-            .map(|msg| truncate_chars(&msg.text, 1_500))
+            .map(|msg| truncate_chars(&ice::prompt_context::readable(&msg.text), 1_500))
             .collect();
         entry.insert("followUps".into(), json!(follow_ups));
     }

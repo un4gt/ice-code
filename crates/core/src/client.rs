@@ -1,7 +1,7 @@
 //! Shared input types for desktop and server operations.
 use crate::{
     environment::EnvironmentIdentity,
-    orchestration::{ModelSelection, Project, Subagent, TurnOptions},
+    orchestration::{Attachment, ModelSelection, Project, Subagent, TurnOptions},
 };
 use std::{
     collections::BTreeMap,
@@ -24,6 +24,17 @@ pub struct OutgoingMessage {
     pub id: Uuid,
     pub text: String,
     pub options: TurnOptions,
+}
+
+/// Retained attachments already belong to the queued run. Only new files
+/// need to be staged locally or uploaded to the remote environment.
+pub enum QueueUpdate {
+    Edit {
+        text: String,
+        retained: Vec<Attachment>,
+        files: Vec<PathBuf>,
+    },
+    Cancel,
 }
 
 impl OutgoingMessage {
@@ -97,6 +108,8 @@ pub trait ChatService: Send + Sync {
         queued: Uuid,
         target: Option<Uuid>,
     ) -> io::Result<()>;
+
+    fn update_queued(&self, thread_id: &str, queued: Uuid, update: QueueUpdate) -> io::Result<()>;
 
     fn interrupt(&self, thread_id: &str, run: Uuid) -> io::Result<()>;
 

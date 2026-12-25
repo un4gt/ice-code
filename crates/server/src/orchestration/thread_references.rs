@@ -6,11 +6,11 @@ use pulldown_cmark::{Event, LinkType, Parser, Tag};
 /// Keep the stored message and queue replay key unchanged. Only the provider
 /// needs the instructions for following explicit links in this environment.
 pub(super) fn for_provider<'a>(text: &'a str, environment: &EnvironmentIdentity) -> Cow<'a, str> {
+    let mut prompt = ice::prompt_context::readable(text);
     if !text.contains("](ice-thread://") {
-        return Cow::Borrowed(text);
+        return prompt;
     }
     let mut seen = HashSet::new();
-    let mut prompt = Cow::Borrowed(text);
     for event in Parser::new(text) {
         let Event::Start(Tag::Link {
             link_type: LinkType::Inline,

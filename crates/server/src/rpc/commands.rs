@@ -447,6 +447,7 @@ struct WorkspaceStrategy {
 struct TextInput {
     message_id: Option<String>,
     text: String,
+    context: Option<Value>,
     #[serde(default)]
     attachments: Vec<Value>,
 }
@@ -469,7 +470,7 @@ impl TextInput {
                 id: self
                     .message_id
                     .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                text: self.text,
+                text: ice::prompt_context::from_wire(self.text, self.context.as_ref())?,
                 attachments: claims.attachments.clone(),
                 model,
                 options,
@@ -877,6 +878,7 @@ pub(super) async fn dispatch(
             thread_id,
             run_id,
             text,
+            context,
             attachments,
         } => {
             let claims = if let Some(inputs) = attachments {
@@ -902,7 +904,7 @@ pub(super) async fn dispatch(
                 None
             };
             let change = QueueChange::Edit {
-                text,
+                text: ice::prompt_context::from_wire(text, context.as_ref())?,
                 attachments: claims.as_ref().map(|c| c.attachments.clone()),
             };
             let sequence = service.change_queued(&thread_id, run_id, change, |_| Ok(()))?;
@@ -1172,6 +1174,7 @@ enum ThreadCommand {
         thread_id: String,
         run_id: Uuid,
         text: String,
+        context: Option<Value>,
         attachments: Option<Vec<Value>>,
     },
     #[serde(rename = "queued-run.cancel")]

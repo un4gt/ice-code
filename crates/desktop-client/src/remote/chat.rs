@@ -1,5 +1,5 @@
 use super::{Remote, receive, request};
-use ice::client::{MessageTarget, OutgoingMessage};
+use ice::client::{MessageTarget, OutgoingMessage, QueueUpdate};
 use ice::orchestration::{
     Activity, ActivityKind, Attachment, QueuedRun, RunItem, SteeredMessage, Thread, Workspace,
 };
@@ -136,7 +136,10 @@ fn projection(value: &Value) -> io::Result<Thread> {
         }
         for message in messages.iter().filter(|m| m["runId"] == entry["id"]) {
             if message["role"] == "user" {
-                let text = message["text"].as_str().unwrap_or_default().to_owned();
+                let text = ice::prompt_context::from_wire(
+                    message["text"].as_str().unwrap_or_default().to_owned(),
+                    message.get("context"),
+                )?;
                 let attachments = message["attachments"]
                     .as_array()
                     .into_iter()
@@ -402,7 +405,11 @@ impl Remote {
         for file in files {
             attachments.push(self.upload_attachment(file).await?);
         }
+        let (text, context) = ice::prompt_context::to_wire(&text);
         let mut message = json!({"messageId":id,"text":text,"attachments":attachments});
+        if let Some(context) = context {
+            message["context"] = context;
+        }
         let command = Uuid::new_v4();
         if let Some(id) = target.thread_id {
             message["type"] = json!("message.dispatch");
@@ -456,6 +463,41 @@ impl Remote {
                 "runId": queued, "commandId": Uuid::new_v4(),
             }),
         };
+        self.call("orchestration.dispatchCommand", command).await
+    }
+
+    pub async fn update_queued(
+        &self,
+        thread: &str,
+        queued: Uuid,
+        update: QueueUpdate,
+    ) -> io::Result<()> {
+        let mut command = json!({
+            "threadId":thread, "runId":queued, "commandId":Uuid::new_v4(),
+        });
+        match update {
+            QueueUpdate::Cancel => command["type"] = json!("queued-run.cancel"),
+            QueueUpdate::Edit {
+                text,
+                retained,
+                files,
+            } => {
+                let mut attachments: Vec<_> = retained.iter().map(|file| json!({
+                    "id":file.id, "name":file.name, "type":file.kind, "sizeBytes":file.bytes,
+                    "mimeType":file.mime_type.as_deref().unwrap_or("application/octet-stream"),
+                })).collect();
+                for path in files {
+                    attachments.push(self.upload_attachment(&path).await?);
+                }
+                command["type"] = json!("queued-run.edit");
+                let (text, context) = ice::prompt_context::to_wire(&text);
+                if let Some(context) = context {
+                    command["context"] = context;
+                }
+                command["text"] = json!(text);
+                command["attachments"] = Value::Array(attachments);
+            }
+        }
         self.call("orchestration.dispatchCommand", command).await
     }
 

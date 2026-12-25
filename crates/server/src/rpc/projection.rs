@@ -602,15 +602,23 @@ pub(super) fn thread_projection(
                 "provider"
             };
             let item_id = format!("message:{id}");
+            let (text, context) = if is_user {
+                ice::prompt_context::to_wire(message.text)
+            } else {
+                (std::borrow::Cow::Borrowed(message.text), None)
+            };
             let ordinal = turns.len();
             let mut projected_message = json!({
                 "id": id, "threadId": thread.id, "runId": run.id, "nodeId": null,
-                "role": message.role, "text": message.text, "attachments": attachments,
+                "role": message.role, "text": text, "attachments": attachments,
                 "createdBy": actor, "creationSource": source, "streaming": message.streaming,
                 "createdAt": message.created_at, "updatedAt": message.updated_at,
             });
             if let Some(completion) = delegated_completion {
                 projected_message["delegatedCompletion"] = completion;
+            }
+            if let Some(snapshot) = &context {
+                projected_message["context"] = snapshot.clone();
             }
             messages.push(projected_message);
             let mut item = json!({
@@ -619,12 +627,15 @@ pub(super) fn thread_projection(
                 "parentItemId": null, "ordinal": ordinal,
                 "status": if message.streaming { "running" } else { "completed" },
                 "title": null, "type": if is_user { "user_message" } else { "assistant_message" },
-                "messageId": id, "text": message.text, "attachments": attachments,
+                "messageId": id, "text": text, "attachments": attachments,
                 "startedAt": message.created_at,
                 "completedAt": (!message.streaming).then_some(message.updated_at),
                 "updatedAt": message.updated_at,
             });
             if is_user {
+                if let Some(snapshot) = context {
+                    item["context"] = snapshot;
+                }
                 item["inputIntent"] = json!(intent);
                 item["createdBy"] = json!(actor);
                 item["creationSource"] = json!(source);
@@ -1148,6 +1159,36 @@ mod tests {
         assert_eq!(projection["runs"][1]["queuePosition"], 1);
         assert_eq!(projection["turnItems"][5]["inputIntent"], "queued_turn");
         assert_eq!(projection["messages"][3]["text"], "Later");
+        let snapshot = ice::prompt_context::Reference::terminal(
+            "term-1",
+            "shell",
+            2,
+            3,
+            "cargo test\nok".into(),
+        );
+        let prompt = ice::prompt_context::compose("check", &[snapshot]);
+        let thread = ws.thread_mut("t")?;
+        thread.runs[0].prompt = prompt.clone();
+        thread.runs[0].steering[0].text = prompt.clone();
+        thread.queued[0].run.prompt = prompt.clone();
+        let contextual = thread_projection(&ws.threads["t"], Some(&ws), &catalogs);
+        for item in [
+            &contextual["messages"][0],
+            &contextual["messages"][1],
+            &contextual["messages"][3],
+            &contextual["visibleTurnItems"][2]["item"],
+            &contextual["turnItems"][5],
+        ] {
+            assert_eq!(item["context"]["records"][0]["text"], "cargo test\nok");
+            let text = item["text"]
+                .as_str()
+                .ok_or_else(|| std::io::Error::other("missing prompt"))?;
+            assert!(!text.contains("?snapshot="));
+            assert_eq!(
+                ice::prompt_context::from_wire(text.to_owned(), item.get("context"))?,
+                prompt
+            );
+        }
         ws.thread_mut("t")?.runs[0].finish(RunStatus::Completed, None);
         let idle = thread_projection(&ws.threads["t"], Some(&ws), &catalogs);
         assert_eq!(idle["providerSessions"], json!([]));
