@@ -831,6 +831,69 @@ async fn cancels_a_hung_process_tree_and_recovers_the_native_file() -> io::Resul
 }
 
 #[tokio::test]
+async fn resumes_an_external_session_in_place_but_rejects_escape_and_replacement() -> io::Result<()>
+{
+    let mut fixture = Fixture::new()?;
+    let directory = fixture.root().join("external-store");
+    fixture.config.env.insert(
+        "PI_CODING_AGENT_SESSION_DIR".into(),
+        directory.to_string_lossy().into_owned(),
+    );
+    let relative = PathBuf::from("--project--/record.jsonl");
+    let file = directory.join(&relative);
+    fs::create_dir_all(directory.join("--project--"))?;
+    let native = Uuid::new_v4();
+    let header = json!({"type":"session", "id":native, "cwd":fixture.root()});
+    fs::write(&file, format!("{header}\n"))?;
+    let mut pi = fixture.connect().await?;
+    let id = serde_json::to_string(&external::ExternalSession {
+        id: native,
+        external: relative.clone(),
+    })?;
+    for reference in [
+        external::ExternalSession {
+            id: native,
+            external: PathBuf::from("../record.jsonl"),
+        },
+        external::ExternalSession {
+            id: native,
+            external: file.clone(),
+        },
+        external::ExternalSession {
+            id: Uuid::new_v4(),
+            external: relative.clone(),
+        },
+    ] {
+        let thread_id = serde_json::to_string(&reference)?;
+        assert!(
+            pi.open_thread(ThreadRequest::Resume {
+                thread_id: &thread_id
+            })
+            .await
+            .is_err()
+        );
+    }
+    assert_eq!(
+        pi.open_thread(ThreadRequest::Resume { thread_id: &id })
+            .await?,
+        id
+    );
+    let turn = start(&mut pi, &id, "persist").await?;
+    assert_eq!(terminal(&mut pi, &turn).await?.1, TurnStatus::Completed);
+    pi.shutdown().await?;
+    assert!(fs::read_to_string(file)?.lines().count() > 1);
+    assert_eq!(
+        fixture
+            .wire()?
+            .iter()
+            .filter(|request| request["type"] == "switch_session")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_invalid_native_sessions_and_reports_transport_failure_once() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let (mut pi, id) = fixture.fresh().await?;

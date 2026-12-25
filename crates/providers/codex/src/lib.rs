@@ -21,10 +21,13 @@ pub mod activity;
 mod approval;
 pub mod command;
 mod connection;
+mod revert;
+mod sessions;
 mod side_chat;
 mod slash;
 pub mod subagents;
 
+pub use sessions::{SessionHistory, SessionSummary, SessionTurn};
 pub use side_chat::SideChatReader;
 
 use connection::{Connection, Event, Notification};
@@ -286,6 +289,12 @@ impl Codex {
                 }),
             )
             .await?;
+        if reply.thread.id.is_empty() || reply.thread.id == native {
+            return Err(io::Error::other("Codex did not return a new thread ID."));
+        }
+        // An older app-server can ignore lastTurnId and copy later turns.
+        // Never attach the new thread until we know the selected turn is its tip.
+        self.verify_tip(&reply.thread.id, last_turn).await?;
         Ok(reply.thread.id)
     }
 

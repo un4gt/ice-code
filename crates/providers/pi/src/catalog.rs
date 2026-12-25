@@ -53,18 +53,18 @@ impl Model {
 
 impl ModelId {
     pub(super) fn slug(&self) -> String {
-        // Escape the provider component so e.g. ("a/b", "c") and ("a", "b/c") differ.
-        format!(
-            "{}/{}",
-            self.provider.replace('%', "%25").replace('/', "%2F"),
-            self.id
-        )
+        model_slug(&self.provider, &self.id)
     }
 
     async fn select(&self, rpc: &mut Rpc) -> io::Result<Reply> {
         rpc.call(json!({"type":"set_model", "provider":self.provider, "modelId":self.id}))
             .await
     }
+}
+
+pub fn model_slug(provider: &str, id: &str) -> String {
+    // Escape the provider component so e.g. ("a/b", "c") and ("a", "b/c") differ.
+    format!("{}/{id}", provider.replace('%', "%25").replace('/', "%2F"))
 }
 
 pub(super) async fn available(rpc: &mut Rpc) -> io::Result<Vec<Model>> {

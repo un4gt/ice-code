@@ -38,11 +38,20 @@ pub(super) struct McpCapabilities {
 
 #[derive(Deserialize)]
 struct SessionCapabilities {
+    list: Option<serde_json::Map<String, Value>>,
     resume: Option<serde_json::Map<String, Value>>,
     close: Option<serde_json::Map<String, Value>>,
 }
 
 impl Capabilities {
+    pub(super) fn can_import(&self) -> bool {
+        self.load_session == Some(true)
+            && self
+                .session_capabilities
+                .as_ref()
+                .is_some_and(|s| s.list.is_some())
+    }
+
     pub(super) fn can_logout(&self) -> bool {
         self.auth
             .as_ref()
@@ -87,6 +96,7 @@ impl AuthMethod {
 }
 
 pub(super) struct Session {
+    pub(super) history: Option<super::history::Replay>,
     pub(super) id: String,
     pub(super) cwd: PathBuf,
     pub(super) options: Options,

@@ -229,6 +229,8 @@ assert first["params"]["protocolVersion"] == 1
 assert first["params"]["clientCapabilities"] == {}
 assert first["params"]["clientInfo"]["name"] == "ice_code"
 capabilities = {"sessionCapabilities": {"close": {}}}
+if SCENARIO == "resume":
+    capabilities["sessionCapabilities"]["list"] = {}
 if SCENARIO not in ("no-load", "resume-only", "resume-no-options"):
     capabilities["loadSession"] = True
 if SCENARIO in ("resume-only", "resume-no-options"):
@@ -248,6 +250,10 @@ while (message := read()) is not None:
         assert SCENARIO == "auth" and params == {"methodId": "mock-login"} and not authenticated
         authenticated = True
         reply(message)
+    elif method == "session/list":
+        assert SCENARIO == "resume" and os.path.samefile(params["cwd"], CWD)
+        reply(message, sessions=[{"sessionId": SESSION, "cwd": CWD},
+                                 {"sessionId": "unrelated", "cwd": os.path.dirname(CWD)}])
     elif method in ("session/new", "session/load", "session/resume"):
         assert not session_open
         assert os.path.isabs(params["cwd"]) and os.path.samefile(params["cwd"], CWD), params
@@ -280,6 +286,7 @@ while (message := read()) is not None:
             update("usage_update", used=22, size=2000)
             if method == "session/load":
                 assert SCENARIO == "resume", method
+                update("agent_message_chunk", session="unrelated", content={"type":"text","text":"unrelated"})
                 chunk("old user input", "user_message_chunk")
                 chunk("old assistant output")
                 update("tool_call", **TOOL)

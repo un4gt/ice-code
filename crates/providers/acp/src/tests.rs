@@ -9,6 +9,21 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(100);
 
 #[tokio::test]
+async fn project_history_replays_only_visible_messages_for_the_selected_session() -> io::Result<()>
+{
+    let mock = Mock::new("resume")?;
+    let mut agent = mock.connect().await?;
+    let list = agent.project_sessions(100).await?;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].session_id, SESSION);
+    let (_, turns) = agent.load_history(SESSION).await?;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].prompt, "old user input");
+    assert_eq!(turns[0].response, "old assistant output");
+    agent.shutdown().await
+}
+
+#[tokio::test]
 async fn command_update_before_session_reply_populates_both_menus() -> io::Result<()> {
     let mock = Mock::new("inventory")?;
     let items = Acp::inventory(&mock.config, &mock.cwd, mock.root.path(), "fixture").await?;

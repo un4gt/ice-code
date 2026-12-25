@@ -27,6 +27,7 @@ mod instance;
 mod models;
 mod process;
 mod requests;
+mod sessions;
 mod stream;
 mod turn;
 
@@ -34,6 +35,7 @@ mod turn;
 mod tests;
 
 pub use instance::Instance;
+pub use sessions::{SessionHistory, SessionSummary, SessionTurn};
 
 use self::{
     api::{Api, protocol},

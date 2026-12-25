@@ -13,7 +13,7 @@ ring = "0.17"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 url.workspace = true
 uuid = { version = "1", features = ["v4", "v5"] }
 
@@ -23,7 +23,6 @@ rustix = { version = "1", features = ["process"] }
 [dev-dependencies]
 actix-web = { workspace = true, features = ["macros"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }

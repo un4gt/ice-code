@@ -177,6 +177,24 @@ test("dispatches an inline skill once and preserves surrounding text", async (t)
   ]);
 });
 
+test("resumes an external CLI session by UUID without resending its history", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const session = randomUUID();
+  const transcript = join(cwd, `session-${session}`);
+  await writeFile(transcript, "external\n");
+  const host = connect();
+  await boot(host, false);
+  const turn = start(host, session, "next", { resume: true });
+  const events = await finish(host, turn, "completed");
+
+  const args = await jsonFile(cwd, "fixture-initialize.json");
+  assert.ok(args.includes(`--resume=${session}`));
+  const prompt = await jsonFile(cwd, "fixture-prompt.json");
+  assert.deepEqual(prompt.message.content, [{ type: "text", text: "next" }]);
+  assert.ok(events.some(event => event.message?.result === "external / next"));
+  assert.equal(await readFile(transcript, "utf8"), "external\nnext\n");
+});
+
 test("streams attachments and maps SDK approvals, answers, interrupt and resume", async (t) => {
   const { cwd, connect } = await workspace(t);
   const picture = join(cwd, "图像.png");

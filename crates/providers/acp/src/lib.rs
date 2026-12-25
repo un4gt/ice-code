@@ -24,6 +24,7 @@ use uuid::Uuid;
 mod connection;
 mod extension;
 mod freehand;
+pub mod history;
 mod question;
 mod session;
 mod updates;
@@ -510,6 +511,9 @@ impl Acp {
             self.authenticate(method, RpcError::Code(AUTH_REQUIRED))
                 .await?;
             session.options = Options::default();
+            if let Some(history) = &mut session.history {
+                *history = Default::default();
+            }
             self.opening_usage.clear();
             reply = self
                 .request(method, params, REQUEST_TIMEOUT, Some(session))
@@ -579,6 +583,7 @@ impl Acp {
             }
         };
         let mut session = Session {
+            history: None,
             id,
             cwd,
             options: Options::default(),
@@ -1304,6 +1309,9 @@ impl Acp {
                 };
                 if params["sessionId"].as_str() != Some(&session.id) {
                     return Ok(());
+                }
+                if let Some(history) = &mut session.history {
+                    history.record(update)?;
                 }
                 if update["sessionUpdate"] == "usage_update"
                     && let Some(active) = &self.active

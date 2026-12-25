@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
+    Config,
     catalog::ModelId,
+    external::ExternalSession,
     rpc::{Rpc, invalid},
 };
 
@@ -61,7 +63,22 @@ impl Session {
         Ok(session)
     }
 
-    pub(super) fn decode(thread: &str, directory: &Path) -> io::Result<Self> {
+    pub(super) fn decode(
+        thread: &str,
+        directory: &mut PathBuf,
+        config: &Config,
+    ) -> io::Result<Self> {
+        if let Ok(external) = serde_json::from_str::<ExternalSession>(thread) {
+            let path = external.resolve(&config.external_session_directory()?)?;
+            *directory = path
+                .parent()
+                .ok_or_else(|| invalid("Invalid Pi session path"))?
+                .to_owned();
+            return Ok(Self {
+                id: external.id,
+                path,
+            });
+        }
         let session: Self =
             serde_json::from_str(thread).map_err(|_| invalid("Invalid Pi session reference"))?;
         session.validate_path(directory)?;

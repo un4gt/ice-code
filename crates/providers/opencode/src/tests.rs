@@ -346,6 +346,16 @@ async fn route(
             );
             data(json!({"id":id,"location":location,"model":body["model"]}))
         }
+        ("GET", ["api", "session"]) => data(Value::Array(
+            state
+                .sessions
+                .iter()
+                .map(|(id, session)| json!({
+                    "id":id, "title":"Local", "time":{"updated":123},
+                    "location":session.location, "model":session.model
+                }))
+                .collect(),
+        )),
         ("GET", ["api", "session", "active"]) => data(Value::Object(
             state
                 .sessions
@@ -367,7 +377,7 @@ async fn route(
                 return HttpResponse::NotFound().finish();
             };
             match (method, rest) {
-                ("GET", []) => data(json!({"id":id,"location":session.location,"model":session.model})),
+                ("GET", []) => data(json!({"id":id,"location":session.location,"model":session.model,"time":{"updated":123}})),
                 ("POST", ["model"]) => {
                     session.model = body["model"].clone();
                     empty()
@@ -407,11 +417,11 @@ async fn route(
                     HttpResponse::Ok().json(json!({"interrupted": interrupted}))
                 }
                 ("GET", ["message"]) => {
-                    let offset = if query.contains_key("cursor") { 2 } else { 0 };
+                    let offset = query.get("cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
                     let messages: Vec<_> =
                         session.history.iter().rev().skip(offset).take(2).collect();
-                    let cursor = if offset == 0 && session.history.len() > 2 {
-                        json!({"next":"next"})
+                    let cursor = if session.history.len() > offset + 2 {
+                        json!({"next":(offset + 2).to_string()})
                     } else {
                         json!({})
                     };
@@ -886,6 +896,66 @@ async fn execution_failure_is_terminal_and_next_turn_can_start() -> io::Result<(
     fixture.complete(&turn, "succeeded", true);
     assert_eq!(settle(&mut provider).await?.0, TurnStatus::Completed);
     provider.shutdown().await?;
+    fixture.shutdown().await
+}
+
+#[actix_web::test]
+async fn discovery_filters_checkouts_and_import_reads_only_visible_native_messages()
+-> io::Result<()> {
+    let fixture = Fixture::start().await?;
+    let (mut connection, id) = fixture.connect(&fixture.cwd).await?;
+    let (mut elsewhere, _) = fixture.connect(&fixture.other).await?;
+    let (mut active, busy) = fixture.connect(&fixture.cwd).await?;
+    connection.shutdown().await?;
+    elsewhere.shutdown().await?;
+    active.shutdown().await?;
+    {
+        let mut state = fixture.state();
+        state.sessions.get_mut(&busy).expect("busy session").running = true;
+        let session = state.sessions.get_mut(&id).expect("local session");
+        for i in 1..=3 {
+            session.history.push(json!({"type":"user","id":format!("msg_{i}"),"time":{"created":i},"text":format!("prompt {i}")}));
+            session.history.push(json!({"type":"assistant","content":[
+                {"type":"text","text":"public"}, {"type":"reasoning","text":"private"}
+            ]}));
+            session.history.push(json!({"type":"assistant","content":[{"type":"text","text":format!("answer {i}")}]}));
+        }
+        session.inbox.push(json!({"id":"msg_pending"}));
+    }
+    let instance = &fixture.instance;
+    let listed = instance.project_sessions(&fixture.cwd, 20).await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert!(fixture.state().calls.iter().any(|call| {
+        call.method == "GET"
+            && call.path == "/api/session"
+            && call.query["parentID"] == "null"
+            && call.query["archived"] == "false"
+            && Path::new(&call.query["directory"]) == fixture.cwd
+    }));
+    assert!(
+        matches!(instance.project_history(&fixture.cwd,&id,2).await, Err(e) if e.kind()==io::ErrorKind::WouldBlock)
+    );
+    fixture
+        .state()
+        .sessions
+        .get_mut(&id)
+        .expect("local session")
+        .inbox
+        .clear();
+    assert!(
+        instance
+            .project_history(&fixture.other, &id, 2)
+            .await
+            .is_err()
+    );
+    let history = instance.project_history(&fixture.cwd, &id, 2).await?;
+    assert_eq!(history.omitted, 1);
+    assert_eq!(history.turns.len(), 2);
+    assert_eq!(history.turns[0].id, "msg_1");
+    assert_eq!(history.turns[0].response, "public\n\nanswer 1");
+    assert_eq!(history.turns[1].prompt, "prompt 3");
+    assert_eq!(history.turns[1].response, "public\n\nanswer 3");
     fixture.shutdown().await
 }
 

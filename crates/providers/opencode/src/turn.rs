@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     time::Duration,
 };
@@ -61,6 +61,31 @@ struct HistoryPage {
 #[derive(Deserialize)]
 struct Cursor {
     next: Option<String>,
+}
+
+impl Api {
+    pub(super) async fn message_page(
+        &self,
+        session: &str,
+        cursor: Option<&str>,
+    ) -> io::Result<(Vec<Value>, Option<String>)> {
+        let request = self
+            .get(&["session", session, "message"])
+            .header("X-OpenCode-Capabilities", "experimental-media-uri")
+            .query(&[("limit", "32")]);
+        let request = match cursor {
+            Some(cursor) => request.query(&[("cursor", cursor)]),
+            None => request.query(&[("order", "desc")]),
+        };
+        let page: HistoryPage = Api::json(request).await?;
+        Ok((page.data, page.cursor.next))
+    }
+
+    pub(super) async fn active_sessions(
+        &self,
+    ) -> io::Result<HashMap<String, serde::de::IgnoredAny>> {
+        self.data(self.get(&["session", "active"])).await
+    }
 }
 
 impl ActiveTurn {
@@ -382,16 +407,10 @@ impl ActiveTurn {
         let mut newer = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_HISTORY_PAGES {
-            let mut request = api
-                .get(&["session", &self.turn.thread_id, "message"])
-                .header("X-OpenCode-Capabilities", "experimental-media-uri")
-                .query(&[("limit", "32")]);
-            request = match &cursor {
-                Some(cursor) => request.query(&[("cursor", cursor.as_str())]),
-                None => request.query(&[("order", "desc")]),
-            };
-            let page: HistoryPage = Api::json(request).await?;
-            for message in page.data {
+            let (messages, next) = api
+                .message_page(&self.turn.thread_id, cursor.as_deref())
+                .await?;
+            for message in messages {
                 let at_boundary = match &self.command_boundary {
                     Some(id) => id.as_deref().is_some_and(|id| message["id"] == id),
                     None => message["type"] == "user" && message["id"] == self.turn.turn_id,
@@ -407,7 +426,7 @@ impl ActiveTurn {
                     newer.push(message);
                 }
             }
-            cursor = page.cursor.next;
+            cursor = next;
             if cursor.is_none() {
                 if self.command_boundary == Some(None) {
                     newer.reverse();
@@ -497,9 +516,5 @@ async fn interrupt(api: &Api, session: &str) -> io::Result<Interrupt> {
 }
 
 pub(super) async fn session_running(api: &Api, session: &str) -> io::Result<bool> {
-    let active: Value = api.data(api.get(&["session", "active"])).await?;
-    let active = active
-        .as_object()
-        .ok_or_else(|| protocol("OpenCode returned an invalid active session list"))?;
-    Ok(active.contains_key(session))
+    Ok(api.active_sessions().await?.contains_key(session))
 }

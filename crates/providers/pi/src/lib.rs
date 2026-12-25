@@ -19,6 +19,7 @@ use ice_provider::{
 
 mod catalog;
 mod events;
+pub mod external;
 mod input;
 mod launch;
 mod rpc;
@@ -28,6 +29,7 @@ mod tests;
 mod turn;
 mod ui;
 
+pub use catalog::model_slug;
 pub use launch::Config;
 
 pub fn session_directory(userdata: &Path, instance_id: &str) -> PathBuf {
@@ -368,7 +370,8 @@ impl Pi {
                 "A Pi connection can open only one session",
             ));
         }
-        let (session, switch, model, lease) = match request {
+        let mut directory = self.session_dir.clone();
+        let (session, switch, model, lease, id) = match request {
             ThreadRequest::New { cwd, model } => {
                 ensure_cwd(&self.cwd, cwd)?;
                 let session = self
@@ -376,13 +379,16 @@ impl Pi {
                     .take()
                     .ok_or_else(|| io::Error::other("Pi connection has no initial session"))?;
                 let lease = session.lease(&self.session_dir)?;
-                (session, None, model, lease)
+                let id = session.encode()?;
+                (session, None, model, lease, id)
             }
             ThreadRequest::Resume { thread_id } => {
-                let session = Session::decode(thread_id, &self.session_dir)?;
+                let session = Session::decode(thread_id, &mut directory, &self.config)?;
+                // Keep the lease in Ice's instance directory, even when Pi is
+                // resuming a transcript from the user's external session store.
                 let lease = session.lease(&self.session_dir)?;
-                let switch = session.switch_request(&self.session_dir, &self.cwd)?;
-                (session, Some(switch), None, lease)
+                let switch = session.switch_request(&directory, &self.cwd)?;
+                (session, Some(switch), None, lease, thread_id.to_owned())
             }
         };
         self.rpc.hold_session(lease)?;
@@ -396,7 +402,7 @@ impl Pi {
                 }
             }
             let state = State::read(&mut self.rpc).await?;
-            if !session.matches(&state, &self.session_dir) || !state.idle() {
+            if !session.matches(&state, &directory) || !state.idle() {
                 return Err(invalid("Pi did not open the expected idle session"));
             }
             let selected = if model.is_some() {
@@ -409,11 +415,12 @@ impl Pi {
             } else {
                 state.model.map(|model| model.slug())
             };
-            Ok((session.encode()?, selected))
+            Ok(selected)
         }
         .await;
         match result {
-            Ok((id, selected)) => {
+            Ok(selected) => {
+                self.session_dir = directory;
                 self.opened = Some((id.clone(), session));
                 self.context.open(&id, selected.as_deref());
                 self.refresh_context(&id).await;
