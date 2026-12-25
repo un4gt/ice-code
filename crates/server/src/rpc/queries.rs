@@ -104,18 +104,26 @@ fn read_thread_diff(
     to_turn_count: usize,
     ignore_whitespace: bool,
 ) -> io::Result<Value> {
-    let diff_text = state.orchestration.read(|workspace| {
+    let (diff_text, run_id) = state.orchestration.read(|workspace| {
         let thread = workspace
             .threads
             .get(thread_id)
             .ok_or_else(|| missing("Thread"))?;
-        Ok::<_, io::Error>(diff_compose::compose_run_diffs(
-            thread.local_runs(),
-            from_turn_count,
-            to_turn_count,
-            ignore_whitespace,
-            MAX_COMBINED_DIFF_BYTES,
-            CHECKPOINT_DIFF_TRUNCATED_MARKER,
+        let run_id = thread
+            .local_runs()
+            .get(from_turn_count)
+            .filter(|_| to_turn_count.checked_sub(from_turn_count) == Some(1))
+            .map(|run| run.id);
+        Ok::<_, io::Error>((
+            diff_compose::compose_run_diffs(
+                thread.local_runs(),
+                from_turn_count,
+                to_turn_count,
+                ignore_whitespace,
+                MAX_COMBINED_DIFF_BYTES,
+                CHECKPOINT_DIFF_TRUNCATED_MARKER,
+            ),
+            run_id,
         ))
     })??;
     Ok(json!({
@@ -123,6 +131,7 @@ fn read_thread_diff(
         "fromTurnCount": from_turn_count,
         "toTurnCount": to_turn_count,
         "diff": diff_text,
+        "iceRunId": run_id,
     }))
 }
 

@@ -11,6 +11,7 @@ use git2::{
 
 use super::git_repository;
 
+pub mod history;
 mod ignore;
 pub use self::ignore::IgnoreRules;
 
@@ -102,7 +103,7 @@ impl FileList {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum PatchKind {
     Text { added: usize, removed: usize },
     Binary,
@@ -110,15 +111,16 @@ pub enum PatchKind {
     TooLarge,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct FilePatch {
     pub kind: PatchKind,
     pub contents: String,
     pub truncated: bool,
+    #[serde(skip)]
     pub project_path: Option<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct TurnFile {
     pub path: String,
     pub patch: FilePatch,
@@ -127,6 +129,10 @@ pub struct TurnFile {
 /// A Codex turn diff is independent of the worktree and can be shown after a branch change.
 pub fn turn_files(contents: &str) -> io::Result<Vec<TurnFile>> {
     let diff = Diff::from_buffer(contents.as_bytes()).map_err(io::Error::other)?;
+    parse_turn(&diff)
+}
+
+fn parse_turn(diff: &Diff<'_>) -> io::Result<Vec<TurnFile>> {
     diff.deltas()
         .enumerate()
         .take(MAX_FILES)
@@ -146,7 +152,7 @@ pub fn turn_files(contents: &str) -> io::Result<Vec<TurnFile>> {
             if delta.old_file().is_binary() || delta.new_file().is_binary() {
                 patch.kind = PatchKind::Binary;
             } else if let Some(mut source) =
-                Patch::from_diff(&diff, index).map_err(io::Error::other)?
+                Patch::from_diff(diff, index).map_err(io::Error::other)?
             {
                 if source.num_hunks() != 0 {
                     let (_, added, removed) = source.line_stats().map_err(io::Error::other)?;

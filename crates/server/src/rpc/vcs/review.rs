@@ -34,6 +34,18 @@ fn branch_base(repo: &Repository, name: Option<&str>) -> io::Result<Base> {
     })
 }
 
+pub(super) fn commits(root: &Path, input: &Value) -> io::Result<Value> {
+    let Some(repo) = repository::open(root)? else {
+        return Ok(json!({"commits":[],"truncated":false}));
+    };
+    let exclude = input["baseRef"]
+        .as_str()
+        .map(|name| branch_base(&repo, Some(name)))
+        .transpose()?
+        .and_then(|base| base.commit);
+    Ok(json!(diff::history::commits(&repo, exclude)?))
+}
+
 pub(super) fn preview(root: &Path, input: &Value) -> io::Result<Value> {
     let Some(repo) = repository::open(root)? else {
         return Ok(json!({"cwd":root,"generatedAt":timestamp(),"sources":[]}));
@@ -104,7 +116,13 @@ pub(super) fn preview(root: &Path, input: &Value) -> io::Result<Value> {
     } else {
         diff::checkout_diff(&repo, tree.as_ref(), &mut options, &paths)?
     };
-    diff::detect_renames_within_budget(&repo, &mut changes)?;
+    let limited = diff::detect_renames_within_budget(&repo, &mut changes)?;
+    if input["iceFilePatches"] == true {
+        let review = diff::history::Review::collect(&repo, &changes, base.label, limited)?;
+        return Ok(
+            json!({"cwd":root, "generatedAt":timestamp(), "sources":[], "iceReview":review}),
+        );
+    }
 
     let metadata_only = input["metadataOnly"] == true && file.is_none();
     let mut files = Vec::new();
@@ -182,4 +200,65 @@ pub(super) fn preview(root: &Path, input: &Value) -> io::Result<Value> {
         source["mergeBase"] = json!(id);
     }
     Ok(json!({"cwd":root, "generatedAt":timestamp(), "sources":[source]}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn branch_commits_and_preview_use_the_same_revision() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let repo = Repository::init(root)?;
+        let signature = git2::Signature::now("Ice test", "test@example.invalid")?;
+        let write =
+            |subject: &str, parent: Option<Oid>| -> Result<Oid, Box<dyn std::error::Error>> {
+                let parents = parent.map(|id| repo.find_commit(id)).transpose()?;
+                fs::write(root.join("example.txt"), format!("{subject}\n"))?;
+                let mut index = repo.index()?;
+                index.add_path(Path::new("example.txt"))?;
+                index.write()?;
+                let tree = repo.find_tree(index.write_tree()?)?;
+                Ok(repo.commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    subject,
+                    &tree,
+                    &parents.iter().collect::<Vec<_>>(),
+                )?)
+            };
+        assert_eq!(commits(root, &json!({}))?["commits"], json!([]));
+        let first = write("initial", None)?;
+        repo.branch("base", &repo.find_commit(first)?, false)?;
+        let next = write("second", Some(first))?;
+        fs::write(root.join("example.txt"), "unsaved checkout\n")?;
+        let list = commits(root, &json!({}))?;
+        assert_eq!(list["commits"][0]["sha"], next.to_string());
+        assert_eq!(list["commits"][1]["sha"], first.to_string());
+        assert_eq!(
+            commits(root, &json!({"baseRef":"base"}))?["commits"],
+            json!([list["commits"][0]])
+        );
+        let initial = preview(root, &json!({"commitSha":first.to_string()}))?;
+        assert_eq!(initial["sources"][0]["baseRef"], Value::Null);
+        let review = preview(
+            root,
+            &json!({"commitSha":next.to_string(),"iceFilePatches":true}),
+        )?;
+        let patch = review["iceReview"]["files"][0]["patch"]["contents"]
+            .as_str()
+            .ok_or("patch")?;
+        assert!(
+            patch.contains("-initial")
+                && patch.contains("+second")
+                && !patch.contains("unsaved checkout")
+        );
+        let local = diff::history::Review::checkout(root, Scope::Changes, Some(&next.to_string()))?;
+        assert_eq!(local.files[0].patch.contents, patch);
+        Ok(())
+    }
 }

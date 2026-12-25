@@ -727,6 +727,7 @@ async fn reply(
                 | "vcs.refreshStatus"
                 | "vcs.refreshBranch"
                 | "vcs.listRefs"
+                | "review.getBranchCommits"
                 | "review.getDiffPreview" => "filesystem:read",
                 "subscribeAuthAccess" => "access:read",
                 "provider.uploadFeedback" => "orchestration:operate",
@@ -812,6 +813,7 @@ async fn reply(
                 "vcs.refreshStatus"
                 | "vcs.refreshBranch"
                 | "vcs.listRefs"
+                | "review.getBranchCommits"
                 | "review.getDiffPreview" => vcs::query(state, &tag, payload).await,
                 "server.probe" => Ok(json!({})),
                 "server.getUsageSummary" => usage::get_summary(state, payload).await,

@@ -429,7 +429,7 @@ fn paths() -> Value {
                 "parameters": [
                     { "name": "name", "in": "query", "required": true, "schema": { "type": "string" } },
                     { "name": "mimeType", "in": "query", "required": true, "schema": { "type": "string" } },
-                    { "name": "sizeBytes", "in": "query", "required": true, "schema": { "type": "integer", "minimum": 1 } },
+                    { "name": "sizeBytes", "in": "query", "required": true, "schema": { "type": "integer", "minimum": 1, "maximum": crate::local::MAX_ATTACHMENT_BYTES } },
                     { "name": "type", "in": "query", "required": true, "schema": { "type": "string", "enum": ["image", "file"] } }
                 ],
                 "requestBody": {
@@ -657,6 +657,17 @@ fn schemas(scopes: &[&str]) -> Value {
                     "properties": {
                         "repositoryIdentity": { "type": "boolean" },
                         "connectionProbe": { "type": "boolean" },
+                        "fileAttachments": {
+                            "type": "object",
+                            "required": ["maxUploadBytes"],
+                            "properties": {
+                                "maxUploadBytes": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Maximum size in bytes of one ordinary file. Uploads require orchestration:operate."
+                                }
+                            }
+                        },
                         "freshContext": { "type": "boolean" },
                         "sideChats": { "type": "boolean" },
                         "providerWorkspaceSnapshotsOnDemand": { "type": "boolean" },
@@ -1316,7 +1327,7 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
             "kind": "request",
             "scope": "orchestration:read",
             "payload": { "threadId": "string", "fromTurnCount": "integer >= 0", "toTurnCount": "integer >= fromTurnCount", "ignoreWhitespace": "optional boolean" },
-            "response": "ThreadTurnDiff"
+            "response": "ThreadTurnDiff with iceRunId for a single local turn (runs[].iceDiffTurnCount is its one-based end position)"
         }),
     );
     ops.insert(
@@ -1556,6 +1567,34 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
         }),
     );
     ops.insert(
+        "review.getBranchCommits".into(),
+        json!({
+            "kind": "request",
+            "scope": "filesystem:read",
+            "payload": { "cwd": "known project or worktree root", "baseRef": "optional branch to exclude" },
+            "response": { "commits": "up to 100 entries { sha, subject, committedAt } reachable from HEAD", "truncated": "boolean" }
+        }),
+    );
+    ops.insert(
+        "review.getDiffPreview".into(),
+        json!({
+            "kind": "request",
+            "scope": "filesystem:read",
+            "payload": {
+                "cwd": "known project or worktree root",
+                "sourceKind": "optional 'branch-range' | 'working-tree'",
+                "baseRef": "optional branch",
+                "commitSha": "optional commit to compare with its first parent or the empty tree",
+                "file": "optional { path, previousPath?, sourceKind? }",
+                "mergeBase": "optional expected merge base",
+                "ignoreWhitespace": "optional boolean",
+                "metadataOnly": "optional boolean",
+                "iceFilePatches": "optional boolean requesting bounded per-file patches instead of a combined patch"
+            },
+            "response": "{ cwd, generatedAt, sources, iceReview?: { base, files, truncated } }"
+        }),
+    );
+    ops.insert(
         "pullRequests.reviewGuide".into(),
         json!({
             "kind": "request",
@@ -1587,7 +1626,7 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
         json!({
             "kind": "subscription",
             "scope": "terminal:operate",
-            "payload": { "threadId": "string", "terminalId": "optional string", "resume": "optional boolean", "restartIfNotRunning": "optional boolean", "maxHistoryBytes": "optional integer" },
+            "payload": { "threadId": "string", "terminalId": "string", "cwd": "optional absolute workspace directory", "cols": "optional integer", "rows": "optional integer", "resume": "optional boolean", "restartIfNotRunning": "optional boolean", "maxHistoryBytes": "optional integer" },
             "events": ["{ type: 'snapshot', snapshot }", "terminal output/exit events"]
         }),
     );

@@ -266,6 +266,9 @@ pub struct Run {
     pub items: Vec<RunItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<Arc<str>>,
+    /// Position in the server's local history, before filtering visible messages.
+    #[serde(skip)]
+    pub remote_diff_turn_count: Option<usize>,
     pub status: RunStatus,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -986,6 +989,7 @@ impl Run {
             steering: Vec::new(),
             items: Vec::new(),
             diff: None,
+            remote_diff_turn_count: None,
             status: RunStatus::Starting,
             usage_limit_reached: false,
             stop_requested: false,

@@ -120,6 +120,7 @@ pub(super) async fn query(state: &ServerState, tag: &str, payload: Value) -> io:
         "vcs.refreshBranch" => status(&root, StatusView::Branch).map(|_| Value::Null),
         "vcs.refreshStatus" => status(&root, StatusView::Refresh),
         "review.getDiffPreview" => review::preview(&root, &payload),
+        "review.getBranchCommits" => review::commits(&root, &payload),
         _ => Err(commands::missing("Git operation")),
     })
     .await

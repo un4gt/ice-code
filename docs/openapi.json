@@ -786,7 +786,8 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 16777216
             }
           },
           {
@@ -1311,6 +1312,19 @@
               },
               "connectionProbe": {
                 "type": "boolean"
+              },
+              "fileAttachments": {
+                "type": "object",
+                "required": [
+                  "maxUploadBytes"
+                ],
+                "properties": {
+                  "maxUploadBytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum size in bytes of one ordinary file. Uploads require orchestration:operate."
+                  }
+                }
               },
               "freshContext": {
                 "type": "boolean"
@@ -2853,7 +2867,7 @@
           "toTurnCount": "integer >= fromTurnCount",
           "ignoreWhitespace": "optional boolean"
         },
-        "response": "ThreadTurnDiff"
+        "response": "ThreadTurnDiff with iceRunId for a single local turn (runs[].iceDiffTurnCount is its one-based end position)"
       },
       "orchestration.getFullThreadDiff": {
         "kind": "request",
@@ -3204,6 +3218,34 @@
           "feedbackId": "string"
         }
       },
+      "review.getBranchCommits": {
+        "kind": "request",
+        "scope": "filesystem:read",
+        "payload": {
+          "cwd": "known project or worktree root",
+          "baseRef": "optional branch to exclude"
+        },
+        "response": {
+          "commits": "up to 100 entries { sha, subject, committedAt } reachable from HEAD",
+          "truncated": "boolean"
+        }
+      },
+      "review.getDiffPreview": {
+        "kind": "request",
+        "scope": "filesystem:read",
+        "payload": {
+          "cwd": "known project or worktree root",
+          "sourceKind": "optional 'branch-range' | 'working-tree'",
+          "baseRef": "optional branch",
+          "commitSha": "optional commit to compare with its first parent or the empty tree",
+          "file": "optional { path, previousPath?, sourceKind? }",
+          "mergeBase": "optional expected merge base",
+          "ignoreWhitespace": "optional boolean",
+          "metadataOnly": "optional boolean",
+          "iceFilePatches": "optional boolean requesting bounded per-file patches instead of a combined patch"
+        },
+        "response": "{ cwd, generatedAt, sources, iceReview?: { base, files, truncated } }"
+      },
       "pullRequests.reviewGuide": {
         "kind": "request",
         "scope": "orchestration:read",
@@ -3241,7 +3283,10 @@
         "scope": "terminal:operate",
         "payload": {
           "threadId": "string",
-          "terminalId": "optional string",
+          "terminalId": "string",
+          "cwd": "optional absolute workspace directory",
+          "cols": "optional integer",
+          "rows": "optional integer",
           "resume": "optional boolean",
           "restartIfNotRunning": "optional boolean",
           "maxHistoryBytes": "optional integer"

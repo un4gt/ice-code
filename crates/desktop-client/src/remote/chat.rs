@@ -87,6 +87,10 @@ fn projection(value: &Value) -> io::Result<Thread> {
                 serde_json::from_value(entry["interactionMode"].clone())?;
         }
         run.error = entry["error"].as_str().map(str::to_owned);
+        run.remote_diff_turn_count = entry["iceDiffTurnCount"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|count| *count > 0);
         // A newer server can introduce unknown diagnostic codes. Preserve the
         // plain error and the rest of the conversation in that case.
         run.provider_failure = entry

@@ -413,17 +413,22 @@ pub(super) fn thread_projection(
     let mut messages = Vec::new();
     let mut subagents = Vec::new();
     let mut seen_subagents = std::collections::HashSet::new();
-    let history = thread
-        .runs
-        .iter()
-        .filter_map(|run| Some((run, run.chat_message_id()?, None)));
+    let history = thread.runs.iter().enumerate().filter_map(|(index, run)| {
+        // Visible ordinals count inherited messages and omit hidden turns.
+        // getTurnDiff instead indexes the unfiltered local slice.
+        let count = index
+            .checked_sub(thread.metadata.inherited_runs)
+            .filter(|_| run.diff.is_some())
+            .map(|n| n + 1);
+        Some((run, run.chat_message_id()?, None, count))
+    });
     let queue = thread
         .queued
         .iter()
         .enumerate()
-        .map(|(i, q)| (&q.run, q.run.message_id.as_str(), Some(i + 1)));
+        .map(|(i, q)| (&q.run, q.run.message_id.as_str(), Some(i + 1), None));
     let retryable = thread.retryable_unsent().map(|run| run.id);
-    for (index, (run, message_id, queue_position)) in history.chain(queue).enumerate() {
+    for (index, (run, message_id, queue_position, turn_count)) in history.chain(queue).enumerate() {
         let mut projected_run = json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
             "providerInstanceId": run.model.instance_id,
@@ -437,6 +442,9 @@ pub(super) fn thread_projection(
             "requestedAt": run.requested_at, "startedAt": run.started_at,
             "completedAt": run.completed_at, "checkpointId": null, "contextHandoffId": null,
         });
+        if let Some(count) = turn_count {
+            projected_run["iceDiffTurnCount"] = json!(count);
+        }
         if let Some(failure) = run.provider_failure {
             projected_run["iceProviderFailure"] = json!(failure);
             projected_run["iceCanRetryUnsent"] = json!(retryable == Some(run.id));

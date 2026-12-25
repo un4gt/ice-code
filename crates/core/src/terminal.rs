@@ -55,7 +55,8 @@ impl Size {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub enum Status {
     Starting,
     Running,
@@ -63,10 +64,13 @@ pub enum Status {
     Error,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(flatten)]
     pub key: Key,
     pub cwd: PathBuf,
+    #[serde(flatten)]
     pub size: Size,
     pub status: Status,
     pub pid: Option<u32>,

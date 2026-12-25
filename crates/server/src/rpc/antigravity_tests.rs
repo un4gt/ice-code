@@ -35,6 +35,20 @@ async fn remote_instance_mutations_and_uploads_follow_the_paired_client() -> io:
     let owner = session["sessionId"]
         .as_str()
         .ok_or_else(|| io::Error::other("Missing client id"))?;
+    let config = snapshot(&state, &Subscription::Config)?;
+    let limit =
+        config["config"]["environment"]["capabilities"]["fileAttachments"]["maxUploadBytes"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("Missing file attachment limit"))?;
+    assert_eq!(limit, crate::local::MAX_ATTACHMENT_BYTES);
+    let oversized = test::TestRequest::post()
+        .uri(&format!(
+            "/api/orchestration/attachments?type=file&name=large.txt&mimeType=text%2Fplain&sizeBytes={}",
+            limit + 1
+        ))
+        .cookie(cookie.clone())
+        .to_request();
+    assert_eq!(test::call_service(&app, oversized).await.status(), 413);
     let url =
         "/api/orchestration/attachments?type=file&name=note.txt&mimeType=text%2Fplain&sizeBytes=3";
     let upload = || test::TestRequest::post().uri(url).set_payload("abc");

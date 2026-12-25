@@ -1,5 +1,6 @@
 mod chat;
 mod files;
+pub mod terminal;
 pub mod usage;
 
 use std::{collections::BTreeMap, fmt, io, time::Duration};
@@ -26,6 +27,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct Remote {
     origin: std::sync::Arc<Url>,
     cookie: std::sync::Arc<str>,
+    permissions: std::sync::Arc<[String]>,
     display_label: Option<String>,
     offline: std::sync::Arc<std::sync::atomic::AtomicBool>,
     project_edits: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -54,6 +56,12 @@ pub struct Snapshot {
 }
 
 impl Remote {
+    pub fn allows(&self, scope: &str) -> bool {
+        self.permissions
+            .iter()
+            .any(|permission| permission == scope)
+    }
+
     pub fn host(&self) -> String {
         self.origin.authority().to_owned()
     }
@@ -113,7 +121,7 @@ impl Remote {
             timeout: Some(Duration::from_secs(12)),
             ..Options::default()
         })?;
-        let res = client
+        let mut res = client
             .request(
                 Method::POST,
                 origin
@@ -132,9 +140,24 @@ impl Remote {
             .filter(|value| value.contains('='))
             .ok_or_else(|| io::Error::other("Remote server did not issue a session cookie"))?
             .to_owned();
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            if body.len() + chunk.len() > 64 * 1024 {
+                return Err(io::Error::other("Invalid session response"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let session: Value = serde_json::from_slice(&body)?;
+        let permissions: Vec<String> = serde_json::from_value(
+            session
+                .get("permissions")
+                .unwrap_or(&session["scopes"])
+                .clone(),
+        )?;
         Ok(Self {
             origin: origin.into(),
             cookie: cookie.into(),
+            permissions: permissions.into(),
             display_label: None,
             offline: Default::default(),
             project_edits: Default::default(),
@@ -252,7 +275,14 @@ impl Remote {
             .await
             .map_err(io::Error::other)?
             .map(|(socket, _)| socket)
-            .map_err(io::Error::other)
+            .map_err(|error| match &error {
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if matches!(response.status().as_u16(), 401 | 403) =>
+                {
+                    io::Error::new(io::ErrorKind::PermissionDenied, error)
+                }
+                _ => io::Error::other(error),
+            })
     }
 
     pub async fn set_project_provider(
