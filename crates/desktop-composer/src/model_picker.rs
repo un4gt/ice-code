@@ -217,7 +217,7 @@ impl<'a> Context<'a> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Selection {
     model: Option<ModelSelection>,
     options: TurnOptions,

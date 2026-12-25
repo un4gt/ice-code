@@ -82,10 +82,71 @@ impl Part {
 #[derive(Default)]
 pub(super) struct Geometry {
     pub(super) text: String,
+    replies: Vec<(uuid::Uuid, Range<usize>)>,
     parts: Vec<Part>,
 }
 
 impl Geometry {
+    pub(super) fn citation(
+        &self,
+        thread: &str,
+        range: Range<usize>,
+    ) -> Option<ice::prompt_context::Citation> {
+        let (id, reply) = self
+            .replies
+            .iter()
+            .find(|(_, r)| r.start <= range.start && range.end <= r.end)?;
+        let before = self.text.get(reply.start..range.start)?;
+        let after = self.text.get(range.end..reply.end)?;
+        let text = self.text.get(range)?.to_owned();
+        if text.trim().is_empty() {
+            return None;
+        }
+        Some(ice::prompt_context::Citation {
+            environment: String::new(),
+            thread: thread.to_owned(),
+            message: id.to_string(),
+            text,
+            start: before.encode_utf16().count(),
+            prefix: before
+                .chars()
+                .rev()
+                .scan(0, |units, c| {
+                    *units += c.len_utf16();
+                    (*units <= 32).then_some(c)
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+            suffix: ice::prompt_context::bounded(after, 32).to_owned(),
+            comment: String::new(),
+        })
+    }
+
+    pub(super) fn locate(&self, citation: &ice::prompt_context::Citation) -> Option<Range<usize>> {
+        let id = uuid::Uuid::parse_str(&citation.message).ok()?;
+        let (_, range) = self.replies.iter().find(|(key, _)| *key == id)?;
+        let source = self.text.get(range.clone())?;
+        let mut units = 0;
+        let mut previous = 0;
+        let index = source
+            .match_indices(&citation.text)
+            .min_by_key(|(i, _)| {
+                units += source[previous..*i].encode_utf16().count();
+                previous = *i;
+                let left = source[..*i].ends_with(&citation.prefix);
+                let right = source[*i + citation.text.len()..].starts_with(&citation.suffix);
+                (
+                    !left as usize + !right as usize,
+                    units.abs_diff(citation.start),
+                )
+            })?
+            .0;
+        let start = range.start + index;
+        Some(start..start + citation.text.len())
+    }
+
     pub(super) fn formula_at(&self, position: Point) -> Option<Range<usize>> {
         self.parts
             .iter()
@@ -188,6 +249,8 @@ struct Code {
 }
 
 pub(super) struct Collect<'a> {
+    pub(super) replies: Option<&'a HashMap<Id, uuid::Uuid>>,
+    entering_reply: Option<uuid::Uuid>,
     pub(super) geometry: Geometry,
     sources: &'a HashMap<Id, Source>,
     offset: Vector,
@@ -202,6 +265,8 @@ pub(super) struct Collect<'a> {
 impl<'a> Collect<'a> {
     pub(super) fn new(sources: &'a HashMap<Id, Source>, bounds: Rectangle) -> Self {
         Self {
+            replies: None,
+            entering_reply: None,
             geometry: Geometry::default(),
             sources,
             offset: Point::ORIGIN - bounds.position(),
@@ -232,6 +297,10 @@ impl Operation for Collect<'_> {
     }
 
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if let Some(reply) = id.and_then(|id| self.replies?.get(id)) {
+            self.entering_reply = Some(*reply);
+            return;
+        }
         let Some(source) = id.and_then(|id| self.sources.get(id)) else {
             return;
         };
@@ -284,6 +353,8 @@ impl Operation for Collect<'_> {
     }
 
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        let reply = self.entering_reply.take();
+        let from = self.geometry.text.len();
         let parent_code = self
             .entering_code
             .take()
@@ -298,6 +369,18 @@ impl Operation for Collect<'_> {
             self.in_scroller = true;
         }
         visit(self);
+        if let Some(reply) = reply
+            && self.geometry.text.len() > from
+        {
+            let start = if self.geometry.text[from..].starts_with("\n\n") && from > 0 {
+                from + 2
+            } else {
+                from
+            };
+            self.geometry
+                .replies
+                .push((reply, start..self.geometry.text.len()));
+        }
         if let Some(parent) = parent_code {
             self.code = parent;
         }

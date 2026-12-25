@@ -1,3 +1,6 @@
+mod review;
+use ice_workspace::diff::history::{History, Review};
+pub use review::Mode;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -29,7 +32,16 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    SelectLine(patch::Line, bool),
+    Comment,
     SetScope(Scope),
+    Mode(Mode),
+    Search(String, ice_desktop_client::preferences::DiffLayout),
+    NextMatch,
+    PickRevision(usize),
+    ReviewFile(usize),
+    HistoryLoaded(u64, Result<Arc<History>, String>),
+    ReviewLoaded(u64, Result<Arc<Review>, String>),
     Refresh,
     CheckoutChanged(CheckoutStats),
     Select(usize),
@@ -56,6 +68,7 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct Panel {
+    review: review::Browser,
     project: Option<String>,
     scope: Scope,
     checkout: Option<PathBuf>,
@@ -123,6 +136,7 @@ impl Panel {
     }
 
     pub fn release_cache(&mut self) {
+        self.review.clear();
         self.refreshing = false;
         self.refresh_again = false;
         self.selected = None;
@@ -152,6 +166,13 @@ impl Panel {
     ) -> Action {
         if self.project.as_deref() != Some(project_id) {
             return Action::None;
+        }
+        if matches!(&message, Message::CheckoutChanged(_)) && self.review.active() {
+            return if self.review.mode == Mode::Checkout {
+                Action::Task(self.review.checkout_changed(self.scope))
+            } else {
+                Action::None
+            };
         }
         match message {
             Message::Scrolled(patch, offset) => {
@@ -308,6 +329,7 @@ impl Panel {
         };
         self.selected_path = file.new_path().or(file.old_path()).map(<[u8]>::to_vec);
         self.selected = Some(index);
+        self.review.lines = None;
         self.patch = Load::Loading;
         let list = list.clone();
         let session = session.to_owned_service();
@@ -360,8 +382,26 @@ impl Panel {
         let locale = i18n::current();
         let pt = locale.panels();
         let toolbar = row![
-            scope_button(Scope::Changes, pt.changes, self.scope),
-            scope_button(Scope::Uncommitted, pt.uncommitted, self.scope),
+            scope_button(
+                pt.changes,
+                self.review.mode == Mode::Checkout && self.scope == Scope::Changes,
+                Message::SetScope(Scope::Changes)
+            ),
+            scope_button(
+                pt.uncommitted,
+                self.review.mode == Mode::Checkout && self.scope == Scope::Uncommitted,
+                Message::SetScope(Scope::Uncommitted)
+            ),
+            scope_button(
+                pt.diff_turn,
+                self.review.mode == Mode::Turn,
+                Message::Mode(Mode::Turn)
+            ),
+            scope_button(
+                pt.diff_commit,
+                self.review.mode == Mode::Commit,
+                Message::Mode(Mode::Commit)
+            ),
             iced::widget::Space::new().width(Fill),
             style::icon_button(
                 lucide::REFRESH_CW,
@@ -372,7 +412,28 @@ impl Panel {
         ]
         .align_y(Center)
         .spacing(4);
-        let mut body = column![toolbar].spacing(8);
+        let comment = self.review.lines.map(|lines| {
+            ice_ui::tooltip::tooltip(
+                style::control(
+                    format!("{} · {}", i18n::composer().quote, lines.label()),
+                    ButtonStyle::Selected,
+                )
+                .size(Size::Sm)
+                .on_press(Message::Comment),
+                i18n::composer().comment,
+            )
+        });
+        let search = iced::widget::text_input(pt.diff_find, &self.review.query)
+            .on_input(move |query| Message::Search(query, layout))
+            .on_submit(Message::NextMatch)
+            .size(style::scaled(12.0))
+            .padding(6);
+        let mut body =
+            column![toolbar, row![search, comment].align_y(Center).spacing(4)].spacing(8);
+        if self.review.active() {
+            body = body.push(self.review.view(colors, layout));
+            return container(body.width(Fill).height(Fill)).padding(9).into();
+        }
         match &self.files {
             Load::Idle | Load::Loading => {
                 body = body.push(notice(pt.loading_changes, colors));
@@ -504,9 +565,14 @@ impl Panel {
                 }
                 if !data.contents.is_empty() {
                     body = body.push(crate::scrolling::smooth(
-                        patch::with_layout(&data.contents, layout, colors)
-                            .id(self.patch_scroll.id.clone())
-                            .on_scroll(|view| Message::Scrolled(true, view.absolute_offset())),
+                        patch::with_selection(
+                            &data.contents,
+                            layout,
+                            colors,
+                            Some(self.review.interaction()),
+                        )
+                        .id(self.patch_scroll.id.clone())
+                        .on_scroll(|view| Message::Scrolled(true, view.absolute_offset())),
                     ));
                 }
             }
@@ -545,8 +611,8 @@ impl Requests {
     }
 }
 
-fn scope_button(scope: Scope, label: &'static str, active: Scope) -> Element<'static, Message> {
-    let style = if scope == active {
+fn scope_button(label: &'static str, active: bool, message: Message) -> Element<'static, Message> {
+    let style = if active {
         ButtonStyle::Selected
     } else {
         ButtonStyle::Quiet
@@ -554,7 +620,8 @@ fn scope_button(scope: Scope, label: &'static str, active: Scope) -> Element<'st
     style::control(label, style)
         .size(Size::Sm)
         .text_size(style::scaled(12.0))
-        .on_press(Message::SetScope(scope))
+        .padding_x(6.0)
+        .on_press(message)
         .into()
 }
 

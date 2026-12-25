@@ -16,15 +16,32 @@ pub(super) struct Editing {
     pub saving: Option<String>,
     pub error: Option<String>,
     pub confirm_discard: bool,
+    pub conflict: Option<Conflict>,
+    pub reloading: Option<u64>,
     generation: u64,
     current: Option<String>,
     undo: VecDeque<(String, Cursor)>,
     redo: Vec<(String, Cursor)>,
 }
 
+pub(super) struct Conflict {
+    pub revision: String,
+    pub disk: Content,
+}
+
+impl Conflict {
+    pub fn new(file: Preview) -> Option<Self> {
+        let text = file.text?;
+        Some(Self {
+            revision: file.revision?,
+            disk: Content::with_text(&text),
+        })
+    }
+}
+
 impl Editing {
     pub fn pending(&self) -> bool {
-        self.dirty || self.saving.is_some()
+        self.dirty || self.saving.is_some() || self.conflict.is_some()
     }
 
     fn history(&mut self, editor: &mut Content, redo: bool) -> bool {
@@ -62,6 +79,18 @@ impl Editing {
             bytes -= removed.len();
         }
     }
+}
+
+pub(super) fn selected_lines(cursor: Cursor) -> Option<std::ops::Range<usize>> {
+    let mut first = cursor.position;
+    let mut last = cursor.selection?;
+    if (first.line, first.column) > (last.line, last.column) {
+        std::mem::swap(&mut first, &mut last);
+    }
+    if first == last {
+        return None;
+    }
+    Some(first.line..last.line + usize::from(last.column != 0))
 }
 
 pub(super) fn binding(event: KeyPress, request: u64) -> Option<Binding<Message>> {
@@ -156,6 +185,8 @@ impl Selection {
             editing.error = None;
         }
         editing.confirm_discard = false;
+        // Edits made while a slow remote reload is pending take precedence.
+        editing.reloading = None;
         editing.generation = editing.generation.wrapping_add(1);
         let request = self.request;
         let generation = editing.generation;
@@ -221,6 +252,7 @@ impl Selection {
                     preview.file.text = Some(text);
                 }
                 self.editing.error = None;
+                self.editing.conflict = None;
             }
             Err(error) => self.editing.error = Some(error),
         }
@@ -299,11 +331,12 @@ impl Panel {
         request: u64,
         session: Source<'_>,
         project: &str,
+        overwrite: bool,
     ) -> Task<Message> {
         let Some(selection) = self
             .selection
             .as_mut()
-            .filter(|s| s.request == request && s.editing.dirty && s.editing.saving.is_none())
+            .filter(|s| s.request == request && s.modified() && s.editing.saving.is_none())
         else {
             return Task::none();
         };
@@ -311,8 +344,15 @@ impl Panel {
         else {
             return Task::none();
         };
-        let Some(expected) = preview.file.revision.clone().filter(|_| preview.writable()) else {
-            return Task::none();
+        let expected = match (&selection.editing.conflict, overwrite) {
+            (Some(conflict), true) => conflict.revision.clone(),
+            (None, false) if preview.writable() => {
+                let Some(revision) = &preview.file.revision else {
+                    return Task::none();
+                };
+                revision.clone()
+            }
+            _ => return Task::none(),
         };
         let text = save_text(editor, &preview.file);
         if text.len() > ice_workspace::files::PREVIEW_LIMIT || text.contains('\0') {
@@ -320,39 +360,70 @@ impl Panel {
             return Task::none();
         }
         selection.editing.saving = Some(text.clone());
+        selection.editing.reloading = None;
         selection.editing.error = None;
         selection.editing.confirm_discard = false;
         let path: PathBuf = selection.path.clone();
-        let saved = move |result| Message::Saved(request, result);
+        // A failed write can also mean denied access or a transport error.
+        // Offer overwrite only after reading a different, complete revision.
+        let saved = move |result: Result<Message, String>| {
+            result.unwrap_or_else(|error| Message::Saved(request, Err(error)))
+        };
         match session {
             Source::Local(local) => {
                 let files = self.workspace_files(local, project);
                 Task::perform(
                     ice_desktop_platform::blocking(move || {
-                        WorkspaceFiles(files?.0).save_text(&path, &expected, &text)
+                        let files = WorkspaceFiles(files?.0);
+                        match files.save_text(&path, &expected, &text) {
+                            Ok(revision) => Ok(Message::Saved(request, Ok(revision))),
+                            Err(error) => match files.preview(&path) {
+                                Ok(file) if changed(&file, &expected) => {
+                                    Ok(Message::Conflict(request, file))
+                                }
+                                _ => Err(error),
+                            },
+                        }
                     }),
                     saved,
                 )
             }
             Source::Remote { client, thread, .. } => {
                 let client = client.clone();
-                let mut params = file_request(project, thread, &path);
+                let read = file_request(project, thread, &path);
+                let mut params = read.clone();
                 params["text"] = text.into();
-                params["expectedRevision"] = expected.into();
+                params["expectedRevision"] = expected.clone().into();
                 Task::perform(
                     async move {
-                        let response = client
-                            .request("workspace.saveFile", params)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        response["revision"]
-                            .as_str()
-                            .map(String::from)
-                            .ok_or_else(|| "Missing saved file revision".to_owned())
+                        match client.request("workspace.saveFile", params).await {
+                            Ok(response) => {
+                                let revision = response["revision"]
+                                    .as_str()
+                                    .ok_or_else(|| "Missing saved file revision".to_owned())?;
+                                Ok(Message::Saved(request, Ok(revision.to_owned())))
+                            }
+                            Err(error) => {
+                                let disk = client
+                                    .request("workspace.previewFile", read)
+                                    .await
+                                    .ok()
+                                    .and_then(|value| serde_json::from_value(value).ok())
+                                    .filter(|file| changed(file, &expected));
+                                disk.map(|file| Message::Conflict(request, file))
+                                    .ok_or_else(|| error.to_string())
+                            }
+                        }
                     },
                     saved,
                 )
             }
         }
     }
+}
+
+fn changed(file: &Preview, expected: &str) -> bool {
+    !file.truncated
+        && file.text.is_some()
+        && file.revision.as_deref().is_some_and(|rev| rev != expected)
 }

@@ -5,6 +5,7 @@ use std::{
     rc::Rc,
 };
 
+use ice::prompt_context::Citation;
 use ice::provider::ProviderCatalogs;
 use ice::{
     orchestration::{
@@ -28,6 +29,7 @@ use shadcn_iced::{
     primitive::{Layer, layer::Animation},
     scroll_area::scroll_area,
 };
+use std::sync::Arc;
 use uuid::Uuid;
 
 use super::gallery;
@@ -95,6 +97,10 @@ pub enum Message {
         viewport_height: f32,
     },
     Jump(String),
+    JumpQuote(Arc<Citation>),
+    Selection(Option<Arc<Citation>>),
+    UseSelection,
+    Quote(Arc<Citation>),
     ReadingAnchor {
         thread: String,
         position: f32,
@@ -332,6 +338,8 @@ fn diff_fingerprint(source: &str) -> (usize, u64) {
 }
 
 pub struct Transcript {
+    selection: Option<Arc<Citation>>,
+    highlight: Option<Arc<Citation>>,
     thread: Option<String>,
     follow: bool,
     position: f32,
@@ -358,6 +366,8 @@ pub struct Transcript {
 impl Default for Transcript {
     fn default() -> Self {
         Self {
+            selection: None,
+            highlight: None,
             thread: None,
             follow: true,
             position: 0.0,
@@ -646,7 +656,27 @@ impl Transcript {
                     self.anchor = anchor;
                 }
             }
+            Message::Selection(value) => {
+                self.selection = value;
+                self.highlight = None;
+            }
+            Message::UseSelection => {
+                if let Some(citation) = self.selection.take() {
+                    return Task::done(Message::Quote(citation));
+                }
+            }
+            Message::Quote(_) => {}
+            Message::JumpQuote(citation) => {
+                if self.thread.as_deref() == Some(&citation.thread) {
+                    let task =
+                        self.update(Message::Jump(citation.message.clone()), thread, session);
+                    self.highlight = Some(citation);
+                    return task;
+                }
+            }
             Message::Jump(message) => {
+                self.highlight = None;
+                self.selection = None;
                 if let Some(thread_id) = &self.thread {
                     if let Some(thread) = thread
                         && let Some(run) = thread.runs.iter().find(|run| {
@@ -1314,7 +1344,9 @@ impl Transcript {
             turns = turns.push(content);
         }
         if let Some(pending) = pending {
-            let needs_chips = pending.prompt.contains("](ice-thread://")
+            let needs_chips = pending.prompt.contains("](t3-citation://")
+                || pending.prompt.contains("](t3-context://")
+                || pending.prompt.contains("](ice-thread://")
                 || pending.prompt.contains("](t3-thread://")
                 || (!prompt_skills.is_empty()
                     && prose::has_skill_mention(&pending.prompt, &prompt_skills));
@@ -1345,21 +1377,57 @@ impl Transcript {
         }
         let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
         let timeline = crate::scrolling::smooth(
-            scroll_area(selection.area(thread_id, body.into()))
-                .id(navigation::transcript_id(thread_id))
-                .on_scroll(move |view| Message::Scrolled {
-                    thread: thread_id.to_owned(),
-                    remaining: view.content_bounds().height
-                        - view.bounds().height
-                        - view.absolute_offset().y,
-                    position: view.absolute_offset().y,
-                    content_height: view.content_bounds().height,
-                    viewport_height: view.bounds().height,
-                })
-                .height(Fill)
-                .width(Fill),
+            scroll_area(if let Some(citation) = self.highlight.as_deref() {
+                selection.with_highlight(thread_id, body.into(), Some(citation))
+            } else {
+                selection.area(thread_id, body.into())
+            })
+            .id(navigation::transcript_id(thread_id))
+            .on_scroll(move |view| Message::Scrolled {
+                thread: thread_id.to_owned(),
+                remaining: view.content_bounds().height
+                    - view.bounds().height
+                    - view.absolute_offset().y,
+                position: view.absolute_offset().y,
+                content_height: view.content_bounds().height,
+                viewport_height: view.bounds().height,
+            })
+            .height(Fill)
+            .width(Fill),
         );
         let mut base = Stack::new().push(timeline);
+        if let Some(selection) = &self.selection {
+            let actions = row![
+                style::control(i18n::composer().quote, ButtonStyle::Quiet)
+                    .size(shadcn_iced::button::Size::Sm)
+                    .on_press(Message::UseSelection),
+                style::icon_button(
+                    lucide::COPY,
+                    tt.copy_message,
+                    ButtonStyle::Quiet,
+                    Some(Message::Copy(selection.text.clone()))
+                ),
+                style::icon_button(
+                    lucide::X,
+                    i18n::common().cancel,
+                    ButtonStyle::Quiet,
+                    Some(Message::Selection(None))
+                ),
+            ]
+            .align_y(iced::Center)
+            .spacing(3);
+            let bar = style::elevated_surface_alpha(
+                actions,
+                cs.elevated,
+                cs.border,
+                Radius::XL,
+                ShadowLevel::Subtle,
+                cs.dark,
+                cs.opacity,
+            )
+            .padding([2, 5]);
+            base = base.push(message_column.place(container(bar).center_x(Fill).padding(8)));
+        }
         let jump_visible = !self.follow;
         let jump_progress = self.jump_latest.progress();
         if self.jump_latest.is_mounted() {
@@ -1474,7 +1542,7 @@ impl Transcript {
             ),
         };
         container(body)
-            .id(navigation::message_id(thread, &reply.id.to_string()))
+            .id(selection.reply_id(thread, reply.id))
             .width(Fill)
             .into()
     }

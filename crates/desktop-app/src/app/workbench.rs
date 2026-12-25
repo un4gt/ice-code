@@ -449,10 +449,7 @@ impl Workbench {
                 .sync(None, None, backend.project_service(), false)
                 .map(Message::Details),
             self.terminal
-                .sync(
-                    None,
-                    terminal_connection::connector(backend.session.as_ref()),
-                )
+                .sync(None, terminal_connection::connector(backend))
                 .map(Message::Terminal),
             self.right_panel
                 .sync(None, backend)
@@ -611,16 +608,6 @@ impl Workbench {
             .right_panel
             .sync(surface_target, state)
             .map(Message::RightPanel);
-        if state.remote.is_some() {
-            let transcript = if preserve_transcript {
-                Task::none()
-            } else {
-                self.transcript
-                    .sync_remote(thread, state.remote.as_ref())
-                    .map(Message::Transcript)
-            };
-            return Task::batch([transcript, right_panel]);
-        }
         let terminal_target =
             self.project
                 .as_ref()
@@ -631,8 +618,22 @@ impl Workbench {
                         .unwrap_or(&project.root);
                     (id, path)
                 });
+        let remote = state.remote.as_ref();
+        self.terminal
+            .set_read_only(remote.is_some_and(|r| !r.allows("terminal:operate")));
+        let terminal_target = terminal_target.filter(|_| {
+            remote.is_none_or(|r| r.allows("terminal:operate") || r.allows("terminal:read"))
+        });
+        let terminal = self
+            .terminal
+            .sync(terminal_target, terminal_connection::connector(state))
+            .map(Message::Terminal);
         let transcript = if preserve_transcript {
             Task::none()
+        } else if remote.is_some() {
+            self.transcript
+                .sync_remote(thread, remote)
+                .map(Message::Transcript)
         } else {
             self.transcript
                 .sync(
@@ -645,22 +646,18 @@ impl Workbench {
                 )
                 .map(Message::Transcript)
         };
-        let details = self
-            .details
-            .sync(
-                self.project.as_ref(),
-                thread,
-                state.project_service(),
-                self.draft_dock.is_animating(),
-            )
-            .map(Message::Details);
-        let terminal = self
-            .terminal
-            .sync(
-                terminal_target,
-                terminal_connection::connector(state.session.as_ref()),
-            )
-            .map(Message::Terminal);
+        let details = if remote.is_some() {
+            Task::none()
+        } else {
+            self.details
+                .sync(
+                    self.project.as_ref(),
+                    thread,
+                    state.project_service(),
+                    self.draft_dock.is_animating(),
+                )
+                .map(Message::Details)
+        };
         if !state.workspace.projects.is_empty() {
             let workspace = &state.workspace;
             let composer = &self.composer;
@@ -1091,6 +1088,28 @@ impl Workbench {
             Message::OpenSideChatInPanel(id) => {
                 self.open_side_chat_in_panel(id, state, appearance, cs)
             }
+            Message::Terminal(terminal::Message::Quote(view)) => self
+                .terminal
+                .quote(view)
+                .map_or_else(Task::none, |reference| {
+                    self.composer
+                        .add_reference(reference)
+                        .map(Message::Composer)
+                }),
+            Message::Transcript(transcript::Message::Quote(citation))
+            | Message::Agents(agents::Message::Transcript(transcript::Message::Quote(citation))) => {
+                if let Some(environment) = state.environment() {
+                    let mut citation = std::sync::Arc::unwrap_or_clone(citation);
+                    citation.environment = environment.id.to_string();
+                    self.composer
+                        .add_reference(ice::prompt_context::Reference::Reply(citation))
+                        .map(Message::Composer)
+                } else {
+                    self.notifications
+                        .show_warning_message(i18n::composer().workspace_unavailable);
+                    Task::none()
+                }
+            }
             Message::Transcript(transcript::Message::Inspect(selection)) => {
                 self.open_gallery(selection, gallery::Origin::Main)
             }
@@ -1350,7 +1369,7 @@ impl Workbench {
                     .terminal
                     .update(
                         message,
-                        terminal_connection::connector(state.session.as_ref()),
+                        terminal_connection::connector(state),
                         appearance,
                         cs,
                     )
@@ -1613,7 +1632,7 @@ impl Workbench {
             self.terminal
                 .update(
                     message,
-                    terminal_connection::connector(state.session.as_ref()),
+                    terminal_connection::connector(state),
                     appearance,
                     cs,
                 )
@@ -1657,6 +1676,10 @@ impl Workbench {
             return Ok(base);
         };
         let extra = match effect {
+            right_panel::Effect::AddReference(reference) => self
+                .composer
+                .add_reference(reference)
+                .map(Message::Composer),
             right_panel::Effect::AddFileToChat(path) => {
                 self.composer.append_file(path).map(Message::Composer)
             }
@@ -1812,6 +1835,35 @@ impl Workbench {
         state: &Backend,
         in_app_pull_requests: bool,
     ) -> Task<Message> {
+        if let Some(quote) = ice::prompt_context::Citation::parse(link) {
+            if !state
+                .environment()
+                .is_some_and(|env| env.id.to_string() == quote.environment)
+                || !state
+                    .workspace
+                    .threads
+                    .get(&quote.thread)
+                    .is_some_and(|thread| {
+                        thread.runs.iter().any(|run| {
+                            run.replies
+                                .iter()
+                                .any(|reply| reply.id.to_string() == quote.message)
+                        })
+                    })
+            {
+                self.notifications
+                    .show_warning_message(i18n::composer().source_missing);
+                return Task::none();
+            }
+            let select = if self.thread.as_ref() == Some(&quote.thread) {
+                Task::none()
+            } else {
+                self.open_thread_by_id(quote.thread.clone(), state)
+            };
+            return select.chain(Task::done(Message::Transcript(
+                transcript::Message::JumpQuote(quote.into()),
+            )));
+        }
         if let Some((env_id, target_id)) = ice::environment::parse_thread_reference(link) {
             return self.open_thread_reference(env_id.as_deref(), target_id, state);
         }
@@ -1996,6 +2048,9 @@ impl Workbench {
         state: &Backend,
         settings: &Settings,
     ) -> Action {
+        if let composer::Message::OpenCitation(link) = message {
+            return Action::Task(self.open_transcript_link(&link, state, false));
+        }
         let thread = self
             .thread
             .as_ref()
@@ -2175,16 +2230,15 @@ impl Workbench {
         let (split_ratio, lower, upper) = self.right_panel.split(width, sidebar_width);
         let active_ratio = self.right_panel.animated_ratio(split_ratio);
         let show_split = layout == right_panel::Layout::Split || right_animating;
-        let workspace_width = if show_split {
-            (width * active_ratio).max(0.0)
+        // The resizable divider takes one pixel out of the available width.
+        let available = (width - 1.0).max(0.0);
+        let visible_left = if show_split {
+            available * active_ratio
         } else {
             width
         };
-        let right_panel_width = if layout == right_panel::Layout::Expanded && !right_animating {
-            width
-        } else {
-            (width - workspace_width).max(312.0)
-        };
+        let (workspace_width, right_panel_width) =
+            self.right_panel.layout_widths(width, split_ratio);
         let conversation_width = (workspace_width - sidebar_width).max(0.0);
         let details_width = details::width(conversation_width);
         let typography = preferences.typography;
@@ -2263,13 +2317,16 @@ impl Workbench {
             } else {
                 self.empty(state, cs)
             };
-            let (min, max) = sidebar::Sidebar::width_limits(workspace_width);
+            // Keep the same widget tree while the panel moves. Replacing the
+            // split with a row would reset editor focus and transcript scroll.
+            let (min, max) = sidebar::Sidebar::width_limits(width);
             let left: Element<'_, Message> = if sidebar_view.environments.is_some()
                 && sidebar_width >= min
                 && sidebar_width <= max
                 && min < max
-                && !right_animating
             {
+                let (_, limit) = sidebar::Sidebar::width_limits(workspace_width);
+                let max = limit.max(sidebar_width);
                 resizable(sidebar, body)
                     .axis(Axis::Horizontal)
                     .ratio(sidebar_width / workspace_width)
@@ -2286,10 +2343,10 @@ impl Workbench {
             } else {
                 row![sidebar, body].width(Fill).height(Fill).into()
             };
-            let left = motion::inert(layout != right_panel::Layout::Expanded, left);
+            let left = motion::clipped_width(visible_left, workspace_width, left)
+                .interactive(layout != right_panel::Layout::Expanded);
             if show_split {
-                let left_header_width =
-                    workspace_width.min((width - RIGHT_HEADER_MIN_WIDTH).max(0.0));
+                let left_header_width = visible_left.min((width - RIGHT_HEADER_MIN_WIDTH).max(0.0));
                 let header = if layout == right_panel::Layout::Closed {
                     header
                 } else if right_animating {
@@ -2315,18 +2372,20 @@ impl Workbench {
                 } else {
                     (lower, upper)
                 };
-                let right = motion::inert(
-                    layout != right_panel::Layout::Closed,
+                let right = motion::clipped_width(
+                    available - visible_left,
+                    right_panel_width,
                     self.right_surface(
                         state,
                         settings,
                         surfaces,
                         preferences,
-                        right_panel_width,
+                        right_panel_width.max(312.0),
                         viewport,
                         cs,
                     ),
-                );
+                )
+                .interactive(layout != right_panel::Layout::Closed);
                 let body = split_slot::split(
                     resizable(left, right)
                         .axis(Axis::Horizontal)
@@ -2584,19 +2643,31 @@ impl Workbench {
     fn right_panel_availability(&self, state: &Backend) -> right_panel::Availability {
         let workspace_ready =
             self.picker.is_none() && self.project.is_some() && state.session.is_some();
-        let side_chat = self
+        let thread = self
             .thread
             .as_deref()
-            .and_then(|id| state.workspace.threads.get(id))
-            .is_some_and(|thread| {
-                !thread.is_side_chat()
-                    && !thread.is_subagent()
-                    && thread.metadata.archived_at.is_none()
-            });
+            .and_then(|id| state.workspace.threads.get(id));
+        let recorded = thread.is_some_and(|thread| {
+            thread
+                .local_runs()
+                .iter()
+                .rev()
+                .any(|run| run.diff.is_some())
+        });
+        let side_chat = thread.is_some_and(|thread| {
+            !thread.is_side_chat() && !thread.is_subagent() && thread.metadata.archived_at.is_none()
+        });
         right_panel::Availability {
             terminal: self.terminal_available(),
             files: self.picker.is_none() && self.project.is_some() && state.environment().is_some(),
-            git: workspace_ready && self.right_panel.git_available(),
+            git: (workspace_ready && (self.right_panel.git_available() || recorded))
+                || (self.picker.is_none()
+                    && self.project.is_some()
+                    && state
+                        .remote
+                        .as_ref()
+                        .is_some_and(|remote| remote.allows("filesystem:read"))),
+            pull_request: workspace_ready && self.right_panel.git_available(),
             side_chat: workspace_ready && side_chat,
         }
     }

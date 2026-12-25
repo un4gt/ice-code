@@ -39,6 +39,7 @@ pub enum Message {
     OpenEntry(PathBuf, file_actions::Open),
     CopyMention(PathBuf),
     AddToChat(PathBuf),
+    Comment(u64),
     Copy,
     Browse,
     ToggleExplorer,
@@ -47,9 +48,14 @@ pub enum Message {
     OpenInEditor(&'static str),
     DirectoryLoaded(PathBuf, u64, Result<Vec<Entry>, String>),
     PreviewLoaded(u64, Result<PreparedPreview, String>),
+    Reloaded(u64, u64, Result<PreparedPreview, String>),
     EditorAction(u64, text_editor::Action),
     Save(u64),
     Saved(u64, Result<String, String>),
+    Conflict(u64, Preview),
+    DiskAction(u64, text_editor::Action),
+    CopyDisk(u64),
+    Overwrite(u64),
     History(u64, bool),
     Discard(u64),
     Rehighlight(u64, u64),
@@ -279,6 +285,7 @@ impl Panel {
         match message {
             // Routed by the right panel, which owns the tabs and their layout.
             Message::AddToChat(_)
+            | Message::Comment(_)
             | Message::Browse
             | Message::ToggleExplorer
             | Message::ResizeExplorer(_) => {}
@@ -396,23 +403,72 @@ impl Panel {
                     selection.highlighted(generation, result);
                 }
             }
-            Message::Save(request) => return self.save(request, session, project_id),
+            Message::Save(request) => return self.save(request, session, project_id, false),
+            Message::Overwrite(request) => return self.save(request, session, project_id, true),
+            Message::Conflict(request, disk) => {
+                if let Some(selection) = self.selection_for(request)
+                    && selection.editing.saving.take().is_some()
+                {
+                    selection.editing.conflict = editing::Conflict::new(disk);
+                    selection.editing.confirm_discard = false;
+                }
+            }
+            Message::DiskAction(request, action) => {
+                if !action.is_edit()
+                    && let Some(conflict) = self
+                        .selection_for(request)
+                        .and_then(|s| s.editing.conflict.as_mut())
+                {
+                    conflict.disk.perform(action);
+                }
+            }
+            Message::CopyDisk(request) => {
+                if let Some(conflict) = self
+                    .selection_for(request)
+                    .and_then(|s| s.editing.conflict.as_ref())
+                {
+                    return clipboard::write(conflict.disk.text());
+                }
+            }
             Message::Saved(request, result) => {
                 if let Some(selection) = self.selection_for(request) {
                     selection.saved(result);
                 }
                 self.drafts.retain(|_, draft| draft.modified());
             }
-            Message::Discard(request) => {
-                if let Some(selected) = self
-                    .selection
-                    .as_mut()
-                    .filter(|s| s.request == request && s.editing.saving.is_none())
+            Message::Reloaded(request, reload, result) => {
+                if let Some(selection) = self.selection_for(request)
+                    && selection.editing.reloading == Some(reload)
                 {
+                    selection.editing.reloading = None;
+                    match result {
+                        Ok(preview) => {
+                            selection.request = reload;
+                            selection.editor = preview.editor();
+                            selection.preview = Load::Done(Ok(preview));
+                            selection.editing = editing::Editing::default();
+                        }
+                        Err(error) => selection.editing.error = Some(error),
+                    }
+                }
+                self.drafts.retain(|_, draft| draft.modified());
+            }
+            Message::Discard(request) => {
+                if let Some(selected) = self.selection.as_mut().filter(|s| {
+                    s.request == request
+                        && s.editing.saving.is_none()
+                        && s.editing.reloading.is_none()
+                }) {
                     if selected.editing.confirm_discard {
                         let path = selected.path.clone();
-                        self.selection = None;
-                        return self.select(session, project_id, path);
+                        selected.editing.confirm_discard = false;
+                        let reload = self.next_request();
+                        if let Some(selection) = self.selection.as_mut() {
+                            selection.editing.reloading = Some(reload);
+                        }
+                        return self.load_preview(session, project_id, path, move |result| {
+                            Message::Reloaded(request, reload, result)
+                        });
                     }
                     selected.editing.confirm_discard = true;
                 }
@@ -529,8 +585,20 @@ impl Panel {
         });
         self.opening_editor = None;
         self.editor_error = None;
-        let loaded = move |result| Message::PreviewLoaded(request, result);
-        let preview = match session {
+        let preview = self.load_preview(session, project_id, path, move |result| {
+            Message::PreviewLoaded(request, result)
+        });
+        Task::batch([preview, self.discover_editors(), self.tree_scroll.restore()])
+    }
+
+    fn load_preview(
+        &self,
+        session: Source<'_>,
+        project_id: &str,
+        path: PathBuf,
+        loaded: impl Fn(Result<PreparedPreview, String>) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        match session {
             Source::Local(local) => {
                 let files = self.workspace_files(local, project_id);
                 let directory = syntax::directory(local.data_directory());
@@ -570,8 +638,7 @@ impl Panel {
                     loaded,
                 )
             }
-        };
-        Task::batch([preview, self.discover_editors(), self.tree_scroll.restore()])
+        }
     }
 
     fn discover_editors(&mut self) -> Task<Message> {
@@ -834,6 +901,33 @@ impl Panel {
         tree
     }
 
+    pub fn comment(&self, request: u64) -> Option<ice::prompt_context::Reference> {
+        let selection = self.selection.as_ref().filter(|s| s.request == request)?;
+        let editor = selection.editor.as_ref()?;
+        let lines = editing::selected_lines(editor.cursor())?;
+        let snapshot = editor
+            .lines()
+            .skip(lines.start)
+            .take(lines.len())
+            .map(|line| line.text.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let path = mention_path(&selection.path);
+        let label = if lines.len() == 1 {
+            format!("L{}", lines.end)
+        } else {
+            format!("L{} to L{}", lines.start + 1, lines.end)
+        };
+        Some(ice::prompt_context::Reference::review(
+            &path,
+            &format!("file:{path}"),
+            "File",
+            lines,
+            &label,
+            snapshot,
+        ))
+    }
+
     pub fn view_file(
         &self,
         path: &Path,
@@ -886,6 +980,76 @@ impl Panel {
             } else {
                 body.into()
             };
+        let content = if let Some(conflict) = &selection.editing.conflict {
+            let request = selection.request;
+            let ready = selection.editing.saving.is_none() && selection.editing.reloading.is_none();
+            let disk = column![
+                row![
+                    style::ui_text(pt.disk_changed)
+                        .size(style::scaled(12.0))
+                        .color(colors.danger)
+                        .width(Fill),
+                    style::icon_button(
+                        lucide::COPY,
+                        pt.copy_disk,
+                        ButtonStyle::Quiet,
+                        Some(Message::CopyDisk(request))
+                    ),
+                    style::control(
+                        if selection.editing.confirm_discard {
+                            pt.confirm_discard_file
+                        } else {
+                            pt.reload_disk
+                        },
+                        ButtonStyle::Quiet
+                    )
+                    .size(Size::Sm)
+                    .on_press_maybe(ready.then_some(Message::Discard(request)))
+                ]
+                .align_y(Center),
+                text_editor(&conflict.disk)
+                    .font(Font::MONOSPACE)
+                    .size(style::scaled(12.0))
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .height(Fill)
+                    .on_action(move |action| Message::DiskAction(request, action)),
+            ]
+            .width(Fill)
+            .height(Fill)
+            .padding([0, 8])
+            .spacing(3);
+            let draft = column![
+                row![
+                    style::ui_text(pt.my_edits)
+                        .size(style::scaled(12.0))
+                        .color(colors.text)
+                        .width(Fill),
+                    style::control(
+                        if selection.editing.saving.is_some() {
+                            i18n::common().saving
+                        } else {
+                            pt.overwrite_disk
+                        },
+                        ButtonStyle::Quiet
+                    )
+                    .size(Size::Sm)
+                    .on_press_maybe(ready.then_some(Message::Overwrite(request)))
+                ]
+                .align_y(Center)
+                .padding([0, 8]),
+                content,
+            ]
+            .width(Fill)
+            .height(Fill)
+            .spacing(3);
+            if panel_width >= style::scaled(720.0) && explorer_width.is_none() {
+                row![disk, rule::vertical(1), draft].into()
+            } else {
+                column![disk, rule::horizontal(1), draft].into()
+            }
+        } else {
+            content
+        };
         let label =
             ice_ui::ellipsized::sized_label(&path, Some(colors.text), Fill, style::scaled(13.0));
         column![
@@ -897,6 +1061,16 @@ impl Panel {
                     Some(Message::Browse)
                 ),
                 ice_ui::tooltip::tooltip(label, path),
+                selection
+                    .editor
+                    .as_ref()
+                    .and_then(|editor| editing::selected_lines(editor.cursor()))
+                    .map(|_| style::icon_button(
+                        lucide::MESSAGE_SQUARE_PLUS,
+                        i18n::composer().comment,
+                        ButtonStyle::Quiet,
+                        Some(Message::Comment(selection.request))
+                    )),
                 matches!(&selection.preview, Load::Done(Ok(p)) if p.writable()).then(|| {
                     style::icon_button(
                         lucide::SAVE,
@@ -910,8 +1084,10 @@ impl Panel {
                         } else {
                             ButtonStyle::Quiet
                         },
-                        (selection.editing.dirty && selection.editing.saving.is_none())
-                            .then_some(Message::Save(selection.request)),
+                        (selection.editing.dirty
+                            && selection.editing.saving.is_none()
+                            && selection.editing.conflict.is_none())
+                        .then_some(Message::Save(selection.request)),
                     )
                 }),
                 file_actions::is_html(&selection.path).then(|| style::icon_button(
@@ -959,7 +1135,14 @@ impl Panel {
                 .map(|error| style::ui_text(error)
                     .size(style::scaled(12.0))
                     .color(colors.danger)),
-            selection.modified().then(|| row![
+            selection
+                .editing
+                .reloading
+                .is_some()
+                .then(|| style::ui_text(pt.loading_preview)
+                    .size(style::scaled(12.0))
+                    .color(colors.muted)),
+            (selection.modified() && selection.editing.conflict.is_none()).then(|| row![
                 style::ui_text(if selection.editing.saving.is_some() {
                     i18n::common().saving
                 } else {
@@ -1283,6 +1466,31 @@ mod tests {
         let (labels, _) = ui.prepare(panel.view(colors), None);
         assert!(labels.at("docs").is_some());
         assert!(labels.vertical_scroll.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_selection_at_column_zero_quotes_only_the_edited_lines() -> Result<(), &'static str> {
+        use text_editor::{Cursor, Position};
+        let mut editor = text_editor::Content::with_text("unsaved 一\nsecond\nnot selected");
+        editor.move_to(Cursor {
+            position: Position { line: 0, column: 3 },
+            selection: Some(Position { line: 2, column: 0 }),
+        });
+        let panel = Panel {
+            selection: Some(Selection {
+                request: 5,
+                path: "src/main.rs".into(),
+                editor: Some(editor),
+                preview: Load::Pending(5),
+                editing: Default::default(),
+            }),
+            ..Default::default()
+        };
+        assert!(panel.comment(4).is_none());
+        let reference = panel.comment(5).ok_or("missing selection")?;
+        assert_eq!(reference.excerpt(), "unsaved 一\nsecond");
+        assert_eq!(reference.label(), "main.rs L1 to L2");
         Ok(())
     }
 
@@ -1666,6 +1874,93 @@ mod tests {
             fs::read_to_string(checkout.join(&path))?,
             "checkout revision"
         );
+        // Recheck the version the user actually compared, including a third-party
+        // change after the first conflict has already been displayed.
+        let draft = panel
+            .selection
+            .as_ref()
+            .and_then(|s| s.editor.as_ref())
+            .ok_or("draft")?
+            .text();
+        for (external, message) in [
+            ("version two", Message::Save(request)),
+            ("version three", Message::Overwrite(request)),
+        ] {
+            fs::write(root.join(&path), external)?;
+            let task = panel.update(message, local, &project.id);
+            let mut stream = iced_runtime::task::into_stream(task).ok_or("conflict task")?;
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message) = action {
+                    let _ = panel.update(message, local, &project.id);
+                }
+            }
+            assert_eq!(fs::read_to_string(root.join(&path))?, external);
+            let selection = panel.selection.as_ref().ok_or("draft after conflict")?;
+            assert_eq!(
+                selection
+                    .editing
+                    .conflict
+                    .as_ref()
+                    .ok_or("disk version")?
+                    .disk
+                    .text(),
+                external
+            );
+            assert_eq!(selection.editor.as_ref().ok_or("my edits")?.text(), draft);
+            for width in [370.0, 900.0] {
+                ui.viewport.width = width;
+                let (labels, _) = ui.prepare(panel.view_file(&path, colors, width, None), None);
+                let disk = labels
+                    .at(i18n::panels().disk_changed)
+                    .ok_or("disk version label")?;
+                let mine = labels.at(i18n::panels().my_edits).ok_or("draft label")?;
+                if width < 500.0 {
+                    assert!(mine.y > disk.y)
+                } else {
+                    assert!(mine.x > disk.x)
+                }
+            }
+            assert!(
+                iced_runtime::task::into_stream(panel.update(
+                    Message::Save(request),
+                    local,
+                    &project.id
+                ))
+                .is_none()
+            );
+            panel.release_cache();
+            let _ = panel.resume_file(local, &project.id, path.clone());
+        }
+        let _ = panel.update(Message::Discard(request), local, &project.id);
+        let _ = panel.update(Message::Discard(request), local, &project.id);
+        let reload = panel
+            .selection
+            .as_ref()
+            .and_then(|s| s.editing.reloading)
+            .ok_or("reload request")?;
+        let _ = panel.update(
+            Message::Reloaded(request, reload, Err("offline".into())),
+            local,
+            &project.id,
+        );
+        assert_eq!(
+            panel
+                .selection
+                .as_ref()
+                .and_then(|s| s.editor.as_ref())
+                .ok_or("retained draft")?
+                .text(),
+            draft
+        );
+        let task = panel.update(Message::Overwrite(request), local, &project.id);
+        let mut stream = iced_runtime::task::into_stream(task).ok_or("confirmed save")?;
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                let _ = panel.update(message, local, &project.id);
+            }
+        }
+        assert!(!panel.modified(&path));
+        assert_eq!(fs::read_to_string(root.join(&path))?, draft);
         session.shutdown().await;
         Ok(())
     }

@@ -141,11 +141,11 @@ impl DraftText {
 
     // Only return text when the prompt changed. Moving within a wrapped message
     // must leave its in-flight skill lookup intact.
-    pub(crate) fn recall<'a>(
+    pub(crate) fn recall(
         &mut self,
-        thread: Option<&'a Thread>,
+        thread: Option<&Thread>,
         newer: bool,
-    ) -> Option<&'a str> {
+    ) -> Option<(bool, Vec<ice::prompt_context::Reference>)> {
         let motion = Action::Move(if newer { Motion::Down } else { Motion::Up });
         // An edit may have arrived since the key binding was evaluated.
         if self.cursor().selection.is_some() || (!self.is_recalled() && !self.is_empty()) {
@@ -191,10 +191,12 @@ impl DraftText {
         self.layout = None;
         self.clicked_mark = None;
         let Some(&(id, text)) = entry else {
-            return Some("");
+            return Some((false, Vec::new()));
         };
         self.history.recalled_id = Some(id.to_owned());
-        self.perform(Action::Edit(Edit::Paste(text.to_owned().into())));
-        Some(text)
+        let (text, references) = ice::prompt_context::extract(text);
+        let resolve = text.contains('$');
+        self.perform(Action::Edit(Edit::Paste(text.into())));
+        Some((resolve, references))
     }
 }

@@ -28,6 +28,7 @@ pub enum Message {
     Resize(GridSize),
     Input(Vec<u8>),
     Select { cell: Cell, start: bool },
+    ClearSelection,
     Scroll(i32),
 }
 
@@ -309,12 +310,21 @@ impl Viewport<'_> {
         let ctrl = modifiers.control();
         let letter =
             |lower, upper| key_ref == Key::Character(lower) || key_ref == Key::Character(upper);
-        if !modifiers.alt()
-            && ((ctrl && shift && letter("c", "C"))
-                || (ctrl && key_ref == Key::Named(Named::Insert)))
-        {
+        let copy_shortcut = ctrl
+            && !modifiers.alt()
+            && ((shift && letter("c", "C")) || key_ref == Key::Named(Named::Insert));
+        // A click alone starts an empty selection. Let Ctrl+C reach the shell
+        // unless the Windows user has actually selected a range.
+        let copy_on_ctrl_c = cfg!(windows)
+            && modifiers == Modifiers::CTRL
+            && letter("c", "C")
+            && grid.selected_rows().is_some();
+        if copy_shortcut || copy_on_ctrl_c {
             if let Some(selected) = grid.selection() {
                 clipboard.write(clipboard::Kind::Standard, selected);
+            }
+            if copy_on_ctrl_c {
+                shell.publish(Message::ClearSelection);
             }
         } else if !modifiers.alt()
             && ((ctrl && (shift || cfg!(windows)) && letter("v", "V"))
@@ -504,4 +514,83 @@ fn report_mouse(
         shell.publish(Message::Input(bytes));
     }
     shell.capture_event();
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use ice_ui::style::Appearance;
+
+    #[derive(Default)]
+    struct TestClipboard(Option<String>);
+
+    impl Clipboard for TestClipboard {
+        fn read(&self, _: clipboard::Kind) -> Option<String> {
+            self.0.clone()
+        }
+
+        fn write(&mut self, kind: clipboard::Kind, text: String) {
+            assert_eq!(kind, clipboard::Kind::Standard);
+            self.0 = Some(text);
+        }
+    }
+
+    #[test]
+    fn ctrl_c_copies_a_range_but_interrupts_after_a_plain_click() {
+        let press = |grid: &Grid, running: bool, key: Key, modifiers| {
+            let viewport = Viewport {
+                grid: Some(grid),
+                running,
+                resize_from: None,
+                palette: Palette::new(Appearance::Light, Appearance::Light.colors()),
+                metrics: Metrics {
+                    font: None,
+                    width: 8.0,
+                    height: 20.0,
+                },
+            };
+            let mut clipboard = TestClipboard::default();
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            viewport.key_press(
+                &State::default(),
+                &key,
+                None,
+                modifiers,
+                &mut clipboard,
+                &mut shell,
+            );
+            assert!(shell.is_event_captured());
+            (clipboard.0, messages)
+        };
+        let c = Key::Character("c".into());
+        let mut grid = Grid::new(GridSize::default());
+        grid.replay("你好\r\nworld");
+        grid.select(0, 0, Side::Left, true);
+        let (text, messages) = press(&grid, true, c.clone(), Modifiers::CTRL);
+        assert!(text.is_none());
+        assert!(matches!(messages.as_slice(), [Message::Input(bytes)] if bytes == &[3]));
+
+        grid.select(4, 1, Side::Right, false);
+        for running in [true, false] {
+            let (text, messages) = press(&grid, running, c.clone(), Modifiers::CTRL);
+            assert_eq!(text.as_deref(), Some("你好\nworld"));
+            assert!(matches!(messages.as_slice(), [Message::ClearSelection]));
+        }
+        for (key, modifiers) in [
+            (
+                Key::Character("C".into()),
+                Modifiers::CTRL | Modifiers::SHIFT,
+            ),
+            (Key::Named(Named::Insert), Modifiers::CTRL),
+        ] {
+            let (text, messages) = press(&grid, true, key, modifiers);
+            assert_eq!(text.as_deref(), Some("你好\nworld"));
+            assert!(messages.is_empty());
+        }
+        grid.clear_selection();
+        let (text, messages) = press(&grid, true, c, Modifiers::CTRL);
+        assert!(text.is_none());
+        assert!(matches!(messages.as_slice(), [Message::Input(bytes)] if bytes == &[3]));
+    }
 }

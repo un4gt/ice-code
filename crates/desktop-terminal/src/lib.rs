@@ -35,6 +35,7 @@ use paint::{Metrics, Palette};
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    Quote(u64),
     Toggle,
     OpenRight,
     Hide,
@@ -46,6 +47,7 @@ pub enum Message {
     Split(f32),
     Viewport(viewport::Message),
     Connection(connection::Message),
+    Reconnect(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,13 +60,16 @@ pub struct Panel {
     project_thread: Option<(String, PathBuf)>,
     tabs: HashMap<String, Tabs>,
     active: Option<Active>,
-    closing_active: Option<Active>,
+    hidden: Option<Active>,
     view: u64,
     size: Size,
     metrics: Cell<Option<Metrics>>,
     split: Option<f32>,
     bottom_spring: Spring,
     driver: Option<mpsc::UnboundedSender<Command>>,
+    read_only: bool,
+    retries: u32,
+    resume: bool,
 }
 
 impl Default for Panel {
@@ -73,13 +78,16 @@ impl Default for Panel {
             project_thread: None,
             tabs: HashMap::new(),
             active: None,
-            closing_active: None,
+            hidden: None,
             view: 0,
             size: Size::default(),
             metrics: Cell::new(None),
             split: None,
             bottom_spring: Spring::settled(0.0, SpringParams::SMOOTH),
             driver: None,
+            read_only: false,
+            retries: 0,
+            resume: false,
         }
     }
 }
@@ -99,6 +107,9 @@ pub struct Tab {
 struct Active {
     key: Key,
     grid: Option<Grid>,
+    // The local manager assigns a new sequence to every change, including
+    // clear, resize and restart. Remote streams have a separate lifetime.
+    local_sequence: Option<u64>,
     status: Status,
     awaiting_output: bool,
     label: String,
@@ -113,8 +124,13 @@ impl Panel {
 
     pub fn advance_motion(&mut self, dt: f32) {
         self.bottom_spring.step(dt);
-        if self.bottom_spring.is_settled() && self.dock() != Some(Dock::Bottom) {
-            self.closing_active = None;
+        if self.bottom_spring.is_settled()
+            && self
+                .hidden
+                .as_ref()
+                .is_some_and(|active| active.local_sequence.is_none())
+        {
+            self.hidden = None;
         }
     }
 
@@ -140,9 +156,6 @@ impl Panel {
             0.0
         };
         self.bottom_spring.snap_to(target);
-        if target == 0.0 {
-            self.closing_active = None;
-        }
     }
 
     pub fn has_tabs(&self, thread: &str) -> bool {
@@ -174,7 +187,7 @@ impl Panel {
         {
             return pt.terminal_closing.into();
         }
-        let Some(active) = self.active.as_ref().or(self.closing_active.as_ref()) else {
+        let Some(active) = self.active.as_ref().or(self.hidden.as_ref()) else {
             return pt.terminal_connecting.into();
         };
         match active.status {
@@ -193,6 +206,26 @@ impl Panel {
         self.project_thread.is_some()
     }
 
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    pub fn disconnect(&mut self) {
+        self.driver = None;
+        self.hidden = None;
+        self.view += 1;
+        self.resume = self.active.is_some();
+        for tabs in self.tabs.values_mut() {
+            for tab in &mut tabs.entries {
+                tab.closing = false;
+            }
+        }
+        if let Some(active) = &mut self.active {
+            active.status = Status::Starting;
+            active.local_sequence = None;
+        }
+    }
+
     pub fn split(&self) -> f32 {
         self.split.unwrap_or(0.64)
     }
@@ -208,10 +241,14 @@ impl Panel {
             .map(|(id, cwd)| (id.as_str(), cwd.as_path()))
             == target
         {
+            if self.resume && self.driver.is_none() && connect_driver.is_some() {
+                return self.connect(connect_driver, false);
+            }
             return Task::none();
         }
+        self.resume = false;
         self.project_thread = target.map(|(id, cwd)| (id.to_owned(), cwd.to_owned()));
-        self.closing_active = None;
+        self.hidden = None;
         self.snap_bottom();
         self.connect(connect_driver, false)
     }
@@ -223,7 +260,21 @@ impl Panel {
         appearance: Appearance,
         colors: Colors,
     ) -> Task<Message> {
+        if self.read_only
+            && matches!(
+                message,
+                Message::Add | Message::Restart | Message::Clear | Message::Close
+            )
+        {
+            return Task::none();
+        }
         match message {
+            Message::Reconnect(view) => {
+                if self.view == view && self.active.is_some() {
+                    self.resume = true;
+                    return self.connect(connect_driver, false);
+                }
+            }
             Message::Toggle => {
                 let dock = (self.dock() != Some(Dock::Bottom)).then_some(Dock::Bottom);
                 return self.set_dock(dock, connect_driver);
@@ -267,6 +318,7 @@ impl Panel {
                     }
                 }
             }
+            Message::Quote(_) => {}
             Message::Clear => self.command(Command::Clear { view: self.view }),
             Message::Restart => return self.connect(connect_driver, true),
             Message::Split(ratio) => {
@@ -304,23 +356,24 @@ impl Panel {
         }
         let tabs = self.tabs.entry(thread.clone()).or_insert_with(Tabs::new);
         let previous = std::mem::replace(&mut tabs.dock, dock);
+        if let (Some(from), None) = (previous, dock) {
+            // Release the viewer as before. Keep at most one local grid, and
+            // never subscribe to output or hold a resize lease while hidden.
+            self.hidden = self.active.take().filter(|active| {
+                (from == Dock::Bottom && motion::is_enabled())
+                    || (active.local_sequence.is_some() && active.status == Status::Running)
+            });
+        }
         match (previous, dock) {
             (_, Some(Dock::Bottom)) => {
-                self.closing_active = None;
                 self.bottom_spring
                     .animate_to_with(1.0, SpringParams::SMOOTH);
             }
             (Some(Dock::Bottom), None) => {
-                if motion::is_enabled() {
-                    self.closing_active = self.active.take();
-                } else {
-                    self.closing_active = None;
-                }
                 self.bottom_spring
                     .animate_to_with(0.0, SpringParams::SMOOTH.exit());
             }
             (_, Some(Dock::Right)) => {
-                self.closing_active = None;
                 self.bottom_spring.snap_to(0.0);
             }
             (Some(Dock::Right), None) | (None, None) => {}
@@ -352,9 +405,20 @@ impl Panel {
                 })
             });
         self.view += 1;
+        let resume = std::mem::take(&mut self.resume) && !restart;
+        if !resume {
+            self.retries = 0;
+        }
+        let previous = self.active.take();
+        if restart || resume || self.driver.is_none() {
+            self.hidden = None;
+        }
         self.active = target.as_ref().map(|target| Active {
             key: target.key.clone(),
-            grid: None,
+            local_sequence: None,
+            grid: previous
+                .filter(|active| resume && active.key == target.key)
+                .and_then(|active| active.grid),
             status: Status::Starting,
             awaiting_output: true,
             label: "Shell".into(),
@@ -371,8 +435,7 @@ impl Panel {
         } else {
             Task::none()
         };
-        let focus = target
-            .is_some()
+        let focus = (target.is_some() && !resume)
             .then(viewport::focus)
             .unwrap_or_else(Task::none);
         self.command(Command::Attach {
@@ -380,11 +443,15 @@ impl Panel {
             target,
             size: self.size,
             restart,
+            resume,
         });
         Task::batch([start, focus])
     }
 
     fn command(&mut self, command: Command) {
+        if self.read_only && !matches!(command, Command::Attach { .. }) {
+            return;
+        }
         if let Some(driver) = &self.driver
             && driver.send(command).is_err()
         {
@@ -424,7 +491,7 @@ impl Panel {
         let Some(grid) = &mut active.grid else { return };
         match message {
             viewport::Message::Input(bytes)
-                if active.status == Status::Running && !bytes.is_empty() =>
+                if !self.read_only && active.status == Status::Running && !bytes.is_empty() =>
             {
                 if bytes.len() > MAX_WRITE_BYTES {
                     active.error = Some(i18n::panels().terminal_input_too_large.into());
@@ -441,6 +508,7 @@ impl Panel {
             viewport::Message::Select { cell, start } => {
                 grid.select(cell.col, cell.row, cell.side, start)
             }
+            viewport::Message::ClearSelection => grid.clear_selection(),
             viewport::Message::Scroll(lines) => grid.scroll(lines),
             _ => {}
         }
@@ -455,7 +523,7 @@ impl Panel {
     ) -> Task<Message> {
         match message {
             connection::Message::Attached { view, snapshot } if view == self.view => {
-                self.apply_snapshot(&snapshot)
+                self.apply_snapshot(&snapshot, true)
             }
             connection::Message::Event { view, event } if view == self.view => {
                 if matches!(event.kind, EventKind::Closed) {
@@ -463,7 +531,20 @@ impl Panel {
                 }
                 self.apply_event(&event, appearance, colors);
             }
+            connection::Message::Disconnected { view, error } if view == self.view => {
+                if let Some(active) = &mut self.active {
+                    active.status = Status::Starting;
+                    active.error = Some(error);
+                    let delay = std::time::Duration::from_secs(1 << self.retries.min(4));
+                    self.retries = self.retries.saturating_add(1);
+                    return Task::perform(
+                        async move { tokio::time::sleep(delay).await },
+                        move |_| Message::Reconnect(view),
+                    );
+                }
+            }
             connection::Message::Failed { view, error } if view == self.view => {
+                self.hidden = None;
                 if let Some(active) = &mut self.active {
                     if active.status == Status::Starting {
                         active.status = Status::Error;
@@ -471,7 +552,13 @@ impl Panel {
                     active.error = Some(error);
                 }
             }
-            connection::Message::Closed { key, result } => {
+            connection::Message::Closed { key, result }
+                if self.tabs.get(&key.thread_id).is_some_and(|tabs| {
+                    tabs.entries
+                        .iter()
+                        .any(|tab| tab.closing && tab.id() == key.terminal_id)
+                }) =>
+            {
                 return self.closed(&key, result, connect_driver);
             }
             _ => {}
@@ -479,7 +566,7 @@ impl Panel {
         Task::none()
     }
 
-    fn apply_snapshot(&mut self, snapshot: &Snapshot) {
+    fn apply_snapshot(&mut self, snapshot: &Snapshot, local: bool) {
         let Some(active) = self
             .active
             .as_mut()
@@ -487,12 +574,33 @@ impl Panel {
         else {
             return;
         };
-        let mut grid = Grid::new(snapshot.size);
-        grid.replay(&snapshot.history);
-        let has_content = grid.has_visible_content();
-        active.grid = Some(grid);
+        self.retries = 0;
+        active.local_sequence = local.then_some(snapshot.sequence);
+        let hidden = self.hidden.take().filter(|hidden| {
+            local && hidden.key == snapshot.key && hidden.status == Status::Running
+        });
+        // A previously ready terminal may have been cleared while detached.
+        // An empty screen in that case is not a shell still starting up.
+        let was_ready = hidden
+            .as_ref()
+            .is_some_and(|previous| !previous.awaiting_output);
+        if let Some(cached) = hidden.filter(|previous| {
+            previous.local_sequence == Some(snapshot.sequence)
+                && previous
+                    .grid
+                    .as_ref()
+                    .is_some_and(|grid| grid.size == snapshot.size)
+        }) {
+            active.grid = cached.grid;
+            active.awaiting_output = cached.awaiting_output;
+        } else {
+            let mut grid = Grid::new(snapshot.size);
+            grid.replay(&snapshot.history);
+            active.awaiting_output =
+                !was_ready && snapshot.status == Status::Running && !grid.has_visible_content();
+            active.grid = Some(grid);
+        }
         active.status = snapshot.status;
-        active.awaiting_output = snapshot.status == Status::Running && !has_content;
         active.label.clone_from(&snapshot.label);
         active.exit_code = snapshot.exit_code;
         active.error.clone_from(&snapshot.error);
@@ -512,6 +620,8 @@ impl Panel {
         else {
             return;
         };
+        let local = active.local_sequence.is_some();
+        active.local_sequence = local.then_some(event.sequence);
         match &event.kind {
             EventKind::Output(text) => {
                 if let Some(grid) = &mut active.grid {
@@ -534,7 +644,7 @@ impl Panel {
                     grid.resize(*size);
                 }
             }
-            EventKind::Restarted(snapshot) => self.apply_snapshot(snapshot),
+            EventKind::Restarted(snapshot) => self.apply_snapshot(snapshot, local),
             EventKind::Cleared => {
                 active.awaiting_output = false;
                 if let Some(grid) = &mut active.grid {
@@ -594,9 +704,12 @@ impl Panel {
         }
         if emptied && was_current_bottom {
             if motion::is_enabled() {
-                self.closing_active = self.active.take();
+                self.hidden = self.active.take();
+                if let Some(hidden) = &mut self.hidden {
+                    hidden.local_sequence = None;
+                }
             } else {
-                self.closing_active = None;
+                self.hidden = None;
             }
             self.bottom_spring
                 .animate_to_with(0.0, SpringParams::SMOOTH.exit());
@@ -613,6 +726,24 @@ impl Panel {
         }
     }
 
+    pub fn quote(&self, view: u64) -> Option<ice::prompt_context::Reference> {
+        if view != self.view {
+            return None;
+        }
+        let active = self.active.as_ref()?;
+        let grid = active.grid.as_ref()?;
+        let (first, last) = grid.selected_rows()?;
+        let name = i18n::current().terminal_tab(self.current_tabs()?.selected);
+        let label = format!("{name} · {}", active.label);
+        Some(ice::prompt_context::Reference::terminal(
+            &active.key.terminal_id,
+            &label,
+            first,
+            last,
+            grid.selection()?,
+        ))
+    }
+
     pub fn view(
         &self,
         appearance: Appearance,
@@ -622,7 +753,7 @@ impl Panel {
     ) -> Element<'_, Message> {
         let locale = i18n::current();
         let pt = locale.panels();
-        let active = self.active.as_ref().or(self.closing_active.as_ref());
+        let active = self.active.as_ref().or(self.hidden.as_ref());
         let (Some(tabs), Some(active)) = (self.current_tabs(), active) else {
             if self.dock().is_none() && self.bottom_spring.is_active() {
                 return container(Space::new()).width(Fill).height(Fill).into();
@@ -632,7 +763,10 @@ impl Panel {
                 .into();
         };
         let closing = tabs.selected().is_some_and(|tab| tab.closing);
-        let running = self.active.is_some() && active.status == Status::Running && !closing;
+        let running = !self.read_only
+            && self.active.is_some()
+            && active.status == Status::Running
+            && !closing;
         let restart = matches!(active.status, Status::Exited | Status::Error) && !closing;
         let on_right = tabs.dock == Some(Dock::Right);
         let tool = |icon, label: &'static str, message| {
@@ -644,23 +778,33 @@ impl Panel {
             };
             tooltip(button, label)
         };
+        let has_selection = self
+            .active
+            .as_ref()
+            .and_then(|active| active.grid.as_ref()?.selected_rows())
+            .is_some();
         let tools = row![
-            tool(lucide::PLUS, pt.terminal_new, Some(Message::Add)),
-            (!on_right || restart).then(|| tool(
+            has_selection.then(|| tool(
+                lucide::QUOTE,
+                i18n::composer().quote,
+                Some(Message::Quote(self.view))
+            )),
+            (!self.read_only).then(|| tool(lucide::PLUS, pt.terminal_new, Some(Message::Add))),
+            (!self.read_only && (!on_right || restart)).then(|| tool(
                 lucide::ROTATE_CW,
                 pt.terminal_restart,
                 restart.then_some(Message::Restart)
             )),
-            tool(
+            (!self.read_only).then(|| tool(
                 lucide::ERASER,
                 pt.terminal_clear,
                 active.grid.is_some().then_some(Message::Clear)
-            ),
-            tool(
+            )),
+            (!self.read_only).then(|| tool(
                 lucide::TRASH_2,
                 pt.terminal_close,
                 (!closing).then_some(Message::Close)
-            ),
+            )),
             tool(
                 if on_right {
                     lucide::CHEVRON_LEFT
@@ -709,7 +853,14 @@ impl Panel {
             let toolbar = container(tools).padding(8).align_right(Fill);
             // Keep long prompts and the cursor readable. The same corner still
             // reveals the controls on hover without taking a row from the PTY.
-            let width = if restart { 144.0 } else { 120.0 };
+            let width = if self.read_only {
+                44.0
+            } else if restart {
+                144.0
+            } else {
+                120.0
+            };
+            let width = if has_selection { width + 26.0 } else { width };
             let height = 44.0;
             let toolbar: Element<'_, Message> = if active
                 .grid
@@ -721,7 +872,17 @@ impl Panel {
             } else {
                 toolbar.into()
             };
-            return column![error, stack![viewport, toolbar]]
+            // Keep the viewport mounted so it can receive focus and report the
+            // settled PTY size while the shell loads its profile.
+            let waiting = match active.status {
+                Status::Starting => active.grid.is_none(),
+                Status::Running => active.awaiting_output,
+                Status::Exited | Status::Error => false,
+            };
+            let starting = (waiting && active.error.is_none() && !closing).then(|| {
+                container(text(pt.terminal_starting).size(12).color(cs.muted)).center(Fill)
+            });
+            return column![error, stack![viewport, starting, toolbar]]
                 .height(Fill)
                 .into();
         }
@@ -792,5 +953,165 @@ impl Tab {
         } else {
             format!("term-{}", self.number)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ice::terminal::Event;
+
+    #[test]
+    fn reopening_local_terminal_reuses_only_an_unchanged_grid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut panel = Panel::default();
+        let no_driver: Option<fn() -> connection::Driver> = None;
+        let appearance = Appearance::Light;
+        let colors = appearance.colors();
+        let _ = panel.sync(Some(("thread", Path::new("."))), no_driver);
+        let (send, mut commands) = mpsc::unbounded_channel();
+        let driver = || (send.clone(), Task::none());
+        let _ = panel.update(Message::OpenRight, Some(driver), appearance, colors);
+        let Command::Attach {
+            target: Some(target),
+            ..
+        } = commands.try_recv()?
+        else {
+            return Err("missing attach".into());
+        };
+        let mut snapshot = Snapshot {
+            key: target.key,
+            cwd: target.cwd,
+            size: panel.size,
+            status: Status::Running,
+            pid: Some(1234),
+            history: "PS > ".into(),
+            sequence: 1,
+            exit_code: None,
+            label: "pwsh".into(),
+            updated_at: String::new(),
+            error: None,
+        };
+        let attach = |panel: &mut Panel, snapshot: &Snapshot| {
+            let message = connection::Message::Attached {
+                view: panel.view,
+                snapshot: std::sync::Arc::new(snapshot.clone()),
+            };
+            let _ = panel.update(
+                Message::Connection(message),
+                Some(driver),
+                appearance,
+                colors,
+            );
+            panel
+                .active
+                .as_ref()
+                .and_then(|active| active.grid.as_ref())
+                .map(|grid| grid.generation)
+        };
+        let original = attach(&mut panel, &snapshot).ok_or("missing grid")?;
+        assert_eq!(panel.selected_status(), "pwsh");
+        snapshot.sequence += 1;
+        snapshot.history.push_str("ok");
+        let output = Event {
+            key: snapshot.key.clone(),
+            sequence: snapshot.sequence,
+            kind: EventKind::Output("ok".into()),
+        };
+        panel.apply_event(&output, appearance, colors);
+        let mut reopen =
+            |panel: &mut Panel, snapshot: &Snapshot| -> Result<_, Box<dyn std::error::Error>> {
+                let _ = panel.update(Message::Hide, Some(driver), appearance, colors);
+                assert!(matches!(
+                    commands.try_recv()?,
+                    Command::Attach { target: None, .. }
+                ));
+                assert!(panel.active.is_none());
+                let _ = panel.update(Message::OpenRight, Some(driver), appearance, colors);
+                assert!(matches!(
+                    commands.try_recv()?,
+                    Command::Attach {
+                        target: Some(_),
+                        restart: false,
+                        ..
+                    }
+                ));
+                attach(panel, snapshot).ok_or_else(|| "missing grid".into())
+            };
+        assert_eq!(reopen(&mut panel, &snapshot)?, original);
+        snapshot.sequence += 1;
+        snapshot.history.push_str("\r\nbackground output");
+        let updated = reopen(&mut panel, &snapshot)?;
+        assert_ne!(updated, original);
+        snapshot.sequence += 1;
+        snapshot.history.clear();
+        let cleared = reopen(&mut panel, &snapshot)?;
+        assert_ne!(cleared, updated);
+        assert_eq!(panel.selected_status(), "pwsh");
+        snapshot.size.cols += 1;
+        assert_ne!(reopen(&mut panel, &snapshot)?, cleared);
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_ignores_previous_views_and_read_only_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut panel = Panel::default();
+        let target = Some(("same-id", Path::new("/home/test")));
+        let appearance = Appearance::Light;
+        let colors = appearance.colors();
+        let no_driver: Option<fn() -> connection::Driver> = None;
+        let _ = panel.sync(target, no_driver);
+        let (send, mut queue) = mpsc::unbounded_channel();
+        let _ = panel.update(
+            Message::OpenRight,
+            Some(|| (send, Task::none())),
+            appearance,
+            colors,
+        );
+        let Command::Attach {
+            view,
+            target: Some(first),
+            resume: false,
+            ..
+        } = queue.try_recv()?
+        else {
+            return Err("missing attach".into());
+        };
+        panel.disconnect();
+        panel.set_read_only(true);
+        let (send, mut queue) = mpsc::unbounded_channel();
+        let _ = panel.sync(target, Some(|| (send, Task::none())));
+        let Command::Attach {
+            view: next,
+            resume: true,
+            ..
+        } = queue.try_recv()?
+        else {
+            return Err("missing resume".into());
+        };
+        assert_ne!(view, next);
+        let late = connection::Message::Event {
+            view,
+            event: std::sync::Arc::new(Event {
+                key: first.key,
+                sequence: 11,
+                kind: EventKind::Closed,
+            }),
+        };
+        for message in [
+            Message::Connection(late),
+            Message::Reconnect(view),
+            Message::Clear,
+            Message::Close,
+            Message::Restart,
+            Message::Add,
+        ] {
+            let _ = panel.update(message, no_driver, appearance, colors);
+        }
+        assert_eq!(panel.right_tabs().map(|(tabs, _)| tabs.len()), Some(1));
+        assert_eq!(panel.view, next);
+        assert!(queue.is_empty());
+        Ok(())
     }
 }

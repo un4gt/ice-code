@@ -239,13 +239,19 @@ impl Cards<'_> {
         let show_time = preferences.show_timestamps && !message.time.is_empty();
         let time = show_time.then(|| time_label(message.time, preferences.time_format, cs));
         let content: Element<'a, Message> = if !message.text.is_empty() {
-            HoverReveal::new(card, copy(message.text, tt.copy_message))
-                .pinned(time)
-                .width(Length::Shrink)
-                .align(Horizontal::Right)
-                .spacing(size * 0.5)
-                .footer_spacing(4.0)
-                .into()
+            HoverReveal::new(
+                card,
+                copy(
+                    &ice::prompt_context::readable(message.text),
+                    tt.copy_message,
+                ),
+            )
+            .pinned(time)
+            .width(Length::Shrink)
+            .align(Horizontal::Right)
+            .spacing(size * 0.5)
+            .footer_spacing(4.0)
+            .into()
         } else {
             if let Some(time) = time {
                 card = card.push(time);

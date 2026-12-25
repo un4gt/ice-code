@@ -1,4 +1,5 @@
-//! Attach the terminal UI command channel to the live local session.
+//! Route each panel to its own environment, including managed WSL sessions.
+mod remote;
 use ice::terminal::{Event, EventKind, Key};
 use ice_code_server::local::{Session, TerminalAttachment};
 use ice_desktop_terminal::connection::{Command, Driver, Message};
@@ -8,8 +9,15 @@ use tokio::sync::mpsc;
 
 use crate::app::backend;
 
-pub(super) fn connector(session: Option<&Session>) -> Option<impl FnOnce() -> Driver + '_> {
-    session.map(|session| move || start(session.clone()))
+pub(super) fn connector(state: &backend::Backend) -> Option<Box<dyn FnOnce() -> Driver + '_>> {
+    if let Some(remote) = &state.remote {
+        if remote.allows("terminal:operate") || remote.allows("terminal:read") {
+            return Some(Box::new(move || remote::start(remote.clone())));
+        }
+        return None;
+    }
+    let session = state.session.as_ref()?;
+    Some(Box::new(move || start(session.clone())))
 }
 
 fn start(session: Session) -> Driver {
@@ -71,6 +79,7 @@ impl Connection {
                 target,
                 size,
                 restart,
+                ..
             } => {
                 self.attachment = None;
                 self.view = view;
@@ -81,8 +90,14 @@ impl Connection {
                 })
                 .await
                 {
-                    Ok(attachment) => {
-                        let snapshot = Arc::new(attachment.snapshot.clone());
+                    Ok(mut attachment) => {
+                        // The event stream only needs the key after attaching.
+                        // Move the scrollback to the UI instead of copying it.
+                        let history = std::mem::take(&mut attachment.snapshot.history);
+                        let snapshot = Arc::new(ice::terminal::Snapshot {
+                            history,
+                            ..attachment.snapshot.clone()
+                        });
                         self.attachment = Some(attachment);
                         Some(Message::Attached { view, snapshot })
                     }

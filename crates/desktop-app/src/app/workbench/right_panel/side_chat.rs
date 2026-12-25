@@ -306,6 +306,33 @@ impl Panel {
     ) -> Action {
         match message {
             Message::Transcript(id, msg) => match msg {
+                transcript::Message::Quote(quote) => {
+                    let (Some(pane), Some(env)) = (self.panes.get_mut(&id), backend.environment())
+                    else {
+                        return Action::None;
+                    };
+                    let mut quote = std::sync::Arc::unwrap_or_clone(quote);
+                    quote.environment = env.id.to_string();
+                    Action::Task(
+                        pane.composer
+                            .add_reference(ice::prompt_context::Reference::Reply(quote))
+                            .map(move |msg| Message::Composer(id.clone(), msg)),
+                    )
+                }
+                transcript::Message::OpenLink(ref link)
+                    if let Some(quote) = ice::prompt_context::Citation::parse(link)
+                        && quote.thread == id
+                        && backend
+                            .environment()
+                            .is_some_and(|env| env.id.to_string() == quote.environment) =>
+                {
+                    self.update(
+                        Message::Transcript(id, transcript::Message::JumpQuote(quote.into())),
+                        project_id,
+                        backend,
+                        settings,
+                    )
+                }
                 transcript::Message::Inspect(selection) => Action::Preview(Some(id), selection),
                 transcript::Message::OpenLink(_)
                 | transcript::Message::OpenThread(_)
@@ -336,6 +363,12 @@ impl Panel {
                     )
                 }
             },
+            Message::Composer(id, composer::Message::OpenCitation(link)) => self.update(
+                Message::Transcript(id, transcript::Message::OpenLink(link)),
+                project_id,
+                backend,
+                settings,
+            ),
             Message::Composer(id, msg) => {
                 let pane = self
                     .panes

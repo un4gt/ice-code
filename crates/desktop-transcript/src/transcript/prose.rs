@@ -408,6 +408,50 @@ impl<'a> Viewer<'a> {
             .into()
     }
 
+    fn reference_card(
+        &self,
+        reference: ice::prompt_context::Reference,
+        uri: &str,
+        size: f32,
+    ) -> Element<'a, Message> {
+        let cs = self.colors;
+        let reply = matches!(reference, ice::prompt_context::Reference::Reply(_));
+        let title = if reply {
+            i18n::composer().quote
+        } else {
+            reference.label()
+        };
+        let mut content = column![
+            row![
+                lucide::QUOTE.sized(size * 0.82).color(cs.accent),
+                text(title.to_owned())
+                    .font(font::semibold())
+                    .size(size * 0.9)
+                    .color(cs.accent)
+            ]
+            .spacing(5)
+            .align_y(Center),
+            text(ice_desktop_client::short(reference.excerpt(), 240))
+                .font(self.chat_font)
+                .size(size * 0.92)
+                .color(cs.muted),
+        ]
+        .spacing(4);
+        if let Some(comment) = reference.comment().filter(|text| !text.is_empty()) {
+            content = content.push(text(comment.to_owned()).font(self.chat_font).size(size));
+        }
+        let card = style::surface(content, cs.accent.scale_alpha(0.06), 8.0).padding([6, 9]);
+        if reply {
+            Pressable::new(card)
+                .focusable(true)
+                .padding(0)
+                .on_press(Message::OpenLink(uri.to_owned()))
+                .into()
+        } else {
+            card.into()
+        }
+    }
+
     fn skill_chip(&self, skill: &'a Skill, size: f32) -> Element<'a, Message> {
         let label = format_skill_display_name(skill);
         let description = skill
@@ -710,6 +754,18 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         let mut chips = Vec::new();
         let mut has_non_thread_text = false;
         for span in spans.iter() {
+            if let Some(prompt) = &self.prompt
+                && let Some(uri) = span.link.as_deref()
+                && let Some(reference) = ice::prompt_context::Reference::parse(uri)
+            {
+                if thread_uris.insert(uri) {
+                    prompt.threads.borrow_mut().push((
+                        uri.to_owned(),
+                        self.reference_card(reference, uri, settings.text_size.0),
+                    ));
+                }
+                continue;
+            }
             if let Some(uri) = span.link.as_deref()
                 && let Some((env_id, thread_id)) = ice::environment::parse_thread_reference(uri)
             {

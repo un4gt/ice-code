@@ -61,14 +61,13 @@ impl Workbench {
             Control::new(Role::MultilineTextInput, pt.accessible_message)
                 .value(self.composer.text()),
         );
-        for (id, label, action) in [
-            ("composer-send", pt.accessible_send, composer::Message::Send),
-            ("composer-stop", pt.accessible_stop, composer::Message::Stop),
-        ] {
-            let mut control = Control::new(Role::Button, label);
-            control.click = Some(Message::Composer(action));
-            add(id.into(), control);
-        }
+        add(
+            "composer-send".into(),
+            Control::button(
+                pt.accessible_send,
+                Message::Composer(composer::Message::Send),
+            ),
+        );
         let mut model = Control::new(Role::Button, pt.accessible_choose_model);
         model.click = self
             .composer
@@ -101,6 +100,15 @@ impl Workbench {
             .and_then(|id| backend.workspace.threads.get(id))
         {
             use super::transcript::navigation::{message_id, transcript_id};
+            if let Some(run) = thread.runs.last().filter(|run| run.status.is_active()) {
+                add(
+                    "composer-stop".into(),
+                    Control::button(
+                        pt.accessible_stop,
+                        Message::Composer(composer::Message::Stop(run.id)),
+                    ),
+                );
+            }
             add(
                 transcript_id(&thread.id),
                 Control::new(Role::Document, pt.accessible_conversation),

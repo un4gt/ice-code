@@ -6,6 +6,7 @@ use std::{
 use ice::client::ChatService;
 use ice::client::{MAX_ATTACHMENTS, MessageTarget, OutgoingMessage};
 use ice::orchestration::{ModelSelection, Run, Thread, Workspace, compact_command, timestamp};
+use ice::prompt_context::{self, Reference};
 use ice::provider::DispatchMode;
 use ice::provider::ProviderCatalogs;
 use iced::{
@@ -27,8 +28,10 @@ mod model_picker;
 mod preedit;
 pub mod primary_action;
 mod prompt;
+mod queue;
 
 mod skill_text;
+mod stash;
 mod suggestions;
 pub use model_picker::Defaults;
 
@@ -43,6 +46,13 @@ pub struct Target {
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    Stash,
+    ToggleStash,
+    RestoreStash(Uuid),
+    DeleteStash(Uuid),
+    Comment(usize, String),
+    OpenCitation(String),
+    RemoveReference(usize),
     Edit(text_editor::Action),
     Undo,
     Redo,
@@ -80,12 +90,22 @@ pub enum Message {
     PreviewImage(usize),
     Send,
     SendAlternate,
+    EditQueued(Uuid),
+    SaveQueued(Uuid),
+    CancelQueueEdit(Uuid),
+    RemoveQueued(Uuid),
+    RemoveRetained(Uuid),
+    QueueUpdated {
+        target: Target,
+        queued: Uuid,
+        result: Result<(), String>,
+    },
     SendQueued {
         queued: Uuid,
         target: Option<Uuid>,
     },
     QueuedSent(Result<(), String>),
-    Stop,
+    Stop(Uuid),
     Sent {
         target: Target,
         prompt: String,
@@ -177,6 +197,7 @@ pub use ice_desktop_platform::DraftFile;
 
 #[derive(Default)]
 struct Draft {
+    references: Vec<Reference>,
     fresh_context: bool,
     command_notice: Option<String>,
     id: Option<String>,
@@ -184,6 +205,8 @@ struct Draft {
     skill_request: Option<Uuid>,
     files: Vec<DraftFile>,
     choosing: bool,
+    queue_edit: Option<queue::Edit>,
+    queue_request: Option<Uuid>,
     selection: model_picker::Selection,
     sending: bool,
     pending: Option<PendingSubmission>,
@@ -194,6 +217,7 @@ struct Draft {
 use ice_desktop_client::PendingMessage;
 
 struct PendingSubmission {
+    references: Vec<Reference>,
     preview: PendingMessage,
     original: skill_text::DraftText,
     confirmed: bool,
@@ -230,13 +254,21 @@ impl Draft {
         if let Some(line) = self.text.lines().find(|line| !line.text.trim().is_empty()) {
             return Some(line.text.trim().to_owned());
         }
-        (!self.files.is_empty()).then(|| i18n::current().draft_attachments(self.files.len()))
+        self.references
+            .first()
+            .map(|reference| reference.label().to_owned())
+            .or_else(|| {
+                (!self.files.is_empty())
+                    .then(|| i18n::current().draft_attachments(self.files.len()))
+            })
     }
 }
 
 pub use ice_desktop_client::DraftRow;
 
 pub struct Composer {
+    stash: Vec<stash::Entry>,
+    stash_open: bool,
     pub command_modifier: bool,
     id_prefix: Option<String>,
     active: Option<Target>,
@@ -259,6 +291,8 @@ pub struct Composer {
 impl Default for Composer {
     fn default() -> Self {
         Self {
+            stash: Vec::new(),
+            stash_open: false,
             command_modifier: false,
             id_prefix: None,
             active: None,
@@ -372,6 +406,17 @@ impl Composer {
         self.focus()
     }
 
+    pub fn add_reference(&mut self, reference: Reference) -> Task<Message> {
+        let Some(draft) = self.edit() else {
+            return Task::none();
+        };
+        draft.references.push(reference);
+        self.stash_open = false;
+        let previous = self.suggestions.take();
+        self.sync_suggestions_motion(previous);
+        self.focus()
+    }
+
     pub fn seed_and_send(
         &mut self,
         prompt: String,
@@ -381,12 +426,16 @@ impl Composer {
         let Some(draft) = self.edit() else {
             return Action::None;
         };
+        let (prompt, references) = prompt_context::extract(&prompt);
+        draft.references = references;
         draft.text = Default::default();
         if !prompt.is_empty() {
             draft.text.append_text(prompt);
         }
         draft.files = files;
-        let is_empty = draft.text.text().trim().is_empty() && draft.files.is_empty();
+        let is_empty = draft.text.text().trim().is_empty()
+            && draft.files.is_empty()
+            && draft.references.is_empty();
         self.suggestions = None;
         if is_empty {
             return Action::Task(self.focus());
@@ -425,6 +474,7 @@ impl Composer {
                 thread: thread.map(str::to_owned),
             });
             self.active_draft_preview = None;
+            self.stash_open = false;
             if let Some(target) = &self.active
                 && target.thread.is_none()
             {
@@ -576,7 +626,8 @@ impl Composer {
     }
 
     fn edit(&mut self) -> Option<&mut Draft> {
-        Some(self.drafts.entry(self.active.clone()?).or_default())
+        let draft = self.drafts.entry(self.active.clone()?).or_default();
+        (!draft.saving_queue_edit()).then_some(draft)
     }
 
     pub fn update(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
@@ -588,6 +639,26 @@ impl Composer {
 
     fn update_message(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
         match message {
+            Message::Stash
+            | Message::RestoreStash(_)
+            | Message::DeleteStash(_)
+            | Message::ToggleStash => return self.update_stash(message),
+            Message::Comment(index, value) => {
+                if let Some(reference) = self
+                    .edit()
+                    .and_then(|draft| draft.references.get_mut(index))
+                {
+                    reference.set_comment(value);
+                }
+            }
+            Message::OpenCitation(_) => {}
+            Message::RemoveReference(index) => {
+                if let Some(draft) = self.edit()
+                    && index < draft.references.len()
+                {
+                    draft.references.remove(index);
+                }
+            }
             #[cfg(windows)]
             Message::SetText(value) => {
                 let resolve = value.contains('$');
@@ -629,10 +700,13 @@ impl Composer {
                 let thread = context.as_ref().and_then(|ctx| ctx.thread);
                 if let Some(draft) = self.edit()
                     && draft.files.is_empty()
-                    && let Some(text) = draft.text.recall(thread, newer)
+                    && (draft.references.is_empty() || draft.text.is_recalled())
+                    && draft.queue_edit.is_none()
+                    && let Some((resolve, references)) = draft.text.recall(thread, newer)
                 {
+                    draft.references = references;
                     draft.skill_request = None;
-                    if text.contains('$') {
+                    if resolve {
                         return self.after_text_edit(context.as_ref(), true);
                     }
                 }
@@ -727,7 +801,7 @@ impl Composer {
                 let draft = self.drafts.entry(target.clone()).or_default();
                 if context.is_none() {
                     return Action::warning(i18n::composer().connect_env_to_paste);
-                } else if draft.files.len() >= MAX_ATTACHMENTS {
+                } else if draft.attachment_count() >= MAX_ATTACHMENTS {
                     return Action::warning(i18n::current().max_attachments_error(MAX_ATTACHMENTS));
                 } else if !draft.sending && !draft.choosing {
                     draft.choosing = true;
@@ -751,7 +825,7 @@ impl Composer {
                                 {
                                     continue;
                                 }
-                                if draft.files.len() == MAX_ATTACHMENTS {
+                                if draft.attachment_count() >= MAX_ATTACHMENTS {
                                     let warning =
                                         i18n::current().max_attachments_error(MAX_ATTACHMENTS);
                                     return Action::Notify(
@@ -840,6 +914,22 @@ impl Composer {
                     self.prune_thumbnails();
                 }
             }
+            Message::EditQueued(id) => return self.edit_queued(context.as_ref(), id),
+            Message::SaveQueued(id) => return self.update_queued(context.as_ref(), id, false),
+            Message::CancelQueueEdit(id) => return self.cancel_queue_edit(id),
+            Message::RemoveRetained(id) => {
+                if let Some(edit) = self.edit().and_then(|draft| draft.queue_edit.as_mut()) {
+                    edit.retained.retain(|file| file.id != id);
+                }
+            }
+            Message::RemoveQueued(id) => return self.update_queued(context.as_ref(), id, true),
+            Message::QueueUpdated {
+                target,
+                queued,
+                result,
+            } => {
+                return self.queue_updated(target, queued, result);
+            }
             Message::Send | Message::SendAlternate => {
                 return context.map_or_else(
                     || Action::warning(i18n::composer().workspace_unavailable),
@@ -853,7 +943,18 @@ impl Composer {
                 let Some(thread) = context.thread else {
                     return Action::None;
                 };
-                if self.sending_queued || !thread.queued.iter().any(|q| q.run.id == queued) {
+                if self.sending_queued
+                    || self.current().queue_request.is_some()
+                    || self
+                        .current()
+                        .queue_edit
+                        .as_ref()
+                        .is_some_and(|edit| edit.id == queued)
+                    || !thread
+                        .queued
+                        .iter()
+                        .any(|q| q.run.id == queued && !q.run.is_system_delivery())
+                {
                     return Action::None;
                 }
                 self.sending_queued = true;
@@ -882,7 +983,9 @@ impl Composer {
                     return Action::error(i18n::composer().send_failed, error);
                 }
             }
-            Message::Stop => return context.map_or(Action::None, |context| self.stop(context)),
+            Message::Stop(run) => {
+                return context.map_or(Action::None, |context| self.stop(context, run));
+            }
             Message::Sent {
                 target,
                 prompt,
@@ -910,7 +1013,7 @@ impl Composer {
             return Action::None;
         };
         let draft = self.drafts.entry(target.clone()).or_default();
-        if draft.sending || draft.choosing || draft.files.len() >= MAX_ATTACHMENTS {
+        if draft.sending || draft.choosing || draft.attachment_count() >= MAX_ATTACHMENTS {
             return Action::None;
         }
         draft.choosing = true;
@@ -944,6 +1047,8 @@ impl Composer {
             Err(_) if let Some(pending) = confirmed => pending.preview.thread.clone(),
             Err(error) => {
                 if let Some(mut pending) = draft.pending.take() {
+                    pending.references.append(&mut draft.references);
+                    draft.references = pending.references;
                     draft.text.restore(pending.original);
                     pending.preview.files.append(&mut draft.files);
                     draft.files = pending.preview.files;
@@ -958,8 +1063,9 @@ impl Composer {
             }
         } else {
             draft.files.clear();
-            if draft.text.prompt().trim() == prompt {
+            if prompt_context::compose(draft.text.prompt().trim(), &draft.references) == prompt {
                 draft.text = Default::default();
+                draft.references.clear();
             }
         }
         draft.fresh_context = false;
@@ -993,8 +1099,14 @@ impl Composer {
         let Some(draft) = self.drafts.get_mut(&target) else {
             return Action::None;
         };
-        let prompt = draft.text.prompt().trim().to_owned();
+        if !draft.references.iter().all(Reference::fits_wire) {
+            return Action::warning(i18n::composer().reference_long);
+        }
+        let raw = draft.text.prompt();
+        let raw = raw.trim();
+        let prompt = prompt_context::compose(raw, &draft.references);
         if draft.sending
+            || draft.queue_edit.is_some()
             || draft.pending.is_some()
             || draft.compact_request.is_some()
             || draft.choosing
@@ -1002,19 +1114,16 @@ impl Composer {
         {
             return Action::None;
         }
-        let (command, argument) = prompt
-            .split_once(char::is_whitespace)
-            .unwrap_or((&prompt, ""));
+        let (command, argument) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
         if context.side_chat && matches!(command.to_ascii_lowercase().as_str(), "/side" | "/btw") {
+            let prompt = prompt_context::compose(argument.trim(), &draft.references);
             draft.text = Default::default();
+            draft.references.clear();
             let files = std::mem::take(&mut draft.files);
             self.suggestions = None;
-            return Action::SideChat {
-                prompt: argument.trim().to_owned(),
-                files,
-            };
+            return Action::SideChat { prompt, files };
         }
-        if draft.files.is_empty() {
+        if draft.files.is_empty() && draft.references.is_empty() {
             match command.to_ascii_lowercase().as_str() {
                 "/usage-limits"
                     if argument.is_empty()
@@ -1152,6 +1261,7 @@ impl Composer {
         };
         if let Some(thread) = &pending_thread {
             draft.pending = Some(PendingSubmission {
+                references: std::mem::take(&mut draft.references),
                 preview: PendingMessage {
                     thread: thread.clone(),
                     id: message.id.to_string(),
@@ -1221,14 +1331,18 @@ impl Composer {
         }
     }
 
-    fn stop(&mut self, context: Context<'_>) -> Action {
+    fn stop(&mut self, context: Context<'_>, expected_run: Uuid) -> Action {
         let Some(target) = self.active.clone() else {
             return Action::None;
         };
         let Some((thread, run)) = context
             .thread
             .and_then(|thread| Some((thread, thread.runs.last()?)))
-            .filter(|(_, run)| run.status.is_active())
+            .filter(|(thread, run)| {
+                target.thread.as_deref() == Some(thread.id.as_str())
+                    && run.id == expected_run
+                    && run.status.is_active()
+            })
         else {
             return Action::None;
         };
@@ -1326,26 +1440,19 @@ impl Composer {
     }
 
     fn references_path(&self, path: &Path) -> bool {
-        self.drafts.values().any(|draft| {
-            draft.files.iter().any(|file| file.path() == path)
-                || draft.pending.as_ref().is_some_and(|pending| {
-                    pending.preview.files.iter().any(|file| file.path() == path)
-                })
-        })
+        self.drafts
+            .values()
+            .flat_map(Draft::all_files)
+            .chain(self.stash.iter().flat_map(|entry| &entry.files))
+            .any(|file| file.path() == path)
     }
 
     fn prune_thumbnails(&mut self) {
         let live: HashSet<PathBuf> = self
             .drafts
             .values()
-            .flat_map(|draft| {
-                draft.files.iter().chain(
-                    draft
-                        .pending
-                        .iter()
-                        .flat_map(|pending| pending.preview.files.iter()),
-                )
-            })
+            .flat_map(Draft::all_files)
+            .chain(self.stash.iter().flat_map(|entry| &entry.files))
             .filter(|file| file.is_image())
             .map(|file| file.path().to_path_buf())
             .collect();

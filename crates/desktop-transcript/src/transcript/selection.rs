@@ -37,9 +37,17 @@ pub(super) fn body_text<'a>(
 pub(super) struct PromptClip;
 
 #[derive(Clone, Default)]
-pub(super) struct Document(Rc<RefCell<HashMap<Id, Source>>>);
+pub(super) struct Document(
+    Rc<RefCell<HashMap<Id, Source>>>,
+    Rc<RefCell<HashMap<Id, uuid::Uuid>>>,
+);
 
 impl Document {
+    pub(super) fn reply_id(&self, thread: &str, id: uuid::Uuid) -> Id {
+        let widget = super::navigation::message_id(thread, &id.to_string());
+        self.1.borrow_mut().insert(widget.clone(), id);
+        widget
+    }
     fn mark<'a>(&self, source: Source, body: Element<'a, Message>) -> Element<'a, Message> {
         let id = Id::unique();
         self.0.borrow_mut().insert(id.clone(), source);
@@ -140,9 +148,20 @@ impl Document {
         thread: &'a str,
         body: Element<'a, Message>,
     ) -> Element<'a, Message> {
+        self.with_highlight(thread, body, None)
+    }
+
+    pub(super) fn with_highlight<'a>(
+        self,
+        thread: &'a str,
+        body: Element<'a, Message>,
+        highlight: Option<&'a ice::prompt_context::Citation>,
+    ) -> Element<'a, Message> {
         Element::new(Area {
             thread,
             body,
+            replies: self.1.take(),
+            highlight,
             sources: self.0.take(),
             geometry: None,
         })
@@ -150,6 +169,8 @@ impl Document {
 }
 
 struct Area<'a> {
+    replies: HashMap<Id, uuid::Uuid>,
+    highlight: Option<&'a ice::prompt_context::Citation>,
     thread: &'a str,
     body: Element<'a, Message>,
     sources: HashMap<Id, Source>,
@@ -158,6 +179,7 @@ struct Area<'a> {
 
 #[derive(Default)]
 struct State {
+    quoted: bool,
     thread: String,
     anchor: usize,
     end: usize,
@@ -182,6 +204,7 @@ impl State {
 impl Area<'_> {
     fn measure(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
         let mut collect = Collect::new(&self.sources, layout.bounds());
+        collect.replies = Some(&self.replies);
         self.body
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut collect);
@@ -223,9 +246,18 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
             .layout(&mut tree.children[0], renderer, limits);
         self.geometry = None;
         let state = tree.state.downcast_ref::<State>();
-        if state.dragging || !state.selected.is_empty() {
+        if state.dragging || !state.selected.is_empty() || self.highlight.is_some() {
             self.measure(tree, Layout::new(&node), renderer);
             let state = tree.state.downcast_mut::<State>();
+            if !state.dragging
+                && let Some(citation) = self.highlight
+                && let Some(range) = self.geometry.as_ref().and_then(|g| g.locate(citation))
+            {
+                state.anchor = range.start;
+                state.end = range.end;
+                state.selected.clone_from(&citation.text);
+                state.quoted = true;
+            }
             if self
                 .geometry
                 .as_ref()
@@ -247,6 +279,23 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
         self.body
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
+        if let (Some(citation), Some(geometry)) = (self.highlight, &self.geometry)
+            && let Some(range) = geometry.locate(citation)
+        {
+            let mut first = None;
+            geometry.highlights(
+                range,
+                Rectangle::with_size(layout.bounds().size()),
+                renderer.default_font(),
+                |bounds| {
+                    first.get_or_insert(bounds);
+                },
+            );
+            if let Some(bounds) = first {
+                let id = super::navigation::message_id(self.thread, &citation.message);
+                operation.container(Some(&id), bounds + (layout.position() - Point::ORIGIN));
+            }
+        }
     }
     fn update(
         &mut self,
@@ -281,6 +330,10 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
         };
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if state.quoted {
+                    shell.publish(Message::Selection(None));
+                    state.quoted = false;
+                }
                 state.clear();
                 if cursor.is_over(*viewport)
                     && let Some(byte) = hit(false)
@@ -329,6 +382,14 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
                 state.dragging = false;
                 if !state.selected.is_empty() {
+                    if let Some(citation) = self
+                        .geometry
+                        .as_ref()
+                        .and_then(|g| g.citation(self.thread, state.range()))
+                    {
+                        shell.publish(Message::Selection(Some(Arc::new(citation))));
+                        state.quoted = true;
+                    }
                     // Release the child's pressed span without activating the link under the drag.
                     self.body.as_widget_mut().update(
                         &mut tree.children[0],
@@ -357,6 +418,10 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape | keyboard::key::Named::Tab),
                 ..
             }) => {
+                if state.quoted {
+                    shell.publish(Message::Selection(None));
+                    state.quoted = false;
+                }
                 state.clear();
                 state.click = None;
                 shell.request_redraw();

@@ -129,7 +129,8 @@ impl Composer {
         let ct = locale.composer();
         let draft = self.current();
         let prompt = draft.text.text();
-        let has_content = !draft.files.is_empty() || !prompt.trim().is_empty();
+        let has_content =
+            !draft.files.is_empty() || !prompt.trim().is_empty() || !draft.references.is_empty();
         let stopping =
             active.is_some_and(|run| draft.stopping == Some(run.id) || run.stop_requested);
         let stop_button = || {
@@ -138,11 +139,15 @@ impl Composer {
             } else {
                 ct.stop_generation
             };
-            container(PrimaryAction::Stop.button_with_colors(
-                label.into(),
-                (!stopping).then_some(Message::Stop),
-                cs,
-            ))
+            container(
+                PrimaryAction::Stop.button_with_colors(
+                    label.into(),
+                    active
+                        .filter(|_| !stopping)
+                        .map(|run| Message::Stop(run.id)),
+                    cs,
+                ),
+            )
             .id(self.widget_id("composer-stop"))
         };
         if active.is_some() && !has_content {

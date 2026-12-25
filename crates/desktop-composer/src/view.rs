@@ -1,5 +1,5 @@
 use ice::client::MAX_ATTACHMENTS;
-use ice::orchestration::{ModelSelection, Thread};
+use ice::orchestration::{AttachmentKind, ModelSelection, Thread};
 use ice::provider::ProviderCatalogs;
 use ice_ui::Element;
 use iced::{
@@ -78,43 +78,91 @@ impl Composer {
                 (self.active.is_some()
                     && !draft.sending
                     && !draft.choosing
-                    && draft.files.len() < MAX_ATTACHMENTS)
+                    && draft.attachment_count() < MAX_ATTACHMENTS)
                     .then_some(Message::Attach),
             ))
             .id(self.widget_id("composer-attach")),
+            self.stash_button(),
             Space::new().width(Fill),
-        ]
-        .push(self.model_picker.context_meter(draft, picker_context, cs))
-        .push(
-            self.model_picker
-                .view(
-                    &draft.selection,
-                    picker_context,
-                    viewport,
-                    input_size,
-                    self.widget_id("composer-model"),
-                    cs,
+        ];
+        let controls = if let Some(edit) = &draft.queue_edit {
+            let common = i18n::common();
+            let ready = !draft.choosing && !draft.sending;
+            let save = ready
+                && draft.queue_request.is_none()
+                && thread.is_some_and(|thread| edit.current(thread))
+                && (draft.attachment_count() > 0
+                    || !draft.text.text().trim().is_empty()
+                    || !draft.references.is_empty());
+            controls
+                .push(
+                    style::control(common.cancel, ButtonStyle::Quiet)
+                        .size(shadcn_iced::button::Size::Sm)
+                        .disabled(!ready)
+                        .on_press_maybe(ready.then_some(Message::CancelQueueEdit(edit.id))),
                 )
-                .map(Message::ModelPicker),
-        )
-        .push(self.primary_button(active, picker_context, settings.preferences, cs))
-        .align_y(Center)
-        .spacing((input_size * 0.35).clamp(3.0, 7.0));
+                .push(
+                    style::control(
+                        if draft.sending {
+                            common.saving
+                        } else {
+                            common.save
+                        },
+                        ButtonStyle::Primary,
+                    )
+                    .size(shadcn_iced::button::Size::Sm)
+                    .disabled(!save)
+                    .on_press_maybe(save.then_some(Message::SaveQueued(edit.id))),
+                )
+        } else {
+            controls
+                .push(self.model_picker.context_meter(draft, picker_context, cs))
+                .push(
+                    self.model_picker
+                        .view(
+                            &draft.selection,
+                            picker_context,
+                            viewport,
+                            input_size,
+                            self.widget_id("composer-model"),
+                            cs,
+                        )
+                        .map(Message::ModelPicker),
+                )
+                .push(self.primary_button(active, picker_context, settings.preferences, cs))
+        };
+        let controls = controls
+            .align_y(Center)
+            .spacing((input_size * 0.35).clamp(3.0, 7.0));
 
         let mut header = Vec::new();
+        let last = thread
+            .filter(|thread| thread.metadata.archived_at.is_none())
+            .and_then(|thread| {
+                thread
+                    .queued
+                    .iter()
+                    .rfind(|item| !item.run.is_system_delivery())
+                    .map(|item| item.run.id)
+            });
         if let Some(thread) = thread {
+            let busy = self.sending_queued || draft.queue_request.is_some();
             for (index, queued) in thread
                 .queued
                 .iter()
                 .filter(|queued| !queued.run.is_system_delivery())
                 .enumerate()
             {
+                let id = queued.run.id;
+                if draft.queue_edit.as_ref().is_some_and(|edit| edit.id == id) {
+                    continue;
+                }
                 let prompt = if queued.run.prompt.is_empty() {
                     ct.attachment
                 } else {
                     &queued.run.prompt
                 };
-                let preview = ice_desktop_client::short(prompt, 72);
+                let preview = ice_desktop_client::short(&ice::prompt_context::readable(prompt), 72);
                 let label = if !thread.metadata.queue_held
                     && active.is_some_and(|run| {
                         queued.run.steer_when_ready_run_id == Some(run.id) && run.is_compacting()
@@ -137,20 +185,85 @@ impl Composer {
                         style::control(locale.send_now(), ButtonStyle::Quiet)
                             .size(shadcn_iced::button::Size::Sm)
                             .text_size(input_size)
-                            .disabled(self.sending_queued)
-                            .on_press_maybe((!self.sending_queued).then_some(
-                                Message::SendQueued {
-                                    queued: queued.run.id,
-                                    target: active.map(|run| run.id),
-                                },
-                            )),
+                            .disabled(busy)
+                            .on_press_maybe((!busy).then_some(Message::SendQueued {
+                                queued: queued.run.id,
+                                target: active.map(|run| run.id),
+                            })),
                     );
+                }
+                if thread.metadata.archived_at.is_none() {
+                    if draft.queue_edit.is_none() {
+                        entry = entry.push(style::icon_button(
+                            lucide::PENCIL,
+                            if last == Some(id) {
+                                ct.edit_last_queued
+                            } else {
+                                ct.edit_queued
+                            },
+                            ButtonStyle::Quiet,
+                            (!busy && draft.can_edit_queue()).then_some(Message::EditQueued(id)),
+                        ));
+                    }
+                    entry = entry.push(style::icon_button(
+                        lucide::X,
+                        ct.remove_queued,
+                        ButtonStyle::Quiet,
+                        (!busy).then_some(Message::RemoveQueued(id)),
+                    ));
                 }
                 header.push(entry.into());
             }
         }
-        if !draft.files.is_empty() {
+        if let Some(edit) = &draft.queue_edit {
+            let label = if draft.sending || thread.is_some_and(|thread| edit.current(thread)) {
+                ct.editing_queued
+            } else {
+                ct.queue_changed
+            };
+            header.push(
+                row![
+                    lucide::PENCIL.sized(13),
+                    text(label).size(input_size).color(cs.muted)
+                ]
+                .align_y(Center)
+                .spacing(6)
+                .into(),
+            );
+        }
+        if let Some(items) = self.reference_list(cs) {
+            header.push(items);
+        }
+        if draft.attachment_count() > 0 {
             let mut files = row![].spacing(5);
+            let file_chip = |kind, name: &str, remove| {
+                let icon = match kind {
+                    AttachmentKind::Image => lucide::IMAGE,
+                    AttachmentKind::File => lucide::FILE,
+                };
+                let chip = row![
+                    icon.sized(13).color(cs.muted),
+                    text(ice_desktop_client::short(name, 30)).size(12),
+                    style::icon_button(
+                        lucide::X,
+                        ct.remove_attachment,
+                        ButtonStyle::Quiet,
+                        (!draft.sending).then_some(remove),
+                    ),
+                ]
+                .align_y(Center)
+                .spacing(5);
+                style::surface(chip, cs.selected, 8.0).padding([0, 5])
+            };
+            if let Some(edit) = &draft.queue_edit {
+                for file in &edit.retained {
+                    files = files.push(file_chip(
+                        file.kind,
+                        &file.name,
+                        Message::RemoveRetained(file.id),
+                    ));
+                }
+            }
             for (index, file) in draft.files.iter().enumerate() {
                 if file.is_image() {
                     let size = (input_size * 5.0).clamp(48.0, 80.0);
@@ -208,20 +321,11 @@ impl Composer {
                     .file_name()
                     .unwrap_or(file.as_os_str())
                     .to_string_lossy();
-                let label = ice_desktop_client::short(&name, 30);
-                let chip = row![
-                    lucide::FILE.sized(13).color(cs.muted),
-                    text(label).size(12),
-                    style::icon_button(
-                        lucide::X,
-                        ct.remove_attachment,
-                        ButtonStyle::Quiet,
-                        (!draft.sending).then_some(Message::RemoveAttachment(index)),
-                    ),
-                ]
-                .align_y(Center)
-                .spacing(5);
-                files = files.push(style::surface(chip, cs.selected, 8.0).padding([0, 5]));
+                files = files.push(file_chip(
+                    AttachmentKind::File,
+                    &name,
+                    Message::RemoveAttachment(index),
+                ));
             }
             header.push(
                 container(files.wrap().vertical_spacing(5))
@@ -229,10 +333,12 @@ impl Composer {
                     .into(),
             );
         }
-        if let Some(notice) = &draft.command_notice {
+        if draft.queue_edit.is_none()
+            && let Some(notice) = &draft.command_notice
+        {
             header.push(text(notice).size(style::TEXT_SIZE).color(cs.muted).into());
         }
-        if draft.fresh_context {
+        if draft.queue_edit.is_none() && draft.fresh_context {
             header.push(
                 text(ct.fresh_session_notice)
                     .size(style::TEXT_SIZE)
@@ -247,7 +353,8 @@ impl Composer {
                 .as_ref()
                 .map(super::suggestions::Menu::has_choices),
             send_shortcut,
-            active.is_some(),
+            active.is_some() && draft.queue_edit.is_none(),
+            last,
             settings.keybindings,
             settings.preferences.typography,
             viewport.height,
@@ -351,6 +458,7 @@ fn editor<'a>(
     suggesting: Option<bool>,
     send_shortcut: SendShortcut,
     running: bool,
+    last_queued: Option<uuid::Uuid>,
     keybindings: &'a Keybindings,
     typography: Typography,
     window_height: f32,
@@ -380,6 +488,24 @@ fn editor<'a>(
             style
         })
         .key_binding(move |key| {
+            if matches!(key.status, text_editor::Status::Focused { .. })
+                && !is_composing()
+                && key.modifiers.command()
+                && !key.modifiers.alt()
+                && !key.modifiers.shift()
+                && matches!(key.key.as_ref(),Key::Character(c) if c.eq_ignore_ascii_case("s"))
+            {
+                return Some(text_editor::Binding::Custom(Message::Stash));
+            }
+            if matches!(key.status, text_editor::Status::Focused { .. })
+                && !is_composing()
+                && key.modifiers == Modifiers::ALT
+                && key.key == Key::Named(Named::ArrowUp)
+                && draft.can_edit_queue()
+                && let Some(id) = last_queued
+            {
+                return Some(text_editor::Binding::Custom(Message::EditQueued(id)));
+            }
             if let Some(has_choices) = suggesting
                 && matches!(key.status, text_editor::Status::Focused { .. })
                 && key.modifiers.is_empty()
@@ -397,6 +523,16 @@ fn editor<'a>(
                     return Some(text_editor::Binding::Custom(Message::Suggest(event)));
                 }
             }
+            if let Some(edit) = &draft.queue_edit
+                && matches!(key.status, text_editor::Status::Focused { .. })
+                && key.key == Key::Named(Named::Escape)
+                && key.modifiers.is_empty()
+                && !is_composing()
+            {
+                return Some(text_editor::Binding::Custom(Message::CancelQueueEdit(
+                    edit.id,
+                )));
+            }
             if matches!(key.status, text_editor::Status::Focused { .. })
                 && !is_composing()
                 && key.key == Key::Named(Named::Enter)
@@ -408,11 +544,15 @@ fn editor<'a>(
                     key.modifiers.shift(),
                 )
             {
-                return Some(text_editor::Binding::Custom(if alternate {
-                    Message::SendAlternate
-                } else {
-                    Message::Send
-                }));
+                return Some(text_editor::Binding::Custom(
+                    if let Some(edit) = &draft.queue_edit {
+                        Message::SaveQueued(edit.id)
+                    } else if alternate {
+                        Message::SendAlternate
+                    } else {
+                        Message::Send
+                    },
+                ));
             }
             if keybindings
                 .shortcut(&key.key, key.modifiers)
@@ -436,6 +576,7 @@ fn editor<'a>(
                 }
                 if key.modifiers.is_empty()
                     && suggesting.is_none()
+                    && draft.queue_edit.is_none()
                     && draft.files.is_empty()
                     && let Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) = key.key
                     && draft.text.cursor().selection.is_none()

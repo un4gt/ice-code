@@ -62,6 +62,77 @@ fn copy() -> Event {
 }
 
 #[tokio::test]
+async fn selected_reply_carries_utf16_position_and_opens_from_a_prompt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::super::prose;
+    let mut ui = Interface::new(Size::new(520., 250.)).await?;
+    let message = uuid::Uuid::new_v4();
+    let view = || {
+        let doc = Document::default();
+        let user = doc.plain("user", 16., Font::MONOSPACE, None);
+        let first = doc.plain("🦀 same", 16., Font::MONOSPACE, None);
+        let last = doc.plain("same end", 16., Font::MONOSPACE, None);
+        let reply = container(column![first, last]).id(doc.reply_id("t", message));
+        doc.area("t", column![user, reply].into())
+    };
+    let (labels, _) = ui.prepare(view(), None);
+    let row = labels.text_bounds("same end").ok_or("second row")?;
+    let a = Point::new(row.x + 1., row.center_y());
+    let b = Point::new(row.x + 38., row.center_y());
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    ui.prepare(view(), Some((press.clone(), a)));
+    ui.prepare(
+        view(),
+        Some((Event::Mouse(mouse::Event::CursorMoved { position: b }), b)),
+    );
+    let (_, messages) = ui.prepare(view(), Some((release.clone(), b)));
+    let [Message::Selection(Some(quote))] = messages.as_slice() else {
+        return Err(format!("missing selection {messages:?}").into());
+    };
+    assert_eq!(quote.start, "🦀 same\n\n".encode_utf16().count());
+    assert_eq!(quote.message, message.to_string());
+    assert_eq!(quote.text, "same");
+    let mut quote = quote.as_ref().clone();
+    quote.environment = "env".into();
+    quote.comment = "review here".into();
+    let md = ice::prompt_context::Reference::Reply(quote.clone()).markdown();
+    let document = markdown::Content::parse(&md);
+    let images = Default::default();
+    let workspace = Default::default();
+    let wraps = Default::default();
+    let selection = Document::default();
+    let view = || {
+        prose::view(
+            document.items(),
+            uuid::Uuid::nil(),
+            prose::Context {
+                colors: Appearance::Light.colors(),
+                typography: Default::default(),
+                wrap_overrides: &wraps,
+                images: &images,
+                selection: &selection,
+                workspace: &workspace,
+                environment_id: None,
+                prompt_skills: Some(Default::default()),
+                formulas: &[],
+                streaming_source: None,
+                tables: Default::default(),
+            },
+        )
+    };
+    let (labels, _) = ui.prepare(view(), None);
+    let target = labels.at("review here").ok_or("missing quote card")?;
+    ui.prepare(view(), Some((press, target)));
+    let (_, messages) = ui.prepare(view(), Some((release, target)));
+    assert!(
+        matches!(messages.as_slice(),[Message::OpenLink(link)] if link==&quote.url()),
+        "{messages:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn dropped_thread_is_only_a_clickable_chip_above_the_prompt()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::super::prose;

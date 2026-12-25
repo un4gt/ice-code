@@ -160,10 +160,27 @@ impl Grid {
         self.invalidate();
     }
 
+    pub(super) fn clear_selection(&mut self) {
+        self.term.selection = None;
+        self.invalidate();
+    }
+
     pub(super) fn selection(&self) -> Option<String> {
         self.term
             .selection_to_string()
             .filter(|text| !text.is_empty())
+    }
+
+    pub(super) fn selected_rows(&self) -> Option<(usize, usize)> {
+        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let line = |row: i32| {
+            self.term
+                .grid()
+                .history_size()
+                .saturating_add_signed(row as isize)
+                + 1
+        };
+        Some((line(range.start.line.0), line(range.end.line.0)))
     }
 
     pub(super) fn point(&self, col: usize, row: usize) -> Point {
@@ -200,6 +217,33 @@ impl Grid {
 mod tests {
     use super::*;
     use ice_ui::style::Appearance;
+
+    #[test]
+    fn terminal_quote_keeps_the_selected_rows_after_scrolling() -> Result<(), &'static str> {
+        let mut grid = Grid::new(Size::default());
+        let metrics = Metrics {
+            font: None,
+            width: 8.,
+            height: 20.,
+        };
+        let palette = || Palette::new(Appearance::Light, Appearance::Light.colors());
+        grid.feed("hello\r\nworld", palette(), metrics);
+        grid.select(0, 0, Side::Left, true);
+        grid.select(4, 1, Side::Right, false);
+        let (start, end) = grid.selected_rows().ok_or("no rows")?;
+        assert_eq!((start, end), (1, 2));
+        let snapshot = ice::prompt_context::Reference::terminal(
+            "term-1",
+            "shell",
+            start,
+            end,
+            grid.selection().ok_or("no text")?,
+        );
+        grid.feed(&"\r\nnext".repeat(50), palette(), metrics);
+        grid.scroll(10);
+        assert_eq!(snapshot.excerpt(), "hello\nworld");
+        Ok(())
+    }
 
     #[test]
     fn color_queries_follow_the_current_theme_and_respect_overrides() {

@@ -40,6 +40,7 @@ pub(in crate::app) struct Workspace {
 
 impl Workspace {
     pub fn offline(&mut self) {
+        self.workbench.terminal.disconnect();
         self.offline = true;
         self.watched = None;
         self.retrying = false;
@@ -58,6 +59,7 @@ impl Workspace {
         auto_settle: bool,
     ) -> Task<Event> {
         if self.generation != generation || self.offline || self.backend.remote.is_none() {
+            self.workbench.terminal.disconnect();
             self.backend.remote = Some(remote.workspace_handle());
         }
         self.generation = generation;
@@ -205,13 +207,25 @@ impl Workspace {
 
     pub fn update(&mut self, message: Message, settings: &mut Settings) -> Action {
         match &message {
-            Message::Composer(composer::Message::Send | composer::Message::SendAlternate)
-                if self.offline || self.retrying =>
-            {
-                self.workbench
-                    .notifications
-                    .show_warning_message(i18n::updates().remote_workspace_unavailable);
-                Action::Task(Task::none())
+            Message::Composer(
+                composer::Message::Send
+                | composer::Message::SendAlternate
+                | composer::Message::Stop(_)
+                | composer::Message::SendQueued { .. }
+                | composer::Message::EditQueued(_)
+                | composer::Message::SaveQueued(_)
+                | composer::Message::RemoveQueued(_),
+            ) => {
+                if self.offline || self.retrying {
+                    self.workbench
+                        .notifications
+                        .show_warning_message(i18n::updates().remote_workspace_unavailable);
+                    return Action::Task(Task::none());
+                }
+                if self.workbench.thread.is_some() && self.workbench.thread != self.loaded_thread {
+                    return Action::Task(Task::none());
+                }
+                self.workbench.update(message, &self.backend, settings)
             }
             Message::Sidebar(sidebar::Message::Search(query)) => {
                 self.workbench.sidebar.remote_hits.clear();
@@ -267,12 +281,6 @@ impl Workspace {
                     settings,
                 )
             }
-            Message::Composer(composer::Message::Send | composer::Message::SendAlternate)
-                if self.workbench.thread.is_some()
-                    && self.workbench.thread != self.loaded_thread =>
-            {
-                Action::Task(Task::none())
-            }
             Message::Agents(
                 super::agents::Message::Open(_)
                 | super::agents::Message::Close
@@ -299,17 +307,11 @@ impl Workspace {
             Message::Transcript(
                 transcript::Message::RevealFile(_) | transcript::Message::OpenFileInEditor(_),
             )
-            | Message::Terminal(_)
             | Message::RightPanel(
-                super::right_panel::Message::NewTerminal
-                | super::right_panel::Message::NewSideChat
-                | super::right_panel::Message::SelectTerminal(_)
+                super::right_panel::Message::NewSideChat
                 | super::right_panel::Message::PromoteSideChat(_)
                 | super::right_panel::Message::Open(
-                    super::Surface::Terminal
-                    | super::Surface::SideChat(_)
-                    | super::Surface::Diff
-                    | super::Surface::PullRequest,
+                    super::Surface::SideChat(_) | super::Surface::PullRequest,
                 ),
             )
             | Message::Details(_)
@@ -416,6 +418,225 @@ async fn web_deletion_moves_local_and_remote_desktops_off_the_deleted_thread()
 
 #[cfg(test)]
 #[tokio::test]
+async fn remote_queue_reuses_uploaded_files_and_rejects_read_only_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::client::QueueUpdate;
+    use ice::orchestration::{AttachmentKind, ModelSelection, QueuedRun, Run};
+    use ice_code_server::{local::Session, sharing::Sharing};
+    use iced::futures::StreamExt;
+    use std::fs;
+
+    let temp = tempfile::tempdir()?;
+    let mut workspace = ice::orchestration::Workspace::default();
+    workspace.add_project("p".into(), temp.path().into(), "Project".into(), None)?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "test".into(),
+    };
+    workspace.open_thread("t".into(), "p".into(), "Thread".into(), model.clone())?;
+    let thread = workspace.thread_mut("t")?;
+    thread.metadata.queue_held = true;
+    let run = Run::new(
+        model,
+        Default::default(),
+        "m".into(),
+        "waiting".into(),
+        vec![],
+    );
+    let id = run.id;
+    thread.queued.push(QueuedRun {
+        run,
+        fresh_context: false,
+    });
+    fs::write(
+        temp.path().join("workspace.json"),
+        serde_json::to_vec(&workspace)?,
+    )?;
+    let session = Session::open_with_config(
+        temp.path(),
+        ice::config::ConfigFile::new(temp.path().join("config.toml")),
+    )?;
+    let sharing = Sharing::start(&session, temp.path())?;
+    let link = sharing.create("Desktop", &ice::sharing::standard_scopes())?;
+    let remote = Remote::pair(link.url(sharing.local_address())).await?;
+    let read_link = sharing.create("Viewer", &["orchestration:read".into()])?;
+    let viewer = Remote::pair(read_link.url(sharing.local_address())).await?;
+    assert!(
+        viewer
+            .update_queued("t", id, QueueUpdate::Cancel)
+            .await
+            .is_err()
+    );
+
+    let path = temp.path().join("note.txt");
+    fs::write(&path, "note")?;
+    let mut review = ice::prompt_context::Reference::review(
+        "src/a.rs",
+        "changes",
+        "Changes",
+        3..5,
+        "+1 to +2",
+        "+a\n+b".into(),
+    );
+    review.set_comment("请看这两行".into());
+    let terminal = ice::prompt_context::Reference::terminal(
+        "term-1",
+        "shell",
+        1,
+        2,
+        "cargo check\nerror".into(),
+    );
+    let references = [review, terminal];
+    let prompt = ice::prompt_context::compose("note", &references);
+    remote
+        .update_queued(
+            "t",
+            id,
+            QueueUpdate::Edit {
+                text: prompt.clone(),
+                retained: Vec::new(),
+                files: vec![path.clone()],
+            },
+        )
+        .await?;
+    fs::remove_file(path)?;
+    let mut projections = Box::pin(remote.clone().thread("t".into()));
+    let projected = tokio::time::timeout(std::time::Duration::from_secs(5), projections.next())
+        .await?
+        .ok_or("missing remote thread")??;
+    let retained = &projected.queued[0].run.attachments;
+    assert_eq!(projected.queued[0].run.prompt, prompt);
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].name, "note.txt");
+    let image = temp.path().join("picture.png");
+    image::RgbImage::new(4, 3).save(&image)?;
+    remote
+        .update_queued(
+            "t",
+            id,
+            QueueUpdate::Edit {
+                text: ice::prompt_context::compose("note and picture", &references),
+                retained: retained.clone(),
+                files: vec![image],
+            },
+        )
+        .await?;
+    let saved = session.snapshot()?;
+    let queued = &saved.threads["t"].queued[0].run;
+    assert_eq!(
+        ice::prompt_context::extract(&queued.prompt),
+        ("note and picture".to_owned(), references.to_vec())
+    );
+    assert_eq!(queued.attachments.len(), 2);
+    assert_eq!(queued.attachments[0], retained[0]);
+    assert_eq!(queued.attachments[1].kind, AttachmentKind::Image);
+    remote.update_queued("t", id, QueueUpdate::Cancel).await?;
+    assert!(session.snapshot()?.threads["t"].queued.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn remote_terminal_observes_and_resumes_the_same_checkout()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::terminal::{EventKind, Key, Size};
+    use ice_code_server::{local::Session, sharing::Sharing};
+    use std::{fs, path::Path, time::Duration};
+    let temp = tempfile::tempdir()?;
+    let root = ice::workspace::open_directory(Path::new("project"), temp.path(), true)?;
+    let checkout = ice::workspace::open_directory(Path::new("checkout"), temp.path(), true)?;
+    let mut ws = ice::orchestration::Workspace::default();
+    ws.add_project("p".into(), root, "Project".into(), None)?;
+    ws.open_thread(
+        "t".into(),
+        "p".into(),
+        "Thread".into(),
+        ice::orchestration::ModelSelection {
+            instance_id: "codex".into(),
+            model: "default".into(),
+        },
+    )?;
+    ws.thread_mut("t")?.metadata.worktree_path = Some(checkout.clone());
+    fs::write(temp.path().join("workspace.json"), serde_json::to_vec(&ws)?)?;
+    let session = Session::open_with_config(
+        temp.path(),
+        ice::config::ConfigFile::new(temp.path().join("config.toml")),
+    )?;
+    let sharing = Sharing::start(&session, temp.path())?;
+    let operate = sharing.create("owner", &ice::sharing::standard_scopes())?;
+    let observe = sharing.create(
+        "viewer",
+        &["orchestration:read".into(), "terminal:read".into()],
+    )?;
+    let owner = Remote::pair(operate.url(sharing.local_address())).await?;
+    let viewer = Remote::pair(observe.url(sharing.local_address())).await?;
+    assert!(owner.allows("terminal:operate"));
+    assert!(viewer.allows("terminal:read") && !viewer.allows("terminal:operate"));
+    let key = Key {
+        thread_id: "t".into(),
+        terminal_id: "term-1".into(),
+    };
+    let size = Size::default();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut terminal = owner
+            .attach_terminal(&key, &checkout, size, false, false)
+            .await?;
+        let EventKind::Restarted(first) = terminal.next_event().await?.kind else {
+            return Err(std::io::Error::other("no initial snapshot"));
+        };
+        assert_eq!(first.cwd.canonicalize()?, checkout.canonicalize()?);
+        let mut reader = viewer
+            .attach_terminal(&key, &checkout, size, false, false)
+            .await?;
+        assert!(matches!(
+            reader.next_event().await?.kind,
+            EventKind::Restarted(_)
+        ));
+        assert!(reader.write(b"echo forbidden\r", false).await.is_err());
+        assert!(viewer.close_terminal(&key).await.is_err());
+        assert!(
+            viewer
+                .request(
+                    "review.getBranchCommits",
+                    serde_json::json!({"cwd":checkout})
+                )
+                .await
+                .is_err()
+        );
+        let size = Size { cols: 91, rows: 29 };
+        terminal.resize(size).await?;
+        terminal.write(b"echo ice_resume_test\r", false).await?;
+        let mut output = String::new();
+        while !output.contains("ice_resume_test") {
+            if let EventKind::Output(text) = reader.next_event().await?.kind {
+                output.push_str(&text)
+            }
+        }
+        drop(terminal);
+        let mut resumed = owner
+            .attach_terminal(&key, &checkout, size, false, true)
+            .await?;
+        let EventKind::Restarted(snapshot) = resumed.next_event().await?.kind else {
+            return Err(std::io::Error::other("no reconnect snapshot"));
+        };
+        assert_eq!(snapshot.pid, first.pid);
+        assert!(snapshot.history.contains("ice_resume_test"));
+        assert_eq!(snapshot.size, size);
+        owner.close_terminal(&key).await?;
+        let mut closed = owner
+            .attach_terminal(&key, &checkout, size, false, true)
+            .await?;
+        assert!(matches!(closed.next_event().await?.kind, EventKind::Closed));
+        Ok::<_, std::io::Error>(())
+    })
+    .await??;
+    drop(sharing);
+    session.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn remote_sandbox_image_and_files_use_the_thread_checkout()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::right_panel::{self, Surface, SurfaceMessage};
@@ -446,6 +667,10 @@ async fn remote_sandbox_image_and_files_use_the_thread_checkout()
     thread.metadata.worktree_path = Some(checkout.clone());
     thread.begin("m".into(), "image".into(), None)?;
     let run = &mut thread.runs[0];
+    run.diff = Some(
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-first\n+second\n"
+            .into(),
+    );
     run.update_reply("r".into(), "![小鹈鹕](sandbox:/mnt/data/pelican.png)\n\n[下载高清原图](sandbox:/mnt/data/pelican.png) · [下载模型](sandbox:/mnt/data/pelican.blend)", true);
     run.finish(RunStatus::Completed, None);
     fs::write(temp.path().join("workspace.json"), serde_json::to_vec(&ws)?)?;
@@ -483,6 +708,21 @@ async fn remote_sandbox_image_and_files_use_the_thread_checkout()
     let mut threads = Box::pin(remote.clone().thread("t".into()));
     let thread = threads.next().await.ok_or("missing remote thread")??;
     assert_eq!(thread.metadata.worktree_path.as_ref(), Some(&checkout));
+    assert_eq!(thread.runs[0].remote_diff_turn_count, Some(1));
+    let turn = remote
+        .request(
+            "orchestration.getTurnDiff",
+            serde_json::json!({
+                "threadId":"t", "fromTurnCount":0,"toTurnCount":1
+            }),
+        )
+        .await?;
+    assert_eq!(turn["iceRunId"], thread.runs[0].id.to_string());
+    assert!(
+        turn["diff"]
+            .as_str()
+            .is_some_and(|diff| diff.contains("+second"))
+    );
     ws.threads.insert("t".into(), thread.into());
     let mut env = Workspace::default();
     env.backend.remote = Some(remote.clone());
@@ -490,6 +730,10 @@ async fn remote_sandbox_image_and_files_use_the_thread_checkout()
     env.backend.workspace = ws;
     let mut settings = Settings::load_for_test(temp.path());
     let sync = env.workbench.sync(&env.backend);
+    let available = env.workbench.right_panel_availability(&env.backend);
+    assert!(
+        available.git && !available.pull_request && !available.side_chat && !available.terminal
+    );
     let Action::Task(toggle) = env.update(
         Message::RightPanel(right_panel::Message::Toggle),
         &mut settings,

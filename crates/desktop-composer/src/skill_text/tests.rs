@@ -202,6 +202,25 @@ async fn focused_editor_browses_only_its_thread_and_keeps_edited_drafts()
         run.finish(RunStatus::Completed, None);
         thread.runs.push(run);
     }
+    let file = ice::orchestration::Attachment {
+        id: uuid::Uuid::new_v4(),
+        name: "queued.txt".into(),
+        kind: ice::orchestration::AttachmentKind::File,
+        bytes: 8,
+        mime_type: None,
+    };
+    for prompt in ["first in queue", "last in queue"] {
+        thread.queued.push(ice::orchestration::QueuedRun {
+            run: Run::new(
+                model.clone(),
+                Default::default(),
+                prompt.into(),
+                prompt.into(),
+                vec![file.clone()],
+            ),
+            fresh_context: false,
+        });
+    }
     let thread = &workspace.threads["t"];
     let mut composer = Composer::default();
     composer.select(Some("p"), Some("t"));
@@ -305,6 +324,90 @@ async fn focused_editor_browses_only_its_thread_and_keeps_edited_drafts()
     assert_eq!(composer.text(), "");
     composer.select(Some("p"), Some("t"));
     assert_eq!(composer.text(), "后来\n补充修改");
+    let draft_file = dir.path().join("draft.txt");
+    composer
+        .edit()
+        .ok_or("draft")?
+        .files
+        .push(crate::DraftFile::Selected(draft_file.clone()));
+    let reference =
+        ice::prompt_context::Reference::terminal("term-1", "shell", 4, 5, "foo\nbar".into());
+    let _ = composer.add_reference(reference.clone());
+    let stash = || press(Key::Character("s".into()), Modifiers::COMMAND);
+    dispatch(&mut composer, stash());
+    assert_eq!(composer.stash.len(), 1);
+    assert!(composer.current().files.is_empty() && composer.current().references.is_empty());
+    assert_eq!(composer.text(), "");
+    dispatch(&mut composer, stash());
+    assert_eq!(composer.text(), "后来\n补充修改");
+    assert_eq!(composer.current().files[0].path(), draft_file);
+    assert_eq!(
+        composer.current().references,
+        std::slice::from_ref(&reference)
+    );
+    dispatch(&mut composer, stash());
+    let _ = composer.append_text("另外一份".into());
+    dispatch(&mut composer, stash());
+    dispatch(&mut composer, stash());
+    assert!(composer.stash_open);
+    let original = composer.stash[1].id;
+    let _ = composer.update(Message::RestoreStash(original), None);
+    assert_eq!(composer.stash.len(), 1);
+    assert_eq!(composer.current().references, [reference]);
+    let edit_last = || press(Key::Named(Named::ArrowUp), Modifiers::ALT);
+    dispatch(&mut composer, edit_last());
+    assert_eq!(composer.text(), "last in queue");
+    assert!(composer.current().references.is_empty());
+    assert!(composer.current().files.is_empty());
+    assert_eq!(composer.current().attachment_count(), 1);
+    dispatch(
+        &mut composer,
+        press(Key::Named(Named::Escape), Modifiers::empty()),
+    );
+    assert_eq!(composer.text(), "后来\n补充修改");
+    assert_eq!(composer.current().files[0].path(), draft_file);
+
+    let target = composer.active.clone().ok_or("active thread")?;
+    let queued = thread.queued[1].run.id;
+    dispatch(&mut composer, edit_last());
+    let _ = composer.update(Message::RemoveRetained(file.id), None);
+    assert_eq!(composer.current().attachment_count(), 0);
+    dispatch(
+        &mut composer,
+        Event::InputMethod(iced::advanced::input_method::Event::Commit("!".into())),
+    );
+    dispatch(
+        &mut composer,
+        press(Key::Named(Named::Enter), Modifiers::empty()),
+    );
+    assert_eq!(composer.current().queue_request, Some(queued));
+    let _ = composer.update(
+        Message::QueueUpdated {
+            target: target.clone(),
+            queued,
+            result: Err("delivery started".into()),
+        },
+        None,
+    );
+    assert_eq!(composer.text(), "last in queue!");
+    assert!(composer.current().queue_edit.is_some());
+    dispatch(
+        &mut composer,
+        press(Key::Named(Named::Enter), Modifiers::empty()),
+    );
+    composer.select(Some("p"), Some("other"));
+    let _ = composer.update(
+        Message::QueueUpdated {
+            target,
+            queued,
+            result: Ok(()),
+        },
+        None,
+    );
+    assert_eq!(composer.text(), "");
+    composer.select(Some("p"), Some("t"));
+    assert_eq!(composer.text(), "后来\n补充修改");
+    assert_eq!(composer.current().files[0].path(), draft_file);
     Ok(())
 }
 

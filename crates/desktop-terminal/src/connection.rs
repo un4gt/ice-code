@@ -18,6 +18,7 @@ pub enum Command {
         target: Option<Target>,
         size: Size,
         restart: bool,
+        resume: bool,
     },
     Write {
         view: u64,
@@ -45,6 +46,10 @@ pub enum Message {
         event: Arc<Event>,
     },
     Failed {
+        view: u64,
+        error: String,
+    },
+    Disconnected {
         view: u64,
         error: String,
     },

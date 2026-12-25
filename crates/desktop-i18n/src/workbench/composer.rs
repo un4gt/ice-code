@@ -2,6 +2,15 @@ use super::Locale;
 use ice::orchestration::PermissionMode;
 
 pub struct Text {
+    pub quote: &'static str,
+    pub reference_long: &'static str,
+    pub comment: &'static str,
+    pub add_comment: &'static str,
+    pub remove_reference: &'static str,
+    pub stash: &'static str,
+    pub stash_full: &'static str,
+    pub remove_stash: &'static str,
+    pub source_missing: &'static str,
     // Composer core & view
     pub attach_files: &'static str,
     pub attachment: &'static str,
@@ -34,6 +43,12 @@ pub struct Text {
     pub starting: &'static str,
     pub submitting_message: &'static str,
     pub queue_message: &'static str,
+    pub edit_queued: &'static str,
+    pub edit_last_queued: &'static str,
+    pub remove_queued: &'static str,
+    pub editing_queued: &'static str,
+    pub queue_changed: &'static str,
+    pub queue_update_failed: &'static str,
 
     // Approvals & questions
     pub approve_command: &'static str,
@@ -108,6 +123,21 @@ pub struct Text {
 }
 
 const EN: Text = Text {
+    quote: "Quote",
+    reference_long: "Shorten the selection or comment before sending. Limits are 8,000 characters for quotes, 32,000 for code, 16,000 for code comments and 64,000 for terminal output.",
+    comment: "Comment on selection",
+    add_comment: "Add a comment…",
+    remove_reference: "Remove reference",
+    stash: "Stash or restore draft (Ctrl+S)",
+    stash_full: "All 20 slots are in use. Open the stash and remove an entry first.",
+    remove_stash: "Delete stashed draft",
+    source_missing: "The original message is unavailable in this environment.",
+    edit_queued: "Edit queued message",
+    edit_last_queued: "Edit queued message (Alt+↑)",
+    remove_queued: "Remove queued message",
+    editing_queued: "Editing queued message",
+    queue_changed: "This message changed or left the queue. Your edits are still here. Copy them before cancelling.",
+    queue_update_failed: "Could not update the queue",
     attach_files: "Attach files",
     attachment: "Attachment",
     remove_attachment: "Remove attachment",
@@ -209,6 +239,21 @@ const EN: Text = Text {
 };
 
 const ZH_CN: Text = Text {
+    quote: "引用",
+    reference_long: "请缩短选区或评论再发送。回复引用与评论各限 8,000 字，代码限 32,000 字，代码评论限 16,000 字，终端输出限 64,000 字。",
+    comment: "批注选中行",
+    add_comment: "添加评论…",
+    remove_reference: "移除引用",
+    stash: "暂存或恢复草稿 (Ctrl+S)",
+    stash_full: "已暂存 20 份草稿，请先从列表中移除一份。",
+    remove_stash: "删除暂存草稿",
+    source_missing: "在当前环境中找不到引用的原消息。",
+    edit_queued: "编辑排队消息",
+    edit_last_queued: "编辑排队消息 (Alt+↑)",
+    remove_queued: "移除排队消息",
+    editing_queued: "正在编辑排队消息",
+    queue_changed: "这条消息已变更或离开队列。编辑内容仍保留在这里，取消前可先复制。",
+    queue_update_failed: "更新排队消息失败",
     attach_files: "添加附件",
     attachment: "附件",
     remove_attachment: "移除附件",

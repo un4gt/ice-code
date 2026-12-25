@@ -71,7 +71,7 @@ pub(super) fn rail<'a>(
         let summary = if run.is_system_delivery() {
             run.steering
                 .first()
-                .map(|message| message.text.clone())
+                .map(|message| ice::prompt_context::readable(&message.text).into_owned())
                 .unwrap_or_default()
         } else if run.prompt.trim().is_empty() {
             run.attachments
@@ -80,7 +80,10 @@ pub(super) fn rail<'a>(
                 .collect::<Vec<_>>()
                 .join(", ")
         } else {
-            run.prompt.split_whitespace().collect::<Vec<_>>().join(" ")
+            ice::prompt_context::readable(&run.prompt)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
         };
         let title = if summary.is_empty() {
             i18n::transcript().user_message.into()

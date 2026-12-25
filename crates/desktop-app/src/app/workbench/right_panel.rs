@@ -107,6 +107,7 @@ pub(super) struct Availability {
     pub(super) terminal: bool,
     pub(super) files: bool,
     pub(super) git: bool,
+    pub(super) pull_request: bool,
     pub(super) side_chat: bool,
 }
 
@@ -115,7 +116,8 @@ impl Availability {
         match kind {
             SurfaceKind::Terminal => self.terminal,
             SurfaceKind::Files => self.files,
-            SurfaceKind::Diff | SurfaceKind::PullRequest => self.git,
+            SurfaceKind::Diff => self.git,
+            SurfaceKind::PullRequest => self.pull_request,
             SurfaceKind::SideChat => self.side_chat,
         }
     }
@@ -131,6 +133,7 @@ pub(super) enum TerminalAction {
 pub(super) enum Effect {
     ComposerNotice(Notice),
     AddFileToChat(String),
+    AddReference(ice::prompt_context::Reference),
     OpenInBrowser(PathBuf),
     AddSideChatToChat(String),
     PromoteSideChat(String),
@@ -389,6 +392,24 @@ impl Panel {
         motion::lerp(1.0, motion::lerp(split_ratio, 0.0, expand), open).clamp(0.0, 1.0)
     }
 
+    // Lay out each pane at the wider end of its transition. Only the divider
+    // and clip bounds move between frames, so long transcripts wrap once.
+    pub(super) fn layout_widths(&self, width: f32, split_ratio: f32) -> (f32, f32) {
+        let available = (width - 1.0).max(0.0);
+        let split = available * split_ratio;
+        let left = if self.open_spring.is_active() || self.layout() == Layout::Closed {
+            width
+        } else {
+            split
+        };
+        let right = if self.expand_spring.is_active() || self.layout() == Layout::Expanded {
+            width
+        } else {
+            available - split
+        };
+        (left, right)
+    }
+
     pub(super) fn restore(&mut self, saved: Vec<SavedPanel>) {
         for SavedPanel { scope, tabs } in saved {
             let mut restored = Tabs {
@@ -582,6 +603,7 @@ impl Panel {
         if reconnected {
             for cached in self.surfaces.values_mut() {
                 cached.files.release_cache();
+                cached.diff.release_cache();
             }
         }
         let view = self.surfaces.entry(scope.clone()).or_default();
@@ -1127,13 +1149,23 @@ impl Panel {
                 .files
                 .resume_file(source, &scope.project, path)
                 .map(SurfaceMessage::Files),
-            (Some(Surface::Terminal), Some(_)) => {
+            (Some(Surface::Terminal), _) => {
                 return (Task::none(), Some(TerminalAction::Show));
             }
-            (Some(Surface::Diff), Some(session)) => view
-                .diff
-                .open(session, &scope.project, view.checkout.as_deref())
-                .map(SurfaceMessage::Diff),
+            (Some(Surface::Diff), _) => {
+                let Some(project) = workspace.projects.get(&scope.project) else {
+                    return (Task::none(), None);
+                };
+                view.diff
+                    .open_workspace(
+                        source,
+                        &scope.project,
+                        &project.root,
+                        view.checkout.as_deref(),
+                        workspace.threads.get(&scope.thread).map(AsRef::as_ref),
+                    )
+                    .map(SurfaceMessage::Diff)
+            }
             (Some(Surface::PullRequest), Some(session)) => view
                 .pull_request
                 .open(session, &scope.project)
@@ -1219,6 +1251,12 @@ impl Panel {
         let files_active = self.scope.as_ref() == Some(&scope)
             && matches!(view.tabs.active, Some(Surface::Files | Surface::File(_)));
         match message {
+            SurfaceMessage::Files(files::Message::Comment(request)) if files_active => view
+                .files
+                .comment(request)
+                .map_or_else(Update::none, |reference| {
+                    Update::effect(Effect::AddReference(reference))
+                }),
             SurfaceMessage::Files(files::Message::AddToChat(path)) if files_active => {
                 Update::effect(Effect::AddFileToChat(files::mention_path(&path)))
             }
@@ -1253,11 +1291,26 @@ impl Panel {
                     .map(SurfaceMessage::Files);
                 Update::task(task.map(move |message| Message::surface(scope.clone(), message)))
             }
+            SurfaceMessage::Diff(diff::Message::Comment)
+                if self.scope.as_ref() == Some(&scope)
+                    && view.tabs.active == Some(Surface::Diff) =>
+            {
+                view.diff
+                    .take_comment()
+                    .map_or_else(Update::none, |reference| {
+                        Update::effect(Effect::AddReference(reference))
+                    })
+            }
             SurfaceMessage::Diff(message) => {
-                let Some(session) = session else {
-                    return Update::none();
-                };
-                match view.diff.update(message, session, &scope.project) {
+                let thread = backend
+                    .workspace
+                    .threads
+                    .get(&scope.thread)
+                    .map(AsRef::as_ref);
+                match view
+                    .diff
+                    .update_workspace(message, source, &scope.project, thread)
+                {
                     diff::Action::None => Update::none(),
                     diff::Action::Task(task) => Update::task(task.map(move |message| {
                         Message::surface(scope.clone(), SurfaceMessage::Diff(message))

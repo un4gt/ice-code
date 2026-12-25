@@ -663,21 +663,32 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
         .prepare(wb.view(&state, &settings, ui.viewport, false), None)
         .0;
     assert!(layout.at("Sending after compaction · Price").is_some());
-    let point = layout.at("Send now").ok_or("send queued message")?;
-    let mut emitted = Vec::new();
-    for event in [
-        mouse::Event::CursorMoved { position: point },
-        mouse::Event::ButtonPressed(mouse::Button::Left),
-        mouse::Event::ButtonReleased(mouse::Button::Left),
-    ] {
-        emitted.extend(
-            ui.prepare(
-                wb.view(&state, &settings, ui.viewport, false),
-                Some((Event::Mouse(event), point)),
-            )
-            .1,
-        );
-    }
+    let mut click = |point| {
+        let mut emitted = Vec::new();
+        for event in [
+            mouse::Event::CursorMoved { position: point },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            emitted.extend(
+                ui.prepare(
+                    wb.view(&state, &settings, ui.viewport, false),
+                    Some((Event::Mouse(event), point)),
+                )
+                .1,
+            );
+        }
+        emitted
+    };
+    let stop = layout
+        .containers
+        .get(&Id::from("composer-stop"))
+        .ok_or("stop button")?;
+    assert!(click(stop.center()).iter().any(|message| matches!(
+        message,
+        Message::Composer(composer::Message::Stop(run)) if *run == target_id
+    )));
+    let emitted = click(layout.at("Send now").ok_or("send queued message")?);
     assert!(emitted.iter().any(|message| matches!(
         message,
         Message::Composer(composer::Message::SendQueued { queued, target: Some(target) })
@@ -2841,6 +2852,100 @@ async fn transcript_scrollbar_reaches_the_right_edge_with_details_open()
 }
 
 #[tokio::test]
+async fn right_panel_motion_keeps_multi_environment_chat_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice_desktop_environments::{Item, Kind, Overview, State};
+
+    load_desktop_fonts()?;
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.show_details = false;
+    let mut state = active_prompt_backend(directory.path())?;
+    state.session = Some(Session::open_with_config(
+        &directory.path().join("state"),
+        ice::config::ConfigFile::new(directory.path().join("config.toml")),
+    )?);
+    let run = &mut state.workspace.thread_mut("thread")?.runs[0];
+    run.update_reply(
+        "response".into(),
+        &"A paragraph of **markdown** in the transcript.\n\n".repeat(45),
+        true,
+    );
+    let mut wb = Workbench::default();
+    let _ = wb.sync(&state);
+    wb.sidebar.environment_width = Some(304.0);
+    let switcher = State::default();
+    let item = |kind, name: &str| Item {
+        id: uuid::Uuid::new_v4(),
+        kind,
+        name: name.into(),
+        host: String::new(),
+        last_thread: String::new(),
+        running: 0,
+        waiting: 0,
+        online: true,
+    };
+    let local = item(Kind::Local, "Windows");
+    let wsl = item(Kind::Wsl, "Ubuntu");
+    let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
+    let mut frame = |wb: &Workbench, settings: &Settings, event| {
+        let mut sidebar = wb.sidebar_view(&state, settings);
+        sidebar.environments = Some(Overview {
+            items: vec![local.clone(), wsl.clone()],
+            active: local.id,
+            pins: &[],
+            state: &switcher,
+        });
+        ui.prepare(
+            wb.view_with_sidebar(&state, settings, ui.viewport, false, sidebar),
+            event,
+        )
+        .0
+    };
+    let initial = frame(&wb, &settings, None);
+    let editor = initial.composer_editor.ok_or("editor")?.center();
+    let timeline = initial.vertical_scroll.first().ok_or("transcript")?.bounds;
+    let thumb = Point::new(timeline.x + timeline.width - 5.0, timeline.y + 6.0);
+    let drag = Point::new(thumb.x, thumb.y + 90.0);
+    for (event, point) in [
+        (mouse::Event::ButtonPressed(mouse::Button::Left), thumb),
+        (mouse::Event::CursorMoved { position: drag }, drag),
+        (mouse::Event::ButtonReleased(mouse::Button::Left), drag),
+        (mouse::Event::ButtonPressed(mouse::Button::Left), editor),
+        (mouse::Event::ButtonReleased(mouse::Button::Left), editor),
+    ] {
+        frame(&wb, &settings, Some((Event::Mouse(event), point)));
+    }
+    let before = frame(&wb, &settings, None);
+    let focused = Id::from("composer-editor");
+    assert!(before.focused.contains(&focused));
+    let offset = before.vertical_scroll[0].offset;
+    assert!(offset > 0.0);
+    motion::with_enabled_for_test(true, || {
+        for _ in 0..2 {
+            let _ = wb.update(
+                Message::RightPanel(right_panel::Message::Toggle),
+                &state,
+                &mut settings,
+            );
+            assert!(wb.right_panel.is_layout_animating());
+            for _ in 0..30 {
+                let labels = frame(&wb, &settings, None);
+                assert!(labels.focused.contains(&focused));
+                assert_eq!(labels.vertical_scroll[0].offset, offset);
+                if !wb.right_panel.is_layout_animating() {
+                    break;
+                }
+                assert_eq!(labels.vertical_scroll[0].bounds.width, timeline.width);
+                let _ = wb.advance_motion(1.0 / 60.0);
+            }
+            assert!(!wb.right_panel.is_layout_animating());
+        }
+    });
+    Ok(())
+}
+
+#[tokio::test]
 async fn reopening_right_terminal_only_reports_settled_grid_sizes()
 -> Result<(), Box<dyn std::error::Error>> {
     load_desktop_fonts()?;
@@ -2882,7 +2987,8 @@ async fn reopening_right_terminal_only_reports_settled_grid_sizes()
         &state,
         &mut settings,
     );
-    let _ = wb.update(
+    // Keep the driver receiver alive while exercising subsequent tab opens.
+    let _terminal_driver = wb.update(
         Message::RightPanel(right_panel::Message::Open(Surface::Terminal)),
         &state,
         &mut settings,
@@ -2926,6 +3032,7 @@ async fn reopening_right_terminal_only_reports_settled_grid_sizes()
     );
     let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
     let locale = i18n::current();
+    assert!(labels.at(locale.panels().terminal_starting).is_some());
     let files = labels
         .at(locale.panels().surface_files)
         .ok_or("files tab")?;
