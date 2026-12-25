@@ -4,7 +4,7 @@
 
 **建议先让 [Ice 和 Codex 能轮流使用同一条会话](agent-session-import.md#native-round-trip)**。目前导入后能在 Ice 续聊，导出的 Codex 副本也能独立使用。直接切回原生会话仍可能遇到写入冲突，回到 Ice 时还会漏掉外部新增消息。解决这两项后，再做清单里的多模型并行。WSL 和远端右面板的真实休眠复测仍单列跟踪。
 
-可直接查看[版本建议与待办清单](#roadmap)、[接口实测记录](#rpc-checks)和[尚缺的交互](#missing-features)。版本号用于讨论，尚未确定发版范围。
+可直接查看[会话功能手动验收清单](session-manual-acceptance.md)、[版本建议与待办清单](#roadmap)、[接口实测记录](#rpc-checks)和[尚缺的交互](#missing-features)。版本号用于讨论，尚未确定发版范围。
 
 ## 对照范围
 
