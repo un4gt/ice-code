@@ -17,6 +17,67 @@ fn test_client(id: &str) -> auth::Client {
 }
 
 #[actix_web::test]
+async fn discovered_model_accepts_the_reasoning_options_shown_by_the_picker() -> io::Result<()> {
+    use ice::orchestration::ProviderModel;
+    use ice::provider::{CustomModel, ModelConfig};
+
+    let temp = tempfile::tempdir()?;
+    let service = Orchestration::open(temp.path())?;
+    let slug = "sample-model";
+    service.catalog.send_modify(|catalogs| {
+        catalogs.retain(|id, _| id == "codex");
+        let catalog = catalogs.get_mut("codex").expect("built-in Codex");
+        catalog.models.push(ProviderModel {
+            slug: slug.into(),
+            name: "Discovered".into(),
+            is_default: true,
+            reasoning_efforts: vec!["low".into()],
+            default_reasoning_effort: Some("low".into()),
+            supports_fast: true,
+            fast_service_tier: None,
+        });
+        catalog.custom_models.push(CustomModel::Named {
+            slug: slug.into(),
+            name: None,
+            capabilities: Some(json!({"optionDescriptors": [{
+                "id": "reasoningEffort", "type": "select", "label": "Reasoning",
+                "options": [{"id": "high", "label": "High", "isDefault": true}]
+            }]})),
+        });
+        crate::provider::registry::include_custom_models(catalog);
+    });
+
+    let providers = projection::providers(&service.catalog.borrow());
+    let models = providers[0]["models"].as_array().expect("model list");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["isDefault"], true);
+    let descriptors = models[0]["capabilities"]["optionDescriptors"]
+        .as_array()
+        .expect("model options");
+    assert_eq!(descriptors.len(), 2);
+    assert_eq!(descriptors[1]["id"], "serviceTier");
+    let descriptor = &descriptors[0];
+    assert_eq!(descriptor["options"][0]["id"], "high");
+    let validate = |effort: &str| -> io::Result<()> {
+        let config: ModelConfig = serde_json::from_value(json!({
+            "instanceId": "codex", "model": slug,
+            "options": [{"id": descriptor["id"], "value": effort}]
+        }))?;
+        service.validate_options(&config.selection, &config.turn_options(None)?)
+    };
+    validate("high")?;
+    assert_eq!(
+        validate("low").expect_err("overridden effort").kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let catalogs = service.catalog.borrow();
+    let model = &catalogs["codex"].models[0];
+    assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+    assert!(model.supports_fast);
+    Ok(())
+}
+
+#[actix_web::test]
 async fn published_html_requires_session_and_reply_reference() -> io::Result<()> {
     use crate::local::visualization;
 

@@ -23,16 +23,34 @@ fn provider(catalog: &ProviderCatalog) -> Value {
         .models
         .iter()
         .map(|model| {
-            let mut descriptors = Vec::new();
-            if !model.reasoning_efforts.is_empty() {
+            let custom = catalog.custom_models.iter().find(|custom| custom.slug() == model.slug);
+            let mut capabilities = custom
+                .and_then(|entry| entry.capabilities())
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or(Value::Null);
+            // Preserve custom labels and other metadata, adding only options
+            // inherited from discovery that have no custom descriptor.
+            let mut descriptors = capabilities
+                .get_mut("optionDescriptors")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            if !model.reasoning_efforts.is_empty()
+                && !descriptors.iter().any(ice::provider::is_reasoning_descriptor)
+            {
                 let options = model.reasoning_efforts.iter().map(|effort| json!({"id":effort, "label":effort})).collect::<Vec<_>>();
                 let mut descriptor = json!({"id":"reasoningEffort","type":"select","label":"Reasoning","options":options});
                 if let Some(effort) = &model.default_reasoning_effort { descriptor["currentValue"] = json!(effort); }
                 descriptors.push(descriptor);
             }
-            if model.supports_fast && catalog.driver == crate::local::ProviderDriver::Claude {
+            let add_speed = model.supports_fast && !descriptors.iter().any(|item| {
+                (item["id"] == "serviceTier" && item["type"] == "select")
+                    || (item["id"] == "fastMode" && item["type"] == "boolean")
+            });
+            if add_speed && catalog.driver == crate::local::ProviderDriver::Claude {
                 descriptors.push(json!({"id":"fastMode","type":"boolean","label":"Fast Mode"}));
-            } else if model.supports_fast {
+            } else if add_speed {
                 let tier = model.fast_service_tier.as_ref();
                 let fast_id = tier.map_or("fast", |tier| tier.id.as_str());
                 let fast_default = tier.is_some_and(|tier| tier.is_default);
@@ -40,12 +58,9 @@ fn provider(catalog: &ProviderCatalog) -> Value {
                     "currentValue": if fast_default {fast_id} else {"default"},
                     "options":[{"id":"default","label":"Standard","isDefault":!fast_default},{"id":fast_id,"label":"Fast","isDefault":fast_default}]}));
             }
-            let custom = catalog.custom_models.iter().find(|custom| custom.slug() == model.slug);
-            let capabilities = match custom {
-                Some(ice::provider::CustomModel::Named {capabilities: Some(value), ..}) => value.clone(),
-                _ if descriptors.is_empty() => Value::Null,
-                _ => json!({"optionDescriptors": descriptors}),
-            };
+            if !descriptors.is_empty() {
+                capabilities["optionDescriptors"] = Value::Array(descriptors);
+            }
             json!({
                 "slug": model.slug, "name": model.name, "isDefault": model.is_default,
                 "isCustom": custom.is_some(), "capabilities": capabilities,

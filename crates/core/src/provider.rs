@@ -75,10 +75,9 @@ impl ModelConfig {
         };
         for option in &self.options {
             match (option.id.as_str(), &option.value) {
-                (
-                    "reasoningEffort" | "effort" | "thinking" | "variant" | "reasoning",
-                    Value::String(effort),
-                ) => result.reasoning_effort = Some(effort.clone()),
+                (id, Value::String(effort)) if is_reasoning_option(id) => {
+                    result.reasoning_effort = Some(effort.clone());
+                }
                 ("serviceTier", Value::String(tier))
                     if matches!(tier.as_str(), "fast" | "priority" | "default") =>
                 {
@@ -604,6 +603,17 @@ pub fn is_builtin_instance_id(id: &str) -> bool {
     matches!(id, "codex" | "claude" | "opencode" | "pi" | "antigravity")
 }
 
+fn is_reasoning_option(id: &str) -> bool {
+    matches!(
+        id,
+        "reasoningEffort" | "effort" | "thinking" | "variant" | "reasoning"
+    )
+}
+
+pub fn is_reasoning_descriptor(item: &Value) -> bool {
+    item["type"] == "select" && item["id"].as_str().is_some_and(is_reasoning_option)
+}
+
 pub fn apply_option_descriptors(capabilities: &Value, model: &mut ProviderModel) {
     let Some(descriptors) = capabilities
         .get("optionDescriptors")
@@ -611,13 +621,9 @@ pub fn apply_option_descriptors(capabilities: &Value, model: &mut ProviderModel)
     else {
         return;
     };
-    let effort = descriptors.iter().find(|item| {
-        item["type"] == "select"
-            && matches!(
-                item["id"].as_str(),
-                Some("reasoningEffort" | "effort" | "thinking" | "variant" | "reasoning")
-            )
-    });
+    let effort = descriptors
+        .iter()
+        .find(|item| is_reasoning_descriptor(item));
     if let Some(effort) = effort {
         let choices = effort["options"].as_array();
         model.reasoning_efforts = choices
@@ -646,8 +652,11 @@ pub fn apply_option_descriptors(capabilities: &Value, model: &mut ProviderModel)
     let has_fast_mode = descriptors
         .iter()
         .any(|item| item["id"] == "fastMode" && item["type"] == "boolean");
-    model.supports_fast = fast_service_tier.is_some() || has_fast_mode;
-    model.fast_service_tier = fast_service_tier;
+    // A reasoning-only override must not discard a discovered service tier.
+    if tier.is_some() || has_fast_mode {
+        model.supports_fast = fast_service_tier.is_some() || has_fast_mode;
+        model.fast_service_tier = fast_service_tier;
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

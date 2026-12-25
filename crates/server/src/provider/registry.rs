@@ -205,12 +205,22 @@ pub(crate) fn include_custom_models(catalog: &mut ProviderCatalog) {
     if catalog.driver == ProviderDriver::Antigravity {
         return;
     }
+    // The picker uses the first custom entry for a slug. Apply its explicit
+    // options here so the local picker and turn validation see the same model.
+    let mut seen = std::collections::BTreeSet::new();
     for custom in &catalog.custom_models {
-        if !catalog
+        if !seen.insert(custom.slug()) {
+            continue;
+        }
+        if let Some(model) = catalog
             .models
-            .iter()
-            .any(|model| model.slug == custom.slug())
+            .iter_mut()
+            .find(|model| model.slug == custom.slug())
         {
+            if let Some(capabilities) = custom.capabilities() {
+                ice::provider::apply_option_descriptors(capabilities, model);
+            }
+        } else {
             catalog.models.push(custom.to_provider_model());
         }
     }
