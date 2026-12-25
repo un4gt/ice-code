@@ -41,14 +41,22 @@ impl Remote {
         path: &str,
         limit: usize,
     ) -> io::Result<Vec<u8>> {
+        self.asset(json!({"_tag":kind, "threadId":thread, "path":path}), limit)
+            .await
+    }
+
+    pub async fn attachment_bytes(&self, id: uuid::Uuid) -> io::Result<Vec<u8>> {
+        self.asset(
+            json!({"_tag":"attachment","attachmentId":id,"disposition":"attachment"}),
+            ice::client::MAX_ATTACHMENT_BYTES as usize,
+        )
+        .await
+    }
+
+    async fn asset(&self, resource: serde_json::Value, limit: usize) -> io::Result<Vec<u8>> {
         let grant = tokio::time::timeout(
             Duration::from_secs(20),
-            self.request(
-                "assets.createUrl",
-                json!({
-                    "resource": {"_tag":kind, "threadId":thread, "path":path}
-                }),
-            ),
+            self.request("assets.createUrl", json!({"resource":resource})),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Remote file request timed out"))??;
@@ -71,7 +79,7 @@ impl Remote {
             ..Options::default()
         })?;
         let unavailable = || io::Error::other("Could not read the file from this environment");
-        let mut response = client
+        let response = client
             .get(url)
             .header(ice::http::header::COOKIE, self.cookie.as_ref())
             .send()
@@ -80,6 +88,74 @@ impl Remote {
         if !response.status().is_success() {
             return Err(unavailable());
         }
+        self.download_bytes(response, limit).await
+    }
+
+    pub async fn export_thread_markdown(&self, thread_id: &str) -> io::Result<String> {
+        self.ensure_online()?;
+        let mut url = self.origin.as_ref().clone();
+        url.path_segments_mut()
+            .map_err(|_| io::Error::other("Invalid server URL"))?
+            .clear()
+            .extend(["api", "orchestration", "threads", thread_id, "export.md"]);
+        let response = Client::new(Options {
+            use_env_proxy: true,
+            follow_redirects: false,
+            timeout: Some(Duration::from_secs(60)),
+            ..Options::default()
+        })?
+        .get(url)
+        .header(ice::http::header::COOKIE, self.cookie.as_ref())
+        .header("x-t3-orchestration-protocol", "2")
+        .send()
+        .await?;
+        let content_type = response
+            .headers()
+            .get(ice::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        match response.status().as_u16() {
+            200 if content_type == Some("text/markdown") => {}
+            401 | 403 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Reading this conversation requires orchestration:read.",
+                ));
+            }
+            404 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Conversation not found in this environment.",
+                ));
+            }
+            409 => {
+                return Err(io::Error::other(
+                    "This conversation has no saved messages from finished turns to export.",
+                ));
+            }
+            422 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "This provider does not support Markdown export.",
+                ));
+            }
+            _ => {
+                return Err(io::Error::other(format!(
+                    "The environment did not return a Markdown transcript (HTTP {}).",
+                    response.status()
+                )));
+            }
+        }
+        let bytes = self.download_bytes(response, 64 * 1024 * 1024).await?;
+        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub(super) async fn download_bytes(
+        &self,
+        mut response: ice::http::Response,
+        limit: usize,
+    ) -> io::Result<Vec<u8>> {
+        let unavailable = || io::Error::other("Could not read the file from this environment");
         let too_large = || {
             io::Error::other(format!(
                 "The remote file exceeds {} MiB",

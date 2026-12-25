@@ -70,15 +70,27 @@ async fn worktree_draft_and_delayed_fork_stay_with_their_origin()
 
     for (target, leave) in [("first", true), ("second", false)] {
         let _ = wb.select(project.clone(), Some("source".into()), &state);
+        let _ = wb.composer.seed_and_send("kept draft".into(), vec![], None);
         let _ = wb.update(
             Message::ThreadActions(thread_actions::Message::ForkFinished {
                 source: "source".into(),
-                result: Ok(target.into()),
+                point: ice::client::ForkPoint::BeforeRun {
+                    run_id: uuid::Uuid::new_v4(),
+                },
+                result: Ok((
+                    target.into(),
+                    Some(thread_actions::EditDraft {
+                        project: "p".into(),
+                        prompt: "first\nsecond".into(),
+                        files: Vec::new(),
+                    }),
+                )),
             }),
             &state,
             &mut settings,
         );
         assert_eq!(wb.thread.as_deref(), Some("source"));
+        assert_eq!(wb.composer.draft_prompt(), "kept draft");
         if leave {
             let _ = wb.select(project.clone(), None, &state);
             assert_eq!(wb.draft_checkout(&state, "p"), (true, "main", "ice/demo"));
@@ -89,7 +101,94 @@ async fn worktree_draft_and_delayed_fork_stay_with_their_origin()
         let _ = wb.sync(&state);
         assert_eq!(wb.thread.as_deref(), (!leave).then_some(target));
         assert!(wb.pending_fork.is_none());
+        if leave {
+            let _ = wb.select(project.clone(), Some(target.into()), &state);
+        }
+        assert_eq!(wb.composer.draft_prompt(), "first\nsecond");
+        assert!(wb.composer.pending().is_none());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_needs_a_checked_head_an_empty_draft_and_separate_confirmation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use checkout::Event as Choice;
+    use ice::client::{ForkPoint, RollbackTarget};
+    use ice::orchestration::RunStatus;
+
+    let dir = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(dir.path());
+    let mut state = Backend::default();
+    state.remote_fork = true;
+    state.remote_edit_from_here = true;
+    state.remote_rollback = true;
+    let ws = &mut state.workspace;
+    ws.add_project("p".into(), dir.path().into(), "Project".into(), None)?;
+    ws.open_thread(
+        "t".into(),
+        "p".into(),
+        "Thread".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = ws.thread_mut("t")?;
+    thread.begin("first".into(), "Original".into(), None)?;
+    thread.runs[0].finish(RunStatus::Completed, None);
+    let run_id = thread.runs[0].id;
+    let target = RollbackTarget {
+        before_run_id: run_id,
+        expected_last_run_id: run_id,
+    };
+    let mut wb = Workbench::default();
+    let _ = wb.select(
+        state.workspace.projects["p"].clone(),
+        Some("t".into()),
+        &state,
+    );
+    let open = Message::Transcript(transcript::Message::Fork {
+        thread_id: "t".into(),
+        point: ForkPoint::BeforeRun { run_id },
+    });
+    let _ = wb.update(open.clone(), &state, &mut settings);
+    let _ = wb.update_checkout(Choice::AskRollback, &state);
+    let _ = wb.update_checkout(Choice::ConfirmRollback, &state);
+    assert!(wb.thread_actions.forking.is_empty());
+    let checked = Choice::Checked {
+        source: "t".into(),
+        target,
+        available: true,
+    };
+    let _ = wb.update_checkout(checked.clone(), &state);
+    let _ = wb.update_checkout(Choice::ConfirmRollback, &state);
+    assert!(wb.thread_actions.forking.is_empty());
+    let _ = wb.composer.seed_and_send("existing".into(), vec![], None);
+    let _ = wb.update_checkout(Choice::AskRollback, &state);
+    let _ = wb.update_checkout(Choice::ConfirmRollback, &state);
+    assert!(wb.thread_actions.forking.is_empty());
+    assert_eq!(wb.composer.draft_prompt(), "existing");
+    let _ = wb.composer.seed_and_send(String::new(), vec![], None);
+    let _ = wb.update_checkout(Choice::AskRollback, &state);
+    let mut ui = Interface::new(Size::new(1100.0, 720.0)).await?;
+    let _ = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let mut changed = state.workspace.clone();
+    let thread = changed.thread_mut("t")?;
+    thread.begin("new".into(), "New prompt".into(), None)?;
+    thread.runs[1].finish(RunStatus::Completed, None);
+    std::mem::swap(&mut changed, &mut state.workspace);
+    let _ = wb.update_checkout(Choice::ConfirmRollback, &state);
+    assert!(wb.thread_actions.forking.is_empty());
+    std::mem::swap(&mut changed, &mut state.workspace);
+    let _ = wb.update_checkout(Choice::Cancel, &state);
+    let _ = wb.update(open, &state, &mut settings);
+    let _ = wb.update_checkout(checked, &state);
+    let _ = wb.update_checkout(Choice::AskRollback, &state);
+    assert!(wb.thread_actions.forking.is_empty());
+    let _ = wb.update_checkout(Choice::ConfirmRollback, &state);
+    assert!(wb.thread_actions.forking.contains("t"));
+    assert!(wb.checkout.as_ref().is_some_and(|dialog| dialog.reverting));
     Ok(())
 }
 
@@ -1983,11 +2082,20 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
                 left: 0.0,
                 width: 480.0,
             },
-            transcript::ForkButton::Ready,
+            transcript::ForkButton::ReadyWithEdit,
         )
     };
     let (layout, _) = ui.prepare(view(), None);
     let progress_point = layout.at(progress).ok_or("missing progress")?;
+    let prompt_actions = layout
+        .focusable
+        .iter()
+        .filter(|point| point.y < progress_point.y)
+        .collect::<Vec<_>>();
+    let [edit, copy_prompt] = prompt_actions.as_slice() else {
+        return Err("expected edit and copy on the user message".into());
+    };
+    assert!(edit.x < copy_prompt.x);
     let response_point = layout.at(response).ok_or("missing response")?;
     let actions: Vec<_> = layout
         .focusable
@@ -2015,13 +2123,16 @@ async fn each_completed_turn_has_one_footer_below_its_replies()
         .flat_map(|event| ui.prepare(view(), Some((Event::Mouse(event), point))).1)
         .collect::<Vec<_>>()
     };
+    assert!(matches!(click(**edit).as_slice(),
+        [transcript::Message::Fork { thread_id, point: ice::client::ForkPoint::BeforeRun { run_id: selected } }]
+        if thread_id == "thread" && *selected == run_id));
     assert!(
         matches!(click(*copy).as_slice(), [transcript::Message::CopyTurn(id)] if *id == run_id)
     );
     assert!(matches!(
         click(*fork).as_slice(),
-        [transcript::Message::Fork { thread_id, run_id: selected }]
-            if thread_id == "thread" && *selected == run_id
+        [transcript::Message::Fork { thread_id, point }]
+            if thread_id == "thread" && *point == ice::client::ForkPoint::from(run_id)
     ));
     Ok(())
 }
@@ -4236,6 +4347,10 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
         workspace: &workspace,
         providers: None,
         project_icons: &Default::default(),
+        export_access: Default::default(),
+        can_import_session: false,
+        can_migrate_session: false,
+        remote: false,
         project: Some("project"),
         thread: Some("main"),
         drafts: Vec::new(),

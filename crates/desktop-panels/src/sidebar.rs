@@ -1,6 +1,6 @@
 use ice_desktop_client::preferences::ProjectOrder;
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
@@ -34,11 +34,14 @@ use ice_desktop_client::requests::{pending_approval, pending_input};
 use ice_desktop_platform::notifications::{Observation, RequestKind};
 
 mod dialog;
+mod export;
 mod list;
 mod menu;
+mod migrations;
 pub use ice_ui::snooze;
 mod thread_row;
 
+pub use export::{Export, markdown_path, thread_exports};
 pub use list::{draft_heading, recent_project};
 
 pub const SEARCH: &str = "sidebar-search";
@@ -59,6 +62,10 @@ pub const SECTION_ARCHIVED: usize = 4;
 pub enum Navigation {
     Environment(ice_desktop_environments::Event),
     Scoped(uuid::Uuid, Box<Message>),
+    ImportSession(uuid::Uuid, String),
+    MigrateSession(uuid::Uuid, String, uuid::Uuid),
+    LoadMigration(uuid::Uuid, String),
+    OpenMigration(uuid::Uuid, String),
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +121,7 @@ pub enum Action {
         draft_id: String,
     },
     RegenerateTitle(String),
+    Export(uuid::Uuid, String, Export),
     InspectBranch(String),
 }
 
@@ -127,6 +135,10 @@ pub struct View<'a> {
     pub keybindings: &'a ice_desktop_client::keybindings::Keybindings,
     pub workspace: &'a Workspace,
     pub providers: Option<&'a ice::provider::ProviderCatalogs>,
+    pub export_access: ice::provider::SessionExports,
+    pub can_import_session: bool,
+    pub can_migrate_session: bool,
+    pub remote: bool,
     pub project_icons: &'a BTreeMap<String, iced::widget::image::Handle>,
     pub project: Option<&'a str>,
     pub thread: Option<&'a str>,
@@ -178,6 +190,7 @@ pub struct Sidebar {
     archived: bool,
     filter: Option<String>,
     menu: Option<(String, menu::Origin)>,
+    migration_links: OnceCell<migrations::Links>,
     dialog: Option<dialog::Dialog>,
     last_expanded_width: Cell<f32>,
     collapse_spring: Spring,
@@ -208,6 +221,7 @@ impl Default for Sidebar {
             archived: false,
             filter: None,
             menu: None,
+            migration_links: OnceCell::new(),
             dialog: None,
             last_expanded_width: Cell::new(style::rem(16.25)),
             collapse_spring: Spring::settled(1.0, SpringParams::SMOOTH),
@@ -426,6 +440,7 @@ impl Sidebar {
         let dialog_open = self.dialog.take().is_some();
         let menu_open = self.menu.take().is_some();
         if menu_open {
+            self.migration_links.take();
             self.menu_presence.snap(false);
         }
         menu_open || dialog_open
@@ -624,15 +639,9 @@ impl Sidebar {
     ) -> Element<'a, Message> {
         let origin = menu::Origin::Title;
         let regenerating = view.regenerating.contains(&thread.id);
-        let actions = self.menu_is_open(&thread.id, origin).then(|| {
-            menu::actions(
-                thread,
-                project,
-                view,
-                self.filter.as_deref(),
-                OffsetDateTime::now_utc(),
-            )
-        });
+        let actions = self
+            .menu_is_open(&thread.id, origin)
+            .then(|| menu::actions(thread, project, view, self, OffsetDateTime::now_utc()));
         let wt = i18n::workbench();
         let anchor = style::control_with(
             row![
@@ -696,6 +705,7 @@ impl Sidebar {
                 origin,
             } => {
                 self.menu = Some((thread_id, origin));
+                self.migration_links.take();
                 self.menu_presence.restart_open();
                 if origin != menu::Origin::Snooze {
                     return Action::InspectBranch(project_id);
@@ -708,6 +718,7 @@ impl Sidebar {
                     .is_some_and(|opened| opened == &(thread_id, origin))
                 {
                     self.menu = None;
+                    self.migration_links.take();
                     self.menu_presence.snap(false);
                 }
             }
@@ -737,6 +748,10 @@ impl Sidebar {
                 };
             }
             menu::Message::Regenerate(id) => return Action::RegenerateTitle(id),
+            menu::Message::Export(environment, id, kind) => {
+                return Action::Export(environment, id, kind);
+            }
+            menu::Message::Navigate(action) => return Action::Navigate(action),
             menu::Message::Filter(filter) => self.filter = filter,
             menu::Message::Copy(value) => return Action::Task(iced::clipboard::write(value)),
             menu::Message::Dialog(open) => self.dialog = Some(dialog::Dialog::new(open)),

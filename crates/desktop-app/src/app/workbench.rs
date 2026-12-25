@@ -36,6 +36,7 @@ pub(in crate::app) mod accessible;
 mod agents;
 mod checkout;
 mod checkout_watch;
+mod export;
 use ice_desktop_composer as composer;
 use sidebar::listed_ancestor;
 #[cfg(test)]
@@ -230,6 +231,7 @@ pub(super) enum Message {
     Agents(agents::Message),
     Details(details::Message),
     Checkout(checkout::Event),
+    Export(export::Event),
     CheckoutWatchReady,
     CheckoutChanged(PathBuf, CheckoutStats),
     RightPanel(right_panel::Message),
@@ -261,6 +263,12 @@ pub(super) enum Action {
     Retry,
 }
 
+struct PendingFork {
+    source: String,
+    target: String,
+    edit: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Workbench {
     pressed_thread: std::cell::Cell<Option<String>>,
@@ -271,7 +279,8 @@ pub(super) struct Workbench {
     gallery: Option<gallery::Gallery>,
     html_dialog: Option<HtmlDialog>,
     checkout: Option<checkout::Dialog>,
-    pending_fork: Option<(String, String)>,
+    export: Option<export::Dialog>,
+    pending_fork: Option<PendingFork>,
     transcript: transcript::Transcript,
     agents: agents::Agents,
     details: details::Details,
@@ -524,19 +533,37 @@ impl Workbench {
         }
         // A command reply and its shell snapshot travel on different connections.
         // Keep the source visible until the new thread is actually selectable.
-        let task = if let Some((source, target)) = &self.pending_fork
-            && workspace.threads.contains_key(target)
-            && self.thread.as_ref() == Some(source)
+        let task = if let Some(fork) = &self.pending_fork
+            && workspace.threads.contains_key(&fork.target)
+            && self.thread.as_ref() == Some(&fork.source)
             && self.picker.is_none()
             && !self.agents.active()
             && let Some(project) = self.project.clone()
         {
-            self.select(project, Some(target.clone()), state)
+            self.open_fork(project, fork.target.clone(), fork.edit, state)
         } else {
             self.sync_inner(state, false)
         };
         self.sync_draft_dock(previous_project.as_ref(), previous_thread.as_deref(), None);
         task
+    }
+
+    fn open_fork(
+        &mut self,
+        project: Project,
+        target: String,
+        edit: bool,
+        state: &Backend,
+    ) -> Task<Message> {
+        let select = self.select(project, Some(target), state);
+        if edit {
+            Task::batch([
+                select,
+                self.composer.focus_restored_draft().map(Message::Composer),
+            ])
+        } else {
+            select
+        }
     }
 
     fn after_leaving(
@@ -712,6 +739,10 @@ impl Workbench {
         state: &Backend,
         view: &sidebar::View<'_>,
     ) -> Option<Message> {
+        if self.export.is_some() {
+            return matches!(shortcut, Shortcut::Escape)
+                .then_some(Message::Export(export::Event::Close));
+        }
         if self.checkout.is_some() {
             return matches!(shortcut, Shortcut::Escape)
                 .then_some(Message::Checkout(checkout::Event::Cancel));
@@ -869,6 +900,7 @@ impl Workbench {
                 }
             }
             Message::Gallery(event) => self.update_gallery(event),
+            Message::Export(event) => self.update_export(event, state),
             Message::Html(event)
             | Message::Transcript(transcript::Message::Html(event))
             | Message::Agents(agents::Message::Transcript(transcript::Message::Html(event))) => {
@@ -1015,6 +1047,9 @@ impl Workbench {
                         Task::none()
                     }
                 }
+                sidebar::Action::Export(environment, thread_id, kind) => {
+                    self.open_export(environment, thread_id, kind, state)
+                }
                 sidebar::Action::Project(id) => match state.workspace.projects.get(&id) {
                     Some(project) => self.select(project.clone(), None, state),
                     None => Task::none(),
@@ -1053,7 +1088,7 @@ impl Workbench {
                 if self
                     .pending_fork
                     .as_ref()
-                    .is_some_and(|(_, id)| id == &target)
+                    .is_some_and(|fork| fork.target == target)
                 {
                     self.pending_fork = None;
                     self.notifications
@@ -1061,49 +1096,79 @@ impl Workbench {
                 }
                 Task::none()
             }
-            Message::ThreadActions(message) => match self.thread_actions.update(message) {
-                Some(thread_actions::Action::OpenFork { source, target })
-                    if self.thread.as_deref() == Some(&source)
-                        && !self.agents.active()
-                        && self.picker.is_none() =>
+            Message::ThreadActions(message) => {
+                if let thread_actions::Message::ForkFinished { source, .. } = &message
+                    && self.thread.as_ref() == Some(source)
+                    && self.checkout.as_ref().is_some_and(|form| form.reverting)
                 {
-                    if state.workspace.threads.contains_key(&target) {
-                        self.project.clone().map_or_else(Task::none, |project| {
-                            self.select(project, Some(target), state)
-                        })
-                    } else {
-                        self.pending_fork = Some((source, target.clone()));
-                        Task::future(async move {
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                            Message::ForkSnapshotTimeout(target)
-                        })
+                    self.checkout = None;
+                }
+                match self.thread_actions.update(message) {
+                    Some(thread_actions::Action::OpenFork {
+                        source,
+                        target,
+                        draft,
+                    }) => {
+                        let edit = draft.is_some();
+                        let restore = draft.map_or_else(Task::none, |draft| {
+                            self.composer
+                                .restore_edit_draft(
+                                    &state.workspace,
+                                    draft.project,
+                                    target.clone(),
+                                    &draft.prompt,
+                                    draft.files,
+                                )
+                                .map(Message::Composer)
+                        });
+                        let navigation = if self.thread.as_ref() != Some(&source)
+                            || self.agents.active()
+                            || self.picker.is_some()
+                        {
+                            Task::none()
+                        } else if state.workspace.threads.contains_key(&target) {
+                            self.project.clone().map_or_else(Task::none, |project| {
+                                self.open_fork(project, target, edit, state)
+                            })
+                        } else {
+                            self.pending_fork = Some(PendingFork {
+                                source,
+                                target: target.clone(),
+                                edit,
+                            });
+                            Task::future(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                                Message::ForkSnapshotTimeout(target)
+                            })
+                        };
+                        Task::batch([restore, navigation])
                     }
+                    Some(thread_actions::Action::Leave(leaving))
+                        if self.thread.as_deref() == Some(&leaving) =>
+                    {
+                        let Some(project) = &self.project else {
+                            return Action::Task(Task::none());
+                        };
+                        let (project, next) = Self::after_leaving(
+                            project,
+                            &leaving,
+                            &state.workspace,
+                            settings.preferences.auto_settle_threads,
+                        );
+                        self.select(project, next, state)
+                    }
+                    Some(thread_actions::Action::Failed { title, detail }) => {
+                        self.notifications.show_error_message(title, detail);
+                        Task::none()
+                    }
+                    Some(thread_actions::Action::TitleRegenerated) => {
+                        self.notifications
+                            .show_information_message(i18n::workbench().title_regenerated);
+                        Task::none()
+                    }
+                    _ => Task::none(),
                 }
-                Some(thread_actions::Action::Leave(leaving))
-                    if self.thread.as_deref() == Some(&leaving) =>
-                {
-                    let Some(project) = &self.project else {
-                        return Action::Task(Task::none());
-                    };
-                    let (project, next) = Self::after_leaving(
-                        project,
-                        &leaving,
-                        &state.workspace,
-                        settings.preferences.auto_settle_threads,
-                    );
-                    self.select(project, next, state)
-                }
-                Some(thread_actions::Action::Failed { title, detail }) => {
-                    self.notifications.show_error_message(title, detail);
-                    Task::none()
-                }
-                Some(thread_actions::Action::TitleRegenerated) => {
-                    self.notifications
-                        .show_information_message(i18n::workbench().title_regenerated);
-                    Task::none()
-                }
-                _ => Task::none(),
-            },
+            }
             Message::Dismiss if self.picker.is_some() => {
                 if self.picker.as_ref().is_some_and(|picker| !picker.is_busy()) {
                     self.picker = None;
@@ -1241,13 +1306,19 @@ impl Workbench {
                 })
             }
             Message::Checkout(event) => self.update_checkout(event, state),
-            Message::Transcript(transcript::Message::Fork { thread_id, run_id }) => {
+            Message::Transcript(transcript::Message::Fork { thread_id, point }) => {
                 if self.thread.as_ref() == Some(&thread_id)
-                    && state.can_fork()
+                    && !self.agents.active()
                     && !self.thread_actions.forking.contains(&thread_id)
+                    && self.pending_fork.is_none()
                 {
-                    self.composer.close_picker();
-                    self.checkout = Some(checkout::Dialog::fork(thread_id, run_id));
+                    let mut form = checkout::Dialog::fork(thread_id, point);
+                    if form.ready(state, &self.composer) {
+                        self.composer.close_picker();
+                        let check = form.check_rollback(state);
+                        self.checkout = Some(form);
+                        return Action::Task(check);
+                    }
                 }
                 Task::none()
             }
@@ -1616,6 +1687,20 @@ impl Workbench {
     pub(super) fn show_settings_error(&mut self, error: String) {
         self.notifications
             .show_error_message(i18n::workbench().settings_title, error);
+    }
+
+    pub(super) fn show_session_omissions(&mut self, count: usize) {
+        self.notifications
+            .show_information_message(&i18n::current().session_omissions(count));
+    }
+
+    pub(super) fn show_migration_notice(&mut self, message: &str, failed: bool) {
+        if failed {
+            self.notifications
+                .show_error_message(i18n::workbench().migrate_title, message.to_owned());
+        } else {
+            self.notifications.show_information_message(message);
+        }
     }
 
     pub(super) fn language_changed(
@@ -2200,6 +2285,10 @@ impl Workbench {
             workspace: &state.workspace,
             providers: state.providers.as_ref(),
             project_icons: &state.project_icons,
+            export_access: state.export_access(),
+            can_import_session: state.can_import_session(),
+            can_migrate_session: state.can_migrate_session(),
+            remote: state.remote.is_some(),
             project: self.project.as_ref().map(|project| project.id.as_str()),
             thread: self
                 .thread
@@ -2222,6 +2311,7 @@ impl Workbench {
     fn can_jump(&self) -> bool {
         self.sidebar.can_jump()
             && self.checkout.is_none()
+            && self.export.is_none()
             && self.right_panel.layout() != right_panel::Layout::Expanded
             && !self.composer.picker_open()
             && matches!(
@@ -2457,6 +2547,7 @@ impl Workbench {
             layers = layers.push(titlebar::resize_border().map(Message::Titlebar));
         }
         let base = self.checkout_overlay(layers.into(), state, cs);
+        let base = self.export_overlay(base, cs);
         let base = self.search.palette(
             base,
             search::PaletteContext {
@@ -3091,9 +3182,15 @@ impl Workbench {
                             || self
                                 .pending_fork
                                 .as_ref()
-                                .is_some_and(|(source, _)| source == &thread.id)
+                                .is_some_and(|fork| fork.source == thread.id)
                         {
                             transcript::ForkButton::Pending
+                        } else if state.can_edit_from_here()
+                            && thread.can_edit_history()
+                            && pending.is_none()
+                            && self.composer.can_edit_history()
+                        {
+                            transcript::ForkButton::ReadyWithEdit
                         } else {
                             transcript::ForkButton::Ready
                         }

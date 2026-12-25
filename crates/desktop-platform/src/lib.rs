@@ -16,18 +16,51 @@ pub mod updates;
 #[derive(Clone, Debug)]
 pub enum DraftFile {
     Selected(std::path::PathBuf),
+    Restored {
+        directory: std::sync::Arc<tempfile::TempDir>,
+        path: std::path::PathBuf,
+    },
     #[cfg(windows)]
     Pasted(std::sync::Arc<tempfile::TempPath>),
 }
 
 impl DraftFile {
+    /// Keep the original name and a private copy for as long as any draft uses it.
+    pub fn restore(
+        attachment: &ice::orchestration::Attachment,
+        input: impl std::io::Read,
+    ) -> std::io::Result<Self> {
+        use ice::client::{MAX_ATTACHMENT_BYTES, valid_attachment_name};
+        use std::io;
+        if !valid_attachment_name(&attachment.name) || attachment.bytes > MAX_ATTACHMENT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid attachment name or size",
+            ));
+        }
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(&attachment.name);
+        let mut output = std::fs::File::create_new(&path)?;
+        let bytes = io::copy(&mut input.take(attachment.bytes + 1), &mut output)?;
+        if bytes != attachment.bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Attachment size changed",
+            ));
+        }
+        Ok(Self::Restored {
+            directory: directory.into(),
+            path,
+        })
+    }
+
     pub fn is_image(&self) -> bool {
         image::ImageFormat::from_path(self.path()).is_ok()
     }
 
     pub fn path(&self) -> &std::path::Path {
         match self {
-            Self::Selected(path) => path,
+            Self::Selected(path) | Self::Restored { path, .. } => path,
             #[cfg(windows)]
             Self::Pasted(path) => path,
         }

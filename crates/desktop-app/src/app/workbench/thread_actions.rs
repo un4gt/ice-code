@@ -1,11 +1,46 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ice::orchestration::ThreadMutation;
+use ice::client::{ForkPoint, MAX_ATTACHMENTS, RollbackTarget, WorkspaceStrategy};
+use ice::orchestration::{Attachment, ThreadMutation};
 use ice_code_server::local::Session;
+use ice_desktop_platform::DraftFile;
 use iced::Task;
-use uuid::Uuid;
 
-use crate::app::{backend, i18n};
+use crate::app::{backend, i18n, settings::providers::remote::Remote};
+
+pub(super) enum Destination {
+    New(WorkspaceStrategy),
+    InPlace(RollbackTarget),
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) struct EditDraft {
+    pub project: String,
+    pub prompt: String,
+    pub files: Vec<DraftFile>,
+}
+
+async fn restore_file(
+    attachment: Attachment,
+    session: Option<&Session>,
+    remote: Option<&Remote>,
+) -> Result<DraftFile, String> {
+    if let Some(remote) = remote {
+        let bytes = remote
+            .attachment_bytes(attachment.id)
+            .await
+            .map_err(|error| error.to_string())?;
+        return backend::blocking(move || DraftFile::restore(&attachment, bytes.as_slice())).await;
+    }
+    let path = session
+        .and_then(|session| session.attachment_file(&attachment))
+        .ok_or_else(|| i18n::composer().workspace_unavailable.to_owned())?;
+    backend::blocking(move || {
+        let file = std::fs::File::open(path)?;
+        DraftFile::restore(&attachment, file)
+    })
+    .await
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
@@ -24,15 +59,23 @@ pub(in crate::app) enum Message {
     },
     ForkFinished {
         source: String,
-        result: Result<String, String>,
+        point: ForkPoint,
+        result: Result<(String, Option<EditDraft>), String>,
     },
 }
 
 pub(super) enum Action {
     Leave(String),
-    OpenFork { source: String, target: String },
+    OpenFork {
+        source: String,
+        target: String,
+        draft: Option<EditDraft>,
+    },
     TitleRegenerated,
-    Failed { title: &'static str, detail: String },
+    Failed {
+        title: &'static str,
+        detail: String,
+    },
 }
 
 #[derive(Default)]
@@ -122,13 +165,32 @@ impl ThreadActions {
         )
     }
 
-    pub(super) fn fork(
+    pub(super) fn edit_or_fork(
         &mut self,
         backend: &backend::Backend,
         source: String,
-        run: Uuid,
-        strategy: Option<ice::client::WorkspaceStrategy>,
+        point: ForkPoint,
+        destination: Destination,
     ) -> Task<Message> {
+        let edit = if let ForkPoint::BeforeRun { run_id } = point {
+            let Some(thread) = backend.workspace.threads.get(&source) else {
+                return Task::none();
+            };
+            let Some(run) = thread
+                .runs
+                .iter()
+                .find(|run| run.id == run_id && run.has_editable_prompt())
+            else {
+                return Task::none();
+            };
+            Some((
+                thread.project_id.clone(),
+                run.prompt.clone(),
+                run.attachments.clone(),
+            ))
+        } else {
+            None
+        };
         if !self.forking.insert(source.clone()) {
             return Task::none();
         }
@@ -137,14 +199,57 @@ impl ThreadActions {
         let thread_id = source.clone();
         Task::perform(
             async move {
-                match (remote, session) {
-                    (Some(remote), _) => remote.fork_thread(&thread_id, run, strategy).await,
-                    (_, Some(session)) => session.fork_thread_in(&thread_id, run, strategy).await,
-                    _ => Err(std::io::Error::other("Workspace disconnected")),
-                }
-                .map_err(|error| error.to_string())
+                // Prepare every attachment before creating either the thread or a checkout.
+                let draft = if let Some((project, prompt, attachments)) = edit {
+                    if attachments.len() > MAX_ATTACHMENTS {
+                        return Err(i18n::current().max_attachments_error(MAX_ATTACHMENTS));
+                    }
+                    let mut files = Vec::with_capacity(attachments.len());
+                    for attachment in attachments {
+                        let name = attachment.name.clone();
+                        let file = restore_file(attachment, session.as_ref(), remote.as_ref())
+                            .await
+                            .map_err(|error| format!("{name} — {error}"))?;
+                        files.push(file);
+                    }
+                    Some(EditDraft {
+                        project,
+                        prompt,
+                        files,
+                    })
+                } else {
+                    None
+                };
+                let target = match destination {
+                    Destination::InPlace(target) => {
+                        match (remote, session) {
+                            (Some(remote), _) => remote.rollback(&thread_id, target).await,
+                            (_, Some(session)) => session.rollback(&thread_id, target).await,
+                            _ => Err(std::io::Error::other("Workspace disconnected")),
+                        }
+                        .map_err(|error| error.to_string())?;
+                        thread_id
+                    }
+                    Destination::New(strategy) => match (remote, session) {
+                        (Some(remote), _) => {
+                            remote.fork_thread(&thread_id, point, Some(strategy)).await
+                        }
+                        (_, Some(session)) => {
+                            session
+                                .fork_thread_in(&thread_id, point, Some(strategy))
+                                .await
+                        }
+                        _ => Err(std::io::Error::other("Workspace disconnected")),
+                    }
+                    .map_err(|error| error.to_string())?,
+                };
+                Ok((target, draft))
             },
-            move |result| Message::ForkFinished { source, result },
+            move |result| Message::ForkFinished {
+                source,
+                point,
+                result,
+            },
         )
     }
 
@@ -179,12 +284,24 @@ impl ThreadActions {
                     },
                 });
             }
-            Message::ForkFinished { source, result } => {
+            Message::ForkFinished {
+                source,
+                point,
+                result,
+            } => {
                 self.forking.remove(&source);
                 return Some(match result {
-                    Ok(target) => Action::OpenFork { source, target },
+                    Ok((target, draft)) => Action::OpenFork {
+                        source,
+                        target,
+                        draft,
+                    },
                     Err(detail) => Action::Failed {
-                        title: wt.could_not_fork_response,
+                        title: if matches!(point, ForkPoint::BeforeRun { .. }) {
+                            wt.edit_failed
+                        } else {
+                            wt.could_not_fork_response
+                        },
                         detail,
                     },
                 });

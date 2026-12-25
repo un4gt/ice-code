@@ -124,7 +124,7 @@ pub enum Message {
     },
     Fork {
         thread_id: String,
-        run_id: Uuid,
+        point: ice::client::ForkPoint,
     },
     OpenLink(String),
     OpenThread(String),
@@ -185,6 +185,7 @@ pub enum Message {
 pub enum ForkButton {
     Hidden,
     Ready,
+    ReadyWithEdit,
     Pending,
 }
 
@@ -1045,18 +1046,23 @@ impl Transcript {
             }
             previous_run = Some(run);
             if !run.is_system_delivery() {
-                content = content.push(cards.prompt(
-                    thread_id,
-                    cards::UserMessage {
-                        id: &run.message_id,
-                        text: &run.prompt,
-                        time: &run.requested_at,
-                        attachments: &run.attachments,
-                        show_steer_marker: false,
-                    },
-                    formatted(&run.message_id, &run.prompt),
-                    session,
-                ));
+                content = content.push(
+                    cards.prompt(
+                        thread_id,
+                        cards::UserMessage {
+                            id: &run.message_id,
+                            text: &run.prompt,
+                            time: &run.requested_at,
+                            attachments: &run.attachments,
+                            edit_run: (fork == ForkButton::ReadyWithEdit
+                                && run.has_editable_prompt())
+                            .then_some(run.id),
+                            show_steer_marker: false,
+                        },
+                        formatted(&run.message_id, &run.prompt),
+                        session,
+                    ),
+                );
             }
 
             let entries = build_run_items(run, workspace);
@@ -1113,6 +1119,7 @@ impl Transcript {
                             text: &message.text,
                             time: &message.created_at,
                             attachments: &message.attachments,
+                            edit_run: None,
                             show_steer_marker,
                         },
                         formatted(&message.id, &message.text),

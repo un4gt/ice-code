@@ -52,6 +52,7 @@ pub enum Message {
     DeleteStash(Uuid),
     Comment(usize, String),
     OpenCitation(String),
+    ResolveRestoredSkills(Target),
     RemoveReference(usize),
     Edit(text_editor::Action),
     Undo,
@@ -211,6 +212,8 @@ struct Draft {
     selection: model_picker::Selection,
     sending: bool,
     pending: Option<PendingSubmission>,
+    // The command can succeed before the new thread reaches the sidebar.
+    awaiting_thread: bool,
     compact_request: Option<Uuid>,
     stopping: Option<Uuid>,
 }
@@ -418,6 +421,59 @@ impl Composer {
         self.focus()
     }
 
+    pub fn can_restore_in_place(&self) -> bool {
+        let draft = self.current();
+        draft.can_edit_queue()
+            && draft.text.text().is_empty()
+            && draft.files.is_empty()
+            && draft.references.is_empty()
+            && !draft.fresh_context
+    }
+
+    pub fn can_edit_history(&self) -> bool {
+        self.current().can_edit_queue()
+    }
+
+    /// A fork can finish after navigation or before its first workspace snapshot.
+    /// Seed only the new thread and leave the active composer and its focus alone.
+    pub fn restore_edit_draft(
+        &mut self,
+        workspace: &Workspace,
+        project: String,
+        thread: String,
+        prompt: &str,
+        files: Vec<DraftFile>,
+    ) -> Task<Message> {
+        let target = Target {
+            project,
+            thread: Some(thread),
+        };
+        let draft = self.drafts.entry(target.clone()).or_default();
+        if !draft.can_edit_queue() || draft.preview().is_some() {
+            return Task::none();
+        }
+        draft.awaiting_thread = target
+            .thread
+            .as_ref()
+            .is_some_and(|id| !workspace.threads.contains_key(id));
+        let (text, references) = prompt_context::extract(prompt);
+        draft.references = references;
+        draft.text = Default::default();
+        if !text.is_empty() {
+            draft.text.restore_prompt(text);
+        }
+        match self.update_message(
+            Message::Picked {
+                target,
+                files: Ok(files),
+            },
+            None,
+        ) {
+            Action::Task(task) => task,
+            _ => Task::none(),
+        }
+    }
+
     pub fn seed_and_send(
         &mut self,
         prompt: String,
@@ -445,6 +501,18 @@ impl Composer {
             Some(context) => self.send(context, false),
             None => Action::Task(self.focus()),
         }
+    }
+
+    pub fn focus_restored_draft(&self) -> Task<Message> {
+        if let Some(target) = &self.active
+            && self.current().text.text().contains('$')
+        {
+            return Task::batch([
+                self.focus(),
+                Task::done(Message::ResolveRestoredSkills(target.clone())),
+            ]);
+        }
+        self.focus()
     }
 
     pub fn focus(&self) -> Task<Message> {
@@ -722,6 +790,11 @@ impl Composer {
                 {
                     draft.skill_request = None;
                     self.suggestions = None;
+                }
+            }
+            Message::ResolveRestoredSkills(target) => {
+                if self.active.as_ref() == Some(&target) {
+                    return self.after_text_edit(context.as_ref(), true);
                 }
             }
             Message::Recall { newer } => {
@@ -1450,15 +1523,19 @@ impl Composer {
         if !workspace.projects.is_empty() {
             let active = self.active.as_ref();
             self.drafts.retain(|target, draft| {
+                let known = target
+                    .thread
+                    .as_ref()
+                    .is_none_or(|id| workspace.threads.contains_key(id));
+                if known {
+                    draft.awaiting_thread = false;
+                }
                 active == Some(target)
                     || draft.sending
                     || draft.choosing
                     || draft.pending.is_some()
                     || (workspace.projects.contains_key(&target.project)
-                        && target
-                            .thread
-                            .as_deref()
-                            .is_none_or(|id| workspace.threads.contains_key(id)))
+                        && (known || draft.awaiting_thread))
             });
         }
         self.prune_thumbnails();

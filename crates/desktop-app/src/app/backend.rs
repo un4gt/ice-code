@@ -46,6 +46,11 @@ pub(super) struct Backend {
     pub remote: Option<super::settings::providers::remote::Remote>,
     pub remote_environment: Option<ice::environment::EnvironmentIdentity>,
     pub remote_fork: bool,
+    pub remote_edit_from_here: bool,
+    pub remote_rollback: bool,
+    pub remote_thread_export: bool,
+    pub remote_agent_sessions: bool,
+    pub remote_migration_preflight: bool,
     pub remote_worktree: bool,
     pub workspace: Workspace,
     pub project_icons: BTreeMap<String, image::Handle>,
@@ -55,8 +60,48 @@ pub(super) struct Backend {
 }
 
 impl Backend {
+    pub(super) fn can_access_agent_sessions(&self) -> bool {
+        self.session.is_some()
+            || (self.remote_agent_sessions
+                && self.remote.as_ref().is_some_and(|remote| {
+                    remote.allows("orchestration:read") && remote.allows("orchestration:operate")
+                }))
+    }
+
+    pub(super) fn can_migrate_session(&self) -> bool {
+        // Both the source's migrationReady and the destination's preflightMigration
+        // require the newer protocol. Older servers can still import native history.
+        self.can_access_agent_sessions()
+            && (self.session.is_some() || self.remote_migration_preflight)
+    }
+
+    pub(super) fn can_import_session(&self) -> bool {
+        self.can_access_agent_sessions()
+            && self.remote.as_ref().is_none_or(|remote| {
+                remote.allows("providers:manage") && remote.allows("filesystem:read")
+            })
+    }
+
+    pub(super) fn export_access(&self) -> ice::provider::SessionExports {
+        if let Some(remote) = &self.remote {
+            let read = self.remote_thread_export && remote.allows("orchestration:read");
+            return ice::provider::SessionExports {
+                markdown: read,
+                codex_copy: read && remote.allows("orchestration:operate"),
+            };
+        }
+        ice::provider::SessionExports {
+            markdown: self.session.is_some(),
+            codex_copy: self.session.is_some(),
+        }
+    }
+
     pub(super) fn can_fork(&self) -> bool {
         self.session.is_some() || self.remote_fork
+    }
+
+    pub(super) fn can_edit_from_here(&self) -> bool {
+        self.session.is_some() || (self.remote_fork && self.remote_edit_from_here)
     }
 
     pub(super) fn can_create_worktree(&self) -> bool {

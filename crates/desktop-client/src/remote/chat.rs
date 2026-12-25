@@ -58,6 +58,8 @@ fn thread_header(header: &Value) -> io::Result<Thread> {
         "updated_at":header["updatedAt"], "branch":header["branch"],
         "metadata":{"model_options":options, "archived_at":header["archivedAt"], "settled_at":header["settledAt"],
             "activated_at":header["unsettledAt"],"pinned_at":header["pinnedAt"],
+            "pin_order_key":header["pinOrderKey"],"active_order_key":header["activeOrderKey"],
+            "imported_from":header["importedFrom"],
             "worktree_path":header["worktreePath"],
             "parent_thread":header["forkedFrom"]["threadId"],
             "snoozed_at":header["snoozedAt"],"snoozed_until":header["snoozedUntil"],
@@ -89,6 +91,7 @@ fn projection(value: &Value) -> io::Result<Thread> {
                 serde_json::from_value(entry["interactionMode"].clone())?;
         }
         run.error = entry["error"].as_str().map(str::to_owned);
+        run.remote_edit_blocked = entry["iceEditablePrompt"] == false;
         run.remote_diff_turn_count = entry["iceDiffTurnCount"]
             .as_u64()
             .and_then(|value| usize::try_from(value).ok())
@@ -142,7 +145,7 @@ fn projection(value: &Value) -> io::Result<Thread> {
                     message["text"].as_str().unwrap_or_default().to_owned(),
                     message.get("context"),
                 )?;
-                let attachments = message["attachments"]
+                let attachments: Vec<_> = message["attachments"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -153,6 +156,11 @@ fn projection(value: &Value) -> io::Result<Thread> {
                     })
                     .collect();
                 if message["id"] == entry["userMessageId"] {
+                    // A projection can contain an attachment type this client cannot restore.
+                    // Never offer a destructive edit of a partial prompt.
+                    run.remote_edit_blocked |= message["attachments"]
+                        .as_array()
+                        .is_some_and(|files| files.len() != attachments.len());
                     run.prompt = text;
                     run.attachments = attachments;
                 } else if let Some(id) = message["id"].as_str() {
@@ -219,6 +227,36 @@ fn projection(value: &Value) -> io::Result<Thread> {
         .unwrap_or_default()
         .min(thread.runs.len());
     Ok(thread)
+}
+
+#[test]
+fn remote_shell_and_thread_projection_preserve_migration_origin_and_sidebar_order() -> io::Result<()>
+{
+    let origin = json!({
+        "environmentId": Uuid::new_v4(), "threadId":"source", "handoffId":"migration:sample"
+    });
+    let mut header = json!({
+        "id":"copy", "projectId":"p", "title":"Test",
+        "modelSelection":{"instanceId":"codex","model":"fixture"},
+        "createdAt":"2026-01-01T00:00:00Z", "updatedAt":"2026-01-01T00:00:00Z",
+        "importedFrom":origin, "pinOrderKey":"a0", "activeOrderKey":"a1"
+    });
+    let workspace = shell(&json!({"projects":[],"threads":[header]}))?;
+    let detail = projection(&json!({"thread":header,"runs":[],"messages":[]}))?;
+    for thread in [workspace.threads["copy"].as_ref(), &detail] {
+        assert_eq!(
+            serde_json::to_value(&thread.metadata.imported_from)?,
+            origin
+        );
+        assert_eq!(thread.metadata.pin_order_key.as_deref(), Some("a0"));
+        assert_eq!(thread.metadata.active_order_key.as_deref(), Some("a1"));
+    }
+    header
+        .as_object_mut()
+        .expect("test header")
+        .remove("importedFrom");
+    assert!(thread_header(&header)?.metadata.imported_from.is_none());
+    Ok(())
 }
 
 #[test]
@@ -446,7 +484,7 @@ impl Remote {
     pub async fn fork_thread(
         &self,
         source: &str,
-        run: Uuid,
+        point: impl Into<ice::client::ForkPoint>,
         strategy: Option<ice::client::WorkspaceStrategy>,
     ) -> io::Result<String> {
         let target = Uuid::new_v4().to_string();
@@ -455,11 +493,53 @@ impl Remote {
             json!({
                 "type":"thread.fork", "commandId":Uuid::new_v4(),
                 "sourceThreadId":source, "targetThreadId":target,
-                "sourcePoint":{"type":"run","runId":run}, "workspaceStrategy":strategy
+                "sourcePoint":point.into(), "workspaceStrategy":strategy
             }),
         )
         .await?;
         Ok(target)
+    }
+
+    pub async fn export_codex_copy(
+        &self,
+        thread_id: &str,
+        expected_last_run_id: Uuid,
+    ) -> io::Result<ice::client::CodexCopy> {
+        let result = self
+            .request(
+                "orchestration.exportCodexCopy",
+                json!({"threadId":thread_id, "expectedLastRunId":expected_last_run_id}),
+            )
+            .await?;
+        serde_json::from_value(result).map_err(io::Error::other)
+    }
+
+    pub async fn can_rollback(
+        &self,
+        thread: &str,
+        target: ice::client::RollbackTarget,
+    ) -> io::Result<bool> {
+        let response = self.request("orchestration.dispatchCommand", json!({
+            "type":"thread.rollback.check", "commandId":Uuid::new_v4(), "threadId":thread,
+            "beforeRunId":target.before_run_id, "expectedLastRunId":target.expected_last_run_id
+        })).await?;
+        Ok(response["available"] == true)
+    }
+
+    pub async fn rollback(
+        &self,
+        thread: &str,
+        target: ice::client::RollbackTarget,
+    ) -> io::Result<()> {
+        self.call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type":"thread.rollback", "commandId":Uuid::new_v4(), "threadId":thread,
+                "beforeRunId":target.before_run_id, "expectedLastRunId":target.expected_last_run_id
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn retry_unsent(&self, thread: &str, run: Uuid) -> io::Result<()> {

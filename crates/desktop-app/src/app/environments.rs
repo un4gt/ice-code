@@ -38,7 +38,7 @@ impl Desktop {
         Some(backend.environment()?.id)
     }
 
-    fn resolve(&self, id: Uuid) -> Option<Option<u64>> {
+    pub(super) fn resolve(&self, id: Uuid) -> Option<Option<u64>> {
         if self
             .backend
             .environment()
@@ -103,7 +103,7 @@ impl Desktop {
         })
     }
 
-    fn environment_items(&self) -> impl Iterator<Item = (Item, &Backend)> {
+    pub(super) fn environment_items(&self) -> impl Iterator<Item = (Item, &Backend)> {
         std::iter::once(None)
             .chain(self.remotes.keys().copied().map(Some))
             .filter_map(|generation| {
@@ -180,7 +180,15 @@ impl Desktop {
         workbench: &'a Workbench,
         backend: &'a Backend,
     ) -> sidebar::View<'a> {
+        let prepare_links = |owner: &Workbench, view: &sidebar::View<'_>| {
+            owner.sidebar.prepare_migration_links(
+                view,
+                self.environment_items()
+                    .map(|(item, state)| (item, &state.workspace)),
+            );
+        };
         let mut view = workbench.sidebar_view(backend, &self.settings);
+        prepare_links(workbench, &view);
         view.environments = self.overview();
         if view.environments.is_none() || self.switcher.filter.is_some() {
             return view;
@@ -194,6 +202,7 @@ impl Desktop {
                 continue;
             }
             let mut peer = owner.sidebar_view(state, &self.settings);
+            prepare_links(owner, &peer);
             peer.thread = None;
             peer.project = None;
             for draft in &mut peer.drafts {
@@ -349,6 +358,18 @@ impl Desktop {
     pub(super) fn navigate(&mut self, navigation: sidebar::Navigation) -> Task<Message> {
         match navigation {
             sidebar::Navigation::Environment(event) => self.environment_event(event),
+            sidebar::Navigation::ImportSession(environment, project) => {
+                self.scan_sessions(environment, project)
+            }
+            sidebar::Navigation::MigrateSession(environment, thread, last_run) => {
+                self.choose_destination(environment, thread, last_run)
+            }
+            sidebar::Navigation::OpenMigration(environment, thread) => {
+                self.open_migration_thread(environment, thread, false)
+            }
+            sidebar::Navigation::LoadMigration(environment, thread) => {
+                self.open_migration_thread(environment, thread, true)
+            }
             sidebar::Navigation::Scoped(id, message) => {
                 let Some(target) = self.resolve(id) else {
                     return Task::none();
@@ -361,6 +382,62 @@ impl Desktop {
                     workbench::Message::Sidebar(*message),
                 ))
             }
+        }
+    }
+
+    fn open_migration_thread(
+        &mut self,
+        environment: Uuid,
+        thread: String,
+        start_migration: bool,
+    ) -> Task<Message> {
+        let target = self.resolve(environment).filter(|generation| {
+            self.item(*generation).is_some_and(|item| item.online)
+                && self
+                    .workspace(*generation)
+                    .is_some_and(|(_, backend)| backend.workspace.threads.contains_key(&thread))
+        });
+        let Some(target) = target else {
+            let active = self
+                .settings
+                .active_connection()
+                .and_then(|id| self.remotes.get_mut(&id))
+                .map_or(&mut self.workbench, |remote| &mut remote.workbench);
+            active.show_migration_notice(super::i18n::workbench().session_changed, true);
+            return Task::none();
+        };
+        let open = self.open_workspace_thread(target, thread.clone());
+        if start_migration
+            && let Some(generation) = target
+            && self.settings.active_connection() == target
+            && let Some(remote) = self.remotes.get_mut(&generation)
+        {
+            let migrate = remote
+                .migrate_when_loaded(&thread)
+                .map(move |event| Message::Remote(generation, event));
+            return Task::batch([open, migrate]);
+        }
+        open
+    }
+
+    pub(super) fn open_workspace_thread(&mut self, env: Option<u64>, id: String) -> Task<Message> {
+        if !self.select_workspace(env) {
+            return Task::none();
+        }
+        self.settings.update(super::settings::Message::Close);
+        if let Some(g) = env {
+            let Some(remote) = self.remotes.get_mut(&g) else {
+                return Task::none();
+            };
+            let open = remote
+                .workbench
+                .open_thread_from_settings(id, &remote.backend)
+                .map(workbench::remote::Event::Workbench);
+            Task::batch([open, remote.subscribe()]).map(move |e| Message::Remote(g, e))
+        } else {
+            self.workbench
+                .open_thread_from_settings(id, &self.backend)
+                .map(Message::Workbench)
         }
     }
 

@@ -353,6 +353,36 @@ impl DraftText {
         self.move_to(cursor);
     }
 
+    pub(super) fn restore_prompt(&mut self, prompt: String) {
+        if !prompt.contains("-thread://") {
+            self.perform(Action::Edit(Edit::Paste(prompt.into())));
+            return;
+        }
+        let mut offset = 0;
+        for (range, id) in ice::prompt_context::thread_mentions(&prompt) {
+            let link = &prompt[range.clone()];
+            let Some((label, _)) = link
+                .strip_prefix('[')
+                .and_then(|text| text.rsplit_once("]("))
+            else {
+                continue;
+            };
+            if offset < range.start {
+                self.perform(Action::Edit(Edit::Paste(
+                    prompt[offset..range.start].to_owned().into(),
+                )));
+            }
+            let title = label.replace("\\[", "[").replace("\\]", "]");
+            self.insert_thread_mark(id, title, link.to_owned(), "", "");
+            offset = range.end;
+        }
+        if offset < prompt.len() {
+            self.perform(Action::Edit(Edit::Paste(
+                prompt[offset..].to_owned().into(),
+            )));
+        }
+    }
+
     pub(super) fn insert_thread(
         &mut self,
         environment: &ice::environment::EnvironmentIdentity,
@@ -376,7 +406,7 @@ impl DraftText {
             title
         };
         let link = environment.thread_markdown_link(&thread.id, &title);
-        let mut start = self.cursor().position;
+        let start = self.cursor().position;
         let (leading, reuse_space) = {
             let Some(line) = self.line(start.line) else {
                 return;
@@ -397,21 +427,29 @@ impl DraftText {
             }),
         });
         let prefix = if leading { " " } else { "" };
+        self.insert_thread_mark(thread.id.clone(), title, link, prefix, " ");
+    }
+
+    fn insert_thread_mark(
+        &mut self,
+        id: String,
+        title: String,
+        link: String,
+        prefix: &str,
+        suffix: &str,
+    ) {
+        let mut start = self.cursor().position;
         let label = format!(
             "\u{2009}\u{2003}\u{2009}{}\u{2009}",
             ice_desktop_client::short(&title, 40)
         );
-        let inserted = format!("{prefix}{label} ");
+        let inserted = format!("{prefix}{label}{suffix}");
         self.perform_edit_or_motion(Action::Edit(Edit::Paste(inserted.into())));
         start.column += prefix.len();
         self.add_mark(Mark {
             start,
             length: label.len(),
-            kind: MarkKind::Thread {
-                id: thread.id.clone(),
-                title,
-                link,
-            },
+            kind: MarkKind::Thread { id, title, link },
         });
     }
 

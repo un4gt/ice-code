@@ -11,7 +11,9 @@ use shadcn_iced::{
 };
 use time::OffsetDateTime;
 
-use super::{DraftRow, Message as SidebarMessage, View, dialog, short, snooze};
+use super::{
+    DraftRow, Export, Message as SidebarMessage, Navigation, Sidebar, View, dialog, short, snooze,
+};
 use crate::{i18n, motion, style};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,8 @@ pub enum Message {
     },
     Dialog(dialog::Open),
     Regenerate(String),
+    Export(uuid::Uuid, String, Export),
+    Navigate(Navigation),
     Filter(Option<String>),
     Copy(String),
 }
@@ -166,7 +170,7 @@ pub(super) fn draft_actions<'a>(
         .item(discard)
 }
 
-fn project_settings(project: &Project) -> ice_ui::menu::Item<SidebarMessage> {
+pub(super) fn project_settings(project: &Project) -> ice_ui::menu::Item<SidebarMessage> {
     item(i18n::workbench().menu_project_settings)
         .icon(lucide::SETTINGS)
         .on_select(SidebarMessage::Menu(Message::ProjectSettings(
@@ -178,7 +182,7 @@ pub(super) fn actions<'a>(
     thread: &Thread,
     project: &Project,
     view: &View<'_>,
-    filter: Option<&str>,
+    owner: &Sidebar,
     now: OffsetDateTime,
 ) -> Menu<'a, SidebarMessage> {
     let locale = i18n::current();
@@ -268,7 +272,7 @@ pub(super) fn actions<'a>(
             .on_select(SidebarMessage::Menu(Message::Regenerate(thread.id.clone())))
     };
     let unread = thread.metadata.unread;
-    let (filter_label, next_filter) = if filter == Some(project.id.as_str()) {
+    let (filter_label, next_filter) = if owner.filter.as_deref() == Some(project.id.as_str()) {
         (wt.menu_show_all_projects.to_owned(), None)
     } else {
         (
@@ -295,7 +299,7 @@ pub(super) fn actions<'a>(
     } else {
         archive
     };
-    actions
+    actions = actions
         .separator()
         .item(
             item(wt.menu_rename_thread)
@@ -327,7 +331,34 @@ pub(super) fn actions<'a>(
             lucide::COPY,
             wt.menu_copy,
             copy_items(thread, project, view, branch),
-        )
+        );
+    let exports = super::thread_exports(thread, view.providers, view.export_access);
+    if let Some(environment) = view.environment
+        && (exports.markdown || exports.codex_copy)
+    {
+        let select =
+            |kind| SidebarMessage::Menu(Message::Export(environment.id, thread.id.clone(), kind));
+        let mut options = menu();
+        if exports.markdown {
+            options = options.item(
+                item(wt.export_markdown)
+                    .icon(lucide::FILE_TEXT)
+                    .on_select(select(Export::Markdown)),
+            );
+        }
+        if exports.codex_copy
+            && let Some(last) = thread.runs.last()
+        {
+            options = options.item(
+                item(wt.export_codex_copy)
+                    .icon(lucide::GIT_FORK)
+                    .on_select(select(Export::CodexCopy(last.id))),
+            );
+        }
+        actions = actions.sub_with_icon(lucide::DOWNLOAD, wt.menu_export, options);
+    }
+    owner
+        .migration_actions(actions, thread, view)
         .item(project_settings(project))
         .separator()
         .item(archive)

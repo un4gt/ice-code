@@ -35,6 +35,7 @@ pub(in crate::app) struct Workspace {
     retrying: bool,
     loaded_thread: Option<String>,
     pending_jump: Option<(String, String)>,
+    pending_migration: Option<Uuid>,
     search_request: Option<Handle>,
 }
 
@@ -43,11 +44,17 @@ impl Workspace {
         self.workbench.terminal.disconnect();
         self.offline = true;
         self.backend.remote_fork = false;
+        self.backend.remote_edit_from_here = false;
+        self.backend.remote_rollback = false;
+        self.backend.remote_thread_export = false;
+        self.backend.remote_agent_sessions = false;
+        self.backend.remote_migration_preflight = false;
         self.backend.remote_worktree = false;
         self.watched = None;
         self.retrying = false;
         self.search_request = None;
         self.pending_jump = None;
+        self.pending_migration = None;
         if let Some(remote) = &self.backend.remote {
             remote.offline();
         }
@@ -68,6 +75,11 @@ impl Workspace {
         self.offline = false;
         let operate = remote.allows("orchestration:operate");
         self.backend.remote_fork = operate && snapshot.thread_fork;
+        self.backend.remote_edit_from_here = snapshot.edit_from_here;
+        self.backend.remote_rollback = operate && snapshot.conversation_rollback;
+        self.backend.remote_thread_export = snapshot.thread_export;
+        self.backend.remote_agent_sessions = snapshot.agent_sessions;
+        self.backend.remote_migration_preflight = snapshot.agent_session_migration_preflight;
         self.backend.remote_worktree =
             operate && snapshot.worktree_launch && remote.allows("source-control:write");
         self.backend.remote_environment =
@@ -163,6 +175,34 @@ impl Workspace {
         self.subscribe()
     }
 
+    pub fn migrate_when_loaded(&mut self, id: &str) -> Task<Event> {
+        if self.workbench.thread.as_deref() != Some(id) || self.offline {
+            return Task::none();
+        }
+        // Shell rows do not carry turns or queued prompts. Bind the request to
+        // this exact subscription so switching threads cannot migrate another.
+        if self.loaded_thread.as_deref() != Some(id) {
+            self.pending_migration = self.watched.as_ref().map(|watch| watch.token);
+            return Task::none();
+        }
+        if self.backend.can_migrate_session()
+            && let Some(environment) = self.backend.environment()
+            && let Some(thread) = self.backend.workspace.threads.get(id)
+            && !self.workbench.sidebar.is_nested(thread)
+            && thread.metadata.archived_at.is_none()
+            && thread.queued.is_empty()
+            && let Some(run) = thread.runs.last()
+        {
+            let action = sidebar::Navigation::MigrateSession(environment.id, id.to_owned(), run.id);
+            return Task::done(Event::Workbench(Message::Sidebar(
+                sidebar::Message::Navigate(action),
+            )));
+        }
+        self.workbench
+            .show_migration_notice(i18n::workbench().session_changed, true);
+        Task::none()
+    }
+
     pub fn detail(
         &mut self,
         token: Uuid,
@@ -187,6 +227,9 @@ impl Workspace {
                     .threads
                     .insert(id.clone(), (*thread).into());
                 let sync = self.workbench.sync(&self.backend).map(Event::Workbench);
+                if self.pending_migration.take() == Some(token) {
+                    return Task::batch([sync, self.migrate_when_loaded(&id)]);
+                }
                 if let Some((target, message)) = self.pending_jump.take()
                     && target == id
                 {
@@ -197,6 +240,7 @@ impl Workspace {
                 sync
             }
             Err(error) => {
+                self.pending_migration = None;
                 if !self.retrying {
                     self.workbench
                         .notifications
@@ -214,6 +258,15 @@ impl Workspace {
 
     pub fn update(&mut self, message: Message, settings: &mut Settings) -> Action {
         match &message {
+            Message::Sidebar(sidebar::Message::Navigate(sidebar::Navigation::MigrateSession(
+                _,
+                id,
+                _,
+            ))) if settings.active_connection() != Some(self.generation)
+                || self.workbench.thread.as_ref() != Some(id) =>
+            {
+                Action::Task(Task::none())
+            }
             Message::Composer(
                 composer::Message::Send
                 | composer::Message::SendAlternate
@@ -602,6 +655,14 @@ async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
         run.finish(RunStatus::Completed, None);
     }
     let run = source.runs[0].id;
+    let attachment = ice::orchestration::Attachment {
+        id: Uuid::new_v4(),
+        name: "原文.txt".into(),
+        kind: ice::orchestration::AttachmentKind::File,
+        bytes: 7,
+        mime_type: None,
+    };
+    source.runs[0].attachments.push(attachment.clone());
     fs::write(temp.path().join("workspace.json"), serde_json::to_vec(&ws)?)?;
     let session = Session::open_with_config(
         temp.path(),
@@ -619,7 +680,83 @@ async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
     let snapshot = tokio::time::timeout(Duration::from_secs(10), snapshots.next())
         .await?
         .ok_or("missing snapshot")??;
-    assert!(snapshot.thread_fork && snapshot.worktree_launch);
+    assert!(
+        snapshot.thread_fork
+            && snapshot.edit_from_here
+            && snapshot.worktree_launch
+            && snapshot.conversation_rollback
+            && snapshot.thread_export
+            && snapshot.agent_sessions
+            && snapshot.agent_session_migration_preflight
+    );
+    // A background connection only has shell metadata. The server can still
+    // prepare the full text, without granting access to private agent history.
+    let mut background = Workspace::default();
+    let _ = background.snapshot(1, &owner, &snapshot, false);
+    assert!(background.backend.can_import_session());
+    assert!(background.backend.can_migrate_session());
+    background.backend.remote_migration_preflight = false;
+    assert!(background.backend.can_import_session());
+    assert!(!background.backend.can_migrate_session());
+    let _ = background.snapshot(2, &chat, &snapshot, false);
+    assert!(!background.backend.can_import_session());
+    assert!(background.backend.can_migrate_session());
+    assert_eq!(background.backend.workspace.projects["p"].root, root);
+    let latest = ws.threads["t"].runs[1].id;
+    let migration = chat.prepare_migration("t", latest).await?;
+    assert_eq!(migration.environment_id, session.environment().id);
+    assert_eq!(migration.messages.len(), 4);
+    assert_eq!(migration.messages[0].text, "first");
+    assert_eq!(migration.messages[3].text, "second");
+    assert!(!serde_json::to_string(&migration)?.contains(&attachment.name));
+    assert!(chat.prepare_migration("t", run).await.is_err());
+    assert!(chat.scan_agent_sessions("p").await.is_err());
+    // Opening a remote shell row must wait for the subscribed thread. The
+    // migration chooser receives the running turn, never a previous run.
+    background.workbench.thread = Some("t".into());
+    let _ = background.subscribe();
+    let token = background
+        .watched
+        .as_ref()
+        .ok_or("missing subscription")?
+        .token;
+    let _ = background.migrate_when_loaded("t");
+    assert_eq!(background.pending_migration, Some(token));
+    let mut live = ws.threads["t"].as_ref().clone();
+    live.begin("live".into(), "live".into(), None)?;
+    let running = live.runs.last().ok_or("missing active turn")?.id;
+    let task = background.detail(token, "t".into(), Ok(Box::new(live)));
+    let mut events = iced_runtime::task::into_stream(task).ok_or("missing navigation")?;
+    let selected = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(action) = events.next().await {
+            if let iced_runtime::Action::Output(Event::Workbench(Message::Sidebar(
+                sidebar::Message::Navigate(sidebar::Navigation::MigrateSession(env, id, head)),
+            ))) = action
+            {
+                return Some((env, id, head));
+            }
+        }
+        None
+    })
+    .await?;
+    assert_eq!(
+        selected,
+        Some((session.environment().id, "t".into(), running))
+    );
+    assert!(background.pending_migration.is_none());
+    background.offline();
+    assert!(!background.backend.can_migrate_session());
+    // The sidebar only has a header. Export must still read the full saved conversation.
+    let markdown = chat.export_thread_markdown("t").await?;
+    assert_eq!(markdown, session.export_thread_markdown("t").await?);
+    assert!(markdown.contains("first") && markdown.contains("second"));
+    assert!(markdown.contains(&attachment.name));
+    let rollback = ice::client::RollbackTarget {
+        before_run_id: run,
+        expected_last_run_id: ws.threads["t"].runs[1].id,
+    };
+    assert!(!owner.can_rollback("t", rollback).await?);
+    assert!(owner.rollback("t", rollback).await.is_err());
     let separate = WorkspaceStrategy::worktree("HEAD".into(), Some("ice/test".into()));
     assert!(
         chat.fork_thread("t", run, Some(separate.clone()))
@@ -627,6 +764,48 @@ async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
             .is_err()
     );
     assert!(owner.fork_thread("t", Uuid::new_v4(), None).await.is_err());
+    // Restore through the same path as a Desktop edit on a remote environment.
+    // A missing original must fail before the server creates a thread.
+    let mut state = Backend::default();
+    state.remote = Some(chat.clone());
+    state.workspace = ws;
+    let mut actions = super::thread_actions::ThreadActions::default();
+    let edit = |actions: &mut super::thread_actions::ThreadActions| {
+        let task = actions.edit_or_fork(
+            &state,
+            "t".into(),
+            ice::client::ForkPoint::BeforeRun { run_id: run },
+            super::thread_actions::Destination::New(WorkspaceStrategy::Root { branch: None }),
+        );
+        iced_runtime::task::into_stream(task).ok_or("missing edit request")
+    };
+    let Some(iced_runtime::Action::Output(failed)) = edit(&mut actions)?.next().await else {
+        return Err("missing failure".into());
+    };
+    assert!(
+        matches!(actions.update(failed), Some(super::thread_actions::Action::Failed {detail,..}) if detail.contains(&attachment.name))
+    );
+    assert_eq!(session.snapshot()?.threads.len(), 1);
+    let original = session.attachment_file(&attachment).ok_or("missing path")?;
+    fs::create_dir_all(original.parent().ok_or("missing parent")?)?;
+    fs::write(&original, "content")?;
+    let Some(iced_runtime::Action::Output(done)) = edit(&mut actions)?.next().await else {
+        return Err("missing fork".into());
+    };
+    let Some(super::thread_actions::Action::OpenFork {
+        target: edit,
+        draft: Some(draft),
+        ..
+    }) = actions.update(done)
+    else {
+        return Err("expected a restored draft".into());
+    };
+    assert_eq!(draft.prompt, "first");
+    assert_eq!(draft.files.len(), 1);
+    let copy = draft.files[0].path();
+    assert_ne!(copy, original);
+    assert_eq!(copy.file_name(), original.file_name());
+    assert_eq!(fs::read_to_string(copy)?, "content");
     let same = chat.fork_thread("t", run, None).await?;
     let target = owner.fork_thread("t", run, Some(separate)).await?;
     assert!(
@@ -657,7 +836,8 @@ async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
     fs::write(checkout.join("sample"), "isolated")?;
     assert_eq!(fs::read_to_string(root.join("sample"))?, "dirty");
     let saved = session.snapshot()?;
-    assert_eq!(saved.threads.len(), 3);
+    assert_eq!(saved.threads.len(), 4);
+    assert!(saved.threads[&edit].runs.is_empty());
     assert_eq!(saved.threads["t"].runs.len(), 2);
     assert_eq!(saved.threads[&same].branch.as_deref(), Some("main"));
     assert!(saved.threads[&same].metadata.worktree_path.is_none());

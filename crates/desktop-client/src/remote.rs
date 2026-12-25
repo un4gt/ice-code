@@ -1,5 +1,6 @@
 mod chat;
 mod files;
+mod sessions;
 pub mod terminal;
 pub mod usage;
 
@@ -50,6 +51,11 @@ pub struct Snapshot {
     pub label: String,
     pub project_provider_mutation: bool,
     pub thread_fork: bool,
+    pub edit_from_here: bool,
+    pub conversation_rollback: bool,
+    pub thread_export: bool,
+    pub agent_sessions: bool,
+    pub agent_session_migration_preflight: bool,
     pub worktree_launch: bool,
     pub preferences: Preferences,
     pub providers: ProviderCatalogs,
@@ -327,10 +333,23 @@ impl Remote {
             request(&mut socket, 1, method, payload).await?;
             let result = receive(&mut socket).await?;
             if result["exit"]["_tag"] != "Success" {
-                let message = result["exit"]["cause"][0]["defect"]
+                let cause = &result["exit"]["cause"][0];
+                let message = cause["error"]["message"]
                     .as_str()
+                    .or_else(|| cause["defect"].as_str())
                     .unwrap_or("Remote server rejected the operation");
-                return Err(io::Error::other(message.to_owned()));
+                let kind = if !method.starts_with("agentSessions.") {
+                    io::ErrorKind::Other
+                } else if cause["error"]["retryable"] == true || cause["retryable"] == true {
+                    io::ErrorKind::WouldBlock
+                } else if message.starts_with("Permission required:") {
+                    io::ErrorKind::PermissionDenied
+                } else {
+                    // A valid failure response is a server rejection. Lost
+                    // responses and transport errors must remain retryable.
+                    io::ErrorKind::InvalidInput
+                };
+                return Err(io::Error::new(kind, message.to_owned()));
             }
             Ok(result["exit"]["value"].clone())
         })
@@ -382,6 +401,11 @@ impl Remote {
                             let capabilities = &config["environment"]["capabilities"];
                             state.project_provider_mutation = capabilities["projectProviderMutation"] == true;
                             state.thread_fork = capabilities["threadFork"] == true;
+                            state.edit_from_here = capabilities["editFromHere"] == true;
+                            state.conversation_rollback = capabilities["conversationRollback"] == true;
+                            state.thread_export = capabilities["threadExport"] == true;
+                            state.agent_sessions = capabilities["agentSessions"] == true;
+                            state.agent_session_migration_preflight = capabilities["agentSessionMigrationPreflight"] == true;
                             state.worktree_launch = capabilities["worktreeLaunch"] == true;
                             state.label = self.display_label.as_deref()
                                 .or_else(|| config["environment"]["label"].as_str())

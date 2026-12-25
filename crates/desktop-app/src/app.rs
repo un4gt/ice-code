@@ -20,6 +20,7 @@ use ice_ui::{brand, motion, scrolling, style, titlebar};
 
 mod backend;
 mod environments;
+mod sessions;
 mod windows;
 mod workbench;
 
@@ -45,6 +46,7 @@ enum Message {
     Workbench(workbench::Message),
     Remote(u64, workbench::remote::Event),
     Environment(ice_desktop_environments::Event),
+    Sessions(sessions::Event),
     Usage(usage::Message),
     Window(windows::Message),
     SystemTheme(iced::theme::Mode),
@@ -93,6 +95,8 @@ struct Desktop {
     workbench: Workbench,
     remotes: std::collections::BTreeMap<u64, workbench::remote::Workspace>,
     switcher: ice_desktop_environments::State,
+    sessions: Option<sessions::Dialog>,
+    migrations: sessions::Migrations,
     usage: usage::Usage,
     settings: Settings,
     updater: updates::Updater,
@@ -157,6 +161,7 @@ pub fn run_with_log_level(
         let refresh_cli = settings
             .refresh_cli_command()
             .map(|message| Message::Workbench(workbench::Message::Settings(message)));
+        let migrations = sessions::Migrations::load(&userdata);
         let mut desktop = Desktop {
             #[cfg(windows)]
             pending_activation: None,
@@ -169,6 +174,8 @@ pub fn run_with_log_level(
             workbench,
             remotes: Default::default(),
             switcher: Default::default(),
+            sessions: None,
+            migrations,
             usage: usage::Usage::default(),
             windows,
             motion_clock: motion::Clock::default(),
@@ -224,6 +231,7 @@ pub fn run_with_log_level(
         .subscription(|desktop: &Desktop| {
             iced::Subscription::batch([
                 Windows::subscription().map(Message::Window),
+                desktop.migrations.subscription(),
                 iced::Subscription::run(html_render::changes).map(|_| Message::HtmlFrame),
                 desktop.updater.subscription().map(Message::Update),
                 #[cfg(windows)]
@@ -351,6 +359,11 @@ impl Desktop {
         let refresh = !matches!(&message, Message::Accessibility(_)) && !self.closing;
         let mode = self.settings.preferences.notification_mode;
         let task = self.dispatch(message);
+        let task = if let Some(open) = self.open_ready_session() {
+            Task::batch([task, open])
+        } else {
+            task
+        };
         self.settings.sync_theme(&self.backend.workspace.themes);
         self.sync_top_modal_presences();
         if !was_animating && self.is_animating() {
@@ -377,6 +390,7 @@ impl Desktop {
         }
         match message {
             Message::Update(event) => self.handle_update_event(event),
+            Message::Sessions(event) => self.update_sessions(event),
             Message::Usage(event) => {
                 let save = matches!(
                     event,
@@ -907,6 +921,15 @@ impl Desktop {
             }
             return Task::none();
         }
+        if self.sessions.is_some()
+            && let windows::Message::KeyPress(id, press) = &message
+            && self.windows.is_main(*id)
+        {
+            if press.key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
+                return self.update_sessions(sessions::Event::Close);
+            }
+            return Task::none();
+        }
         if let windows::Message::Focus(id, focused) = &message
             && self.windows.is_main(*id)
         {
@@ -1096,27 +1119,7 @@ impl Desktop {
                             .map(|record| (key, record));
                         Task::none()
                     }
-                    Target::Thread(env, id) => {
-                        if !self.select_workspace(env) {
-                            return Task::none();
-                        }
-                        self.settings.update(settings::Message::Close);
-                        if let Some(g) = env {
-                            let Some(remote) = self.remotes.get_mut(&g) else {
-                                return Task::none();
-                            };
-                            let open = remote
-                                .workbench
-                                .open_thread_from_settings(id, &remote.backend)
-                                .map(workbench::remote::Event::Workbench);
-                            Task::batch([open, remote.subscribe()])
-                                .map(move |e| Message::Remote(g, e))
-                        } else {
-                            self.workbench
-                                .open_thread_from_settings(id, &self.backend)
-                                .map(Message::Workbench)
-                        }
-                    }
+                    Target::Thread(env, id) => self.open_workspace_thread(env, id),
                 };
                 Task::batch([self.windows.focus_main().map(Message::Window), open])
             }
@@ -1132,8 +1135,9 @@ impl Desktop {
             .flatten()
             .and_then(|overview| overview.picker(self.windows.main_size, colors));
         let usage_mounted = self.usage.is_mounted() && self.windows.is_main(id);
+        let sessions = self.sessions.as_ref().filter(|_| self.windows.is_main(id));
         let mut layers = iced::widget::Stack::new().push(motion::inert(
-            picker.is_none() && !usage_mounted,
+            picker.is_none() && !usage_mounted && sessions.is_none(),
             self.workspace_view(id),
         ));
         if usage_mounted {
@@ -1146,6 +1150,16 @@ impl Desktop {
         }
         if let Some(picker) = picker {
             layers = layers.push(picker.map(Message::Environment));
+        }
+        if let Some(sessions) = sessions {
+            layers = layers.push(tab_order(sessions.view(colors).map(Message::Sessions)));
+        } else if self.windows.is_main(id)
+            && !usage_mounted
+            && !self.settings.is_mounted()
+            && !self.switcher.is_open()
+            && let Some(pending) = self.migrations.view()
+        {
+            layers = layers.push(pending);
         }
         if self.update_dialog_presence.is_mounted()
             && let Some(dialog) = self

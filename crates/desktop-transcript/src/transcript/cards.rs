@@ -37,6 +37,7 @@ pub(super) struct UserMessage<'a> {
     pub(super) text: &'a str,
     pub(super) time: &'a str,
     pub(super) attachments: &'a [Attachment],
+    pub(super) edit_run: Option<Uuid>,
     pub(super) show_steer_marker: bool,
 }
 
@@ -73,6 +74,7 @@ impl Cards<'_> {
                 text: &pending.prompt,
                 time: &pending.time,
                 attachments: &[],
+                edit_run: None,
                 show_steer_marker: false,
             },
             formatted,
@@ -238,20 +240,31 @@ impl Cards<'_> {
         }
         let show_time = preferences.show_timestamps && !message.time.is_empty();
         let time = show_time.then(|| time_label(message.time, preferences.time_format, cs));
-        let content: Element<'a, Message> = if !message.text.is_empty() {
-            HoverReveal::new(
-                card,
-                copy(
-                    &ice::prompt_context::readable(message.text),
-                    tt.copy_message,
-                ),
+        let edit = message.edit_run.map(|run_id| {
+            style::icon_button(
+                lucide::PENCIL,
+                tt.edit_from_here,
+                ButtonStyle::Quiet,
+                Some(Message::Fork {
+                    thread_id: thread.to_owned(),
+                    point: ice::client::ForkPoint::BeforeRun { run_id },
+                }),
             )
-            .pinned(time)
-            .width(Length::Shrink)
-            .align(Horizontal::Right)
-            .spacing(size * 0.5)
-            .footer_spacing(4.0)
-            .into()
+        });
+        let copy = (!message.text.is_empty()).then(|| {
+            copy(
+                &ice::prompt_context::readable(message.text),
+                tt.copy_message,
+            )
+        });
+        let content: Element<'a, Message> = if edit.is_some() || copy.is_some() {
+            HoverReveal::new(card, row![edit, copy].align_y(Center).spacing(2))
+                .pinned(time)
+                .width(Length::Shrink)
+                .align(Horizontal::Right)
+                .spacing(size * 0.5)
+                .footer_spacing(4.0)
+                .into()
         } else {
             if let Some(time) = time {
                 card = card.push(time);
@@ -873,9 +886,11 @@ pub(super) fn turn_footer<'a>(
                     tt.fork_from_response
                 },
                 ButtonStyle::Quiet,
-                (fork == ForkButton::Ready).then(|| Message::Fork {
-                    thread_id: thread.to_owned(),
-                    run_id: run.id,
+                matches!(fork, ForkButton::Ready | ForkButton::ReadyWithEdit).then(|| {
+                    Message::Fork {
+                        thread_id: thread.to_owned(),
+                        point: run.id.into(),
+                    }
                 }),
             )
         });

@@ -705,8 +705,7 @@ impl Sidebar {
         let open = owner.menu_is_open(&thread.id, menu::Origin::Sidebar);
         let snooze_open = owner.menu_is_open(&thread.id, menu::Origin::Snooze);
         let progress = owner.menu_presence.progress();
-        let actions =
-            open.then(|| menu::actions(thread, project, context, owner.filter.as_deref(), now));
+        let actions = open.then(|| menu::actions(thread, project, context, owner, now));
         let row = thread_row::view(
             entry,
             context,
@@ -861,7 +860,7 @@ pub(super) fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<
         } else {
             style::ui_font()
         });
-    style::control_with(
+    let select = style::control_with(
         row![view.project_icon(project), name]
             .align_y(Center)
             .spacing(7)
@@ -875,8 +874,30 @@ pub(super) fn project_row<'a>(project: &'a Project, view: &View<'a>) -> Element<
     .width(Fill)
     .size(Size::Sm)
     .padding_x(7.0)
-    .on_press(Message::Project(project.id.clone()))
-    .into()
+    .on_press(Message::Project(project.id.clone()));
+    let Some(environment) = view.environment.filter(|_| view.can_import_session) else {
+        return select.into();
+    };
+    let wt = i18n::workbench();
+    let trigger = style::control_with(lucide::CHEVRON_DOWN.sized(13), ButtonStyle::Quiet)
+        .size(Size::Xs)
+        .padding_x(5.0);
+    let actions = menu()
+        .item(
+            item(wt.import_session)
+                .icon(lucide::HISTORY)
+                .on_select(Message::Navigate(super::Navigation::ImportSession(
+                    environment.id,
+                    project.id.clone(),
+                ))),
+        )
+        .item(menu::project_settings(project));
+    let more = dropdown_menu(tooltip(trigger, wt.project_actions), actions).align(Align::End);
+    row![select, more]
+        .align_y(Center)
+        .spacing(2)
+        .width(Fill)
+        .into()
 }
 
 fn working_summary(count: usize, projects: Vec<&Project>, cs: Colors) -> Element<'static, Message> {

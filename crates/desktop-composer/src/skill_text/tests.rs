@@ -9,6 +9,18 @@ use iced::{
 };
 use std::sync::Arc;
 
+#[test]
+fn restored_prompt_preserves_links_and_places_the_caret_after_the_last_chip() {
+    let link = r"[修复 \[UI\]](ice-thread://v1/env/other)";
+    let text = format!("检查 [main.rs](src/main.rs)\n`{link}` {link}");
+    let mut draft = DraftText::default();
+    draft.restore_prompt(text.clone());
+    assert_eq!(draft.marks.len(), 2);
+    assert_eq!(draft.prompt(), text);
+    draft.perform(Action::Edit(Edit::Insert('!')));
+    assert_eq!(draft.prompt(), format!("{text}!"));
+}
+
 fn skill() -> Result<Skill, serde_json::Error> {
     serde_json::from_value(
         serde_json::json!({"name":"git-commit","enabled":true,"path":"skills/git-commit", "scope":"user", "description":"Complete instructions for git-commit"}),
