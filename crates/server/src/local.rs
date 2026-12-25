@@ -287,6 +287,51 @@ impl Session {
         self.0.subagent_thread(thread, path).await
     }
 
+    pub async fn export_thread_markdown(&self, id: &str) -> io::Result<String> {
+        // Hold the immutable thread snapshot, not the workspace lock, during formatting.
+        let thread = self
+            .0
+            .read(|workspace| workspace.threads.get(id).cloned())?
+            .filter(|thread| !thread.is_side_chat() && !thread.is_subagent())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Conversation not found."))?;
+        let supported = self
+            .0
+            .catalog
+            .borrow()
+            .get(&thread.model.instance_id)
+            .is_some_and(|provider| provider.driver.session_exports().markdown);
+        if !supported {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Markdown export is unavailable for this conversation's provider.",
+            ));
+        }
+        tokio::task::spawn_blocking(move || ice::orchestration::export::markdown(&thread))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    pub async fn export_codex_copy(
+        &self,
+        id: &str,
+        expected_last_run_id: Uuid,
+    ) -> io::Result<ice::client::CodexCopy> {
+        let (native_id, cwd) = self.0.export_codex_copy(id, expected_last_run_id).await?;
+        Ok(ice::client::CodexCopy { native_id, cwd })
+    }
+
+    pub async fn can_rollback(
+        &self,
+        id: &str,
+        target: ice::client::RollbackTarget,
+    ) -> io::Result<bool> {
+        self.0.can_rollback(id, target).await
+    }
+
+    pub async fn rollback(&self, id: &str, target: ice::client::RollbackTarget) -> io::Result<()> {
+        self.0.rollback(id, target).await.map(|_| ())
+    }
+
     pub async fn fork_thread(&self, thread_id: &str, run_id: Uuid) -> io::Result<String> {
         self.fork_thread_in(thread_id, run_id, None).await
     }
@@ -294,11 +339,11 @@ impl Session {
     pub async fn fork_thread_in(
         &self,
         thread_id: &str,
-        run_id: Uuid,
+        point: impl Into<ice::client::ForkPoint>,
         strategy: Option<ice::client::WorkspaceStrategy>,
     ) -> io::Result<String> {
         let request = crate::orchestration::transfer::ForkRequest {
-            run_id: Some(run_id),
+            point: point.into(),
             strategy,
             ..Default::default()
         };

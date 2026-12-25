@@ -168,6 +168,13 @@ pub enum ProviderDriver {
     Acp,
 }
 
+/// Reading saved Ice messages and writing a provider-native copy are separate capabilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionExports {
+    pub markdown: bool,
+    pub codex_copy: bool,
+}
+
 pub struct InstanceEdit {
     pub driver: ProviderDriver,
     pub display_name: String,
@@ -179,6 +186,27 @@ pub struct InstanceEdit {
 }
 
 impl ProviderDriver {
+    pub fn supports_session_migration(self) -> bool {
+        matches!(
+            self,
+            Self::Codex | Self::Claude | Self::Pi | Self::OpenCode | Self::Antigravity
+        )
+    }
+
+    pub fn session_exports(self) -> SessionExports {
+        match self {
+            Self::Codex => SessionExports {
+                markdown: true,
+                codex_copy: true,
+            },
+            Self::Claude | Self::Pi | Self::OpenCode | Self::Antigravity => SessionExports {
+                markdown: true,
+                codex_copy: false,
+            },
+            Self::Acp => SessionExports::default(),
+        }
+    }
+
     pub fn has_launch_settings(self) -> bool {
         matches!(self, Self::Claude | Self::Pi | Self::Antigravity)
     }

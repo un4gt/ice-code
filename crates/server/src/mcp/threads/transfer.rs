@@ -73,7 +73,7 @@ pub(super) async fn call(context: &Context<'_>, input: Input) -> Result<Value> {
             .fork_thread(
                 id,
                 crate::orchestration::transfer::ForkRequest {
-                    run_id,
+                    point: run_id.map(ice::client::ForkPoint::from).unwrap_or_default(),
                     title: input.title,
                     created_by_agent: true,
                     ..Default::default()

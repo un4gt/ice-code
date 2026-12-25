@@ -216,6 +216,7 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
         "lineage": { "parentThreadId": parent, "relationshipToParent": parent.map(|_| if thread.metadata.delegated_task.is_some() {"subagent"} else {"fork"}),
             "rootThreadId": parent.unwrap_or(&thread.id), "sideChat":thread.is_side_chat() },
         "activeProviderThreadId": thread.native_id, "forkedFrom": forked_from, "createdAt": thread.created_at,
+        "importedFrom": thread.metadata.imported_from,
         "updatedAt": thread.updated_at, "archivedAt": thread.metadata.archived_at,
         "settledOverride": settled_override,
         "titleRegeneration":thread.metadata.title_regeneration,
@@ -423,6 +424,7 @@ pub(super) fn thread_projection(
     let mut messages = Vec::new();
     let mut subagents = Vec::new();
     let mut seen_subagents = std::collections::HashSet::new();
+    let rollback_start = crate::orchestration::rollback::first_candidate(thread);
     let history = thread.runs.iter().enumerate().filter_map(|(index, run)| {
         // Visible ordinals count inherited messages and omit hidden turns.
         // getTurnDiff instead indexes the unfiltered local slice.
@@ -430,15 +432,23 @@ pub(super) fn thread_projection(
             .checked_sub(thread.metadata.inherited_runs)
             .filter(|_| run.diff.is_some())
             .map(|n| n + 1);
-        Some((run, run.chat_message_id()?, None, count))
+        Some((
+            run,
+            run.chat_message_id()?,
+            None,
+            count,
+            index >= rollback_start,
+        ))
     });
     let queue = thread
         .queued
         .iter()
         .enumerate()
-        .map(|(i, q)| (&q.run, q.run.message_id.as_str(), Some(i + 1), None));
+        .map(|(i, q)| (&q.run, q.run.message_id.as_str(), Some(i + 1), None, false));
     let retryable = thread.retryable_unsent().map(|run| run.id);
-    for (index, (run, message_id, queue_position, turn_count)) in history.chain(queue).enumerate() {
+    for (index, (run, message_id, queue_position, turn_count, can_rollback)) in
+        history.chain(queue).enumerate()
+    {
         let mut projected_run = json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
             "providerInstanceId": run.model.instance_id,
@@ -449,6 +459,8 @@ pub(super) fn thread_projection(
             "queuePosition":queue_position, "queueHeld":thread.metadata.queue_held,
             "icePendingQuestions":run.questions, "icePendingApprovals":run.approvals,
             "iceContextUsage":run.context_usage,
+            "iceEditablePrompt":queue_position.is_none() && thread.can_edit_history() && run.has_editable_prompt(),
+            "iceCanRollback":can_rollback,
             "requestedAt": run.requested_at, "startedAt": run.started_at,
             "completedAt": run.completed_at, "checkpointId": null, "contextHandoffId": null,
         });

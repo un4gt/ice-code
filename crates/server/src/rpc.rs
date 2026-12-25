@@ -6,7 +6,6 @@ use actix_web::{
 };
 use actix_ws::{AggregatedMessage, Session};
 use futures_util::StreamExt;
-use ice::orchestration::timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -15,6 +14,52 @@ use tokio::time::sleep;
 use crate::{ServerState, auth};
 
 pub(crate) const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct IncomingMigration {
+    project_id: String,
+    migration: ice::client::SessionMigration,
+    expected_target: Option<ice::client::MigrationTarget>,
+}
+
+pub(super) async fn accept_migration(
+    request: HttpRequest,
+    body: web::Json<IncomingMigration>,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    let Some(client) = state.auth.session(&request)? else {
+        return Ok(auth::unauthorized("missing_credential"));
+    };
+    if !client.allows("orchestration:read") || !client.allows("orchestration:operate") {
+        return Ok(HttpResponse::Forbidden()
+            .json(json!({"error":"Reading and operating conversations is required."})));
+    }
+    if !request
+        .headers()
+        .get("x-t3-orchestration-protocol")
+        .is_some_and(|value| value == "2")
+    {
+        return Ok(HttpResponse::BadRequest()
+            .json(json!({"error":"Orchestration protocol version 2 is required."})));
+    }
+    let input = body.into_inner();
+    let session = crate::local::Session(state.orchestration.clone());
+    match session
+        .receive_migration(&input.project_id, input.migration, input.expected_target)
+        .await
+    {
+        Ok(result) => Ok(HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .json(result)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Ok(HttpResponse::ServiceUnavailable().json(json!({"error":error.to_string()})))
+        }
+        Err(error) => {
+            Ok(HttpResponse::UnprocessableEntity().json(json!({"error":error.to_string()})))
+        }
+    }
+}
 
 #[cfg(test)]
 mod antigravity_tests;
@@ -76,6 +121,34 @@ pub(super) async fn thread_snapshot(
     state: web::Data<ServerState>,
 ) -> Result<HttpResponse, Error> {
     serve_thread_snapshot(request, &thread_id, &state, false)
+}
+
+pub(super) async fn thread_markdown(
+    request: HttpRequest,
+    thread_id: web::Path<String>,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    if let Some(error) = snapshot_access(&state, &request)? {
+        return Ok(error);
+    }
+    let session = crate::local::Session(state.orchestration.clone());
+    match session.export_thread_markdown(&thread_id).await {
+        Ok(markdown) => Ok(HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .insert_header((
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"conversation.md\"",
+            ))
+            .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+            .content_type("text/markdown; charset=utf-8")
+            .body(markdown)),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound => Ok(HttpResponse::NotFound().finish()),
+            io::ErrorKind::Unsupported => Ok(HttpResponse::UnprocessableEntity().finish()),
+            io::ErrorKind::InvalidInput => Ok(HttpResponse::Conflict().finish()),
+            _ => Err(ErrorInternalServerError(error)),
+        },
+    }
 }
 
 pub(super) async fn bounded_thread_snapshot(
@@ -733,6 +806,12 @@ async fn reply(
                 "provider.uploadFeedback" => "orchestration:operate",
                 "orchestration.dispatchCommand"
                 | "orchestration.launchThread"
+                | "orchestration.exportCodexCopy"
+                | "agentSessions.scan"
+                | "agentSessions.import"
+                | "agentSessions.prepareMigration"
+                | "agentSessions.migrationReady"
+                | "agentSessions.preflightMigration"
                 | "projects.mutate"
                 | "secrets.answerRequest"
                 | "pullRequests.generateReviewGuide" => "orchestration:operate",
@@ -742,7 +821,6 @@ async fn reply(
                 | "server.getConfig"
                 | "server.getSettings"
                 | "pullRequests.reviewGuide"
-                | "agentSessions.scan"
                 | "server.discoverSourceControl"
                 | "subscribeProjectClones"
                 | "assets.createUrl"
@@ -761,6 +839,18 @@ async fn reply(
             };
             if !client.allows(required) {
                 return Some(defect(id, format!("Permission required: {required}")));
+            }
+            if (tag == "orchestration.exportCodexCopy" || tag.starts_with("agentSessions."))
+                && !client.allows("orchestration:read")
+            {
+                return Some(defect(id, "Permission required: orchestration:read"));
+            }
+            if matches!(tag.as_str(), "agentSessions.scan" | "agentSessions.import") {
+                for scope in ["providers:manage", "filesystem:read"] {
+                    if !client.allows(scope) {
+                        return Some(defect(id, format!("Permission required: {scope}")));
+                    }
+                }
             }
             if (tag == "orchestration.launchThread"
                 || (tag == "orchestration.dispatchCommand" && payload["type"] == "thread.fork"))
@@ -823,6 +913,20 @@ async fn reply(
                 | "review.getBranchCommits"
                 | "review.getDiffPreview" => vcs::query(state, &tag, payload).await,
                 "server.probe" => Ok(json!({})),
+                "orchestration.exportCodexCopy" => match (
+                    payload["threadId"].as_str(),
+                    payload["expectedLastRunId"]
+                        .as_str()
+                        .and_then(|id| uuid::Uuid::parse_str(id).ok()),
+                ) {
+                    (Some(thread_id), Some(last_run)) => {
+                        crate::local::Session(state.orchestration.clone())
+                            .export_codex_copy(thread_id, last_run)
+                            .await
+                            .and_then(|copy| serde_json::to_value(copy).map_err(io::Error::other))
+                    }
+                    _ => Err(commands::missing("Thread ID and expected last run ID")),
+                },
                 "server.getUsageSummary" => usage::get_summary(state, payload).await,
                 "server.refreshUsageRates" => usage::refresh_rates(state).await,
                 "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" => {
@@ -849,7 +953,11 @@ async fn reply(
                     None => Err(commands::missing("Thread ID")),
                 },
                 "server.reportClientActivity" => Ok(Value::Null),
-                "agentSessions.scan" => Ok(json!({ "candidates": [], "scannedAt": timestamp() })),
+                "agentSessions.scan"
+                | "agentSessions.import"
+                | "agentSessions.migrationReady"
+                | "agentSessions.preflightMigration"
+                | "agentSessions.prepareMigration" => session_request(state, &tag, payload).await,
                 "server.discoverSourceControl" => Ok(json!({
                     "versionControlSystems": [], "sourceControlProviders": [],
                 })),
@@ -927,10 +1035,68 @@ async fn reply(
                 }
                 Err(error) => {
                     tracing::warn!(operation = %tag, elapsed_ms, kind = ?error.kind(), "RPC failed");
-                    defect(id, error)
+                    if tag == "agentSessions.preflightMigration"
+                        && error.kind() == io::ErrorKind::WouldBlock
+                    {
+                        failure(
+                            id,
+                            // Effect strips custom fields on defects. Keep retryability in the typed error.
+                            json!({"_tag":"Fail","error":{"message":error.to_string(),"retryable":true}}),
+                        )
+                    } else {
+                        defect(id, error)
+                    }
                 }
             })
         }
+    }
+}
+
+async fn session_request(state: &ServerState, tag: &str, payload: Value) -> io::Result<Value> {
+    let session = crate::local::Session(state.orchestration.clone());
+    let field = |key: &str| {
+        payload[key]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| commands::missing(key))
+    };
+    match tag {
+        "agentSessions.scan" => Ok(serde_json::to_value(
+            session.scan_agent_sessions(field("projectId")?).await?,
+        )?),
+        "agentSessions.import" => Ok(serde_json::to_value(
+            session
+                .import_agent_session(field("projectId")?, field("candidateId")?)
+                .await?,
+        )?),
+        "agentSessions.prepareMigration" => {
+            let expected = uuid::Uuid::parse_str(field("expectedLastRunId")?)
+                .map_err(|_| commands::missing("expectedLastRunId"))?;
+            let mut migration = session
+                .prepare_migration(field("threadId")?, expected)
+                .await?;
+            // Older peers reject any unknown field on the transfer envelope.
+            if payload["includeMetadata"] != true {
+                migration.metadata = Default::default();
+            }
+            Ok(serde_json::to_value(migration)?)
+        }
+        "agentSessions.migrationReady" => {
+            let probe = serde_json::from_value(payload["probe"].clone())?;
+            Ok(json!({"ready": session.migration_ready(probe).await?}))
+        }
+        "agentSessions.preflightMigration" => {
+            let probe = serde_json::from_value(payload["probe"].clone())?;
+            Ok(serde_json::to_value(
+                session
+                    .preflight_migration(field("projectId")?, probe)
+                    .await?,
+            )?)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Unknown session request.",
+        )),
     }
 }
 

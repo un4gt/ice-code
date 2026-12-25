@@ -451,9 +451,12 @@ async fn forward(
     mut body: actix_web::dev::Payload,
     session: &Session,
 ) -> actix_web::Result<HttpResponse> {
+    let migration = request.path() == "/api/orchestration/session-migrations";
     let method = match request.method().as_str() {
         "GET" => http::Method::GET,
-        "POST" if request.path() == "/api/orchestration/attachments" => http::Method::POST,
+        "POST" if migration || request.path() == "/api/orchestration/attachments" => {
+            http::Method::POST
+        }
         _ => return Ok(HttpResponse::MethodNotAllowed().finish()),
     };
     let mut url = session.origin.clone();
@@ -479,10 +482,25 @@ async fn forward(
         outbound = outbound.header("x-t3-orchestration-protocol", version);
     }
     if upload {
+        let limit = if migration {
+            let json = request
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+            if !json {
+                return Ok(HttpResponse::UnsupportedMediaType().finish());
+            }
+            outbound = outbound.header(http::header::CONTENT_TYPE, "application/json");
+            crate::agent_sessions::MIGRATION_REQUEST_BYTES as u64
+        } else {
+            crate::local::MAX_ATTACHMENT_BYTES
+        };
         let mut bytes = Vec::new();
         while let Some(chunk) = body.next().await {
             let chunk = chunk?;
-            if (bytes.len() + chunk.len()) as u64 > crate::local::MAX_ATTACHMENT_BYTES {
+            if (bytes.len() + chunk.len()) as u64 > limit {
                 return Ok(HttpResponse::PayloadTooLarge().finish());
             }
             bytes.extend_from_slice(&chunk);

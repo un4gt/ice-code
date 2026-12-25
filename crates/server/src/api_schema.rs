@@ -87,7 +87,6 @@ pub fn openapi() -> Value {
             "pairingLinkFormat": "http://<host>:<port>/pair#token=<uuid>",
             "unsupportedOrStubbed": [
                 "Worktree thread launch (workspaceStrategy.type != 'root') returns an unsupported error",
-                "agentSessions.scan returns empty candidates",
                 "server.discoverSourceControl returns empty versionControlSystems and sourceControlProviders",
                 "subscribeDeviceState returns a disabled stub",
                 "subscribeProjectClones returns an empty array"
@@ -395,6 +394,61 @@ fn paths() -> Value {
         }),
     );
     map.insert(
+        "/api/orchestration/session-migrations".into(),
+        json!({
+            "post": {
+                "tags": ["Orchestration"],
+                "operationId": "acceptSessionMigration",
+                "summary": "Create or reopen an independent conversation from another environment",
+                "security": [{ "sessionCookie": [] }],
+                "x-ice-required-scopes": ["orchestration:read","orchestration:operate"],
+                "parameters":[{"$ref":"#/components/parameters/orchestrationProtocol"}],
+                "requestBody":{"required":true,"content":{"application/json":{"schema":{
+                    "type":"object","required":["projectId","migration"],
+                    "properties":{
+                        "projectId":{"type":"string"},
+                        "migration":{"$ref":"#/components/schemas/SessionMigration"},
+                        "expectedTarget":{"$ref":"#/components/schemas/MigrationTarget"}
+                    }
+                }}}},
+                "responses":{
+                    "200":response_ref("Created or already imported","#/components/schemas/ImportedSession"),
+                    "400":{"description":"Invalid payload or protocol header"},
+                    "401":response_ref("Missing session credential", "#/components/schemas/AuthError"),
+                    "403":{"description":"Both read and operate permissions are required"},
+                    "413":{"description":"Request body exceeds the migration limit"},
+                    "422":{"description":"Invalid history or destination, or the target provider is unavailable"},
+                    "503":{"description":"The destination is still checking its provider. Retry shortly."}
+                }
+            }
+        }),
+    );
+    map.insert(
+        "/api/orchestration/threads/{thread_id}/export.md".into(),
+        json!({
+            "get": {
+                "tags": ["Orchestration"],
+                "operationId": "exportThreadMarkdown",
+                "summary": "Download visible messages from finished turns on the current branch",
+                "security": [{ "sessionCookie": [] }],
+                "x-ice-required-scopes": ["orchestration:read"],
+                "parameters": [
+                    { "$ref": "#/components/parameters/orchestrationProtocol" },
+                    { "name": "thread_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "UTF-8 Markdown without attachment contents", "content": { "text/markdown": { "schema": { "type": "string" } } } },
+                    "400": { "description": "Missing or unsupported protocol header" },
+                    "401": response_ref("Missing session credential", "#/components/schemas/AuthError"),
+                    "403": { "description": "Missing orchestration:read permission" },
+                    "404": { "description": "Thread not found" },
+                    "409": { "description": "No saved messages from finished turns" },
+                    "422": { "description": "Provider does not support export" }
+                }
+            }
+        }),
+    );
+    map.insert(
         "/api/orchestration/threads/{thread_id}/bounded".into(),
         json!({
             "get": {
@@ -633,6 +687,65 @@ fn schemas(scopes: &[&str]) -> Value {
             }
         }),
     );
+    map.insert("ImportedSession".into(),json!({
+        "type":"object","required":["threadId","alreadyImported","omitted"],
+        "properties":{"threadId":{"type":"string"},"alreadyImported":{"type":"boolean"},"omitted":{"type":"integer","minimum":0}}
+    }));
+    let model = json!({
+        "type":"object","required":["instanceId","model"],"properties":{
+            "instanceId":{"type":"string"},"model":{"type":"string"}
+        }
+    });
+    let driver = json!({"enum":["codex","claude","pi","opencode","antigravity"]});
+    map.insert(
+        "MigrationProbe".into(),
+        json!({
+            "type":"object","additionalProperties":false,
+            "required":["environmentId","threadId","lastRunId","model","driver"],
+            "properties":{
+                "environmentId":{"type":"string","format":"uuid"},"threadId":{"type":"string"},
+                "lastRunId":{"type":"string","format":"uuid"},"model":model,"driver":driver
+            }
+        }),
+    );
+    map.insert("MigrationTarget".into(), json!({
+        "type":"object","additionalProperties":false,
+        "description":"Echo the preview target unchanged on acceptance to prevent silent changes.",
+        "required":["environmentId","projectId","projectRoot","model","driver"],
+        "properties":{
+            "environmentId":{"type":"string","format":"uuid"},"projectId":{"type":"string"},
+            "projectRoot":{"type":"string"},"model":model,"driver":driver
+        }
+    }));
+    map.insert("MigrationPreview".into(), json!({
+        "type":"object","required":["target","existing"],
+        "properties":{
+            "target":{"$ref":"#/components/schemas/MigrationTarget"},
+            "existing":{"oneOf":[{"$ref":"#/components/schemas/ImportedSession"},{"type":"null"}]}
+        }
+    }));
+    map.insert("SessionMigration".into(),json!({
+        "type":"object","additionalProperties":false,
+        "description":"Visible text and optional sidebar organization, at most 4 MiB. Pass the object from agentSessions.prepareMigration unchanged.",
+        "required":["environmentId","threadId","lastRunId","title","model","driver","messages"],
+        "properties":{
+            "environmentId":{"type":"string","format":"uuid"},"threadId":{"type":"string"},
+            "lastRunId":{"type":"string","format":"uuid"},"title":{"type":"string"},
+            "model":model,"driver":driver,
+            "metadata":{"type":"object","additionalProperties":false,"properties":{
+                "pinnedAt":{"type":"string","format":"date-time"},
+                "pinOrderKey":{"type":"string"},"activeOrderKey":{"type":"string"},
+                "settledAt":{"type":"string","format":"date-time"},
+                "activatedAt":{"type":"string","format":"date-time"}
+            }},
+            "messages":{"type":"array","minItems":1,"maxItems":2000,"items":{
+                "type":"object","required":["role","text","createdAt"],"properties":{
+                    "role":{"enum":["user","assistant"]},"text":{"type":"string","maxLength":200000},
+                    "createdAt":{"type":"string","format":"date-time"},"freshContext":{"type":"boolean"}
+                }
+            }}
+        }
+    }));
     map.insert(
         "EnvironmentDescriptor".into(),
         json!({
@@ -669,6 +782,13 @@ fn schemas(scopes: &[&str]) -> Value {
                             }
                         },
                         "freshContext": { "type": "boolean" },
+                        "threadFork": { "type": "boolean" },
+                        "editFromHere": { "type": "boolean" },
+                        "conversationRollback": { "type": "boolean" },
+                        "threadExport": { "type": "boolean" },
+                        "agentSessions": { "type": "boolean" },
+                        "agentSessionMigrationPreflight": { "type": "boolean" },
+                        "worktreeLaunch": { "type": "boolean" },
                         "sideChats": { "type": "boolean" },
                         "providerWorkspaceSnapshotsOnDemand": { "type": "boolean" },
                         "environmentThemes": { "type": "boolean" },
@@ -1229,10 +1349,34 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
         "agentSessions.scan".into(),
         json!({
             "kind": "request",
-            "scope": "orchestration:read",
-            "status": "stub",
-            "payload": {},
-            "response": { "candidates": [], "scannedAt": "date-time" }
+            "scope": "orchestration:read + orchestration:operate + providers:manage + filesystem:read",
+            "payload": {"projectId":"string"},
+            "response": { "candidates": [{"id":"opaque selection","instanceId":"string","cwd":"string","title":"string","updatedAt":"date-time","threadId":"string|null"}], "scannedAt": "date-time", "warnings":"string[]" }
+        }),
+    );
+    ops.insert("agentSessions.import".into(),json!({
+        "kind":"request","scope":"orchestration:read + orchestration:operate + providers:manage + filesystem:read",
+        "payload":{"projectId":"string","candidateId":"opaque selection"},"response":"ImportedSession"
+    }));
+    ops.insert(
+        "agentSessions.migrationReady".into(),
+        json!({
+            "kind":"request","scope":"orchestration:read + orchestration:operate",
+            "payload":{"probe":"MigrationProbe"},"response":{"ready":"boolean"}
+        }),
+    );
+    ops.insert(
+        "agentSessions.preflightMigration".into(),
+        json!({
+            "kind":"request","scope":"orchestration:read + orchestration:operate",
+            "payload":{"projectId":"string","probe":"MigrationProbe"},"response":"MigrationPreview"
+        }),
+    );
+    ops.insert(
+        "agentSessions.prepareMigration".into(),
+        json!({
+            "kind":"request","scope":"orchestration:read + orchestration:operate",
+            "payload":{"threadId":"string","expectedLastRunId":"uuid","includeMetadata":"optional boolean"},"response":"SessionMigration"
         }),
     );
     ops.insert(
@@ -1281,6 +1425,15 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
             "scope": "orchestration:read",
             "payload": { "threadId": "string", "requestCompletionMarker": "optional boolean" },
             "events": ["{ kind: 'snapshot', snapshotSequence, projection }", "{ kind: 'synchronized' }"]
+        }),
+    );
+    ops.insert(
+        "orchestration.exportCodexCopy".into(),
+        json!({
+            "kind": "request",
+            "scope": "orchestration:operate (also requires orchestration:read)",
+            "payload": { "threadId": "string", "expectedLastRunId": "uuid" },
+            "response": { "nativeId": "string", "cwd": "string" }
         }),
     );
     ops.insert(

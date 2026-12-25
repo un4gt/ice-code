@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, io, sync::Arc};
 
+use ice::client::ForkPoint;
 use ice::orchestration::{
     ActivityKind, ActivityStatus, ContextTransfer, PermissionMode, Run, RunStatus, Thread,
     TurnOptions, Workspace, timestamp,
@@ -13,7 +14,7 @@ use crate::mcp::worktrees;
 #[derive(Default)]
 pub(crate) struct ForkRequest {
     pub target_id: Option<String>,
-    pub run_id: Option<Uuid>,
+    pub point: ForkPoint,
     pub title: Option<String>,
     pub created_by_agent: bool,
     pub strategy: Option<worktrees::Strategy>,
@@ -50,6 +51,18 @@ impl Orchestration {
             .any(|transfer| transfer.target_thread == id && transfer.status == "resolved_portable");
         let thread = workspace.thread_mut(id)?;
         if thread.model.instance_id == model.instance_id {
+            if thread.has_original_binding()
+                && let Some(original) = &thread.metadata.native_import
+                && !self
+                    .catalog
+                    .borrow()
+                    .get(&model.instance_id)
+                    .is_some_and(|catalog| catalog.driver == original.driver)
+            {
+                return Err(io::Error::other(
+                    "The original provider instance has changed. Restore it or fork the conversation before continuing.",
+                ));
+            }
             return Ok(());
         }
         if thread.runs.last().is_some_and(|r| r.status.is_active()) {
@@ -87,7 +100,7 @@ impl Orchestration {
     ) -> io::Result<(String, u64)> {
         let ForkRequest {
             target_id,
-            run_id,
+            point,
             title,
             created_by_agent,
             strategy,
@@ -120,7 +133,7 @@ impl Orchestration {
                 workspace.environment_preferences.clone(),
             ))
         })??;
-        let snapshot = stable_runs(&source, run_id)?;
+        let snapshot = fork_history(&source, point)?;
         let title = title.unwrap_or_else(|| format!("Fork of {}", source.title));
         let title = title.trim();
         if title.is_empty() || title.encode_utf16().count() > 512 {
@@ -193,6 +206,13 @@ impl Orchestration {
                     .get(&current.project_id)
                     .map(|project| &project.root)
             });
+            if matches!(point, ForkPoint::BeforeRun { .. })
+                && fork_history(current, point)?.len() != snapshot.len()
+            {
+                return Err(io::Error::other(
+                    "The selected message changed. Choose it again.",
+                ));
+            }
             if current.project_id != source.project_id
                 || current_root != Some(&root)
                 || !current
@@ -256,6 +276,33 @@ fn source_thread<'a>(workspace: &'a Workspace, id: &str) -> io::Result<&'a Threa
         .filter(|thread| !thread.is_side_chat())
         .map(std::sync::Arc::as_ref)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The thread was not found."))
+}
+
+fn fork_history(thread: &Thread, point: ForkPoint) -> io::Result<&[Run]> {
+    match point {
+        ForkPoint::LatestStable => stable_runs(thread, None),
+        ForkPoint::Run { run_id } => stable_runs(thread, Some(run_id)),
+        ForkPoint::BeforeRun { run_id } => {
+            if !thread.can_edit_history() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose an idle, unarchived conversation to edit a message.",
+                ));
+            }
+            // Count on the server: clients can omit background turns from the timeline.
+            let index = thread
+                .runs
+                .iter()
+                .position(|run| run.id == run_id && run.has_editable_prompt())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Choose a sent user message from this conversation.",
+                    )
+                })?;
+            Ok(&thread.runs[..index])
+        }
+    }
 }
 
 pub(crate) fn stable_runs(thread: &Thread, run_id: Option<Uuid>) -> io::Result<&[Run]> {
@@ -505,7 +552,7 @@ mod tests {
             .fork_thread(
                 "source",
                 ForkRequest {
-                    run_id: Some(selected),
+                    point: selected.into(),
                     ..Default::default()
                 },
                 |_| Ok(()),
@@ -528,7 +575,37 @@ mod tests {
             .ok_or_else(|| io::Error::other("missing portable context"))?;
         assert!(context.contains("First prompt"));
         assert!(!context.contains("Later prompt"));
-        assert_eq!(source_thread(&workspace, "source")?.runs.len(), 2);
+        let source = source_thread(&workspace, "source")?;
+        for (index, run) in source.runs.iter().enumerate() {
+            let (fork, _) = service
+                .fork_thread(
+                    "source",
+                    ForkRequest {
+                        point: ForkPoint::BeforeRun { run_id: run.id },
+                        ..Default::default()
+                    },
+                    |_| Ok(()),
+                )
+                .await?;
+            let saved = service.read(Clone::clone)?;
+            let child = source_thread(&saved, &fork)?;
+            assert_eq!(child.runs, source.runs[..index]);
+            assert_eq!(child.metadata.inherited_runs, index);
+            let context = saved
+                .context_transfers
+                .iter()
+                .find(|item| item.target_thread == fork)
+                .and_then(|transfer| transfer.context.as_deref());
+            assert_eq!(context.is_some(), index > 0);
+            assert!(!context.unwrap_or_default().contains(&run.prompt));
+        }
+        let mut busy = source.clone();
+        busy.begin("running".into(), "Running".into(), None)?;
+        assert!(fork_history(&busy, ForkPoint::BeforeRun { run_id: selected }).is_err());
+        assert_eq!(
+            service.read(|workspace| workspace.threads["source"].runs.len())?,
+            2
+        );
         service.shutdown().await;
         Ok(())
     }

@@ -45,7 +45,7 @@ impl Orchestration {
         Ok(self.lock()?.project_mcp_env.get(project).cloned())
     }
 
-    pub(super) async fn codex_for_project(&self, project: &str) -> io::Result<Codex> {
+    pub(crate) async fn codex_for_project(&self, project: &str) -> io::Result<Codex> {
         let environment = self.project_environment(project)?;
         self.connect_project_codex(&self.codex_executable(), environment.as_deref())
             .await

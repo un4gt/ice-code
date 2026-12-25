@@ -17,6 +17,142 @@ fn test_client(id: &str) -> auth::Client {
 }
 
 #[actix_web::test]
+async fn external_session_discovery_requires_explicit_provider_and_file_permissions()
+-> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let state = launch::state_for(
+        ([127, 0, 0, 1], 3823).into(),
+        Orchestration::open(root)?,
+        auth::BrowserAuth::open(root, 3823, None)?,
+        root,
+        root.into(),
+        false,
+    )?;
+    for scope in [
+        "orchestration:operate",
+        "orchestration:read",
+        "providers:manage",
+        "filesystem:read",
+    ] {
+        let mut client = test_client("limited");
+        client.scopes.retain(|s| s != scope);
+        for method in [
+            "agentSessions.scan",
+            "agentSessions.import",
+            "agentSessions.prepareMigration",
+            "agentSessions.preflightMigration",
+            "agentSessions.migrationReady",
+        ] {
+            if !scope.starts_with("orchestration:")
+                && !matches!(method, "agentSessions.scan" | "agentSessions.import")
+            {
+                continue;
+            }
+            let request = ClientMessage::Request {
+                id: RequestId::Number(1),
+                tag: method.into(),
+                payload: json!({"projectId":"missing","candidateId":"missing"}),
+                is_notification: false,
+            };
+            let response = reply(
+                request,
+                &client,
+                &state,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+            )
+            .await
+            .ok_or_else(|| io::Error::other("missing rejection"))?;
+            assert_eq!(
+                response["exit"]["cause"][0]["defect"],
+                format!("Permission required: {scope}")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[actix_web::test]
+async fn migration_rpc_keeps_legacy_payloads_readable_and_exposes_origin_in_shell() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let state = launch::state_for(
+        ([127, 0, 0, 1], 3823).into(),
+        Orchestration::open(root)?,
+        auth::BrowserAuth::open(root, 3823, None)?,
+        root,
+        root.into(),
+        false,
+    )?;
+    let origin = json!({"environmentId":uuid::Uuid::new_v4(),"threadId":"previous","handoffId":"migration:sample"});
+    let (last, _) = state.orchestration.edit(|ws| {
+        ws.add_project("p".into(), root.to_owned(), "Project".into(), None)?;
+        let model = ice::orchestration::ModelSelection {
+            instance_id: "codex".into(),
+            model: "fixture".into(),
+        };
+        ws.open_thread("copy".into(), "p".into(), "Sample".into(), model)?;
+        let thread = ws.thread_mut("copy")?;
+        thread.begin("first".into(), "hello".into(), None)?;
+        thread.runs[0].finish(ice::orchestration::RunStatus::Completed, None);
+        thread.metadata.pinned_at = Some("2026-01-01T00:00:00Z".into());
+        thread.metadata.imported_from = Some(serde_json::from_value(origin.clone())?);
+        Ok(thread.runs[0].id)
+    })?;
+    let header = state
+        .orchestration
+        .read(|ws| projection::thread_shell(&ws.threads["copy"], &Default::default()))?;
+    assert_eq!(header["importedFrom"], origin);
+    let mut request = json!({"threadId":"copy","expectedLastRunId":last});
+    let legacy = session_request(&state, "agentSessions.prepareMigration", request.clone()).await?;
+    assert!(legacy.get("metadata").is_none());
+    request["includeMetadata"] = json!(true);
+    let payload = session_request(&state, "agentSessions.prepareMigration", request).await?;
+    assert_eq!(
+        payload["metadata"],
+        json!({"pinnedAt":"2026-01-01T00:00:00Z"})
+    );
+    let probe = serde_json::from_value::<ice::client::SessionMigration>(payload)?.probe();
+    let ready = session_request(
+        &state,
+        "agentSessions.migrationReady",
+        json!({"probe":probe}),
+    )
+    .await?;
+    assert_eq!(ready, json!({"ready":true}));
+    state.orchestration.catalog.send_modify(|catalogs| {
+        if let Some(catalog) = catalogs.get_mut("codex") {
+            catalog.enabled = true;
+            catalog.available = false;
+            catalog.error = None;
+        }
+    });
+    let mut incoming = probe;
+    incoming.environment_id = Uuid::new_v4();
+    let response = reply(
+        ClientMessage::Request {
+            id: RequestId::Number(2),
+            tag: "agentSessions.preflightMigration".into(),
+            payload: json!({"projectId":"p","probe":incoming}),
+            is_notification: false,
+        },
+        &test_client("migration"),
+        &state,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+    )
+    .await
+    .ok_or_else(|| io::Error::other("missing preflight response"))?;
+    let cause = &response["exit"]["cause"][0];
+    assert_eq!(cause["_tag"], "Fail");
+    assert_eq!(cause["error"]["retryable"], true);
+    assert!(cause["error"]["message"].is_string());
+    Ok(())
+}
+
+#[actix_web::test]
 async fn discovered_model_accepts_the_reasoning_options_shown_by_the_picker() -> io::Result<()> {
     use ice::orchestration::ProviderModel;
     use ice::provider::{CustomModel, ModelConfig};
@@ -74,6 +210,103 @@ async fn discovered_model_accepts_the_reasoning_options_shown_by_the_picker() ->
     let model = &catalogs["codex"].models[0];
     assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
     assert!(model.supports_fast);
+    Ok(())
+}
+
+#[actix_web::test]
+async fn markdown_download_requires_access_and_only_accepts_builtin_drivers() -> io::Result<()> {
+    use ice::provider::ProviderDriver;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let token = Uuid::new_v4();
+    let service = Orchestration::open(root)?;
+    let state = web::Data::new(launch::state_for(
+        ([127, 0, 0, 1], 3823).into(),
+        service.clone(),
+        auth::BrowserAuth::open(root, 3823, Some(token))?,
+        root,
+        root.into(),
+        false,
+    )?);
+    let app = test::init_service(App::new().app_data(state).configure(launch::routes)).await;
+    let uri = "/api/orchestration/threads/fixture/export.md";
+    let request = || {
+        test::TestRequest::get()
+            .uri(uri)
+            .insert_header(("x-t3-orchestration-protocol", "2"))
+    };
+    assert_eq!(
+        test::call_service(&app, request().to_request())
+            .await
+            .status(),
+        401
+    );
+    let login = test::TestRequest::post()
+        .uri("/api/auth/browser-session")
+        .set_json(json!({"credential":token}))
+        .to_request();
+    let response = test::call_service(&app, login).await;
+    let cookie = response
+        .response()
+        .cookies()
+        .next()
+        .ok_or_else(|| io::Error::other("missing session cookie"))?
+        .into_owned();
+    let download = || request().cookie(cookie.clone()).to_request();
+    assert_eq!(test::call_service(&app, download()).await.status(), 404);
+    service.edit(|workspace| {
+        workspace.add_project("p".into(), root.into(), "Export".into(), None)?;
+        workspace.open_thread(
+            "fixture".into(),
+            "p".into(),
+            "Conversation".into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "test".into(),
+            },
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(test::call_service(&app, download()).await.status(), 409);
+    let body = format!("首行\n\n{}\n最后一行", "长对话".repeat(32_768));
+    service.edit(|workspace| {
+        let thread = workspace.thread_mut("fixture")?;
+        thread.begin("first".into(), "保存全文".into(), None)?;
+        thread.runs[0].update_reply("a".into(), &body, true);
+        thread.runs[0].finish(RunStatus::Completed, None);
+        Ok(())
+    })?;
+    // Keep the instance ID fixed to catch accidental routing by name instead of driver.
+    for driver in [
+        ProviderDriver::Codex,
+        ProviderDriver::Claude,
+        ProviderDriver::OpenCode,
+        ProviderDriver::Pi,
+        ProviderDriver::Antigravity,
+        ProviderDriver::Acp,
+    ] {
+        service.catalog.send_modify(|providers| {
+            if let Some(provider) = providers.get_mut("codex") {
+                provider.driver = driver;
+            }
+        });
+        let response = test::call_service(&app, download()).await;
+        if driver == ProviderDriver::Acp {
+            assert_eq!(response.status(), 422);
+            continue;
+        }
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let data = test::read_body(response).await;
+        assert!(std::str::from_utf8(&data).is_ok_and(|text| text.contains(&body)));
+    }
     Ok(())
 }
 

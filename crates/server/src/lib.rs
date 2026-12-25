@@ -5,6 +5,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use serde_json::Value;
 use url::Url;
 
+mod agent_sessions;
 mod auth;
 mod environment;
 mod mcp;

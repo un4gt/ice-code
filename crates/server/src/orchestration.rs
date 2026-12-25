@@ -76,6 +76,7 @@ fn record_context(thread: &mut Thread, mut usage: ContextUsage) -> bool {
 
 mod agent_history;
 mod checkout;
+mod codex_export;
 mod codex_sessions;
 mod delegation;
 mod delivery;
@@ -90,6 +91,7 @@ mod persistence;
 mod provider_settings;
 mod pull_requests;
 pub(super) mod review_guides;
+pub(super) mod rollback;
 mod scheduled;
 mod secrets;
 mod side_chat;
@@ -152,6 +154,7 @@ pub(super) struct Orchestration {
     pub(super) mcp_launch: tokio::sync::Mutex<()>,
     pub(super) guide_start: tokio::sync::Mutex<()>,
     pub(super) usage: crate::usage::Service,
+    pub(crate) session_candidates: crate::agent_sessions::Selections,
 }
 
 struct Store {
@@ -159,6 +162,7 @@ struct Store {
     database: persistence::WorkspaceDb,
     project_mcp_env: HashMap<String, Arc<ice::provider::mcp_environment::McpEnvironment>>,
     active: HashMap<Uuid, ActiveRun>,
+    rolling_back: std::collections::HashSet<String>,
     idle_codex: HashMap<String, codex_sessions::Idle>,
     idle_acp: HashMap<String, native_sessions::LiveAcp>,
     shutting_down: bool,
@@ -318,6 +322,7 @@ impl Orchestration {
                 workspace,
                 database,
                 active: HashMap::new(),
+                rolling_back: Default::default(),
                 idle_codex: HashMap::new(),
                 idle_acp: HashMap::new(),
                 shutting_down: false,
@@ -348,6 +353,7 @@ impl Orchestration {
             mcp_launch: tokio::sync::Mutex::new(()),
             guide_start: tokio::sync::Mutex::new(()),
             usage: crate::usage::Service::default(),
+            session_candidates: Default::default(),
         });
         result.start_scheduler();
         result.workflows.start(&result);
@@ -362,6 +368,23 @@ impl Orchestration {
 
     pub(super) fn userdata(&self) -> &Path {
         &self.userdata
+    }
+
+    pub(crate) async fn opencode_for_sessions(
+        &self,
+        config: &ProviderInstanceConfig,
+        cwd: &Path,
+        instance_id: &str,
+    ) -> io::Result<Arc<crate::provider::opencode::Instance>> {
+        self.native_providers
+            .opencode(
+                config,
+                cwd,
+                &self.userdata,
+                instance_id,
+                &mut Default::default(),
+            )
+            .await
     }
 
     pub(super) fn open_terminal(
@@ -1189,7 +1212,10 @@ impl Orchestration {
         let service_previews = Arc::clone(self);
         let previews = tokio::task::spawn_blocking(move || service_previews.previews.shutdown());
         let wait_active = timeout(Duration::from_secs(12), async {
-            while self.lock().is_ok_and(|store| !store.active.is_empty()) {
+            while self
+                .lock()
+                .is_ok_and(|store| !store.active.is_empty() || !store.rolling_back.is_empty())
+            {
                 if changes.changed().await.is_err() {
                     break;
                 }
@@ -1348,7 +1374,12 @@ impl Orchestration {
                     }
                 }
                 thread.updated_at = timestamp();
-                if invalid_history {
+                if invalid_history && thread.has_original_binding() {
+                    if let Some(message) = thread.runs.last_mut().and_then(|run| run.error.as_mut())
+                    {
+                        message.push_str(" The original session is still linked. Restore it or fork the conversation to continue independently.");
+                    }
+                } else if invalid_history {
                     thread.native_id = None;
                     let context = transfer::portable_context(thread, &thread.runs);
                     draft
@@ -1409,6 +1440,16 @@ impl Orchestration {
         stop: &mut watch::Receiver<bool>,
         commands: &mut mpsc::UnboundedReceiver<RunControl>,
     ) -> io::Result<TurnStatus> {
+        if job
+            .native_id
+            .as_deref()
+            .is_some_and(|expected| expected != native_id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The provider opened a different session. Your message was not sent.",
+            ));
+        }
         self.edit(|workspace| {
             workspace.thread_mut(&job.thread_id)?.native_id = Some(native_id.to_owned());
             Ok(())
@@ -1754,6 +1795,20 @@ impl Orchestration {
     }
 
     fn commit(&self, store: &mut Store, mut draft: Workspace) -> io::Result<u64> {
+        // Native rollback runs outside the mutex. Reject changes to that thread only.
+        for id in &store.rolling_back {
+            if !store
+                .workspace
+                .threads
+                .get(id)
+                .zip(draft.threads.get(id))
+                .is_some_and(|(old, next)| Arc::ptr_eq(old, next))
+            {
+                return Err(io::Error::other(
+                    "Conversation rollback is in progress. Wait for it to finish.",
+                ));
+            }
+        }
         draft.sequence = store.workspace.sequence + 1;
         store.database.save(&draft)?;
         Ok(self.publish(store, draft))

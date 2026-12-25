@@ -238,6 +238,11 @@ pub(crate) fn state_for(
             "fileAttachments": { "maxUploadBytes": crate::local::MAX_ATTACHMENT_BYTES },
             "freshContext": true,
             "threadFork": true,
+            "editFromHere": true,
+            "conversationRollback": true,
+            "threadExport": true,
+            "agentSessions": true,
+            "agentSessionMigrationPreflight": true,
             "worktreeLaunch": true,
             "sideChats": true,
             "providerWorkspaceSnapshotsOnDemand": true,
@@ -302,6 +307,13 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
     auth::access::routes(config);
     crate::mcp::shared::configure(config);
     config.service(
+        web::resource("/api/orchestration/session-migrations")
+            .app_data(
+                web::JsonConfig::default().limit(crate::agent_sessions::MIGRATION_REQUEST_BYTES),
+            )
+            .route(web::post().to(rpc::accept_migration)),
+    );
+    config.service(
         web::resource("/api/workflow-hooks/{token}")
             .app_data(web::PayloadConfig::new(1024 * 1024))
             .route(web::post().to(crate::workflows::receive)),
@@ -335,6 +347,10 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
         .route(
             "/api/orchestration/threads/{thread_id}/bounded",
             web::get().to(rpc::bounded_thread_snapshot),
+        )
+        .route(
+            "/api/orchestration/threads/{thread_id}/export.md",
+            web::get().to(rpc::thread_markdown),
         )
         // The bundled client sends local traces even when no trace exporter is configured.
         .route(

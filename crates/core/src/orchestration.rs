@@ -7,6 +7,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 mod conversation;
+pub mod export;
 mod scheduled;
 mod search;
 pub use search::{MessageMatch, message_matches};
@@ -23,8 +24,8 @@ pub use scheduled::{Schedule, ScheduledRunStatus, ScheduledTask, ScheduledTaskSe
 pub use side_chat::SideChat;
 pub use subagents::{Subagent, SubagentStatus, record_subagents};
 pub use threads::{
-    LastTitleRegeneration, ThreadHandoffState, ThreadImportSource, ThreadMetadata, ThreadMutation,
-    ThreadSection, TitleOutcome, TitleRegeneration,
+    LastTitleRegeneration, NativeImport, ThreadHandoffState, ThreadImportSource, ThreadMetadata,
+    ThreadMutation, ThreadSection, TitleOutcome, TitleRegeneration,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -276,6 +277,8 @@ pub struct Run {
     /// Server-side restrictions such as scheduled tasks are not projected to clients.
     #[serde(skip)]
     pub remote_retry_blocked: bool,
+    #[serde(skip)]
+    pub remote_edit_blocked: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_limit_reached: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -338,6 +341,15 @@ impl Run {
         self.message_id
             .strip_prefix(Self::DELEGATED_TASK_COMPLETION_PREFIX)
             .filter(|id| Uuid::parse_str(id).is_ok())
+    }
+
+    pub fn has_editable_prompt(&self) -> bool {
+        !self.remote_edit_blocked
+            && !self.status.is_active()
+            && !self.is_system_delivery()
+            && self.scheduled_task.is_none()
+            && !self.is_compact_command()
+            && (!self.prompt.trim().is_empty() || !self.attachments.is_empty())
     }
 
     pub fn is_system_delivery(&self) -> bool {
@@ -769,6 +781,13 @@ impl Thread {
         None
     }
 
+    pub fn can_edit_history(&self) -> bool {
+        !self.is_side_chat()
+            && !self.is_subagent()
+            && self.metadata.archived_at.is_none()
+            && !self.runs.last().is_some_and(|run| run.status.is_active())
+    }
+
     pub fn local_runs(&self) -> &[Run] {
         &self.runs[self.metadata.inherited_runs.min(self.runs.len())..]
     }
@@ -996,6 +1015,7 @@ impl Run {
             error: None,
             provider_failure: None,
             remote_retry_blocked: false,
+            remote_edit_blocked: false,
             requested_at: timestamp(),
             started_at: None,
             completed_at: None,

@@ -54,6 +54,15 @@ pub struct ThreadMetadata {
     pub handoff: Option<ThreadHandoffState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<ThreadImportSource>,
+    /// Native import is distinct from a portable handoff or a forked prefix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_import: Option<NativeImport>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NativeImport {
+    pub driver: crate::provider::ProviderDriver,
+    pub omitted: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -276,6 +285,15 @@ impl Workspace {
 }
 
 impl Thread {
+    pub fn has_original_binding(&self) -> bool {
+        self.metadata.native_import.is_some()
+            && self.native_id.is_some()
+            && self.runs.first().is_some_and(|run| {
+                run.provider_thread_id == self.native_id
+                    && run.model.instance_id == self.model.instance_id
+            })
+    }
+
     pub fn is_subagent(&self) -> bool {
         self.metadata.delegated_task.is_some()
     }

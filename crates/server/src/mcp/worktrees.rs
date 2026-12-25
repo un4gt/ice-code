@@ -247,7 +247,7 @@ fn fetch_base(root: &Path, base: &str) -> io::Result<Option<String>> {
     resolve_commit(root, "FETCH_HEAD").map(Some)
 }
 
-fn worktree_paths(root: &Path) -> io::Result<Vec<(PathBuf, Option<String>)>> {
+pub(crate) fn worktree_paths(root: &Path) -> io::Result<Vec<(PathBuf, Option<String>)>> {
     let raw = git(root, &["worktree", "list", "--porcelain", "-z"])?;
     Ok(raw
         .split("\0\0")

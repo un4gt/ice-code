@@ -211,7 +211,7 @@ impl NativeProviders {
         }
     }
 
-    async fn opencode(
+    pub(crate) async fn opencode(
         &self,
         config: &ProviderInstanceConfig,
         cwd: &Path,
@@ -268,7 +268,7 @@ impl NativeProviders {
     }
 }
 
-fn pi_config(config: &ProviderInstanceConfig) -> io::Result<pi::Config> {
+pub(crate) fn pi_config(config: &ProviderInstanceConfig) -> io::Result<pi::Config> {
     let settings = config.resolved_instance_settings()?;
     let mut runtime = pi::Config {
         settings,

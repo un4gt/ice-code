@@ -279,6 +279,25 @@ fn record_uri(record: &Value) -> Option<String> {
     Some(format!("{CONTEXT}{kind}/{id}"))
 }
 
+/// Inline conversation links with their original Markdown byte ranges.
+/// Ignore examples inside code spans and fenced blocks.
+pub fn thread_mentions(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
+    Parser::new(text)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let Event::Start(Tag::Link {
+                link_type: LinkType::Inline,
+                dest_url,
+                ..
+            }) = event
+            else {
+                return None;
+            };
+            let (_, id) = crate::environment::parse_thread_reference(&dest_url)?;
+            Some((range, id))
+        })
+}
+
 // Only real inline links count. A Markdown example, code span or pasted log is literal.
 fn rewrite<'a>(
     text: &'a str,

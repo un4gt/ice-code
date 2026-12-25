@@ -535,6 +535,14 @@ pub(super) async fn dispatch(
                 return Ok(json!({"sequence": result["sequence"]}));
             }
         }
+        ThreadCommand::CheckRollback { thread_id, target } => {
+            let available = service.can_rollback(&thread_id, target).await?;
+            let sequence = service.read(|workspace| workspace.sequence)?;
+            return Ok(json!({"sequence":sequence, "available":available}));
+        }
+        ThreadCommand::Rollback { thread_id, target } => {
+            service.rollback(&thread_id, target).await?
+        }
         ThreadCommand::Fork {
             source_thread_id,
             target_thread_id,
@@ -545,7 +553,9 @@ pub(super) async fn dispatch(
         } => {
             Uuid::parse_str(&target_thread_id).map_err(|_| missing("Valid target thread ID"))?;
             if side_chat {
-                if source_point["type"] != "latest_stable" || workspace_strategy.is_some() {
+                if source_point != ice::client::ForkPoint::LatestStable
+                    || workspace_strategy.is_some()
+                {
                     return Err(unsupported(
                         "Side chats require the latest stable turn and the same workspace",
                     ));
@@ -553,19 +563,9 @@ pub(super) async fn dispatch(
                 service.side_chat_availability().await?;
                 service.fork_side_chat(&source_thread_id, &target_thread_id)?
             } else {
-                let run_id = match source_point["type"].as_str() {
-                    Some("run") => Some(
-                        source_point["runId"]
-                            .as_str()
-                            .and_then(|value| Uuid::parse_str(value).ok())
-                            .ok_or_else(|| invalid("Choose a valid source run ID."))?,
-                    ),
-                    Some("latest_stable") => None,
-                    _ => return Err(invalid("Choose a run or the latest stable turn.")),
-                };
                 let request = crate::orchestration::transfer::ForkRequest {
                     target_id: Some(target_thread_id),
-                    run_id,
+                    point: source_point,
                     title,
                     strategy: workspace_strategy,
                     created_by_agent: false,
@@ -1102,13 +1102,25 @@ enum ThreadCommand {
         #[serde(default)]
         expected_empty: bool,
     },
+    #[serde(rename = "thread.rollback.check")]
+    CheckRollback {
+        thread_id: String,
+        #[serde(flatten)]
+        target: ice::client::RollbackTarget,
+    },
+    #[serde(rename = "thread.rollback")]
+    Rollback {
+        thread_id: String,
+        #[serde(flatten)]
+        target: ice::client::RollbackTarget,
+    },
     #[serde(rename = "thread.fork")]
     Fork {
         source_thread_id: String,
         target_thread_id: String,
         #[serde(default)]
         side_chat: bool,
-        source_point: Value,
+        source_point: ice::client::ForkPoint,
         title: Option<String>,
         workspace_strategy: Option<WorkspaceStrategy>,
     },

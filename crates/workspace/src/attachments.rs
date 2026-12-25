@@ -1,14 +1,8 @@
 use ice::orchestration::{Attachment, AttachmentKind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-pub fn valid_name(name: &str) -> bool {
-    !name.contains(['/', '\\', ':'])
-        && matches!(
-            Path::new(name).components().next(),
-            Some(Component::Normal(_))
-        )
-}
+pub use ice::client::valid_attachment_name as valid_name;
 
 pub fn original(root: &Path, attachment: &Attachment) -> Option<PathBuf> {
     valid_name(&attachment.name).then(|| {

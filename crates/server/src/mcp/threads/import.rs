@@ -5,10 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ice::orchestration::{
-    ContextTransfer, InteractionMode, PermissionMode, Run, RunStatus, ThreadImportSource,
-};
-use ring::digest;
+use crate::agent_sessions::{build_history_runs, imported_thread_id};
+use ice::client::SessionMessage;
+use ice::orchestration::{ContextTransfer, InteractionMode, PermissionMode, ThreadImportSource};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -29,14 +28,6 @@ use crate::{
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Source {
-    environment_id: String,
-    thread_id: String,
-    handoff_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Bundle {
     attachment_id: Uuid,
     branch: Option<String>,
@@ -46,16 +37,8 @@ struct Bundle {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ImportedMessage {
-    role: String,
-    text: String,
-    created_at: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct Input {
-    source: Source,
+    source: ThreadImportSource,
     project_id: String,
     title: String,
     model_selection: ModelConfig,
@@ -64,23 +47,8 @@ pub(super) struct Input {
     worktree_path: Option<PathBuf>,
     branch: Option<String>,
     bundle: Option<Bundle>,
-    messages: Vec<ImportedMessage>,
+    messages: Vec<SessionMessage>,
     continuation_prompt: Option<String>,
-}
-
-fn imported_thread_id(source: &Source) -> String {
-    let payload = format!(
-        "{}\n{}\n{}",
-        source.environment_id, source.thread_id, source.handoff_id
-    );
-    let hash = digest::digest(&digest::SHA256, payload.as_bytes());
-    let hex: String = hash
-        .as_ref()
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("thread:import:{hex}")
 }
 
 fn git_checked(root: &Path, args: &[&str]) -> io::Result<String> {
@@ -301,63 +269,6 @@ fn apply_bundle(
     Ok(checkout)
 }
 
-fn build_history_runs(
-    messages: &[ImportedMessage],
-    model: &ice::orchestration::ModelSelection,
-    options: &ice::orchestration::TurnOptions,
-    thread_id: &str,
-) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
-    for (index, message) in messages.iter().enumerate() {
-        match message.role.as_str() {
-            "user" => {
-                let mut run = Run::new(
-                    model.clone(),
-                    options.clone(),
-                    format!("{thread_id}:imported:{index}"),
-                    message.text.clone(),
-                    Vec::new(),
-                );
-                run.requested_at.clone_from(&message.created_at);
-                run.started_at = Some(message.created_at.clone());
-                run.completed_at = Some(message.created_at.clone());
-                run.status = RunStatus::Completed;
-                runs.push(run);
-            }
-            "assistant" => {
-                if runs.is_empty() {
-                    let mut run = Run::new(
-                        model.clone(),
-                        options.clone(),
-                        format!("{thread_id}:imported:seed-{index}"),
-                        String::new(),
-                        Vec::new(),
-                    );
-                    run.requested_at.clone_from(&message.created_at);
-                    run.started_at = Some(message.created_at.clone());
-                    run.completed_at = Some(message.created_at.clone());
-                    run.status = RunStatus::Completed;
-                    runs.push(run);
-                }
-                if let Some(run) = runs.last_mut() {
-                    run.update_reply(
-                        format!("{thread_id}:imported:reply:{index}"),
-                        &message.text,
-                        true,
-                    );
-                    if let Some(reply) = run.replies.last_mut() {
-                        reply.created_at.clone_from(&message.created_at);
-                        reply.updated_at.clone_from(&message.created_at);
-                    }
-                    run.completed_at = Some(message.created_at.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    runs
-}
-
 pub(super) async fn run(context: &Context<'_>, input: Input) -> Result<Value> {
     let env_id = tools::text(&input.source.environment_id, "source.environmentId", 128)?.to_owned();
     let src_thread = tools::text(&input.source.thread_id, "source.threadId", 256)?.to_owned();
@@ -394,7 +305,7 @@ pub(super) async fn run(context: &Context<'_>, input: Input) -> Result<Value> {
         .map(|value| tools::text(value, "continuationPrompt", 120_000).map(str::to_owned))
         .transpose()?;
 
-    let thread_id = imported_thread_id(&Source {
+    let thread_id = imported_thread_id(&ThreadImportSource {
         environment_id: env_id.clone(),
         thread_id: src_thread.clone(),
         handoff_id: handoff_id.clone(),

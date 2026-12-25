@@ -11,8 +11,62 @@ use std::{
 
 use uuid::Uuid;
 
+mod sessions;
+pub use sessions::{
+    AgentCandidate, AgentScan, ImportedSession, MigrationMetadata, MigrationPreview,
+    MigrationProbe, MigrationTarget, SessionMessage, SessionMigration,
+};
+
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn valid_attachment_name(name: &str) -> bool {
+    !name.contains(['/', '\\', ':'])
+        && matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+}
+
+/// A reply fork includes its run. Editing a prompt starts immediately before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ForkPoint {
+    #[default]
+    LatestStable,
+    Run {
+        run_id: Uuid,
+    },
+    BeforeRun {
+        run_id: Uuid,
+    },
+}
+
+impl From<Uuid> for ForkPoint {
+    fn from(run_id: Uuid) -> Self {
+        Self::Run { run_id }
+    }
+}
+
+/// Both IDs are captured before confirmation. A new head invalidates the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackTarget {
+    pub before_run_id: Uuid,
+    pub expected_last_run_id: Uuid,
+}
+
+/// A new provider-owned session in the source environment, independent of the Ice thread.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexCopy {
+    pub native_id: String,
+    pub cwd: PathBuf,
+}
 
 pub struct MessageTarget {
     pub project_id: String,
