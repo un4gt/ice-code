@@ -1,14 +1,14 @@
 # Ice Code 与 T3 Code 功能对照
 
-2026-12-25 · 以 Windows Desktop、WSL 和桌面宽度的 Web 为主
+2026-12-26 · 以 Windows Desktop、WSL 和桌面宽度的 Web 为主
 
-**Desktop 支持把助手选段、代码批注和终端输出放进同一份草稿**。用 Ctrl+S 可以先把草稿放到一边，稍后取回。详见[引用与草稿](#references-and-stash)。WSL 和远端右面板仍需在真实休眠、唤醒和多环境切换后复核桌面显示。
+**建议先让 [Ice 和 Codex 能轮流使用同一条会话](agent-session-import.md#native-round-trip)**。目前导入后能在 Ice 续聊，导出的 Codex 副本也能独立使用。直接切回原生会话仍可能遇到写入冲突，回到 Ice 时还会漏掉外部新增消息。解决这两项后，再做清单里的多模型并行。WSL 和远端右面板的真实休眠复测仍单列跟踪。
 
 可直接查看[版本建议与待办清单](#roadmap)、[接口实测记录](#rpc-checks)和[尚缺的交互](#missing-features)。版本号用于讨论，尚未确定发版范围。
 
 ## 对照范围
 
-- **T3 Code** 以 [12 月 23 日上游源码 `6269920a`](https://github.com/pingdotgg/t3code/tree/6269920a6c4a39b465dea305b9f86a0a43d6a526) 和同版用户文档为准。本地 `refrence/t3code` 停在 12 月 2 日的 `43dc7ddc9`，所以另外取了上游快照，没有切换本地参考目录。
+- **T3 Code** 以 [12 月 23 日上游源码 `6269920a`](https://github.com/pingdotgg/t3code/tree/6269920a6c4a39b465dea305b9f86a0a43d6a526) 和同版用户文档为准。本地 `refrence/t3code` 停在 12 月 2 日的 `43dc7ddc9`。另对照 `3d5ef443` 的[外部历史导入](agent-session-import.md#项目批量导入)和 `79b27ad6` 的[跨机器交接](agent-session-import.md#在另一台机器上继续)。同一原生会话往返是 Ice 的互通需求。
 - **Ice** 初查基于 `fa65d3f` 加本地模型校验修改，附件、队列和停止复测基于 `b79d66e` 加本地修改。**Web** 为独立仓库 `ice-code-web` 的 `3ae840d1` 加当前工作树。下文的 Web 路径均相对于这个独立仓库。结果不代表某个已发布安装包内的 Web 版本。
 - **实测**使用新编译的 Ice Server、独立数据目录、临时项目和模拟 Codex，通过本机 HTTP 和 WebSocket 操作。没有调用真实模型。**源码**指查过实现和入口。**待复现**指需要额外时序或实际设备才能断定。没有运行 T3 GUI，也没有据此判断两端的像素、帧率或启动时间。
 - “未见入口”限于这次检查的用户操作路径。服务端、MCP 工具、桌面本机、桌面远端、Web 分别核对。一个工具能完成某件事，不代表用户在所有界面上都能直接完成。
@@ -69,7 +69,7 @@ Web 可复核 `apps/web/src/components/chat/useComposerSend.ts:164–180`、`com
 |---|---|---|
 | 输入代码与长文本 | [T3 输入框][composer]可开启实时 Markdown，代码围栏内回车保留缩进，粘贴 32 KiB 以上文本可转为附件。Ice Desktop 已有[输入法组合保护和发送快捷键](../crates/desktop-composer/src/view.rs#L448)、[文件标签粘贴](../crates/desktop-composer/src/skill_text.rs#L273)，回车主要由全局发送偏好决定。 | 优先防止代码写到一半被发送。验证拼音选词、代码围栏内换行、列表缩进、强制纯文本粘贴和撤销。长日志转附件前确认目标环境支持普通附件。 |
 | 停止与审批 | 此前 Web 在缺少 `threadStop` 时会重查运行项，可能误停下一轮。普通追问也可能触发拒绝审批。Desktop 的[停止按钮](../crates/desktop-composer/src/primary_action.rs#L121)和[无障碍入口](../crates/desktop-app/src/app/workbench/accessible.rs)现在携带当前运行 ID，[服务端](../crates/server/src/orchestration.rs#L1110)再次核对。 | 停止只作用于点击时显示的那一轮。发送追问不代替用户答复审批。切换轮次、排队、定向投递与停止的结果见[复测记录](#rpc-checks)。 |
-| 会话分叉与隔离工作树 | [本机 Desktop](../crates/desktop-app/src/app/workbench/thread_actions.rs#L125)能从指定运行分叉。[Web 和远端启动接口](../crates/server/src/rpc/commands.rs#L384)目前只收 `root`，[分叉接口](../crates/server/src/rpc/commands.rs#L542)只收侧聊。[MCP](../crates/server/src/mcp/worktrees.rs#L407)已有工作树相关能力。 | 统一“从此轮分叉”“新工作树”“侧聊”的可用条件。分叉保留选定轮及之前的历史。工作树准备失败要阻止后续消息在原目录执行。对照 [T3 工作树与并行任务][threads]。 |
+| 会话分叉与隔离工作树 | [Desktop](../crates/desktop-app/src/app/workbench/checkout.rs)、Web 和[远端接口](../crates/server/src/rpc/commands.rs)已支持按轮分叉和独立工作树。准备失败时不会把任务发到原目录。 | 对照 [T3 工作树与并行任务][threads]，下一步让多个模型分别使用独立会话和工作树，单路失败不影响其他任务。 |
 | 长对话换模型 | Ice [交接历史](../crates/server/src/orchestration/transfer.rs#L324)按 64,000 字节预算优先放最近一轮、首轮，再补中间记录。T3 的[跨模型交接][handoff]会结合目标窗口和新消息占用。 | 保留当前优先顺序，按目标模型可用空间给新指令、附件和输出预留余量。切小窗口时说明省略了多少历史。窗口大小来自估算时明确标注。 |
 | 诊断与失败恢复 | Ice 有[日志级别和路径](logging.md)、[故障阶段](../crates/core/src/provider/failure.rs#L22)和[未发出消息重试](../crates/desktop-client/src/remote/chat.rs#L427)。Web 的命令白名单未列出 `message.retry-unsent`。T3 有[按环境查看诊断][diagnostics]和[发起排查][triage]。 | 在当前环境看最近失败、运行 ID、提供方、最后成功阶段及脱敏错误。区分模型校验、创建会话、沙箱、模型调用、额度与输出上限。只给明确未投递的消息提供安全重试。 |
 | Usage 与额度 | Ice 已有[多环境来源](../crates/desktop-usage/src/sources.rs#L204)、[费用和 Token 两项指标](../crates/ui/src/usage.rs#L49)、[Provider 额度刷新](../crates/desktop-settings/src/providers/quota.rs#L17)。T3 另有 [Limits 页面][usage]。 | 可加按环境、Provider 和通用 MCP 来源看的额度视图，显示数据时间、失败来源、重试和重置时间。未知额度保留未知，重叠来源不直接相加。维持 Ice 现有无账号设计。 |
@@ -86,7 +86,7 @@ Web 可复核 `apps/web/src/components/chat/useComposerSend.ts:164–180`、`com
 | 功能 | T3 Code 里的具体操作 | Ice 建议从哪里开始 |
 |---|---|---|
 | 回答 Agent 问题时附图 | [每个问题独立保存附件][question]，可只贴图回答允许自定义输入的问题。 | Ice 的[问题面板](../crates/desktop-composer/src/questions.rs#L82)当前保存文字和选项。优先复用上传通道，切题时保留各自附件，不能污染主输入框。 |
-| 从这里编辑 | T3 [回到指定消息之前][rewind]，恢复文字、提及和附件。支持的 Provider 可回退对话，独占工作树且有检查点时才可同时恢复文件。 | Ice 已有分叉和输入历史，[协议声明](../crates/server/src/rpc/projection/active.rs#L110)还不支持原会话回退。先提供“分叉后编辑”，明确保留原会话。真正回退须有 Provider 支持和检查点，禁止只删除界面上的消息。 |
+| 从这里编辑 | T3 [回到指定消息之前][rewind]，恢复文字、提及和附件。支持的 Provider 可回退对话，独占工作树且有检查点时才可同时恢复文件。 | Ice 默认在新会话中编辑。支持原生回退的内置 Codex 分页会话可在二次确认后回退当前会话。两种方式都保留文件，等待用户手动发送。 |
 | 新建临时会话、同题多模型 | [无项目草稿和并行启动][threads]支持临时目录转项目，也能一次选多个模型，分别创建线程与工作树。 | [MCP 已有临时目录路径](../crates/server/src/mcp/threads.rs#L576)。可先开放临时会话。并行发送应依赖工作树隔离，显示将启动的任务数和可能产生的用量，逐个报告启动结果。 |
 | 可交互的内置浏览器 | [浏览器面板][browser]可访问开发服务、点选元素、区域标注、录屏，且用户可以从 Agent 手里接管操作。 | Ice 有[内联 HTML 与预览](../crates/server/src/mcp/preview.rs#L13)和[外部浏览器打开](../crates/desktop-app/src/app/workbench.rs#L1786)。先考虑开发服务列表、预览和标注，后续再评估远端传输、隔离、内存与控制权。 |
 | 窗口快照、语音输入和朗读 | [SnapShots][snap]可把窗口和可选的辅助功能文本送入草稿。[语音输入][voice]、朗读是独立能力。 | 优先“截取指定窗口 → 预览 → 确认添加”。用户主动决定是否包含界面文本，不自动发送。语音按需求另评估。 |
@@ -155,12 +155,29 @@ Web 可复核 `apps/web/src/components/chat/useComposerSend.ts:164–180`、`com
 | 4. 同题多模型 | 每个模型单独创建线程和工作树。某一路启动失败时，其他任务可以继续，重试只作用于失败的那一路。 |
 
 - [x] **普通分叉与独立工作树**　Desktop、本地服务、远端协议和独立 Web 工作区已接通。工作树准备失败时不会在原目录执行。
-- [ ] **★ Edit from here**　先支持分叉后编辑。原地回退需核对 Provider 支持，恢复文件还需独占工作树和有效检查点。
+- [x] **外部会话与原生续聊**　按环境、项目和工作树选择外部会话，导入后绑定原生标识，已绑定记录直接打开。已完成的回复可继续使用按轮分叉。各驱动的存储边界与验收情况见[会话迁移](agent-session-import.md)。
+- [x] **单条会话导出**　[Markdown](agent-session-import.md#session-export) 可离线阅读。[Codex 独立副本](agent-session-import.md#从-ice-导出-codex-独立副本)使用新原生 ID，双方后续消息各自保存。
+- [x] **跨环境迁移可见问答（实验性）**　选择另一个在线环境的项目，创建可独立继续的对话，保留源端。文件、附件和原生会话身份不随消息发送。详见[与 T3 Code 跨机器交接的区别](agent-session-import.md#在另一台机器上继续)。
+- [x] **跨环境迁移的恢复与导航**　支持预检目标模型、等待指定轮次、重连后核对已有副本、恢复待办、保留置顶与排序，以及双向跳转。Windows、WSL2 与远端 Linux 已完成[六个方向的服务端验证](agent-session-import.md#2026-12-26-三环境验证)。
+- [x] **★ Edit from here**　悬停已发送的用户消息，点铅笔。默认在新会话中编辑。符合条件时可选择回退当前会话，文件不回退。
+- [ ] **高 · 同一条 Codex 会话往返**　Ice 保持运行，交出选中会话的写入权。用原 ID 在 CLI 追加消息，回 Ice 先补齐外部轮次再允许发送。两端历史顺序相同，重启后不重复，分歧时不覆盖原记录。见[已复现的问题](agent-session-import.md#native-round-trip-test)和[验收步骤](agent-session-import.md#native-round-trip)。
 - [ ] **多模型并行**　同一提示词分别启动独立线程和工作树，发送前说明任务数与用量影响，分别展示各自结果。
 
 **回归记录**　2026-12-25，6 个相关 Rust 包共 218 项通过、13 项按原配置忽略。通过[本机分享连接和临时 Git 仓库](../crates/desktop-app/src/app/workbench/remote.rs#L547)验证普通分叉、权限、目标 ID、继承轮次和文件隔离。[服务端回归](../crates/server/src/rpc/tests.rs#L721)覆盖无效起点、创建失败回收和目标冲突。Iced 无窗口测试覆盖延迟跳转、切走后保留草稿，以及输入框动画首尾帧零像素偏差。工作区编译和格式检查通过，Clippy 保留 `server/src/local.rs` 的既有参数数量提示。
 
 **Web**　独立工作区报告 11 项定向测试通过。扩展回归 273 项通过、14 项失败，均可用修改前代码复现，涉及既有命令、运行时订阅及 Linear 侧栏。类型、lint、格式和国际化检查通过。浏览器使用模拟 RPC，本轮未在已安装客户端、实际 WSL 或跨设备环境调用真实模型验证分叉。
+
+#### 从这里编辑 · 2026-12-25
+
+对照 T3 Code 的 `TimelineUserMessageRow`、`useTimelineRewind`、`rewindToMessage` 和 `CodexThreadRevert.ts`。入口位于用户消息旁。会话正在执行任务、消息还在队列中、侧聊、系统投递和轮内追加消息均不提供编辑入口。两种方式都会先准备附件，恢复失败时不创建分叉、不回退。成功后把文字、文件提及、会话链接、引用快照和附件放回输入框，不自动发送。
+
+- **在新会话中编辑**　`thread.fork` 的 `sourcePoint` 使用 `{type: "before_run", runId}`。服务端根据真实轮次 ID 定位，只继承目标轮之前的历史。编辑第一轮时历史为空。源会话和已有草稿保留。可沿用原目录或选择独立工作树。准备期间切走，草稿仍归新会话，不抢当前焦点。
+- **回退当前会话**　只对内置 Codex 同一原生会话内可核对的连续轮次开放。要求没有待发消息，Desktop 输入框已有草稿时需先暂存。服务端先读取原生会话，确认 `historyMode` 为 `paginated`。再次确认后，服务端保留原会话 ID，恢复加载 Codex 会话，逐页检查原生轮次，再调用 [`thread/revert`](../crates/providers/codex/src/revert.rs)。收到原会话的成功响应才[截断 Ice 历史](../crates/server/src/orchestration/rollback.rs)。选中消息及其后的历史都会移除，工作区文件和其他会话保持原样。
+- **远端**　需要 `orchestration:operate`。新会话编辑检查 `threadFork` 和 `editFromHere`，独立工作树另需 `source-control:write`。原地回退检查 `conversationRollback`、候选轮次和 `thread.rollback.check` 的 `available`。确认时 `thread.rollback` 携带原先选中的 `beforeRunId` 和 `expectedLastRunId`。末轮变化后旧请求失效。未启用工作区文件回退。
+
+**回归结果**　10 个相关 Rust 包共 298 项通过，16 项按原配置忽略。覆盖铅笔点击、草稿与焦点、远端原件缺失、二次确认、末轮变化及并发写入。格式检查与工作区编译通过。Clippy 保留 `server/src/local.rs` 参数数量和 `providers/codex/src/slash.rs` 测试模块位置两处既有提示。独立 Web 工作区报告 11 条 Chromium 回归、135 条关联单测和 2 条协议测试通过。
+
+**验证范围**　使用隔离的 Codex CLI 0.177.3 app-server、本地模拟模型响应和临时 Ice 数据库验证两轮回退、旧请求失效、文件保留及重开后的历史。立即重开临时数据库时曾出现一次目录锁占用，后续两次完整验证通过。尚未在已安装的 Desktop、真实 WSL 和跨设备 Web 环境完成联测。
 
 ### 待定版本 · 继续打磨
 
