@@ -3,6 +3,7 @@ use ice_desktop_platform::notifications::RequestKind;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
 };
 
 use ice::orchestration::{Project, SubagentStatus, Thread, ThreadSection, Workspace};
@@ -513,6 +514,67 @@ impl Sidebar {
                 .flatten()
         };
         let mut list = Column::new().width(Fill).spacing(2);
+        let section_body =
+            |section: Section,
+             rows: Vec<SectionRow<'a>>,
+             expanded: bool,
+             next_hint: &mut dyn FnMut() -> Option<String>| {
+                let index = section as usize;
+                let mut hints = Vec::with_capacity(rows.len());
+                let mut pinned = Vec::new();
+                let sizes = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let mut key = DefaultHasher::new();
+                        let estimate = match item {
+                            SectionRow::Project(project) => {
+                                (i, &project.id).hash(&mut key);
+                                hints.push(None);
+                                style::scaled(30.0)
+                            }
+                            SectionRow::Thread(entry) => {
+                                let source = view.source(entry.source);
+                                (source.environment.map(|env| env.id), &entry.thread.id)
+                                    .hash(&mut key);
+                                hints.push(if expanded { next_hint() } else { None });
+                                let owner = if entry.source == 0 {
+                                    self
+                                } else {
+                                    view.peers[entry.source - 1].0
+                                };
+                                if owner
+                                    .menu
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == &entry.thread.id)
+                                {
+                                    pinned.push(i);
+                                }
+                                style::scaled(if entry.hit.is_some() { 76.0 } else { 54.0 })
+                            }
+                        };
+                        iced_virtual_list::Row {
+                            key: key.finish() as u128,
+                            estimate,
+                        }
+                    })
+                    .collect();
+                let mut plan =
+                    self.windows[index].plan(sizes, 2.0, style::rem(1.0).to_bits() as u64, 0..24);
+                for i in pinned {
+                    plan.pin(i);
+                }
+                let children = plan
+                    .indices()
+                    .map(|i| match &rows[i] {
+                        SectionRow::Project(project) => project_row(project, view),
+                        SectionRow::Thread(entry) => {
+                            self.thread(entry, view, now, hints[i].take(), cs)
+                        }
+                    })
+                    .collect();
+                plan.finish(children, move |window| Message::ListWindow(index, window))
+            };
         for row in self.rows(view, now) {
             match row {
                 Row::Filter(project) => {
@@ -547,13 +609,8 @@ impl Sidebar {
                     let header = heading(label, count, expanded, toggle, cs);
                     if section == Section::Pinned {
                         list = list.push(header);
-                        for item in rows {
-                            list = list.push(match item {
-                                SectionRow::Project(project) => project_row(project, view),
-                                SectionRow::Thread(entry) => {
-                                    self.thread(&entry, view, now, next_hint(), cs)
-                                }
-                            });
+                        if !rows.is_empty() {
+                            list = list.push(section_body(section, rows, true, &mut next_hint));
                         }
                         continue;
                     }
@@ -562,17 +619,7 @@ impl Sidebar {
                         list = list.push(header);
                         continue;
                     }
-                    let mut body = Column::new().width(Fill).spacing(2);
-                    for item in rows {
-                        let element = match item {
-                            SectionRow::Project(project) => project_row(project, view),
-                            SectionRow::Thread(entry) => {
-                                let hint = if expanded { next_hint() } else { None };
-                                self.thread(&entry, view, now, hint, cs)
-                            }
-                        };
-                        body = body.push(element);
-                    }
+                    let body = section_body(section, rows, expanded, &mut next_hint);
                     list = list.push(
                         column![
                             header,
@@ -608,17 +655,7 @@ impl Sidebar {
                         }
                     }
                     if show_expanded {
-                        let mut body = Column::new().width(Fill).spacing(2);
-                        for item in rows {
-                            let element = match item {
-                                SectionRow::Project(project) => project_row(project, view),
-                                SectionRow::Thread(entry) => {
-                                    let hint = if expanded { next_hint() } else { None };
-                                    self.thread(&entry, view, now, hint, cs)
-                                }
-                            };
-                            body = body.push(element);
-                        }
+                        let body = section_body(Section::Working, rows, expanded, &mut next_hint);
                         let expanded_group = column![
                             heading(label, count, expanded, Some(Message::ToggleWorking), cs),
                             container(body).padding(Padding::ZERO.top(3)).width(Fill),

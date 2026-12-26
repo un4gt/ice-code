@@ -70,6 +70,7 @@ pub enum Navigation {
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    ListWindow(usize, iced_virtual_list::Window),
     Navigate(Navigation),
     Search(String),
     FocusSearch,
@@ -173,6 +174,7 @@ impl View<'_> {
 }
 
 pub struct Sidebar {
+    windows: [iced_virtual_list::Window; 6],
     pub environment_width: Option<f32>,
     pub search: String,
     pub local_hits: BTreeMap<String, super::search::Hit>,
@@ -205,6 +207,7 @@ pub struct Sidebar {
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
+            windows: Default::default(),
             environment_width: None,
             search: String::new(),
             local_hits: BTreeMap::new(),
@@ -506,6 +509,11 @@ impl Sidebar {
 
     pub fn update(&mut self, message: Message) -> Action {
         match message {
+            Message::ListWindow(section, window) => {
+                if let Some(current) = self.windows.get_mut(section) {
+                    *current = window;
+                }
+            }
             Message::Navigate(action) => return Action::Navigate(action),
             Message::Search(value) => {
                 self.search = value;

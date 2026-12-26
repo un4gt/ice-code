@@ -23,6 +23,7 @@ members = [
     "crates/iced-context-window",
     "crates/iced-cpui",
     "crates/iced-text",
+    "crates/iced-virtual-list",
     "crates/installer",
     "crates/mcp",
     "crates/providers/acp",
@@ -48,6 +49,7 @@ version = "0.8.0"
 edition = "2024"
 
 [workspace.dependencies]
+iced-virtual-list = { path = "crates/iced-virtual-list" }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 bytes = "1"
 http-body-util = "0.1"

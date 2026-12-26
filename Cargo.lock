@@ -3460,6 +3460,7 @@ dependencies = [
  "ice-ui",
  "ice-workspace",
  "iced",
+ "iced-virtual-list",
  "iced_runtime",
  "image",
  "open",
@@ -3893,6 +3894,13 @@ dependencies = [
  "log",
  "softbuffer",
  "tiny-skia",
+]
+
+[[package]]
+name = "iced-virtual-list"
+version = "0.8.0"
+dependencies = [
+ "iced",
 ]
 
 [[package]]

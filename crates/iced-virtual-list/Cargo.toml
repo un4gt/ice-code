@@ -1,0 +1,10 @@
+[package]
+name = "iced-virtual-list"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iced = { workspace = true, features = ["tokio"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { workspace = true, features = ["x11"] }
