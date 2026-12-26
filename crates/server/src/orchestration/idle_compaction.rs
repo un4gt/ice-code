@@ -62,10 +62,11 @@ impl Orchestration {
             }) {
                 return Ok(());
             }
+            // Eligibility uses only metadata and the last run kept in the summary.
             store
                 .workspace
                 .threads
-                .values()
+                .summaries()
                 .filter(|t| {
                     due(t, now)
                         && catalogs.get(&t.model.instance_id).is_some_and(|c| {

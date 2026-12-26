@@ -49,9 +49,10 @@ impl Orchestration {
 
     async fn refresh_linked_pull_requests(self: &Arc<Self>) -> io::Result<()> {
         let watched = self.read(|workspace| {
+            // Scanning links must not hydrate every conversation on each poll.
             workspace
                 .threads
-                .values()
+                .summaries()
                 .filter(|thread| thread.metadata.archived_at.is_none())
                 .flat_map(|thread| &thread.metadata.pull_requests)
                 .filter_map(|link| {
@@ -90,11 +91,11 @@ impl Orchestration {
         }
         let repo = key.repository.to_string();
         let mut updates = Vec::new();
-        for (thread_id, thread) in store
+        for thread in store
             .workspace
             .threads
-            .iter()
-            .filter(|(_, thread)| thread.metadata.archived_at.is_none())
+            .summaries()
+            .filter(|thread| thread.metadata.archived_at.is_none())
         {
             let Some((index, link)) = thread
                 .metadata
@@ -112,7 +113,7 @@ impl Orchestration {
             if updated == *link {
                 continue;
             }
-            updates.push((thread_id.clone(), index, previous, updated));
+            updates.push((thread.id.clone(), index, previous, updated));
         }
         if updates.is_empty() {
             return Ok(());
@@ -188,4 +189,48 @@ impl Orchestration {
         self.deliver_completed_tasks(&store);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn polling_and_unrelated_pull_updates_leave_history_cold() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let service = Orchestration::open(home.path())?;
+    service.edit(|workspace| {
+        workspace.add_project("p".into(), home.path().into(), "Project".into(), None)?;
+        let model = ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        };
+        workspace.open_thread("t".into(), "p".into(), "Thread".into(), model)?;
+        let thread = workspace.thread_mut("t")?;
+        for prompt in ["first", "last"] {
+            thread.begin(prompt.into(), prompt.into(), None)?;
+            let run = thread
+                .runs
+                .last_mut()
+                .ok_or_else(|| io::Error::other("missing run"))?;
+            run.finish(RunStatus::Completed, None);
+        }
+        Ok(())
+    })?;
+    let key = Watched {
+        repository: Repository::parse("owner/repo")
+            .ok_or_else(|| io::Error::other("invalid repository"))?,
+        number: 1,
+    };
+    service.refresh_linked_pull_requests().await?;
+    service.apply_pull_request_update(&key, &Value::Null, &Value::Null)?;
+    service.read(|workspace| {
+        assert_eq!(workspace.threads.cached_history_stats(), (0, 0));
+        assert_eq!(
+            workspace
+                .threads
+                .summary("t")
+                .map(|thread| thread.runs.len()),
+            Some(1)
+        );
+        assert_eq!(workspace.threads["t"].runs.len(), 2);
+    })?;
+    Ok(())
 }
