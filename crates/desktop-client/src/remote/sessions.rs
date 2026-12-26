@@ -7,6 +7,30 @@ use std::io;
 use uuid::Uuid;
 
 impl Remote {
+    pub async fn release_native(
+        &self,
+        thread: &str,
+        expected: Uuid,
+    ) -> io::Result<ice::client::NativeHandoff> {
+        let result = self
+            .request(
+                "agentSessions.releaseNative",
+                json!({"threadId":thread, "expectedLastRunId":expected}),
+            )
+            .await?;
+        Ok(serde_json::from_value(result)?)
+    }
+
+    pub async fn reclaim_native(&self, thread: &str, handoff: Uuid) -> io::Result<usize> {
+        let result = self
+            .request(
+                "agentSessions.reclaimNative",
+                json!({"threadId":thread, "handoffId":handoff}),
+            )
+            .await?;
+        Ok(serde_json::from_value(result["addedTurns"].clone())?)
+    }
+
     pub async fn scan_agent_sessions(&self, project_id: &str) -> io::Result<AgentScan> {
         let result = self
             .request("agentSessions.scan", json!({"projectId":project_id}))

@@ -60,6 +60,7 @@ fn thread_header(header: &Value) -> io::Result<Thread> {
             "activated_at":header["unsettledAt"],"pinned_at":header["pinnedAt"],
             "pin_order_key":header["pinOrderKey"],"active_order_key":header["activeOrderKey"],
             "imported_from":header["importedFrom"],
+            "native_handoff_id":header["nativeHandoffId"],
             "worktree_path":header["worktreePath"],
             "parent_thread":header["forkedFrom"]["threadId"],
             "snoozed_at":header["snoozedAt"],"snoozed_until":header["snoozedUntil"],
@@ -232,11 +233,14 @@ fn projection(value: &Value) -> io::Result<Thread> {
 #[test]
 fn remote_shell_and_thread_projection_preserve_migration_origin_and_sidebar_order() -> io::Result<()>
 {
+    let handoff = Uuid::new_v4();
+    let native = Uuid::new_v4().to_string();
     let origin = json!({
         "environmentId": Uuid::new_v4(), "threadId":"source", "handoffId":"migration:sample"
     });
     let mut header = json!({
         "id":"copy", "projectId":"p", "title":"Test",
+        "nativeHandoffId":handoff, "activeProviderThreadId":native,
         "modelSelection":{"instanceId":"codex","model":"fixture"},
         "createdAt":"2026-01-01T00:00:00Z", "updatedAt":"2026-01-01T00:00:00Z",
         "importedFrom":origin, "pinOrderKey":"a0", "activeOrderKey":"a1"
@@ -244,6 +248,9 @@ fn remote_shell_and_thread_projection_preserve_migration_origin_and_sidebar_orde
     let workspace = shell(&json!({"projects":[],"threads":[header]}))?;
     let detail = projection(&json!({"thread":header,"runs":[],"messages":[]}))?;
     for thread in [workspace.threads["copy"].as_ref(), &detail] {
+        assert_eq!(thread.metadata.native_handoff_id, Some(handoff));
+        assert_eq!(thread.native_id.as_deref(), Some(native.as_str()));
+        assert!(thread.ensure_native_writable().is_err());
         assert_eq!(
             serde_json::to_value(&thread.metadata.imported_from)?,
             origin
@@ -256,6 +263,11 @@ fn remote_shell_and_thread_projection_preserve_migration_origin_and_sidebar_orde
         .expect("test header")
         .remove("importedFrom");
     assert!(thread_header(&header)?.metadata.imported_from.is_none());
+    header
+        .as_object_mut()
+        .expect("test header")
+        .remove("nativeHandoffId");
+    thread_header(&header)?.ensure_native_writable()?;
     Ok(())
 }
 

@@ -29,6 +29,78 @@ fn load_desktop_fonts() -> Result<(), &'static str> {
 }
 
 #[tokio::test]
+async fn handoff_shows_the_original_command_and_keeps_the_unsent_draft()
+-> Result<(), Box<dyn std::error::Error>> {
+    use export::Event as Handoff;
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(dir.path());
+    let mut state = Backend::default();
+    state.session = Some(Session::open_with_config(
+        dir.path(),
+        ice::config::ConfigFile::new(dir.path().join("config.toml")),
+    )?);
+    state
+        .workspace
+        .add_project("p".into(), dir.path().into(), "Project".into(), None)?;
+    state.workspace.open_thread(
+        "t".into(),
+        "p".into(),
+        "Conversation".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let native = Uuid::new_v4();
+    let handoff = Uuid::new_v4();
+    let thread = state.workspace.thread_mut("t")?;
+    thread.begin("a".into(), "A".into(), None)?;
+    thread.runs[0].finish(ice::orchestration::RunStatus::Completed, None);
+    thread.native_id = Some(native.to_string());
+    let mut wb = Workbench::default();
+    let _ = wb.select(
+        state.workspace.projects["p"].clone(),
+        Some("t".into()),
+        &state,
+    );
+    let _ = wb.composer.seed_and_send("draft".into(), vec![], None);
+    state.workspace.thread_mut("t")?.metadata.native_handoff_id = Some(handoff);
+    let _ = wb.sync(&state);
+    let mut ui = Interface::new(Size::new(1100.0, 720.0)).await?;
+    let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    let wt = i18n::workbench();
+    assert!(labels.at(wt.handoff_command).is_some());
+    assert!(labels.at(wt.handoff_reclaim).is_some());
+    let _ = wb.update(
+        Message::Composer(composer::Message::Send),
+        &state,
+        &mut settings,
+    );
+    assert!(wb.composer.pending().is_none());
+    let _ = wb.update_export(Handoff::ShowCommand(Uuid::new_v4()), &state);
+    assert!(wb.export.is_none());
+    let _ = wb.update_export(Handoff::ShowCommand(handoff), &state);
+    assert!(
+        matches!(wb.export, Some(export::Dialog::Ready { native_id, handoff: true, .. }) if native_id == native)
+    );
+    let _ = wb.update_export(Handoff::Close, &state);
+    state.workspace.thread_mut("t")?.metadata.native_handoff_id = None;
+    let _ = wb.sync(&state);
+    let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
+    assert!(labels.at(wt.handoff_reclaim).is_none());
+    assert_eq!(wb.composer.draft_prompt(), "draft");
+    state
+        .session
+        .take()
+        .ok_or("missing session")?
+        .shutdown()
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn worktree_draft_and_delayed_fork_stay_with_their_origin()
 -> Result<(), Box<dyn std::error::Error>> {
     use checkout::Event as Choice;
@@ -4348,6 +4420,7 @@ async fn delegated_subagent_turn_folds_work_renders_card_and_hides_child_from_si
         providers: None,
         project_icons: &Default::default(),
         export_access: Default::default(),
+        can_handoff_native: false,
         can_import_session: false,
         can_migrate_session: false,
         remote: false,

@@ -333,6 +333,22 @@ pub(super) fn actions<'a>(
             copy_items(thread, project, view, branch),
         );
     let exports = super::thread_exports(thread, view.providers, view.export_access);
+    if view.can_handoff_native
+        && let Some(environment) = view.environment
+        && let Some(catalog) = view
+            .providers
+            .and_then(|providers| providers.get(&thread.model.instance_id))
+        && thread.can_handoff_native(catalog)
+        && let Some(last) = thread.runs.last()
+    {
+        actions = actions.item(item(wt.native_handoff).icon(lucide::TERMINAL).on_select(
+            SidebarMessage::Menu(Message::Export(
+                environment.id,
+                thread.id.clone(),
+                Export::NativeHandoff(last.id),
+            )),
+        ));
+    }
     if let Some(environment) = view.environment
         && (exports.markdown || exports.codex_copy)
     {

@@ -280,6 +280,7 @@ pub(super) struct Workbench {
     html_dialog: Option<HtmlDialog>,
     checkout: Option<checkout::Dialog>,
     export: Option<export::Dialog>,
+    reclaiming: std::collections::HashSet<uuid::Uuid>,
     pending_fork: Option<PendingFork>,
     transcript: transcript::Transcript,
     agents: agents::Agents,
@@ -2186,6 +2187,17 @@ impl Workbench {
             .as_ref()
             .and_then(|id| state.workspace.threads.get(id))
             .map(std::sync::Arc::as_ref);
+        if thread.is_some_and(|thread| thread.metadata.native_handoff_id.is_some())
+            && matches!(
+                message,
+                composer::Message::Send
+                    | composer::Message::SendAlternate
+                    | composer::Message::SendQueued { .. }
+                    | composer::Message::CompactContext(_)
+            )
+        {
+            return Action::Task(Task::none());
+        }
         let service = state
             .remote
             .as_ref()
@@ -2286,6 +2298,7 @@ impl Workbench {
             providers: state.providers.as_ref(),
             project_icons: &state.project_icons,
             export_access: state.export_access(),
+            can_handoff_native: state.can_handoff_native(),
             can_import_session: state.can_import_session(),
             can_migrate_session: state.can_migrate_session(),
             remote: state.remote.is_some(),
@@ -3100,7 +3113,11 @@ impl Workbench {
                     dock = dock.push(child_waiting_banner(child, has_approval, cs));
                 }
             }
-            dock = dock.push(composer);
+            if let Some(handoff) = thread.and_then(|thread| thread.metadata.native_handoff_id) {
+                dock = dock.push(self.native_handoff_banner(state, handoff, cs));
+            } else {
+                dock = dock.push(composer);
+            }
             if !project_draft
                 && state.remote.is_some()
                 && let Some(thread) = thread

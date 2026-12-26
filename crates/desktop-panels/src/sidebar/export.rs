@@ -10,6 +10,7 @@ use uuid::Uuid;
 pub enum Export {
     Markdown,
     CodexCopy(Uuid),
+    NativeHandoff(Uuid),
 }
 
 pub fn thread_exports(

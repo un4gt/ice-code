@@ -136,6 +136,7 @@ pub struct View<'a> {
     pub workspace: &'a Workspace,
     pub providers: Option<&'a ice::provider::ProviderCatalogs>,
     pub export_access: ice::provider::SessionExports,
+    pub can_handoff_native: bool,
     pub can_import_session: bool,
     pub can_migrate_session: bool,
     pub remote: bool,

@@ -54,6 +54,7 @@ pub struct Snapshot {
     pub edit_from_here: bool,
     pub conversation_rollback: bool,
     pub thread_export: bool,
+    pub native_session_handoff: bool,
     pub agent_sessions: bool,
     pub agent_session_migration_preflight: bool,
     pub worktree_launch: bool,
@@ -404,6 +405,7 @@ impl Remote {
                             state.edit_from_here = capabilities["editFromHere"] == true;
                             state.conversation_rollback = capabilities["conversationRollback"] == true;
                             state.thread_export = capabilities["threadExport"] == true;
+                            state.native_session_handoff = capabilities["nativeSessionHandoff"] == true;
                             state.agent_sessions = capabilities["agentSessions"] == true;
                             state.agent_session_migration_preflight = capabilities["agentSessionMigrationPreflight"] == true;
                             state.worktree_launch = capabilities["worktreeLaunch"] == true;

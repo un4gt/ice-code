@@ -1,8 +1,10 @@
 use std::{io::Write, path::PathBuf};
 
-use ice::client::CodexCopy;
 use ice::environment::EnvironmentIdentity;
-use iced::{Element, Task, widget::column};
+use iced::{
+    Element, Task,
+    widget::{column, row},
+};
 use shadcn_iced::{button::Size, dialog::dialog};
 use uuid::Uuid;
 
@@ -12,7 +14,10 @@ use super::{Backend, ButtonStyle, Colors, Message, Workbench, backend, i18n, sid
 pub(in crate::app) enum Event {
     Saved(Result<Option<PathBuf>, String>),
     Confirm,
-    Copied(Result<CodexCopy, String>),
+    Prepared(Result<(String, PathBuf), String>),
+    ShowCommand(Uuid),
+    Reclaim(Uuid),
+    Reclaimed(Uuid, Result<usize, String>),
     Copy(String),
     Close,
 }
@@ -23,13 +28,24 @@ pub(super) enum Dialog {
         thread_id: String,
         expected_last_run_id: Uuid,
         title: String,
+        handoff: bool,
         busy: bool,
     },
     Ready {
         environment: String,
         directory: String,
         native_id: Uuid,
+        handoff: bool,
     },
+}
+
+fn can_release(state: &Backend, thread: &ice::orchestration::Thread) -> bool {
+    state.can_handoff_native()
+        && state
+            .providers
+            .as_ref()
+            .and_then(|providers| providers.get(&thread.model.instance_id))
+            .is_some_and(|provider| thread.can_handoff_native(provider))
 }
 
 fn save_markdown(path: PathBuf, document: String) -> std::io::Result<PathBuf> {
@@ -96,12 +112,20 @@ impl Workbench {
                     |result| Message::Export(Event::Saved(result)),
                 )
             }
-            sidebar::Export::CodexCopy(expected_last_run_id) if allowed.codex_copy => {
+            sidebar::Export::CodexCopy(expected_last_run_id)
+            | sidebar::Export::NativeHandoff(expected_last_run_id) => {
+                let handoff = matches!(kind, sidebar::Export::NativeHandoff(_));
+                if (handoff && !can_release(state, thread)) || (!handoff && !allowed.codex_copy) {
+                    self.notifications
+                        .show_warning_message(i18n::workbench().session_changed);
+                    return Task::none();
+                }
                 self.export = Some(Dialog::Confirm {
                     environment: environment.clone(),
                     thread_id,
                     expected_last_run_id,
                     title,
+                    handoff,
                     busy: false,
                 });
                 Task::none()
@@ -133,6 +157,7 @@ impl Workbench {
                     environment,
                     thread_id,
                     expected_last_run_id,
+                    handoff,
                     busy,
                     ..
                 }) = &mut self.export
@@ -144,22 +169,26 @@ impl Workbench {
                 }
                 let source = thread_id.clone();
                 let expected = *expected_last_run_id;
+                let handoff = *handoff;
                 if state
                     .environment()
                     .is_none_or(|current| current.id != environment.id)
                     || !state.workspace.threads.get(&source).is_some_and(|thread| {
-                        sidebar::thread_exports(
-                            thread,
-                            state.providers.as_ref(),
-                            state.export_access(),
-                        )
-                        .codex_copy
-                            && thread.runs.last().is_some_and(|run| run.id == expected)
+                        let allowed = if handoff {
+                            can_release(state, thread)
+                        } else {
+                            sidebar::thread_exports(
+                                thread,
+                                state.providers.as_ref(),
+                                state.export_access(),
+                            )
+                            .codex_copy
+                        };
+                        allowed && thread.runs.last().is_some_and(|run| run.id == expected)
                     })
                 {
                     self.export = None;
-                    self.notifications
-                        .show_warning_message(wt.export_unavailable);
+                    self.notifications.show_warning_message(wt.session_changed);
                     return Task::none();
                 }
                 *busy = true;
@@ -167,46 +196,137 @@ impl Workbench {
                 let session = state.session.clone();
                 return Task::perform(
                     async move {
-                        match (remote, session) {
-                            (Some(remote), _) => remote.export_codex_copy(&source, expected).await,
-                            (_, Some(session)) => {
-                                session.export_codex_copy(&source, expected).await
+                        if handoff {
+                            match (remote, session) {
+                                (Some(remote), _) => remote.release_native(&source, expected).await,
+                                (_, Some(session)) => {
+                                    session.release_native(&source, expected).await
+                                }
+                                _ => return Err(i18n::composer().workspace_unavailable.to_owned()),
                             }
-                            _ => return Err(i18n::composer().workspace_unavailable.to_owned()),
+                            .map(|target| (target.native_id, target.cwd))
+                        } else {
+                            match (remote, session) {
+                                (Some(remote), _) => {
+                                    remote.export_codex_copy(&source, expected).await
+                                }
+                                (_, Some(session)) => {
+                                    session.export_codex_copy(&source, expected).await
+                                }
+                                _ => return Err(i18n::composer().workspace_unavailable.to_owned()),
+                            }
+                            .map(|copy| (copy.native_id, copy.cwd))
                         }
                         .map_err(|error| error.to_string())
                     },
-                    |result| Message::Export(Event::Copied(result)),
+                    |result| Message::Export(Event::Prepared(result)),
                 );
             }
-            Event::Copied(result) => {
+            Event::Prepared(result) => {
                 let Some(Dialog::Confirm {
                     environment,
+                    handoff,
                     busy: true,
                     ..
                 }) = self.export.take()
                 else {
                     return Task::none();
                 };
+                let failed = if handoff {
+                    wt.handoff_failed
+                } else {
+                    wt.export_failed
+                };
                 match result {
-                    Ok(copy) => {
+                    Ok((native_id, cwd)) => {
                         // Construct the command locally. Never include a remote path in shell text.
-                        let Ok(id) = Uuid::parse_str(&copy.native_id) else {
-                            self.notifications.show_error_message(
-                                wt.export_failed,
-                                wt.codex_copy_invalid.to_owned(),
-                            );
+                        let Ok(id) = Uuid::parse_str(&native_id) else {
+                            self.notifications
+                                .show_error_message(failed, wt.codex_copy_invalid.to_owned());
                             return Task::none();
                         };
                         self.export = Some(Dialog::Ready {
                             environment: environment.name,
-                            directory: copy.cwd.display().to_string(),
+                            directory: cwd.display().to_string(),
                             native_id: id,
+                            handoff,
                         });
                     }
+                    Err(detail) => self.notifications.show_error_message(failed, detail),
+                }
+            }
+            Event::ShowCommand(id) | Event::Reclaim(id) => {
+                // The unique token binds the action to this thread and this handoff.
+                let Some(thread) = self
+                    .thread
+                    .as_ref()
+                    .and_then(|key| state.workspace.threads.get(key))
+                    .filter(|thread| thread.metadata.native_handoff_id == Some(id))
+                else {
+                    return Task::none();
+                };
+                if self.export.is_some()
+                    || !state.can_handoff_native()
+                    || self.reclaiming.contains(&id)
+                {
+                    return Task::none();
+                }
+                if matches!(event, Event::ShowCommand(_)) {
+                    let Some(native_id) = thread
+                        .native_id
+                        .as_deref()
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                    else {
+                        self.notifications.show_error_message(
+                            wt.handoff_failed,
+                            wt.codex_copy_invalid.to_owned(),
+                        );
+                        return Task::none();
+                    };
+                    let directory = thread.metadata.worktree_path.as_ref().or_else(|| {
+                        state
+                            .workspace
+                            .projects
+                            .get(&thread.project_id)
+                            .map(|p| &p.root)
+                    });
+                    if let (Some(environment), Some(directory)) = (state.environment(), directory) {
+                        self.export = Some(Dialog::Ready {
+                            environment: environment.name.clone(),
+                            directory: directory.display().to_string(),
+                            native_id,
+                            handoff: true,
+                        });
+                    }
+                    return Task::none();
+                }
+                self.reclaiming.insert(id);
+                let source = thread.id.clone();
+                let remote = state.remote.clone();
+                let session = state.session.clone();
+                return Task::perform(
+                    async move {
+                        match (remote, session) {
+                            (Some(remote), _) => remote.reclaim_native(&source, id).await,
+                            (_, Some(session)) => session.reclaim_native(&source, id).await,
+                            _ => return Err(i18n::composer().workspace_unavailable.to_owned()),
+                        }
+                        .map_err(|error| error.to_string())
+                    },
+                    move |result| Message::Export(Event::Reclaimed(id, result)),
+                );
+            }
+            Event::Reclaimed(id, result) => {
+                if !self.reclaiming.remove(&id) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(added) => self
+                        .notifications
+                        .show_information_message(&format!("{} {added}", wt.handoff_synced)),
                     Err(detail) => self
                         .notifications
-                        .show_error_message(wt.export_failed, detail),
+                        .show_error_message(wt.handoff_failed, detail),
                 }
             }
             Event::Copy(value) => return iced::clipboard::write(value),
@@ -217,6 +337,42 @@ impl Workbench {
             }
         }
         Task::none()
+    }
+
+    pub(super) fn native_handoff_banner(
+        &self,
+        state: &Backend,
+        id: Uuid,
+        cs: Colors,
+    ) -> Element<'_, Message> {
+        let wt = i18n::workbench();
+        let mut banner = row![
+            style::ui_text(wt.handoff_read_only)
+                .size(style::scaled(13.0))
+                .color(cs.muted)
+                .width(iced::Fill)
+        ]
+        .align_y(iced::Center)
+        .spacing(8)
+        .padding(8);
+        if state.can_handoff_native() {
+            let busy = self.reclaiming.contains(&id);
+            let command = style::control(wt.handoff_command, ButtonStyle::Plain)
+                .size(Size::Sm)
+                .on_press_maybe((!busy).then_some(Message::Export(Event::ShowCommand(id))));
+            let reclaim = style::control(
+                if busy {
+                    wt.handoff_syncing
+                } else {
+                    wt.handoff_reclaim
+                },
+                ButtonStyle::Outline,
+            )
+            .size(Size::Sm)
+            .on_press_maybe((!busy).then_some(Message::Export(Event::Reclaim(id))));
+            banner = banner.push(command).push(reclaim);
+        }
+        banner.into()
     }
 
     pub(super) fn export_overlay<'a>(
@@ -242,11 +398,20 @@ impl Workbench {
             Dialog::Confirm {
                 environment,
                 title,
+                handoff,
                 busy,
                 ..
             } => overlay
-                .title(wt.export_codex_copy)
-                .description(wt.codex_copy_hint)
+                .title(if *handoff {
+                    wt.native_handoff
+                } else {
+                    wt.export_codex_copy
+                })
+                .description(if *handoff {
+                    wt.handoff_hint
+                } else {
+                    wt.codex_copy_hint
+                })
                 .content(column![label(&environment.name).color(cs.muted), label(title)].spacing(5))
                 .footer_buttons(move |fill| {
                     let width = if fill { iced::Fill } else { iced::Shrink };
@@ -255,10 +420,11 @@ impl Workbench {
                         .width(width)
                         .on_press_maybe((!*busy).then(|| close.clone()));
                     let confirm = style::control(
-                        if *busy {
-                            wt.codex_copy_busy
-                        } else {
-                            wt.codex_copy_action
+                        match (*handoff, *busy) {
+                            (true, true) => wt.handoff_busy,
+                            (true, false) => wt.handoff_action,
+                            (false, true) => wt.codex_copy_busy,
+                            (false, false) => wt.codex_copy_action,
                         },
                         ButtonStyle::Outline,
                     )
@@ -272,9 +438,18 @@ impl Workbench {
                 environment,
                 directory,
                 native_id,
+                handoff,
             } => overlay
-                .title(wt.codex_copy_ready)
-                .description(wt.codex_copy_usage)
+                .title(if *handoff {
+                    wt.handoff_ready
+                } else {
+                    wt.codex_copy_ready
+                })
+                .description(if *handoff {
+                    wt.handoff_usage
+                } else {
+                    wt.codex_copy_usage
+                })
                 .content(
                     column![
                         label(environment).color(cs.muted),

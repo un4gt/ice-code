@@ -160,7 +160,7 @@ Web 可复核 `apps/web/src/components/chat/useComposerSend.ts:164–180`、`com
 - [x] **跨环境迁移可见问答（实验性）**　选择另一个在线环境的项目，创建可独立继续的对话，保留源端。文件、附件和原生会话身份不随消息发送。详见[与 T3 Code 跨机器交接的区别](agent-session-import.md#在另一台机器上继续)。
 - [x] **跨环境迁移的恢复与导航**　支持预检目标模型、等待指定轮次、重连后核对已有副本、恢复待办、保留置顶与排序，以及双向跳转。Windows、WSL2 与远端 Linux 已完成[六个方向的服务端验证](agent-session-import.md#2026-12-26-三环境验证)。
 - [x] **★ Edit from here**　悬停已发送的用户消息，点铅笔。默认在新会话中编辑。符合条件时可选择回退当前会话，文件不回退。
-- [ ] **高 · 同一条 Codex 会话往返**　Ice 保持运行，交出选中会话的写入权。用原 ID 在 CLI 追加消息，回 Ice 先补齐外部轮次再允许发送。两端历史顺序相同，重启后不重复，分歧时不覆盖原记录。见[已复现的问题](agent-session-import.md#native-round-trip-test)和[验收步骤](agent-session-import.md#native-round-trip)。
+- [x] **同一条 Codex 会话往返**　Desktop 和 Server 已接入[显式交接](agent-session-import.md#native-round-trip)。用原 ID 在 CLI 追加消息，退出 CLI 后点「同步并返回 Ice」。Windows [隔离实测](agent-session-import.md#native-round-trip-test)已覆盖从任一端开始、写入冲突、重启、去重和外部回退。安装版交互、WSL 和远端同 ID 往返待点验。
 - [ ] **多模型并行**　同一提示词分别启动独立线程和工作树，发送前说明任务数与用量影响，分别展示各自结果。
 
 **回归记录**　2026-12-25，6 个相关 Rust 包共 218 项通过、13 项按原配置忽略。通过[本机分享连接和临时 Git 仓库](../crates/desktop-app/src/app/workbench/remote.rs#L547)验证普通分叉、权限、目标 ID、继承轮次和文件隔离。[服务端回归](../crates/server/src/rpc/tests.rs#L721)覆盖无效起点、创建失败回收和目标冲突。Iced 无窗口测试覆盖延迟跳转、切走后保留草稿，以及输入框动画首尾帧零像素偏差。工作区编译和格式检查通过，Clippy 保留 `server/src/local.rs` 的既有参数数量提示。

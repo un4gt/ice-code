@@ -116,6 +116,7 @@ impl Sidebar {
             && let Some(environment) = view.environment
             && !self.is_nested(thread)
             && thread.metadata.archived_at.is_none()
+            && thread.metadata.native_handoff_id.is_none()
             && thread.queued.is_empty()
             && view
                 .providers

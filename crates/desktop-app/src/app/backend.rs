@@ -49,6 +49,7 @@ pub(super) struct Backend {
     pub remote_edit_from_here: bool,
     pub remote_rollback: bool,
     pub remote_thread_export: bool,
+    pub remote_native_handoff: bool,
     pub remote_agent_sessions: bool,
     pub remote_migration_preflight: bool,
     pub remote_worktree: bool,
@@ -80,6 +81,10 @@ impl Backend {
             && self.remote.as_ref().is_none_or(|remote| {
                 remote.allows("providers:manage") && remote.allows("filesystem:read")
             })
+    }
+
+    pub(super) fn can_handoff_native(&self) -> bool {
+        self.can_import_session() && (self.session.is_some() || self.remote_native_handoff)
     }
 
     pub(super) fn export_access(&self) -> ice::provider::SessionExports {

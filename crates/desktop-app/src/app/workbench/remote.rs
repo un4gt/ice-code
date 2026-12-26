@@ -47,6 +47,7 @@ impl Workspace {
         self.backend.remote_edit_from_here = false;
         self.backend.remote_rollback = false;
         self.backend.remote_thread_export = false;
+        self.backend.remote_native_handoff = false;
         self.backend.remote_agent_sessions = false;
         self.backend.remote_migration_preflight = false;
         self.backend.remote_worktree = false;
@@ -78,6 +79,7 @@ impl Workspace {
         self.backend.remote_edit_from_here = snapshot.edit_from_here;
         self.backend.remote_rollback = operate && snapshot.conversation_rollback;
         self.backend.remote_thread_export = snapshot.thread_export;
+        self.backend.remote_native_handoff = snapshot.native_session_handoff;
         self.backend.remote_agent_sessions = snapshot.agent_sessions;
         self.backend.remote_migration_preflight = snapshot.agent_session_migration_preflight;
         self.backend.remote_worktree =
@@ -97,6 +99,9 @@ impl Workspace {
             let header = std::sync::Arc::make_mut(header);
             let previous = std::sync::Arc::make_mut(previous);
             header.metadata.inherited_runs = previous.metadata.inherited_runs;
+            // A shell refresh can race the thread subscription. Keep write access
+            // paired with the displayed runs until the new transcript arrives.
+            header.metadata.native_handoff_id = previous.metadata.native_handoff_id;
             header.runs = std::mem::take(&mut previous.runs);
             header.subagents = std::mem::take(&mut previous.subagents);
             header.queued = std::mem::take(&mut previous.queued);
@@ -687,6 +692,7 @@ async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
             && snapshot.conversation_rollback
             && snapshot.thread_export
             && snapshot.agent_sessions
+            && snapshot.native_session_handoff
             && snapshot.agent_session_migration_preflight
     );
     // A background connection only has shell metadata. The server can still
@@ -695,11 +701,15 @@ async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
     let _ = background.snapshot(1, &owner, &snapshot, false);
     assert!(background.backend.can_import_session());
     assert!(background.backend.can_migrate_session());
+    assert!(background.backend.can_handoff_native());
+    background.backend.remote_native_handoff = false;
+    assert!(!background.backend.can_handoff_native());
     background.backend.remote_migration_preflight = false;
     assert!(background.backend.can_import_session());
     assert!(!background.backend.can_migrate_session());
     let _ = background.snapshot(2, &chat, &snapshot, false);
     assert!(!background.backend.can_import_session());
+    assert!(!background.backend.can_handoff_native());
     assert!(background.backend.can_migrate_session());
     assert_eq!(background.backend.workspace.projects["p"].root, root);
     let latest = ws.threads["t"].runs[1].id;
@@ -744,8 +754,27 @@ async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
         Some((session.environment().id, "t".into(), running))
     );
     assert!(background.pending_migration.is_none());
+    // The shell can report a successful reclaim before the new messages arrive.
+    let mut handed_off = ws.threads["t"].as_ref().clone();
+    let handoff = Uuid::new_v4();
+    handed_off.metadata.native_handoff_id = Some(handoff);
+    let _ = background.detail(token, "t".into(), Ok(Box::new(handed_off)));
+    let _ = background.snapshot(2, &chat, &snapshot, false);
+    assert_eq!(
+        background.backend.workspace.threads["t"]
+            .metadata
+            .native_handoff_id,
+        Some(handoff)
+    );
+    let _ = background.detail(
+        token,
+        "t".into(),
+        Ok(Box::new(ws.threads["t"].as_ref().clone())),
+    );
+    background.backend.workspace.threads["t"].ensure_native_writable()?;
     background.offline();
     assert!(!background.backend.can_migrate_session());
+    assert!(!background.backend.can_handoff_native());
     // The sidebar only has a header. Export must still read the full saved conversation.
     let markdown = chat.export_thread_markdown("t").await?;
     assert_eq!(markdown, session.export_thread_markdown("t").await?);
