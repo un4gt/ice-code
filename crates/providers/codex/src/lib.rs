@@ -21,6 +21,7 @@ pub mod activity;
 mod approval;
 pub mod command;
 mod connection;
+mod handoff;
 mod revert;
 mod sessions;
 mod side_chat;

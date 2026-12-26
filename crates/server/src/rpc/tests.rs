@@ -38,6 +38,8 @@ async fn external_session_discovery_requires_explicit_provider_and_file_permissi
         let mut client = test_client("limited");
         client.scopes.retain(|s| s != scope);
         for method in [
+            "agentSessions.releaseNative",
+            "agentSessions.reclaimNative",
             "agentSessions.scan",
             "agentSessions.import",
             "agentSessions.prepareMigration",
@@ -45,7 +47,13 @@ async fn external_session_discovery_requires_explicit_provider_and_file_permissi
             "agentSessions.migrationReady",
         ] {
             if !scope.starts_with("orchestration:")
-                && !matches!(method, "agentSessions.scan" | "agentSessions.import")
+                && !matches!(
+                    method,
+                    "agentSessions.scan"
+                        | "agentSessions.import"
+                        | "agentSessions.releaseNative"
+                        | "agentSessions.reclaimNative"
+                )
             {
                 continue;
             }

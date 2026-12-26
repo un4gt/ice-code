@@ -24,7 +24,7 @@ impl Orchestration {
         }
         if store.shutting_down
             || store.active.contains_key(&expected_last_run_id)
-            || store.rolling_back.contains(id)
+            || store.native_operations.contains(id)
         {
             return Err(io::Error::other(
                 "The conversation is busy. Wait for it to finish before exporting.",
@@ -92,10 +92,12 @@ impl Orchestration {
 }
 
 fn missing_history() -> io::Error {
-    io::Error::other("The latest turn has no verified Codex history. Export Markdown instead.")
+    io::Error::other(
+        "The latest turn has no verified Codex history. Check the original conversation and provider.",
+    )
 }
 
-fn native_history(thread: &Thread) -> io::Result<(&str, Vec<String>)> {
+pub(super) fn native_history(thread: &Thread) -> io::Result<(&str, Vec<String>)> {
     let native = thread.native_id.as_deref().ok_or_else(missing_history)?;
     if Uuid::parse_str(native).is_err() {
         return Err(missing_history());

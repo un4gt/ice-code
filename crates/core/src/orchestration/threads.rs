@@ -57,6 +57,9 @@ pub struct ThreadMetadata {
     /// Native import is distinct from a portable handoff or a forked prefix.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_import: Option<NativeImport>,
+    /// Only the matching return request can end this external writing interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_handoff_id: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

@@ -151,6 +151,7 @@ impl Session {
                     !t.is_side_chat() && !t.is_subagent() && t.metadata.archived_at.is_none()
                 })
                 .ok_or_else(|| invalid("Choose an unarchived main conversation to transfer."))?;
+            thread.ensure_native_writable()?;
             project_in(ws, &thread.project_id)?;
             Ok::<_, io::Error>(Arc::clone(thread))
         })??;

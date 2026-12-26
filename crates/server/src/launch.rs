@@ -241,6 +241,7 @@ pub(crate) fn state_for(
             "editFromHere": true,
             "conversationRollback": true,
             "threadExport": true,
+            "nativeSessionHandoff": true,
             "agentSessions": true,
             "agentSessionMigrationPreflight": true,
             "worktreeLaunch": true,

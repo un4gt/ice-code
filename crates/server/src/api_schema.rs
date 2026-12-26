@@ -1346,6 +1346,24 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
         }),
     );
     ops.insert(
+        "agentSessions.releaseNative".into(),
+        json!({
+            "kind": "request",
+            "scope": "orchestration:read + orchestration:operate + providers:manage + filesystem:read",
+            "payload": {"threadId": "string", "expectedLastRunId": "uuid"},
+            "response": {"nativeId": "string", "cwd": "string", "handoffId": "uuid"}
+        }),
+    );
+    ops.insert(
+        "agentSessions.reclaimNative".into(),
+        json!({
+            "kind": "request",
+            "scope": "orchestration:read + orchestration:operate + providers:manage + filesystem:read",
+            "payload": {"threadId": "string", "handoffId": "uuid"},
+            "response": {"addedTurns": "number"}
+        }),
+    );
+    ops.insert(
         "agentSessions.scan".into(),
         json!({
             "kind": "request",

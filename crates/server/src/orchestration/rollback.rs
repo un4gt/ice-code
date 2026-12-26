@@ -119,7 +119,7 @@ impl Orchestration {
             }
             if store.shutting_down
                 || store.active.contains_key(&target.expected_last_run_id)
-                || !store.rolling_back.insert(id.to_owned())
+                || !store.native_operations.insert(id.to_owned())
             {
                 return Err(io::Error::other(
                     "The conversation is busy. Wait for it to finish.",
@@ -138,7 +138,7 @@ impl Orchestration {
         }
         .await;
         let mut store = self.lock()?;
-        store.rolling_back.remove(id);
+        store.native_operations.remove(id);
         if store.shutting_down {
             self.changes.send_modify(|_| {});
         }
@@ -207,7 +207,7 @@ mod tests {
         thread.runs[1].provider_thread_id = Some("different".into());
         assert!(plan(&workspace, "t", target).is_err());
 
-        service.lock()?.rolling_back.insert("t".into());
+        service.lock()?.native_operations.insert("t".into());
         let append =
             |ws: &mut Workspace| ws.thread_mut("t")?.begin("new".into(), "new".into(), None);
         assert!(service.edit(append).is_err());
@@ -215,7 +215,7 @@ mod tests {
             ws.thread_mut("other")?.title = "still editable".into();
             Ok(())
         })?;
-        service.lock()?.rolling_back.remove("t");
+        service.lock()?.native_operations.remove("t");
         service.edit(append)?;
         assert!(service.rollback("t", target).await.is_err());
         assert_eq!(service.read(|ws| ws.threads["t"].runs.len())?, 3);

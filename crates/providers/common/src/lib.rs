@@ -15,6 +15,7 @@ pub mod command;
 mod context;
 pub use context::ContextState;
 pub mod discovery;
+pub mod handoff;
 #[cfg(windows)]
 pub mod process_tree;
 

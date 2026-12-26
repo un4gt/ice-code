@@ -1,5 +1,7 @@
 //! Read external Codex sessions without resuming them or starting their tools.
 use super::Codex;
+use ice::orchestration::RunStatus;
+pub use ice_provider::handoff::NativeTurn as SessionTurn;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -23,13 +25,6 @@ pub struct SessionHistory {
     pub model: Option<String>,
     pub turns: Vec<SessionTurn>,
     pub omitted: usize,
-}
-
-pub struct SessionTurn {
-    pub id: String,
-    pub prompt: String,
-    pub response: String,
-    pub started_at: i64,
 }
 
 fn belongs_to_project(thread: &Value, cwd: &Path) -> bool {
@@ -76,7 +71,7 @@ fn invalid_history() -> io::Error {
     )
 }
 
-fn visible_turn(turn: &Value, fallback_time: i64) -> io::Result<SessionTurn> {
+pub(super) fn visible_turn(turn: &Value, fallback_time: i64) -> io::Result<SessionTurn> {
     let mut prompts = Vec::new();
     let mut replies = Vec::new();
     for item in turn["items"].as_array().ok_or_else(invalid_history)? {
@@ -104,6 +99,12 @@ fn visible_turn(turn: &Value, fallback_time: i64) -> io::Result<SessionTurn> {
         prompt: prompts.join("\n"),
         response: replies.join("\n\n"),
         started_at: turn["startedAt"].as_i64().unwrap_or(fallback_time),
+        status: match turn["status"].as_str() {
+            Some("completed") => RunStatus::Completed,
+            Some("interrupted") => RunStatus::Interrupted,
+            Some("failed") => RunStatus::Failed,
+            _ => return Err(invalid_history()),
+        },
     })
 }
 

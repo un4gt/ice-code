@@ -99,6 +99,7 @@ impl Orchestration {
             if let Some(delivery) = replay(thread, &prompt)? {
                 return Ok(delivery);
             }
+            thread.ensure_native_writable()?;
             if prompt.text.trim().is_empty() && prompt.attachments.is_empty() {
                 return Err(invalid("Enter a message or add an attachment."));
             }
@@ -504,6 +505,7 @@ impl Orchestration {
             return Ok(());
         };
         if thread.metadata.queue_held
+            || thread.metadata.native_handoff_id.is_some()
             || thread.metadata.archived_at.is_some()
             || thread.runs.last().is_some_and(|run| run.status.is_active())
         {
@@ -1110,6 +1112,58 @@ mod tests {
         assert_eq!(status?, TurnStatus::Completed);
         service.read(|ws| assert_eq!(ws.threads["t"].queued.len(), 1))?;
         service.lock()?.active.remove(&id);
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_handoff_survives_restart_and_blocks_queue_restart_and_compaction()
+    -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token = Uuid::new_v4();
+        let native = Uuid::new_v4().to_string();
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread { id, .. } = start_active(&service, dir.path())?;
+        service.lock()?.active.remove(&id);
+        service.edit(|ws| {
+            let thread = ws.thread_mut("t")?;
+            thread.runs[0].finish(RunStatus::Completed, None);
+            thread.runs[0].provider_thread_id = Some(native.clone());
+            thread.native_id = Some(native.clone());
+            thread.metadata.native_handoff_id = Some(token);
+            Ok(())
+        })?;
+        service.shutdown().await;
+        drop(service);
+
+        let service = Orchestration::open(dir.path())?;
+        let before = service.read(|ws| ws.sequence)?;
+        let recovered = service.release_native("t".to_owned(), id).await?;
+        assert_eq!(recovered.handoff_id, token);
+        assert_eq!(recovered.native_id, native);
+        assert!(
+            service
+                .reclaim_native("t".into(), Uuid::new_v4())
+                .await
+                .is_err()
+        );
+        for mode in [DeliveryMode::Queue, DeliveryMode::Restart] {
+            assert!(
+                service
+                    .deliver("t", prompt("next"), mode, false, |_| Ok(()))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(service.send("t", prompt("/compact")).is_err());
+        service.read(|ws| {
+            assert_eq!(ws.sequence, before);
+            let thread = &ws.threads["t"];
+            assert!(!thread.can_edit_history());
+            assert!(thread.queued.is_empty());
+            assert_eq!(thread.runs.len(), 1);
+            assert_eq!(thread.metadata.native_handoff_id, Some(token));
+        })?;
         service.shutdown().await;
         Ok(())
     }

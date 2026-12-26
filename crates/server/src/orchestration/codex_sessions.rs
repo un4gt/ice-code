@@ -31,7 +31,7 @@ impl Idle {
         let _ = self.take().shutdown().await;
     }
 
-    fn take(self) -> Codex {
+    pub(super) fn take(self) -> Codex {
         self.timer.abort();
         self.codex
     }
@@ -205,10 +205,28 @@ impl Orchestration {
         let Some(codex) = connection.take() else {
             return;
         };
+        self.keep_codex(
+            &mut store,
+            &job.thread_id,
+            job.id,
+            codex,
+            environment,
+            discovery_revision,
+        );
+    }
+
+    pub(super) fn keep_codex(
+        self: &Arc<Self>,
+        store: &mut super::Store,
+        thread_id: &str,
+        run_id: Uuid,
+        codex: Codex,
+        environment: Option<Arc<McpEnvironment>>,
+        discovery_revision: u64,
+    ) {
         let deadline = Instant::now() + IDLE_TIMEOUT;
         let service = Arc::downgrade(self);
-        let id = job.thread_id.clone();
-        let run_id = job.id;
+        let id = thread_id.to_owned();
         let timer = self
             .runtime
             .spawn(async move {
@@ -231,7 +249,7 @@ impl Orchestration {
             })
             .abort_handle();
         if let Some(previous) = store.idle_codex.insert(
-            job.thread_id.clone(),
+            thread_id.to_owned(),
             Idle {
                 discovery_revision,
                 environment,

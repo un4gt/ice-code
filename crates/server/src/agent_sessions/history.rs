@@ -128,3 +128,52 @@ pub(super) fn native_runs(
         })
         .collect()
 }
+
+/// Only the external suffix is new. Keep every existing Ice run and its IDs,
+/// attachments and tool state. Never enqueue an imported prompt.
+pub(crate) fn append_native_turns(
+    thread: &mut ice::orchestration::Thread,
+    turns: Vec<ice_provider::handoff::NativeTurn>,
+) -> std::io::Result<()> {
+    use chrono::{DateTime, SecondsFormat};
+    use std::io;
+    let native = thread
+        .native_id
+        .as_ref()
+        .ok_or_else(|| io::Error::other("Missing native session"))?;
+    let mut seen: std::collections::HashSet<&str> = thread
+        .runs
+        .iter()
+        .filter(|run| run.provider_thread_id.as_ref() == Some(native))
+        .filter_map(|run| run.provider_turn_id.as_deref())
+        .collect();
+    let mut additions = Vec::with_capacity(turns.len());
+    for turn in &turns {
+        if turn.id.is_empty() || !seen.insert(&turn.id) || turn.status.is_active() {
+            return Err(io::Error::other(
+                "The native history contains a duplicate or unfinished turn.",
+            ));
+        }
+        let at = DateTime::from_timestamp(turn.started_at, 0)
+            .ok_or_else(|| io::Error::other("Invalid native turn timestamp."))?
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let message_id = format!("{}:external:{native}:{}", thread.id, turn.id);
+        let mut run = saved_run(
+            &thread.model,
+            &TurnOptions::default(),
+            message_id,
+            &turn.prompt,
+            &at,
+        );
+        run.status = turn.status;
+        run.provider_thread_id = Some(native.clone());
+        run.provider_turn_id = Some(turn.id.clone());
+        if !turn.response.is_empty() {
+            let reply_id = format!("{}:reply", run.message_id);
+            append_reply(&mut run, reply_id, &turn.response, &at);
+        }
+        additions.push(run);
+    }
+    thread.runs.extend(additions);
+    Ok(())
+}

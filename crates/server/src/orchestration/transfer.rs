@@ -30,6 +30,7 @@ impl Orchestration {
         model: &ice::orchestration::ModelSelection,
         fresh_context: bool,
     ) -> io::Result<()> {
+        workspace.thread_mut(id)?.ensure_native_writable()?;
         if fresh_context {
             let thread = workspace.thread_mut(id)?;
             if thread.runs.last().is_some_and(|r| r.status.is_active()) {

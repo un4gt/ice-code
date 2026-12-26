@@ -217,6 +217,7 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
             "rootThreadId": parent.unwrap_or(&thread.id), "sideChat":thread.is_side_chat() },
         "activeProviderThreadId": thread.native_id, "forkedFrom": forked_from, "createdAt": thread.created_at,
         "importedFrom": thread.metadata.imported_from,
+        "nativeHandoffId": thread.metadata.native_handoff_id,
         "updatedAt": thread.updated_at, "archivedAt": thread.metadata.archived_at,
         "settledOverride": settled_override,
         "titleRegeneration":thread.metadata.title_regeneration,

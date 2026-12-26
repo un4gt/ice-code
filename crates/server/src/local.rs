@@ -320,6 +320,20 @@ impl Session {
         Ok(ice::client::CodexCopy { native_id, cwd })
     }
 
+    pub async fn release_native(
+        &self,
+        id: &str,
+        expected_last_run_id: Uuid,
+    ) -> io::Result<ice::client::NativeHandoff> {
+        self.0
+            .release_native(id.to_owned(), expected_last_run_id)
+            .await
+    }
+
+    pub async fn reclaim_native(&self, id: &str, handoff_id: Uuid) -> io::Result<usize> {
+        self.0.reclaim_native(id.to_owned(), handoff_id).await
+    }
+
     pub async fn can_rollback(
         &self,
         id: &str,

@@ -85,6 +85,7 @@ mod idle_compaction;
 mod inventory;
 #[cfg(test)]
 mod mcp_tests;
+mod native_handoff;
 mod native_sessions;
 mod output;
 mod persistence;
@@ -162,7 +163,7 @@ struct Store {
     database: persistence::WorkspaceDb,
     project_mcp_env: HashMap<String, Arc<ice::provider::mcp_environment::McpEnvironment>>,
     active: HashMap<Uuid, ActiveRun>,
-    rolling_back: std::collections::HashSet<String>,
+    native_operations: std::collections::HashSet<String>,
     idle_codex: HashMap<String, codex_sessions::Idle>,
     idle_acp: HashMap<String, native_sessions::LiveAcp>,
     shutting_down: bool,
@@ -322,7 +323,7 @@ impl Orchestration {
                 workspace,
                 database,
                 active: HashMap::new(),
-                rolling_back: Default::default(),
+                native_operations: Default::default(),
                 idle_codex: HashMap::new(),
                 idle_acp: HashMap::new(),
                 shutting_down: false,
@@ -1214,7 +1215,7 @@ impl Orchestration {
         let wait_active = timeout(Duration::from_secs(12), async {
             while self
                 .lock()
-                .is_ok_and(|store| !store.active.is_empty() || !store.rolling_back.is_empty())
+                .is_ok_and(|store| !store.active.is_empty() || !store.native_operations.is_empty())
             {
                 if changes.changed().await.is_err() {
                     break;
@@ -1795,8 +1796,8 @@ impl Orchestration {
     }
 
     fn commit(&self, store: &mut Store, mut draft: Workspace) -> io::Result<u64> {
-        // Native rollback runs outside the mutex. Reject changes to that thread only.
-        for id in &store.rolling_back {
+        // Native rollback and handoff run outside the mutex. Reserve only their thread.
+        for id in &store.native_operations {
             if !store
                 .workspace
                 .threads
@@ -1805,7 +1806,7 @@ impl Orchestration {
                 .is_some_and(|(old, next)| Arc::ptr_eq(old, next))
             {
                 return Err(io::Error::other(
-                    "Conversation rollback is in progress. Wait for it to finish.",
+                    "A native session operation is in progress. Wait for it to finish.",
                 ));
             }
         }

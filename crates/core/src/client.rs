@@ -68,6 +68,14 @@ pub struct CodexCopy {
     pub cwd: PathBuf,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeHandoff {
+    pub native_id: String,
+    pub cwd: PathBuf,
+    pub handoff_id: Uuid,
+}
+
 pub struct MessageTarget {
     pub project_id: String,
     pub thread_id: Option<String>,

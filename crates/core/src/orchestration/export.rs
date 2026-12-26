@@ -9,10 +9,30 @@ use crate::provider::ProviderCatalog;
 impl Thread {
     /// The server additionally checks the confirmed head against the live native history.
     pub fn can_export_codex_copy(&self, catalog: &ProviderCatalog) -> bool {
+        catalog.driver.session_exports().codex_copy
+            && self.metadata.native_handoff_id.is_none()
+            && self.has_idle_native_history(catalog)
+    }
+
+    pub fn can_handoff_native(&self, catalog: &ProviderCatalog) -> bool {
+        self.metadata.native_handoff_id.is_none() && self.can_sync_native(catalog)
+    }
+
+    /// Both directions require a stable history. A handoff already in progress
+    /// can only be reclaimed with its matching token.
+    pub fn can_sync_native(&self, catalog: &ProviderCatalog) -> bool {
+        catalog.driver.supports_native_handoff()
+            && self.has_idle_native_history(catalog)
+            && self
+                .runs
+                .last()
+                .is_some_and(|run| run.approvals.is_empty() && run.questions.is_empty())
+    }
+
+    fn has_idle_native_history(&self, catalog: &ProviderCatalog) -> bool {
         if self.model.instance_id != "codex"
-            || !catalog.driver.session_exports().codex_copy
             || !catalog.enabled_for(Some(&self.project_id))
-            || !self.can_edit_history()
+            || !self.idle_for_history()
             || !self.queued.is_empty()
             || self.subagents.iter().any(|agent| {
                 matches!(

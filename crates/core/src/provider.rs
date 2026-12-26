@@ -186,6 +186,10 @@ pub struct InstanceEdit {
 }
 
 impl ProviderDriver {
+    pub fn supports_native_handoff(self) -> bool {
+        matches!(self, Self::Codex)
+    }
+
     pub fn supports_session_migration(self) -> bool {
         matches!(
             self,

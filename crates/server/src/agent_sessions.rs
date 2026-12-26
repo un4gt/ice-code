@@ -31,7 +31,7 @@ mod pi;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use history::{build_history_runs, imported_thread_id};
+pub(crate) use history::{append_native_turns, build_history_runs, imported_thread_id};
 
 const MAX_SESSIONS: usize = 100;
 const MAX_TURNS: usize = 100;

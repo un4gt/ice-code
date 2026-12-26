@@ -807,6 +807,8 @@ async fn reply(
                 "orchestration.dispatchCommand"
                 | "orchestration.launchThread"
                 | "orchestration.exportCodexCopy"
+                | "agentSessions.releaseNative"
+                | "agentSessions.reclaimNative"
                 | "agentSessions.scan"
                 | "agentSessions.import"
                 | "agentSessions.prepareMigration"
@@ -845,7 +847,13 @@ async fn reply(
             {
                 return Some(defect(id, "Permission required: orchestration:read"));
             }
-            if matches!(tag.as_str(), "agentSessions.scan" | "agentSessions.import") {
+            if matches!(
+                tag.as_str(),
+                "agentSessions.scan"
+                    | "agentSessions.import"
+                    | "agentSessions.releaseNative"
+                    | "agentSessions.reclaimNative"
+            ) {
                 for scope in ["providers:manage", "filesystem:read"] {
                     if !client.allows(scope) {
                         return Some(defect(id, format!("Permission required: {scope}")));
@@ -955,6 +963,8 @@ async fn reply(
                 "server.reportClientActivity" => Ok(Value::Null),
                 "agentSessions.scan"
                 | "agentSessions.import"
+                | "agentSessions.releaseNative"
+                | "agentSessions.reclaimNative"
                 | "agentSessions.migrationReady"
                 | "agentSessions.preflightMigration"
                 | "agentSessions.prepareMigration" => session_request(state, &tag, payload).await,
@@ -1061,6 +1071,19 @@ async fn session_request(state: &ServerState, tag: &str, payload: Value) -> io::
             .ok_or_else(|| commands::missing(key))
     };
     match tag {
+        "agentSessions.releaseNative" => {
+            let expected = uuid::Uuid::parse_str(field("expectedLastRunId")?)
+                .map_err(|_| commands::missing("expectedLastRunId"))?;
+            Ok(serde_json::to_value(
+                session.release_native(field("threadId")?, expected).await?,
+            )?)
+        }
+        "agentSessions.reclaimNative" => {
+            let handoff = uuid::Uuid::parse_str(field("handoffId")?)
+                .map_err(|_| commands::missing("handoffId"))?;
+            let added = session.reclaim_native(field("threadId")?, handoff).await?;
+            Ok(json!({"addedTurns": added}))
+        }
         "agentSessions.scan" => Ok(serde_json::to_value(
             session.scan_agent_sessions(field("projectId")?).await?,
         )?),

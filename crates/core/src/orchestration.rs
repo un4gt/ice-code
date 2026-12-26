@@ -782,10 +782,24 @@ impl Thread {
     }
 
     pub fn can_edit_history(&self) -> bool {
+        self.metadata.native_handoff_id.is_none() && self.idle_for_history()
+    }
+
+    fn idle_for_history(&self) -> bool {
         !self.is_side_chat()
             && !self.is_subagent()
             && self.metadata.archived_at.is_none()
             && !self.runs.last().is_some_and(|run| run.status.is_active())
+    }
+
+    pub fn ensure_native_writable(&self) -> io::Result<()> {
+        if self.metadata.native_handoff_id.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "This conversation is open in the native client. Close it there and sync back to Ice before sending.",
+            ));
+        }
+        Ok(())
     }
 
     pub fn local_runs(&self) -> &[Run] {
@@ -818,6 +832,7 @@ impl Thread {
     }
 
     pub fn select_model(&mut self, model: ModelSelection) -> io::Result<()> {
+        self.ensure_native_writable()?;
         if model.instance_id != self.model.instance_id && self.native_id.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -857,6 +872,7 @@ impl Thread {
         model: Option<ModelSelection>,
         options: TurnOptions,
     ) -> io::Result<Option<Uuid>> {
+        self.ensure_native_writable()?;
         require_text(&message_id, "Message ID")?;
         if let Some(run) = self.runs.iter().find(|run| run.message_id == message_id) {
             return if run.prompt == prompt && run.attachments == attachments {

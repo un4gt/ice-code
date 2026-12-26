@@ -3130,6 +3130,30 @@
           "sourceControlProviders": []
         }
       },
+      "agentSessions.releaseNative": {
+        "kind": "request",
+        "scope": "orchestration:read + orchestration:operate + providers:manage + filesystem:read",
+        "payload": {
+          "threadId": "string",
+          "expectedLastRunId": "uuid"
+        },
+        "response": {
+          "nativeId": "string",
+          "cwd": "string",
+          "handoffId": "uuid"
+        }
+      },
+      "agentSessions.reclaimNative": {
+        "kind": "request",
+        "scope": "orchestration:read + orchestration:operate + providers:manage + filesystem:read",
+        "payload": {
+          "threadId": "string",
+          "handoffId": "uuid"
+        },
+        "response": {
+          "addedTurns": "number"
+        }
+      },
       "agentSessions.scan": {
         "kind": "request",
         "scope": "orchestration:read + orchestration:operate + providers:manage + filesystem:read",
