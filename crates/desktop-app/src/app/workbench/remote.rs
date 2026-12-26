@@ -352,7 +352,14 @@ impl Workspace {
                 | super::agents::Message::Toggle
                 | super::agents::Message::Loaded { .. }
                 | super::agents::Message::Transcript(
-                    transcript::Message::ImageLoaded { .. }
+                    transcript::Message::TurnWindow { .. }
+                    | transcript::Message::BlockWindow(..)
+                    | transcript::Message::Scrolled { .. }
+                    | transcript::Message::ReadingAnchor { .. }
+                    | transcript::Message::Located { .. }
+                    | transcript::Message::Jump(_)
+                    | transcript::Message::Latest
+                    | transcript::Message::ImageLoaded { .. }
                     | transcript::Message::Inspect(_)
                     | transcript::Message::CopyTable(..)
                     | transcript::Message::TableCopied(_)

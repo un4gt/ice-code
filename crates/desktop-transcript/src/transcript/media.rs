@@ -30,6 +30,8 @@ const MAX_CACHE_ENTRIES: usize = 128;
 
 #[derive(Default)]
 pub struct Images {
+    pub(super) windows: HashMap<super::windowing::BlockId, iced_virtual_list::Window>,
+    pub(super) large_tables: super::table::TableCache,
     pub(super) directory: Option<PathBuf>,
     pub(super) diagrams: super::mermaid::Diagrams,
     pub(super) formulas: super::math::Cache,

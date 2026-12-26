@@ -3578,6 +3578,7 @@ dependencies = [
  "ice-ui",
  "ice-workspace",
  "iced",
+ "iced-virtual-list",
  "iced_runtime",
  "image",
  "merman",

@@ -41,6 +41,7 @@ pub(super) struct Highlights {
 }
 
 impl Highlights {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn view<'a>(
         &self,
         code: &'a str,
@@ -49,6 +50,7 @@ impl Highlights {
         colors: crate::style::Colors,
         wrap: bool,
         selection: &selection::Document,
+        window: &SourceWindow,
     ) -> Option<Element<'a, Message>> {
         if code.is_empty() || code.len() > MAX_SOURCE_BYTES {
             return None;
@@ -66,7 +68,10 @@ impl Highlights {
         };
         // Keep the sensor mounted so cache eviction cannot trigger a reload
         // loop between two large blocks that are both still on screen.
-        let body = source_view(spans, wrap, colors.code_foreground, selection);
+        let body = window
+            .view(code, &spans, wrap, selection)
+            .map(|body| scroll_code_body(body, wrap, colors.code_foreground))
+            .unwrap_or_else(|| source_view(spans, wrap, colors.code_foreground, selection));
         let mut visible = sensor(body).key(key).anticipate(80.0);
         if cached.is_none() {
             visible = visible
@@ -189,6 +194,7 @@ pub(super) fn plain_view<'a>(
     wrap: bool,
     foreground: Color,
     selection: &selection::Document,
+    window: &SourceWindow,
 ) -> Element<'a, Message> {
     let trimmed = code.trim_end_matches('\n');
     let size = Pixels(shadcn_iced::style::text::XS);
@@ -198,6 +204,9 @@ pub(super) fn plain_view<'a>(
         text::Wrapping::None
     };
     let spans: Spans = [span(trimmed.to_owned()).font(font::mono())].into();
+    if let Some(body) = window.view(trimmed, &spans, wrap, selection) {
+        return scroll_code_body(body, wrap, foreground);
+    }
     let label = text(trimmed.to_owned())
         .font(font::mono())
         .size(size)
@@ -206,6 +215,109 @@ pub(super) fn plain_view<'a>(
         .width(if wrap { Fill } else { iced::Shrink });
     let body = selection.rich(spans, size, LINE_HEIGHT.into(), wrapping, label.into());
     scroll_code_body(body, wrap, foreground)
+}
+
+pub(super) struct SourceWindow {
+    pub block: super::windowing::BlockId,
+    pub window: iced_virtual_list::Window,
+}
+
+impl SourceWindow {
+    // Slice the already highlighted source at line boundaries. Tree-sitter
+    // still sees the complete file, including multiline comments and strings.
+    fn view<'a>(
+        &self,
+        code: &str,
+        spans: &Spans,
+        wrap: bool,
+        selection: &selection::Document,
+    ) -> Option<Element<'a, Message>> {
+        use unicode_width::UnicodeWidthStr;
+        const CHUNK: usize = 20;
+        let text_size = shadcn_iced::style::text::XS;
+        let mut starts = vec![0];
+        let mut longest = 0;
+        let mut lines = 0;
+        let mut offset = 0;
+        if code.len() < 160 || code.lines().nth(159).is_none() {
+            return None;
+        }
+        for line in code.split_inclusive('\n') {
+            if lines > 0 && lines % CHUNK == 0 {
+                starts.push(offset);
+            }
+            if !wrap {
+                longest = longest.max(line.width() + 4 * line.matches('\t').count());
+            }
+            lines += 1;
+            offset += line.len();
+        }
+        starts.push(offset);
+        let rows = (0..starts.len() - 1)
+            .map(|index| iced_virtual_list::Row {
+                key: index as u128,
+                estimate: (lines - index * CHUNK).min(CHUNK) as f32 * text_size * LINE_HEIGHT,
+            })
+            .collect();
+        let plan = self.window.plan(rows, 0.0, u64::from(wrap), 0..3);
+        let mut children = Vec::new();
+        let mut span_start = 0;
+        let mut parts = spans.iter().peekable();
+        for i in plan.indices() {
+            let start = starts[i];
+            let end = if i + 2 < starts.len() {
+                starts[i + 1] - 1
+            } else {
+                starts[i + 1]
+            };
+            let mut chunk = Vec::new();
+            while let Some(part) = parts.peek() {
+                let span_end = span_start + part.text.len();
+                if span_start >= end {
+                    break;
+                }
+                if span_end > start {
+                    let mut fragment = (*part).clone();
+                    fragment.text = part.text
+                        [start.saturating_sub(span_start)..end.min(span_end) - span_start]
+                        .to_owned()
+                        .into();
+                    chunk.push(fragment);
+                }
+                if span_end > end {
+                    break;
+                }
+                span_start = span_end;
+                parts.next();
+            }
+            let spans: Spans = chunk.into();
+            let wrapping = if wrap {
+                text::Wrapping::WordOrGlyph
+            } else {
+                text::Wrapping::None
+            };
+            let body = rich_text(spans.clone())
+                .size(text_size)
+                .line_height(LINE_HEIGHT)
+                .wrapping(wrapping);
+            let text = selection.rich(
+                spans,
+                Pixels(text_size),
+                LINE_HEIGHT.into(),
+                wrapping,
+                body.into(),
+            );
+            children.push(container(text).width(Fill).into());
+        }
+        let block = self.block;
+        let list = plan.finish(children, move |window| Message::BlockWindow(block, window));
+        let width = if wrap {
+            Fill
+        } else {
+            iced::Length::Fixed((longest as f32 * text_size * 0.66).max(1.0))
+        };
+        Some(container(list).width(width).into())
+    }
 }
 
 fn source_view<'a>(

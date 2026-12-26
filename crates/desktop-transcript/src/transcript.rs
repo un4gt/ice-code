@@ -51,6 +51,7 @@ mod prose;
 mod selection;
 mod table;
 mod visualization;
+mod windowing;
 
 pub const RAIL_WIDTH: f32 = navigation::WIDTH;
 
@@ -89,6 +90,11 @@ pub enum Disclosure {
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    TurnWindow {
+        thread: String,
+        window: iced_virtual_list::Window,
+    },
+    BlockWindow(windowing::BlockId, iced_virtual_list::Window),
     Scrolled {
         thread: String,
         remaining: f32,
@@ -191,6 +197,7 @@ pub enum ForkButton {
 
 const ATTACHMENT_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 const MAX_ATTACHMENT_ENTRIES: usize = 64;
+const INITIAL_VISIBLE_TURNS: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct ResolvedAttachment {
@@ -348,7 +355,9 @@ pub struct Transcript {
     viewport_height: f32,
     anchor: Option<(iced::widget::Id, f32)>,
     pending_jump: Option<String>,
+    rows: windowing::Turns,
     prompts: HashMap<String, (Uuid, math::Document)>,
+    steering_keys: HashMap<String, Uuid>,
     replies: HashMap<Uuid, Reply>,
     charts: visualization::Charts,
     pub images: media::Images,
@@ -376,7 +385,9 @@ impl Default for Transcript {
             viewport_height: 0.0,
             anchor: None,
             pending_jump: None,
+            rows: Default::default(),
             prompts: HashMap::new(),
+            steering_keys: HashMap::new(),
             replies: HashMap::new(),
             charts: Default::default(),
             images: media::Images::default(),
@@ -476,25 +487,41 @@ impl Transcript {
             self.charts = Default::default();
         }
         self.images.set_remote(remote, &thread.id);
-        let mut attachment_loads = Vec::new();
-        for run in &thread.runs {
-            if run.chat_message_id().is_none() {
-                continue;
-            }
+        let published = userdata
+            .map(|root| ice_workspace::visualization::published_directory(root, &thread.id));
+        self.charts
+            .configure(directory, published, remote, &thread.id);
+        self.rows.sync(&thread.runs);
+        let media = self.sync_mounted(thread, session);
+        let scroll = if self.follow {
+            latest(&thread.id)
+        } else {
+            Task::none()
+        };
+        Task::batch([media, scroll])
+    }
+
+    fn sync_mounted(&mut self, thread: &Thread, session: Option<Storage<'_>>) -> Task<Message> {
+        let mut documents = HashSet::new();
+        let mut media = Vec::new();
+        for run in self.rows.mounted(&thread.runs) {
+            documents.insert(run.id);
             if !run.is_system_delivery() {
                 self.prompts
                     .entry(run.message_id.clone())
                     .or_insert_with(|| (run.id, math::Document::prompt(&run.prompt)));
             }
-            if let Some(session) = session {
-                for attachment in &run.attachments {
-                    attachment_loads.push(self.attachments.load(attachment, session));
-                }
-            }
             for steer in &run.steering {
+                // Keep the identity used by wrap and diagram toggles even when
+                // the heavier parsed prompt leaves the viewport.
+                let key = *self
+                    .steering_keys
+                    .entry(steer.id.clone())
+                    .or_insert_with(Uuid::new_v4);
+                documents.insert(key);
                 self.prompts
                     .entry(steer.id.clone())
-                    .or_insert_with(|| (Uuid::new_v4(), math::Document::prompt(&steer.text)));
+                    .or_insert_with(|| (key, math::Document::prompt(&steer.text)));
             }
             // Providers can replace the patch several times before the turn settles.
             if let Some(source) = run.diff.as_ref().filter(|_| !run.status.is_active()) {
@@ -526,31 +553,53 @@ impl Transcript {
             }
             let streaming = run.status.is_active();
             for reply in &run.replies {
+                documents.insert(reply.id);
                 let cached = self.replies.entry(reply.id).or_default();
                 cached.sync(&reply.text, streaming);
+                self.charts.restore_selection(reply.id, cached);
             }
+            media.push(self.load_media(run, session));
         }
-        let sources = self
-            .prompts
-            .values()
-            .map(|(_, document)| &document.content)
-            .chain(self.replies.values().flat_map(|reply| reply.documents()));
-        let images = Task::batch(
-            sources
-                .flat_map(|document| document.images())
-                .map(|source| self.images.load(source, false)),
-        );
-        let attachments = Task::batch(attachment_loads);
-        let scroll = if self.follow {
-            latest(&thread.id)
-        } else {
-            Task::none()
+        self.prompts.retain(|_, (key, _)| documents.contains(key));
+        self.changes.retain(|key, _| documents.contains(key));
+        self.charts.cache.sync(&documents, &self.replies);
+        self.images.windows.retain(|key, _| match key {
+            windowing::BlockId::Table(id, _) | windowing::BlockId::Code(id, _) => {
+                documents.contains(id)
+            }
+        });
+        self.replies.retain(|id, reply| {
+            if documents.contains(id) {
+                return true;
+            }
+            self.charts.save_selection(*id, reply);
+            false
+        });
+        Task::batch(media)
+    }
+
+    fn load_media(&mut self, run: &Run, session: Option<Storage<'_>>) -> Task<Message> {
+        let prompts = std::iter::once(&run.message_id)
+            .chain(run.steering.iter().map(|message| &message.id))
+            .filter_map(|id| self.prompts.get(id))
+            .map(|(_, document)| &document.content);
+        let replies = run
+            .replies
+            .iter()
+            .filter_map(|reply| self.replies.get(&reply.id))
+            .flat_map(Reply::documents);
+        let images = prompts
+            .chain(replies)
+            .flat_map(|document| document.images())
+            .map(|source| self.images.load(source, false));
+        let Some(session) = session else {
+            return Task::batch(images);
         };
-        let published = userdata
-            .map(|root| ice_workspace::visualization::published_directory(root, &thread.id));
-        self.charts
-            .configure(directory, published, remote, &thread.id);
-        Task::batch([images, attachments, scroll])
+        let attachments = run
+            .attachments
+            .iter()
+            .map(|file| self.attachments.load(file, session));
+        Task::batch(images.chain(attachments))
     }
 
     pub fn resume(&self) -> Task<Message> {
@@ -588,6 +637,29 @@ impl Transcript {
         session: Option<Storage<'_>>,
     ) -> Task<Message> {
         match message {
+            Message::BlockWindow(key, window) => {
+                self.images.windows.insert(key, window);
+            }
+            Message::TurnWindow { thread: id, window } => {
+                if self.thread.as_ref() != Some(&id) {
+                    return Task::none();
+                }
+                let previous = self.rows.window.visible();
+                let visible = window.visible();
+                let changed = self.rows.window.geometry_changed(&window);
+                self.rows.window = window;
+                let mut tasks = Vec::new();
+                if previous != visible
+                    && let Some(thread) = thread
+                {
+                    tasks.push(self.sync_mounted(thread, session));
+                }
+                if changed && self.pending_jump.is_none() && (self.follow || self.anchor.is_some())
+                {
+                    tasks.push(self.resume());
+                }
+                return Task::batch(tasks);
+            }
             Message::Scrolled {
                 thread: id,
                 remaining,
@@ -617,9 +689,12 @@ impl Transcript {
                         && let Some(thread) = thread
                     {
                         let anchors =
-                            thread
-                                .runs
-                                .iter()
+                            self.rows
+                                .window
+                                .visible()
+                                .filter_map(|i| {
+                                    self.rows.indices.get(i).and_then(|j| thread.runs.get(*j))
+                                })
                                 .flat_map(|run| {
                                     std::iter::once(navigation::message_id(&id, &run.message_id))
                                         .chain(run.replies.iter().map(|r| {
@@ -678,24 +753,31 @@ impl Transcript {
             Message::Jump(message) => {
                 self.highlight = None;
                 self.selection = None;
-                if let Some(thread_id) = &self.thread {
+                if let Some(thread_id) = self.thread.clone() {
+                    let mut media = Task::none();
                     if let Some(thread) = thread
                         && let Some(run) = thread.runs.iter().find(|run| {
-                            run.replies
-                                .iter()
-                                .any(|reply| reply.id.to_string() == message)
+                            run.message_id == message
+                                || run
+                                    .replies
+                                    .iter()
+                                    .any(|reply| reply.id.to_string() == message)
                                 || run.steering.iter().any(|steer| steer.id == message)
                         })
                     {
-                        self.expanded.insert(Disclosure::TurnWork(run.id));
+                        self.rows.pin(&thread.runs, run.id);
+                        media = self.sync_mounted(thread, session);
+                        if run.message_id != message {
+                            self.expanded.insert(Disclosure::TurnWork(run.id));
+                        }
                     }
                     if self.prompts.contains_key(&message) {
                         self.expanded.insert(Disclosure::Prompt(message.clone()));
                     }
-                    let task = navigation::jump(thread_id, &message);
+                    let task = navigation::jump(&thread_id, &message);
                     self.set_follow(false);
                     self.pending_jump = Some(message);
-                    return task;
+                    return Task::batch([media, task]);
                 }
             }
             Message::Located {
@@ -706,6 +788,7 @@ impl Transcript {
                 && self.pending_jump.as_ref() == Some(&message) =>
             {
                 self.pending_jump = None;
+                self.rows.jump = None;
                 if let Some(position) = position {
                     self.position = position;
                     self.anchor = Some((navigation::message_id(&thread, &message), 0.0));
@@ -815,6 +898,13 @@ impl Transcript {
             Message::Inspect(_) | Message::InlineImage(_) => {}
             Message::Html(_) => {}
             Message::LoadChart(reply, path) => {
+                if !self
+                    .replies
+                    .get(&reply)
+                    .is_some_and(|r| r.paths().any(|p| p == path))
+                {
+                    return Task::none();
+                }
                 return self.charts.load(reply, &path).unwrap_or_else(Task::none);
             }
             Message::ChartLoaded {
@@ -823,7 +913,7 @@ impl Transcript {
                 request,
                 result,
             } => {
-                if self.charts.finish(reply, path, request, result)
+                if self.charts.cache.finish(reply, &path, request, result)
                     && self.follow
                     && let Some(thread) = &self.thread
                 {
@@ -1032,19 +1122,28 @@ impl Transcript {
                 )
             })
         };
-        let mut previous_run: Option<&Run> = None;
-        for run in runs {
-            if run.chat_message_id().is_none() {
-                continue;
-            }
+        let standalone;
+        let synced = self.thread.as_deref() == Some(thread_id) && self.rows.matches(runs);
+        let rows = if synced {
+            &self.rows
+        } else {
+            standalone = windowing::Turns::from_runs(runs);
+            &standalone
+        };
+        let plan = rows.plan(width, preferences.typography, synced);
+        let mut children = Vec::new();
+        for i in plan.indices() {
+            let run = &runs[rows.indices[i]];
+            let previous = i
+                .checked_sub(1)
+                .map(|previous| &runs[rows.indices[previous]]);
             let gap = preferences.typography.chat_size() * 0.8;
             let mut content = column![].spacing(gap).width(Fill);
-            if let Some(previous) = previous_run
+            if let Some(previous) = previous
                 && let Some(divider) = cards.model_change(previous, run, providers)
             {
                 content = content.push(divider);
             }
-            previous_run = Some(run);
             if !run.is_system_delivery() {
                 content = content.push(
                     cards.prompt(
@@ -1163,7 +1262,7 @@ impl Transcript {
                 for (index, entry) in entries.into_iter().enumerate() {
                     content = content.push(render_entry(index, entry));
                 }
-                turns = turns.push(content);
+                children.push(content.into());
                 continue;
             }
             if can_collapse_turn && let Some(split) = final_reply_index {
@@ -1348,7 +1447,17 @@ impl Transcript {
             } else if assistant_has_items {
                 content = content.push(assistant);
             }
-            turns = turns.push(content);
+            children.push(content.into());
+        }
+        if !rows.indices.is_empty() {
+            if synced {
+                turns = turns.push(plan.finish(children, move |window| Message::TurnWindow {
+                    thread: thread_id.to_owned(),
+                    window,
+                }));
+            } else {
+                turns = turns.extend(children);
+            }
         }
         if let Some(pending) = pending {
             let needs_chips = pending.prompt.contains("](t3-citation://")

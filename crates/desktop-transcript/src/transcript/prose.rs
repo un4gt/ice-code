@@ -960,6 +960,9 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
                 .width(Fill)
                 .into()
         } else {
+            let block = self.tables.code_id(self.message);
+            let window = self.images.windows.get(&block).cloned().unwrap_or_default();
+            let source_window = super::code::SourceWindow { block, window };
             let highlighted = if unfinished {
                 None
             } else {
@@ -970,10 +973,17 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
                     self.colors,
                     wrap,
                     &self.selection,
+                    &source_window,
                 )
             };
             let source = highlighted.unwrap_or_else(|| {
-                super::code::plain_view(code, wrap, self.colors.code_foreground, &self.selection)
+                super::code::plain_view(
+                    code,
+                    wrap,
+                    self.colors.code_foreground,
+                    &self.selection,
+                    &source_window,
+                )
             });
             if failed {
                 column![
@@ -1075,9 +1085,19 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             spacing: Pixels(cell_spacing),
             ..settings
         };
-        let body = container(markdown::table(&cell_viewer, cell_settings, columns, rows))
-            .padding([4, 0])
-            .width(Fill);
+        let table = self
+            .tables
+            .long_table(
+                self.message,
+                rows.len(),
+                cell_size,
+                self.chat_font,
+                self.colors,
+                &self.selection,
+                self.images,
+            )
+            .unwrap_or_else(|| markdown::table(&cell_viewer, cell_settings, columns, rows));
+        let body = container(table).padding([4, 0]).width(Fill);
         self.tables.wrap(body.into(), self.message, self.colors)
     }
 }

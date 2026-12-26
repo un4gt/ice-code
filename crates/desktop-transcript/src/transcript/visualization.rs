@@ -23,8 +23,12 @@ use crate::{
 };
 use visualization::Reference;
 
+mod cache;
 mod chart;
+use cache::{Cache, Load, Shared};
 use chart::Chart;
+
+static LOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 pub(super) enum Block {
     Markdown(math::Document),
@@ -132,18 +136,55 @@ fn push_markdown(blocks: &mut Vec<Block>, source: &str) {
 
 #[derive(Default)]
 pub(super) struct Charts {
-    entries: HashMap<(Uuid, String), Load>,
+    pub(super) cache: Cache,
+    selections: HashMap<Uuid, Vec<Selection>>,
     directory: Option<std::path::PathBuf>,
     published: Option<std::path::PathBuf>,
     thread: String,
     remote: Option<Remote>,
 }
-enum Load {
-    Loading(Uuid),
-    Finished(Result<Arc<Document>, String>),
+
+struct Selection {
+    block: usize,
+    path: String,
+    metric: usize,
 }
 
 impl Charts {
+    // Persist metric choices without pinning the entire parsed reply offscreen.
+    pub(super) fn save_selection(&mut self, id: Uuid, reply: &Reply) {
+        for (block, item) in reply.blocks.iter().enumerate() {
+            if let Block::Chart {
+                reference,
+                selected,
+            } = item
+                && *selected != 0
+            {
+                self.selections.entry(id).or_default().push(Selection {
+                    block,
+                    path: reference.path.clone(),
+                    metric: *selected,
+                });
+            }
+        }
+    }
+
+    pub(super) fn restore_selection(&mut self, id: Uuid, reply: &mut Reply) {
+        let Some(selections) = self.selections.remove(&id) else {
+            return;
+        };
+        for selection in selections {
+            if let Some(Block::Chart {
+                reference,
+                selected,
+            }) = reply.blocks.get_mut(selection.block)
+                && reference.path == selection.path
+            {
+                *selected = selection.metric;
+            }
+        }
+    }
+
     pub(super) fn configure(
         &mut self,
         directory: Option<&Path>,
@@ -151,17 +192,28 @@ impl Charts {
         remote: Option<&Remote>,
         thread: &str,
     ) {
+        let same_remote = match (&self.remote, remote) {
+            (None, None) => true,
+            (Some(old), Some(next)) => old.same_workspace(next),
+            _ => false,
+        };
+        if !same_remote
+            || self.thread != thread
+            || self.directory.as_deref() != directory
+            || self.published != published
+        {
+            self.cache = Cache::default();
+            self.selections.clear();
+        }
         self.directory = directory.map(Path::to_owned);
         self.published = published;
         self.thread = thread.to_owned();
         self.remote = remote.cloned();
     }
+
     pub(super) fn load(&mut self, reply: Uuid, path: &str) -> Option<Task<Message>> {
-        let key = (reply, path.to_owned());
-        if self.entries.contains_key(&key) {
-            return None;
-        }
         let request = Uuid::new_v4();
+        let (shared, ticket) = self.cache.begin(reply, path, request)?;
         let published = visualization::published_name(path);
         let directory = if published {
             self.published.clone()
@@ -172,17 +224,28 @@ impl Charts {
         let thread = self.thread.clone();
         let path = path.to_owned();
         let source = path.clone();
-        self.entries.insert(key, Load::Loading(request));
         Some(Task::perform(
             async move {
+                let _slot = LOAD_SLOTS
+                    .acquire()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if ticket.strong_count() == 0 {
+                    return Err("Visualization no longer mounted".into());
+                }
                 if let Some(remote) = remote {
                     let html = remote
                         .visualization(&thread, reply, &source)
                         .await
                         .map_err(|e| e.to_string())?;
-                    ice_desktop_platform::blocking(move || Ok(document(html, published))).await
+                    if ticket.strong_count() == 0 {
+                        return Err("Visualization no longer mounted".into());
+                    }
+                    ice_desktop_platform::blocking(move || Ok(shared.document(html, published)))
+                        .await
                 } else if let Some(root) = directory {
-                    ice_desktop_platform::blocking(move || load(&root, Path::new(&source))).await
+                    ice_desktop_platform::blocking(move || load(&root, Path::new(&source), &shared))
+                        .await
                 } else {
                     Err("Missing visualization directory".into())
                 }
@@ -196,21 +259,6 @@ impl Charts {
         ))
     }
 
-    pub(super) fn finish(
-        &mut self,
-        reply: Uuid,
-        path: String,
-        request: Uuid,
-        result: Result<Arc<Document>, String>,
-    ) -> bool {
-        let key = (reply, path);
-        if !matches!(self.entries.get(&key),Some(Load::Loading(id)) if *id==request) {
-            return false;
-        }
-        self.entries.insert(key, Load::Finished(result));
-        true
-    }
-
     pub(super) fn view<'a>(
         &'a self,
         reference: &'a Reference,
@@ -222,7 +270,7 @@ impl Charts {
     ) -> Element<'a, Message> {
         let tt = i18n::transcript();
         let path = &reference.path;
-        let content: Element<'a, Message> = match self.entries.get(&(reply, path.clone())) {
+        let content: Element<'a, Message> = match self.cache.get(reply, path) {
             None | Some(Load::Loading(_)) => {
                 return iced::widget::sensor(
                     iced::widget::responsive(move |size| {
@@ -260,7 +308,7 @@ impl Charts {
                     .spacing(4);
                     return hover(page, container(controls).align_right(Fill).padding(6));
                 }
-                let charts = &document.charts;
+                let charts = &document.content.charts;
                 if charts.is_empty() {
                     return style::surface(
                         column![text(path).size(size), open].spacing(size * 0.5),
@@ -312,13 +360,26 @@ impl fmt::Display for Choice<'_> {
     }
 }
 
-#[derive(Debug)]
-pub struct Document {
+struct Content {
     source: Arc<str>,
+    charts: Vec<Chart>,
+}
+
+pub struct Document {
+    content: Arc<Content>,
     card: Option<Arc<html_render::Card>>,
     published: bool,
-    charts: Vec<Chart>,
     preview: std::sync::OnceLock<tempfile::NamedTempFile>,
+}
+
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Document")
+            .field("source_bytes", &self.content.source.len())
+            .field("charts", &self.content.charts.len())
+            .field("published", &self.published)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Document {
@@ -330,7 +391,7 @@ impl Document {
                 .suffix(".html")
                 .tempfile()?;
             file.write_all(
-                visualization::browser_preview(&self.source, self.published).as_bytes(),
+                visualization::browser_preview(&self.content.source, self.published).as_bytes(),
             )?;
             file.flush()?;
             let _ = self.preview.set(file);
@@ -343,23 +404,12 @@ impl Document {
     }
 }
 
-fn load(root: &Path, path: &Path) -> io::Result<Arc<Document>> {
+fn load(root: &Path, path: &Path, shared: &Shared) -> io::Result<Arc<Document>> {
     let source = visualization::read(root, path)?;
-    Ok(document(
+    Ok(shared.document(
         source,
         path.to_str().is_some_and(visualization::published_name),
     ))
-}
-
-fn document(source: String, published: bool) -> Arc<Document> {
-    let source: Arc<str> = source.into();
-    Arc::new(Document {
-        charts: chart::parse(&source).unwrap_or_default(),
-        card: published.then(|| html_render::Card::new(source.clone())),
-        source,
-        published,
-        preview: Default::default(),
-    })
 }
 
 #[cfg(test)]
@@ -396,6 +446,13 @@ mod tests {
         ));
         reply.sync(&message, false);
         assert!(reply.streaming_source.is_none());
+        let mut charts = Charts::default();
+        let id = Uuid::new_v4();
+        charts.save_selection(id, &reply);
+        reply = Reply::default();
+        reply.sync(&message, false);
+        charts.restore_selection(id, &mut reply);
+        assert!(matches!(&reply.blocks[1], Block::Chart { selected: 2, .. }));
         reply.sync("Replaced", false);
         assert_eq!(reply.paths().count(), 0);
         assert!(reply.streaming_source.is_none());
@@ -464,16 +521,25 @@ mod tests {
         // external browser action if the local Chromium startup fails.
         let published = format!("ice-render-{}.html", Uuid::new_v4());
         fs::copy(root.path().join(path), root.path().join(&published))?;
-        let page = load(root.path(), Path::new(&published))?;
+        let shared = Shared::default();
+        let page = load(root.path(), Path::new(&published), &shared)?;
         page.card
             .as_ref()
             .ok_or("missing HTML card")?
             .fail(io::Error::from(io::ErrorKind::NotFound));
         let reference: Reference = serde_json::from_value(serde_json::json!({"path":published}))?;
+        let request = Uuid::new_v4();
         transcript
             .charts
-            .entries
-            .insert((reply, published), Load::Finished(Ok(page)));
+            .cache
+            .begin(reply, &published, request)
+            .ok_or("already loaded")?;
+        assert!(
+            transcript
+                .charts
+                .cache
+                .finish(reply, &published, request, Ok(page))
+        );
         let view = transcript.charts.view(
             &reference,
             0,
@@ -489,8 +555,8 @@ mod tests {
                 .at(i18n::transcript().open_interactive_preview)
                 .is_some()
         );
-        assert!(load(root.path(), Path::new("../report.html")).is_err());
-        assert!(load(root.path(), Path::new("secrets.txt")).is_err());
+        assert!(load(root.path(), Path::new("../report.html"), &shared).is_err());
+        assert!(load(root.path(), Path::new("secrets.txt"), &shared).is_err());
         Ok(())
     }
 }

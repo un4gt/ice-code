@@ -7,7 +7,7 @@ use crate::{i18n, transcript::math};
 
 #[derive(Default)]
 pub(super) struct Cell {
-    markdown: String,
+    pub(super) markdown: String,
     pub(super) text: String,
 }
 

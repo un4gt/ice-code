@@ -18,6 +18,8 @@ use crate::{
 };
 
 mod export;
+mod window;
+pub(super) use window::TableCache;
 #[cfg(windows)]
 mod image;
 
@@ -42,10 +44,16 @@ pub(super) struct Controls<'a> {
     source: &'a str,
     // A visualization can split one reply across several Markdown viewers.
     next: Rc<Cell<usize>>,
+    next_code: Rc<Cell<usize>>,
     copied: Option<Key>,
 }
 
 impl<'a> Controls<'a> {
+    pub(super) fn code_id(&self, message: Uuid) -> super::windowing::BlockId {
+        let index = self.next_code.get();
+        self.next_code.set(index + 1);
+        super::windowing::BlockId::Code(message, index)
+    }
     pub(super) fn new(source: &'a str, copied: Option<Key>) -> Self {
         Self {
             source,
