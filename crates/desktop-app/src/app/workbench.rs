@@ -219,6 +219,10 @@ pub(super) enum Message {
         side_chat: Option<String>,
     },
     Search(search::Event),
+    LocalSearch(
+        String,
+        Result<std::collections::BTreeMap<String, search::Hit>, String>,
+    ),
     RemoteSearch(
         String,
         Result<std::collections::BTreeMap<String, search::Hit>, String>,
@@ -273,6 +277,7 @@ struct PendingFork {
 pub(super) struct Workbench {
     pressed_thread: std::cell::Cell<Option<String>>,
     pub(super) sidebar: sidebar::Sidebar,
+    history_search: Option<iced::task::Handle>,
     search: search::Search,
     picker: Option<picker::Picker>,
     composer: composer::Composer,
@@ -510,7 +515,7 @@ impl Workbench {
             let project_removed = !workspace.projects.contains_key(&project.id);
             let removed = previous_thread
                 .as_deref()
-                .filter(|id| !workspace.threads.contains_key(*id));
+                .filter(|id| !workspace.threads.contains_key(id));
             if project_removed || removed.is_some() {
                 // Reconcile in place. A background environment must not grab focus
                 // or mark another conversation as read when a web client deletes one.
@@ -576,7 +581,7 @@ impl Workbench {
         let now = OffsetDateTime::now_utc();
         let next = workspace
             .threads
-            .values()
+            .summaries()
             .filter(|thread| {
                 !thread.is_side_chat()
                     && !thread.is_subagent()
@@ -606,7 +611,7 @@ impl Workbench {
             let active = state
                 .workspace
                 .threads
-                .values()
+                .summaries()
                 .filter(|thread| {
                     state.workspace.projects.contains_key(&thread.project_id)
                         && !self.sidebar.is_nested(thread)
@@ -864,6 +869,35 @@ impl Workbench {
         action
     }
 
+    pub(super) fn search_local_history(
+        &mut self,
+        query: String,
+        local: &Workspace,
+    ) -> Task<Message> {
+        self.history_search = None;
+        self.sidebar.local_hits.clear();
+        if query.trim().is_empty() || query.trim().starts_with("ice-thread://") {
+            return Task::none();
+        }
+        let threads = local.threads.clone();
+        let (task, handle) = Task::perform(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                let text = query.clone();
+                let hits = tokio::task::spawn_blocking(move || threads.search_messages(&text))
+                    .await
+                    .map_err(std::io::Error::other)
+                    .and_then(|result| result)
+                    .map_err(|error| error.to_string());
+                (query, hits)
+            },
+            |(query, hits)| Message::LocalSearch(query, hits),
+        )
+        .abortable();
+        self.history_search = Some(handle.abort_on_drop());
+        task
+    }
+
     fn update_inner(
         &mut self,
         message: Message,
@@ -919,6 +953,23 @@ impl Workbench {
                 return Action::Settings(action);
             }
             Message::RemoteSearch(..) => Task::none(),
+            Message::LocalSearch(query, hits) => {
+                if self.sidebar.search == query {
+                    match hits {
+                        Ok(hits) if state.remote.is_some() => self.sidebar.local_hits = hits,
+                        Ok(hits) => self.sidebar.remote_hits = hits,
+                        Err(error) => self
+                            .notifications
+                            .show_error_message(i18n::panels().remote_thread_search, error),
+                    }
+                }
+                Task::none()
+            }
+            Message::Sidebar(sidebar::Message::Search(query)) if state.remote.is_none() => {
+                self.sidebar.remote_hits.clear();
+                self.sidebar.update(sidebar::Message::Search(query.clone()));
+                self.search_local_history(query, &state.workspace)
+            }
             Message::Search(search::Event::Choose(action)) => {
                 self.search = search::Search::Closed;
                 return Action::Task(Task::done(Message::Sidebar(action)));
@@ -1656,11 +1707,14 @@ impl Workbench {
     }
 
     fn select_thread_by_id(&mut self, id: String, state: &Backend) -> Task<Message> {
-        let project = state
-            .workspace
-            .threads
-            .get(&id)
-            .and_then(|thread| state.workspace.projects.get(&thread.project_id));
+        let thread = match state.workspace.threads.try_get(&id) {
+            Ok(thread) => thread,
+            Err(error) => {
+                self.show_settings_error(error.to_string());
+                return Task::none();
+            }
+        };
+        let project = thread.and_then(|thread| state.workspace.projects.get(&thread.project_id));
         if let Some(project) = project {
             self.select(project.clone(), Some(id), state)
         } else {
@@ -2277,6 +2331,10 @@ impl Workbench {
             .map(|thread| thread.title.clone())
             .or_else(|| self.project.as_ref().map(|project| project.title.clone()))
             .unwrap_or_default()
+    }
+
+    pub(super) fn selected_thread_id(&self) -> Option<&str> {
+        self.thread.as_deref()
     }
 
     pub(super) fn sidebar_view<'a>(

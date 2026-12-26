@@ -105,7 +105,7 @@ impl Thread {
 impl Workspace {
     pub fn side_chat(&self, parent_id: &str) -> Option<&Thread> {
         self.threads
-            .values()
+            .summaries()
             .filter(|thread| {
                 thread.is_side_chat_of(parent_id) && thread.metadata.archived_at.is_none()
             })
@@ -117,7 +117,7 @@ impl Workspace {
     pub fn side_chats(&self, parent_id: &str) -> Vec<&Thread> {
         let mut chats: Vec<&Thread> = self
             .threads
-            .values()
+            .summaries()
             .filter(|thread| {
                 thread.is_side_chat_of(parent_id) && thread.metadata.archived_at.is_none()
             })

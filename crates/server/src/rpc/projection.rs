@@ -264,21 +264,7 @@ pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Valu
         }
         _ => latest,
     };
-    let items = thread
-        .runs
-        .iter()
-        .map(|run| {
-            if run.is_system_delivery() {
-                return run.chat_timeline().len();
-            }
-            run.replies.len()
-                + run.activities.len()
-                + run.steering.len()
-                + run.secret_requests.len()
-                + run.link_requests.len()
-                + 1
-        })
-        .sum::<usize>();
+    let items = thread.timeline_items();
     shell.as_object_mut().expect("thread header object").extend(
         json!({
             "latestRunId": run.map(|run| run.id),
@@ -305,17 +291,30 @@ pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Valu
     shell
 }
 
+pub(super) fn directory_entry(
+    workspace: &Workspace,
+    thread: &Thread,
+    catalogs: &ProviderCatalogs,
+) -> Value {
+    let mut shell = thread_shell(thread, catalogs);
+    if let Ok(count) = workspace.threads.timeline_items(thread) {
+        shell["itemCount"] = json!(count);
+        shell["visibleItemCount"] = json!(count);
+    }
+    shell
+}
+
 pub(super) fn shell(workspace: &Workspace, catalogs: &ProviderCatalogs) -> Value {
     let projects: Vec<_> = workspace.projects.values().map(project).collect();
     let (threads, archived): (Vec<_>, Vec<_>) = workspace
         .threads
-        .values()
+        .summaries()
         .filter(|t| !t.is_side_chat() || !t.id.starts_with("side-chat-"))
         .partition(|thread| thread.metadata.archived_at.is_none());
     json!({
         "schemaVersion": 1, "snapshotSequence": workspace.sequence,
-        "projects": projects, "threads": threads.into_iter().map(|t| thread_shell(t,catalogs)).collect::<Vec<_>>(),
-        "archivedThreads": archived.into_iter().map(|t| thread_shell(t,catalogs)).collect::<Vec<_>>(),
+        "projects": projects, "threads": threads.into_iter().map(|t| directory_entry(workspace,t,catalogs)).collect::<Vec<_>>(),
+        "archivedThreads": archived.into_iter().map(|t| directory_entry(workspace,t,catalogs)).collect::<Vec<_>>(),
     })
 }
 

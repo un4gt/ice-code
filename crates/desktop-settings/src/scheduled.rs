@@ -519,7 +519,7 @@ impl State {
             if let Some(thread) = task
                 .last_thread
                 .as_ref()
-                .filter(|id| backend.workspace.threads.contains_key(*id))
+                .filter(|id| backend.workspace.threads.contains_key(id))
             {
                 body = body.push(
                     container(

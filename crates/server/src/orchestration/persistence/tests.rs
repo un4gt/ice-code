@@ -4,6 +4,64 @@ use ice::orchestration::{ModelSelection, Run, RunStatus, Workspace};
 
 use super::{WorkspaceDb, load};
 
+#[test]
+fn cold_history_survives_eviction_changes_and_older_snapshots() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (mut db, _) = WorkspaceDb::open(home.path())?;
+    db.save(&fixture()?)?;
+    drop(db);
+    let (mut db, mut live) = WorkspaceDb::open(home.path())?;
+    let summary = live
+        .threads
+        .summary("a")
+        .ok_or_else(|| io::Error::other("missing summary"))?;
+    assert_eq!(summary.runs.len(), 1);
+    assert!(live.threads.search_messages("one")?.contains_key("a"));
+    let old = live.clone();
+    let first = live.threads["a"].clone();
+    let weak = Arc::downgrade(&first);
+    assert_eq!(first.runs.len(), 2);
+    drop(first);
+    live.threads.trim(0, None);
+    assert!(weak.upgrade().is_none());
+    live.thread_mut("a")?.title = "changed".into();
+    db.save_live(&mut live)?;
+    live.threads.trim(0, None);
+    assert_eq!(live.threads["a"].runs[0].prompt, "one");
+    live.thread_mut("a")?.runs.truncate(1);
+    db.save_live(&mut live)?;
+    assert_eq!(old.threads["a"].title, "First");
+    assert_eq!(old.threads["a"].runs[1].prompt, "two");
+    let restored = load(&db.connection)?;
+    assert_eq!(restored.threads["a"].runs.len(), 1);
+    assert_eq!(restored.threads["b"].runs.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_failed_cold_read_must_not_replace_or_truncate_history() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (mut db, _) = WorkspaceDb::open(home.path())?;
+    db.save(&fixture()?)?;
+    let mut workspace = load(&db.connection)?;
+    db.connection
+        .execute(
+            "UPDATE runs SET payload='{' WHERE thread_id='a' AND ordinal=0",
+            [],
+        )
+        .map_err(io::Error::other)?;
+    assert!(workspace.thread_mut("a").is_err());
+    assert!(serde_json::to_string(&workspace).is_err());
+    let count: i64 = db
+        .connection
+        .query_row("SELECT count(*) FROM runs WHERE thread_id='a'", [], |row| {
+            row.get(0)
+        })
+        .map_err(io::Error::other)?;
+    assert_eq!(count, 2);
+    Ok(())
+}
+
 fn fixture() -> io::Result<Workspace> {
     let mut workspace = Workspace::default();
     workspace.add_project("p".into(), "repo".into(), "Project".into(), None)?;

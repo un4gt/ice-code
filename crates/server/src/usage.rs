@@ -1,7 +1,6 @@
 //! Usage snapshots from the provider histories on this environment.
 
 use std::{
-    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::Path,
@@ -47,7 +46,7 @@ impl Service {
         userdata: &Path,
         config: &ConfigFile,
         environment: &EnvironmentIdentity,
-        threads: &BTreeMap<String, Arc<ice::orchestration::Thread>>,
+        threads: &ice::orchestration::ThreadIndex,
         include_other: bool,
         refresh: bool,
     ) -> io::Result<Snapshot> {
@@ -69,7 +68,7 @@ impl Service {
             .as_mut()
             .ok_or_else(|| io::Error::other("Usage cache unavailable"))?;
         let now = chrono::Utc::now().timestamp_millis();
-        let used = cache.workspace.sync(threads);
+        let used = cache.workspace.sync(threads)?;
         let discovered = sources::discover(userdata, config, &used, include_other)?;
         tracing::trace!(
             sources = discovered.sources.len(),
@@ -82,9 +81,13 @@ impl Service {
             cache.select_sources(discovered.sources, now);
         }
         let mut snapshot = cache.snapshot(environment.clone());
-        cache
-            .workspace
-            .include_acp(&mut snapshot, userdata, discovered.acp, now - RETENTION_MS);
+        cache.workspace.include_acp(
+            &mut snapshot,
+            userdata,
+            discovered.acp,
+            now - RETENTION_MS,
+            threads,
+        )?;
         let mut providers = discovered.providers;
         for (&provider, records) in &snapshot.records {
             if !records.is_empty() {

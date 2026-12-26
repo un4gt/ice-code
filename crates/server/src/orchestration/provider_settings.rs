@@ -176,12 +176,14 @@ impl Orchestration {
                 })
                 .await?;
                 self.edit(|workspace| {
-                    for thread in workspace
+                    let affected: Vec<_> = workspace
                         .threads
-                        .values_mut()
+                        .summaries()
                         .filter(|thread| thread.model.instance_id == id)
-                    {
-                        let thread = std::sync::Arc::make_mut(thread);
+                        .map(|thread| thread.id.clone())
+                        .collect();
+                    for thread_id in affected {
+                        let thread = workspace.thread_mut(&thread_id)?;
                         thread.native_id = None;
                         thread.subagents.clear();
                     }

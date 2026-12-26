@@ -364,6 +364,10 @@ impl Desktop {
         } else {
             task
         };
+        self.backend
+            .workspace
+            .threads
+            .maintain_cache(self.workbench.selected_thread_id());
         self.settings.sync_theme(&self.backend.workspace.themes);
         self.sync_top_modal_presences();
         if !was_animating && self.is_animating() {
@@ -589,6 +593,19 @@ impl Desktop {
                     }
                     workbench::remote::Event::RetryThread(token) => workspace.retry_thread(token),
                     workbench::remote::Event::Workbench(message) => {
+                        // In All environments a remote sidebar also lists this computer.
+                        // Never synchronously load its cold history while drawing a row.
+                        let local_search = if self.switcher.filter.is_none()
+                            && let workbench::Message::Sidebar(workbench::sidebar::Message::Search(
+                                query,
+                            )) = &message
+                        {
+                            workspace
+                                .workbench
+                                .search_local_history(query.clone(), &self.backend.workspace)
+                        } else {
+                            Task::none()
+                        };
                         let result = workspace.update(message, &mut self.settings);
                         let task = match result {
                             workbench::Action::OpenUsage => return self.open_usage(),
@@ -640,7 +657,11 @@ impl Desktop {
                             }
                             workbench::Action::Retry => Task::none(),
                         };
-                        Task::batch([task, workspace.subscribe()])
+                        Task::batch([
+                            task,
+                            local_search.map(workbench::remote::Event::Workbench),
+                            workspace.subscribe(),
+                        ])
                     }
                 };
                 task.map(move |event| Message::Remote(generation, event))

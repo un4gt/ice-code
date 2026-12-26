@@ -1,10 +1,31 @@
-use super::Thread;
+use super::{Thread, ThreadIndex};
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MessageMatch {
     pub message: String,
     pub snippet: String,
+}
+
+impl ThreadIndex {
+    /// A full-text scan holds at most one extra transcript at a time. The caller
+    /// runs the scan on a snapshot outside the workspace lock.
+    pub fn search_messages(&self, query: &str) -> io::Result<BTreeMap<String, MessageMatch>> {
+        let folded = query.trim().to_lowercase();
+        let mut hits = BTreeMap::new();
+        if folded.is_empty() {
+            return Ok(hits);
+        }
+        for header in self.summaries().filter(|t| !t.is_side_chat()) {
+            if let Some(thread) = self.read_once(&header.id)?
+                && let Some(hit) = message_matches(&thread, &folded).next_back()
+            {
+                hits.insert(header.id.clone(), hit);
+            }
+        }
+        Ok(hits)
+    }
 }
 
 /// Search prompts, follow-up messages and replies in transcript order.

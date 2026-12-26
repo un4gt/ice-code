@@ -212,14 +212,14 @@ impl Backend {
                     Ok(workspace) => {
                         let completed = workspace
                             .threads
-                            .values()
+                            .summaries()
                             .filter(|thread| {
                                 !thread.is_side_chat()
                                     && !thread.is_subagent()
                                     && self
                                         .workspace
                                         .threads
-                                        .get(&thread.id)
+                                        .summary(&thread.id)
                                         .and_then(|previous| previous.runs.last())
                                         .zip(thread.runs.last())
                                         .is_some_and(|(before, after)| {

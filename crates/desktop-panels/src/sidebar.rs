@@ -175,6 +175,7 @@ impl View<'_> {
 pub struct Sidebar {
     pub environment_width: Option<f32>,
     pub search: String,
+    pub local_hits: BTreeMap<String, super::search::Hit>,
     pub remote_hits: BTreeMap<String, super::search::Hit>,
     requests: BTreeMap<String, RequestKind>,
     remote_children: BTreeSet<String>,
@@ -206,6 +207,7 @@ impl Default for Sidebar {
         Self {
             environment_width: None,
             search: String::new(),
+            local_hits: BTreeMap::new(),
             remote_hits: BTreeMap::new(),
             requests: BTreeMap::new(),
             remote_children: BTreeSet::new(),
@@ -292,7 +294,7 @@ impl Sidebar {
     pub fn sync_local_requests(&mut self, workspace: &Workspace) {
         self.running = workspace
             .threads
-            .values()
+            .summaries()
             .filter(|thread| {
                 !thread.is_subagent()
                     && !thread.is_side_chat()
@@ -300,7 +302,7 @@ impl Sidebar {
                     && thread.runs.last().is_some_and(|run| run.status.is_active())
             })
             .count();
-        self.sync_requests(workspace.threads.values().filter_map(|thread| {
+        self.sync_requests(workspace.threads.summaries().filter_map(|thread| {
             if thread.metadata.archived_at.is_some() {
                 return None;
             }
@@ -475,7 +477,7 @@ impl Sidebar {
         if workspace.threads.is_empty() {
             return hint.map_or_else(Subscription::none, |at| Subscription::run_with(at, wake_at));
         }
-        let running = workspace.threads.values().any(|thread| {
+        let running = workspace.threads.summaries().any(|thread| {
             thread.runs.last().is_some_and(|run| run.status.is_active())
                 || thread.subagents.iter().any(|agent| {
                     matches!(
@@ -488,7 +490,7 @@ impl Sidebar {
         let cadence = Duration::from_secs(if running { 1 } else { 30 });
         let wake = workspace
             .threads
-            .values()
+            .summaries()
             .filter_map(|thread| thread.metadata.snoozed_until.as_deref())
             .filter_map(|until| OffsetDateTime::parse(until, &Rfc3339).ok())
             .filter(|until| *until > now)
@@ -527,6 +529,7 @@ impl Sidebar {
             Message::CloseSearch => {
                 self.search_open = false;
                 self.search.clear();
+                self.local_hits.clear();
                 self.remote_hits.clear();
                 self.search_spring
                     .animate_to_with(0.0, SpringParams::SNAPPY.exit());

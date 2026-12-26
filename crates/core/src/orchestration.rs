@@ -13,6 +13,8 @@ mod search;
 pub use search::{MessageMatch, message_matches};
 mod side_chat;
 mod subagents;
+mod thread_index;
+pub use thread_index::{HistoryReader, ThreadIndex};
 mod threads;
 
 pub use conversation::{
@@ -533,7 +535,7 @@ impl RunStatus {
 pub struct Workspace {
     pub sequence: u64,
     pub projects: BTreeMap<String, Project>,
-    pub threads: BTreeMap<String, Arc<Thread>>,
+    pub threads: ThreadIndex,
     #[serde(default)]
     pub environment_preferences: crate::environment::Preferences,
     #[serde(default)]
@@ -648,7 +650,7 @@ impl Workspace {
                 "Project does not exist",
             ));
         }
-        if let Some(thread) = self.threads.get(&id) {
+        if let Some(thread) = self.threads.summary(&id) {
             return if thread.project_id == project_id {
                 Ok(())
             } else {
@@ -684,14 +686,14 @@ impl Workspace {
 
     pub fn thread_mut(&mut self, id: &str) -> io::Result<&mut Thread> {
         self.threads
-            .get_mut(id)
+            .try_get_mut(id)?
             .map(Arc::make_mut)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Thread does not exist"))
     }
 
     /// Recover a persisted conversation when no provider process survives a server restart.
     pub fn recover_runs(&mut self) {
-        for thread in self.threads.values_mut() {
+        for thread in self.threads.resident_mut() {
             // A queued legacy completion must never start a new parent turn on restart.
             if thread
                 .queued

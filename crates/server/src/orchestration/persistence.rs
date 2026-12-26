@@ -5,10 +5,10 @@ use std::{
     io::{self, BufReader},
     mem,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
-use ice::orchestration::{Project, Thread, Workspace};
+use ice::orchestration::{HistoryReader, Project, Run, Thread, ThreadIndex, Workspace};
 use rusqlite::{Connection, Transaction, params};
 use serde::de::DeserializeOwned;
 
@@ -39,6 +39,7 @@ const SCHEMA: &str = "
 
 pub(super) struct WorkspaceDb {
     connection: Connection,
+    reader: HistoryReader,
     committed: CommittedRows,
 }
 
@@ -47,7 +48,7 @@ pub(super) struct WorkspaceDb {
 #[derive(Default)]
 struct CommittedRows {
     projects: BTreeMap<String, Project>,
-    threads: BTreeMap<String, Arc<Thread>>,
+    threads: ThreadIndex,
 }
 
 impl WorkspaceDb {
@@ -79,6 +80,7 @@ impl WorkspaceDb {
             )
             .map_err(io::Error::other)?;
 
+        let reader = history_reader(&connection)?;
         let (committed, workspace) = if version == 0 {
             // Import once. The schema version and all rows become visible together,
             // so an interrupted migration can safely retry from the untouched JSON.
@@ -93,7 +95,7 @@ impl WorkspaceDb {
             tx.commit().map_err(io::Error::other)?;
             (committed, legacy)
         } else {
-            let workspace = load(&connection)?;
+            let workspace = load_directory(&connection, &reader)?;
             let committed = CommittedRows {
                 projects: workspace.projects.clone(),
                 threads: workspace.threads.clone(),
@@ -103,6 +105,7 @@ impl WorkspaceDb {
         Ok((
             Self {
                 connection,
+                reader,
                 committed,
             },
             workspace,
@@ -116,6 +119,38 @@ impl WorkspaceDb {
         self.committed = committed;
         Ok(())
     }
+
+    pub(super) fn save_live(&mut self, workspace: &mut Workspace) -> io::Result<()> {
+        let settled: Vec<_> = workspace
+            .threads
+            .summaries()
+            .filter(|thread| {
+                thread.runs.len() > 1
+                    && can_defer(thread)
+                    && !self
+                        .committed
+                        .threads
+                        .summary(&thread.id)
+                        .is_some_and(|old| Arc::ptr_eq(old, thread))
+            })
+            .cloned()
+            .collect();
+        self.save(workspace)?;
+        // Only committed turns are safe to read back. Live provider edits keep
+        // their Arc until the transaction containing their final state succeeds.
+        if !settled.is_empty() {
+            for thread in settled {
+                let mut summary = thread_header(&thread);
+                summary.runs.extend(thread.runs.last().cloned());
+                workspace
+                    .threads
+                    .defer(Arc::new(summary), thread.runs.len(), self.reader.clone());
+            }
+            self.committed.threads = workspace.threads.clone();
+            self.committed.threads.trim(0, None);
+        }
+        Ok(())
+    }
 }
 
 impl CommittedRows {
@@ -123,7 +158,7 @@ impl CommittedRows {
         // Keep the frequently changing sequence separate from settings and task data.
         let mut metadata = workspace.clone();
         metadata.sequence = 0;
-        let next = Self {
+        let mut next = Self {
             projects: mem::take(&mut metadata.projects),
             threads: mem::take(&mut metadata.threads),
         };
@@ -140,6 +175,7 @@ impl CommittedRows {
 
         self.write_projects(tx, &workspace.projects)?;
         self.write_threads(tx, &workspace.threads)?;
+        next.threads.trim(0, None);
         Ok(next)
     }
 
@@ -168,13 +204,10 @@ impl CommittedRows {
         Ok(())
     }
 
-    fn write_threads(
-        &self,
-        tx: &Transaction<'_>,
-        threads: &BTreeMap<String, Arc<Thread>>,
-    ) -> io::Result<()> {
+    fn write_threads(&self, tx: &Transaction<'_>, threads: &ThreadIndex) -> io::Result<()> {
         for id in self.threads.keys() {
             if !threads.contains_key(id) {
+                self.threads.retire(id)?;
                 tx.execute("DELETE FROM threads WHERE id = ?1", [id])
                     .map_err(io::Error::other)?;
             }
@@ -186,11 +219,22 @@ impl CommittedRows {
                  WHERE runs.payload <> excluded.payload",
             )
             .map_err(io::Error::other)?;
-        for (id, thread) in threads {
-            let previous = self.threads.get(id);
-            if previous.is_some_and(|old| Arc::ptr_eq(old, thread)) {
+        for summary in threads.summaries() {
+            let id = &summary.id;
+            if self
+                .threads
+                .summary(id)
+                .is_some_and(|old| Arc::ptr_eq(old, summary))
+            {
                 continue;
             }
+            // A directory entry is never a writable timeline. Resolve both sides
+            // before comparing lengths, including during rollback and deletion.
+            let thread = threads
+                .try_get(id)?
+                .ok_or_else(|| io::Error::other("Missing history"))?;
+            let previous = self.threads.try_get(id)?;
+            self.threads.retire(id)?;
             tx.execute(
                 "INSERT INTO threads (id, payload) VALUES (?1, ?2)
                  ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
@@ -242,7 +286,12 @@ fn thread_header(thread: &Thread) -> Thread {
     }
 }
 
+#[cfg(test)]
 fn load(db: &Connection) -> io::Result<Workspace> {
+    load_directory(db, &history_reader(db)?)
+}
+
+fn load_directory(db: &Connection, reader: &HistoryReader) -> io::Result<Workspace> {
     let state = |key: &str| -> io::Result<String> {
         db.query_row("SELECT payload FROM state WHERE key = ?1", [key], |row| {
             row.get(0)
@@ -252,33 +301,110 @@ fn load(db: &Connection) -> io::Result<Workspace> {
     let mut workspace: Workspace = serde_json::from_str(&state("metadata")?)?;
     workspace.sequence = serde_json::from_str(&state("sequence")?)?;
     workspace.projects = load_rows(db, "SELECT id, payload FROM projects")?;
-    workspace.threads = load_rows(db, "SELECT id, payload FROM threads")?;
-
-    let mut statement = db
-        .prepare("SELECT thread_id, ordinal, payload FROM runs ORDER BY thread_id, ordinal")
+    let mut threads = load_rows::<Thread>(db, "SELECT id, payload FROM threads")?;
+    // This scan is covered by the existing primary-key index. Only the final
+    // payload of each thread is read, even for databases created by older builds.
+    let mut counts = db
+        .prepare(
+            "SELECT thread_id, count(*), min(ordinal), max(ordinal) FROM runs GROUP BY thread_id",
+        )
         .map_err(io::Error::other)?;
-    let mut rows = statement.query([]).map_err(io::Error::other)?;
+    let mut rows = counts.query([]).map_err(io::Error::other)?;
+    let mut last = db
+        .prepare("SELECT payload FROM runs WHERE thread_id=?1 AND ordinal=?2")
+        .map_err(io::Error::other)?;
     while let Some(row) = rows.next().map_err(io::Error::other)? {
         let id: String = row.get(0).map_err(io::Error::other)?;
-        let ordinal: i64 = row.get(1).map_err(io::Error::other)?;
-        let thread = workspace.threads.get_mut(&id).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Missing thread {id} for run {ordinal}"),
-            )
-        })?;
-        if thread.runs.len() as i64 != ordinal {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid run order in thread {id}"),
-            ));
+        let count = usize::try_from(row.get::<_, i64>(1).map_err(io::Error::other)?)
+            .map_err(|_| invalid_history(&id))?;
+        let first: i64 = row.get(2).map_err(io::Error::other)?;
+        let end: i64 = row.get(3).map_err(io::Error::other)?;
+        let mut thread = threads.remove(&id).ok_or_else(|| invalid_history(&id))?;
+        if thread.id != id || first != 0 || end != count as i64 - 1 || !thread.runs.is_empty() {
+            return Err(invalid_history(&id));
         }
-        let payload: String = row.get(2).map_err(io::Error::other)?;
-        Arc::make_mut(thread)
-            .runs
-            .push(serde_json::from_str(&payload)?);
+        let payload: String = last
+            .query_row(params![id, end], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        thread.runs.push(serde_json::from_str(&payload)?);
+        if count > 1 && can_defer(&thread) {
+            workspace
+                .threads
+                .defer(Arc::new(thread), count, reader.clone());
+        } else {
+            if count > 1 {
+                thread.runs = read_runs(db, &id, count)?.0;
+            }
+            workspace.threads.insert(id, Arc::new(thread));
+        }
+    }
+    for (id, thread) in threads {
+        if thread.id != id {
+            return Err(invalid_history(&id));
+        }
+        workspace.threads.insert(id, Arc::new(thread));
     }
     Ok(workspace)
+}
+
+fn can_defer(thread: &Thread) -> bool {
+    !thread.runs.last().is_some_and(|run| run.status.is_active())
+        && thread.queued.is_empty()
+        && thread.metadata.title_regeneration.is_none()
+        && thread.subagents.is_empty()
+        && !thread.is_side_chat()
+        && !thread.is_subagent()
+        && thread.metadata.inherited_runs == 0
+        && thread.runs.last().is_some_and(|run| {
+            run.chat_message_id().is_some() && run.approvals.is_empty() && run.questions.is_empty()
+        })
+}
+
+fn invalid_history(id: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Invalid history for thread {id}"),
+    )
+}
+
+fn history_reader(db: &Connection) -> io::Result<HistoryReader> {
+    let path = db
+        .path()
+        .ok_or_else(|| io::Error::other("Missing workspace database path"))?;
+    let reader = Mutex::new(
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(io::Error::other)?,
+    );
+    Ok(Arc::new(move |id, count| {
+        let db = reader
+            .lock()
+            .map_err(|_| io::Error::other("History database unavailable"))?;
+        read_runs(&db, id, count).inspect_err(|error| {
+            tracing::error!(thread_id = id, %error, "could not load thread history");
+        })
+    }))
+}
+
+fn read_runs(db: &Connection, id: &str, count: usize) -> io::Result<(Vec<Run>, usize)> {
+    let mut statement = db
+        .prepare("SELECT ordinal, payload FROM runs WHERE thread_id=?1 ORDER BY ordinal")
+        .map_err(io::Error::other)?;
+    let mut rows = statement.query([id]).map_err(io::Error::other)?;
+    let mut runs = Vec::with_capacity(count);
+    let mut bytes = count.saturating_mul(size_of::<Run>());
+    while let Some(row) = rows.next().map_err(io::Error::other)? {
+        let ordinal: i64 = row.get(0).map_err(io::Error::other)?;
+        if ordinal != runs.len() as i64 {
+            return Err(invalid_history(id));
+        }
+        let payload: String = row.get(1).map_err(io::Error::other)?;
+        bytes = bytes.saturating_add(payload.len());
+        runs.push(serde_json::from_str(&payload)?);
+    }
+    if runs.len() != count {
+        return Err(invalid_history(id));
+    }
+    Ok((runs, bytes))
 }
 
 fn load_rows<T: DeserializeOwned>(db: &Connection, query: &str) -> io::Result<BTreeMap<String, T>> {

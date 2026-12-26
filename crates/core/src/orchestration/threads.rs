@@ -233,7 +233,7 @@ impl Workspace {
                 if thread.metadata.archived_at.is_none() {
                     let archived_at = format_date(now)?;
                     thread.metadata.archived_at = Some(archived_at.clone());
-                    for child in self.threads.values_mut() {
+                    for child in self.threads.resident_mut() {
                         if child.is_side_chat_of(id)
                             && child.metadata.archived_at.is_none()
                             && !child.has_active_run()
@@ -246,7 +246,7 @@ impl Workspace {
             ThreadMutation::Archive(false) => {
                 let previous = thread.metadata.archived_at.take();
                 if let Some(previous) = previous {
-                    for child in self.threads.values_mut() {
+                    for child in self.threads.resident_mut() {
                         if child.is_side_chat_of(id)
                             && child
                                 .metadata
@@ -263,7 +263,7 @@ impl Workspace {
                 if thread.has_active_run()
                     || self
                         .threads
-                        .values()
+                        .summaries()
                         .any(|child| child.is_side_chat_of(id) && child.has_active_run())
                 {
                     return Err(io::Error::new(
@@ -273,9 +273,9 @@ impl Workspace {
                 }
                 let removed: Vec<String> = self
                     .threads
-                    .iter()
-                    .filter(|(key, thread)| key.as_str() == id || thread.is_side_chat_of(id))
-                    .map(|(key, _)| key.clone())
+                    .summaries()
+                    .filter(|thread| thread.id == id || thread.is_side_chat_of(id))
+                    .map(|thread| thread.id.clone())
                     .collect();
                 self.threads
                     .retain(|key, thread| key != id && !thread.is_side_chat_of(id));

@@ -462,7 +462,7 @@ impl Search {
                     (
                         pt.palette_group_threads,
                         ws.threads
-                            .values()
+                            .summaries()
                             .filter(|t| !t.is_side_chat() && !t.is_subagent())
                             .map(|t| {
                                 (

@@ -28,20 +28,8 @@ pub(super) fn search_messages(state: &ServerState, payload: Value) -> io::Result
         .ok_or_else(|| io::Error::other("Missing search text"))?
         .trim()
         .to_lowercase();
-    state
-        .orchestration
-        .read(|ws| {
-            ws.threads
-                .values()
-                .filter(|t| !query.is_empty() && !t.is_side_chat())
-                .filter_map(|t| {
-                    ice::orchestration::message_matches(t, &query)
-                        .next_back()
-                        .map(|hit| (t.id.clone(), hit))
-                })
-                .collect::<std::collections::BTreeMap<_, _>>()
-        })
-        .and_then(|hits| serde_json::to_value(hits).map_err(io::Error::other))
+    let threads = state.orchestration.read(|ws| ws.threads.clone())?;
+    serde_json::to_value(threads.search_messages(&query)?).map_err(io::Error::other)
 }
 
 pub(super) async fn reference_files(state: &ServerState, payload: Value) -> io::Result<Value> {

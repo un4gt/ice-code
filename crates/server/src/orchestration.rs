@@ -453,7 +453,7 @@ impl Orchestration {
         let queued = store
             .workspace
             .threads
-            .values()
+            .summaries()
             .filter(|thread| !thread.queued.is_empty())
             .map(|thread| thread.id.clone())
             .collect::<Vec<_>>();
@@ -1790,9 +1790,12 @@ impl Orchestration {
     }
 
     fn lock(&self) -> io::Result<MutexGuard<'_, Store>> {
-        self.store
+        let mut store = self
+            .store
             .lock()
-            .map_err(|_| io::Error::other("Workspace state is unavailable"))
+            .map_err(|_| io::Error::other("Workspace state is unavailable"))?;
+        store.workspace.threads.maintain_cache(None);
+        Ok(store)
     }
 
     fn commit(&self, store: &mut Store, mut draft: Workspace) -> io::Result<u64> {
@@ -1811,7 +1814,7 @@ impl Orchestration {
             }
         }
         draft.sequence = store.workspace.sequence + 1;
-        store.database.save(&draft)?;
+        store.database.save_live(&mut draft)?;
         Ok(self.publish(store, draft))
     }
 
@@ -1906,7 +1909,7 @@ fn probe_priority_order(workspace: &Workspace) -> Vec<String> {
 
     let mut recent_threads: Vec<&Thread> = workspace
         .threads
-        .values()
+        .summaries()
         .map(Arc::as_ref)
         .filter(|thread| {
             thread.metadata.archived_at.is_none() && !thread.is_side_chat() && !thread.is_subagent()

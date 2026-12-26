@@ -44,7 +44,7 @@ impl Workbench {
         for thread in backend
             .workspace
             .threads
-            .values()
+            .summaries()
             .filter(|t| !t.is_side_chat() && !t.is_subagent())
         {
             let mut control = Control::new(Role::ListBoxOption, &thread.title);

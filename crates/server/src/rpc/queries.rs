@@ -34,12 +34,12 @@ pub(super) fn archived_shell_snapshot(state: &ServerState) -> io::Result<Value> 
             .collect();
         let threads: Vec<_> = workspace
             .threads
-            .values()
+            .summaries()
             .filter(|t| {
                 t.metadata.archived_at.is_some()
                     && (!t.is_side_chat() || !t.id.starts_with("side-chat-"))
             })
-            .map(|t| projection::thread_shell(t, &catalog))
+            .map(|t| projection::directory_entry(workspace, t, &catalog))
             .collect();
         json!({
             "schemaVersion": 1,
@@ -360,7 +360,7 @@ pub(super) fn search_threads(state: &ServerState, payload: Value) -> io::Result<
         let mut older_threads = Vec::new();
         let catalog = state.orchestration.catalog.borrow();
 
-        for thread in workspace.threads.values() {
+        for thread in workspace.threads.summaries() {
             if !is_listed_top_level(thread) {
                 continue;
             }
@@ -373,7 +373,10 @@ pub(super) fn search_threads(state: &ServerState, payload: Value) -> io::Result<
             let best_message = if input.titles_only {
                 None
             } else {
-                best_thread_message_match(thread, &folded_query)
+                workspace
+                    .threads
+                    .read_once(&thread.id)?
+                    .and_then(|detail| best_thread_message_match(&detail, &folded_query))
             };
 
             let older_settled = older_before.is_some_and(|cutoff| {
@@ -449,12 +452,12 @@ pub(super) fn search_threads(state: &ServerState, payload: Value) -> io::Result<
             let shells: Vec<_> = older_threads
                 .into_iter()
                 .take(limit)
-                .map(|(_, _, _, thread)| projection::thread_shell(thread, &catalog))
+                .map(|(_, _, _, thread)| projection::directory_entry(workspace, thread, &catalog))
                 .collect();
             response["threads"] = json!(shells);
         }
-        response
-    })
+        Ok(response)
+    })?
 }
 
 fn is_listed_top_level(thread: &Thread) -> bool {

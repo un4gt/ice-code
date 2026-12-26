@@ -188,7 +188,7 @@ impl Sidebar {
                 view.peers[source - 1].0
             };
             let view = view.source(source);
-            for thread in view.workspace.threads.values() {
+            for thread in view.workspace.threads.summaries() {
                 if thread.is_side_chat() || (!reference && owner.is_nested(thread)) {
                     continue;
                 }
@@ -199,7 +199,11 @@ impl Sidebar {
                     && !text_query.is_empty()
                     && filter.is_none_or(|p| p.id == project.id))
                 .then(|| {
-                    if source == 0 || owner.search.trim() == query {
+                    if source != 0 && !view.remote {
+                        super::super::search::matches(thread, &text_query)
+                            .next_back()
+                            .or_else(|| self.local_hits.get(&thread.id).cloned())
+                    } else if source == 0 || owner.search.trim() == query {
                         owner.message_hit(thread, &text_query)
                     } else {
                         super::super::search::matches(thread, &text_query).next_back()
@@ -826,7 +830,7 @@ pub fn ordered_projects<'a>(
         ProjectOrder::Name => projects.sort_by_cached_key(|project| project.title.to_lowercase()),
         ProjectOrder::RecentActivity => {
             let mut activity = BTreeMap::<&str, OffsetDateTime>::new();
-            for thread in workspace.threads.values().filter(|thread| {
+            for thread in workspace.threads.summaries().filter(|thread| {
                 !thread.is_side_chat()
                     && !thread.is_subagent()
                     && leaving != Some(thread.id.as_str())

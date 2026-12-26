@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use ice::orchestration::Thread;
+use ice::orchestration::{Thread, ThreadIndex};
 use ice_provider_acp::usage::{Scope, thread_records};
 
 use super::{Provider, Record, Snapshot, SourceSnapshot};
@@ -29,37 +29,44 @@ struct IndexedThread {
 impl Index {
     /// Workspace edits use Arc::make_mut. A weak reference detects replacements
     /// without keeping chats alive or forcing a copy of their contents.
-    pub(super) fn sync(&mut self, threads: &BTreeMap<String, Arc<Thread>>) -> BTreeSet<String> {
+    pub(super) fn sync(&mut self, threads: &ThreadIndex) -> std::io::Result<BTreeSet<String>> {
         self.threads.retain(|id, indexed| {
             let keep = threads
-                .get(id)
+                .summary(id)
                 .is_some_and(|current| indexed.source.as_ptr() == Arc::as_ptr(current));
             self.dirty |= !keep && !indexed.records.is_empty();
             keep
         });
         let mut used = BTreeSet::new();
-        for (id, thread) in threads {
-            let entry = self.threads.entry(id.clone()).or_insert_with(|| {
-                let mut instances = BTreeSet::new();
-                if thread.native_id.is_some() {
-                    instances.insert(thread.model.instance_id.clone());
-                }
-                for run in &thread.runs {
-                    if run.provider_thread_id.is_some() || run.provider_turn_id.is_some() {
-                        instances.insert(run.model.instance_id.clone());
+        for summary in threads.summaries() {
+            let entry = self.threads.entry(summary.id.clone());
+            let entry = match entry {
+                std::collections::btree_map::Entry::Occupied(indexed) => indexed.into_mut(),
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    let Some(thread) = threads.read_once(&summary.id)? else {
+                        continue;
+                    };
+                    let mut instances = BTreeSet::new();
+                    if thread.native_id.is_some() {
+                        instances.insert(thread.model.instance_id.clone());
                     }
+                    for run in &thread.runs {
+                        if run.provider_thread_id.is_some() || run.provider_turn_id.is_some() {
+                            instances.insert(run.model.instance_id.clone());
+                        }
+                    }
+                    let records = thread_records(&thread, &self.scopes);
+                    self.dirty |= !records.is_empty();
+                    vacant.insert(IndexedThread {
+                        source: Arc::downgrade(summary),
+                        instances,
+                        records,
+                    })
                 }
-                let records = thread_records(thread, &self.scopes);
-                self.dirty |= !records.is_empty();
-                IndexedThread {
-                    source: Arc::downgrade(thread),
-                    instances,
-                    records,
-                }
-            });
+            };
             used.extend(entry.instances.iter().cloned());
         }
-        used
+        Ok(used)
     }
 
     pub(super) fn include_acp(
@@ -68,14 +75,15 @@ impl Index {
         userdata: &Path,
         scopes: BTreeMap<String, Scope>,
         cutoff: i64,
-    ) {
+        threads: &ThreadIndex,
+    ) -> std::io::Result<()> {
         if scopes != self.scopes {
-            self.scopes = scopes;
-            for entry in self.threads.values_mut() {
-                if let Some(thread) = entry.source.upgrade() {
-                    entry.records = thread_records(&thread, &self.scopes);
+            for (id, entry) in &mut self.threads {
+                if let Some(thread) = threads.read_once(id)? {
+                    entry.records = thread_records(&thread, &scopes);
                 }
             }
+            self.scopes = scopes;
             self.dirty = true;
         }
         if self.dirty
@@ -94,7 +102,7 @@ impl Index {
             self.dirty = false;
         }
         if self.scopes.is_empty() {
-            return;
+            return Ok(());
         }
         snapshot
             .records
@@ -109,5 +117,6 @@ impl Index {
             partial: false,
             records: Arc::clone(&self.records),
         });
+        Ok(())
     }
 }

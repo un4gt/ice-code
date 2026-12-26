@@ -318,8 +318,8 @@ impl Notifications {
     pub fn local(&mut self, workspace: &Workspace, mode: Mode) -> Task<Event> {
         let threads = workspace
             .threads
-            .iter()
-            .map(|(id, t)| (id.clone(), Observation::local(t)))
+            .summaries()
+            .map(|t| (t.id.clone(), Observation::local(t)))
             .collect();
         Task::batch([
             self.observe(None, threads, mode),
