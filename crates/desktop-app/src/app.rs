@@ -20,6 +20,7 @@ use ice_ui::{brand, motion, scrolling, style, titlebar};
 
 mod backend;
 mod environments;
+mod memory;
 mod sessions;
 mod windows;
 mod workbench;
@@ -52,6 +53,7 @@ enum Message {
     SystemTheme(iced::theme::Mode),
     Frame(iced::time::Instant),
     HtmlFrame,
+    Memory(ice_desktop_platform::memory::Sample),
 }
 
 fn update_confirmation(message: String) -> Element<'static, bool> {
@@ -102,6 +104,7 @@ struct Desktop {
     updater: updates::Updater,
     windows: Windows,
     motion_clock: motion::Clock,
+    diagnostics: memory::Diagnostics,
     update_dialog_presence: motion::Presence,
     closing: bool,
     #[cfg(windows)]
@@ -179,6 +182,7 @@ pub fn run_with_log_level(
             usage: usage::Usage::default(),
             windows,
             motion_clock: motion::Clock::default(),
+            diagnostics: Default::default(),
             update_dialog_presence: motion::Presence::closed(motion::SpringParams::GENTLE),
             closing: false,
             #[cfg(windows)]
@@ -229,7 +233,13 @@ pub fn run_with_log_level(
         .title(Desktop::title)
         .theme(Desktop::theme)
         .subscription(|desktop: &Desktop| {
-            iced::Subscription::batch([
+            let subscriptions = iced::Subscription::batch([
+                if desktop.settings.preferences.memory_diagnostics {
+                    iced::Subscription::run(ice_desktop_platform::memory::samples)
+                        .map(Message::Memory)
+                } else {
+                    iced::Subscription::none()
+                },
                 Windows::subscription().map(Message::Window),
                 desktop.migrations.subscription(),
                 iced::Subscription::run(html_render::changes).map(|_| Message::HtmlFrame),
@@ -262,7 +272,11 @@ pub fn run_with_log_level(
                 } else {
                     iced::Subscription::none()
                 },
-            ])
+            ]);
+            if desktop.settings.preferences.memory_diagnostics {
+                desktop.diagnostics.subscriptions.set(subscriptions.units());
+            }
+            subscriptions
         })
         .shadcn_iced()
         .default_font(style::default_font(startup_locale))
@@ -328,6 +342,15 @@ impl Desktop {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if let Message::Memory(sample) = message {
+            if !self.closing && self.settings.preferences.memory_diagnostics {
+                self.log_memory(sample);
+            }
+            return Task::none();
+        }
+        if self.settings.preferences.memory_diagnostics {
+            self.diagnostics.updates = self.diagnostics.updates.saturating_add(1);
+        }
         if let Message::Frame(now) = message {
             let reveal = self.windows.on_frame().map(Message::Window);
             if !self.is_animating() {
@@ -721,7 +744,7 @@ impl Desktop {
                 task
             }
             Message::Window(message) => self.update_window(message),
-            Message::Frame(_) | Message::HtmlFrame => Task::none(),
+            Message::Frame(_) | Message::HtmlFrame | Message::Memory(_) => Task::none(),
         }
     }
 
@@ -1147,6 +1170,10 @@ impl Desktop {
         }
     }
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if self.settings.preferences.memory_diagnostics {
+            let views = &self.diagnostics.views;
+            views.set(views.get().saturating_add(1));
+        }
         self.settings.preferences.typography.apply_ui();
         let colors = self.settings.app_theme.colors();
         let picker = self

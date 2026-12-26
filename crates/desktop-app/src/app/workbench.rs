@@ -2337,6 +2337,10 @@ impl Workbench {
         self.thread.as_deref()
     }
 
+    pub(super) fn transcript_cache_stats(&self) -> transcript::CacheStats {
+        self.transcript.cache_stats()
+    }
+
     pub(super) fn sidebar_view<'a>(
         &'a self,
         state: &'a Backend,

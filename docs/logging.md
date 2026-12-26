@@ -17,6 +17,8 @@
 
 选择保存在 `~/.config/ice/config.toml` 的 `[desktop].log_level`，可用值为 `off`、`error`、`warn`、`info`、`debug`、`trace`。恢复默认设置会重置为 `info`。
 
+同一页的「桌面端内存诊断」默认关闭。开启后，搜索桌面日志中的 `desktop memory sample` 可以查看进程、界面和缓存计数。详见[内存采样与休眠复测](desktop-memory-diagnostics.md)。
+
 ## 启动参数和环境变量
 
 进程依次优先使用 `--log-level`、有效的 `RUST_LOG`、桌面端保存的级别或默认值。启动参数和环境变量只覆盖本次进程。存在覆盖时，设置界面会标明来源，仍可保存下次无覆盖启动时的级别。无效的过滤表达式会在标准错误中提示并回退。

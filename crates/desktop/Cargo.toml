@@ -5,6 +5,7 @@ edition.workspace = true
 
 [features]
 default = ["wasm-grammars"]
+iced-debug = ["ice-desktop-app/iced-debug"]
 wasm-grammars = ["ice-desktop-app/wasm-grammars"]
 
 [dependencies]

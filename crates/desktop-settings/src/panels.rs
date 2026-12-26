@@ -442,6 +442,13 @@ fn maintenance<'a>(settings: &'a Settings, backend: &Context<'a>) -> Element<'a,
                     log_description,
                     log_level.wide()
                 ),
+                setting_keyed(
+                    "Desktop memory diagnostics",
+                    t.memory_diagnostics_title,
+                    t.memory_diagnostics_desc,
+                    switch(settings.preferences.memory_diagnostics)
+                        .on_toggle(Message::MemoryDiagnostics)
+                ),
                 settings.state_file.parent().map(|directory| {
                     let logs = logging::Component::Desktop(settings.preferences.log_level)
                         .directory(directory);

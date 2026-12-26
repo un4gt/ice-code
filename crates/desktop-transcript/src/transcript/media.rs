@@ -65,6 +65,10 @@ pub(super) fn picture(handle: &Handle, width: f32, height: f32) -> Element<'_, M
 }
 
 impl Images {
+    pub(super) fn cached_bytes(&self) -> usize {
+        self.cached_bytes + self.diagrams.bytes() + self.formulas.bytes
+    }
+
     pub(super) fn set_remote(&mut self, remote: Option<&Remote>, thread: &str) {
         let unchanged = match (&self.remote, remote) {
             (Some((previous, id)), Some(next)) => id == thread && previous.same_workspace(next),

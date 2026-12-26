@@ -345,6 +345,18 @@ fn diff_fingerprint(source: &str) -> (usize, u64) {
     (source.len(), hasher.finish())
 }
 
+/// The currently displayed conversation. Byte counts use the individual cache budgets.
+pub struct CacheStats {
+    pub turns: usize,
+    pub window_turns: usize,
+    pub prompts: usize,
+    pub replies: usize,
+    pub chart_entries: usize,
+    pub chart_source_bytes: usize,
+    pub image_bytes: usize,
+    pub attachment_bytes: usize,
+}
+
 pub struct Transcript {
     selection: Option<Arc<Citation>>,
     highlight: Option<Arc<Citation>>,
@@ -406,6 +418,20 @@ impl Default for Transcript {
 }
 
 impl Transcript {
+    pub fn cache_stats(&self) -> CacheStats {
+        let (chart_entries, chart_source_bytes) = self.charts.cache.stats();
+        CacheStats {
+            turns: self.rows.indices.len(),
+            window_turns: self.rows.window.visible().len(),
+            prompts: self.prompts.len(),
+            replies: self.replies.len(),
+            chart_entries,
+            chart_source_bytes,
+            image_bytes: self.images.cached_bytes(),
+            attachment_bytes: self.attachments.cached_bytes,
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
         self.disclosure_springs.is_animating()
             || self.jump_latest.is_animating()

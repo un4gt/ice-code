@@ -5,6 +5,7 @@ edition.workspace = true
 
 [features]
 default = ["wasm-grammars"]
+iced-debug = ["iced/debug"]
 wasm-grammars = ["ice-desktop-syntax/wasm-grammars"]
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]

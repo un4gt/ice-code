@@ -341,6 +341,11 @@ const ROWS: &[(Page, &[Row])] = &[
                 "diagnostics log level trace debug rust_log 日志 级别 诊断 调试 跟踪",
             ),
             row_with_keywords(
+                "Desktop memory diagnostics",
+                |l| l.settings().memory_diagnostics_title,
+                "cache memory sampling usage rss 日志 内存 采样 缓存 占用",
+            ),
+            row_with_keywords(
                 "Desktop logs",
                 |l| l.settings().log_folder_title,
                 "logs folder 日志 文件夹",

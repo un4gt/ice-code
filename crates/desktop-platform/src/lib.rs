@@ -8,6 +8,7 @@ pub mod cli;
 #[cfg(windows)]
 pub mod clipboard;
 pub mod file_actions;
+pub mod memory;
 #[cfg(windows)]
 pub mod native;
 pub mod notifications;

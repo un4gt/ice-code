@@ -197,6 +197,7 @@ pub enum Message {
     Animations(bool),
     RenderEngine(RenderEngine),
     LogLevel(ice::logging::LogLevel),
+    MemoryDiagnostics(bool),
     DisplayLanguage(Language),
     InAppNotifications(bool),
     NotificationMode(notifications::Mode),
@@ -1032,6 +1033,9 @@ impl Settings {
                 self.change(|device| device.preferences.render_engine = engine)
             }
             Message::LogLevel(level) => self.change(|device| device.preferences.log_level = level),
+            Message::MemoryDiagnostics(enabled) => {
+                self.change(|device| device.preferences.memory_diagnostics = enabled)
+            }
             Message::DisplayLanguage(language) => {
                 self.change(|device| device.preferences.language = language)
             }
@@ -2033,6 +2037,8 @@ mod tests {
 
         settings.update(Message::TitleModel(Some("title-model".into())));
         assert_eq!(settings.preferences.log_level, LogLevel::Info);
+        assert!(!settings.preferences.memory_diagnostics);
+        settings.update(Message::MemoryDiagnostics(true));
         settings.update(Message::LogLevel(LogLevel::Debug));
         settings.update(Message::RenderEngine(RenderEngine::Cpui));
         settings.update(Message::AutoSettleThreads(false));
@@ -2057,6 +2063,7 @@ mod tests {
         assert!(saved.error.is_none());
         assert_eq!(saved.preferences.render_engine, RenderEngine::Cpui);
         assert_eq!(saved.preferences.log_level, LogLevel::Debug);
+        assert!(saved.preferences.memory_diagnostics);
         assert_eq!(saved.preferences.send_shortcut, SendShortcut::ModEnter);
         assert_eq!(
             saved.preferences.follow_up_behavior,
@@ -2080,6 +2087,7 @@ mod tests {
         let reset = Settings::load_for_test(directory.path());
         assert_eq!(reset.preferences.render_engine, RenderEngine::Auto);
         assert_eq!(reset.preferences.log_level, LogLevel::Info);
+        assert!(!reset.preferences.memory_diagnostics);
         assert!(reset.terminal_font.is_none());
         assert_eq!(reset.favorite_models, saved.favorite_models);
         Ok(())

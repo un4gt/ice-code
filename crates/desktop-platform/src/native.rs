@@ -120,8 +120,14 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_POWERBROADCAST => match wparam.0 as u32 {
-            PBT_APMSUSPEND => tracing::info!("system suspending"),
-            PBT_APMRESUMEAUTOMATIC => tracing::info!("system resumed"),
+            PBT_APMSUSPEND => {
+                tracing::info!("system suspending");
+                crate::memory::power_event("suspend");
+            }
+            PBT_APMRESUMEAUTOMATIC => {
+                tracing::info!("system resumed");
+                crate::memory::power_event("resume");
+            }
             PBT_APMRESUMESUSPEND => tracing::info!("user resumed session"),
             _ => {}
         },
