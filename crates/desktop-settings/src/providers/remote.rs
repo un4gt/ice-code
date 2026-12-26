@@ -239,6 +239,7 @@ mod tests {
                 project_id: project_id.clone(),
                 thread_id: None,
                 draft_id: Some(uuid::Uuid::new_v4().to_string()),
+                workspace_strategy: None,
             };
             let options = ice::orchestration::TurnOptions {
                 permissions: Some(ice::orchestration::PermissionMode::Supervised),
@@ -291,6 +292,7 @@ mod tests {
                         project_id: project_id.clone(),
                         thread_id: Some(thread_id.clone()),
                         draft_id: None,
+                        workspace_strategy: None,
                     };
                     remote
                         .send(
