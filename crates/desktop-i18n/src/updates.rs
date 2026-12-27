@@ -21,6 +21,7 @@ pub struct Text {
     pub channel_nightly: &'static str,
     pub channel_stable: &'static str,
     pub checking: &'static str,
+    pub check_timed_out: &'static str,
     pub downloading: &'static str,
     pub confirm_restart: &'static str,
     pub restarting: &'static str,
@@ -59,13 +60,18 @@ const EN: Text = Text {
     channel_nightly: "Nightly",
     channel_stable: "Stable",
     checking: "Checking…",
+    check_timed_out: "Update check timed out. Check your network or proxy and try again.",
     downloading: "Downloading…",
     confirm_restart: "Confirm restart",
     restarting: "Restarting…",
     restart_to_update: "Restart to update",
     download_update: "Download update",
     check_for_updates: "Check for updates",
-    unavailable_for_build: "Desktop updates are unavailable for this build.",
+    unavailable_for_build: if cfg!(target_os = "linux") {
+        "In-app updates require the AppImage. For a system package, download and install the new version in the same format."
+    } else {
+        "Desktop updates are unavailable for this build."
+    },
     preparing_restart: "Preparing to restart Ice Code Desktop…",
 
     notif_mode_off: "Off",
@@ -95,13 +101,18 @@ const ZH_CN: Text = Text {
     channel_nightly: "Nightly 预览版",
     channel_stable: "Stable 正式版",
     checking: "检查中…",
+    check_timed_out: "检查更新超时，请检查网络或代理设置后重试。",
     downloading: "下载中…",
     confirm_restart: "确认重启",
     restarting: "正在重启…",
     restart_to_update: "重启以更新",
     download_update: "下载更新",
     check_for_updates: "检查更新",
-    unavailable_for_build: "当前构建不支持桌面端自动更新。",
+    unavailable_for_build: if cfg!(target_os = "linux") {
+        "应用内更新仅适用于 AppImage。使用系统安装包时，请下载同格式的新版安装包进行升级。"
+    } else {
+        "当前构建不支持桌面端自动更新。"
+    },
     preparing_restart: "正在准备重启 Ice Code 桌面端…",
 
     notif_mode_off: "关闭",

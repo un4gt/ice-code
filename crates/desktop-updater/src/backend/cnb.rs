@@ -2,7 +2,7 @@ use ice_desktop_i18n::updates::Channel;
 use semver::Version;
 use velopack::{HttpOptions, UpdateCheck, UpdateManager, VelopackAsset, sources::HttpSource};
 
-use super::{is_valid_repository, update_options};
+use super::{DOWNLOAD_TIMEOUT_MS, feed, is_valid_repository, update_options};
 
 const REPOSITORY: Option<&str> = option_env!("ICE_CNB_REPOSITORY");
 
@@ -48,20 +48,20 @@ fn mainland_locale(value: &str) -> bool {
         .is_some_and(|(_, region)| region.eq_ignore_ascii_case("CN"))
 }
 
-fn manager(url: &str, timeout_ms: u64) -> Result<UpdateManager, velopack::Error> {
+fn manager(url: &str) -> Result<UpdateManager, velopack::Error> {
     let source = HttpSource::new_with_options(
         url,
         HttpOptions {
-            TimeoutMilliseconds: timeout_ms,
+            TimeoutMilliseconds: DOWNLOAD_TIMEOUT_MS,
             ..Default::default()
         },
     );
     UpdateManager::new(source, Some(update_options(Channel::Nightly)), None)
 }
 
-pub(super) fn check(repo: &str) -> Result<UpdateCheck, velopack::Error> {
+pub(super) async fn check(client: &ice::http::Client, repo: &str) -> std::io::Result<UpdateCheck> {
     let url = format!("https://cnb.cool/{repo}/-/releases/download/ice-nightly");
-    let result = manager(&url, 8_000)?.check_for_updates()?;
+    let result = feed::mirror(client, &url).await?;
     match &result {
         UpdateCheck::NoUpdateAvailable => Ok(result),
         UpdateCheck::UpdateAvailable(info)
@@ -69,8 +69,9 @@ pub(super) fn check(repo: &str) -> Result<UpdateCheck, velopack::Error> {
         {
             Ok(result)
         }
-        _ => Err(velopack::Error::InvalidPackage(
-            "Invalid CNB nightly feed".into(),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid CNB nightly feed",
         )),
     }
 }
@@ -86,8 +87,7 @@ pub(super) fn download(
     let version = &info.TargetFullRelease.Version;
     let primary = format!("https://cnb.cool/{mirror}/-/releases/download/v{version}");
     let fallback = format!("https://github.com/{github}/releases/download/v{version}");
-    let download =
-        |url: &str| manager(url, 600_000)?.download_updates(info, Some(progress.clone()));
+    let download = |url: &str| manager(url)?.download_updates(info, Some(progress.clone()));
     if let Err(error) = download(&primary) {
         tracing::warn!(%error, "CNB update download failed, trying GitHub");
         let _ = progress.send(0);

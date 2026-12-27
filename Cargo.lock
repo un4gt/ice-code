@@ -3620,6 +3620,8 @@ dependencies = [
  "iced_futures",
  "iced_runtime",
  "semver",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "velopack",
