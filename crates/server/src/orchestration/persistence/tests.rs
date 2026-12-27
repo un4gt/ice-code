@@ -5,6 +5,72 @@ use ice::orchestration::{ModelSelection, Run, RunStatus, Workspace};
 use super::{WorkspaceDb, load};
 
 #[test]
+fn usage_survives_restart_and_tracks_edits_without_loading_transcripts() -> io::Result<()> {
+    use ice::orchestration::TokenUsage;
+
+    let home = tempfile::tempdir()?;
+    let (mut db, _) = WorkspaceDb::open(home.path())?;
+    let mut workspace = fixture()?;
+    let first = &mut workspace.thread_mut("a")?.runs[0];
+    first.model.instance_id = "previous-provider".into();
+    first.provider_turn_id = Some("turn".into());
+    first.prompt = "private prompt".repeat(1000);
+    first.token_usage = Some(TokenUsage {
+        input_tokens: 42,
+        ..Default::default()
+    });
+    db.save(&workspace)?;
+    let old = load(&db.connection)?;
+    let usage = old.threads.usage_runs("a")?;
+    assert_eq!(usage[0].model.instance_id, "previous-provider");
+    assert_eq!(
+        usage[0].token_usage.map(|sample| sample.input_tokens),
+        Some(42)
+    );
+    assert_eq!(old.threads.cached_history_stats(), (0, 0));
+    let data: Vec<u8> = db
+        .connection
+        .query_row(
+            "SELECT data FROM thread_usage WHERE thread_id='a'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    assert!(!String::from_utf8_lossy(&data).contains("private prompt"));
+    drop(db);
+
+    let (mut db, mut live) = WorkspaceDb::open(home.path())?;
+    let before = live.clone();
+    assert_eq!(
+        live.threads.usage_runs("a")?[0].model.instance_id,
+        "previous-provider"
+    );
+    assert_eq!(live.threads.cached_history_stats(), (0, 0));
+    live.thread_mut("a")?.runs[0].model.instance_id = "new-provider".into();
+    db.save_live(&mut live)?;
+    assert_eq!(
+        live.threads.usage_runs("a")?[0].model.instance_id,
+        "new-provider"
+    );
+    assert_eq!(
+        before.threads.usage_runs("a")?[0].model.instance_id,
+        "previous-provider"
+    );
+    live.threads.remove("a");
+    db.save_live(&mut live)?;
+    let count: i64 = db
+        .connection
+        .query_row(
+            "SELECT count(*) FROM thread_usage WHERE thread_id='a'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+#[test]
 fn cold_history_survives_eviction_changes_and_older_snapshots() -> io::Result<()> {
     let home = tempfile::tempdir()?;
     let (mut db, _) = WorkspaceDb::open(home.path())?;
