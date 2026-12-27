@@ -16,7 +16,7 @@ use ice::{
     orchestration::{
         ActivityKind, ActivityStatus, Attachment, AttachmentKind, ContextUsage, ModelSelection,
         ModelSpeed, PendingApproval, PendingQuestion, Run, RunStatus, SteeredMessage, Subagent,
-        Thread, TurnOptions, Workspace, record_subagents, timestamp,
+        Thread, TurnOptions, Workspace, timestamp,
     },
     provider::failure::ProviderFailure,
     terminal::Key,
@@ -1682,15 +1682,8 @@ impl Orchestration {
                         .unwrap_or(last);
                     run.token_usage.get_or_insert_default().add(delta);
                 }
-                ProviderEvent::Subagents {
-                    parent,
-                    mut agents,
-                    discover,
-                } if parent == turn.thread_id
-                    || thread.subagents.iter().any(|agent| agent.id == parent) =>
-                {
-                    agents.retain(|agent| agent.id != turn.thread_id && agent.id != thread.id);
-                    if !record_subagents(&mut thread.subagents, agents, discover) {
+                event @ ProviderEvent::Subagents { .. } => {
+                    if !event.apply_subagents(&turn, &thread.id, &mut thread.subagents) {
                         continue;
                     }
                 }

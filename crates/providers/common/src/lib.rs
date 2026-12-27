@@ -7,7 +7,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use ice::orchestration::{
-    Activity, ApprovalPrompt, MessagePhase, Subagent, TokenUsage, TurnOptions,
+    Activity, ApprovalPrompt, MessagePhase, Subagent, TokenUsage, TurnOptions, record_subagents,
 };
 use serde::{Deserialize, Serialize};
 
@@ -169,8 +169,11 @@ pub enum ProviderEvent {
         total: TokenUsage,
         last: TokenUsage,
     },
+    /// Lifecycle observations only. The adapter keeps its native stream open
+    /// for any outstanding parent reply and emits TurnFinished after it settles.
     Subagents {
         parent: String,
+        parent_turn_id: Option<String>,
         agents: Vec<Subagent>,
         discover: bool,
     },
@@ -202,6 +205,34 @@ pub enum ProviderEvent {
 }
 
 impl ProviderEvent {
+    /// Keep native agent updates local to their owner. A nested agent has
+    /// its own turn IDs, so match its already-discovered parent instead.
+    pub fn apply_subagents(self, turn: &Turn, thread_id: &str, known: &mut Vec<Subagent>) -> bool {
+        let Self::Subagents {
+            parent,
+            parent_turn_id,
+            mut agents,
+            discover,
+        } = self
+        else {
+            return false;
+        };
+        if parent == turn.thread_id {
+            if parent_turn_id.is_some_and(|id| id != turn.turn_id) {
+                return false;
+            }
+        } else if !known.iter().any(|agent| agent.id == parent) {
+            return false;
+        }
+        agents.retain(|agent| {
+            !agent.id.is_empty()
+                && agent.id != parent
+                && agent.id != turn.thread_id
+                && agent.id != thread_id
+        });
+        record_subagents(known, agents, discover)
+    }
+
     pub fn timeline_turn(&self) -> Option<&Turn> {
         match self {
             Self::TextDelta { turn, .. }

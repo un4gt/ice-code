@@ -8,6 +8,7 @@ pub(super) fn event(params: &Value) -> Option<ProviderEvent> {
     let (discover, agents) = item(parent, &params["item"])?;
     (!agents.is_empty()).then(|| ProviderEvent::Subagents {
         parent: parent.to_owned(),
+        parent_turn_id: params["turnId"].as_str().map(str::to_owned),
         agents,
         discover,
     })
@@ -124,6 +125,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn native_updates_belong_to_the_current_parent_turn_or_a_known_child() {
+        let turn = ice_provider::Turn {
+            thread_id: "root".into(),
+            turn_id: "current".into(),
+        };
+        let mut agents = Vec::new();
+        let mut observe = |parent, turn_id, child, kind| {
+            event(&json!({
+                "threadId": parent, "turnId": turn_id,
+                "item": {"type": "subAgentActivity", "agentThreadId": child, "kind": kind}
+            }))
+            .is_some_and(|event| event.apply_subagents(&turn, "ice-thread", &mut agents))
+        };
+        assert!(observe("root", "current", "review", "started"));
+        assert!(!observe("root", "old", "review", "completed"));
+        assert!(!observe("other", "current", "review", "completed"));
+        assert!(!observe("review", "child-turn", "root", "started"));
+        assert!(observe("review", "child-turn", "nested", "started"));
+        assert_eq!(agents[0].status, SubagentStatus::Running);
+        assert_eq!(agents[1].parent.as_deref(), Some("review"));
+    }
 
     #[test]
     fn recovers_native_agents_from_both_protocols_and_merges_their_lifecycle() {

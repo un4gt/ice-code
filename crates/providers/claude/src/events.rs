@@ -153,6 +153,7 @@ impl Projection {
                     }
                     events.push_back(ProviderEvent::Subagents {
                         parent: turn.thread_id.clone(),
+                        parent_turn_id: Some(turn.turn_id.clone()),
                         discover: started,
                         agents: vec![agent],
                     });
@@ -506,6 +507,7 @@ impl Projection {
                 .collect();
             events.push_back(ProviderEvent::Subagents {
                 parent: turn.thread_id.clone(),
+                parent_turn_id: Some(turn.turn_id.clone()),
                 discover: false,
                 agents,
             });

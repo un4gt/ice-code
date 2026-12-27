@@ -1560,6 +1560,7 @@ impl Acp {
             {
                 self.events.push_back(ProviderEvent::Subagents {
                     parent: active.turn.thread_id.clone(),
+                    parent_turn_id: Some(active.turn.turn_id.clone()),
                     agents,
                     discover: true,
                 });
