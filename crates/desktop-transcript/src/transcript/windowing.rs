@@ -18,6 +18,7 @@ pub enum BlockId {
 pub(super) struct Turns {
     pub indices: Vec<usize>,
     pub window: Window,
+    pub rail: super::navigation::Rail,
     pub jump: Option<usize>,
     rows: Arc<[Row]>,
     active: Option<usize>,
@@ -60,6 +61,7 @@ impl Turns {
         if self.rows.as_ref() != rows {
             self.rows = rows.into();
         }
+        self.rail.sync(&self.rows);
     }
 
     pub fn mounted<'a>(&self, runs: &'a [Run]) -> Vec<&'a Run> {
@@ -117,6 +119,134 @@ mod tests {
     use ice::orchestration::{ModelSelection, RunStatus, Workspace};
     use ice_ui::{style::Appearance, test_interface::Interface};
     use iced::{Event, Point, Size, advanced::mouse, time::Instant, window};
+
+    fn history() -> Result<Workspace, Box<dyn std::error::Error>> {
+        let mut workspace = Workspace::default();
+        workspace.add_project("p".into(), Default::default(), "Project".into(), None)?;
+        workspace.open_thread(
+            "t".into(),
+            "p".into(),
+            "History".into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "test".into(),
+            },
+        )?;
+        Ok(workspace)
+    }
+
+    #[test]
+    fn reflow_keeps_the_jump_anchor_until_the_reader_moves()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut workspace = history()?;
+        workspace
+            .thread_mut("t")?
+            .begin("m".into(), "Table".into(), None)?;
+        let thread = &workspace.threads["t"];
+        let mut transcript = Transcript::default();
+        let _ = transcript.sync(Some(thread), None, None);
+        let _ = transcript.update(Message::Jump("m".into()), Some(thread), None);
+        let _ = transcript.update(
+            Message::Located {
+                thread: "t".into(),
+                message: "m".into(),
+                position: Some(5310.0),
+            },
+            Some(thread),
+            None,
+        );
+        let scroll = |position, content_height| Message::Scrolled {
+            thread: "t".into(),
+            remaining: content_height - position - 602.0,
+            position,
+            content_height,
+            viewport_height: 602.0,
+        };
+        // A newly measured code block above the target changes only the extent.
+        for height in [25735.5, 25087.2] {
+            let task = transcript.update(scroll(5310.0, height), Some(thread), None);
+            assert_eq!(task.units(), 0, "reflow sampled a stale reading position");
+        }
+        assert_eq!(transcript.active_run_message_id(thread), Some("m"));
+        assert!(transcript.reading_anchor().is_some());
+        let _ = transcript.update(scroll(8500.0, 25087.2), Some(thread), None);
+        let old = transcript.anchor_request.ok_or("missing anchor request")?;
+        assert!(transcript.reading_anchor().is_none());
+        assert_eq!(transcript.active_run_message_id(thread), Some("m"));
+        let duplicate = transcript.update(scroll(8500.0, 25087.0), Some(thread), None);
+        assert_eq!(duplicate.units(), 0);
+
+        // Returning to the same offset must not make an old measurement valid again.
+        let _ = transcript.update(scroll(4661.7, 25087.0), Some(thread), None);
+        let _ = transcript.update(scroll(8500.0, 25087.0), Some(thread), None);
+        let current = transcript
+            .anchor_request
+            .ok_or("missing new anchor request")?;
+        let measured = |request, offset| Message::ReadingAnchor {
+            thread: "t".into(),
+            request,
+            anchor: Some((navigation::message_id("t", "m"), offset)),
+        };
+        let _ = transcript.update(measured(old, 0.0), Some(thread), None);
+        assert!(transcript.reading_anchor().is_none());
+        let _ = transcript.update(measured(current, 3755.0), Some(thread), None);
+        assert_eq!(transcript.reading_anchor().map(|a| a.1), Some(3755.0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rail_scrolls_independently_and_jumps_to_the_last_marker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut workspace = history()?;
+        let thread = workspace.thread_mut("t")?;
+        for i in 0..150 {
+            thread.begin(format!("m-{i}"), format!("Question {i}"), None)?;
+            thread
+                .runs
+                .last_mut()
+                .ok_or("missing run")?
+                .finish(RunStatus::Completed, None);
+        }
+        let mut transcript = Transcript::default();
+        let _ = transcript.sync(Some(thread), None, None);
+        let mut ui = Interface::new(Size::new(30., 200.)).await?;
+        let cursor = Point::new(8., 195.);
+        let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+        for event in [
+            redraw(),
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels {
+                    x: 0.,
+                    y: -100_000.,
+                },
+            }),
+            redraw(),
+            redraw(),
+        ] {
+            let rail = transcript.rail(thread, Appearance::Light.colors());
+            let (labels, messages) = ui.prepare(rail, Some((event, cursor)));
+            assert!(!labels.focusable.is_empty() && labels.focusable.len() < 100);
+            for message in messages {
+                let _ = transcript.update(message, Some(thread), None);
+            }
+        }
+        assert!(!transcript.rows.window.measured());
+        let mut jumps = Vec::new();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            let rail = transcript.rail(thread, Appearance::Light.colors());
+            let (_, messages) = ui.prepare(rail, Some((Event::Mouse(event), cursor)));
+            for message in messages {
+                if let Message::Jump(id) = message {
+                    jumps.push(id);
+                }
+            }
+        }
+        assert_eq!(jumps, ["m-149"]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn nested_code_and_table_windows_only_build_the_visible_part()
@@ -181,17 +311,7 @@ mod tests {
     #[tokio::test]
     async fn scrolling_recycles_turns_and_jumps_can_locate_an_unmounted_reply()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut workspace = Workspace::default();
-        workspace.add_project("p".into(), Default::default(), "Project".into(), None)?;
-        workspace.open_thread(
-            "t".into(),
-            "p".into(),
-            "History".into(),
-            ModelSelection {
-                instance_id: "codex".into(),
-                model: "test".into(),
-            },
-        )?;
+        let mut workspace = history()?;
         let thread = workspace.thread_mut("t")?;
         for index in 0..35 {
             thread.begin(format!("m-{index}"), format!("Question {index}"), None)?;
@@ -235,6 +355,11 @@ mod tests {
             );
             let (labels, messages) = ui.prepare(content, Some((event, Point::new(300., 100.))));
             for message in messages {
+                assert!(
+                    transcript.pending_jump.is_none()
+                        || !matches!(message, Message::Scrolled { .. }),
+                    "the intermediate layout must not report the previous scroll offset"
+                );
                 let _ = transcript.update(message, Some(thread), None);
             }
             labels

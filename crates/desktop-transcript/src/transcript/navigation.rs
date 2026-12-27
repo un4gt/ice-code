@@ -1,6 +1,6 @@
-use std::time::Instant;
+use std::{borrow::Cow, cell::OnceCell, sync::Arc, time::Instant};
 
-use ice::orchestration::Thread;
+use ice::orchestration::{Run, Thread};
 use ice_ui::Element;
 use iced::{
     Color, Event, Fill, Length, Rectangle, Renderer, Size, Task, Theme,
@@ -13,6 +13,7 @@ use iced::{
     widget::{self, column, container, tooltip},
     window,
 };
+use iced_virtual_list::{Row, Window};
 use shadcn_iced::{primitive::Pressable, tokens};
 
 use super::Message;
@@ -27,17 +28,77 @@ const NORMAL_WIDTH: f32 = 5.0;
 const ACTIVE_WIDTH: f32 = 11.0;
 const HOVERED_WIDTH: f32 = 20.0;
 
+#[derive(Default)]
+pub(super) struct Rail {
+    window: Window,
+    rows: Arc<[Row]>,
+    titles: OnceCell<Vec<String>>,
+}
+
+impl Rail {
+    pub(super) fn sync(&mut self, turns: &[Row]) {
+        // Reply heights change while streaming. Marker heights never depend on them.
+        if !self
+            .rows
+            .iter()
+            .map(|row| row.key)
+            .eq(turns.iter().map(|row| row.key))
+        {
+            self.rows = turns
+                .iter()
+                .map(|turn| Row {
+                    key: turn.key,
+                    estimate: HIT_HEIGHT,
+                })
+                .collect();
+        }
+        self.titles.take();
+    }
+
+    pub(super) fn update(&mut self, window: Window) {
+        self.window = window;
+        self.titles.take();
+    }
+}
+
+fn summary(run: &Run) -> String {
+    let source = if run.is_system_delivery() {
+        run.steering
+            .first()
+            .map(|message| ice::prompt_context::readable(&message.text).into_owned())
+            .unwrap_or_default()
+    } else if run.prompt.trim().is_empty() {
+        run.attachments
+            .iter()
+            .map(|attachment| attachment.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        ice::prompt_context::readable(&run.prompt)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    ice_desktop_client::short(&source, 74)
+}
+
 pub(super) fn rail<'a>(
     thread: &'a Thread,
+    turns: Option<&'a super::windowing::Turns>,
     active: Option<&str>,
     cs: Colors,
 ) -> Element<'a, Message> {
-    let runs = thread
-        .runs
-        .iter()
-        .filter_map(|run| Some((run, run.chat_message_id()?)));
-    let total = runs.clone().count();
-    let rows = column(runs.enumerate().map(|(index, (run, message_id))| {
+    let total = turns.map_or_else(
+        || {
+            thread
+                .runs
+                .iter()
+                .filter(|run| run.chat_message_id().is_some())
+                .count()
+        },
+        |turns| turns.indices.len(),
+    );
+    let marker = |index: usize, message_id: &str, title: Cow<'a, str>| -> Element<'a, Message> {
         let age = index as f32 / total.saturating_sub(1).max(1) as f32;
         let is_active = active == Some(message_id);
         let marker = Element::new(Marker {
@@ -68,27 +129,10 @@ pub(super) fn rail<'a>(
                 .style(|_, _| widget::button::Style::default())
                 .on_press(Message::Jump(message_id.to_owned())),
         );
-        let summary = if run.is_system_delivery() {
-            run.steering
-                .first()
-                .map(|message| ice::prompt_context::readable(&message.text).into_owned())
-                .unwrap_or_default()
-        } else if run.prompt.trim().is_empty() {
-            run.attachments
-                .iter()
-                .map(|attachment| attachment.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+        let title = if title.is_empty() {
+            Cow::Borrowed(i18n::transcript().user_message)
         } else {
-            ice::prompt_context::readable(&run.prompt)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let title = if summary.is_empty() {
-            i18n::transcript().user_message.into()
-        } else {
-            ice_desktop_client::short(&summary, 74)
+            title
         };
         tooltip(
             control,
@@ -106,7 +150,43 @@ pub(super) fn rail<'a>(
         )
         .gap(4.0)
         .into()
-    }));
+    };
+    let rows = if let Some(turns) = turns {
+        let rail = &turns.rail;
+        let plan = rail.window.plan(rail.rows.clone(), 0.0, 0, 0..64);
+        let titles = rail.titles.get_or_init(|| {
+            plan.indices()
+                .map(|i| summary(&thread.runs[turns.indices[i]]))
+                .collect()
+        });
+        let children = plan
+            .indices()
+            .zip(titles)
+            .map(|(i, title)| {
+                let run = &thread.runs[turns.indices[i]];
+                marker(
+                    i,
+                    run.chat_message_id().unwrap_or(&run.message_id),
+                    Cow::Borrowed(title),
+                )
+            })
+            .collect();
+        plan.finish(children, move |window| Message::RailWindow {
+            thread: thread.id.clone(),
+            window,
+        })
+    } else {
+        // A retiring conversation can still be drawn during a workspace transition.
+        column(
+            thread
+                .runs
+                .iter()
+                .filter_map(|run| Some((run, run.chat_message_id()?)))
+                .enumerate()
+                .map(|(i, (run, id))| marker(i, id, Cow::Owned(summary(run)))),
+        )
+        .into()
+    };
     container(scrolling::vertical(rows, |scroll| {
         scroll.height(Length::Shrink).width(WIDTH)
     }))

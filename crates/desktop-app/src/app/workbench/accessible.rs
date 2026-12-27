@@ -113,7 +113,7 @@ impl Workbench {
                 transcript_id(&thread.id),
                 Control::new(Role::Document, pt.accessible_conversation),
             );
-            for run in &thread.runs {
+            for run in self.transcript.mounted_runs(thread) {
                 for message in run.chat_messages() {
                     add(
                         message_id(&thread.id, &message.id),

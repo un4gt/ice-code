@@ -90,6 +90,10 @@ pub enum Disclosure {
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    RailWindow {
+        thread: String,
+        window: iced_virtual_list::Window,
+    },
     TurnWindow {
         thread: String,
         window: iced_virtual_list::Window,
@@ -109,7 +113,7 @@ pub enum Message {
     Quote(Arc<Citation>),
     ReadingAnchor {
         thread: String,
-        position: f32,
+        request: Uuid,
         anchor: Option<(iced::widget::Id, f32)>,
     },
     Located {
@@ -366,6 +370,7 @@ pub struct Transcript {
     content_height: f32,
     viewport_height: f32,
     anchor: Option<(iced::widget::Id, f32)>,
+    anchor_request: Option<Uuid>,
     pending_jump: Option<String>,
     rows: windowing::Turns,
     prompts: HashMap<String, (Uuid, math::Document)>,
@@ -396,6 +401,7 @@ impl Default for Transcript {
             content_height: 0.0,
             viewport_height: 0.0,
             anchor: None,
+            anchor_request: None,
             pending_jump: None,
             rows: Default::default(),
             prompts: HashMap::new(),
@@ -467,6 +473,10 @@ impl Transcript {
 
     fn set_follow(&mut self, follow: bool) {
         self.follow = follow;
+        if follow {
+            self.anchor = None;
+            self.anchor_request = None;
+        }
         self.jump_latest.set_open(!follow);
     }
 
@@ -628,11 +638,19 @@ impl Transcript {
         Task::batch(images.chain(attachments))
     }
 
+    fn reading_anchor(&self) -> Option<&(iced::widget::Id, f32)> {
+        // Keep the previous marker highlighted while measuring a new position,
+        // but never use it to scroll the reader back to the old position.
+        self.anchor
+            .as_ref()
+            .filter(|_| self.anchor_request.is_none())
+    }
+
     pub fn resume(&self) -> Task<Message> {
         self.thread.as_deref().map_or_else(Task::none, |thread| {
             if self.follow {
                 latest(thread)
-            } else if let Some((id, offset)) = &self.anchor {
+            } else if let Some((id, offset)) = self.reading_anchor() {
                 let thread = thread.to_owned();
                 let fallback = self.position;
                 let offset = *offset;
@@ -663,6 +681,11 @@ impl Transcript {
         session: Option<Storage<'_>>,
     ) -> Task<Message> {
         match message {
+            Message::RailWindow { thread, window } => {
+                if self.thread.as_ref() == Some(&thread) {
+                    self.rows.rail.update(window);
+                }
+            }
             Message::BlockWindow(key, window) => {
                 self.images.windows.insert(key, window);
             }
@@ -680,7 +703,9 @@ impl Transcript {
                 {
                     tasks.push(self.sync_mounted(thread, session));
                 }
-                if changed && self.pending_jump.is_none() && (self.follow || self.anchor.is_some())
+                if changed
+                    && self.pending_jump.is_none()
+                    && (self.follow || self.reading_anchor().is_some())
                 {
                     tasks.push(self.resume());
                 }
@@ -710,10 +735,19 @@ impl Transcript {
                         return latest(&id);
                     }
                     self.set_follow(remaining <= 28.0);
+                    // Iced also emits Scrolled when only the content height changes.
+                    // Sampling that layout would replace a jump anchor before reflow settles.
+                    let moved = position != self.position;
                     self.position = position;
+                    if moved {
+                        self.anchor_request = None;
+                    }
                     if !self.follow
+                        && (moved || (self.anchor.is_none() && self.anchor_request.is_none()))
                         && let Some(thread) = thread
                     {
+                        let request = Uuid::new_v4();
+                        self.anchor_request = Some(request);
                         let anchors =
                             self.rows
                                 .window
@@ -740,7 +774,7 @@ impl Transcript {
                         )
                         .map(move |anchor| Message::ReadingAnchor {
                             thread: id.clone(),
-                            position,
+                            request,
                             anchor,
                         });
                     }
@@ -748,13 +782,14 @@ impl Transcript {
             }
             Message::ReadingAnchor {
                 thread,
-                position,
+                request,
                 anchor,
             } => {
                 if self.thread.as_ref() == Some(&thread)
-                    && self.position == position
+                    && self.anchor_request == Some(request)
                     && !self.follow
                 {
+                    self.anchor_request = None;
                     self.anchor = anchor;
                 }
             }
@@ -802,6 +837,7 @@ impl Transcript {
                     }
                     let task = navigation::jump(&thread_id, &message);
                     self.set_follow(false);
+                    self.anchor_request = None;
                     self.pending_jump = Some(message);
                     return Task::batch([media, task]);
                 }
@@ -1021,9 +1057,24 @@ impl Transcript {
         Task::none()
     }
 
-    pub fn rail<'a>(&self, thread: &'a Thread, cs: Colors) -> Element<'a, Message> {
+    /// The accessible document follows the same rows as the rendered transcript,
+    /// including any pinned jump target and an active turn outside the viewport.
+    pub fn mounted_runs<'a>(&self, thread: &'a Thread) -> Vec<&'a Run> {
+        if self.thread.as_ref() == Some(&thread.id) && self.rows.matches(&thread.runs) {
+            self.rows.mounted(&thread.runs)
+        } else {
+            thread
+                .runs
+                .iter()
+                .filter(|run| run.chat_message_id().is_some())
+                .collect()
+        }
+    }
+
+    pub fn rail<'a>(&'a self, thread: &'a Thread, cs: Colors) -> Element<'a, Message> {
         let active = self.active_run_message_id(thread);
-        navigation::rail(thread, active, cs)
+        let synced = self.thread.as_ref() == Some(&thread.id) && self.rows.matches(&thread.runs);
+        navigation::rail(thread, synced.then_some(&self.rows), active, cs)
     }
 
     fn active_run_message_id<'a>(&self, thread: &'a Thread) -> Option<&'a str> {
@@ -1518,14 +1569,18 @@ impl Transcript {
             turns = turns.push(cards.pending(pending, pending_formatted));
         }
         let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
-        let timeline = crate::scrolling::smooth(
-            scroll_area(if let Some(citation) = self.highlight.as_deref() {
-                selection.with_highlight(thread_id, body.into(), Some(citation))
-            } else {
-                selection.area(thread_id, body.into())
-            })
-            .id(navigation::transcript_id(thread_id))
-            .on_scroll(move |view| Message::Scrolled {
+        let mut timeline = scroll_area(if let Some(citation) = self.highlight.as_deref() {
+            selection.with_highlight(thread_id, body.into(), Some(citation))
+        } else {
+            selection.area(thread_id, body.into())
+        })
+        .id(navigation::transcript_id(thread_id))
+        .height(Fill)
+        .width(Fill);
+        // Pinning the target changes the old viewport before locate finishes.
+        // Its notification can arrive after Located and undo the jump.
+        if self.pending_jump.is_none() {
+            timeline = timeline.on_scroll(move |view| Message::Scrolled {
                 thread: thread_id.to_owned(),
                 remaining: view.content_bounds().height
                     - view.bounds().height
@@ -1533,10 +1588,9 @@ impl Transcript {
                 position: view.absolute_offset().y,
                 content_height: view.content_bounds().height,
                 viewport_height: view.bounds().height,
-            })
-            .height(Fill)
-            .width(Fill),
-        );
+            });
+        }
+        let timeline = crate::scrolling::smooth(timeline);
         let mut base = Stack::new().push(timeline);
         if let Some(selection) = &self.selection {
             let actions = row![
