@@ -149,6 +149,7 @@ pub(super) struct Orchestration {
     inventories: inventory::Cache,
     runtime: Handle,
     pub(super) mcp: Mutex<Option<mcp::Server>>,
+    thread_cli: Mutex<tokio::task::JoinSet<()>>,
     pub(super) uploads: mcp::Uploads,
     pub(super) previews: ice_code_mcp::preview::Previews,
     pub(super) workflows: Arc<crate::workflows::Workflows>,
@@ -348,6 +349,7 @@ impl Orchestration {
             inventories: Default::default(),
             runtime: Handle::current(),
             mcp: Mutex::new(None),
+            thread_cli: Mutex::new(tokio::task::JoinSet::new()),
             uploads: mcp::Uploads::default(),
             previews: Default::default(),
             workflows: crate::workflows::Workflows::open(directory)?,
@@ -1192,7 +1194,23 @@ impl Orchestration {
         Ok(())
     }
 
+    pub(super) fn listen_for_thread_commands(self: &Arc<Self>) {
+        let listener = match ice::desktop_activation::Listener::bind_thread_cli(&self.userdata) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(%error, "local thread CLI unavailable");
+                return;
+            }
+        };
+        if let Ok(mut tasks) = self.thread_cli.lock() {
+            tasks.spawn(mcp::thread_cli::serve(listener, Arc::downgrade(self)));
+        }
+    }
+
     pub(super) async fn shutdown(self: &Arc<Self>) {
+        if let Ok(mut tasks) = self.thread_cli.lock() {
+            tasks.abort_all();
+        }
         self.workflows.shutdown().await;
         let mut changes = self.subscribe();
         let (idle, idle_acp) = self

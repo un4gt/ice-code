@@ -25,8 +25,15 @@ impl Listener {
         let userdata = paths.userdata_dir();
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         std::fs::create_dir_all(&userdata)?;
-        let endpoint = address(&userdata)?;
+        Self::bind_at(address(&userdata)?)
+    }
 
+    /// The local backend can run without a desktop window or HTTP sharing.
+    pub fn bind_thread_cli(userdata: &Path) -> io::Result<Self> {
+        Self::bind_at(thread_address(userdata)?)
+    }
+
+    fn bind_at(endpoint: PathBuf) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         let (transport, socket) = linux::bind(endpoint)?;
         #[cfg(not(target_os = "linux"))]
@@ -49,7 +56,22 @@ impl Listener {
 pub(super) async fn connect(
     paths: &RuntimePaths,
 ) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>> {
-    let endpoint = address(&paths.userdata_dir())?;
+    connect_at(address(&paths.userdata_dir())?).await
+}
+
+fn thread_address(userdata: &Path) -> io::Result<PathBuf> {
+    Ok(address(userdata)?.with_extension("threads-v1.sock"))
+}
+
+pub async fn connect_thread_cli(
+    userdata: &Path,
+) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>> {
+    connect_at(thread_address(userdata)?).await
+}
+
+async fn connect_at(
+    endpoint: PathBuf,
+) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>> {
     #[cfg(target_os = "linux")]
     linux::check_directory(endpoint.parent().expect("socket has a parent directory"))?;
 

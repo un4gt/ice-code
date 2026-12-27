@@ -179,6 +179,7 @@ impl Session {
     pub fn open_with_config(userdata: &Path, config: ConfigFile) -> io::Result<Self> {
         fs::create_dir_all(userdata)?;
         let orchestration = Orchestration::open_with_config(userdata, config)?;
+        orchestration.listen_for_thread_commands();
         orchestration.probe();
         Ok(Self(orchestration))
     }

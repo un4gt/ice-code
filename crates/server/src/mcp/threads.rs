@@ -319,7 +319,19 @@ fn snoozed(thread: &Thread, now: OffsetDateTime) -> bool {
         .is_some_and(|until| until > now)
 }
 
-fn summary(context: &Context<'_>, thread: &Thread, now: OffsetDateTime) -> Value {
+pub(super) fn summary(context: &Context<'_>, thread: &Thread, now: OffsetDateTime) -> Value {
+    let mut result = directory_entry(context, thread, now);
+    result["itemCount"] = json!(timeline::count(thread));
+    result
+}
+
+/// A deferred thread only carries the latest turn. Counting its timeline
+/// requires loading history, which a directory listing should not do.
+pub(super) fn directory_entry(
+    context: &Context<'_>,
+    thread: &Thread,
+    now: OffsetDateTime,
+) -> Value {
     let agent = thread.metadata.created_by_agent;
     let mut result = json!({
         "threadId":thread.id, "projectId":thread.project_id, "title":thread.title, "link":context.link(&thread.id, &thread.title),
@@ -331,7 +343,7 @@ fn summary(context: &Context<'_>, thread: &Thread, now: OffsetDateTime) -> Value
         "snoozed":snoozed(thread, now), "snoozedUntil":thread.metadata.snoozed_until,
         "pinned":thread.metadata.pinned_at.is_some(), "parentThreadId":thread.metadata.parent_thread,
         "relationshipToParent":thread.metadata.parent_thread.as_ref().map(|_| if thread.metadata.delegated_task.is_some() { "subagent" } else { "fork" }),
-        "itemCount":timeline::count(thread), "createdAt":thread.created_at, "updatedAt":thread.updated_at,
+        "createdAt":thread.created_at, "updatedAt":thread.updated_at,
     });
     if !thread.metadata.pull_requests.is_empty() {
         result = super::forge::object_with(result, super::pull_requests::summary(thread));

@@ -19,7 +19,7 @@ use crate::runtime::RuntimePaths;
 mod endpoint;
 #[cfg(windows)]
 mod environment;
-pub use endpoint::Listener;
+pub use endpoint::{Listener, connect_thread_cli};
 
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_BYTES: usize = 64 * 1024;

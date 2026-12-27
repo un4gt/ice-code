@@ -3250,6 +3250,7 @@ dependencies = [
  "clap_complete",
  "ice",
  "ice-code-server",
+ "serde_json",
  "tokio",
  "tracing",
  "url",

@@ -312,7 +312,7 @@ pub(crate) enum Commands {
     /// Manage projects.
     Project,
     /// Start, message, and read threads on the running server.
-    Thread,
+    Thread(crate::thread::Args),
     /// Set up remote access and the ice code background service.
     Up,
     /// Show service setup and remote access settings.

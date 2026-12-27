@@ -8,6 +8,7 @@ use clap::{CommandFactory, FromArgMatches, error::ErrorKind, parser::ValueSource
 use ice_code_server::launch;
 
 mod cli;
+mod thread;
 
 use cli::{Cli, Commands};
 
@@ -71,6 +72,10 @@ fn main() -> ExitCode {
             .and_then(launch::run),
         Some(Commands::Desktop(args)) => args.run(log_level),
         Some(Commands::App(args)) => args.run(log_level),
+        Some(Commands::Thread(args)) => match args.run() {
+            Ok(code) => return code,
+            Err(error) => Err(error),
+        },
         Some(Commands::Update) => {
             ice::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
         }

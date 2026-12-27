@@ -21,6 +21,7 @@ pub mod local;
 pub mod provider;
 pub mod sharing;
 pub mod usage;
+pub use mcp::thread_cli;
 
 #[derive(Clone)]
 struct ServerState {

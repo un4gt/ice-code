@@ -175,6 +175,7 @@ async fn run_server(options: LaunchOptions, state_dir: PathBuf) -> io::Result<()
     if let Poll::Ready(result) = futures_util::poll!(&mut server) {
         return result;
     }
+    orchestration.listen_for_thread_commands();
     orchestration.probe();
     let display_address = if address.ip().is_unspecified() {
         SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), address.port())

@@ -33,6 +33,7 @@ pub(super) mod shared;
 #[cfg(test)]
 mod tests;
 mod theme;
+pub mod thread_cli;
 mod threads;
 mod tools;
 pub(crate) mod worktrees;
