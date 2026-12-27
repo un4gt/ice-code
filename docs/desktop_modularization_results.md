@@ -10,14 +10,14 @@
 
 ```powershell
 just run
-just run --desktop-release
+just run -r
 just run -- --check-grammars
 just test
 just test -- -p ice-desktop-updater
-just test --desktop-release -- -p ice-desktop-updater
+just test -r -- -p ice-desktop-updater
 ```
 
-`run` 默认使用 `dev`，`test` 默认使用 `test`。加上 `--desktop-release` 才切换到优化构建。`--` 后的参数分别交给桌面程序或 cargo-nextest。默认同时运行最多 4 个编译任务、2 个测试，可通过 `CARGO_BUILD_JOBS` 和 `NEXTEST_TEST_THREADS` 调整。nextest 不执行文档测试，需要时单独运行 `cargo test --locked --workspace --doc`。
+`run` 默认使用 `dev`，`test` 默认使用 `test`。两者都可用 `-r`（`--desktop-release`）切换到优化构建。`--` 后的参数分别交给桌面程序或 cargo-nextest。默认同时运行最多 4 个编译任务、2 个测试，可通过 `CARGO_BUILD_JOBS` 和 `NEXTEST_TEST_THREADS` 调整。nextest 不执行文档测试，需要时单独运行 `cargo test --locked --workspace --doc`。
 
 ### 仅构建桌面程序
 
