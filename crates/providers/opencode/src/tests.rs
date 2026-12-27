@@ -926,13 +926,19 @@ async fn discovery_filters_checkouts_and_import_reads_only_visible_native_messag
     let listed = instance.project_sessions(&fixture.cwd, 20).await?;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, id);
-    assert!(fixture.state().calls.iter().any(|call| {
-        call.method == "GET"
-            && call.path == "/api/session"
-            && call.query["parentID"] == "null"
-            && call.query["archived"] == "false"
-            && Path::new(&call.query["directory"]) == fixture.cwd
-    }));
+    {
+        // The runner's temp directory may use a Windows short name or a symlink.
+        let directory = wire_path(&fixture.cwd.canonicalize()?)?;
+        let state = fixture.state();
+        let request = state
+            .calls
+            .iter()
+            .find(|call| call.method == "GET" && call.path == "/api/session")
+            .expect("session discovery request");
+        assert_eq!(request.query["parentID"], "null");
+        assert_eq!(request.query["archived"], "false");
+        assert_eq!(request.query["directory"], directory);
+    }
     assert!(
         matches!(instance.project_history(&fixture.cwd,&id,2).await, Err(e) if e.kind()==io::ErrorKind::WouldBlock)
     );
