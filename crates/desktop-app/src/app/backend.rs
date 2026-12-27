@@ -33,6 +33,7 @@ pub(super) enum Message {
 
 pub(super) enum Action {
     None,
+    AccessChanged,
     ProvidersChanged,
     Connected(Task<Message>),
     WorkspaceChanged(Vec<String>, Task<Message>),
@@ -185,6 +186,7 @@ impl Backend {
                         Ok(list) => {
                             self.clients = list;
                             self.sharing_error = None;
+                            return Action::AccessChanged;
                         }
                         Err(e) => self.sharing_error = Some(e.to_string()),
                     }

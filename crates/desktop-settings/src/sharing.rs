@@ -1,6 +1,9 @@
 use ice::sharing::{Client, PairingLink, PublicOrigin};
 use std::net::SocketAddr;
 
+mod pairing;
+pub use pairing::Target as PairingTarget;
+
 pub struct Info<'a> {
     pub label: &'a str,
     pub environments: Vec<ice::environment::EnvironmentIdentity>,
@@ -79,6 +82,9 @@ pub enum Message {
     Label(String),
     Scope(&'static str, bool),
     Create,
+    Share(String, Option<PairingTarget>),
+    HideShare,
+    CopyPairing(String, PairingTarget),
     Copy(String),
     Confirm(bool),
     Revoke(Option<String>),
@@ -124,6 +130,7 @@ pub struct State {
     label: String,
     scopes: Vec<String>,
     links: Vec<ice::sharing::PairingLink>,
+    share: Option<pairing::Panel>,
     network_error: Option<String>,
     error: Option<String>,
 }
@@ -156,6 +163,7 @@ impl Default for State {
             label: String::new(),
             scopes: Vec::new(),
             links: Vec::new(),
+            share: None,
             network_error: None,
             error: None,
         }
@@ -255,6 +263,29 @@ fn endpoint_row(
 }
 
 impl State {
+    pub fn sync_clients(&mut self, clients: &[Client]) {
+        self.links.retain(|link| {
+            clients
+                .iter()
+                .any(|client| client.id == link.id && client.pending)
+        });
+        if let Some(panel) = &self.share
+            && !self.links.iter().any(|link| link.id == panel.id)
+        {
+            self.share = None;
+        }
+    }
+
+    pub(super) fn hide_share(&mut self) {
+        self.share = None;
+    }
+
+    fn reset_share_target(&mut self) {
+        if let Some(panel) = &mut self.share {
+            panel.reset_target();
+        }
+    }
+
     pub(super) fn is_animating(&self) -> bool {
         self.permissions_spring.is_active() || self.clients_spring.is_active()
     }
@@ -270,12 +301,15 @@ impl State {
             || self.mcp_dialog
             || self.pending_network.is_some()
             || self.public_origin_form.is_some();
+        if !open {
+            return self.share.take().is_some();
+        }
         self.public_origin_form = None;
         self.form = false;
         self.confirm = false;
         self.mcp_dialog = false;
         self.pending_network = None;
-        open
+        true
     }
     #[cfg(windows)]
     pub fn start_wsl(&mut self, target: wsl::Target) -> Task<SettingsMessage> {
@@ -350,6 +384,8 @@ impl State {
                     }
                     if let Err(error) = apply(Operation::Network(lan), clients) {
                         self.network_error = Some(error.to_string());
+                    } else {
+                        self.reset_share_target();
                     }
                 }
                 Ok(())
@@ -388,10 +424,11 @@ impl State {
                 };
                 apply(Operation::PublicOrigin(Some(origin)), clients).map(|_| {
                     self.public_origin_form = None;
+                    self.reset_share_target();
                 })
             }
             Message::RemovePublicOrigin => {
-                apply(Operation::PublicOrigin(None), clients).map(|_| ())
+                apply(Operation::PublicOrigin(None), clients).map(|_| self.reset_share_target())
             }
             Message::ToggleEndpoints => {
                 self.endpoints_expanded = !self.endpoints_expanded;
@@ -401,11 +438,16 @@ impl State {
                 self.network_error = None;
                 if let Err(error) = apply(Operation::Primary(address), clients) {
                     self.network_error = Some(error.to_string());
+                } else {
+                    self.reset_share_target();
                 }
                 Ok(())
             }
             Message::ToggleClients => {
                 self.collapsed = !self.collapsed;
+                if self.collapsed {
+                    self.hide_share();
+                }
                 self.clients_spring
                     .animate_to(if self.collapsed { 0.0 } else { 1.0 });
                 Ok(())
@@ -467,9 +509,29 @@ impl State {
                 self.form = false;
                 self.collapsed = false;
                 if let Some(link) = link {
+                    self.share = Some(pairing::Panel::new(&link, None));
                     self.links.push(link);
                 }
             }),
+            Message::Share(id, target) => {
+                self.share = self
+                    .links
+                    .iter()
+                    .find(|link| link.id == id)
+                    .map(|link| pairing::Panel::new(link, target));
+                Ok(())
+            }
+            Message::HideShare => {
+                self.hide_share();
+                Ok(())
+            }
+            Message::CopyPairing(id, target) => {
+                self.sync_clients(clients);
+                if let Some(link) = self.links.iter().find(|link| link.id == id) {
+                    return iced::clipboard::write(target.url(link));
+                }
+                Ok(())
+            }
             Message::Copy(value) => return iced::clipboard::write(value),
             Message::Confirm(on) => {
                 self.confirm = on;
@@ -484,11 +546,7 @@ impl State {
                 apply(Operation::Revoke(id.as_deref()), clients).map(|_| ())
             }
         };
-        self.links.retain(|link| {
-            clients
-                .iter()
-                .any(|client| client.id == link.id && client.pending)
-        });
+        self.sync_clients(clients);
         self.error = result.err().map(|e| e.to_string());
         Task::none()
     }
@@ -792,12 +850,9 @@ impl State {
                     .links
                     .iter()
                     .find(|link| client.pending && link.id == client.id);
+                let panel = self.share.as_ref().filter(|panel| panel.id == client.id);
                 let detail = if client.pending {
-                    if let Some(link) = matching_link {
-                        format!("{} · {}", t.pending_pairing_link, link.url(sharing.address))
-                    } else {
-                        t.pending_pairing_link.into()
-                    }
+                    t.pending_pairing_link.into()
                 } else {
                     locale.peer_client_detail(&client.peer, client.scopes.len())
                 };
@@ -809,22 +864,15 @@ impl State {
                     },
                     detail,
                     row![
-                        matching_link.map(|link| outline_button(
-                            t.copy_link,
-                            Message::Copy(link.url(sharing.address))
-                        )),
-                        matching_link
-                            .zip(sharing.public_origin.as_ref())
-                            .map(|(link, origin)| {
-                                outline_button(
-                                    t.copy_public_link,
-                                    Message::Copy(link.public_url(origin)),
-                                )
-                            }),
+                        matching_link.map(|link| pairing::actions(link, sharing, panel)),
                         outline_button(t.revoke, Message::Revoke(Some(client.id.clone())))
                     ]
-                    .spacing(6),
+                    .spacing(6)
+                    .align_y(Center),
                 ));
+                if let Some((link, panel)) = matching_link.zip(panel) {
+                    client_rows = client_rows.push(panel.view(link, sharing, cs));
+                }
             }
             clients = clients
                 .push(motion::collapse(clients_progress, clients_open, client_rows).fade(true));

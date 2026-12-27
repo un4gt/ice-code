@@ -793,6 +793,7 @@ impl Settings {
             Message::Dismiss => self.dismiss(),
             Message::Close => {
                 self.presence.hide();
+                self.sharing.hide_share();
                 self.delete_thread = None;
                 self.recording_binding = None;
                 self.provider_editor.clear_held_models();
@@ -803,6 +804,9 @@ impl Settings {
             Message::Provider(message) => self.update_provider(message),
             Message::ReviewGuides(enabled) => Action::ReviewGuides(enabled),
             Message::Page(page) => {
+                if page != Page::Access {
+                    self.sharing.hide_share();
+                }
                 self.page = page;
                 self.query.clear();
                 self.delete_thread = None;

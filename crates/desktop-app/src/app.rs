@@ -523,6 +523,10 @@ impl Desktop {
                 self.shutdown().chain(iced::exit())
             }
             Message::Backend(message) => match self.backend.update(message) {
+                backend::Action::AccessChanged => {
+                    self.settings.sharing.sync_clients(&self.backend.clients);
+                    Task::none()
+                }
                 backend::Action::ProvidersChanged => {
                     if let Some(providers) = &self.backend.providers {
                         self.settings.sync_local_providers(providers);
@@ -539,6 +543,7 @@ impl Desktop {
                     Task::none()
                 }
                 backend::Action::Connected(events) => {
+                    self.settings.sharing.sync_clients(&self.backend.clients);
                     self.sync_shared_environments();
                     let notices = self.notifications.local(
                         &self.backend.workspace,

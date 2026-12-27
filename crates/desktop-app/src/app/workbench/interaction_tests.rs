@@ -2095,12 +2095,34 @@ async fn network_access_row_label_click_does_not_toggle_switch_and_confirm_dialo
         let _ = backend.update_sharing(&mut settings.sharing, action);
     }
     let (enabled, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    let t = i18n::settings();
+    assert!(enabled.at(t.scan_pairing_link).is_some());
     assert!(enabled.at("Copy public link").is_some());
-    assert!(enabled.at("Copy link").is_some());
+    let _ = settings.dismiss();
+    let (hidden, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(hidden.at(t.scan_pairing_link).is_none());
+    assert!(hidden.at(t.share_pairing_link).is_some());
+    assert!(hidden.at("Copy public link").is_some());
+    assert!(hidden.at("Copy link").is_some());
     let _ = backend.update_sharing(&mut settings.sharing, Message::RemovePublicOrigin);
     let (disabled, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
     assert!(disabled.at("Copy public link").is_none());
     assert!(disabled.at("Copy link").is_some());
+    let id = backend
+        .clients
+        .iter()
+        .find(|client| client.pending)
+        .ok_or("pending link")?
+        .id
+        .clone();
+    let _ = backend.update_sharing(&mut settings.sharing, Message::Share(id.clone(), None));
+    let (local, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(local.at(t.pairing_local_only).is_some());
+    assert!(local.at(t.scan_pairing_link).is_none());
+    let _ = backend.update_sharing(&mut settings.sharing, Message::Revoke(Some(id)));
+    let (revoked, _) = ui.prepare(workbench.view(&backend, &settings, ui.viewport, true), None);
+    assert!(revoked.at(t.pairing_local_only).is_none());
+    assert!(revoked.at(t.share_pairing_link).is_none());
     Ok(())
 }
 
