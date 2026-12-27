@@ -6127,6 +6127,127 @@ async fn sidebar_thread_drag_inserts_one_reference_and_keeps_the_current_draft()
 }
 
 #[tokio::test]
+async fn sidebar_environment_names_stay_right_aligned_across_projects_and_hover()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::environment::EnvironmentIdentity;
+    use ice_desktop_environments::{Item, Kind, Overview, State};
+    use uuid::Uuid;
+
+    load_desktop_fonts()?;
+    let directory = tempfile::tempdir()?;
+    let settings = Settings::load_for_test(directory.path());
+    let source = |kind, name: &str, projects: &[&str]| -> Result<_, Box<dyn std::error::Error>> {
+        let id = Uuid::new_v4();
+        let item = Item {
+            id,
+            kind,
+            name: name.into(),
+            host: String::new(),
+            last_thread: String::new(),
+            running: 0,
+            waiting: 0,
+            online: true,
+        };
+        let mut state = Backend::default();
+        state.remote_environment = Some(EnvironmentIdentity {
+            id,
+            name: name.into(),
+        });
+        for &project in projects {
+            state.workspace.add_project(
+                project.into(),
+                directory.path().join(project),
+                project.into(),
+                None,
+            )?;
+            state.workspace.open_thread(
+                project.into(),
+                project.into(),
+                "Conversation".into(),
+                ModelSelection {
+                    instance_id: "codex".into(),
+                    model: "test".into(),
+                },
+            )?;
+        }
+        Ok((state, item))
+    };
+    let long_project = "long-project-name-that-requires-truncation";
+    let long_environment = "remote-environment-with-a-very-long-name";
+    let (local, windows) = source(Kind::Local, "Windows", &["app", long_project])?;
+    let (remote, wsl) = source(Kind::Wsl, "WSL", &["tools"])?;
+    let (server, linux) = source(Kind::Remote, long_environment, &["server"])?;
+    let owner = Workbench::default();
+    let peer = Workbench::default();
+    let host = Workbench::default();
+    let switcher = State::default();
+    let mut view = owner.sidebar_view(&local, &settings);
+    view.peers
+        .push((&peer.sidebar, peer.sidebar_view(&remote, &settings)));
+    view.peers
+        .push((&host.sidebar, host.sidebar_view(&server, &settings)));
+    view.environments = Some(Overview {
+        active: windows.id,
+        items: vec![windows, wsl, linux],
+        pins: &[],
+        state: &switcher,
+    });
+    let cs = settings.app_theme.colors();
+    let mut ui = Interface::new(Size::new(570.0, 760.0)).await?;
+    for (width, scale) in [
+        (244.0, 1.0),
+        (304.0, 1.0),
+        (480.0, 1.0),
+        (288.0, 16.0 / 14.0),
+    ] {
+        ice_ui::set_thread_ui_typography(ice_ui::FontFamily::Default, scale);
+        let sidebar = || owner.sidebar.view(&view, width, cs);
+        let (labels, _) = ui.prepare(sidebar(), None);
+        let label = |labels: &Labels, id: &str, name: &str| {
+            let row = labels.containers[&Id::from(format!("thread-row/{id}"))];
+            labels
+                .text
+                .iter()
+                .find(|(text, rect)| text == name && row.contains(rect.center()))
+                .map(|(_, rect)| *rect)
+        };
+        let first = label(&labels, "app", "Windows").ok_or("missing Windows")?;
+        let long = label(&labels, long_project, "Windows").ok_or("missing long project")?;
+        let second = label(&labels, "tools", "WSL").ok_or("missing WSL")?;
+        let capped = label(&labels, "server", long_environment).ok_or("missing remote name")?;
+        let project = label(&labels, "server", "server").ok_or("missing remote project")?;
+        let right = |bounds: Rectangle| bounds.x + bounds.width;
+        assert!((right(first) - right(long)).abs() < 0.01);
+        assert!((right(first) - right(second)).abs() < 0.01);
+        assert!((right(first) - right(capped)).abs() < 0.01);
+        assert!(project.width > capped.width);
+        assert!(
+            second.x > first.x,
+            "shorter WSL label should leave more room for the project"
+        );
+        let position = first.center();
+        ui.prepare(
+            sidebar(),
+            Some((
+                Event::Mouse(mouse::Event::CursorMoved { position }),
+                position,
+            )),
+        );
+        let (hovered, _) = ui.prepare(sidebar(), None);
+        let settle = hovered.containers[&Id::from("thread-settle/app")];
+        assert_eq!(label(&hovered, "app", "Windows"), Some(first));
+        // Leave room for the other action, without an extra empty slot.
+        let gap = settle.x - right(first) - settle.width;
+        assert!((0.0..2.0).contains(&gap), "unexpected gap of {gap} px");
+        ui.prepare(
+            sidebar(),
+            Some((Event::Mouse(mouse::Event::CursorLeft), position)),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn sidebar_thread_card_keeps_title_above_metadata_and_reveals_actions_on_hover()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
