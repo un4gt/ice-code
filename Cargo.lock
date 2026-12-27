@@ -3427,9 +3427,7 @@ dependencies = [
  "serde_json",
  "shadcn-iced",
  "tempfile",
- "time",
  "tokio",
- "url",
  "uuid",
 ]
 

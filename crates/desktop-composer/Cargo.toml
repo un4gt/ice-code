@@ -17,9 +17,7 @@ open = "5"
 rfd = { version = "0.18", default-features = false }
 serde_json = "1"
 shadcn-iced.workspace = true
-time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
-url.workspace = true
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 
 [dev-dependencies]
