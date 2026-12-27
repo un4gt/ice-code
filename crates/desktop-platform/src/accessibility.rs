@@ -20,28 +20,29 @@ use std::{
     cell::RefCell,
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-pub type Sender<M> = tokio::sync::mpsc::UnboundedSender<Event<M>>;
+pub type Sender = tokio::sync::mpsc::UnboundedSender<Event>;
 const ROOT: NodeId = NodeId(0);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 thread_local! {static ADAPTER:RefCell<Option<SubclassingAdapter>>=const {RefCell::new(None)};}
 
-struct Handler<M>(Sender<M>);
-impl<M: Send + 'static> ActivationHandler for Handler<M> {
+struct Handler(Sender);
+impl ActivationHandler for Handler {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         let _ = self.0.send(Event::Activate);
         None
     }
 }
-impl<M: Send + 'static> ActionHandler for Handler<M> {
+impl ActionHandler for Handler {
     fn do_action(&mut self, request: ActionRequest) {
         let _ = self.0.send(Event::Action(request));
     }
 }
 
-pub(crate) fn install<M: Send + 'static>(hwnd: HWND, sender: Sender<M>) {
+pub(crate) fn install(hwnd: HWND, sender: Sender) {
     ADAPTER.with(|a| {
         *a.borrow_mut() = Some(SubclassingAdapter::new(
             hwnd,
@@ -52,15 +53,14 @@ pub(crate) fn install<M: Send + 'static>(hwnd: HWND, sender: Sender<M>) {
 }
 
 #[derive(Clone, Debug)]
-pub enum Event<M> {
+pub enum Event {
     Activate,
     Poll,
     ScheduledPoll,
     Action(ActionRequest),
-    Captured(Scene<M>),
 }
 pub enum Output<M> {
-    Bridge(Event<M>),
+    Bridge(Event),
     Message(M),
 }
 
@@ -104,7 +104,7 @@ struct Entry<M> {
     enabled: bool,
 }
 #[derive(Clone, Debug)]
-pub struct Scene<M> {
+struct Scene<M> {
     entries: Vec<Entry<M>>,
     focus: Option<NodeId>,
 }
@@ -124,6 +124,22 @@ impl<M> Default for Scene<M> {
 }
 
 impl<M> Scene<M> {
+    fn same_tree(&self, other: &Self) -> bool {
+        self.focus == other.focus
+            && self.entries.len() == other.entries.len()
+            && self.entries.iter().zip(&other.entries).all(|(a, b)| {
+                a.id == b.id
+                    && a.parent == b.parent
+                    && a.bounds == b.bounds
+                    && a.enabled == b.enabled
+                    && a.control.role == b.control.role
+                    && a.control.label == b.control.label
+                    && a.control.value == b.control.value
+                    && a.control.selected == b.control.selected
+                    && a.control.click.is_some() == b.control.click.is_some()
+            })
+    }
+
     fn tree(&self, scale: f64) -> TreeUpdate {
         let mut children = HashMap::<NodeId, Vec<NodeId>>::new();
         for entry in &self.entries {
@@ -179,49 +195,55 @@ impl<M> Scene<M> {
     }
 }
 
+struct Capture<M> {
+    captured: Instant,
+    dpi: u32,
+    scene: Scene<M>,
+}
+
+impl<M> Capture<M> {
+    fn publish(self, last: &mut Option<Self>, activate: bool) -> Option<TreeUpdate> {
+        if last
+            .as_ref()
+            .is_some_and(|old| old.captured > self.captured)
+        {
+            return None;
+        }
+        let changed = activate
+            || last
+                .as_ref()
+                .is_none_or(|old| old.dpi != self.dpi || !old.scene.same_tree(&self.scene));
+        let tree = changed.then(|| self.scene.tree(f64::from(self.dpi) / 96.0));
+        // A button may target a new action without changing its visible properties.
+        *last = Some(self);
+        tree
+    }
+}
+
 pub struct Bridge<M> {
-    pub sender: Sender<M>,
+    pub sender: Sender,
     pub active: bool,
-    dirty: bool,
-    busy: bool,
     scheduled: bool,
     last_poll: Option<Instant>,
-    last: Scene<M>,
+    last: Arc<Mutex<Option<Capture<M>>>>,
 }
 impl<M: Clone + Send + 'static> Bridge<M> {
-    pub fn new() -> (Self, Task<Event<M>>) {
+    pub fn new() -> (Self, Task<Event>) {
         let (sender, rx) = tokio::sync::mpsc::unbounded_channel();
         let stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) });
         (
             Self {
                 sender,
                 active: false,
-                dirty: false,
-                busy: false,
                 scheduled: false,
                 last_poll: None,
-                last: Scene::default(),
+                last: Arc::default(),
             },
             Task::stream(stream),
         )
     }
 
-    pub fn should_poll(&mut self) -> bool {
-        if !self.active {
-            return false;
-        }
-        if self.busy || self.scheduled {
-            self.dirty = true;
-            return false;
-        }
-        true
-    }
-
     fn schedule_poll(&mut self) -> Task<Output<M>> {
-        self.dirty = true;
-        if self.scheduled {
-            return Task::none();
-        }
         self.scheduled = true;
         let delay = self
             .last_poll
@@ -232,7 +254,7 @@ impl<M: Clone + Send + 'static> Bridge<M> {
         })
     }
 
-    pub fn subscription(&self) -> Subscription<Event<M>> {
+    pub fn subscription(&self) -> Subscription<Event> {
         if self.active {
             event::listen_with(|event, _, _| {
                 matches!(
@@ -253,22 +275,18 @@ impl<M: Clone + Send + 'static> Bridge<M> {
     }
     pub fn update(
         &mut self,
-        event: Event<M>,
+        event: Event,
         id: WindowId,
         controls: impl FnOnce() -> HashMap<Id, Control<M>>,
         set_value: impl FnOnce(&Id, String) -> Option<M>,
     ) -> Task<Output<M>> {
         let mut focus = None;
+        let activate = matches!(event, Event::Activate);
         match event {
             Event::Activate => {
                 self.active = true;
-                self.dirty = false;
             }
-            Event::Poll if !self.active => return Task::none(),
-            Event::Poll if self.busy => {
-                self.dirty = true;
-                return Task::none();
-            }
+            Event::Poll if !self.active || self.scheduled => return Task::none(),
             Event::Poll
                 if self
                     .last_poll
@@ -276,58 +294,25 @@ impl<M: Clone + Send + 'static> Bridge<M> {
             {
                 return self.schedule_poll();
             }
-            Event::Poll => {
-                self.dirty = false;
-            }
+            Event::Poll => {}
             Event::ScheduledPoll => {
                 self.scheduled = false;
-                if !self.active || !self.dirty || self.busy {
-                    return Task::none();
-                }
-                self.dirty = false;
-            }
-            Event::Captured(scene) => {
-                self.busy = false;
-                self.last = scene.clone();
-                let publish = window::run(id, move |win| {
-                    let Ok(handle) = win.window_handle() else {
-                        return;
-                    };
-                    let window::raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw()
-                    else {
-                        return;
-                    };
-                    // The runtime owns this live HWND for the duration of the callback.
-                    let dpi = unsafe { GetDpiForWindow(HWND(raw.hwnd.get() as _)) };
-                    let events = ADAPTER.with(|a| {
-                        a.borrow_mut().as_mut().and_then(|adapter| {
-                            adapter.update_if_active(|| scene.tree(f64::from(dpi) / 96.0))
-                        })
-                    });
-                    if let Some(events) = events {
-                        events.raise();
-                    }
-                })
-                .discard();
-                return if self.dirty {
-                    let next = self.schedule_poll();
-                    publish.chain(next)
-                } else {
-                    publish
-                };
             }
             Event::Action(request) => {
-                let Some(entry) = self
+                let last = self
                     .last
-                    .entries
-                    .iter()
-                    .find(|e| node_id(&e.id) == request.target_node && e.enabled)
-                else {
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(entry) = last.as_ref().and_then(|tree| {
+                    tree.scene
+                        .entries
+                        .iter()
+                        .find(|e| node_id(&e.id) == request.target_node && e.enabled)
+                }) else {
                     return Task::none();
                 };
                 match request.action {
                     Action::Focus => {
-                        self.dirty = false;
                         focus = Some(entry.id.clone());
                     }
                     Action::Click => {
@@ -347,8 +332,11 @@ impl<M: Clone + Send + 'static> Bridge<M> {
                 }
             }
         }
-        self.busy = true;
-        self.last_poll = Some(Instant::now());
+        let captured = Instant::now();
+        self.last_poll = Some(captured);
+        let last = Arc::clone(&self.last);
+        // Inspect the freshly laid-out widgets and publish on the window thread.
+        // Returning the capture as an application message would rebuild that same UI.
         operate(Inspect {
             controls: controls(),
             scene: Scene::default(),
@@ -358,7 +346,40 @@ impl<M: Clone + Send + 'static> Bridge<M> {
             scroll: None,
             focus,
         })
-        .map(|s| Output::Bridge(Event::Captured(s)))
+        .then(move |scene| {
+            let last = Arc::clone(&last);
+            window::run(id, move |win| {
+                let Ok(handle) = win.window_handle() else {
+                    return;
+                };
+                let window::raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw() else {
+                    return;
+                };
+                // The runtime owns this live HWND for the duration of the callback.
+                let dpi = unsafe { GetDpiForWindow(HWND(raw.hwnd.get() as _)) };
+                let capture = Capture {
+                    captured,
+                    dpi,
+                    scene,
+                };
+                let tree = {
+                    let mut previous = last
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    capture.publish(&mut previous, activate)
+                };
+                let Some(tree) = tree else { return };
+                let events = ADAPTER.with(|a| {
+                    a.borrow_mut()
+                        .as_mut()
+                        .and_then(|adapter| adapter.update_if_active(|| tree))
+                });
+                if let Some(events) = events {
+                    events.raise();
+                }
+            })
+            .discard()
+        })
     }
 }
 
@@ -458,5 +479,45 @@ impl<M: Clone + Send + 'static> Operation<Scene<M>> for Inspect<M> {
                 self.scene.focus = Some(node_id(&entry.id));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_tree_keeps_fresh_actions_and_rejects_late_captures() {
+        let now = Instant::now();
+        let capture = |step, action| Capture {
+            captured: now + Duration::from_millis(step),
+            dpi: 96,
+            scene: Scene {
+                focus: None,
+                entries: vec![Entry {
+                    id: Id::from("stop"),
+                    parent: ROOT,
+                    control: Control::button("Stop", action),
+                    bounds: Rectangle::with_size(iced_core::Size::new(32., 20.)),
+                    enabled: true,
+                }],
+            },
+        };
+        let mut last = None;
+        assert!(capture(0, 1).publish(&mut last, true).is_some());
+        assert!(capture(2, 2).publish(&mut last, false).is_none());
+        assert!(capture(1, 1).publish(&mut last, false).is_none());
+        assert_eq!(
+            last.as_ref()
+                .and_then(|old| old.scene.entries[0].control.click),
+            Some(2)
+        );
+        let mut focused = capture(3, 2);
+        focused.scene.focus = Some(node_id(&Id::from("stop")));
+        assert!(focused.publish(&mut last, false).is_some());
+        let mut moved = capture(4, 2);
+        moved.scene.focus = Some(node_id(&Id::from("stop")));
+        moved.scene.entries[0].bounds.y += 10.0;
+        assert!(moved.publish(&mut last, false).is_some());
     }
 }

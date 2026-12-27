@@ -77,7 +77,7 @@ pub(super) struct Windows {
 impl Windows {
     pub(super) fn open_main(
         saved: Option<WindowState>,
-        #[cfg(windows)] sender: super::accessibility::Sender<super::workbench::Message>,
+        #[cfg(windows)] sender: super::accessibility::Sender,
     ) -> (Self, Task<Message>) {
         let normal_size = saved
             .and_then(WindowState::sanitized_size)

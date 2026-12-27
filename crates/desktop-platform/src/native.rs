@@ -29,10 +29,7 @@ thread_local! {
     static MINIMIZED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn install<M: Send + 'static, A: Send + 'static>(
-    id: WindowId,
-    sender: accessibility::Sender<A>,
-) -> Task<M> {
+pub fn install<M: Send + 'static>(id: WindowId, sender: accessibility::Sender) -> Task<M> {
     with_hwnd(id, move |hwnd| {
         // The runtime owns this hidden window and runs this callback on its UI thread.
         unsafe {

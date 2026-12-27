@@ -42,7 +42,7 @@ enum Message {
     Notification(notifications::Event),
     Activation(activation::Message),
     #[cfg(windows)]
-    Accessibility(accessibility::Event<workbench::Message>),
+    Accessibility(accessibility::Event),
     Backend(backend::Message),
     Workbench(workbench::Message),
     Remote(u64, workbench::remote::Event),
@@ -402,11 +402,9 @@ impl Desktop {
             self.notifications.clear();
         }
         #[cfg(windows)]
-        if refresh && !self.closing && self.accessibility.should_poll() {
-            return Task::batch([
-                task,
-                Task::done(Message::Accessibility(accessibility::Event::Poll)),
-            ]);
+        if refresh && !self.closing && self.accessibility.active {
+            let poll = self.dispatch(Message::Accessibility(accessibility::Event::Poll));
+            return Task::batch([task, poll]);
         }
         task
     }
