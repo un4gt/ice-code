@@ -60,6 +60,7 @@ pub struct Conversation<'a> {
     pub providers: Option<&'a ProviderCatalogs>,
     pub thread: Option<&'a Thread>,
     pub pending: Option<&'a PendingMessage>,
+    pub citation: Option<ice_desktop_client::CitationSource<'a>>,
     pub cached_skills: Vec<&'a Skill>,
     pub side_chat_embedded: bool,
 }
@@ -1113,6 +1114,7 @@ impl Transcript {
             providers,
             thread,
             pending,
+            citation,
             cached_skills,
             side_chat_embedded,
         } = conversation;
@@ -1569,14 +1571,21 @@ impl Transcript {
             turns = turns.push(cards.pending(pending, pending_formatted));
         }
         let body = message_column.place(container(turns).width(Fill).padding([14, 4]));
-        let mut timeline = scroll_area(if let Some(citation) = self.highlight.as_deref() {
-            selection.with_highlight(thread_id, body.into(), Some(citation))
-        } else {
-            selection.area(thread_id, body.into())
-        })
-        .id(navigation::transcript_id(thread_id))
-        .height(Fill)
-        .width(Fill);
+        let action =
+            if let Some(source) = citation.filter(|source| source.citation.thread == thread_id) {
+                Some(selection::Action::Comment(source))
+            } else if let Some(citation) = &self.selection {
+                Some(selection::Action::Cite(
+                    citation.clone(),
+                    selection::cite_button(cs),
+                ))
+            } else {
+                self.highlight.as_deref().map(selection::Action::Highlight)
+            };
+        let mut timeline = scroll_area(selection.with_selection(thread_id, body.into(), action))
+            .id(navigation::transcript_id(thread_id))
+            .height(Fill)
+            .width(Fill);
         // Pinning the target changes the old viewport before locate finishes.
         // Its notification can arrive after Located and undo the jump.
         if self.pending_jump.is_none() {
@@ -1592,38 +1601,6 @@ impl Transcript {
         }
         let timeline = crate::scrolling::smooth(timeline);
         let mut base = Stack::new().push(timeline);
-        if let Some(selection) = &self.selection {
-            let actions = row![
-                style::control(i18n::composer().quote, ButtonStyle::Quiet)
-                    .size(shadcn_iced::button::Size::Sm)
-                    .on_press(Message::UseSelection),
-                style::icon_button(
-                    lucide::COPY,
-                    tt.copy_message,
-                    ButtonStyle::Quiet,
-                    Some(Message::Copy(selection.text.clone()))
-                ),
-                style::icon_button(
-                    lucide::X,
-                    i18n::common().cancel,
-                    ButtonStyle::Quiet,
-                    Some(Message::Selection(None))
-                ),
-            ]
-            .align_y(iced::Center)
-            .spacing(3);
-            let bar = style::elevated_surface_alpha(
-                actions,
-                cs.elevated,
-                cs.border,
-                Radius::XL,
-                ShadowLevel::Subtle,
-                cs.dark,
-                cs.opacity,
-            )
-            .padding([2, 5]);
-            base = base.push(message_column.place(container(bar).center_x(Fill).padding(8)));
-        }
         let jump_visible = !self.follow;
         let jump_progress = self.jump_latest.progress();
         if self.jump_latest.is_mounted() {

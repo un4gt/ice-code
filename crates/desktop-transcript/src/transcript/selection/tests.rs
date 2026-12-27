@@ -62,6 +62,108 @@ fn copy() -> Event {
 }
 
 #[tokio::test]
+async fn cite_follows_the_visible_end_of_the_selection_and_captures_clicks()
+-> Result<(), Box<dyn std::error::Error>> {
+    use iced::widget::Space;
+    let mut ui = Interface::new(Size::new(560., 300.)).await?;
+    let message = uuid::Uuid::new_v4();
+    let caption = crate::i18n::composer().cite;
+    let line = "A long assistant message with enough text to drag across the line.";
+    let view = |action| {
+        let doc = Document::default();
+        let reply =
+            container(doc.plain(line, 14., Font::DEFAULT, None)).id(doc.reply_id("t", message));
+        let content = column![Space::new().height(140), reply, Space::new().height(420)];
+        let area = doc.with_selection("t", content.into(), action);
+        let timeline = shadcn_iced::scroll_area::scroll_area(area)
+            .width(iced::Fill)
+            .height(iced::Fill);
+        container(timeline).padding([28, 16]).into()
+    };
+    let row = ui
+        .prepare(view(None), None)
+        .0
+        .text_bounds(line)
+        .ok_or("line")?;
+    let start = Point::new(row.x + 1., row.center_y());
+    let end = Point::new(row.x + 180., row.center_y());
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    ui.prepare(view(None), Some((press.clone(), start)));
+    ui.prepare(
+        view(None),
+        Some((
+            Event::Mouse(mouse::Event::CursorMoved { position: end }),
+            end,
+        )),
+    );
+    let (_, messages) = ui.prepare(view(None), Some((release.clone(), end)));
+    let [Message::Selection(Some(citation))] = messages.as_slice() else {
+        return Err("missing selection".into());
+    };
+    let selected = || {
+        view(Some(Action::Cite(
+            citation.clone(),
+            cite_button(Appearance::Light.colors()),
+        )))
+    };
+    let cite = ui
+        .prepare(selected(), None)
+        .0
+        .at(caption)
+        .ok_or("Cite button")?;
+    assert!(cite.y > end.y && cite.y - end.y < 40. && (cite.x - end.x).abs() < 60.);
+    let scroll = |y| {
+        Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0., y },
+        })
+    };
+    ui.prepare(selected(), Some((scroll(-65.), start)));
+    let moved = ui
+        .prepare(selected(), None)
+        .0
+        .at(caption)
+        .ok_or("scrolled Cite button")?;
+    assert!((cite.y - moved.y - 65.).abs() < 1.);
+    let (_, messages) = ui.prepare(selected(), Some((press, moved)));
+    assert!(messages.is_empty(), "{messages:?}");
+    let (_, messages) = ui.prepare(selected(), Some((release, moved)));
+    assert!(
+        matches!(messages.as_slice(), [Message::UseSelection]),
+        "{messages:?}"
+    );
+    let bounds = std::cell::Cell::default();
+    let editing = || {
+        view(Some(Action::Comment(ice_desktop_client::CitationSource {
+            citation,
+            bounds: &bounds,
+        })))
+    };
+    assert!(ui.prepare(editing(), None).0.at(caption).is_none());
+    let original = bounds.get().ok_or("highlight while editing")?;
+    assert!(original.y < moved.y && moved.y - original.y < 44.);
+    assert!(ui.prepare(editing(), Some((copy(), start))).1.is_empty());
+    ui.viewport.width = 150.;
+    ui.prepare(editing(), None);
+    let wrapped = bounds.get().ok_or("reflowed selection")?;
+    assert!(wrapped.y > original.y && wrapped.width < original.width);
+    ui.prepare(editing(), Some((scroll(-180.), start)));
+    ui.prepare(editing(), None);
+    assert!(bounds.get().is_none());
+    assert!(ui.prepare(selected(), None).0.at(caption).is_none());
+    let mut unmounted = citation.clone();
+    Arc::make_mut(&mut unmounted).message = uuid::Uuid::new_v4().to_string();
+    let unavailable = view(Some(Action::Cite(
+        unmounted,
+        cite_button(Appearance::Light.colors()),
+    )));
+    let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let (_, messages) = ui.prepare(unavailable, Some((click, start)));
+    assert!(matches!(messages.as_slice(), [Message::Selection(None)]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn selected_reply_carries_utf16_position_and_opens_from_a_prompt()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::super::prose;

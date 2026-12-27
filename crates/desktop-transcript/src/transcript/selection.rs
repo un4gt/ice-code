@@ -16,7 +16,15 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::Message;
 mod geometry;
+mod toolbar;
 use geometry::{Collect, Geometry, Source};
+pub(super) use toolbar::button as cite_button;
+
+pub(super) enum Action<'a> {
+    Cite(Arc<ice::prompt_context::Citation>, Element<'a, Message>),
+    Comment(ice_desktop_client::CitationSource<'a>),
+    Highlight(&'a ice::prompt_context::Citation),
+}
 
 #[cfg(windows)]
 mod reading;
@@ -143,25 +151,26 @@ impl Document {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn area<'a>(
         self,
         thread: &'a str,
         body: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        self.with_highlight(thread, body, None)
+        self.with_selection(thread, body, None)
     }
 
-    pub(super) fn with_highlight<'a>(
+    pub(super) fn with_selection<'a>(
         self,
         thread: &'a str,
         body: Element<'a, Message>,
-        highlight: Option<&'a ice::prompt_context::Citation>,
+        action: Option<Action<'a>>,
     ) -> Element<'a, Message> {
         Element::new(Area {
             thread,
             body,
             replies: self.1.take(),
-            highlight,
+            action,
             sources: self.0.take(),
             geometry: None,
         })
@@ -170,7 +179,7 @@ impl Document {
 
 struct Area<'a> {
     replies: HashMap<Id, uuid::Uuid>,
-    highlight: Option<&'a ice::prompt_context::Citation>,
+    action: Option<Action<'a>>,
     thread: &'a str,
     body: Element<'a, Message>,
     sources: HashMap<Id, Source>,
@@ -194,6 +203,7 @@ impl State {
         self.anchor.min(self.end)..self.anchor.max(self.end)
     }
     fn clear(&mut self) {
+        self.quoted = false;
         self.anchor = 0;
         self.end = 0;
         self.dragging = false;
@@ -223,13 +233,25 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
         })
     }
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.body)]
+        let mut children = vec![Tree::new(&self.body)];
+        if let Some(Action::Cite(_, button)) = &self.action {
+            children.push(Tree::new(button));
+        }
+        children
     }
     fn diff(&self, tree: &mut Tree) {
         if tree.state.downcast_ref::<State>().thread != self.thread {
             tree.state = self.state();
         }
-        tree.children[0].diff(&self.body);
+        if let Some(Action::Cite(_, button)) = &self.action {
+            tree.diff_children(&[&self.body, button]);
+        } else {
+            let state = tree.state.downcast_mut::<State>();
+            if state.quoted && self.action.is_none() {
+                state.clear();
+            }
+            tree.diff_children(std::slice::from_ref(&self.body));
+        }
     }
     fn size(&self) -> Size<Length> {
         self.body.as_widget().size()
@@ -246,16 +268,30 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
             .layout(&mut tree.children[0], renderer, limits);
         self.geometry = None;
         let state = tree.state.downcast_ref::<State>();
-        if state.dragging || !state.selected.is_empty() || self.highlight.is_some() {
+        if state.dragging || !state.selected.is_empty() || self.action.is_some() {
             self.measure(tree, Layout::new(&node), renderer);
             let state = tree.state.downcast_mut::<State>();
             if !state.dragging
-                && let Some(citation) = self.highlight
-                && let Some(range) = self.geometry.as_ref().and_then(|g| g.locate(citation))
+                && let Some(action) = &self.action
             {
-                state.anchor = range.start;
-                state.end = range.end;
-                state.selected.clone_from(&citation.text);
+                let citation = match action {
+                    Action::Cite(citation, _) => citation.as_ref(),
+                    Action::Highlight(citation) => *citation,
+                    Action::Comment(source) => source.citation,
+                };
+                if let Some(range) = self.geometry.as_ref().and_then(|g| g.locate(citation)) {
+                    let reverse = matches!(action, Action::Cite(..)) && state.anchor > state.end;
+                    (state.anchor, state.end) = if reverse {
+                        (range.end, range.start)
+                    } else {
+                        (range.start, range.end)
+                    };
+                    state.selected.clone_from(&citation.text);
+                } else {
+                    state.clear();
+                }
+                // Escape and outside clicks still dismiss a citation after its
+                // source row has been unmounted by the virtual list.
                 state.quoted = true;
             }
             if self
@@ -279,7 +315,7 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
         self.body
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
-        if let (Some(citation), Some(geometry)) = (self.highlight, &self.geometry)
+        if let (Some(Action::Highlight(citation)), Some(geometry)) = (&self.action, &self.geometry)
             && let Some(range) = geometry.locate(citation)
         {
             let mut first = None;
@@ -332,7 +368,6 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if state.quoted {
                     shell.publish(Message::Selection(None));
-                    state.quoted = false;
                 }
                 state.clear();
                 if cursor.is_over(*viewport)
@@ -408,6 +443,7 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
                 if modifiers.command()
                     && matches!(key.as_ref(),keyboard::Key::Character(c) if c.eq_ignore_ascii_case("c"))
+                    && !matches!(self.action, Some(Action::Comment(_)))
                     && !state.selected.is_empty() =>
             {
                 shell.publish(Message::Copy(state.selected.clone()));
@@ -420,7 +456,6 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
             }) => {
                 if state.quoted {
                     shell.publish(Message::Selection(None));
-                    state.quoted = false;
                 }
                 state.clear();
                 state.click = None;
@@ -515,13 +550,46 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
-        self.body.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+        let (body_tree, rest) = tree.children.split_first_mut()?;
+        let body =
+            self.body
+                .as_widget_mut()
+                .overlay(body_tree, layout, renderer, viewport, translation);
+        let state = tree.state.downcast_ref::<State>();
+        let Some(geometry) = &self.geometry else {
+            return body;
+        };
+        if !matches!(self.action, Some(Action::Cite(..) | Action::Comment(_))) {
+            return body;
+        };
+        // The scrollable supplies its visible viewport and the current scroll
+        // translation. Anchor to the same clipped runs that draw the selection.
+        let offset = layout.position() - Point::ORIGIN + translation;
+        let mut anchor = None;
+        geometry.highlights(
+            state.range(),
+            *viewport - offset,
+            renderer.default_font(),
+            |rect| {
+                if state.anchor <= state.end || anchor.is_none() {
+                    anchor = Some(rect + offset);
+                }
+            },
+        );
+        if let Some(Action::Comment(source)) = &self.action {
+            source.bounds.set(anchor);
+            return body;
+        }
+        let (Some(Action::Cite(_, button)), Some(tree), Some(anchor)) =
+            (&mut self.action, rest.first_mut(), anchor)
+        else {
+            return body;
+        };
+        let bar = toolbar::overlay(button, tree, anchor, state.anchor > state.end, *viewport);
+        Some(match body {
+            Some(body) => overlay::Group::with_children(vec![body, bar]).overlay(),
+            None => bar,
+        })
     }
 }
 

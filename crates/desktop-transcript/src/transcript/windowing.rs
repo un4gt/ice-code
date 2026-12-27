@@ -342,6 +342,7 @@ mod tests {
                     providers: None,
                     pending: None,
                     cached_skills: Vec::new(),
+                    citation: None,
                     side_chat_embedded: false,
                 },
                 None,

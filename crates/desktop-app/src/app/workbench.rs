@@ -1261,9 +1261,16 @@ impl Workbench {
                 if let Some(environment) = state.environment() {
                     let mut citation = std::sync::Arc::unwrap_or_clone(citation);
                     citation.environment = environment.id.to_string();
-                    self.composer
-                        .add_reference(ice::prompt_context::Reference::Reply(citation))
-                        .map(Message::Composer)
+                    let task = if self.agents.active() {
+                        // The agent viewer has a Back button instead of a draft editor.
+                        self.composer
+                            .add_reference(ice::prompt_context::Reference::Reply(citation))
+                    } else if self.thread.as_deref() == Some(citation.thread.as_str()) {
+                        self.composer.cite(citation)
+                    } else {
+                        Task::none()
+                    };
+                    task.map(Message::Composer)
                 } else {
                     self.notifications
                         .show_warning_message(i18n::composer().workspace_unavailable);
@@ -3283,6 +3290,7 @@ impl Workbench {
                             providers: state.providers.as_ref(),
                             thread: displayed,
                             pending,
+                            citation: self.composer.citation_source(),
                             cached_skills: self.composer.cached_skills(
                                 displayed.map(|thread| thread.model.instance_id.as_str()),
                                 conversation_directory(self.project.as_ref(), displayed),

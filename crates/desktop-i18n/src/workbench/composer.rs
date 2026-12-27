@@ -3,6 +3,8 @@ use ice::orchestration::PermissionMode;
 
 pub struct Text {
     pub quote: &'static str,
+    pub cite: &'static str,
+    pub optional_comment: &'static str,
     pub reference_long: &'static str,
     pub comment: &'static str,
     pub add_comment: &'static str,
@@ -124,6 +126,8 @@ pub struct Text {
 
 const EN: Text = Text {
     quote: "Quote",
+    cite: "Cite",
+    optional_comment: "Add an optional comment…",
     reference_long: "Shorten the selection or comment before sending. Limits are 8,000 characters for quotes, 32,000 for code, 16,000 for code comments and 64,000 for terminal output.",
     comment: "Comment on selection",
     add_comment: "Add a comment…",
@@ -240,6 +244,8 @@ const EN: Text = Text {
 
 const ZH_CN: Text = Text {
     quote: "引用",
+    cite: "引用",
+    optional_comment: "添加评论（可选）…",
     reference_long: "请缩短选区或评论再发送。回复引用与评论各限 8,000 字，代码限 32,000 字，代码评论限 16,000 字，终端输出限 64,000 字。",
     comment: "批注选中行",
     add_comment: "添加评论…",

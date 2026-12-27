@@ -8,9 +8,9 @@ use ice_ui::{
 };
 use iced::{
     Center, Fill,
-    widget::{column, container, row, scrollable, text, text_input},
+    widget::{column, container, row, scrollable, text},
 };
-use shadcn_iced::icon::lucide;
+use shadcn_iced::{button::Size, icon::lucide};
 use uuid::Uuid;
 
 const LIMIT: usize = 20;
@@ -129,7 +129,7 @@ impl Composer {
         )
     }
 
-    pub(super) fn reference_list(&self, cs: Colors) -> Option<Element<'_, Message>> {
+    pub(super) fn reference_list(&self, cs: Colors, width: f32) -> Option<Element<'_, Message>> {
         let draft = self.current();
         let labels = i18n::composer();
         let mut entries = column![].spacing(5);
@@ -169,23 +169,54 @@ impl Composer {
             }
         }
         for (index, reference) in draft.references.iter().enumerate() {
-            let name = if matches!(reference, Reference::Reply(_)) {
-                labels.quote
-            } else {
-                reference.label()
-            };
+            if let Reference::Reply(citation) = reference {
+                let color = style::mix(cs.accent, cs.text, 0.8);
+                let label = ice_ui::ellipsized::sized_label(
+                    &short(citation.text.trim(), 72),
+                    Some(color),
+                    iced::Shrink,
+                    style::text_size(),
+                );
+                let source = style::control_with(
+                    row![lucide::QUOTE.sized(13).color(color), label]
+                        .align_y(Center)
+                        .spacing(4),
+                    ButtonStyle::Plain,
+                )
+                .size(Size::Xs)
+                .padding_x(4.0)
+                .on_press(Message::OpenCitation(citation.url()));
+                let edit = style::icon_control(
+                    lucide::PENCIL,
+                    ButtonStyle::Quiet,
+                    (!draft.sending)
+                        .then_some(Message::Citation(super::citation::Event::Open(index))),
+                )
+                .size(Size::IconXs);
+                let remove = style::icon_control(
+                    lucide::X,
+                    ButtonStyle::Quiet,
+                    (!draft.sending).then_some(Message::RemoveReference(index)),
+                )
+                .size(Size::IconXs);
+                let actions = 2.0 * Size::IconXs.height();
+                let max_label = (width - actions - 40.0).clamp(32.0, style::text_size() * 18.0);
+                let chip = row![
+                    container(source).max_width(max_label),
+                    ice_ui::tooltip::tooltip(edit, i18n::common().edit),
+                    ice_ui::tooltip::tooltip(remove, labels.remove_reference),
+                ]
+                .align_y(Center);
+                entries = entries.push(
+                    style::surface(chip, style::mix(cs.accent, cs.composer_surface, 0.055), 8.0)
+                        .padding([1, 3]),
+                );
+                continue;
+            }
             let snippet = short(reference.excerpt().trim(), 88).replace(['\n', '\r'], " ");
-            let title: Element<'_, Message> = if let Reference::Reply(citation) = reference {
-                style::control(name.to_owned(), ButtonStyle::Quiet)
-                    .size(shadcn_iced::button::Size::Xs)
-                    .on_press(Message::OpenCitation(citation.url()))
-                    .into()
-            } else {
-                text(short(name, 36)).size(12).into()
-            };
             let mut card = column![
                 row![
-                    title,
+                    text(short(reference.label(), 36)).size(12),
                     text(snippet).color(cs.muted).size(12).width(Fill),
                     style::icon_button(
                         lucide::X,
@@ -199,15 +230,12 @@ impl Composer {
             ];
             if let Some(comment) = reference.comment() {
                 card = card.push(
-                    text_input(labels.add_comment, comment)
-                        .padding(4)
-                        .size(13)
-                        .on_input_maybe(
-                            (!draft.sending).then_some(move |value| Message::Comment(index, value)),
-                        ),
+                    ice_ui::input::input(labels.add_comment, comment).on_input_maybe(
+                        (!draft.sending).then_some(move |value| Message::Comment(index, value)),
+                    ),
                 );
             }
-            entries = entries.push(style::surface(card, cs.selected, 7.0).padding([3, 7]));
+            entries = entries.push(style::surface(card, cs.surface_subtle, 8.0).padding([4, 7]));
         }
         if draft.references.is_empty() && !(self.stash_open && draft.can_edit_queue()) {
             return None;

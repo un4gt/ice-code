@@ -315,7 +315,7 @@ impl Panel {
                     quote.environment = env.id.to_string();
                     Action::Task(
                         pane.composer
-                            .add_reference(ice::prompt_context::Reference::Reply(quote))
+                            .cite(quote)
                             .map(move |msg| Message::Composer(id.clone(), msg)),
                     )
                 }
@@ -622,6 +622,7 @@ impl Panel {
                         providers: backend.providers.as_ref(),
                         thread: Some(thread),
                         pending: pane.composer.pending(),
+                        citation: pane.composer.citation_source(),
                         cached_skills: pane
                             .composer
                             .cached_skills(Some(thread.model.instance_id.as_str()), directory),

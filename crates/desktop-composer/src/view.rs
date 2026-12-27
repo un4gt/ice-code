@@ -231,7 +231,7 @@ impl Composer {
                 .into(),
             );
         }
-        if let Some(items) = self.reference_list(cs) {
+        if let Some(items) = self.reference_list(cs, viewport.width) {
             header.push(items);
         }
         if draft.attachment_count() > 0 {
@@ -375,7 +375,9 @@ impl Composer {
                 .id(self.widget_id("composer-shell"))
                 .style(move |_| shell_surface(cs))
         ];
-        if self.suggestions_presence.is_mounted()
+        if let Some(editor) = &self.citation {
+            layers = layers.push(editor.popup(self, settings.preferences.typography, cs));
+        } else if self.suggestions_presence.is_mounted()
             && let Some(menu) = self
                 .suggestions
                 .as_ref()

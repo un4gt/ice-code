@@ -21,10 +21,12 @@ use ice_ui::{brand, motion, scrolling, shortcuts::Shortcut, style};
 pub use view::ViewSettings;
 
 mod approval;
+mod citation;
 #[cfg(windows)]
 use ice_desktop_platform::clipboard;
 
 mod model_picker;
+mod popup;
 mod preedit;
 pub mod primary_action;
 mod prompt;
@@ -51,6 +53,7 @@ pub enum Message {
     RestoreStash(Uuid),
     DeleteStash(Uuid),
     Comment(usize, String),
+    Citation(citation::Event),
     OpenCitation(String),
     ResolveRestoredSkills(Target),
     RemoveReference(usize),
@@ -271,6 +274,7 @@ impl Draft {
 pub use ice_desktop_client::DraftRow;
 
 pub struct Composer {
+    citation: Option<citation::Editor>,
     stash: Vec<stash::Entry>,
     stash_open: bool,
     pub command_modifier: bool,
@@ -295,6 +299,7 @@ pub struct Composer {
 impl Default for Composer {
     fn default() -> Self {
         Self {
+            citation: None,
             stash: Vec::new(),
             stash_open: false,
             command_modifier: false,
@@ -411,6 +416,7 @@ impl Composer {
     }
 
     pub fn add_reference(&mut self, reference: Reference) -> Task<Message> {
+        self.commit_citation();
         let Some(draft) = self.edit() else {
             return Task::none();
         };
@@ -538,6 +544,7 @@ impl Composer {
             .map(|target| (target.project.as_str(), target.thread.as_deref()))
             != project.map(|project| (project, thread))
         {
+            self.commit_citation();
             self.active = project.map(|project| Target {
                 project: project.to_owned(),
                 thread: thread.map(str::to_owned),
@@ -734,7 +741,24 @@ impl Composer {
     }
 
     fn update_message(&mut self, message: Message, context: Option<Context<'_>>) -> Action {
+        if self.citation.is_some()
+            && matches!(
+                message,
+                Message::Stash
+                    | Message::RestoreStash(_)
+                    | Message::RemoveReference(_)
+                    | Message::EditQueued(_)
+                    | Message::CancelQueueEdit(_)
+                    | Message::SaveQueued(_)
+                    | Message::Send
+                    | Message::SendAlternate
+                    | Message::Recall { .. }
+            )
+        {
+            self.commit_citation();
+        }
         match message {
+            Message::Citation(event) => return self.update_citation(event),
             Message::Stash
             | Message::RestoreStash(_)
             | Message::DeleteStash(_)

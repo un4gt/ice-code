@@ -33,6 +33,13 @@ pub struct DraftRow<'a> {
     pub can_discard: bool,
 }
 
+/// The transcript measures the selected line when iced builds its overlays.
+/// The comment popup reads it during overlay layout, after scrolling and reflow.
+pub struct CitationSource<'a> {
+    pub citation: &'a ice::prompt_context::Citation,
+    pub bounds: &'a std::cell::Cell<Option<iced::Rectangle>>,
+}
+
 pub struct PendingMessage {
     pub thread: String,
     pub id: String,
