@@ -184,6 +184,10 @@ Web 可复核 `apps/web/src/components/chat/useComposerSend.ts:164–180`、`com
 - [ ] **中 · 上下文交接**　结合目标模型窗口和本次输入调整历史预算，说明省略范围和估算依据。
 - [ ] **中 · Usage**　按环境、Provider 和通用 MCP 来源展示额度、更新时间、重置时间及失败来源。
 - [ ] **中 · 输入框**　完善 Markdown、代码块换行和缩进、大段粘贴转附件，复测中文输入法与撤销。
+- [ ] **Desktop 字体管理**　统一[默认中文字体](../crates/ui/src/typography.rs)、字重和缺字回退顺序，避免同一段文字因本机安装的字体不同而换字形。
+  - **Windows 隔离实测（2026-12-27）**　本机 Noto Sans SC 可变字体在 `fontdb` 中登记为 100。指定该字体并请求 400 时，`cosmic-text 0.15` 选中了微软雅黑 UI。登记常用字重并将 Noto 设为汉字首选回退后，9 次测试中正文、混排和代码注释均命中 Noto。仅加载内置字体与 Noto 时，Emoji 和「𠮷」缺字。
+  - **候选方案**　保留 iced 和 `cosmic-text`，沿用 Geist、Geist Mono 和 Lucide，评估随包提供许可明确、版本固定的 Noto Sans SC。由 Ice 管理默认字体和字重，保留系统缺字回退与用户指定的终端字体。核查 iced 初始化和两个 SVG 渲染后端的重复扫描，单独跟踪 `mstmc.ttf` 解析警告。
+  - **验收**　在 Windows 和 Linux 的 wgpu、tiny-skia 下核对界面、对话、输入框和代码注释实际命中的字体及字重。复测 Emoji、生僻字、其他语种、终端 Nerd Font 图标和 SVG 文字，记录字体扫描次数、启动耗时、内存与安装包体积变化。
 - [ ] **中 · 诊断日志**　按环境查看实时日志和近期失败，区分失败阶段与能否安全重试。可复用[模型校验与沙箱复测场景](model-capability-retest.md)。
 - [ ] **低 · Workflows**　提供运行列表、进度、待回答问题和定义管理入口。
 - [ ] **项目与 Git 操作**　整合项目脚本、提交、推送和创建 PR，支持从失败步骤继续。
