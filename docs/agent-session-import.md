@@ -180,7 +180,7 @@ Windows、WSL2 Ubuntu 24.04 和独立 Linux 服务器分别启动临时 Ice 服�
 
 随后用 Rust 和 Web 的自动化测试复核了两端的操作。Rust 六个相关包共 235 项通过、13 项按配置跳过，包括恢复已确认的轮次、取消后重新启动、切换项目时忽略较早的检查结果，以及跨环境同名会话的跳转。独立 Web 工作区使用模拟环境，110 项单元测试、46 项浏览器测试通过。提供方启动期间的临时等待用结构化错误标记 `Fail.error.retryable`，旧版提示兼容性与 HTTP 503 另有验证。没有实际让测试主机休眠。
 
-**整理后复测**　同一批六个 Rust 包再次通过 235 项，按配置跳过 13 项。扩展了[远端能力检查](../crates/desktop-app/src/app/workbench/remote.rs)和[提交条件检查](../crates/desktop-app/src/app/sessions.rs)，覆盖仅支持历史导入的旧远端、清空选项和防止重复提交。此次使用本地自动化测试，未重新执行上述三环境联测。
+**整理后复测**　同一批六个 Rust 包再次通过 235 项，按配置跳过 13 项。扩展了[远端能力检查](../crates/desktop-app/src/app/workbench/remote/tests.rs)和[提交条件检查](../crates/desktop-app/src/app/sessions.rs)，覆盖仅支持历史导入的旧远端、清空选项和防止重复提交。此次使用本地自动化测试，未重新执行上述三环境联测。
 
 ### 2026-12-25 首轮回归范围
 

@@ -62,7 +62,7 @@ impl Dialog {
         let Some(head) = thread.runs.last() else {
             return Task::none();
         };
-        if !thread.queued.is_empty() || (state.session.is_none() && !state.remote_rollback) {
+        if !thread.queued.is_empty() || !state.can_rollback() {
             return Task::none();
         }
         let target = RollbackTarget {
@@ -96,7 +96,7 @@ impl Dialog {
         };
         let thread = state.workspace.threads.get(source)?;
         self.rollback.filter(|target| {
-            (state.session.is_some() || state.remote_rollback)
+            state.can_rollback()
                 && thread.queued.is_empty()
                 && thread.can_edit_history()
                 && target.before_run_id == *run_id

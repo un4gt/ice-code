@@ -107,8 +107,8 @@ async fn worktree_draft_and_delayed_fork_stay_with_their_origin()
     let dir = tempfile::tempdir()?;
     let mut settings = Settings::load_for_test(dir.path());
     let mut state = Backend::default();
-    state.remote_worktree = true;
-    state.remote_fork = true;
+    state.remote_access.worktree = true;
+    state.remote_access.fork = true;
     state
         .workspace
         .add_project("p".into(), dir.path().into(), "Project".into(), None)?;
@@ -133,10 +133,10 @@ async fn worktree_draft_and_delayed_fork_stay_with_their_origin()
         let _ = wb.update(Message::Checkout(event), &state, &mut settings);
     }
     let _ = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
-    state.remote_worktree = false;
+    state.remote_access.worktree = false;
     let _ = wb.update_checkout(Choice::Confirm, &state);
     assert!(wb.checkout.is_some());
-    state.remote_worktree = true;
+    state.remote_access.worktree = true;
     let _ = wb.update_checkout(Choice::Confirm, &state);
     assert_eq!(wb.draft_checkout(&state, "p"), (true, "main", "ice/demo"));
 
@@ -192,9 +192,9 @@ async fn rollback_needs_a_checked_head_an_empty_draft_and_separate_confirmation(
     let dir = tempfile::tempdir()?;
     let mut settings = Settings::load_for_test(dir.path());
     let mut state = Backend::default();
-    state.remote_fork = true;
-    state.remote_edit_from_here = true;
-    state.remote_rollback = true;
+    state.remote_access.fork = true;
+    state.remote_access.edit_from_here = true;
+    state.remote_access.rollback = true;
     let ws = &mut state.workspace;
     ws.add_project("p".into(), dir.path().into(), "Project".into(), None)?;
     ws.open_thread(

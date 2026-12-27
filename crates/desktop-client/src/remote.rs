@@ -64,11 +64,52 @@ pub struct Snapshot {
     pub instances: Value,
 }
 
+/// Actions available to this connection, after applying the link's scopes to
+/// the server's advertised features. An offline workspace has no access.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceAccess {
+    pub fork: bool,
+    pub edit_from_here: bool,
+    pub rollback: bool,
+    pub worktree: bool,
+    pub exports: ice::provider::SessionExports,
+    pub agent_sessions: bool,
+    pub import_session: bool,
+    pub migrate_session: bool,
+    pub native_handoff: bool,
+}
+
 impl Remote {
     pub fn allows(&self, scope: &str) -> bool {
         self.permissions
             .iter()
             .any(|permission| permission == scope)
+    }
+
+    pub fn workspace_access(&self, snapshot: &Snapshot) -> WorkspaceAccess {
+        let read = self.allows("orchestration:read");
+        let operate = self.allows("orchestration:operate");
+        let fork = operate && snapshot.thread_fork;
+        let export = read && snapshot.thread_export;
+        let agent_sessions = read && operate && snapshot.agent_sessions;
+        let import_session =
+            agent_sessions && self.allows("providers:manage") && self.allows("filesystem:read");
+
+        WorkspaceAccess {
+            fork,
+            edit_from_here: fork && snapshot.edit_from_here,
+            rollback: operate && snapshot.conversation_rollback,
+            worktree: operate && snapshot.worktree_launch && self.allows("source-control:write"),
+            exports: ice::provider::SessionExports {
+                markdown: export,
+                codex_copy: export && operate,
+            },
+            agent_sessions,
+            import_session,
+            // Both endpoints need migration preflight. Older servers can still import.
+            migrate_session: agent_sessions && snapshot.agent_session_migration_preflight,
+            native_handoff: import_session && snapshot.native_session_handoff,
+        }
     }
 
     pub fn host(&self) -> String {
