@@ -3,8 +3,6 @@
 use std::{path::PathBuf, time::Duration};
 
 use ice::client::{AgentCandidate, AgentScan, ImportedSession, MigrationPreview, MigrationProbe};
-use ice_code_server::local::Session;
-use ice_desktop_client::remote::Remote;
 use iced::Task;
 use uuid::Uuid;
 
@@ -14,17 +12,14 @@ mod migration;
 mod view;
 pub(super) use migration::Migrations;
 
-enum Endpoint {
-    Local(Session),
-    Remote(Remote),
-}
+type Endpoint = Box<dyn ice_session::SessionService>;
 
-impl Endpoint {
-    fn from_backend(backend: &Backend) -> Option<Self> {
-        if let Some(remote) = &backend.remote {
-            return Some(Self::Remote(remote.clone()));
+impl Backend {
+    fn session_service(&self) -> Option<Endpoint> {
+        if let Some(remote) = &self.remote {
+            return Some(Box::new(remote.clone()));
         }
-        backend.session.clone().map(Self::Local)
+        Some(Box::new(self.session.clone()?))
     }
 }
 
@@ -231,7 +226,7 @@ impl Desktop {
         let Some(env) = backend.environment() else {
             return Task::none();
         };
-        let Some(endpoint) = Endpoint::from_backend(backend) else {
+        let Some(endpoint) = backend.session_service() else {
             return Task::none();
         };
         let project = Project {
@@ -251,11 +246,10 @@ impl Desktop {
         self.sessions = Some(dialog);
         Task::perform(
             async move {
-                match endpoint {
-                    Endpoint::Remote(remote) => remote.scan_agent_sessions(&id).await,
-                    Endpoint::Local(session) => session.scan_agent_sessions(&id).await,
-                }
-                .map_err(|error| error.to_string())
+                endpoint
+                    .scan_agent_sessions(&id)
+                    .await
+                    .map_err(|error| error.to_string())
             },
             move |result| Message::Sessions(Event::Scanned(request, result)),
         )
@@ -384,20 +378,15 @@ impl Desktop {
                         omitted: 0,
                     }))));
                 }
-                let endpoint = Endpoint::from_backend(target)?;
+                let endpoint = target.session_service()?;
                 let project_id = project.id.clone();
                 let id = candidate.id.clone();
                 Some(Task::perform(
                     async move {
-                        match endpoint {
-                            Endpoint::Remote(remote) => {
-                                remote.import_agent_session(&project_id, &id).await
-                            }
-                            Endpoint::Local(session) => {
-                                session.import_agent_session(&project_id, &id).await
-                            }
-                        }
-                        .map_err(|error| error.to_string())
+                        endpoint
+                            .import_agent_session(&project_id, &id)
+                            .await
+                            .map_err(|error| error.to_string())
                     },
                     saved,
                 ))
@@ -409,10 +398,9 @@ impl Desktop {
                     return Some(Task::done(saved(Ok(existing.clone()))));
                 }
                 let current = source.workspace.threads.get(&probe.thread_id)?;
-                if current.runs.last()?.id != probe.last_run_id
+                if !ice_session::matches_head(current, probe.last_run_id)
                     || current.model != probe.model
                     || current.metadata.archived_at.is_some()
-                    || !current.queued.is_empty()
                     || !source.can_migrate_session()
                     || !target.can_migrate_session()
                     || project.environment == probe.environment_id

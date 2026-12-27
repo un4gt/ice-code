@@ -30,15 +30,18 @@ impl Remote {
             .await?;
         Ok(serde_json::from_value(result["addedTurns"].clone())?)
     }
+}
 
-    pub async fn scan_agent_sessions(&self, project_id: &str) -> io::Result<AgentScan> {
+#[async_trait::async_trait]
+impl ice_session::SessionService for Remote {
+    async fn scan_agent_sessions(&self, project_id: &str) -> io::Result<AgentScan> {
         let result = self
             .request("agentSessions.scan", json!({"projectId":project_id}))
             .await?;
         Ok(serde_json::from_value(result)?)
     }
 
-    pub async fn import_agent_session(
+    async fn import_agent_session(
         &self,
         project_id: &str,
         candidate_id: &str,
@@ -52,7 +55,7 @@ impl Remote {
         Ok(serde_json::from_value(result)?)
     }
 
-    pub async fn migration_ready(&self, probe: MigrationProbe) -> io::Result<bool> {
+    async fn migration_ready(&self, probe: MigrationProbe) -> io::Result<bool> {
         let result = self
             .request("agentSessions.migrationReady", json!({"probe":probe}))
             .await?;
@@ -64,7 +67,7 @@ impl Remote {
         })
     }
 
-    pub async fn preflight_migration(
+    async fn preflight_migration(
         &self,
         project_id: &str,
         probe: MigrationProbe,
@@ -78,7 +81,7 @@ impl Remote {
         Ok(serde_json::from_value(result)?)
     }
 
-    pub async fn prepare_migration(
+    async fn prepare_migration(
         &self,
         thread_id: &str,
         expected_last_run_id: Uuid,
@@ -92,38 +95,18 @@ impl Remote {
         Ok(serde_json::from_value(result)?)
     }
 
-    pub async fn accept_migration(
-        &self,
-        project_id: &str,
-        migration: SessionMigration,
-    ) -> io::Result<ImportedSession> {
-        self.receive_migration(project_id, migration, None).await
-    }
-
-    pub async fn accept_checked_migration(
+    async fn accept_checked_migration(
         &self,
         project_id: &str,
         migration: SessionMigration,
         expected_target: MigrationTarget,
     ) -> io::Result<ImportedSession> {
-        self.receive_migration(project_id, migration, Some(expected_target))
-            .await
-    }
-
-    async fn receive_migration(
-        &self,
-        project_id: &str,
-        mut migration: SessionMigration,
-        expected_target: Option<MigrationTarget>,
-    ) -> io::Result<ImportedSession> {
         self.ensure_online()?;
-        let body = if let Some(target) = expected_target {
-            json!({"projectId":project_id,"migration":migration,"expectedTarget":target})
-        } else {
-            // Legacy targets reject both metadata and the expected target.
-            migration.metadata = Default::default();
-            json!({"projectId":project_id,"migration":migration})
-        };
+        let body = json!({
+            "projectId": project_id,
+            "migration": migration,
+            "expectedTarget": expected_target,
+        });
         let url = self
             .origin
             .join("/api/orchestration/session-migrations")

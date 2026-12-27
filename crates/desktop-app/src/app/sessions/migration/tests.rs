@@ -1,6 +1,8 @@
 use super::*;
+use ice::client::MigrationPreview;
 use ice::{orchestration::ModelSelection, provider::ProviderDriver};
 use iced::futures::StreamExt;
+use std::fs;
 
 async fn drive(task: Task<Message>) -> io::Result<Event> {
     if let Some(mut stream) = iced_runtime::task::into_stream(task) {
@@ -42,8 +44,12 @@ async fn restart_restores_exact_turn_and_cancel_prevents_replay() -> io::Result<
     let queue = Migrations::load(home.path());
     let saved = drive(queue.save(id, &probe, &target)).await?;
     assert!(matches!(saved, Event::Stored(request, Ok(_)) if request == id));
-    fs::write(queue.directory.join("incomplete.tmp"), b"{")?;
-    fs::write(queue.file(Uuid::new_v4()), b"invalid")?;
+    let directory = home.path().join("pending-migrations");
+    fs::write(directory.join("incomplete.tmp"), b"{")?;
+    fs::write(
+        directory.join(format!("{}.json", Uuid::new_v4())),
+        b"invalid",
+    )?;
     let mut restored = Migrations::load(home.path());
     assert_eq!(restored.pending.len(), 1);
     let job = &restored.pending[&id];

@@ -16,7 +16,13 @@
 | 从某轮分叉 | 在已完成的助手回复旁选择分叉，可另选工作树。 | 新对话包含选中轮及之前的可见历史。Codex 有可验证的原生轮次时用原生分叉，其他情况给新会话交接有限上下文。默认共享文件目录，选择历史轮次不会回退文件。 |
 | 跨环境迁移（实验性） | 在没有排队消息的主会话菜单中选择「迁移到其他环境（实验性）…」，核对目标项目与模型。空闲时点「迁移并打开」，运行中点「本轮结束后迁移」。 | 目标获得可见问答的独立副本，源会话仍可继续。首次发送时启动目标端自己的原生会话。向同一项目重复提交同一源轮次返回已有副本。 |
 
-[Desktop 交互](../crates/desktop-app/src/app/sessions.rs) · [项目扫描与绑定](../crates/server/src/agent_sessions.rs) · [分叉](../crates/server/src/orchestration/transfer.rs) · [迁移](../crates/server/src/agent_sessions/migration.rs) · [接口契约](openapi.json)
+[Desktop 交互](../crates/desktop-app/src/app/sessions.rs) · [共享会话接口](../crates/session/src/lib.rs) · [项目扫描与绑定](../crates/server/src/agent_sessions.rs) · [分叉](../crates/server/src/orchestration/transfer.rs) · [迁移落库](../crates/server/src/agent_sessions/migration.rs) · [接口契约](openapi.json)
+
+### Desktop 与 Server 如何共用会话逻辑
+
+`ice-session` 定义 `SessionService`，由[本机服务](../crates/server/src/agent_sessions/service.rs)和[远端客户端](../crates/desktop-client/src/remote/sessions.rs)分别实现。Desktop 根据环境选择连接，调用同一个接口扫描、导入和迁移。弹窗、订阅、重连和打开会话由 Desktop 管理。Server 负责授权、访问原生历史、核对项目与模型，并在写入时再次检查目标。
+
+共享库负责[迁移内容与限制](../crates/session/src/validation.rs)、[投递与重试判断](../crates/session/src/delivery.rs)以及[待迁移记录](../crates/session/src/pending.rs)。重启后按环境 ID 重新获取连接，先查目标是否已有副本。等待源端结束时只检查轮次，确认任务仍有效后才开始写入。新版 Desktop 提交时始终附带已确认的目标，Server 保留对旧客户端请求的兼容。
 
 ### 提供方与目录
 

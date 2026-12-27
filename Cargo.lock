@@ -3302,6 +3302,7 @@ dependencies = [
  "ice-provider-codex",
  "ice-provider-opencode",
  "ice-provider-pi",
+ "ice-session",
  "ice-workspace",
  "if-addrs",
  "image",
@@ -3365,6 +3366,7 @@ dependencies = [
  "ice-desktop-transcript",
  "ice-desktop-updater",
  "ice-desktop-usage",
+ "ice-session",
  "ice-ui",
  "iced",
  "iced_renderer",
@@ -3386,11 +3388,13 @@ dependencies = [
 name = "ice-desktop-client"
 version = "0.8.0"
 dependencies = [
+ "async-trait",
  "cosmic-text",
  "iana-time-zone",
  "ice",
  "ice-desktop-i18n",
  "ice-desktop-platform",
+ "ice-session",
  "ice-ui",
  "iced",
  "image",
@@ -3815,6 +3819,21 @@ dependencies = [
  "tokio",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ice-session"
+version = "0.8.0"
+dependencies = [
+ "async-trait",
+ "ice",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

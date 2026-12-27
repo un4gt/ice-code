@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::workbench::thread_actions;
+use ice_session::SessionService;
 
 #[tokio::test]
 async fn web_deletion_moves_local_and_remote_desktops_off_the_deleted_thread()

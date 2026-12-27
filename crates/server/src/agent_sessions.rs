@@ -11,6 +11,7 @@ use ice::{
     orchestration::{ModelSelection, Project, Thread, TurnOptions, Workspace, timestamp},
     provider::{ProviderCatalog, ProviderDriver},
 };
+use ice_session::MAX_HISTORY_BYTES;
 use std::{
     collections::VecDeque,
     io,
@@ -28,6 +29,7 @@ mod jsonl;
 mod migration;
 mod opencode;
 mod pi;
+mod service;
 #[cfg(test)]
 mod tests;
 
@@ -36,7 +38,6 @@ pub(crate) use history::{append_native_turns, build_history_runs, imported_threa
 const MAX_SESSIONS: usize = 100;
 const MAX_TURNS: usize = 100;
 const MAX_CHECKOUTS: usize = 8;
-const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MIGRATION_REQUEST_BYTES: usize = MAX_HISTORY_BYTES + 4096;
 
 struct Source<'a> {

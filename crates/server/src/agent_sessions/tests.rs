@@ -197,6 +197,8 @@ async fn migration_waits_only_for_the_requested_head_and_rejects_source_changes(
 #[tokio::test]
 async fn migration_confirms_the_actual_model_and_recovers_a_lost_reply_without_overwriting()
 -> io::Result<()> {
+    use ice_session::{Attempt, Intent, Progress};
+
     let origin = tempfile::tempdir()?;
     let destination = tempfile::tempdir()?;
     let source = environment(origin.path())?;
@@ -268,9 +270,22 @@ async fn migration_confirms_the_actual_model_and_recovers_a_lost_reply_without_o
         .await?
         .target;
     assert_eq!(confirmed.model.model, "replacement");
-    let copy = target
-        .accept_checked_migration("project", payload.clone(), confirmed.clone())
-        .await?;
+    let intent = Intent {
+        probe: probe.clone(),
+        target: confirmed.clone(),
+    };
+    // A readiness poll must return control before the first write, so it can be cancelled.
+    assert!(matches!(
+        intent.attempt(&source, &target, Attempt::CheckTurn).await,
+        Progress::Ready
+    ));
+    target.0.read(|ws| assert!(ws.threads.is_empty()))?;
+    let progress = intent.attempt(&source, &target, Attempt::Deliver).await;
+    let Progress::Finished(Ok(copy)) = progress else {
+        return Err(io::Error::other(format!(
+            "expected a new copy, got {progress:?}"
+        )));
+    };
     assert!(!copy.already_imported);
     target.0.edit(|ws| {
         let thread = ws.thread_mut(&copy.thread_id)?;
@@ -283,6 +298,10 @@ async fn migration_confirms_the_actual_model_and_recovers_a_lost_reply_without_o
     let existing = recovered.existing.expect("committed copy");
     assert!(existing.already_imported);
     assert_eq!(existing.thread_id, copy.thread_id);
+    assert!(matches!(
+        intent.attempt(&source, &target, Attempt::Deliver).await,
+        Progress::Finished(Ok(recovered)) if recovered == existing
+    ));
     assert_eq!(
         target
             .accept_checked_migration("project", payload, confirmed)

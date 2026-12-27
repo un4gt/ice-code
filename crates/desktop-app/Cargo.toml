@@ -24,6 +24,7 @@ ice-desktop-terminal = { path = "../desktop-terminal" }
 ice-desktop-transcript = { path = "../desktop-transcript" }
 ice-desktop-updater = { path = "../desktop-updater" }
 ice-desktop-usage = { path = "../desktop-usage" }
+ice-session.workspace = true
 ice-ui = { path = "../ui" }
 iced = { workspace = true, features = ["tokio", "advanced-shaping", "image"] }
 iced_renderer = { version = "=0.14.0", features = ["cpui"] }

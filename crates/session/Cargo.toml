@@ -1,0 +1,19 @@
+[package]
+name = "ice-session"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+ice = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { workspace = true, features = ["fs", "rt", "time"] }
+tracing.workspace = true
+uuid = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+uuid = { version = "1", features = ["v4"] }

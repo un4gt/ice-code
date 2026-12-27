@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = "0.1"
+ice-session.workspace = true
 ice-workspace = { path = "../workspace" }
 ice-code-mcp = { path = "../mcp" }
 ice-provider = { path = "../providers/common" }

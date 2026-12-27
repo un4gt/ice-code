@@ -1,26 +1,19 @@
 //! Persist only the user's confirmed choice. A retry always uses fresh handles
 //! and the original turn, never a stored transcript, cookie, or connection index.
 use super::{Backend, Desktop, Endpoint, Event as SessionEvent, Message, Operation, Phase, i18n};
-use ice::client::{ImportedSession, MigrationPreview, MigrationProbe, MigrationTarget};
+use ice::client::{MigrationProbe, MigrationTarget};
+use ice_session::{Attempt, DeliveryError, Intent, PendingStore, Progress};
 use iced::{Element, Subscription, Task};
 use std::{
     collections::BTreeMap,
-    fs, io,
-    path::{Path, PathBuf},
+    io,
+    path::Path,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
-mod transfer;
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::app) struct Intent {
-    probe: MigrationProbe,
-    target: MigrationTarget,
-}
 
 #[derive(Debug, Clone)]
 pub(in crate::app) enum Event {
@@ -29,14 +22,6 @@ pub(in crate::app) enum Event {
     Progress(Uuid, Progress),
     Cancel(Uuid),
     Removed(Uuid, bool),
-}
-
-#[derive(Debug, Clone)]
-pub(in crate::app) enum Progress {
-    Waiting,
-    Ready,
-    Retry,
-    Finished(Result<ImportedSession, String>),
 }
 
 fn event(value: Event) -> Message {
@@ -80,51 +65,18 @@ impl Pending {
 }
 
 pub(in crate::app) struct Migrations {
-    directory: PathBuf,
+    store: PendingStore,
     pending: BTreeMap<Uuid, Pending>,
 }
 
 impl Migrations {
     pub(in crate::app) fn load(userdata: &Path) -> Self {
-        let directory = userdata.join("pending-migrations");
-        let mut pending = BTreeMap::new();
-        match fs::read_dir(&directory) {
-            Ok(entries) => {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_none_or(|ext| ext != "json") {
-                        continue;
-                    }
-                    let Some(id) = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .and_then(|stem| Uuid::parse_str(stem).ok())
-                    else {
-                        continue;
-                    };
-                    if path != directory.join(format!("{id}.json"))
-                        || !entry.file_type().is_ok_and(|ty| ty.is_file())
-                    {
-                        continue;
-                    }
-                    match fs::File::open(path).and_then(|file| {
-                        serde_json::from_reader::<_, Box<Intent>>(file).map_err(io::Error::from)
-                    }) {
-                        Ok(intent) => {
-                            pending.insert(id, Pending::new(intent));
-                        }
-                        Err(error) => {
-                            tracing::warn!(%id, kind = ?error.kind(), "cannot restore pending migration")
-                        }
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(kind = ?error.kind(), "cannot enumerate pending migrations")
-            }
-        }
-        Self { directory, pending }
+        let store = PendingStore::new(userdata);
+        let pending = store
+            .load()
+            .map(|(id, intent)| (id, Pending::new(intent)))
+            .collect();
+        Self { store, pending }
     }
 
     pub(super) fn contains(&self, probe: &MigrationProbe) -> bool {
@@ -132,10 +84,6 @@ impl Migrations {
             job.intent.probe.environment_id == probe.environment_id
                 && job.intent.probe.thread_id == probe.thread_id
         })
-    }
-
-    fn file(&self, id: Uuid) -> PathBuf {
-        self.directory.join(format!("{id}.json"))
     }
 
     pub(super) fn save(
@@ -148,17 +96,10 @@ impl Migrations {
             probe: probe.clone(),
             target: target.clone(),
         });
-        let path = self.file(id);
+        let store = self.store.clone();
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    store(&path, &intent)?;
-                    Ok::<_, io::Error>(intent)
-                })
-                .await
-                .map_err(io::Error::other)
-                .and_then(|result| result)
-                .map_err(|error| {
+                store.save(id, intent).await.map_err(|error| {
                     tracing::warn!(%id, kind=?error.kind(), "could not store migration");
                     i18n::workbench().migration_storage.to_owned()
                 })
@@ -171,16 +112,10 @@ impl Migrations {
         if let Some(job) = self.pending.get_mut(&id) {
             job.stage = stage;
         }
-        let path = self.file(id);
-        Task::perform(
-            async move { tokio::fs::remove_file(path).await },
-            move |result| {
-                event(Event::Removed(
-                    id,
-                    result.is_ok() || result.is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
-                ))
-            },
-        )
+        let store = self.store.clone();
+        Task::perform(async move { store.remove(id).await }, move |result| {
+            event(Event::Removed(id, result.is_ok()))
+        })
     }
 
     pub(in crate::app) fn subscription(&self) -> Subscription<Message> {
@@ -235,16 +170,6 @@ impl Migrations {
     }
 }
 
-fn store(path: &Path, intent: &Intent) -> io::Result<()> {
-    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut file, intent)?;
-    file.as_file().sync_all()?;
-    file.persist_noclobber(path).map_err(|error| error.error)?;
-    Ok(())
-}
-
 impl Desktop {
     pub(super) fn migration_notice(&mut self, message: &str, failed: bool) {
         let workbench = self
@@ -273,7 +198,7 @@ impl Desktop {
         if !target.can_migrate_session() {
             return Task::done(preview(Err(i18n::workbench().migration_upgrade.to_owned())));
         }
-        let Some(endpoint) = Endpoint::from_backend(target) else {
+        let Some(endpoint) = target.session_service() else {
             return Task::done(preview(Err(i18n::workbench().session_changed.to_owned())));
         };
         let probe = probe.clone();
@@ -281,7 +206,7 @@ impl Desktop {
         let root = project.root.clone();
         let project_id = project.id.clone();
         Task::future(async move {
-            match endpoint.check(&project_id, probe).await {
+            match endpoint.preflight_migration(&project_id, probe).await {
                 Ok(checked)
                     if checked.target.environment_id == environment
                         && checked.target.project_id == project_id
@@ -321,14 +246,12 @@ impl Desktop {
             .ok_or(Progress::Retry)?;
         if source.can_migrate_session()
             && target.can_migrate_session()
-            && let Some(source) = Endpoint::from_backend(source)
-            && let Some(target) = Endpoint::from_backend(target)
+            && let Some(source) = source.session_service()
+            && let Some(target) = target.session_service()
         {
             return Ok((source, target));
         }
-        Err(Progress::Finished(Err(i18n::workbench()
-            .session_changed
-            .to_owned())))
+        Err(Progress::Finished(Err(DeliveryError::Changed)))
     }
 
     fn resume_migration(&mut self, id: Uuid) -> Task<Message> {
@@ -342,11 +265,12 @@ impl Desktop {
         let Some(job) = self.migrations.pending.get_mut(&id) else {
             return Task::none();
         };
-        let waiting = job.stage == Stage::Waiting;
-        job.stage = if waiting {
-            Stage::CheckingTurn
+        let attempt = if job.stage == Stage::Waiting {
+            job.stage = Stage::CheckingTurn;
+            Attempt::CheckTurn
         } else {
-            Stage::Sending
+            job.stage = Stage::Sending;
+            Attempt::Deliver
         };
         let (source, destination) = match endpoints {
             Ok(endpoints) => endpoints,
@@ -354,7 +278,11 @@ impl Desktop {
         };
         let intent = job.intent.clone();
         Task::perform(
-            async move { intent.attempt(source, destination, waiting).await },
+            async move {
+                intent
+                    .attempt(source.as_ref(), destination.as_ref(), attempt)
+                    .await
+            },
             move |result| event(Event::Progress(id, result)),
         )
     }
@@ -372,6 +300,10 @@ impl Desktop {
             .is_some_and(|d| d.request == id && matches!(d.phase, Phase::Saving));
         match progress {
             Progress::Finished(result) => {
+                let result = result.map_err(|error| match error {
+                    DeliveryError::Changed => i18n::workbench().session_changed.to_owned(),
+                    DeliveryError::Transport(error) => error.to_string(),
+                });
                 let remove = self.migrations.remove(id, Stage::Removing);
                 if foreground {
                     return Task::batch([

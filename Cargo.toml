@@ -34,6 +34,7 @@ members = [
     "crates/providers/opencode",
     "crates/providers/pi",
     "crates/server",
+    "crates/session",
     "crates/ui",
     "crates/workspace",
 ]
@@ -49,6 +50,7 @@ version = "0.8.0"
 edition = "2024"
 
 [workspace.dependencies]
+ice-session = { path = "crates/session" }
 iced-virtual-list = { path = "crates/iced-virtual-list" }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 bytes = "1"
