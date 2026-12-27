@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ice::{
-    orchestration::{Thread, TokenUsage},
+    orchestration::{RunUsage, Thread, TokenUsage},
     usage::{Provider, Record},
 };
 use serde_json::Value;
@@ -95,18 +95,29 @@ pub fn freehand_record(value: &Value, last_model: &mut String) -> Option<Record>
 }
 
 pub fn thread_records(thread: &Thread, scopes: &BTreeMap<String, Scope>) -> Vec<Record> {
+    if scopes.is_empty() {
+        return Vec::new();
+    }
+    let runs: Vec<_> = thread.local_runs().iter().map(RunUsage::from).collect();
+    usage_records(&thread.id, &runs, scopes)
+}
+
+pub fn usage_records(
+    thread_id: &str,
+    local_runs: &[RunUsage],
+    scopes: &BTreeMap<String, Scope>,
+) -> Vec<Record> {
     let mut records = Vec::new();
     if scopes.is_empty() {
         return records;
     }
     let mut previous = BTreeMap::new();
-    // Forked threads may carry the parent's runs; only local runs are billable.
-    for run in thread.local_runs() {
+    for run in local_runs {
         let instance = &run.model.instance_id;
         let (Some(scope), Some(sample)) = (scopes.get(instance), run.token_usage) else {
             continue;
         };
-        let native = run.provider_thread_id.as_deref().unwrap_or(&thread.id);
+        let native = run.provider_thread_id.as_deref().unwrap_or(thread_id);
         let usage = match scope {
             Scope::Prompt => sample,
             Scope::Session => previous

@@ -56,13 +56,15 @@ impl Source {
     }
 
     pub(super) fn covers(&self, source: &Source, path: &Path) -> bool {
-        self.provider == source.provider
-            && self.format == source.format
-            && if self.format == Format::Database {
-                path.parent() == Some(self.root.as_path())
-            } else {
-                path.starts_with(&self.root)
-            }
+        self.provider == source.provider && self.format == source.format && self.contains_path(path)
+    }
+
+    pub(super) fn contains_path(&self, path: &Path) -> bool {
+        if self.format == Format::Database {
+            path.parent() == Some(self.root.as_path())
+        } else {
+            path.starts_with(&self.root)
+        }
     }
 
     pub(super) fn files(&self) -> SourceFiles {
@@ -194,11 +196,7 @@ pub(super) fn discover(
             )?;
             continue;
         }
-        let in_scope = if declared.contains(&id) {
-            instance.enabled()
-        } else {
-            used.contains(&id)
-        };
+        let in_scope = used.contains(&id) && (!declared.contains(&id) || instance.enabled());
         if !include_other && !in_scope {
             continue;
         }

@@ -7,8 +7,8 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use ice::orchestration::{Thread, ThreadIndex};
-use ice_provider_acp::usage::{Scope, thread_records};
+use ice::orchestration::{RunUsage, Thread, ThreadIndex};
+use ice_provider_acp::usage::{Scope, usage_records};
 
 use super::{Provider, Record, Snapshot, SourceSnapshot};
 
@@ -23,6 +23,7 @@ pub(super) struct Index {
 struct IndexedThread {
     source: Weak<Thread>,
     instances: BTreeSet<String>,
+    samples: Vec<RunUsage>,
     records: Vec<Record>,
 }
 
@@ -43,23 +44,29 @@ impl Index {
             let entry = match entry {
                 std::collections::btree_map::Entry::Occupied(indexed) => indexed.into_mut(),
                 std::collections::btree_map::Entry::Vacant(vacant) => {
-                    let Some(thread) = threads.read_once(&summary.id)? else {
-                        continue;
-                    };
                     let mut instances = BTreeSet::new();
-                    if thread.native_id.is_some() {
-                        instances.insert(thread.model.instance_id.clone());
+                    if summary.native_id.is_some() {
+                        instances.insert(summary.model.instance_id.clone());
                     }
-                    for run in &thread.runs {
-                        if run.provider_thread_id.is_some() || run.provider_turn_id.is_some() {
+                    let mut samples = Vec::new();
+                    for (ordinal, run) in threads.usage_runs(&summary.id)?.into_iter().enumerate() {
+                        if run.provider_thread_id.is_some()
+                            || run.provider_turn_id.is_some()
+                            || run.token_usage.is_some()
+                        {
                             instances.insert(run.model.instance_id.clone());
                         }
+                        // Inherited turns identify providers but are billed to the parent.
+                        if ordinal >= summary.metadata.inherited_runs && run.token_usage.is_some() {
+                            samples.push(run);
+                        }
                     }
-                    let records = thread_records(&thread, &self.scopes);
+                    let records = usage_records(&summary.id, &samples, &self.scopes);
                     self.dirty |= !records.is_empty();
                     vacant.insert(IndexedThread {
                         source: Arc::downgrade(summary),
                         instances,
+                        samples,
                         records,
                     })
                 }
@@ -75,13 +82,10 @@ impl Index {
         userdata: &Path,
         scopes: BTreeMap<String, Scope>,
         cutoff: i64,
-        threads: &ThreadIndex,
-    ) -> std::io::Result<()> {
+    ) {
         if scopes != self.scopes {
             for (id, entry) in &mut self.threads {
-                if let Some(thread) = threads.read_once(id)? {
-                    entry.records = thread_records(&thread, &scopes);
-                }
+                entry.records = usage_records(id, &entry.samples, &scopes);
             }
             self.scopes = scopes;
             self.dirty = true;
@@ -102,7 +106,7 @@ impl Index {
             self.dirty = false;
         }
         if self.scopes.is_empty() {
-            return Ok(());
+            return;
         }
         snapshot
             .records
@@ -117,6 +121,5 @@ impl Index {
             partial: false,
             records: Arc::clone(&self.records),
         });
-        Ok(())
     }
 }

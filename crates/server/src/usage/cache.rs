@@ -8,6 +8,7 @@ use std::{
 };
 
 use ice::environment::EnvironmentIdentity;
+use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,7 @@ use super::{
 const FILE_SLACK_MS: i64 = 36 * 3_600_000;
 const LEGACY_SIZE_LIMIT: u64 = 8 * 1024 * 1024;
 const CACHE_FILE: &str = "usage-index-v1.sqlite3";
+const DECODE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 type FileKey = (Provider, PathBuf);
 type SourceKey = (Provider, PathBuf);
 
@@ -203,19 +205,6 @@ impl Cache {
             );",
             )
             .map_err(io::Error::other)?;
-        let mut files = BTreeMap::new();
-        {
-            let mut statement = connection
-                .prepare("SELECT data FROM file")
-                .map_err(io::Error::other)?;
-            let mut rows = statement.query([]).map_err(io::Error::other)?;
-            while let Some(row) = rows.next().map_err(io::Error::other)? {
-                let data: Vec<u8> = row.get(0).map_err(io::Error::other)?;
-                if let Ok(file) = serde_json::from_slice::<CachedFile>(&data) {
-                    files.insert((file.source.provider, file.path.clone()), file);
-                }
-            }
-        }
         let scanned_at = connection
             .query_row("SELECT refreshed FROM scan WHERE id = 0", [], |row| {
                 row.get(0)
@@ -225,7 +214,7 @@ impl Cache {
         Ok(Self {
             workspace: super::workspace::Index::default(),
             connection,
-            files,
+            files: BTreeMap::new(),
             sources: BTreeSet::new(),
             source_stats: BTreeMap::new(),
             source_snapshots: Vec::new(),
@@ -233,6 +222,53 @@ impl Cache {
             scanned_at,
             warnings: Vec::new(),
         })
+    }
+
+    fn load_files(&self, sources: &BTreeSet<Source>) -> io::Result<BTreeMap<FileKey, CachedFile>> {
+        let mut files = BTreeMap::new();
+        let providers: BTreeSet<_> = sources.iter().map(|source| source.provider).collect();
+        let mut statement = self
+            .connection
+            .prepare("SELECT path, data FROM file WHERE provider = ?1")
+            .map_err(io::Error::other)?;
+        for provider in providers {
+            let mut rows = statement
+                .query([provider as u8])
+                .map_err(io::Error::other)?;
+            // Keep SQLite on this thread. Decode independent files in parallel,
+            // without retaining a second copy of the entire on-disk index.
+            loop {
+                let mut batch = Vec::new();
+                let mut bytes = 0;
+                while bytes < DECODE_BATCH_BYTES {
+                    let Some(row) = rows.next().map_err(io::Error::other)? else {
+                        break;
+                    };
+                    let path: String = row.get(0).map_err(io::Error::other)?;
+                    if !sources.iter().any(|source| {
+                        source.provider == provider && source.contains_path(Path::new(&path))
+                    }) {
+                        continue;
+                    }
+                    let data: Vec<u8> = row.get(1).map_err(io::Error::other)?;
+                    bytes += data.len();
+                    batch.push(data);
+                }
+                let decoded: Vec<_> = batch
+                    .into_par_iter()
+                    .filter_map(|data| serde_json::from_slice::<CachedFile>(&data).ok())
+                    .collect();
+                for file in decoded {
+                    if file.source.provider == provider && contains_file(sources, &file) {
+                        files.insert((provider, file.path.clone()), file);
+                    }
+                }
+                if bytes < DECODE_BATCH_BYTES {
+                    break;
+                }
+            }
+        }
+        Ok(files)
     }
 
     pub(super) fn snapshot(&self, environment: EnvironmentIdentity) -> Snapshot {
@@ -246,15 +282,16 @@ impl Cache {
         }
     }
 
-    pub(super) fn select_sources(&mut self, sources: BTreeSet<Source>, now: i64) {
-        if self.sources == sources && (!sources.is_empty() || self.source_snapshots.is_empty()) {
-            return;
+    pub(super) fn select_sources(&mut self, sources: BTreeSet<Source>, now: i64) -> io::Result<()> {
+        if self.sources == sources {
+            return Ok(());
         }
+        self.files = self.load_files(&sources)?;
         self.sources = sources;
         self.warnings.clear();
         let cutoff = now - RETENTION_MS;
         self.records = Provider::READERS
-            .into_iter()
+            .into_par_iter()
             .filter(|provider| {
                 self.sources
                     .iter()
@@ -274,19 +311,24 @@ impl Cache {
             &self.records,
             cutoff,
         );
+        Ok(())
     }
 
     pub(super) fn refresh(&mut self, sources: BTreeSet<Source>, now: i64) -> io::Result<()> {
-        self.select_sources(sources, now);
+        self.select_sources(sources, now)?;
         let cutoff = now - RETENTION_MS;
-        let mut updates = BTreeMap::new();
+        let mut pending = Vec::new();
         let mut found = BTreeSet::new();
         let mut partial = BTreeSet::new();
         let mut next_stats: BTreeMap<SourceKey, SourceScanStats> = BTreeMap::new();
-        for source in &self.sources {
+        let listings: Vec<_> = self
+            .sources
+            .par_iter()
+            .map(|source| (source, source.files()))
+            .collect();
+        for (source, listing) in listings {
             let group_key = (source.provider, source.logical_root());
             let stats = next_stats.entry(group_key).or_default();
-            let listing = source.files();
             stats.exists |= listing.root_exists;
             stats.skipped_files = stats.skipped_files.saturating_add(listing.skipped);
             if listing.partial {
@@ -313,16 +355,32 @@ impl Cache {
                     stats.scanned_files = stats.scanned_files.saturating_add(1);
                     continue;
                 }
-                match CachedFile::read(source, &path, stamp, previous, cutoff) {
-                    Ok(file) => {
-                        updates.insert(id, file);
-                        stats.scanned_files = stats.scanned_files.saturating_add(1);
-                    }
-                    Err(_) => {
-                        stats.skipped_files = stats.skipped_files.saturating_add(1);
-                        stats.partial = true;
-                        partial.insert(source.provider);
-                    }
+                pending.push((source, id, stamp, previous));
+            }
+        }
+        // Every log has its own cursor and cumulative counters. Stream each file
+        // in order, then merge by path so scheduling cannot affect deduplication.
+        let scanned: Vec<_> = pending
+            .into_par_iter()
+            .map(|(source, id, stamp, previous)| {
+                let result = CachedFile::read(source, &id.1, stamp, previous, cutoff);
+                (source, id, result)
+            })
+            .collect();
+        let mut updates = BTreeMap::new();
+        for (source, id, result) in scanned {
+            let stats = next_stats
+                .entry((source.provider, source.logical_root()))
+                .or_default();
+            match result {
+                Ok(file) => {
+                    updates.insert(id, file);
+                    stats.scanned_files = stats.scanned_files.saturating_add(1);
+                }
+                Err(_) => {
+                    stats.skipped_files = stats.skipped_files.saturating_add(1);
+                    stats.partial = true;
+                    partial.insert(source.provider);
                 }
             }
         }
@@ -361,12 +419,16 @@ impl Cache {
         for key in expired {
             self.files.remove(&key);
         }
-        for provider in changed {
-            self.records.insert(
-                provider,
-                collect_records(&self.files, &self.sources, provider, cutoff),
-            );
-        }
+        let records: Vec<_> = changed
+            .into_par_iter()
+            .map(|provider| {
+                (
+                    provider,
+                    collect_records(&self.files, &self.sources, provider, cutoff),
+                )
+            })
+            .collect();
+        self.records.extend(records);
         self.source_stats = next_stats;
         self.source_snapshots = build_source_snapshots(
             &self.files,

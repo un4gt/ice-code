@@ -61,14 +61,12 @@ impl Service {
             loaded = state.is_some(),
             "usage cache locked"
         );
-        if state.is_none() {
-            *state = Some(cache::Cache::open(userdata)?);
-        }
-        let cache = state
-            .as_mut()
-            .ok_or_else(|| io::Error::other("Usage cache unavailable"))?;
-        let now = chrono::Utc::now().timestamp_millis();
+        let cache = match state.as_mut() {
+            Some(cache) => cache,
+            None => state.insert(cache::Cache::open(userdata)?),
+        };
         let used = cache.workspace.sync(threads)?;
+        let now = chrono::Utc::now().timestamp_millis();
         let discovered = sources::discover(userdata, config, &used, include_other)?;
         tracing::trace!(
             sources = discovered.sources.len(),
@@ -78,16 +76,12 @@ impl Service {
         if refresh {
             cache.refresh(discovered.sources, now)?;
         } else {
-            cache.select_sources(discovered.sources, now);
+            cache.select_sources(discovered.sources, now)?;
         }
         let mut snapshot = cache.snapshot(environment.clone());
-        cache.workspace.include_acp(
-            &mut snapshot,
-            userdata,
-            discovered.acp,
-            now - RETENTION_MS,
-            threads,
-        )?;
+        cache
+            .workspace
+            .include_acp(&mut snapshot, userdata, discovered.acp, now - RETENTION_MS);
         let mut providers = discovered.providers;
         for (&provider, records) in &snapshot.records {
             if !records.is_empty() {

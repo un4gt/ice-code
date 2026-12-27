@@ -17,7 +17,7 @@ use super::{
 };
 
 #[test]
-fn discover_uses_configured_or_used_providers_by_default() -> io::Result<()> {
+fn discover_only_includes_used_providers_unless_expanded() -> io::Result<()> {
     use crate::provider::{
         pi,
         registry::{self, ProviderDriver, ProviderInstanceConfig},
@@ -165,7 +165,11 @@ fn antigravity_transcript_usage_is_discovered_and_deduplicated_against_full_log(
     fs::write(logs.join("transcript.jsonl"), format!("{entry}\n"))?;
     fs::write(logs.join("transcript_full.jsonl"), format!("{entry}\n"))?;
 
-    let discovered = super::sources::discover(directory.path(), &config, &BTreeSet::new(), false)?;
+    let unused = super::sources::discover(directory.path(), &config, &BTreeSet::new(), false)?;
+    assert!(unused.providers.is_empty());
+    assert!(unused.sources.is_empty());
+    let used = BTreeSet::from(["antigravity-test".to_owned()]);
+    let discovered = super::sources::discover(directory.path(), &config, &used, false)?;
     assert!(discovered.providers.contains(&Provider::Antigravity));
     assert!(!discovered.providers.contains(&Provider::OpenCode));
     assert!(!discovered.providers.contains(&Provider::Pi));
@@ -203,11 +207,11 @@ fn cached_records_respect_the_current_source_scope_before_refresh() -> io::Resul
     drop(index);
 
     let mut index = Cache::open(directory.path())?;
-    index.select_sources(narrow.clone(), now.timestamp_millis());
+    index.select_sources(narrow.clone(), now.timestamp_millis())?;
     assert_eq!(snapshot(&index).records[&Provider::Pi].len(), 1);
     index.refresh(narrow, now.timestamp_millis() + 1)?;
     assert_eq!(snapshot(&index).records[&Provider::Pi][0].tokens[0], 8);
-    index.select_sources(broad, now.timestamp_millis() + 2);
+    index.select_sources(broad, now.timestamp_millis() + 2)?;
     assert_eq!(snapshot(&index).records[&Provider::Pi].len(), 2);
     Ok(())
 }
@@ -236,7 +240,7 @@ fn transcript_index_resumes_after_restart_and_replaces_rewritten_records() -> io
     drop(index);
 
     let mut index = Cache::open(directory.path())?;
-    index.select_sources(source.clone(), now.timestamp_millis());
+    index.select_sources(source.clone(), now.timestamp_millis())?;
     let cached = snapshot(&index);
     assert_eq!(cached.records[&Provider::Pi][0].tokens, [9, 3, 0, 2]);
     index.refresh(source.clone(), now.timestamp_millis() + 1)?;
@@ -284,7 +288,7 @@ fn transcript_index_resumes_after_restart_and_replaces_rewritten_records() -> io
     assert_eq!(snapshot(&index).records[&Provider::Pi].len(), 1);
     drop(index);
     let mut reopened = Cache::open(directory.path())?;
-    reopened.select_sources(source, now.timestamp_millis() + 7);
+    reopened.select_sources(source, now.timestamp_millis() + 7)?;
     assert_eq!(snapshot(&reopened).records[&Provider::Pi].len(), 1);
     Ok(())
 }
@@ -576,7 +580,8 @@ fn freehand_journals_share_the_incremental_index_and_deduplicate_forks() -> io::
         providers.insert("custom-name".to_owned(), instance);
         Ok(())
     })?;
-    let discovered = sources::discover(directory.path(), &config, &BTreeSet::new(), false)?;
+    let used = BTreeSet::from(["custom-name".to_owned()]);
+    let discovered = sources::discover(directory.path(), &config, &used, false)?;
     assert!(discovered.acp.is_empty());
     assert_eq!(discovered.providers, BTreeSet::from([Provider::FreeHand]));
     let now = Utc::now().timestamp_millis();
@@ -610,7 +615,7 @@ fn freehand_journals_share_the_incremental_index_and_deduplicate_forks() -> io::
         "{keepalive}"
     )?;
     let mut reopened = Cache::open(directory.path())?;
-    reopened.select_sources(discovered.sources.clone(), now);
+    reopened.select_sources(discovered.sources.clone(), now)?;
     assert_eq!(snapshot(&reopened).records[&Provider::FreeHand].len(), 1);
     reopened.refresh(discovered.sources, now)?;
     let second = snapshot(&reopened);
@@ -703,6 +708,6 @@ fn acp_workspace_counts_only_local_runs_and_keeps_instances_and_scopes_separate(
     assert_eq!(changed.sources[0].records.len(), 5);
     assert_eq!(changed.sources[0].records[4].tokens, [2, 3, 2, 4]);
     ws.threads.clear();
-    assert!(read(&ws)?.records[&Provider::Acp].is_empty());
+    assert!(!read(&ws)?.records.contains_key(&Provider::Acp));
     Ok(())
 }
