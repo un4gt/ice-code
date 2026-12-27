@@ -284,6 +284,45 @@ test("only full access enables bypass and a plan requires approval to enter its 
   assert.ok(fullArgs.includes("--allow-dangerously-skip-permissions"));
 });
 
+test("keeps the same Claude query through four background reviews and the parent's final reply", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const session = randomUUID();
+  const turn = start(host, session, "parallel review");
+  const events = await finish(host, turn, "completed");
+  const messages = events.map(event => event.message).filter(Boolean);
+  assert.deepEqual(messages.filter(m => m.type === "result").map(m => m.result),
+    ["waiting for four reviews", "two reports received", "combined review"]);
+  assert.deepEqual(messages.filter(m => m.subtype === "task_notification").map(m => [m.task_id, m.status]),
+    [["altitude", "completed"], ["efficiency", "failed"], ["simplification", "completed"], ["reuse", "completed"]]);
+  assert.ok(!messages.some(m => m.type === "user" || m.parent_tool_use_id != null));
+  assert.equal(await readFile(join(cwd, `session-${session}`), "utf8"), "parallel review\n");
+});
+
+test("an agent wait can be interrupted or explicitly released, without affecting the next turn", async (t) => {
+  const { connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const session = randomUUID();
+  for (const interrupt of [true, false]) {
+    const turn = start(host, session, "wait for agent", { resume: !interrupt });
+    while ((await host.next()).message?.type !== "result") {}
+    if (interrupt) {
+      host.send("interrupt", { turn_id: turn });
+    } else {
+      host.send("background", { turn_id: turn, request_id: randomUUID(),
+        command: { kind: "wait", ids: ["review"], waiting: false } });
+      assert.deepEqual((await host.next()).result, { matched: ["review"], unmatched: [] });
+    }
+    await finish(host, turn, interrupt ? "interrupted" : "completed");
+  }
+  const next = start(host, session, "foreground review", { resume: true });
+  const events = await finish(host, next, "completed");
+  assert.ok(events.some(event => event.message?.result === "done"));
+  assert.ok(!events.some(event => event.message?.task_id === "old"));
+});
+
 test("waits for named background tasks and stops only the named workflow", async (t) => {
   const { cwd, connect } = await workspace(t);
   const host = connect();

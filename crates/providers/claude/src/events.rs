@@ -23,7 +23,9 @@ pub(super) struct Projection {
     active_compaction: Option<String>,
     settled_compaction: Option<String>,
     seen: HashSet<String>,
-    saw_result: bool,
+    results: usize,
+    text_blocks_at_result: usize,
+    total_usage: TokenUsage,
 }
 
 #[derive(Default)]
@@ -44,7 +46,8 @@ impl Projection {
                 message["subtype"].as_str(),
                 Some("task_started" | "task_notification")
             );
-        if (!is_task_system && !message["parent_tool_use_id"].is_null())
+        if message["isReplay"] == true
+            || (!is_task_system && !message["parent_tool_use_id"].is_null())
             || message["uuid"]
                 .as_str()
                 .is_some_and(|id| !self.seen.insert(id.to_owned()))
@@ -168,19 +171,27 @@ impl Projection {
                 self.settled_compaction = None;
                 self.tool_results(turn, &message["message"]["content"], events);
             }
-            Some("result") if !self.saw_result => {
-                self.saw_result = true;
-                if self.text.is_empty()
+            Some("result") => {
+                // A native background wake is another Claude response in this
+                // Ice turn. Only fall back to result text for an unstreamed segment.
+                self.results += 1;
+                if self.text.len() == self.text_blocks_at_result
                     && message["subtype"] == "success"
                     && message["is_error"] != true
                     && let Some(text) = message["result"].as_str().filter(|text| !text.is_empty())
                 {
+                    let item_id = if self.results == 1 {
+                        format!("{}:result", turn.turn_id)
+                    } else {
+                        format!("{}:result:{}", turn.turn_id, self.results)
+                    };
                     events.push_back(ProviderEvent::TextCompleted {
                         turn: turn.clone(),
-                        item_id: format!("{}:result", turn.turn_id),
+                        item_id,
                         text: text.to_owned(),
                     });
                 }
+                self.text_blocks_at_result = self.text.len();
                 let summary = &message["iceContextUsage"];
                 if let Some(used_tokens) = summary["totalTokens"].as_u64().or(self.last_input) {
                     let max_tokens = summary["maxTokens"]
@@ -200,9 +211,10 @@ impl Projection {
                     });
                 }
                 if let Some(usage) = usage(&message["usage"]) {
+                    self.total_usage.add(usage);
                     events.push_back(ProviderEvent::Usage {
                         turn: turn.clone(),
-                        total: usage,
+                        total: self.total_usage,
                         last: usage,
                     });
                 }
@@ -490,12 +502,9 @@ impl Projection {
         }
         if !self.active_subagents.is_empty() {
             let final_status = match status {
-                TurnStatus::Completed => SubagentStatus::Completed,
                 TurnStatus::Interrupted => SubagentStatus::Interrupted,
-                TurnStatus::ProviderFailed(_)
-                | TurnStatus::Failed { .. }
-                | TurnStatus::UsageLimit { .. }
-                | TurnStatus::InvalidHistory { .. } => SubagentStatus::Failed,
+                // Closing the query gives no evidence of a child's outcome.
+                _ => SubagentStatus::Closed,
             };
             let agents: Vec<_> = self
                 .active_subagents
@@ -687,7 +696,38 @@ mod tests {
     }
 
     #[test]
-    fn finish_converges_lingering_local_agent_subagents() {
+    fn wake_results_keep_only_new_text_and_accumulate_per_response_usage() {
+        let turn = Turn {
+            thread_id: "main".into(),
+            turn_id: "turn".into(),
+        };
+        let mut projection = Projection::default();
+        let mut events = VecDeque::new();
+        for frame in [
+            json!({"type":"assistant","message":{"id":"first","content":[{"type":"text","text":"waiting"}]}}),
+            json!({"type":"result","uuid":"a","subtype":"success","result":"waiting","usage":{"input_tokens":12}}),
+            json!({"type":"result","uuid":"b","subtype":"success","result":"reviewed","usage":{"input_tokens":7}}),
+            json!({"type":"result","uuid":"b","subtype":"success","result":"reviewed","usage":{"input_tokens":7}}),
+        ] {
+            projection.message(&turn, frame, &mut events);
+        }
+        let mut texts = Vec::new();
+        let mut totals = Vec::new();
+        for event in events {
+            match event {
+                ProviderEvent::TextCompleted { text, .. } => texts.push(text),
+                ProviderEvent::Usage { total, last, .. } => {
+                    totals.push((total.input_tokens, last.input_tokens));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(texts, ["waiting", "reviewed"]);
+        assert_eq!(totals, [(12, 12), (19, 7)]);
+    }
+
+    #[test]
+    fn finishing_the_parent_does_not_claim_an_unreported_agent_succeeded() {
         let mut projection = Projection::default();
         let mut events = VecDeque::new();
         let turn = Turn {
@@ -718,6 +758,6 @@ mod tests {
         };
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].id, "agent-1");
-        assert_eq!(agents[0].status, SubagentStatus::Completed);
+        assert_eq!(agents[0].status, SubagentStatus::Closed);
     }
 }

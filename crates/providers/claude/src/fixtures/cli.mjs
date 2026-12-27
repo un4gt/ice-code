@@ -28,10 +28,10 @@ if (args[0] === "--version") {
     type: "control_request", request_id,
     request: { subtype: "can_use_tool", tool_name, input, tool_use_id: `tool-${request_id}` },
   });
-  const result = (text, is_error = false) => message({
+  const result = (text, is_error = false, fields = {}) => message({
     type: "result", subtype: "success", is_error, result: text, duration_ms: 0, duration_api_ms: 0,
     num_turns: 1, total_cost_usd: 0, usage: { input_tokens: 3, output_tokens: 1 },
-    modelUsage: {}, permission_denials: [],
+    modelUsage: {}, permission_denials: [], ...fields,
   });
   const decisions = {};
   let interrupted = false;
@@ -69,7 +69,47 @@ if (args[0] === "--version") {
       message({ type: "system", subtype: "init" });
       const text = frame.message.content.find((block) => block.type === "text")?.text ?? "";
       appendFileSync(transcript, text + "\n");
-      if (text === "workflow controls") {
+      if (text === "parallel review") {
+        const tasks = ["altitude", "efficiency", "simplification", "reuse"].map(task_id => ({
+          task_id, task_type: "local_agent", description: task_id, run_id: "02",
+        }));
+        const roster = () => message({ type: "system", subtype: "background_tasks_changed", tasks });
+        roster();
+        for (const task of tasks) {
+          message({ type: "system", subtype: "task_started", ...task, is_backgrounded: true });
+        }
+        result("waiting for four reviews");
+        const origin = { kind: "task-notification" };
+        message({ type: "system", subtype: "task_notification", task_id: "reuse", run_id: "01", status: "completed" });
+        message({ type: "assistant", parent_tool_use_id: "child", message: { content: [{ type: "text", text: "private" }] } });
+        while (tasks.length) {
+          const { task_id, run_id } = tasks.shift();
+          roster();
+          message({ type: "system", subtype: "task_notification", task_id, run_id,
+            status: task_id === "efficiency" ? "failed" : "completed" });
+          if (tasks.length === 2) message({ type: "system", subtype: "init" });
+        }
+        // The last reports arrived while Claude was still answering the first pair.
+        result("two reports received", false, { origin });
+        result("", false, { origin, num_turns: 0 });
+        message({ type: "system", subtype: "init" });
+        result("combined review", false, { origin });
+      } else if (text === "wait for agent") {
+        message({ type: "system", subtype: "task_started", task_type: "local_agent",
+          task_id: "review", is_backgrounded: true });
+        result("waiting");
+      } else if (text === "foreground review") {
+        message({ type: "system", subtype: "task_started", task_type: "local_agent",
+          task_id: "old", is_backgrounded: true, isReplay: true });
+        message({ type: "system", subtype: "task_started", task_type: "local_agent",
+          task_id: "review", is_backgrounded: false });
+        message({ type: "system", subtype: "task_notification", task_id: "review", status: "completed" });
+        message({ type: "system", subtype: "task_started", task_type: "local_agent", task_id: "legacy" });
+        message({ type: "system", subtype: "task_notification", task_id: "legacy", status: "completed" });
+        message({ type: "system", subtype: "task_started", task_type: "local_bash",
+          task_id: "dev-server", is_backgrounded: true });
+        result("done");
+      } else if (text === "workflow controls") {
         message({ type: "system", subtype: "background_tasks_changed", tasks: [{task_id:"release",task_type:"local_workflow",description:"Release"}] });
         request("approve","Bash",{command:"echo fixture"});
       } else if (text === "interact" || text === "interrupt") {

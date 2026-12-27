@@ -8,6 +8,7 @@ import { diagnostic, loadSdk, openQuery, probe, untilAbort } from "./sdk.mjs";
 const VERSION = 1;
 const SKILL_MENTION = /(^|\s)\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?:\s|$))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9:_-]*)(?=\s|$)/gu;
 const FRAME_BYTES = 4 * 1024 * 1024;
+const WAKE_START_TIMEOUT_MS = 30_000;
 const MODES = {
   supervised: "default",
   accept_edits: "acceptEdits",
@@ -165,42 +166,105 @@ async function* prompt(run, start, content) {
   await untilAbort(run.controller.signal);
 }
 
+function isAgent(task) {
+  return task.task_type === "local_agent" || task.task_type === "local_workflow";
+}
+
+function waitingFor(task) {
+  if (!task.background || task.ended) return false;
+  // A nested agent reports to its own caller. Long-running shells and monitors
+  // must never keep the parent turn open unless the user explicitly asks.
+  return task.waiting ?? (isAgent(task) && !task.nested && !task.ambient);
+}
+
+function hasWaitingTask(run) {
+  for (const task of run.tasks.values()) {
+    if (waitingFor(task)) return true;
+  }
+  return false;
+}
+
+function leaveBackground(run, task) {
+  // Older CLIs omit is_backgrounded. A task that both started and ended
+  // before the result, without ever appearing in the roster, may be foreground.
+  if (waitingFor(task) && isAgent(task) && (task.confirmedBackground || run.betweenResults)) {
+    // A report delivered during a response may already be part of it. One
+    // delivered after its result still needs a new response from the parent.
+    run.pendingReport = run.betweenResults ? "after-result" : "during-response";
+  }
+  task.background = false;
+}
+
+function observeTask(run, message, roster = false) {
+  const { task_id: id, run_id: runId } = message;
+  if (!id) return;
+  let task = run.tasks.get(id);
+  // SendMessage can resume a task with the same task_id and a new run_id.
+  if (task?.runId && runId && runId < task.runId) return;
+  if (roster || message.subtype === "task_started") {
+    if (task?.ended && ((roster && !runId) || (runId && task.runId === runId))) return;
+    if (!isAgent(message) && message.is_backgrounded === false) return;
+    if (!task || task.ended || (runId && task.runId && runId !== task.runId)) {
+      task = {};
+      run.tasks.set(id, task);
+    }
+    task.runId = runId ?? task.runId;
+    task.task_type = message.task_type ?? task.task_type;
+    task.background = roster || message.is_backgrounded !== false;
+    task.confirmedBackground ||= roster || message.is_backgrounded === true;
+    task.nested ||= Boolean(message.parent_task_id || message.parent_tool_use_id || message.spawn_depth > 1);
+    task.ambient = Boolean(message.ambient || message.skip_transcript);
+    if (isAgent(task) && (!task.reported || task.parent !== message.parent_task_id || task.title !== message.description)) {
+      task.reported = true;
+      task.parent = message.parent_task_id;
+      task.title = message.description;
+      event(run, "message", { message: {
+        type: "system", subtype: "task_started", task_id: id, task_type: task.task_type,
+        parent_task_id: task.parent, description: task.title,
+      } });
+    }
+  } else if (task && !task.ended) {
+    if (message.subtype === "task_updated") {
+      if (message.patch?.is_backgrounded) {
+        task.background = true;
+        task.confirmedBackground = true;
+      }
+      if (["completed", "failed", "killed"].includes(message.patch?.status)) {
+        leaveBackground(run, task);
+      }
+    } else if (message.subtype === "task_notification") {
+      leaveBackground(run, task);
+      task.ended = true;
+      if (isAgent(task)) {
+        event(run, "message", { message: {
+          type: "system", subtype: "task_notification", task_id: id, status: message.status,
+        } });
+      }
+    }
+  }
+}
+
 function sdkMessage(run, start, message) {
   if (message.type === "system") {
     if (message.subtype === "background_tasks_changed") {
-      const previous = run.tasks;
-      const next = new Map(message.tasks.map(task => [task.task_id, task.task_type]));
-      run.tasks = next;
-      for (const [taskId, taskType] of previous.entries()) {
-        if (!next.has(taskId) && ["local_workflow", "local_agent"].includes(taskType)) {
-          event(run, "message", {
-            message: { type: "system", subtype: "task_notification", task_id: taskId, status: "completed" },
-          });
-        }
+      const live = new Set(message.tasks.map(task => task.task_id));
+      for (const task of message.tasks) observeTask(run, task, true);
+      // The snapshot may precede the actual terminal notification. It says
+      // nothing about success, failure or cancellation.
+      for (const [id, task] of run.tasks) {
+        if (!live.has(id) && task.background) leaveBackground(run, task);
       }
-      for (const task of message.tasks) {
-        if (["local_workflow", "local_agent"].includes(task.task_type)) {
-          event(run, "message", {message:{type:"system", subtype:"task_started", ...task}});
-        }
-      }
-      for (const id of run.awaited) if (!run.tasks.has(id)) run.awaited.delete(id);
-    } else if (message.subtype === "task_started" && message.task_id && message.is_backgrounded !== false) {
-      run.tasks.set(message.task_id, message.task_type);
-    } else if (message.subtype === "task_notification") {
-      run.tasks.delete(message.task_id);
-      run.awaited.delete(message.task_id);
+    } else if (["task_started", "task_updated", "task_notification"].includes(message.subtype)) {
+      observeTask(run, message);
     }
     if (
-      ["task_started", "task_notification", "compact_boundary"].includes(message.subtype)
+      message.subtype === "compact_boundary"
       || (message.subtype === "status" && (message.status === "compacting" || message.status == null))
     ) {
       event(run, "message", { message });
     }
   }
-  if (message.parent_tool_use_id != null || message.isReplay === true) return;
-  if (message.session_id && message.session_id !== start.session_id) {
-    throw new Error("Claude returned a different session ID");
-  }
+  if (message.parent_tool_use_id != null) return;
   if (!run.confirmed && message.session_id && (
     message.type === "result" || message.type === "system" && message.subtype === "init"
   )) {
@@ -262,6 +326,34 @@ function resultStatus(result) {
   return { status: "failed", message: diagnostic(message) };
 }
 
+// Claude emits a result for each response on a streaming-input query. Once
+// the last task leaves, bound only the wait for the next response to START.
+// Neither running agents nor an active model response have this deadline.
+async function nextAfterResult(run) {
+  const waiting = hasWaitingTask(run);
+  if (run.stopping || (!waiting && !run.pendingReport)) return;
+  if (waiting) run.wakeDeadline = undefined;
+  let timer;
+  try {
+    const released = new Promise((resolve, reject) => {
+      run.release = resolve;
+      if (!waiting) {
+        run.wakeDeadline ??= Date.now() + WAKE_START_TIMEOUT_MS;
+        timer = setTimeout(() => {
+          if (run.pendingReport === "during-response") resolve();
+          else reject(new Error(
+            "Claude did not resume after its background tasks ended. Ask Claude to continue in this session.",
+          ));
+        }, run.wakeDeadline - Date.now());
+      }
+    });
+    return await Promise.race([run.query.runtime.next(), released]);
+  } finally {
+    clearTimeout(timer);
+    run.release = undefined;
+  }
+}
+
 async function turn(sdk, run, start) {
   let result;
   try {
@@ -296,20 +388,45 @@ async function turn(sdk, run, start) {
     if (run.stopping) return;
     run.query = openQuery(sdk, prompt(run, start, content), run.controller, optionsFor(run, start, sdk));
     while (true) {
-      const next = result ? await Promise.race([run.query.runtime.next(), run.released]) : await run.query.runtime.next();
+      const next = run.betweenResults ? await nextAfterResult(run) : await run.query.runtime.next();
       if (!next) break;
       if (next.done) throw new Error("Claude CLI closed the stream before sending a result");
       const message = next.value;
+      if (message.isReplay === true || (message.type === "result" && message.parent_tool_use_id != null)) continue;
+      if (message.session_id && message.session_id !== start.session_id) {
+        if ((message.type === "system" && message.subtype === "init") || message.type === "result") {
+          throw new Error("Claude returned a different session ID");
+        }
+        continue;
+      }
       if (message.type === "result") {
-        if (message.parent_tool_use_id != null || message.isReplay === true) continue;
-        run.resultSeen = true;
-        const context = run.stopping || message.is_error ? undefined : await contextSummary(run.query.runtime);
-        sdkMessage(run, start, { ...message, iceContextUsage: context });
+        const notification = message.origin?.kind === "task-notification";
+        // A zero-turn acknowledgement can arrive before the actual wake.
+        if (notification && message.subtype === "success" && !message.is_error
+            && message.num_turns === 0 && message.result === "") continue;
+        // Some CLIs send only a result, without init or a streamed response.
+        // Do not consume notifications that arrived during an earlier response.
+        if (run.betweenResults) {
+          run.pendingReport = undefined;
+          run.wakeDeadline = undefined;
+        }
+        run.betweenResults = true;
         result = run.stopping ? { status: "interrupted" } : resultStatus(message);
+        const context = result.status === "completed" && !hasWaitingTask(run) && !run.pendingReport
+          ? await contextSummary(run.query.runtime) : undefined;
+        sdkMessage(run, start, { ...message, iceContextUsage: context });
+        if (result.status !== "completed") break;
       } else {
+        if (run.betweenResults && message.parent_tool_use_id == null && (
+          message.type === "assistant" || message.type === "stream_event"
+          || message.type === "system" && (message.subtype === "init" || message.status === "requesting")
+        )) {
+          run.betweenResults = false;
+          run.pendingReport = undefined;
+          run.wakeDeadline = undefined;
+        }
         sdkMessage(run, start, message);
       }
-      if (result && (!run.awaited.size || run.stopping)) break;
       if (process.stdout.writableNeedDrain) await once(process.stdout, "drain", { signal: host.signal });
     }
   } catch (error) {
@@ -326,7 +443,7 @@ async function turn(sdk, run, start) {
       lines.close();
     }
     if (active === run) active = undefined;
-    event(run, "finished", result ?? { status: "interrupted" });
+    event(run, "finished", run.stopping ? { status: "interrupted" } : result);
   }
 }
 
@@ -334,6 +451,7 @@ function stop(run) {
   if (run.finished || run.stopping) return;
   run.stopping = true;
   cancelInteractions(run);
+  run.release?.();
   if (!run.query) run.controller.abort();
   else void run.query.runtime.interrupt().catch(() => run.controller.abort());
 }
@@ -359,8 +477,7 @@ async function main() {
     switch (frame.type) {
       case "start": {
         if (active) throw new Error("Claude already has an active turn");
-        const run = { id: frame.turn_id, controller: new AbortController(), pending: new Map(), tasks: new Map(), awaited: new Set() };
-        run.released = new Promise(resolve => { run.release = resolve; });
+        const run = { id: frame.turn_id, controller: new AbortController(), pending: new Map(), tasks: new Map() };
         active = run;
         run.done = turn(sdk, run, frame);
         break;
@@ -378,16 +495,25 @@ async function main() {
           let result = {};
           const cmd = frame.command;
           if (cmd.kind === "stop_workflow") {
-            if (run.tasks.get(cmd.id) !== "local_workflow") throw Error("No active workflow with that task id");
+            const task = run.tasks.get(cmd.id);
+            if (task?.task_type !== "local_workflow" || !task.background || task.ended) {
+              throw Error("No active workflow with that task id");
+            }
             await run.query.runtime.stopTask(cmd.id);
           } else {
-            const matched = cmd.ids.filter(id => run.tasks.has(id));
-            for (const id of matched) {
-              if (cmd.waiting) run.awaited.add(id);
-              else run.awaited.delete(id);
+            const matched = [];
+            const unmatched = [];
+            for (const id of cmd.ids) {
+              const task = run.tasks.get(id);
+              if (task?.background && !task.ended) {
+                task.waiting = cmd.waiting;
+                matched.push(id);
+              } else {
+                unmatched.push(id);
+              }
             }
-            result = { matched, unmatched: cmd.ids.filter(id => !run.tasks.has(id)) };
-            if (!cmd.waiting && !run.awaited.size && run.resultSeen) run.release();
+            result = { matched, unmatched };
+            if (matched.length && !cmd.waiting && !hasWaitingTask(run) && !run.pendingReport) run.release?.();
           }
           event(run, "background_reply", {request_id: frame.request_id, result});
         } catch (error) {

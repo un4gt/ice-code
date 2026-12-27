@@ -164,6 +164,54 @@ async fn collect(
 }
 
 #[tokio::test]
+#[ignore = "requires Node and the locked SDK installed in src/sidecar"]
+async fn background_reviews_reach_the_parent_in_one_ice_turn() -> io::Result<()> {
+    use ice::orchestration::SubagentStatus;
+
+    let directory = tempfile::tempdir()?;
+    let cwd = directory.path();
+    let config = Config {
+        claude_path: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/cli.mjs")),
+        ..Config::default()
+    };
+    let mut claude = Claude::connect(&config, cwd, cwd, "claude-fixture").await?;
+    let thread = new_thread(&mut claude, cwd).await?;
+    let turn = start(&mut claude, &thread, "parallel review").await?;
+    let (events, status) = collect(&mut claude, &turn).await?;
+    claude.shutdown().await?;
+    assert_eq!(status, TurnStatus::Completed);
+    let mut replies = Vec::new();
+    let mut agents = Vec::new();
+    for event in events {
+        match event {
+            ProviderEvent::TextCompleted { text, .. } => replies.push(text),
+            event @ ProviderEvent::Subagents { .. } => {
+                event.apply_subagents(&turn, "ice-thread", &mut agents);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        replies,
+        [
+            "waiting for four reviews",
+            "two reports received",
+            "combined review"
+        ]
+    );
+    assert_eq!(agents.len(), 4);
+    for agent in agents {
+        let expected = if agent.id == "efficiency" {
+            SubagentStatus::Failed
+        } else {
+            SubagentStatus::Completed
+        };
+        assert_eq!(agent.status, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires Node on PATH"]
 async fn probes_runtime_status_and_only_advertises_declared_model_options() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
