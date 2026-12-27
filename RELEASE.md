@@ -6,7 +6,7 @@ Linux 发布任务在 Ubuntu 24.04 运行器上启动 Ubuntu 22.04 容器，在�
 
 - **Test（`.github/workflows/test.yml`）**：在 PR、`main` 分支推送或手动触发时运行双平台工作区测试。
 - **Lint（`.github/workflows/lint.yml`）**：在 PR、`main` 分支推送或手动触发时并行运行格式检查（`Format`）、依赖禁令（`Dependency bans`）与双平台 `Clippy`。
-- **Nightly Release（`.github/workflows/release.yml`）**：当前阶段仅发布 Nightly 预发布版本，暂不发布 Stable。发版流程负责从 `un4gt/ice-code-web` 构建 Web 资源、双平台统一编译与 Velopack 打包、生成 Linux 独立 `ice-server` 归档与安装脚本，并对所有产物执行端到端冒烟验证，不执行任何 lint 或单元测试。
+- **Nightly Release（`.github/workflows/release.yml`）** 从 `un4gt/ice-code-web` 构建 Web 资源，统一编译双平台程序，使用 Velopack 打包 Windows 和 Linux AppImage，使用 nFPM 生成 Linux 原生包，同时生成独立 `ice-server` 归档与安装脚本。当前只发布 Nightly。发布流程执行冒烟验证，lint 和单元测试由独立工作流负责。
 
 | 频道 | 触发方式 | GitHub Release |
 | --- | --- | --- |
@@ -22,12 +22,28 @@ Desktop 和独立 Server 首次打开旧工作区时，会将 `userdata/workspac
 
 ## Desktop（含内置 `ice` CLI）
 
-Desktop 使用 **Velopack** 打包并内置增量自更新，随包附带外部语法动态库（15 种内置语法）、无重复内嵌前端的同版本 `ice` CLI 以及外置浏览器 Web 前端资产（`web-dist/`）：
+所有 Desktop 版本均附带外部语法动态库（15 种内置语法）、同版本 `ice` CLI 和外置浏览器 Web 前端资源（`web-dist/`）。在 **Settings → About** 可以安装或移除当前用户的 `ice` 命令。运行 `ice-desktop --check-grammars` 可验证语法配置。
 
 - **Windows**：下载并双击 `IceCode-win-Setup.exe` 安装（默认安装至当前用户目录 `%LocalAppData%\IceCode` 或自动回填已有安装位置，安装向导支持直接编辑或浏览修改目录，无需提权即可保留桌面/开始菜单快捷方式、卸载入口与应用内增量自更新；命令行同样支持 `--silent` 与 `--installto <DIR>`；包内随附精简版 Linux `wsl/ice-server` 供 WSL 后端使用）。更新元数据仅发布 `IceCode-<version>-full.nupkg` 与 `releases.win.json`（不冗余发布 Portable 压缩包与旧版 Squirrel `RELEASES`）。
-- **Linux**：下载 `IceCode.AppImage`，赋予执行权限后直接运行；更新元数据为 `IceCode-<version>-linux-full.nupkg` 与 `releases.linux.json`。
+- **Linux AppImage** 下载 `IceCode.AppImage`，执行 `chmod +x IceCode.AppImage` 后直接运行。更新使用 `IceCode-<version>-linux-full.nupkg` 与 `releases.linux.json`。
 
-可在 **Settings → About** 中一键安装/移除 `ice` 命令行工具，或在应用内检查与下载 Velopack 更新（启动约 15 秒后自动检查，之后每 4 小时检查一次；确认重启后由 Velopack 完成原子替换并自动重启）。`ice-desktop --check-grammars` 可验证全部 15 种语法配置。
+Windows 安装版和 AppImage 支持应用内更新。启动约 15 秒后自动检查，之后每 4 小时检查一次。单次检查包含重定向、读取清单和镜像回退，合计最多 20 秒，其中 CNB 最多占用 8 秒。超时后可以手动重试。安装包下载有独立的超时限制。确认重启后，Velopack 替换应用并重启。
+
+### Linux 原生安装包
+
+适用于 x86-64、glibc 2.35 及以上和 OpenSSL 3。原生包目前未签名。请从同一次 Release 下载对应文件与 `SHA256SUMS`，在下载目录运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选文件显示 `OK`。下表中的文件名需要换成实际下载的文件名。
+
+| 系统 | 包格式 | 安装或升级 | 卸载 |
+| --- | --- | --- | --- |
+| Ubuntu 22.04+、Debian 12+ | DEB | `sudo apt install ./ice-code_版本_amd64.deb` | `sudo apt remove ice-code` |
+| Fedora 等兼容系统 | RPM | `sudo dnf install ./ice-code-版本.x86_64.rpm` | `sudo dnf remove ice-code` |
+| Arch Linux 及兼容系统 | pacman | `sudo pacman -U ./ice-code-版本-x86_64.pkg.tar.zst` | `sudo pacman -R ice-code` |
+
+安装后从应用菜单打开 **Ice Code**，或执行 `ice-desktop`。程序位于 `/usr/lib/ice-code/`，安装包提供 `/usr/bin/ice-desktop`，保留用户对 `ice` 命令的选择。升级前退出应用，下载同格式新版并再次安装。当前仅分发本地安装包，未配置 APT、DNF 或 pacman 软件源，也未发布到 AUR。卸载保留用户的 `~/.ice` 目录。
+
+`scripts/ci/linux_packages.py` 和 [Velopack 的 Linux 打包流程](https://docs.velopack.io/packaging/operating-systems/linux) 复用同一次编译的产物。构建机使用固定版本、校验 SHA-256 的 [nFPM](https://nfpm.goreleaser.com/docs/configuration/)。DEB 和 RPM 的 Nightly 修订号为 `0.nightly.日期.运行号.重试号`，Arch 将 `nightly.日期.运行号.重试号` 紧接在基础版本后并保留数字修订号。三种格式都将同版本的正式版排在 Nightly 之后。
+
+发布前逐包读取包名、版本和架构，解包验证桌面入口、图标、语法库与 CLI 的 Web 服务。原生包随版本一起发布并计入 `SHA256SUMS`。启用 CNB 时同步到对应版本，`ice-nightly` 仅发布 Velopack 更新索引。
 
 ## Linux 独立 Server（`ice-server`）
 
@@ -39,4 +55,4 @@ Desktop 使用 **Velopack** 打包并内置增量自更新，随包附带外部�
   ```
 - **手动解压**：下载 `ice-server-x86_64-unknown-linux-gnu.tar.gz`，按 `SHA256SUMS` 校验后解压使用。升级前请先停止正在运行的 `ice-server` 进程。
 
-CI 使用 `GITHUB_REPOSITORY` 设置编译时的 `ICE_RELEASE_REPOSITORY`。发布成功后，工作流会自动清理本次运行的临时产物 `windows-stage`、`release-linux` 和 `release-windows`。发布失败时，这些产物保留 1 天供排障使用。
+CI 使用 `GITHUB_REPOSITORY` 设置编译时的 `ICE_RELEASE_REPOSITORY`。发布成功后，工作流会自动清理本次运行的临时产物 `windows-stage`、`windows-resources`、`release-linux` 和 `release-windows`。发布失败时，这些产物保留 1 天供排障使用。

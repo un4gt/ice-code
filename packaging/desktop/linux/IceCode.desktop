@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Ice Code
+Comment=Work with coding agents in your projects
+Comment[zh_CN]=在项目中与编程助手协作
+Exec=ice-desktop
+Icon=IceCode
+Terminal=false
+Categories=Development;
+StartupWMClass=IceCode

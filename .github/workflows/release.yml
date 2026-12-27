@@ -68,8 +68,8 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl file git libicu70 python-is-python3 \
-            python3-tomli squashfs-tools sudo unzip xz-utils zstd
+            build-essential ca-certificates curl desktop-file-utils file git libarchive-tools \
+            libicu70 python-is-python3 python3-tomli rpm squashfs-tools sudo unzip xz-utils zstd
           curl -fsSL --retry 3 -o /tmp/rustup-init \
             https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
           echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init' | sha256sum -c -
@@ -103,8 +103,8 @@ jobs:
             bun run build
           )
           test -s web-source/apps/web/dist/index.html
-          mkdir -p upload/_internal
-          tar -C web-source/apps/web/dist -czf upload/_internal/web.tar.gz .
+          mkdir -p windows-resources
+          tar -C web-source/apps/web/dist -czf windows-resources/web.tar.gz .
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
           VITE_RELEASE_CHANNEL: nightly
@@ -120,6 +120,13 @@ jobs:
         run: |
           dotnet tool install -g vpk --version 1.2.161
           python -c 'import os, pathlib; open(os.environ["GITHUB_PATH"], "a", encoding="utf8").write(str(pathlib.Path.home() / ".dotnet" / "tools") + "\n")'
+      - name: Install nFPM for native Linux packages
+        run: |
+          curl -fsSL --retry 3 --max-time 120 -o /tmp/nfpm.tar.gz \
+            https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz
+          echo '494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  /tmp/nfpm.tar.gz' | sha256sum -c -
+          tar --no-same-owner -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          nfpm --version
       - name: Prepare manifests
         run: python scripts/ci/release.py --prepare "$VERSION"
       - name: Build Desktop, lean CLI/WSL server, and standalone Linux server
@@ -138,8 +145,18 @@ jobs:
         run: |
           python scripts/ci/velopack_desktop.py desktop-stage upload/velopack "$TARGET" "$VERSION" \
             --web-dir web-source/apps/web/dist
-          mkdir -p upload/_internal
-          gzip -c desktop-stage/ice-server > upload/_internal/wsl-ice-server.gz
+          gzip -c desktop-stage/ice-server > windows-resources/wsl-ice-server.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-resources
+          path: windows-resources/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+      - name: Package and verify DEB, RPM and Arch Linux Desktop
+        run: |
+          python scripts/ci/linux_packages.py desktop-stage upload/native "$TARGET" "$VERSION" \
+            --web-dir web-source/apps/web/dist
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
@@ -229,13 +246,13 @@ jobs:
           path: desktop-stage
       - uses: actions/download-artifact@v4
         with:
-          name: release-linux
-          path: linux-artifacts
+          name: windows-resources
+          path: windows-resources
       - name: Package and verify Windows Desktop with Velopack
         run: |
           python scripts/ci/velopack_desktop.py desktop-stage upload/velopack "$TARGET" "$VERSION" \
-            --web-tar linux-artifacts/_internal/web.tar.gz \
-            --wsl-server linux-artifacts/_internal/wsl-ice-server.gz
+            --web-tar windows-resources/web.tar.gz \
+            --wsl-server windows-resources/wsl-ice-server.gz
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -270,6 +287,7 @@ jobs:
           set -euo pipefail
           mkdir -p release
           mv downloaded/velopack/* release/
+          mv downloaded/native/* release/
           mv downloaded/ice-server-x86_64-unknown-linux-gnu.tar.gz release/
           rm -rf downloaded
           python scripts/ci/collect.py installer release/ice-server-installer.sh \

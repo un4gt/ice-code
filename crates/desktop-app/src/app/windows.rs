@@ -368,6 +368,12 @@ fn main_settings(size: Size, position: Option<Point>) -> window::Settings {
             undecorated_shadow: true,
             ..Default::default()
         },
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            // Both the native launcher and Velopack use IceCode.desktop.
+            application_id: "IceCode".to_owned(),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
