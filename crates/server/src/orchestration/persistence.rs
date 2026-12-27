@@ -8,8 +8,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ice::orchestration::{HistoryReader, Project, Run, Thread, ThreadIndex, Workspace};
-use rusqlite::{Connection, Transaction, params};
+use ice::orchestration::{
+    HistoryReader, Project, RunUsage, Thread, ThreadIndex, UsageReader, Workspace,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 
 #[cfg(test)]
@@ -37,9 +39,24 @@ const SCHEMA: &str = "
     PRAGMA user_version = 1;
 ";
 
+// A derived cache. Invalidate it in the same transaction as the original runs,
+// including when an older application edits a workspace created by this build.
+const USAGE_CACHE: &str = "
+    CREATE TABLE IF NOT EXISTS thread_usage (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        data BLOB NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS usage_after_run_insert AFTER INSERT ON runs
+    BEGIN DELETE FROM thread_usage WHERE thread_id = NEW.thread_id; END;
+    CREATE TRIGGER IF NOT EXISTS usage_after_run_update AFTER UPDATE ON runs
+    BEGIN DELETE FROM thread_usage WHERE thread_id IN (OLD.thread_id, NEW.thread_id); END;
+    CREATE TRIGGER IF NOT EXISTS usage_after_run_delete AFTER DELETE ON runs
+    BEGIN DELETE FROM thread_usage WHERE thread_id = OLD.thread_id; END;
+";
+
 pub(super) struct WorkspaceDb {
     connection: Connection,
-    reader: HistoryReader,
+    reader: Readers,
     committed: CommittedRows,
 }
 
@@ -102,6 +119,9 @@ impl WorkspaceDb {
             };
             (committed, workspace)
         };
+        connection
+            .execute_batch(USAGE_CACHE)
+            .map_err(io::Error::other)?;
         Ok((
             Self {
                 connection,
@@ -142,9 +162,8 @@ impl WorkspaceDb {
             for thread in settled {
                 let mut summary = thread_header(&thread);
                 summary.runs.extend(thread.runs.last().cloned());
-                workspace
-                    .threads
-                    .defer(Arc::new(summary), thread.runs.len(), self.reader.clone());
+                self.reader
+                    .defer(&mut workspace.threads, summary, thread.runs.len());
             }
             self.committed.threads = workspace.threads.clone();
             self.committed.threads.trim(0, None);
@@ -291,7 +310,7 @@ fn load(db: &Connection) -> io::Result<Workspace> {
     load_directory(db, &history_reader(db)?)
 }
 
-fn load_directory(db: &Connection, reader: &HistoryReader) -> io::Result<Workspace> {
+fn load_directory(db: &Connection, reader: &Readers) -> io::Result<Workspace> {
     let state = |key: &str| -> io::Result<String> {
         db.query_row("SELECT payload FROM state WHERE key = ?1", [key], |row| {
             row.get(0)
@@ -328,9 +347,7 @@ fn load_directory(db: &Connection, reader: &HistoryReader) -> io::Result<Workspa
             .map_err(io::Error::other)?;
         thread.runs.push(serde_json::from_str(&payload)?);
         if count > 1 && can_defer(&thread) {
-            workspace
-                .threads
-                .defer(Arc::new(thread), count, reader.clone());
+            reader.defer(&mut workspace.threads, thread, count);
         } else {
             if count > 1 {
                 thread.runs = read_runs(db, &id, count)?.0;
@@ -367,7 +384,23 @@ fn invalid_history(id: &str) -> io::Error {
     )
 }
 
-fn history_reader(db: &Connection) -> io::Result<HistoryReader> {
+struct Readers {
+    history: HistoryReader,
+    usage: UsageReader,
+}
+
+impl Readers {
+    fn defer(&self, threads: &mut ThreadIndex, summary: Thread, count: usize) {
+        threads.defer_with_usage(
+            Arc::new(summary),
+            count,
+            self.history.clone(),
+            Some(self.usage.clone()),
+        );
+    }
+}
+
+fn history_reader(db: &Connection) -> io::Result<Readers> {
     let path = db
         .path()
         .ok_or_else(|| io::Error::other("Missing workspace database path"))?;
@@ -375,31 +408,85 @@ fn history_reader(db: &Connection) -> io::Result<HistoryReader> {
         Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(io::Error::other)?,
     );
-    Ok(Arc::new(move |id, count| {
+    let usage_db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(io::Error::other)?;
+    // Never wait for the workspace writer while holding a history revision lock.
+    usage_db
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(io::Error::other)?;
+    let usage_reader = Mutex::new(usage_db);
+    let usage: UsageReader = Arc::new(move |id, count| {
+        let db = usage_reader
+            .lock()
+            .map_err(|_| io::Error::other("History database unavailable"))?;
+        read_usage(&db, id, count)
+    });
+    let history: HistoryReader = Arc::new(move |id, count| {
         let db = reader
             .lock()
             .map_err(|_| io::Error::other("History database unavailable"))?;
         read_runs(&db, id, count).inspect_err(|error| {
             tracing::error!(thread_id = id, %error, "could not load thread history");
         })
-    }))
+    });
+    Ok(Readers { history, usage })
 }
 
-fn read_runs(db: &Connection, id: &str, count: usize) -> io::Result<(Vec<Run>, usize)> {
+fn read_usage(db: &Connection, id: &str, count: usize) -> io::Result<Vec<RunUsage>> {
+    let tx = db.unchecked_transaction().map_err(io::Error::other)?;
+    let cached: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT data FROM thread_usage WHERE thread_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    if let Some(data) = cached
+        && let Ok(runs) = serde_json::from_slice::<Vec<RunUsage>>(&data)
+        && runs.len() == count
+    {
+        return Ok(runs);
+    }
+    // Old workspaces and edited threads need one projection. A concurrent
+    // commit can prevent upgrading this read transaction; the result is still valid.
+    let (runs, _) = read_runs::<RunUsage>(&tx, id, count)?;
+    let data = serde_json::to_vec(&runs)?;
+    if let Err(error) = tx
+        .execute(
+            "INSERT OR REPLACE INTO thread_usage(thread_id, data) VALUES (?1, ?2)",
+            params![id, data],
+        )
+        .and_then(|_| tx.commit())
+    {
+        tracing::debug!(%error, "Skipping usage cache write");
+    }
+    Ok(runs)
+}
+
+fn read_runs<T: DeserializeOwned>(
+    db: &Connection,
+    id: &str,
+    count: usize,
+) -> io::Result<(Vec<T>, usize)> {
     let mut statement = db
         .prepare("SELECT ordinal, payload FROM runs WHERE thread_id=?1 ORDER BY ordinal")
         .map_err(io::Error::other)?;
     let mut rows = statement.query([id]).map_err(io::Error::other)?;
     let mut runs = Vec::with_capacity(count);
-    let mut bytes = count.saturating_mul(size_of::<Run>());
+    let mut bytes = count.saturating_mul(size_of::<T>());
     while let Some(row) = rows.next().map_err(io::Error::other)? {
         let ordinal: i64 = row.get(0).map_err(io::Error::other)?;
         if ordinal != runs.len() as i64 {
             return Err(invalid_history(id));
         }
-        let payload: String = row.get(1).map_err(io::Error::other)?;
+        let payload = row
+            .get_ref(1)
+            .map_err(io::Error::other)?
+            .as_bytes()
+            .map_err(io::Error::other)?;
         bytes = bytes.saturating_add(payload.len());
-        runs.push(serde_json::from_str(&payload)?);
+        runs.push(serde_json::from_slice(payload)?);
     }
     if runs.len() != count {
         return Err(invalid_history(id));

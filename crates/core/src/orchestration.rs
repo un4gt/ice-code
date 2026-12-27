@@ -14,7 +14,7 @@ pub use search::{MessageMatch, message_matches};
 mod side_chat;
 mod subagents;
 mod thread_index;
-pub use thread_index::{HistoryReader, ThreadIndex};
+pub use thread_index::{HistoryReader, RunUsage, ThreadIndex, UsageReader};
 mod threads;
 
 pub use conversation::{

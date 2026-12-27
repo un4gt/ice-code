@@ -3315,6 +3315,7 @@ dependencies = [
  "percent-encoding",
  "portable-pty",
  "pulldown-cmark 0.12.2",
+ "rayon",
  "regex",
  "ring",
  "rmcp",

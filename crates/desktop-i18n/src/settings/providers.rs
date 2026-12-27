@@ -234,7 +234,7 @@ const EN: Text = Text {
 
     usage_group: "Usage",
     include_other_usage_title: "Include other provider usage",
-    include_other_usage_desc: "Include history from disabled or unconfigured providers and other local CLI directories.",
+    include_other_usage_desc: "By default, Ice counts all native history for providers used in Ice. Turn this on to include unused or disabled providers and other local CLI directories.",
     compact_idle_title: "Compact idle threads",
     compact_idle_env_desc: "Default idle compaction behavior for Claude instances.",
     compact_idle_instance_desc: "When to compact an idle thread over 200,000 tokens.",
@@ -405,7 +405,7 @@ const ZH_CN: Text = Text {
 
     usage_group: "用量",
     include_other_usage_title: "包含其他 Provider 用量",
-    include_other_usage_desc: "纳入已停用或未配置 Provider 及其他本地 CLI 目录的历史用量。",
+    include_other_usage_desc: "默认统计在 Ice 中用过的 Provider 的全部原生历史。开启后也会统计未使用或已停用的 Provider 及其他本地 CLI 目录。",
     compact_idle_title: "压缩空闲会话",
     compact_idle_env_desc: "Claude 实例默认的空闲会话压缩策略。",
     compact_idle_instance_desc: "当空闲会话超过 200,000 tokens 时何时自动压缩。",

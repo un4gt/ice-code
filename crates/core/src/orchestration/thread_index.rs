@@ -10,9 +10,36 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 
-use super::{Run, Thread};
+use super::{ModelSelection, Run, Thread, TokenUsage};
 
 pub type HistoryReader = Arc<dyn Fn(&str, usize) -> io::Result<(Vec<Run>, usize)> + Send + Sync>;
+pub type UsageReader = Arc<dyn Fn(&str, usize) -> io::Result<Vec<RunUsage>> + Send + Sync>;
+
+/// Only the fields needed for provider discovery and usage accounting.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RunUsage {
+    pub model: ModelSelection,
+    pub provider_thread_id: Option<String>,
+    pub provider_turn_id: Option<String>,
+    pub token_usage: Option<TokenUsage>,
+    pub requested_at: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+impl From<&Run> for RunUsage {
+    fn from(run: &Run) -> Self {
+        Self {
+            model: run.model.clone(),
+            provider_thread_id: run.provider_thread_id.clone(),
+            provider_turn_id: run.provider_turn_id.clone(),
+            token_usage: run.token_usage,
+            requested_at: run.requested_at.clone(),
+            started_at: run.started_at.clone(),
+            completed_at: run.completed_at.clone(),
+        }
+    }
+}
 
 const HISTORY_BUDGET: usize = 12 * 1024 * 1024;
 
@@ -49,6 +76,7 @@ struct History {
     count: usize,
     items: OnceLock<usize>,
     read: HistoryReader,
+    usage: Option<UsageReader>,
     version: Mutex<Version>,
 }
 
@@ -137,10 +165,21 @@ impl ThreadIndex {
     /// Only durable, inactive threads may be deferred. The final run remains
     /// available for ordering, badges and workspace recovery.
     pub fn defer(&mut self, summary: Arc<Thread>, count: usize, read: HistoryReader) {
+        self.defer_with_usage(summary, count, read, None);
+    }
+
+    pub fn defer_with_usage(
+        &mut self,
+        summary: Arc<Thread>,
+        count: usize,
+        read: HistoryReader,
+        usage: Option<UsageReader>,
+    ) {
         let mut entry = Entry::new(summary);
         entry.history = Some(Arc::new(History {
             count,
             read,
+            usage,
             version: Mutex::default(),
             items: OnceLock::new(),
         }));
@@ -153,6 +192,28 @@ impl ThreadIndex {
 
     pub fn summary(&self, id: &str) -> Option<&Arc<Thread>> {
         self.entries.get(id).map(|entry| &entry.summary)
+    }
+
+    /// Use the same revision as full history, even when a newer snapshot has
+    /// already replaced the durable rows. Never admit details to the cache.
+    pub fn usage_runs(&self, id: &str) -> io::Result<Vec<RunUsage>> {
+        let entry = self
+            .entries
+            .get(id)
+            .ok_or_else(|| io::Error::other("Thread not found"))?;
+        if let Some(history) = &entry.history
+            && let Some(read) = &history.usage
+        {
+            let version = history
+                .version
+                .lock()
+                .map_err(|_| io::Error::other("History unavailable"))?;
+            if let Some(thread) = version.shared.upgrade() {
+                return Ok(thread.runs.iter().map(RunUsage::from).collect());
+            }
+            return read(id, history.count);
+        }
+        Ok(entry.read_once()?.runs.iter().map(RunUsage::from).collect())
     }
 
     /// Remote workspace snapshots show a count but do not need to retain all

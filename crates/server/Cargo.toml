@@ -36,6 +36,7 @@ memchr = "2"
 lol_html = "2"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.12", default-features = false }
+rayon = "1"
 regex = "1"
 roxmltree = "0.20"
 mime_guess = "2"
