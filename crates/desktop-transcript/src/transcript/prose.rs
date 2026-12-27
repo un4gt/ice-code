@@ -1044,8 +1044,8 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         });
         let tt = i18n::transcript();
         let status = match self.images.get(url) {
-            Some(media::ImageState::Ready(handle)) => {
-                return gallery::thumbnail(media::picture(handle, 560.0, 360.0), inspect);
+            Some(media::ImageState::Ready(preview)) => {
+                return gallery::thumbnail(media::picture(&preview.handle, 560.0, 360.0), inspect);
             }
             Some(media::ImageState::Deferred) => tt.load_external_image,
             Some(media::ImageState::Failed(_)) => tt.image_unavailable,

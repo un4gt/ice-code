@@ -1,7 +1,11 @@
 use ice_ui::Element;
 use iced::{
-    Center, Color, ContentFit, Fill, Size, Task, border,
-    widget::{Space, Stack, button, column, container, image, mouse_area, opaque, row, text},
+    Center, Color, ContentFit, Fill, Size, Task,
+    advanced::image::Id as ImageId,
+    border,
+    widget::{
+        Space, Stack, button, column, container, image, mouse_area, opaque, row, sensor, text,
+    },
     window,
 };
 use shadcn_iced::{
@@ -10,12 +14,14 @@ use shadcn_iced::{
 };
 use uuid::Uuid;
 
-use super::transcript::media::ImageState;
+use super::transcript::media::{ImageState, Original};
 use crate::i18n;
 pub use ice_desktop_client::gallery::*;
 #[derive(Clone, Debug)]
 pub enum Event {
     Backdrop(Uuid, Option<image::Handle>),
+    LoadDetail(ImageId, Original),
+    DetailLoaded(ImageId, Option<image::Handle>),
     Close,
     Step(bool),
     Retry,
@@ -35,6 +41,13 @@ pub struct Gallery {
     pub request: Uuid,
     capturing: bool,
     background: Option<image::Handle>,
+    detail: Option<Detail>,
+}
+
+struct Detail {
+    preview: ImageId,
+    handle: Option<image::Handle>,
+    _task: iced::task::Handle,
 }
 
 impl Gallery {
@@ -63,6 +76,7 @@ impl Gallery {
                 request,
                 capturing: true,
                 background: None,
+                detail: None,
             },
             capture,
         )
@@ -72,6 +86,32 @@ impl Gallery {
         if request == self.request {
             self.background = image;
             self.capturing = false;
+        }
+    }
+
+    pub fn step(&mut self, forward: bool) {
+        self.detail = None;
+        self.selection.step(forward);
+    }
+
+    pub fn load_detail(&mut self, id: ImageId, original: Original) -> Task<Event> {
+        let (task, cancel) = Task::perform(original.decode(), move |handle| {
+            Event::DetailLoaded(id, handle)
+        })
+        .abortable();
+        self.detail = Some(Detail {
+            preview: id,
+            handle: None,
+            _task: cancel.abort_on_drop(),
+        });
+        task
+    }
+
+    pub fn detail_loaded(&mut self, id: ImageId, handle: Option<image::Handle>) {
+        if let Some(detail) = &mut self.detail
+            && detail.preview == id
+        {
+            detail.handle = handle;
         }
     }
 
@@ -105,21 +145,30 @@ impl Gallery {
         let pt = i18n::panels();
         let item = self.selection.current()?;
         let multiple = self.selection.items.len() > 1;
-        let handle = if let Source::Diagram(handle) = &item.source {
-            Some(handle.clone())
-        } else if let Some(ImageState::Ready(handle)) = markdown {
-            Some(handle.clone())
-        } else {
-            item.source
-                .path()
-                .filter(|path| path.is_file())
-                .map(image::Handle::from_path)
-        };
-        let media: Element<'_, Event> = if let Some(handle) = handle {
+        let picture = |handle: image::Handle| {
             image(handle)
                 .content_fit(ContentFit::ScaleDown)
                 .border_radius(8)
-                .into()
+        };
+        let media: Element<'_, Event> = if let Source::Diagram(handle) = &item.source {
+            picture(handle.clone()).into()
+        } else if let Some(ImageState::Ready(preview)) = markdown {
+            let id = preview.handle.id();
+            if let Some(detail) = &self.detail
+                && detail.preview == id
+            {
+                let handle = detail.handle.as_ref().unwrap_or(&preview.handle);
+                picture(handle.clone()).into()
+            } else if let Some(original) = &preview.original {
+                sensor(picture(preview.handle.clone()))
+                    .key(id)
+                    .on_show(move |_| Event::LoadDetail(id, original.clone()))
+                    .into()
+            } else {
+                picture(preview.handle.clone()).into()
+            }
+        } else if let Some(path) = item.source.path().filter(|path| path.is_file()) {
+            picture(image::Handle::from_path(path)).into()
         } else if matches!(markdown, Some(ImageState::Deferred)) {
             control(text(i18n::transcript().load_external_image), Event::Retry).into()
         } else if let Some(ImageState::Failed(error)) = markdown {

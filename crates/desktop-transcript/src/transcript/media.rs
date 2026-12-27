@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -25,6 +25,7 @@ use super::Message;
 pub use ice_desktop_client::images::{IMAGE_BYTES, decode_thumbnail, decode_with_bounds};
 const MAX_PREVIEW_WIDTH: u32 = 1120;
 const MAX_PREVIEW_HEIGHT: u32 = 720;
+const MAX_GALLERY_EDGE: u32 = 4096;
 const CACHE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 128;
 
@@ -47,8 +48,55 @@ pub struct Images {
 pub enum ImageState {
     Deferred,
     Loading(Uuid),
-    Ready(Handle),
+    Ready(Preview),
     Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Preview {
+    pub(crate) handle: Handle,
+    pub(crate) original: Option<Original>,
+}
+
+#[derive(Clone)]
+pub struct Original {
+    encoded: Arc<Vec<u8>>,
+    is_svg: bool,
+}
+
+impl std::fmt::Debug for Original {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Original")
+            .field("bytes", &self.encoded.len())
+            .finish()
+    }
+}
+
+impl Original {
+    pub(crate) async fn decode(self) -> Option<Handle> {
+        // A blocking decode can outlive the gallery task when stepping through images.
+        static DECODER: Semaphore = Semaphore::const_new(1);
+        let permit = DECODER.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decode_with_bounds(
+                self.encoded.as_slice(),
+                self.is_svg,
+                MAX_GALLERY_EDGE,
+                MAX_GALLERY_EDGE,
+                false,
+            )
+        })
+        .await
+        .ok()?
+        .ok()
+    }
+}
+
+impl Preview {
+    fn cache_bytes(&self) -> usize {
+        rgba_bytes(&self.handle) + self.original.as_ref().map_or(0, |o| o.encoded.capacity())
+    }
 }
 
 pub(super) fn picture(handle: &Handle, width: f32, height: f32) -> Element<'_, Message> {
@@ -165,14 +213,14 @@ impl Images {
         &mut self,
         source: String,
         request: Uuid,
-        result: Result<Handle, String>,
+        result: Result<Preview, String>,
     ) -> bool {
         if !matches!(self.entries.get(&source), Some(ImageState::Loading(id)) if *id == request) {
             return false;
         }
         let state = match result {
             Ok(image) => {
-                self.cached_bytes = self.cached_bytes.saturating_add(rgba_bytes(&image));
+                self.cached_bytes = self.cached_bytes.saturating_add(image.cache_bytes());
                 ImageState::Ready(image)
             }
             Err(error) => ImageState::Failed(error),
@@ -211,8 +259,8 @@ impl Images {
     }
 
     fn remove_entry(&mut self, source: &str) {
-        if let Some(ImageState::Ready(handle)) = self.entries.remove(source) {
-            self.cached_bytes = self.cached_bytes.saturating_sub(rgba_bytes(&handle));
+        if let Some(ImageState::Ready(preview)) = self.entries.remove(source) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(preview.cache_bytes());
         }
         if let Some(pos) = self.order.iter().position(|item| item == source) {
             self.order.remove(pos);
@@ -229,8 +277,8 @@ impl Images {
                 self.order.push_back(oldest);
                 break;
             }
-            if let Some(ImageState::Ready(handle)) = self.entries.remove(&oldest) {
-                self.cached_bytes = self.cached_bytes.saturating_sub(rgba_bytes(&handle));
+            if let Some(ImageState::Ready(preview)) = self.entries.remove(&oldest) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(preview.cache_bytes());
             }
         }
     }
@@ -292,7 +340,7 @@ async fn load_image(
     userdata: Option<&Path>,
     image_directories: &[PathBuf],
     remote: Option<(Remote, String)>,
-) -> Result<Handle, String> {
+) -> Result<Preview, String> {
     static LOADERS: Semaphore = Semaphore::const_new(4);
     let _permit = LOADERS.acquire().await.map_err(|error| error.to_string())?;
     if let Some(data) = source.strip_prefix("data:image/") {
@@ -310,7 +358,12 @@ async fn load_image(
         };
         let svg = kind.starts_with("svg+xml");
         return tokio::task::spawn_blocking(move || {
-            decode_with_bounds(bytes, svg, 4096, 4096, false)
+            decode_with_bounds(bytes, svg, MAX_GALLERY_EDGE, MAX_GALLERY_EDGE, false).map(
+                |handle| Preview {
+                    handle,
+                    original: None,
+                },
+            )
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -446,8 +499,17 @@ async fn read_image(file: tokio::fs::File, path: &Path) -> io::Result<(Vec<u8>, 
     Ok((bytes, is_svg))
 }
 
-fn decode(bytes: Vec<u8>, is_svg: bool) -> Result<Handle, String> {
-    decode_with_bounds(bytes, is_svg, MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT, false)
+fn decode(bytes: Vec<u8>, is_svg: bool) -> Result<Preview, String> {
+    let handle = decode_with_bounds(&bytes, is_svg, MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT, false)?;
+    // Only a preview that reached a size limit can have lost detail. Retain the
+    // encoded source in the same LRU so opening it never re-fetches a remote URL.
+    let at_limit = matches!(handle, Handle::Rgba { width, height, .. }
+        if width == MAX_PREVIEW_WIDTH || height == MAX_PREVIEW_HEIGHT);
+    let original = at_limit.then(|| Original {
+        encoded: Arc::new(bytes),
+        is_svg,
+    });
+    Ok(Preview { handle, original })
 }
 
 #[cfg(test)]
@@ -495,7 +557,7 @@ mod tests {
         let source = url.as_str();
         let mut images = Images::default();
         images.set_directories(Some(&project), None, vec![directory]);
-        let handle = load_image(
+        let preview = load_image(
             source,
             Some(&project),
             None,
@@ -503,10 +565,11 @@ mod tests {
             None,
         )
         .await?;
-        assert_eq!(rgba_bytes(&handle), 44 * 32 * 4);
+        assert_eq!(preview.cache_bytes(), 44 * 32 * 4);
+        assert!(preview.original.is_none());
         images
             .entries
-            .insert(source.into(), ImageState::Ready(handle));
+            .insert(source.into(), ImageState::Ready(preview));
         images.set_directories(Some(&project), None, vec![root.join("other")]);
         assert!(images.get(source).is_none());
         assert!(
@@ -543,13 +606,13 @@ mod tests {
             file_link_path(file_url.as_str()).as_deref(),
             Some(path.as_path())
         );
-        let handle = load_image(source, Some(directory.path()), None, &[], None).await?;
+        let preview = load_image(source, Some(directory.path()), None, &[], None).await?;
         let document = markdown::Content::parse(&format!("![Local image]({source})"));
         assert!(document.images().contains(source));
         let mut images = Images::default();
         images
             .entries
-            .insert(source.into(), ImageState::Ready(handle));
+            .insert(source.into(), ImageState::Ready(preview));
         let appearance = Appearance::Light;
         let colors = appearance.colors();
         let code = Default::default();
@@ -646,7 +709,7 @@ mod tests {
         let url = Url::from_file_path(project.join(source)).map_err(|_| "invalid fixture URL")?;
         for href in [source, url.as_str()] {
             let image = load_image(href, Some(&project), None, &[], None).await?;
-            assert_eq!(rgba_bytes(&image), 44 * 32 * 4);
+            assert_eq!(image.cache_bytes(), 44 * 32 * 4);
         }
         assert!(load_file(source, Some(&other), None, &[]).await.is_err());
         for outside in [
@@ -679,8 +742,8 @@ mod tests {
         let source = document.images().iter().next().ok_or("missing image")?;
         let project = Some(workspace.path());
         let local = Some(userdata.path());
-        let handle = load_image(source, project, local, &[], None).await?;
-        assert_eq!(rgba_bytes(&handle), 44 * 32 * 4);
+        let preview = load_image(source, project, local, &[], None).await?;
+        assert_eq!(preview.cache_bytes(), 44 * 32 * 4);
         assert!(load_image(source, project, None, &[], None).await.is_err());
 
         for outside in [
@@ -732,10 +795,10 @@ mod tests {
         if result.is_err() {
             server.abort();
         }
-        let handle = result?;
+        let preview = result?;
         server.await??;
         assert!(matches!(
-            handle,
+            preview.handle,
             Handle::Rgba {
                 width: 44,
                 height: 32,
@@ -745,21 +808,87 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn preview_downsamples_large_images_and_evicts_over_byte_budget()
+    #[tokio::test]
+    async fn gallery_requests_detail_only_for_the_visible_preview()
     -> Result<(), Box<dyn std::error::Error>> {
+        use crate::gallery::{Event, Gallery, Item, Origin, Selection, Source};
+        use ice_ui::test_interface::Interface;
+        use iced::{Point, futures::StreamExt, widget::Space, window};
+
         let mut encoded = Vec::new();
         ::image::RgbImage::new(2400, 1600)
             .write_to(&mut Cursor::new(&mut encoded), ::image::ImageFormat::Png)?;
-        let handle = decode(encoded, false).map_err(io::Error::other)?;
-        match handle {
+        let encoded_size = encoded.capacity();
+        let preview = decode(encoded, false).map_err(io::Error::other)?;
+        match preview.handle {
             Handle::Rgba { width, height, .. } => {
                 assert!(width <= MAX_PREVIEW_WIDTH && height <= MAX_PREVIEW_HEIGHT);
                 assert_eq!((width, height), (1080, 720));
             }
             _ => return Err("expected rgba handle".into()),
         }
+        assert_eq!(preview.cache_bytes(), 1080 * 720 * 4 + encoded_size);
+        let id = preview.handle.id();
+        let markdown = ImageState::Ready(preview);
+        let selection = Selection {
+            items: ["first.png", "second.png"]
+                .map(|name| Item {
+                    name: name.into(),
+                    source: Source::Markdown(name.into()),
+                })
+                .into(),
+            index: 0,
+        };
+        let (mut gallery, _) = Gallery::open(selection, Origin::Main);
+        gallery.backdrop(gallery.request, None);
+        let size = Size::new(1440., 960.);
+        let mut ui = Interface::new(size).await?;
+        let mut redraw = |gallery: &Gallery| {
+            let view = Gallery::overlay(
+                Some(gallery),
+                Space::new().into(),
+                Some(&markdown),
+                size,
+                |event| event,
+            );
+            let event =
+                iced::Event::Window(window::Event::RedrawRequested(iced::time::Instant::now()));
+            ui.prepare(view, Some((event, Point::ORIGIN))).1
+        };
+        let messages = redraw(&gallery);
+        let [Event::LoadDetail(key, original)] = messages.as_slice() else {
+            return Err("expected a gallery detail request".into());
+        };
+        assert_eq!(*key, id);
+        let task = gallery.load_detail(id, original.clone());
+        let mut stream = iced_runtime::task::into_stream(task).ok_or("missing detail task")?;
+        assert!(redraw(&gallery).is_empty());
+        let Some(iced_runtime::Action::Output(Event::DetailLoaded(key, Some(handle)))) =
+            stream.next().await
+        else {
+            return Err("missing gallery detail".into());
+        };
+        assert_eq!(key, id);
+        assert!(matches!(
+            handle,
+            Handle::Rgba {
+                width: 2400,
+                height: 1600,
+                ..
+            }
+        ));
+        gallery.detail_loaded(key, Some(handle));
+        assert!(redraw(&gallery).is_empty());
 
+        let queued = gallery.load_detail(id, original.clone());
+        gallery.step(true);
+        let mut stream = iced_runtime::task::into_stream(queued).ok_or("missing queued task")?;
+        assert!(stream.next().await.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_cache_evicts_over_byte_budget() {
         let mut cache = Images::default();
         // Each 1024x1024 RGBA image is 4 MiB; inserting 20 images (80 MiB) must stay <= 64 MiB.
         for index in 0..20 {
@@ -769,11 +898,17 @@ mod tests {
                 .entries
                 .insert(key.clone(), ImageState::Loading(request));
             let big = Handle::from_rgba(1024, 1024, vec![0; 1024 * 1024 * 4]);
-            assert!(cache.finish(key, request, Ok(big)));
+            assert!(cache.finish(
+                key,
+                request,
+                Ok(Preview {
+                    handle: big,
+                    original: None
+                })
+            ));
         }
         assert!(cache.cached_bytes <= CACHE_BYTE_BUDGET);
         assert!(cache.get("img-0").is_none());
         assert!(matches!(cache.get("img-19"), Some(ImageState::Ready(_))));
-        Ok(())
     }
 }

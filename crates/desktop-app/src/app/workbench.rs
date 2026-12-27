@@ -2185,8 +2185,12 @@ impl Workbench {
         match event {
             gallery::Event::Close => self.gallery = None,
             gallery::Event::Backdrop(request, handle) => gallery.backdrop(request, handle),
+            gallery::Event::LoadDetail(id, original) => {
+                return gallery.load_detail(id, original).map(Message::Gallery);
+            }
+            gallery::Event::DetailLoaded(id, handle) => gallery.detail_loaded(id, handle),
             gallery::Event::Step(forward) => {
-                gallery.selection.step(forward);
+                gallery.step(forward);
                 return self.load_gallery_image(false);
             }
             gallery::Event::Retry => return self.load_gallery_image(true),

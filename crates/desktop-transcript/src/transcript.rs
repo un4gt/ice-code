@@ -180,7 +180,7 @@ pub enum Message {
     ImageLoaded {
         source: String,
         request: Uuid,
-        result: Result<image::Handle, String>,
+        result: Result<media::Preview, String>,
     },
     AttachmentLoaded {
         id: Uuid,

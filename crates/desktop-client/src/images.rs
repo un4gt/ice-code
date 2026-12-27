@@ -33,14 +33,15 @@ pub fn decode_thumbnail(
 }
 
 pub fn decode_with_bounds(
-    bytes: Vec<u8>,
+    bytes: impl AsRef<[u8]>,
     is_svg: bool,
     max_width: u32,
     max_height: u32,
     cover_square: bool,
 ) -> Result<Handle, String> {
+    let bytes = bytes.as_ref();
     if is_svg {
-        return decode_svg(&bytes, max_width, max_height, None);
+        return decode_svg(bytes, max_width, max_height, None);
     }
     let mut reader = ::image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
