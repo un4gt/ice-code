@@ -60,19 +60,64 @@ pub(in crate::transcript) fn parser(source: &str) -> Parser<'_> {
     Parser::new_ext(source, options)
 }
 
-/// User prompts preserve typed line breaks. Only rewrite Markdown soft breaks:
-/// fenced code, tables and existing hard breaks already have their own semantics.
+/// Keep the user's line breaks and literal backslashes in rendered prompts.
+/// Work from parser offsets so code, link destinations and formulas stay intact.
 pub(in crate::transcript) fn prompt_content(source: &str) -> markdown::Content {
-    if !source.contains(['\n', '\r']) {
+    if !source.contains(['\n', '\r', '\\']) {
         return markdown::Content::parse(source);
     }
     let mut output = String::new();
     let mut copied = 0;
+    let mut protected_until = 0;
     for (event, range) in parser(source).into_offset_iter() {
-        if matches!(event, Event::SoftBreak) {
-            output.push_str(&source[copied..range.start]);
-            output.push_str("  \n");
-            copied = range.end;
+        match event {
+            // Link labels (including generated thread chips) can contain
+            // intentional Markdown escapes. Code already renders literally.
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => {
+                protected_until = protected_until.max(range.end);
+            }
+            Event::SoftBreak => {
+                output.push_str(&source[copied..range.start]);
+                output.push_str("  \n");
+                copied = range.end;
+            }
+            Event::HardBreak
+                if range.start >= protected_until && source[range.clone()].starts_with('\\') =>
+            {
+                output.push_str(&source[copied..range.start]);
+                output.push_str("\\\\  \n");
+                copied = range.end;
+            }
+            // A Markdown escape leaves its backslash just outside the text range.
+            // Quote both characters and the rest of a delimiter run so a filename
+            // like \__init__.py cannot turn into emphasis on the second parse.
+            Event::Text(_)
+                if range.start >= protected_until
+                    && range.start > copied
+                    && source[..range.start].ends_with('\\') =>
+            {
+                let start = range.start;
+                let Some(escaped) = source[range]
+                    .chars()
+                    .next()
+                    .filter(char::is_ascii_punctuation)
+                else {
+                    continue;
+                };
+                let mut end = start + 1;
+                if matches!(escaped, '_' | '*' | '~') {
+                    while source[end..].starts_with(escaped) {
+                        end += 1;
+                    }
+                }
+                output.push_str(&source[copied..start - 1]);
+                for ch in source[start - 1..end].chars() {
+                    output.push('\\');
+                    output.push(ch);
+                }
+                copied = end;
+            }
+            _ => {}
         }
     }
     if copied == 0 {

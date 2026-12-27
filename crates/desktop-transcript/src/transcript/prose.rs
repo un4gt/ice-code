@@ -1135,6 +1135,41 @@ mod tests {
     }
 
     #[test]
+    fn prompt_preserves_windows_paths_without_changing_markdown_replies() {
+        use crate::transcript::math::Document;
+
+        let paragraph = |doc: &Document| {
+            let [markdown::Item::Paragraph(text)] = doc.content.items() else {
+                panic!("expected a paragraph");
+            };
+            text.spans(prose_style())
+                .iter()
+                .map(|span| span.text.as_ref())
+                .collect::<String>()
+        };
+        for source in [
+            r"apps\web\__tf-preview.html",
+            r"检查 C:\repo\.config\_draft.md 和 \\server\share\__init__.py",
+            r"保留 \_ 和 \*",
+            "C:\\work\\\n下一行",
+        ] {
+            assert_eq!(paragraph(&Document::prompt(source)), source);
+        }
+        let source = "**路径** apps\\web\\__tf-preview.html\n`src\\_test.rs`";
+        assert_eq!(
+            paragraph(&Document::prompt(source)),
+            "路径 apps\\web\\__tf-preview.html\nsrc\\_test.rs"
+        );
+        assert_eq!(paragraph(&Document::parse(r"a\_b")), "a_b");
+        assert_eq!(
+            paragraph(&Document::prompt(
+                r"[修复 \[UI\]](ice-thread://test) 看 src\_test.rs"
+            )),
+            r"修复 [UI] 看 src\_test.rs"
+        );
+    }
+
+    #[test]
     fn prompt_keeps_single_line_breaks_without_changing_replies_or_code() {
         use crate::transcript::math::Document;
 
