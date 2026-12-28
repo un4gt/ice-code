@@ -1,4 +1,5 @@
 mod chat;
+mod delta;
 mod files;
 mod sessions;
 pub mod terminal;
@@ -408,10 +409,11 @@ impl Remote {
                     &mut socket,
                     2,
                     "orchestration.subscribeShell",
-                    json!({"includeReviewGuideStatuses":true}),
+                    json!({"includeReviewGuideStatuses":true,"acceptDeltaV1":true,"requestCompletionMarker":true}),
                 )
                 .await?;
                 let mut state = Snapshot::default();
+                let mut shell = delta::Model::default();
                 loop {
                     let received = receive(&mut socket).await?;
                     let values = received["values"]
@@ -419,13 +421,16 @@ impl Remote {
                         .ok_or_else(|| io::Error::other("Remote subscription ended"))?;
                     for event in values {
                         if received["requestId"] == 2 {
-                            state.workspace = chat::shell(&event["snapshot"])?;
-                            if let Some(statuses) = event.get("reviewGuideStatuses") {
-                                state.workspace.pull_request_guides =
-                                    serde_json::from_value(statuses.clone())?;
-                            }
+                            if !shell.apply(event, None)? { continue; }
+                            let mut workspace = chat::shell(&shell.data)?;
+                            workspace.sequence = shell.data["snapshotSequence"].as_u64().unwrap_or(0);
+                            workspace.pull_request_guides = match event.get("reviewGuideStatuses") {
+                                Some(statuses) => serde_json::from_value(statuses.clone())?,
+                                None => std::mem::take(&mut state.workspace.pull_request_guides),
+                            };
+                            state.workspace = workspace;
                             state.notification_threads =
-                                event["snapshot"]["threads"].as_array().map(|rows| {
+                                shell.data["threads"].as_array().map(|rows| {
                                     rows.iter()
                                         .filter_map(|row| {
                                             Some((

@@ -65,6 +65,7 @@ pub(super) async fn accept_migration(
 mod antigravity_tests;
 pub(crate) mod assets;
 mod commands;
+mod delta;
 mod projection;
 mod providers;
 mod queries;
@@ -337,10 +338,10 @@ struct ThreadSignature {
 
 impl ThreadSignature {
     fn capture(workspace: &ice::orchestration::Workspace, thread_id: &str) -> Option<Self> {
-        let thread = workspace.threads.get(thread_id)?;
+        let thread = workspace.threads.summary(thread_id)?;
         let side_chat = workspace
             .threads
-            .values()
+            .summaries()
             .filter(|candidate| candidate.is_side_chat_of(thread_id))
             .max_by_key(|candidate| (&candidate.created_at, &candidate.id))
             .map(std::sync::Arc::downgrade);
@@ -349,7 +350,7 @@ impl ThreadSignature {
             .values()
             .filter(|task| task.parent_thread == thread_id)
             .filter_map(|task| {
-                let child = workspace.threads.get(&task.child_thread)?;
+                let child = workspace.threads.summary(&task.child_thread)?;
                 Some((
                     task.id,
                     task.cancelled,
@@ -419,7 +420,7 @@ pub(super) async fn upgrade(
     actix_web::rt::spawn(async move {
         let _connection = connection;
         let mut subscriptions: HashMap<RequestId, Subscription> = HashMap::new();
-        let mut last_threads: HashMap<RequestId, ThreadSignature> = HashMap::new();
+        let mut cursors: HashMap<RequestId, delta::Cursor> = HashMap::new();
         let mut changes = state.orchestration.subscribe();
         let mut settings = state
             .orchestration
@@ -458,14 +459,21 @@ pub(super) async fn upgrade(
                     continue;
                 }
                 Ok(()) = changes.changed() => {
-                    if last_workspace_push.elapsed() >= WS_COALESCE_INTERVAL {
+                    // Snapshot-only viewers pay for a full transcript on every push.
+                    // Keep the trailing flush so a final fragment is never stranded.
+                    let interval = if cursors.values().any(delta::Cursor::legacy_thread) {
+                        Duration::from_millis(200)
+                    } else {
+                        WS_COALESCE_INTERVAL
+                    };
+                    if last_workspace_push.elapsed() >= interval {
                         workspace_dirty = false;
                         last_workspace_push = tokio::time::Instant::now();
                         if !flush_workspace_changes(
                             &mut session,
                             &state,
                             &subscriptions,
-                            &mut last_threads,
+                            &mut cursors,
                             &mut settings,
                         ).await {
                             return;
@@ -474,7 +482,7 @@ pub(super) async fn upgrade(
                         workspace_dirty = true;
                         workspace_flush
                             .as_mut()
-                            .reset(last_workspace_push + WS_COALESCE_INTERVAL);
+                            .reset(last_workspace_push + interval);
                     }
                     continue;
                 }
@@ -486,7 +494,7 @@ pub(super) async fn upgrade(
                         &mut session,
                         &state,
                         &subscriptions,
-                        &mut last_threads,
+                        &mut cursors,
                         &mut settings,
                     ).await {
                         return;
@@ -494,7 +502,7 @@ pub(super) async fn upgrade(
                     continue;
                 }
                 Ok(()) = catalog.changed() => {
-                    if !push_changes(&mut session, &state, &subscriptions, &mut last_threads, true).await { return; }
+                    if !push_changes(&mut session, &state, &subscriptions, &mut cursors, true).await { return; }
                     continue;
                 }
                 event = terminal_events.recv() => {
@@ -531,14 +539,8 @@ pub(super) async fn upgrade(
                     if !state.auth.active(&client.id) {
                         break;
                     }
-                    if let Some(reply) = reply(
-                        frame,
-                        &client,
-                        &state,
-                        &mut subscriptions,
-                        &mut last_threads,
-                    )
-                    .await
+                    if let Some(reply) =
+                        reply(frame, &client, &state, &mut subscriptions, &mut cursors).await
                         && !send(&mut session, &state, reply).await
                     {
                         return;
@@ -574,6 +576,10 @@ enum Subscription {
 
 fn config(state: &ServerState) -> Value {
     let mut config = state.config.clone();
+    config["workspaceEpoch"] = json!(state.orchestration.workspace_epoch);
+    for capability in ["shellDeltaV1", "threadDeltaV1", "threadTextDeltaV1"] {
+        config["capabilities"][capability] = json!(true);
+    }
     config["auth"] = state.auth.descriptor();
     config["providers"] = projection::providers(&state.orchestration.catalog.borrow());
     if let Ok((settings, themes)) = environment_config(state) {
@@ -620,32 +626,18 @@ fn environment_config(state: &ServerState) -> io::Result<(Value, Value)> {
 
 fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Value> {
     match subscription {
-        Subscription::Access(current) => state.auth.snapshot(current, state.orchestration.environment()),
+        Subscription::Access(current) => state
+            .auth
+            .snapshot(current, state.orchestration.environment()),
         Subscription::Config => {
             Ok(json!({ "version": 1, "type": "snapshot", "config": config(state) }))
         }
-        Subscription::Shell { guide_notifications } => state.orchestration.read(|workspace| {
-            let mut event = json!({"kind":"snapshot", "snapshot":projection::shell(workspace, &state.orchestration.catalog.borrow())});
-            if *guide_notifications {
-                let statuses = workspace.pull_request_guides.iter().map(|(key, record)| {
-                    let status = json!({
-                        "generation": record.generation,
-                        "run": record.run.as_ref().map(|r| json!({"_tag": r["_tag"]})),
-                        "guide": record.guide.as_ref().map(|g| json!({"generatedAt": g["generatedAt"]})),
-                    });
-                    (key.clone(), status)
-                });
-                event["reviewGuideStatuses"] = Value::Object(statuses.collect());
-            }
-            event
-        }),
-        Subscription::Thread(thread_id) => {
-            let mut view = thread_view(state, thread_id)?;
-            view["kind"] = json!("snapshot");
-            Ok(view)
-        }
-        Subscription::Terminal(_) | Subscription::TerminalMetadata | Subscription::Vcs(_) => {
-            unreachable!("terminal and VCS streams manage their own snapshots")
+        Subscription::Shell { .. }
+        | Subscription::Thread(_)
+        | Subscription::Terminal(_)
+        | Subscription::TerminalMetadata
+        | Subscription::Vcs(_) => {
+            unreachable!("this stream manages its own snapshots")
         }
     }
 }
@@ -662,10 +654,10 @@ async fn flush_workspace_changes(
     session: &mut Session,
     state: &ServerState,
     subscriptions: &HashMap<RequestId, Subscription>,
-    last_threads: &mut HashMap<RequestId, ThreadSignature>,
+    cursors: &mut HashMap<RequestId, delta::Cursor>,
     settings: &mut Option<u64>,
 ) -> bool {
-    if !push_changes(session, state, subscriptions, last_threads, false).await {
+    if !push_changes(session, state, subscriptions, cursors, false).await {
         return false;
     }
     let next = state
@@ -690,7 +682,7 @@ async fn push_changes(
     session: &mut Session,
     state: &ServerState,
     subscriptions: &HashMap<RequestId, Subscription>,
-    last_threads: &mut HashMap<RequestId, ThreadSignature>,
+    cursors: &mut HashMap<RequestId, delta::Cursor>,
     catalog: bool,
 ) -> bool {
     for (id, subscription) in subscriptions {
@@ -703,35 +695,29 @@ async fn push_changes(
             )
         };
         if eligible {
-            if !catalog && let Subscription::Thread(thread_id) = subscription {
-                let current = state
-                    .orchestration
-                    .read(|workspace| ThreadSignature::capture(workspace, thread_id))
-                    .ok()
-                    .flatten();
-                if let Some(current) = current {
-                    if last_threads
-                        .get(id)
-                        .is_some_and(|previous| previous.matches(&current))
-                    {
-                        continue;
-                    }
-                    last_threads.insert(id.clone(), current);
-                } else {
-                    last_threads.remove(id);
-                }
-            }
             let update = if catalog {
-                Ok(json!({
+                json!({
                     "version": 1, "type": "providerStatuses",
                     "payload": { "providers": projection::providers(&state.orchestration.catalog.borrow()) },
-                }))
+                })
             } else {
-                snapshot(state, subscription)
+                let Some(cursor) = cursors.get_mut(id) else {
+                    continue;
+                };
+                match cursor.advance(state, subscription) {
+                    Ok(Some(update)) => update,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        // End the subscription rather than silently skipping a revision.
+                        cursors.remove(id);
+                        if !send(session, state, defect(id.clone(), error)).await {
+                            return false;
+                        }
+                        continue;
+                    }
+                }
             };
-            if let Ok(update) = update
-                && !send(session, state, chunk(id.clone(), [update])).await
-            {
+            if !send(session, state, chunk(id.clone(), [update])).await {
                 return false;
             }
         }
@@ -744,14 +730,14 @@ async fn reply(
     client: &auth::Client,
     state: &ServerState,
     subscriptions: &mut HashMap<RequestId, Subscription>,
-    last_threads: &mut HashMap<RequestId, ThreadSignature>,
+    cursors: &mut HashMap<RequestId, delta::Cursor>,
 ) -> Option<Value> {
     match frame {
         ClientMessage::Ping => Some(json!({ "_tag": "Pong" })),
         ClientMessage::Ack | ClientMessage::Eof => None,
         ClientMessage::Interrupt { request_id } => {
             subscriptions.remove(&request_id);
-            last_threads.remove(&request_id);
+            cursors.remove(&request_id);
             Some(failure(
                 request_id,
                 json!({ "_tag": "Interrupt", "fiberId": null }),
@@ -889,24 +875,37 @@ async fn reply(
                 _ => None,
             };
             if let Some(subscription) = subscription {
-                let initial_sig = if let Subscription::Thread(thread_id) = &subscription {
-                    state
-                        .orchestration
-                        .read(|workspace| ThreadSignature::capture(workspace, thread_id))
-                        .ok()
-                        .flatten()
-                } else {
-                    None
+                cursors.remove(&id);
+                let mut values = match &subscription {
+                    Subscription::Shell { .. } | Subscription::Thread(_) => {
+                        let http_fallback = matches!(subscription, Subscription::Shell { .. })
+                            && payload["httpSnapshotFallback"] == true
+                            && payload["afterSequence"].is_u64();
+                        let (cursor, initial) =
+                            match delta::Cursor::start(state, &subscription, &payload) {
+                                Ok(value) => value,
+                                Err(error) => return Some(defect(id, error)),
+                            };
+                        // Only resume a directory when its complete baseline is still current.
+                        // Thread text revisions are subscription-local and reset on snapshot.
+                        let current = matches!(subscription, Subscription::Shell { .. })
+                            && payload["acceptDeltaV1"] == true
+                            && payload["requestCompletionMarker"] == true
+                            && payload["epoch"] == initial["epoch"]
+                            && payload["afterSequence"] == initial["snapshot"]["snapshotSequence"];
+                        if http_fallback && !current {
+                            subscriptions.remove(&id);
+                            return Some(chunk(id, [json!({"kind":"snapshot-required"})]));
+                        }
+                        cursors.insert(id.clone(), cursor);
+                        if current { Vec::new() } else { vec![initial] }
+                    }
+                    _ => match snapshot(state, &subscription) {
+                        Ok(view) => vec![view],
+                        Err(error) => return Some(defect(id, error)),
+                    },
                 };
-                let view = match snapshot(state, &subscription) {
-                    Ok(view) => view,
-                    Err(error) => return Some(defect(id, error)),
-                };
-                if let Some(sig) = initial_sig {
-                    last_threads.insert(id.clone(), sig);
-                }
                 subscriptions.insert(id.clone(), subscription);
-                let mut values = vec![view];
                 if payload["requestCompletionMarker"].as_bool() == Some(true) {
                     values.push(json!({ "kind": "synchronized" }));
                 }

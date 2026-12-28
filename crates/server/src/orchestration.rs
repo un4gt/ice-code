@@ -136,6 +136,7 @@ pub(super) struct Orchestration {
     environment: Box<dyn EnvironmentSource>,
     store: Mutex<Store>,
     _lock: File,
+    pub(super) workspace_epoch: Uuid,
     changes: watch::Sender<u64>,
     pub(super) catalog: watch::Sender<ProviderCatalogs>,
     pub(super) terminals: terminal::Manager,
@@ -159,7 +160,23 @@ pub(super) struct Orchestration {
     pub(crate) session_candidates: crate::agent_sessions::Selections,
 }
 
+/// A bounded index of append-only mutations. The body stays in the workspace.
+/// Any missing sequence forces the subscriber to reconcile from the projection.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum AppendTarget {
+    Message(Uuid),
+    Activity(String),
+}
+
+pub(super) struct StreamAppend {
+    pub thread_id: String,
+    pub run_id: Uuid,
+    pub target: AppendTarget,
+    pub sequence: u64,
+}
+
 struct Store {
+    appends: std::collections::VecDeque<StreamAppend>,
     workspace: Workspace,
     database: persistence::WorkspaceDb,
     project_mcp_env: HashMap<String, Arc<ice::provider::mcp_environment::McpEnvironment>>,
@@ -319,7 +336,9 @@ impl Orchestration {
             configuration_error,
             _lock: lock,
             environment: Box::new(LocalEnvironment::load(directory)?),
+            workspace_epoch: Uuid::new_v4(),
             store: Mutex::new(Store {
+                appends: Default::default(),
                 project_mcp_env: HashMap::new(),
                 workspace,
                 database,
@@ -811,6 +830,14 @@ impl Orchestration {
         let result = provider.read_subagents(&native).await;
         let _ = provider.shutdown().await;
         result
+    }
+
+    pub(super) fn read_stream<T>(
+        &self,
+        read: impl FnOnce(&Workspace, &std::collections::VecDeque<StreamAppend>) -> T,
+    ) -> io::Result<T> {
+        self.lock()
+            .map(|store| read(&store.workspace, &store.appends))
     }
 
     pub(super) fn read<T>(&self, read: impl FnOnce(&Workspace) -> T) -> io::Result<T> {
@@ -1644,6 +1671,20 @@ impl Orchestration {
             let mut store = self.lock()?;
             let thread = store.workspace.thread_mut(&job.thread_id)?;
             let run = thread.runs.last_mut().expect("active run");
+            // The first fragment creates an entity and can change the preceding
+            // item's visibility/streaming flag. Reconcile that transition normally.
+            let append = match &event {
+                ProviderEvent::TextDelta { item_id, .. } => run
+                    .replies
+                    .iter()
+                    .rev()
+                    .find(|reply| &reply.native_item_id == item_id)
+                    .map(|reply| AppendTarget::Message(reply.id)),
+                ProviderEvent::ActivityDelta { item_id, .. } => {
+                    Some(AppendTarget::Activity(item_id.clone()))
+                }
+                _ => None,
+            };
             match event {
                 event if event.timeline_turn().is_some() => {
                     let completed_compaction = matches!(&event, ProviderEvent::Activity { item, .. }
@@ -1796,7 +1837,19 @@ impl Orchestration {
             }
             thread.updated_at = timestamp();
             store.workspace.sequence += 1;
-            self.changes.send_replace(store.workspace.sequence);
+            let sequence = store.workspace.sequence;
+            if let Some(target) = append {
+                if store.appends.len() >= 2048 {
+                    store.appends.pop_front();
+                }
+                store.appends.push_back(StreamAppend {
+                    sequence,
+                    thread_id: job.thread_id.clone(),
+                    run_id: job.id,
+                    target,
+                });
+            }
+            self.changes.send_replace(sequence);
         }
     }
 

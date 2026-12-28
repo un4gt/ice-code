@@ -368,17 +368,30 @@ impl Remote {
                     &mut socket,
                     1,
                     "orchestration.subscribeThread",
-                    json!({"threadId":id}),
+                    json!({"threadId":id,"acceptDeltaV1":true,"acceptTextDeltaV1":true,
+                        "requestCompletionMarker":true}),
                 )
                 .await?;
+                let mut model = super::delta::Model::default();
+                let mut live = None;
                 loop {
                     let frame = receive(&mut socket).await?;
                     for event in list(&frame, "values")? {
-                        if let Some(data) = event.get("projection") {
-                            let thread = projection(data)?;
-                            if output.send(Ok(thread)).await.is_err() {
-                                return Ok(());
-                            }
+                        if !model.apply(event, Some(&id))? {
+                            continue;
+                        }
+                        if !live
+                            .as_mut()
+                            .is_some_and(|thread| super::delta::append_live(thread, event))
+                        {
+                            live = Some(projection(&model.data)?);
+                        }
+                        if output
+                            .send(Ok(live.as_ref().expect("projection installed").clone()))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
                         }
                     }
                 }

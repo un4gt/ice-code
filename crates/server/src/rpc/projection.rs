@@ -233,6 +233,12 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
     })
 }
 
+fn preview(text: &str) -> &str {
+    text.char_indices()
+        .nth(160)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
 pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
     let mut shell = thread_header(thread, catalogs);
     let run = thread
@@ -244,12 +250,12 @@ pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Valu
     let status = run.map_or_else(|| json!("idle"), |run| json!(run.status));
     let latest = run.map(|run| {
         if run.is_system_delivery() && let Some(message) = run.chat_messages().next_back() {
-            return json!({"id": message.id, "role": message.role, "text": message.text, "updatedAt": message.created_at});
+            return json!({"id": message.id, "role": message.role, "text": preview(&message.text), "updatedAt": message.created_at});
         }
         if let Some(reply) = run.replies.last() {
-            json!({"id": reply.id, "role": "assistant", "text": reply.text, "updatedAt": reply.updated_at})
+            json!({"id": reply.id, "role": "assistant", "text": preview(&reply.text), "updatedAt": reply.updated_at})
         } else {
-            json!({"id": run.message_id, "role": "user", "text": run.prompt, "updatedAt": run.requested_at})
+            json!({"id": run.message_id, "role": "user", "text": preview(&run.prompt), "updatedAt": run.requested_at})
         }
     });
     let latest_steer = run.and_then(|r| r.steering.last());
@@ -260,7 +266,7 @@ pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Valu
                 .and_then(|v| v["updatedAt"].as_str())
                 .is_none_or(|t| t <= m.created_at.as_str()) =>
         {
-            Some(json!({"id":m.id,"role":"user","text":m.text,"updatedAt":m.created_at}))
+            Some(json!({"id":m.id,"role":"user","text":preview(&m.text),"updatedAt":m.created_at}))
         }
         _ => latest,
     };

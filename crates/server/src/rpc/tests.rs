@@ -1406,3 +1406,246 @@ async fn regressions_for_diff_assets_project_validation_and_forks() -> io::Resul
     );
     Ok(())
 }
+
+#[actix_web::test]
+async fn subscriptions_coalesce_streaming_text_and_keep_directory_cursors_independent()
+-> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let service = Orchestration::open(root)?;
+    let state = launch::state_for(
+        ([127, 0, 0, 1], 3823).into(),
+        service.clone(),
+        auth::BrowserAuth::open(root, 3823, None)?,
+        root,
+        root.into(),
+        false,
+    )?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "fixture".into(),
+    };
+    let (_, start) = service.edit(|ws| {
+        ws.add_project("p".into(), root.into(), "Project".into(), None)?;
+        for i in 0..27 {
+            ws.open_thread(format!("t{i}"), "p".into(), "Thread".into(), model.clone())?;
+        }
+        let t = ws.thread_mut("t0")?;
+        for i in 0..100 {
+            let mut old = Run::new(
+                model.clone(),
+                Default::default(),
+                format!("old-{i}"),
+                "old prompt".into(),
+                vec![],
+            );
+            old.start();
+            old.finish(RunStatus::Completed, None);
+            t.runs.push(old);
+        }
+        let mut run = Run::new(
+            model,
+            Default::default(),
+            "m".into(),
+            "prompt".into(),
+            vec![],
+        );
+        run.start();
+        run.record_activity(ice::orchestration::Activity {
+            id: "reason".into(),
+            kind: ice::orchestration::ActivityKind::Reasoning,
+            status: ice::orchestration::ActivityStatus::Running,
+            title: "reason".into(),
+            detail: Some("begin".into()),
+            read_paths: vec![],
+        });
+        run.update_reply("text".into(), &"🦀".repeat(200), false);
+        t.runs.push(run);
+        Ok(())
+    })?;
+    let epoch = config(&state)["workspaceEpoch"].clone();
+    assert!(epoch.is_string());
+    assert_eq!(config(&state)["capabilities"]["threadTextDeltaV1"], true);
+    let mut cursors = HashMap::new();
+    let mut subscriptions = HashMap::new();
+    let client = test_client("mobile");
+    for (id, tag, payload) in [
+        (
+            1,
+            "orchestration.subscribeShell",
+            json!({"acceptDeltaV1":true,"requestCompletionMarker":true}),
+        ),
+        (
+            2,
+            "orchestration.subscribeThread",
+            json!({"threadId":"t0","acceptDeltaV1":true,"acceptTextDeltaV1":true,"requestCompletionMarker":true}),
+        ),
+        (
+            3,
+            "orchestration.subscribeShell",
+            json!({"requestCompletionMarker":true}),
+        ),
+        (
+            4,
+            "orchestration.subscribeThread",
+            json!({"threadId":"t0","requestCompletionMarker":true}),
+        ),
+        (
+            5,
+            "orchestration.subscribeShell",
+            json!({"acceptDeltaV1":true,"epoch":epoch,"afterSequence":start,"requestCompletionMarker":true}),
+        ),
+        (
+            6,
+            "orchestration.subscribeShell",
+            json!({"acceptDeltaV1":true,"epoch":"stale","afterSequence":start,"httpSnapshotFallback":true,"requestCompletionMarker":true}),
+        ),
+        (
+            7,
+            "orchestration.subscribeThread",
+            json!({"threadId":"t0","acceptDeltaV1":true,"requestCompletionMarker":true}),
+        ),
+    ] {
+        let result = reply(
+            ClientMessage::Request {
+                id: RequestId::Number(id),
+                tag: tag.into(),
+                payload,
+                is_notification: false,
+            },
+            &client,
+            &state,
+            &mut subscriptions,
+            &mut cursors,
+        )
+        .await
+        .ok_or_else(|| io::Error::other("missing subscription reply"))?;
+        let values = &result["values"];
+        if id == 5 {
+            assert_eq!(*values, json!([{"kind":"synchronized"}]));
+            continue;
+        }
+        if id == 6 {
+            assert_eq!(*values, json!([{"kind":"snapshot-required"}]));
+            continue;
+        }
+        assert_eq!(values[0]["epoch"], epoch);
+        assert_eq!(values[1]["kind"], "synchronized");
+        if id == 1 {
+            let threads = values[0]["snapshot"]["threads"]
+                .as_array()
+                .ok_or_else(|| io::Error::other("expected array"))?;
+            assert_eq!(threads.len(), 27);
+            let row = threads
+                .iter()
+                .find(|t| t["id"] == "t0")
+                .ok_or_else(|| io::Error::other("missing t0"))?;
+            assert_eq!(row["latestVisibleMessage"]["text"], "🦀".repeat(160));
+        }
+    }
+    let mut advance = |id| {
+        let key = RequestId::Number(id);
+        cursors
+            .get_mut(&key)
+            .ok_or_else(|| io::Error::other("missing subscription cursor"))?
+            .advance(&state, &subscriptions[&key])
+    };
+    let missing_update = || io::Error::other("missing subscription update");
+    service.stream_test_fragments("t0").await?;
+    assert!(advance(1)?.is_none());
+    assert!(advance(3)?.is_none());
+    assert_eq!(advance(4)?.ok_or_else(missing_update)?["kind"], "snapshot");
+    let entity = advance(7)?.ok_or_else(missing_update)?;
+    assert_eq!(entity["kind"], "delta");
+    assert!(!entity.to_string().contains("text-appended"));
+    let delta = advance(2)?.ok_or_else(missing_update)?;
+    assert_eq!(delta["kind"], "delta");
+    assert_eq!(delta["threadId"], "t0");
+    assert_eq!(delta["prevSequence"], start);
+    assert_eq!(delta["sequence"], start + 3);
+    assert_eq!(
+        delta["changes"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("expected array"))?
+            .len(),
+        2
+    );
+    let first = &delta["changes"][0];
+    assert_eq!(first["type"], "message.text-appended");
+    assert_eq!(first["textDelta"], "你好");
+    assert_eq!(first["baseRevision"], 0);
+    assert_eq!(delta["changes"][1]["type"], "turn-item.text-appended");
+    assert_eq!(delta["changes"][1]["field"], "text");
+    assert!(delta.to_string().len() < 1500);
+    service.stream_test_fragments("t0").await?;
+    let second = advance(2)?.ok_or_else(missing_update)?;
+    assert_eq!(second["changes"][0]["baseRevision"], 1);
+    assert_eq!(second["prevSequence"], delta["sequence"]);
+    assert!(advance(1)?.is_none());
+    let (_, end) = service.edit(|ws| {
+        ws.thread_mut("t0")?.title = "changed".into();
+        ws.thread_mut("t1")?.metadata.archived_at = Some("2026-01-01T00:00:00Z".into());
+        Ok(())
+    })?;
+    let batch = advance(1)?.ok_or_else(missing_update)?;
+    let meta = advance(2)?.ok_or_else(missing_update)?;
+    assert_eq!(meta["changes"][0]["type"], "thread.metadata-updated");
+    assert!(!meta.to_string().contains("old prompt"));
+    assert_eq!(batch["prevSequence"], start);
+    assert_eq!(batch["sequence"], end);
+    assert_eq!(
+        batch["changes"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("expected array"))?
+            .len(),
+        2
+    );
+    assert!(
+        batch["changes"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("missing changes array"))?
+            .iter()
+            .any(|row| row["location"] == "archive")
+    );
+    assert_eq!(advance(3)?.ok_or_else(missing_update)?["kind"], "snapshot");
+    assert!(advance(1)?.is_none());
+
+    // Completed text can replace an earlier partial response, even with a shorter string.
+    service.edit(|ws| {
+        ws.thread_mut("t0")?
+            .runs
+            .last_mut()
+            .ok_or_else(|| io::Error::other("missing test run"))?
+            .update_reply("text".into(), "corrected", true);
+        Ok(())
+    })?;
+    let correction = advance(2)?.ok_or_else(missing_update)?;
+    assert_eq!(correction["kind"], "delta");
+    assert!(
+        correction["changes"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("missing changes array"))?
+            .iter()
+            .any(|c| c["type"] == "message.updated" && c["payload"]["text"] == "corrected")
+    );
+    assert!(advance(1)?.is_none());
+    service.stream_test_fragments("t0").await?;
+    let next = advance(2)?.ok_or_else(missing_update)?;
+    assert_eq!(next["changes"][0]["baseRevision"], 0);
+    assert_eq!(next["changes"][0]["textDelta"], "你好");
+    service.edit(|ws| {
+        ws.thread_mut("t0")?
+            .runs
+            .last_mut()
+            .ok_or_else(|| io::Error::other("missing test run"))?
+            .finish(RunStatus::Completed, None);
+        Ok(())
+    })?;
+    let completed = advance(1)?.ok_or_else(missing_update)?;
+    assert_eq!(
+        completed["changes"][0]["thread"]["latestVisibleMessage"]["text"],
+        "corrected你好"
+    );
+    assert_eq!(completed["changes"][0]["thread"]["status"], "completed");
+    Ok(())
+}

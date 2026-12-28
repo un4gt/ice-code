@@ -61,3 +61,45 @@ impl Provider for TestProvider {
         })
     }
 }
+
+impl Orchestration {
+    pub(crate) async fn stream_test_fragments(&self, id: &str) -> io::Result<()> {
+        let job = self.read(|ws| {
+            let thread = ws
+                .threads
+                .try_get(id)?
+                .ok_or_else(|| io::Error::other("missing test thread"))?;
+            let run = thread
+                .runs
+                .last()
+                .ok_or_else(|| io::Error::other("missing test run"))?;
+            Ok::<_, io::Error>(Job::new(ws, thread, run))
+        })??;
+        let turn = Turn {
+            thread_id: id.into(),
+            turn_id: "native".into(),
+        };
+        let mut provider = TestProvider::default();
+        for text in ["你", "好"] {
+            provider.events.push_back(ProviderEvent::TextDelta {
+                turn: turn.clone(),
+                item_id: "text".into(),
+                delta: text.into(),
+            });
+        }
+        provider.events.push_back(ProviderEvent::ActivityDelta {
+            turn: turn.clone(),
+            item_id: "reason".into(),
+            delta: "ing".into(),
+        });
+        provider.events.push_back(ProviderEvent::TurnFinished {
+            turn: turn.clone(),
+            status: TurnStatus::Completed,
+        });
+        let (_stop, mut stopped) = watch::channel(false);
+        let (_sender, mut commands) = mpsc::unbounded_channel();
+        self.observe_turn(&mut provider, turn, &job, &mut stopped, &mut commands)
+            .await?;
+        Ok(())
+    }
+}
