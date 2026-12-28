@@ -82,27 +82,13 @@ impl Session {
         files: Vec<PathBuf>,
         mode: ice::provider::DispatchMode,
     ) -> io::Result<String> {
-        self.send_follow_up_with_context(thread_id, model, text, options, files, mode, false)
-            .await
-    }
-
-    pub async fn send_follow_up_with_context(
-        &self,
-        thread_id: String,
-        model: ModelSelection,
-        text: String,
-        options: TurnOptions,
-        files: Vec<PathBuf>,
-        mode: ice::provider::DispatchMode,
-        fresh_context: bool,
-    ) -> io::Result<String> {
         self.dispatch_message(
             thread_id,
             model,
             OutgoingMessage::new(text, options),
             files,
             mode,
-            fresh_context,
+            false,
         )
         .await
     }

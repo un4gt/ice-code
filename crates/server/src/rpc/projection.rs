@@ -250,7 +250,7 @@ pub(super) fn thread_shell(thread: &Thread, catalogs: &ProviderCatalogs) -> Valu
     let status = run.map_or_else(|| json!("idle"), |run| json!(run.status));
     let latest = run.map(|run| {
         if run.is_system_delivery() && let Some(message) = run.chat_messages().next_back() {
-            return json!({"id": message.id, "role": message.role, "text": preview(&message.text), "updatedAt": message.created_at});
+            return json!({"id": message.id, "role": message.role, "text": preview(message.text), "updatedAt": message.created_at});
         }
         if let Some(reply) = run.replies.last() {
             json!({"id": reply.id, "role": "assistant", "text": preview(&reply.text), "updatedAt": reply.updated_at})
