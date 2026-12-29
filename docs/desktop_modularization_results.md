@@ -1,5 +1,7 @@
 # Desktop 模块拆分与编译实测
 
+2026-12-30 更新见 [Server 拆分与 mbx 调度实测](server_build_results.md)，包含 PR、RPC、共享代码和整包重编的独立对照。
+
 2026-12-15 · Windows x64 MSVC · Intel Core i7-1165G7（4 核 8 线程）· 32 GB · Rust 1.100.0 stable · mbx 1.29.1
 
 [原计划](desktop_modularization_plan.md)中的六个业务页面已拆开。**本机改一行 Usage 后，日常构建从 595.9 秒降至 42.1 秒，减少 92.9%。** 在最终代码上限制为 4 个逻辑处理器再改同一行，整条命令用时 30.4 秒。两次无缓存构建都在 18 分钟左右。下面的计时覆盖模块拆分和 profile 改动的组合效果。
