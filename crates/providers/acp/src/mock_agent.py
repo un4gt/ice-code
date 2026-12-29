@@ -113,6 +113,13 @@ def permission_reply(request_id, option=None):
 def prompt(request, params):
     assert session_open and params["sessionId"] == SESSION, params
     text = params["prompt"][0]["text"]
+    if SCENARIO == "daemon":
+        update("tool_call", **TOOL)
+        update("tool_call", toolCallId="watch", kind="execute", status="in_progress",
+               rawInput={"IsDaemon": True})
+        reply(request, stopReason="end_turn")
+        update("tool_call_update", toolCallId="watch", status="cancelled")
+        return
     if SCENARIO == "happy":
         assert text == "show protocol order" and model == "precise" and effort == "max"
         assert len(params["prompt"]) == 2

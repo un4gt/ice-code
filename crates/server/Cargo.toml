@@ -62,6 +62,7 @@ uuid = { version = "1", features = ["v4", "v5"] }
 [dev-dependencies]
 actix-web = { workspace = true, features = ["macros"] }
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 open = "5"

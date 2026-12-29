@@ -407,10 +407,13 @@ async fn form_steer_and_late_updates_keep_their_original_turn() -> io::Result<()
     assert!(
         matches!(agent.next_event().await?,ProviderEvent::TextDelta{turn,delta,..} if turn ==run && delta=="awake")
     );
+    assert!(agent.has_running_background_commands());
     let next = agent.start_turn(prompt("next")).await?;
+    assert!(agent.has_running_background_commands());
     assert!(
         matches!(agent.next_event().await?,ProviderEvent::Activity{turn,item} if turn==run && item.status == ice::orchestration::ActivityStatus::Completed)
     );
+    assert!(!agent.has_running_background_commands());
     assert!(
         matches!(agent.next_event().await?,ProviderEvent::TurnFinished{turn,..} if turn == next)
     );

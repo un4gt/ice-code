@@ -7,9 +7,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{Job, Orchestration, RunControl};
+use super::{Job, Orchestration, RunControl, Store};
 use crate::provider::{
-    ProviderEvent, ThreadRequest, TurnStatus,
+    Provider, ProviderEvent, ThreadRequest, TurnStatus,
     native::Connected,
     registry::{self, ProviderDriver, ProviderInstanceConfig},
 };
@@ -20,11 +20,14 @@ mod tests;
 const IDLE_ACP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_IDLE_ACP: usize = 4;
 
-struct TimerGuard(AbortHandle);
+struct IdleTimer {
+    since: Instant,
+    task: AbortHandle,
+}
 
-impl Drop for TimerGuard {
+impl Drop for IdleTimer {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -37,8 +40,8 @@ pub(super) struct LiveAcp {
     directory: PathBuf,
     configuration: ProviderInstanceConfig,
     run_id: Uuid,
-    parked_at: Instant,
-    _timer: TimerGuard,
+    // A parked connection with running daemons is still in use.
+    idle: Option<IdleTimer>,
 }
 
 struct IdleConnection {
@@ -173,37 +176,11 @@ impl Orchestration {
                     .get(&job.thread_id)
                     .is_some_and(|thread| thread.metadata.archived_at.is_none())
             {
+                let has_daemons = connection.provider().has_running_background_commands();
                 let connection = self.listen_acp(
                     connection,
                     job,
                     configuration.driver == ProviderDriver::Antigravity,
-                );
-                let parked_at = Instant::now();
-                let deadline = parked_at + IDLE_ACP_TIMEOUT;
-                let service = Arc::downgrade(self);
-                let thread_id = job.thread_id.clone();
-                let run_id = job.id;
-                let timer = TimerGuard(
-                    self.runtime
-                        .spawn(async move {
-                            sleep_until(deadline).await;
-                            let idle = service.upgrade().and_then(|service| {
-                                let mut store = service.lock().ok()?;
-                                if store
-                                    .idle_acp
-                                    .get(&thread_id)
-                                    .is_some_and(|live| live.run_id == run_id)
-                                {
-                                    store.idle_acp.remove(&thread_id)
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(idle) = idle {
-                                idle.close().await;
-                            }
-                        })
-                        .abort_handle(),
                 );
                 if let Some(previous) = store.idle_acp.insert(
                     job.thread_id.clone(),
@@ -215,27 +192,13 @@ impl Orchestration {
                         native_id,
                         directory: job.directory.clone(),
                         configuration,
-                        run_id,
-                        parked_at,
-                        _timer: timer,
+                        run_id: job.id,
+                        idle: None,
                     },
                 ) {
                     self.runtime.spawn(previous.close());
                 }
-                while store.idle_acp.len() > MAX_IDLE_ACP {
-                    let oldest = store
-                        .idle_acp
-                        .iter()
-                        .filter(|(id, _)| id.as_str() != job.thread_id.as_str())
-                        .min_by_key(|(_, live)| live.parked_at)
-                        .map(|(id, _)| id.clone());
-                    let Some(oldest_id) = oldest else {
-                        break;
-                    };
-                    if let Some(evicted) = store.idle_acp.remove(&oldest_id) {
-                        self.runtime.spawn(evicted.close());
-                    }
-                }
+                self.update_acp_idle(&mut store, &job.thread_id, job.id, has_daemons);
                 return outcome;
             }
         }
@@ -243,6 +206,70 @@ impl Orchestration {
             tracing::warn!(kind = ?error.kind(), "could not close provider instance");
         }
         outcome
+    }
+
+    fn update_acp_idle(
+        self: &Arc<Self>,
+        store: &mut Store,
+        thread: &str,
+        owner: Uuid,
+        has_daemons: bool,
+    ) {
+        let Some(live) = store
+            .idle_acp
+            .get_mut(thread)
+            .filter(|live| live.run_id == owner)
+        else {
+            return;
+        };
+        if has_daemons {
+            live.idle = None;
+            tracing::debug!(run_id = %owner, "keeping ACP session for background commands");
+            return;
+        }
+        if live.idle.is_some() {
+            return;
+        }
+        let since = Instant::now();
+        let service = Arc::downgrade(self);
+        let id = thread.to_owned();
+        let task = self.runtime.spawn(async move {
+            sleep_until(since + IDLE_ACP_TIMEOUT).await;
+            let expired = service.upgrade().and_then(|service| {
+                let mut store = service.lock().ok()?;
+                let live = store.idle_acp.get(&id)?;
+                if live.run_id != owner || live.idle.as_ref()?.since != since {
+                    return None;
+                }
+                store.idle_acp.remove(&id)
+            });
+            if let Some(live) = expired {
+                tracing::debug!(run_id = %owner, "closing idle ACP session after timeout");
+                live.close().await;
+            }
+        });
+        live.idle = Some(IdleTimer {
+            since,
+            task: task.abort_handle(),
+        });
+
+        // Only idle sessions count towards the cache limit. Each transition
+        // into the cache can add at most one entry.
+        let idle = store
+            .idle_acp
+            .iter()
+            .filter_map(|(id, live)| live.idle.as_ref().map(|timer| (id, timer.since)));
+        if idle.clone().count() <= MAX_IDLE_ACP {
+            return;
+        }
+        let oldest = idle
+            .filter(|(id, _)| id.as_str() != thread)
+            .min_by_key(|(_, since)| *since)
+            .map(|(id, _)| id.clone());
+        if let Some(evicted) = oldest.and_then(|id| store.idle_acp.remove(&id)) {
+            tracing::debug!(run_id = %evicted.run_id, "evicting idle ACP session at capacity");
+            self.runtime.spawn(evicted.close());
+        }
     }
 
     fn listen_acp(
@@ -257,10 +284,11 @@ impl Orchestration {
         let previous = job.id;
         let mut changes = self.changes.subscribe();
         let (take, mut requested) = tokio::sync::oneshot::channel();
-        let worker = self.runtime.spawn(async move {
+        let listen = async move {
             let Connected::Acp(acp) = &mut connection else {
                 return Err(io::Error::other("Expected an ACP session"));
             };
+            let mut has_daemons = acp.has_running_background_commands();
             'listen: loop {
                 let event = tokio::select! {
                     biased;
@@ -270,6 +298,14 @@ impl Orchestration {
                 let Some(service) = service.upgrade() else {
                     break;
                 };
+                if matches!(event, Some(ProviderEvent::Activity { .. })) {
+                    let running = acp.has_running_background_commands();
+                    if running != has_daemons {
+                        let mut store = service.lock()?;
+                        service.update_acp_idle(&mut store, &thread, previous, running);
+                        has_daemons = running;
+                    }
+                }
                 if let Some(event) = event {
                     match event {
                         ProviderEvent::SessionContextUsage {
@@ -286,7 +322,7 @@ impl Orchestration {
                                 usage,
                             )?;
                         }
-                        event if allow_wake && event.timeline_turn().is_some() => {
+                        event if event.timeline_turn().is_some() => {
                             service.background_event(&thread, &instance, event)?;
                         }
                         _ => {}
@@ -313,6 +349,25 @@ impl Orchestration {
                 acp.dismiss_wake()?;
             }
             Ok(connection)
+        };
+        let service = Arc::downgrade(self);
+        let thread = job.thread_id.clone();
+        let worker = self.runtime.spawn(async move {
+            let result = listen.await;
+            // A disconnected agent cannot report daemon completion.
+            if result.is_err()
+                && let Some(service) = service.upgrade()
+            {
+                let mut store = service.lock()?;
+                if store
+                    .idle_acp
+                    .get(&thread)
+                    .is_some_and(|live| live.run_id == previous)
+                {
+                    store.idle_acp.remove(&thread);
+                }
+            }
+            result
         });
         IdleConnection { take, worker }
     }

@@ -218,6 +218,35 @@ fn finished(turn: &Turn, status: TurnStatus) -> ProviderEvent {
 }
 
 #[tokio::test]
+async fn only_explicit_daemons_keep_plain_acp_alive_until_cancelled() -> io::Result<()> {
+    let mock = Mock::new("daemon")?;
+    let mut agent = mock.connect().await?;
+    let id = mock.open(&mut agent).await?;
+    let owner = start(&mut agent, &id, "watch").await?;
+    assert!(matches!(
+        next(&mut agent).await?,
+        ProviderEvent::Activity { .. }
+    ));
+    assert!(!agent.has_running_background_commands());
+    assert!(matches!(
+        next(&mut agent).await?,
+        ProviderEvent::Activity { .. }
+    ));
+    assert_eq!(
+        next(&mut agent).await?,
+        finished(&owner, TurnStatus::Completed)
+    );
+    assert!(agent.has_running_background_commands());
+    let update = timeout(TEST_TIMEOUT, agent.idle_event()).await??;
+    assert!(
+        matches!(update, Some(ProviderEvent::Activity { turn, item })
+        if turn == owner && item.status == ActivityStatus::Interrupted)
+    );
+    assert!(!agent.has_running_background_commands());
+    agent.shutdown().await
+}
+
+#[tokio::test]
 async fn unconfigured_and_incompatible_commands_fail() -> io::Result<()> {
     let mut mock = Mock::new("bad-version")?;
     let error = mock

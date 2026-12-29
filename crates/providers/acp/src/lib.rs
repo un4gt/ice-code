@@ -1330,9 +1330,7 @@ impl Acp {
                     active.settled_activity = Some(Instant::now());
                     active.reply_ended = update["sessionUpdate"] == "usage_update";
                 }
-                if self.profile.settle_background_work
-                    && let Some(id) = update["toolCallId"].as_str()
-                {
+                if let Some(id) = update["toolCallId"].as_str() {
                     if update["sessionUpdate"] == "tool_call" {
                         self.completed_tools.retain(|known| known != id);
                         self.background.remove(id);
@@ -1380,7 +1378,7 @@ impl Acp {
                         turn: turn.clone(),
                         item: tool.item.clone(),
                     });
-                    if matches!(update["status"].as_str(), Some("completed" | "failed")) {
+                    if tool.item.status != ice::orchestration::ActivityStatus::Running {
                         self.background.remove(id);
                         self.remember_completed_tool(id.to_owned());
                     }
@@ -1567,6 +1565,14 @@ impl Acp {
             }
             if self.profile.settle_background_work && status == TurnStatus::Completed {
                 self.idle_updates = Some((active.turn.clone(), active.updates));
+            } else if status == TurnStatus::Completed {
+                // Plain ACP agents can also flag a daemon without supporting wakes.
+                // Keep only those commands and route late updates to the original turn.
+                for (id, tool) in active.updates.tools {
+                    if tool.running_daemon() {
+                        self.background.insert(id, (active.turn.clone(), tool));
+                    }
+                }
             }
             self.events.push_back(ProviderEvent::TurnFinished {
                 turn: active.turn,
@@ -1585,6 +1591,19 @@ impl Acp {
 }
 
 impl Provider for Acp {
+    fn has_running_background_commands(&self) -> bool {
+        let current = self
+            .active
+            .as_ref()
+            .map(|active| &active.updates)
+            .or_else(|| self.idle_updates.as_ref().map(|(_, updates)| updates));
+        self.background
+            .values()
+            .any(|(_, tool)| tool.running_daemon())
+            || current
+                .is_some_and(|updates| updates.tools.values().any(updates::Tool::running_daemon))
+    }
+
     fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage> {
         self.context.get(thread_id)
     }

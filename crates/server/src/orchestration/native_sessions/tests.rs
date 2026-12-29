@@ -209,15 +209,11 @@ async fn completed(service: &Orchestration, thread_id: &str) -> io::Result<Strin
     .map_err(io::Error::other)?
 }
 
-#[tokio::test]
-async fn daemon_wake_opens_a_continuation_for_approval() -> io::Result<()> {
+fn antigravity_fixture(root: &Path) -> io::Result<std::sync::Arc<Orchestration>> {
     use crate::provider::{
         antigravity::profile_path,
         registry::{ProviderDriver, ProviderInstanceConfig},
     };
-    use ice::orchestration::{ActivityStatus, ModelSelection, PermissionMode, RunStatus};
-    let workspace = tempfile::tempdir()?;
-    let root = workspace.path();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/antigravity/src/mock.py");
     let executable = root.join(if cfg!(windows) { "agy.cmd" } else { "agy" });
     #[cfg(windows)]
@@ -254,7 +250,107 @@ async fn daemon_wake_opens_a_continuation_for_approval() -> io::Result<()> {
     let directory = profile_path(root, "fixture").join("antigravity-acp");
     fs::create_dir_all(&directory)?;
     fs::write(directory.join("antigravity-oauth-token"), "fixture-account")?;
-    let service = Orchestration::open_with_config(root, config)?;
+    Orchestration::open_with_config(root, config)
+}
+
+#[tokio::test]
+async fn daemons_survive_idle_expiry_and_cache_pressure_until_the_last_command_ends()
+-> io::Result<()> {
+    use ice::orchestration::ActivityStatus;
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    let service = antigravity_fixture(root)?;
+    let result = async {
+        service.refresh_catalog().await;
+        service.edit(|ws| ws.add_project("p".into(), root.into(), "Fixture".into(), None))?;
+        let open = |id: &str, text| {
+            service.open_thread(
+                NewThread {
+                    id: id.into(),
+                    project_id: "p".into(),
+                    title: id.into(),
+                    model: ModelSelection {
+                        instance_id: "fixture".into(),
+                        model: "fixture-model".into(),
+                    },
+                    branch: None,
+                },
+                Some(prompt(text)),
+            )
+        };
+        open("preview", "start daemons")?;
+        completed(&service, "preview").await?;
+        let ordinary: Vec<_> = (0..=super::MAX_IDLE_ACP)
+            .map(|i| format!("ordinary-{i}"))
+            .collect();
+        for id in &ordinary {
+            open(id, "ordinary")?;
+        }
+        for id in &ordinary {
+            completed(&service, id).await?;
+        }
+        {
+            let store = service.lock()?;
+            assert_eq!(store.idle_acp.len(), super::MAX_IDLE_ACP + 1);
+            assert!(store.idle_acp["preview"].idle.is_none());
+        }
+        let expire = async || {
+            tokio::time::pause();
+            tokio::time::advance(super::IDLE_ACP_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            tokio::task::yield_now().await;
+        };
+        expire().await;
+        assert_eq!(service.lock()?.idle_acp.len(), 1);
+        service.send("preview", prompt("stop watcher"))?;
+        completed(&service, "preview").await?;
+        assert!(service.lock()?.idle_acp["preview"].idle.is_none());
+
+        let mut changes = service.subscribe();
+        service.send("preview", prompt("finish after reply"))?;
+        completed(&service, "preview").await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let finished = service.read(|ws| {
+                    let runs = &ws.threads["preview"].runs;
+                    runs[0].activities[0].status == ActivityStatus::Failed
+                        && runs[0].activities[1].status == ActivityStatus::Completed
+                })?;
+                if finished {
+                    return Ok::<_, io::Error>(());
+                }
+                changes.changed().await.map_err(io::Error::other)?;
+            }
+        })
+        .await??;
+        assert!(service.lock()?.idle_acp["preview"].idle.is_some());
+        expire().await;
+        assert!(service.lock()?.idle_acp.is_empty());
+
+        open("gone", "start daemons")?;
+        completed(&service, "gone").await?;
+        service.send("gone", prompt("disconnect"))?;
+        completed(&service, "gone").await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.lock()?.idle_acp.contains_key("gone") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+    .await;
+    service.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn daemon_wake_opens_a_continuation_for_approval() -> io::Result<()> {
+    use ice::orchestration::ActivityStatus;
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    let service = antigravity_fixture(root)?;
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         service.refresh_catalog().await;
         service.edit(|workspace| {

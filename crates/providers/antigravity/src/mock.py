@@ -95,6 +95,27 @@ for line in sys.stdin:
         result = {"configOptions":options(params["value"])}
     elif call == "session/prompt":
         text = params["prompt"][-1]["text"]
+        if text == "ordinary":
+            update("agent_message_chunk", content={"type":"text","text":"done"})
+            emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
+            continue
+        if text == "start daemons":
+            for worker in ("server", "watcher"):
+                update("tool_call", toolCallId=worker, kind="execute", status="in_progress",
+                       rawInput={"CommandLine":worker,"IsDaemon":True})
+            emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
+            continue
+        if text == "stop watcher":
+            update("tool_call_update", toolCallId="watcher", status="completed")
+            emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
+            continue
+        if text == "finish after reply":
+            emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
+            update("tool_call_update", toolCallId="server", status="failed")
+            continue
+        if text == "disconnect":
+            emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
+            sys.exit(0)
         if text == "wake for permission":
             update("tool_call", toolCallId="worker", kind="execute", status="in_progress",
                    rawInput={"CommandLine":"echo worker","IsDaemon":True})

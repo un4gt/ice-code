@@ -37,6 +37,11 @@ pub trait Provider: Send {
     /// Latest confirmed window for this native session. Never performs I/O.
     fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage>;
 
+    /// True while closing this session would stop a known background command.
+    fn has_running_background_commands(&self) -> bool {
+        false
+    }
+
     fn background(&mut self, _turn: &Turn, _command: BackgroundCommand, reply: BackgroundReply) {
         let _ = reply.send(Err(io::Error::new(
             io::ErrorKind::Unsupported,

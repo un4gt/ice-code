@@ -299,11 +299,18 @@ pub(super) struct Tool {
 }
 
 impl Tool {
-    pub(super) fn pending_command(&self) -> bool {
-        self.item.kind == ActivityKind::Command
-            && self.item.status == ActivityStatus::Running
-            && !self.daemon
+    fn running_command(&self) -> bool {
+        self.item.kind == ActivityKind::Command && self.item.status == ActivityStatus::Running
     }
+
+    pub(super) fn running_daemon(&self) -> bool {
+        self.daemon && self.running_command()
+    }
+
+    pub(super) fn pending_command(&self) -> bool {
+        !self.daemon && self.running_command()
+    }
+
     pub(super) fn pending_schedule(&self) -> bool {
         self.item.status == ActivityStatus::Running
             && matches!(
@@ -328,6 +335,7 @@ impl Tool {
             self.item.status = match status {
                 "completed" => ActivityStatus::Completed,
                 "failed" => ActivityStatus::Failed,
+                "cancelled" | "canceled" | "interrupted" => ActivityStatus::Interrupted,
                 _ => ActivityStatus::Running,
             };
         }
