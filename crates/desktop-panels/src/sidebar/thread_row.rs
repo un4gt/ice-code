@@ -51,8 +51,7 @@ struct EllipsizedText {
     size: f32,
     line_height: advanced_text::LineHeight,
     font: Font,
-    // A capped label takes its natural width and leaves the rest to Fill siblings.
-    max_share: Option<f32>,
+    column_share: Option<f32>,
 }
 
 #[derive(Default)]
@@ -73,7 +72,7 @@ impl<M> Widget<M, Theme, Renderer> for EllipsizedText {
 
     fn size(&self) -> Size<Length> {
         Size::new(
-            if self.max_share.is_some() {
+            if self.column_share.is_some() {
                 Shrink
             } else {
                 Fill
@@ -89,7 +88,15 @@ impl<M> Widget<M, Theme, Renderer> for EllipsizedText {
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<EllipsizedState>();
-        let width = limits.max().width * self.max_share.unwrap_or(1.0);
+        let available = limits.max().width;
+        // Reserve the same column for every environment. Leave enough room for
+        // "Windows" at the narrow end and give wide rows back to the project.
+        let width = match self.column_share {
+            Some(share) => (available * share)
+                .clamp(self.size * 4.6, self.size * 8.0)
+                .min(available),
+            None => available,
+        };
         let format = advanced_text::Text {
             content: self.value.as_str(),
             bounds: Size::INFINITE,
@@ -109,13 +116,8 @@ impl<M> Widget<M, Theme, Renderer> for EllipsizedText {
             state.width = Some(width);
         }
         let mut size = state.full.min_bounds();
-        if self.max_share.is_some() {
-            // Fit the displayed ellipsis too, so the right edge stays flush.
-            size.width = state
-                .shortened
-                .as_ref()
-                .unwrap_or(state.full.raw())
-                .min_width();
+        if self.column_share.is_some() {
+            size.width = width;
             layout::Node::new(limits.resolve(Shrink, Shrink, size))
         } else {
             layout::Node::new(limits.resolve(Fill, Shrink, size))
@@ -173,14 +175,18 @@ fn ellipsize_to_width(format: advanced_text::Text<&str>, width: f32) -> String {
         .map_or_else(String::new, |i| format!("{}…", &format.content[..ends[i]]))
 }
 
-fn metadata_label(value: &str, color: Color, max_share: Option<f32>) -> Element<'static, Message> {
+fn metadata_label(
+    value: &str,
+    color: Color,
+    column_share: Option<f32>,
+) -> Element<'static, Message> {
     Element::new(EllipsizedText {
         value: value.split_whitespace().collect::<Vec<_>>().join(" "),
         color,
         size: style::text_xs(),
         line_height: advanced_text::LineHeight::Relative(META_LINE_HEIGHT),
         font: style::ui_font(),
-        max_share,
+        column_share,
     })
 }
 
@@ -197,7 +203,7 @@ fn thread_title(value: &str, color: Color, emphasized: bool) -> Element<'static,
             } else {
                 style::ui_font()
             },
-            max_share: None,
+            column_share: None,
         }),
         clean,
     )
@@ -770,14 +776,8 @@ impl View<'_> {
             if overview.state.filter.is_some() || self.peers.is_empty() {
                 return None;
             }
-            // An offline peer can still have cached rows in All. Keep those identifiable.
-            let item = overview.items.iter().find(|item| item.id == id)?;
-            (!item.online
-                || overview
-                    .items
-                    .iter()
-                    .any(|other| other.id != id && other.online))
-            .then_some(item)
+            // All includes cached rows from offline peers. Label every source consistently.
+            overview.items.iter().find(|item| item.id == id)
         });
         let color = cs.sidebar_muted;
         let line = row![

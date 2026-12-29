@@ -6190,7 +6190,7 @@ async fn sidebar_thread_drag_inserts_one_reference_and_keeps_the_current_draft()
 }
 
 #[tokio::test]
-async fn sidebar_environment_names_stay_right_aligned_across_projects_and_hover()
+async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::environment::EnvironmentIdentity;
     use ice_desktop_environments::{Item, Kind, Overview, State};
@@ -6258,7 +6258,9 @@ async fn sidebar_environment_names_stay_right_aligned_across_projects_and_hover(
     let cs = settings.app_theme.colors();
     let mut ui = Interface::new(Size::new(570.0, 760.0)).await?;
     for (width, scale) in [
+        (205.0, 1.0),
         (244.0, 1.0),
+        (285.0, 1.0),
         (304.0, 1.0),
         (480.0, 1.0),
         (288.0, 16.0 / 14.0),
@@ -6280,14 +6282,12 @@ async fn sidebar_environment_names_stay_right_aligned_across_projects_and_hover(
         let capped = label(&labels, "server", long_environment).ok_or("missing remote name")?;
         let project = label(&labels, "server", "server").ok_or("missing remote project")?;
         let right = |bounds: Rectangle| bounds.x + bounds.width;
-        assert!((right(first) - right(long)).abs() < 0.01);
-        assert!((right(first) - right(second)).abs() < 0.01);
-        assert!((right(first) - right(capped)).abs() < 0.01);
+        for other in [long, second, capped] {
+            assert!((first.x - other.x).abs() < 0.01);
+            assert!((first.width - other.width).abs() < 0.01);
+        }
         assert!(project.width > capped.width);
-        assert!(
-            second.x > first.x,
-            "shorter WSL label should leave more room for the project"
-        );
+        assert!(right(project) < capped.x);
         let position = first.center();
         ui.prepare(
             sidebar(),
@@ -6299,6 +6299,7 @@ async fn sidebar_environment_names_stay_right_aligned_across_projects_and_hover(
         let (hovered, _) = ui.prepare(sidebar(), None);
         let settle = hovered.containers[&Id::from("thread-settle/app")];
         assert_eq!(label(&hovered, "app", "Windows"), Some(first));
+        assert_eq!(label(&hovered, "tools", "WSL"), Some(second));
         // Leave room for the other action, without an extra empty slot.
         let gap = settle.x - right(first) - settle.width;
         assert!((0.0..2.0).contains(&gap), "unexpected gap of {gap} px");
@@ -6306,6 +6307,18 @@ async fn sidebar_environment_names_stay_right_aligned_across_projects_and_hover(
             sidebar(),
             Some((Event::Mouse(mouse::Event::CursorLeft), position)),
         );
+
+        // Cached rows stay in All when Windows is the only online environment.
+        for online in [false, true] {
+            let overview = view.environments.as_mut().ok_or("missing overview")?;
+            for item in &mut overview.items {
+                item.online = item.kind == Kind::Local || online;
+            }
+            let (updated, _) = ui.prepare(owner.sidebar.view(&view, width, cs), None);
+            assert_eq!(label(&updated, "app", "Windows"), Some(first));
+            assert_eq!(label(&updated, "tools", "WSL"), Some(second));
+            assert_eq!(label(&updated, "server", long_environment), Some(capped));
+        }
     }
     Ok(())
 }
