@@ -237,14 +237,16 @@ impl Desktop {
                     name: snapshot.label.clone(),
                 };
                 let remote = connection.remote.clone();
-                Some(ice_code_server::sharing::Destination::new(
-                    identity,
-                    generation,
-                    move |scopes| {
-                        let remote = remote.clone();
-                        async move { remote.delegated_session(scopes).await }
-                    },
-                ))
+                Some(
+                    ice_code_server::sharing::Destination::with_expiring_sessions(
+                        identity,
+                        generation,
+                        move |scopes| {
+                            let remote = remote.clone();
+                            async move { remote.delegated_session_with_expiry(scopes).await }
+                        },
+                    ),
+                )
             },
         ));
     }

@@ -146,12 +146,23 @@ async fn run_server(options: LaunchOptions, state_dir: PathBuf) -> io::Result<()
         eprintln!("{error}");
     }
     let startup_credential = Uuid::new_v4();
-    let auth = auth::BrowserAuth::open(&state_dir, address.port(), Some(startup_credential))?;
+    let auth = auth::BrowserAuth::open(&state_dir, address.port(), None)?;
+    // Only the private, parent-owned WSL control connection needs to cover the
+    // longest device grant. A normal server launch uses the pairing default.
+    let managed = options.parent_stdin && options.port == Some(0) && address.ip().is_loopback();
+    let startup = auth.issue_startup(
+        startup_credential,
+        if managed {
+            ice::sharing::SessionLifetime::ThirtyDays
+        } else {
+            ice::sharing::SessionLifetime::default()
+        },
+    )?;
     auth.set_remote_reachable(!address.ip().is_loopback());
     let state = state_for(
         address,
         orchestration.clone(),
-        auth,
+        auth.clone(),
         &state_dir,
         cwd,
         options.log_websocket_events,
@@ -214,6 +225,9 @@ async fn run_server(options: LaunchOptions, state_dir: PathBuf) -> io::Result<()
             })?;
     }
     let result = server.await;
+    if managed && let Err(error) = auth.revoke(Some(&startup.id), None, None) {
+        tracing::warn!(kind = ?error.kind(), "failed to revoke managed server session");
+    }
     orchestration.shutdown().await;
     result
 }

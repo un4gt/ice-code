@@ -33,6 +33,8 @@ fn manage(request: &HttpRequest, state: &ServerState) -> actix_web::Result<Clien
 struct LinkRequest {
     #[serde(rename = "environmentIds")]
     environment_ids: Option<Vec<Uuid>>,
+    #[serde(default, rename = "sessionDays")]
+    session_days: SessionLifetime,
     #[serde(default)]
     label: String,
     #[serde(default = "standard_scopes")]
@@ -99,6 +101,7 @@ async fn create(
             &input.scopes,
             &choices,
             (first != local.id).then_some(first),
+            input.session_days,
         )
         .map_err(|err| {
             if err.kind() == io::ErrorKind::InvalidInput {
@@ -243,7 +246,7 @@ impl BrowserAuth {
         let db = self.lock()?;
         let mut rows = db
             .prepare(
-                "SELECT c.id,label,scopes,peer,pending,expires,COALESCE(sockets,0)>0,last_connected
+                "SELECT c.id,label,scopes,peer,pending,expires,COALESCE(sockets,0)>0,last_connected,session_seconds
              FROM credentials c LEFT JOIN connections ON c.id=connections.id
              WHERE expires>unixepoch() ORDER BY c.rowid DESC",
             )
@@ -254,13 +257,15 @@ impl BrowserAuth {
                     read_client(row)?,
                     row.get::<_, bool>(6)?,
                     row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })
             .map_err(io::Error::other)?;
         let mut links = Vec::new();
         let mut clients = Vec::new();
         for row in rows {
-            let (client, connected, last_connected) = row.map_err(io::Error::other)?;
+            let (client, connected, last_connected, session_seconds) =
+                row.map_err(io::Error::other)?;
             if !visible.contains(&client.id) {
                 continue;
             }
@@ -281,7 +286,7 @@ impl BrowserAuth {
                 if !client.peer.is_empty() {
                     item["client"]["ipAddress"] = json!(client.peer);
                 }
-                item["issuedAt"] = json!(iso_time(client.expires - SESSION_SECONDS)?);
+                item["issuedAt"] = json!(iso_time(client.expires - session_seconds)?);
                 item["lastConnectedAt"] = json!(last_connected.map(iso_time).transpose()?);
                 item["connected"] = json!(connected);
                 clients.push(item);

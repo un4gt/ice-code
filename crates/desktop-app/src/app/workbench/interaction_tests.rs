@@ -1929,7 +1929,11 @@ async fn provider_settings_adapt_to_window_width_without_focusing_search()
 #[tokio::test]
 async fn sharing_dialog_creates_copyable_links_and_dismisses_inside_settings()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::app::settings::{Message as SettingsMessage, Page, sharing::Message};
+    use crate::app::settings::{
+        Message as SettingsMessage, Page,
+        sharing::{Message, Operation},
+    };
+    use ice::sharing::SessionLifetime;
     use ice_code_server::{local::Session, sharing::Sharing};
 
     let directory = tempfile::tempdir()?;
@@ -1952,10 +1956,14 @@ async fn sharing_dialog_creates_copyable_links_and_dismisses_inside_settings()
             .0
     };
     let _ = backend.update_sharing(&mut settings.sharing, Message::Form(true));
-    assert!(
-        draw(&mut ui, &settings, &backend)
-            .at("Client label (optional)")
-            .is_some()
+    let labels = draw(&mut ui, &settings, &backend);
+    assert!(labels.at("Client label (optional)").is_some());
+    for option in ["1 day", "3 days", "7 days", "30 days"] {
+        assert!(labels.at(option).is_some(), "missing {option}");
+    }
+    let _ = backend.update_sharing(
+        &mut settings.sharing,
+        Message::Lifetime(SessionLifetime::ThirtyDays),
     );
     let _ = settings.dismiss();
     assert!(settings.is_open());
@@ -1964,6 +1972,22 @@ async fn sharing_dialog_creates_copyable_links_and_dismisses_inside_settings()
             .at("Client label (optional)")
             .is_none()
     );
+    for expected in [SessionLifetime::OneDay, SessionLifetime::SevenDays] {
+        let _ = backend.update_sharing(&mut settings.sharing, Message::Form(true));
+        if expected == SessionLifetime::SevenDays {
+            let _ = backend.update_sharing(&mut settings.sharing, Message::Lifetime(expected));
+        }
+        let mut selected = None;
+        let _ = settings
+            .sharing
+            .update(Message::Create, &mut Vec::new(), |operation, _| {
+                if let Operation::Create { lifetime, .. } = operation {
+                    selected = Some(lifetime);
+                }
+                Ok(None)
+            });
+        assert_eq!(selected, Some(expected));
+    }
     for label in ["Phone", "Tablet"] {
         for action in [
             Message::Form(true),
@@ -1976,6 +2000,12 @@ async fn sharing_dialog_creates_copyable_links_and_dismisses_inside_settings()
     }
     let labels = draw(&mut ui, &settings, &backend);
     assert!(labels.at("Phone").is_some() && labels.at("Tablet").is_some());
+    assert!(
+        labels
+            .text
+            .iter()
+            .any(|(label, _)| label.contains("Expires "))
+    );
     assert_eq!(
         labels
             .text

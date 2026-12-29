@@ -1,4 +1,4 @@
-use ice::sharing::{Client, PairingLink, PublicOrigin};
+use ice::sharing::{Client, PairingLink, PublicOrigin, SessionLifetime};
 use std::net::SocketAddr;
 
 mod pairing;
@@ -24,6 +24,7 @@ pub enum Operation<'a> {
         scopes: &'a [String],
         local: bool,
         environments: &'a [uuid::Uuid],
+        lifetime: SessionLifetime,
     },
     Revoke(Option<&'a str>),
 }
@@ -80,6 +81,7 @@ pub enum Message {
     Form(bool),
     McpDialog(bool),
     Label(String),
+    Lifetime(SessionLifetime),
     Scope(&'static str, bool),
     Create,
     Share(String, Option<PairingTarget>),
@@ -128,6 +130,7 @@ pub struct State {
     mcp_dialog: bool,
     confirm: bool,
     label: String,
+    lifetime: SessionLifetime,
     scopes: Vec<String>,
     links: Vec<ice::sharing::PairingLink>,
     share: Option<pairing::Panel>,
@@ -161,6 +164,7 @@ impl Default for State {
             mcp_dialog: false,
             confirm: false,
             label: String::new(),
+            lifetime: SessionLifetime::default(),
             scopes: Vec::new(),
             links: Vec::new(),
             share: None,
@@ -465,6 +469,7 @@ impl State {
                     self.clients_spring.animate_to(1.0);
                 }
                 self.label.clear();
+                self.lifetime = SessionLifetime::default();
                 self.scopes = ice::sharing::standard_scopes();
                 self.include_local = true;
                 self.environments.clear();
@@ -476,6 +481,10 @@ impl State {
             }
             Message::Label(label) => {
                 self.label = label;
+                Ok(())
+            }
+            Message::Lifetime(lifetime) => {
+                self.lifetime = lifetime;
                 Ok(())
             }
             Message::IncludeLocal(on) => {
@@ -502,6 +511,7 @@ impl State {
                     scopes: &self.scopes,
                     local: self.include_local,
                     environments: &self.environments,
+                    lifetime: self.lifetime,
                 },
                 clients,
             )
@@ -851,11 +861,15 @@ impl State {
                     .iter()
                     .find(|link| client.pending && link.id == client.id);
                 let panel = self.share.as_ref().filter(|panel| panel.id == client.id);
-                let detail = if client.pending {
+                let mut detail = if client.pending {
                     t.pending_pairing_link.into()
                 } else {
                     locale.peer_client_detail(&client.peer, client.scopes.len())
                 };
+                if let Some(expiry) = locale.access_expiry(client.expires) {
+                    detail.push('\n');
+                    detail.push_str(&expiry);
+                }
                 client_rows = client_rows.push(separator()).push(setting(
                     if client.label.is_empty() {
                         t.unnamed_client
@@ -1070,9 +1084,25 @@ impl State {
         if !self.form {
             return base;
         }
+        let mut durations = row![].spacing(6);
+        for lifetime in SessionLifetime::ALL {
+            let variant = if self.lifetime == lifetime {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Outline
+            };
+            durations = durations.push(
+                style::control(locale.device_access_days(lifetime.days()), variant)
+                    .width(Fill)
+                    .size(Size::Sm)
+                    .on_press(msg(Message::Lifetime(lifetime))),
+            );
+        }
         let mut fields = column![
             ui_text(t.client_label_optional).size(text_sm()),
             input(t.device_name_placeholder, &self.label).on_input(|v| msg(Message::Label(v))),
+            ui_text(t.device_access_duration).size(text_sm()),
+            durations,
             ui_text(t.environment_scope).size(text_sm()),
         ]
         .spacing(8);

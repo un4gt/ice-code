@@ -32,6 +32,46 @@ pub fn standard_scopes() -> Vec<String> {
         .collect()
 }
 
+/// A device's fixed authorization period, starting when it redeems a link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "u8")]
+#[repr(u8)]
+pub enum SessionLifetime {
+    #[default]
+    OneDay = 1,
+    ThreeDays = 3,
+    SevenDays = 7,
+    ThirtyDays = 30,
+}
+
+impl SessionLifetime {
+    pub const ALL: [Self; 4] = [
+        Self::OneDay,
+        Self::ThreeDays,
+        Self::SevenDays,
+        Self::ThirtyDays,
+    ];
+
+    pub const fn days(self) -> u8 {
+        self as u8
+    }
+
+    pub fn seconds(self) -> i64 {
+        i64::from(self.days()) * 86_400
+    }
+}
+
+impl TryFrom<u8> for SessionLifetime {
+    type Error = &'static str;
+
+    fn try_from(days: u8) -> Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|lifetime| lifetime.days() == days)
+            .ok_or("sessionDays must be 1, 3, 7 or 30")
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Client {

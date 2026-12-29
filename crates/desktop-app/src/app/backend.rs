@@ -488,7 +488,14 @@ impl Backend {
                     scopes,
                     local,
                     environments,
-                } => Some(service.create_for(label, scopes, local, environments)?),
+                    lifetime,
+                } => Some(service.create_with_lifetime(
+                    label,
+                    scopes,
+                    local,
+                    environments,
+                    lifetime,
+                )?),
                 Operation::Revoke(id) => {
                     service.revoke(id)?;
                     None

@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::ServerState;
-use ice::sharing::PublicOrigin;
+use ice::sharing::{PublicOrigin, SessionLifetime};
 
 pub(super) mod access;
 mod environments;
@@ -30,7 +30,6 @@ mod environments;
 const SESSION_METHOD: &str = "browser-session-cookie";
 pub use ice::sharing::{Client, SCOPES, standard_scopes};
 const LINK_SECONDS: i64 = 15 * 60;
-const SESSION_SECONDS: i64 = 12 * 60 * 60;
 
 fn iso_time(seconds: i64) -> io::Result<String> {
     OffsetDateTime::from_unix_timestamp(seconds)
@@ -82,7 +81,8 @@ impl BrowserAuth {
         port: u16,
         startup: Option<Uuid>,
     ) -> io::Result<Arc<Self>> {
-        let db = Connection::open(directory.join("sharing.sqlite3")).map_err(io::Error::other)?;
+        let mut db =
+            Connection::open(directory.join("sharing.sqlite3")).map_err(io::Error::other)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS credentials (
             id TEXT PRIMARY KEY, secret BLOB UNIQUE NOT NULL, label TEXT NOT NULL, scopes TEXT NOT NULL,
@@ -92,6 +92,28 @@ impl BrowserAuth {
                 choices TEXT NOT NULL, selected TEXT);
             DELETE FROM credentials WHERE expires <= unixepoch();
             CREATE TEMP TABLE connections (id TEXT PRIMARY KEY,sockets INTEGER NOT NULL,last_connected INTEGER NOT NULL);").map_err(io::Error::other)?;
+        // Desktop and a standalone server may open the same store concurrently.
+        let migration = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let has_lifetime: bool = migration
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('credentials') WHERE name='session_seconds')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(io::Error::other)?;
+        if !has_lifetime {
+            // Keep the original 12-hour policy for pre-upgrade links and sessions.
+            // Never rewrite the absolute expiry of an existing credential.
+            migration
+                .execute(
+                    "ALTER TABLE credentials ADD COLUMN session_seconds INTEGER NOT NULL DEFAULT 43200",
+                    [],
+                )
+                .map_err(io::Error::other)?;
+        }
+        migration.commit().map_err(io::Error::other)?;
         let auth = Arc::new(Self {
             cookie_name: format!("ice_session_{port}"),
             db: Mutex::new(db),
@@ -100,14 +122,7 @@ impl BrowserAuth {
             changes: watch::Sender::new(0),
         });
         if let Some(token) = startup {
-            auth.issue(
-                token,
-                "",
-                &SCOPES
-                    .iter()
-                    .map(|(scope, _)| scope.to_string())
-                    .collect::<Vec<_>>(),
-            )?;
+            auth.issue_startup(token, SessionLifetime::default())?;
         }
         let weak = Arc::downgrade(&auth);
         let mut changes = auth.changes.subscribe();
@@ -193,8 +208,20 @@ impl BrowserAuth {
         self.changes
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
+    pub(crate) fn issue_startup(
+        &self,
+        token: Uuid,
+        lifetime: SessionLifetime,
+    ) -> io::Result<Client> {
+        let scopes = SCOPES
+            .iter()
+            .map(|(scope, _)| scope.to_string())
+            .collect::<Vec<_>>();
+        self.issue_for(token, "", &scopes, &[], None, lifetime)
+    }
+
     pub(crate) fn issue(&self, token: Uuid, label: &str, scopes: &[String]) -> io::Result<Client> {
-        self.issue_for(token, label, scopes, &[], None)
+        self.issue_for(token, label, scopes, &[], None, SessionLifetime::default())
     }
 
     pub(crate) fn issue_for(
@@ -204,6 +231,7 @@ impl BrowserAuth {
         scopes: &[String],
         environments: &[ice::environment::EnvironmentIdentity],
         selected: Option<Uuid>,
+        lifetime: SessionLifetime,
     ) -> io::Result<Client> {
         if scopes.is_empty()
             || scopes
@@ -227,15 +255,16 @@ impl BrowserAuth {
             .map_err(io::Error::other)?;
         let link = db
             .query_row(
-                "INSERT INTO credentials (id,secret,label,scopes,peer,pending,expires)
-             VALUES (?1,?2,?3,?4,'',1,unixepoch()+?5)
+                "INSERT INTO credentials (id,secret,label,scopes,peer,pending,expires,session_seconds)
+             VALUES (?1,?2,?3,?4,'',1,unixepoch()+?5,?6)
              RETURNING id,label,scopes,peer,pending,expires",
                 params![
                     Uuid::new_v4().to_string(),
                     digest(token),
                     label.trim(),
                     scopes.join(" "),
-                    LINK_SECONDS
+                    LINK_SECONDS,
+                    lifetime.seconds()
                 ],
                 read_client,
             )
@@ -328,24 +357,29 @@ impl BrowserAuth {
         self.active_in(id, None)
     }
 
-    fn redeem(&self, token: Uuid, peer: &str, label: &str) -> io::Result<Option<(Uuid, Client)>> {
+    fn redeem(
+        &self,
+        token: Uuid,
+        peer: &str,
+        label: &str,
+    ) -> io::Result<Option<(Uuid, Client, Duration)>> {
         let bearer = Uuid::new_v4();
         let client = self
             .lock()?
             .query_row(
                 "UPDATE credentials SET pending=0,secret=?2,peer=?3,
-             label=CASE WHEN label='' THEN ?4 ELSE label END,expires=unixepoch()+?5
+             label=CASE WHEN label='' THEN ?4 ELSE label END,expires=unixepoch()+session_seconds
              WHERE secret=?1 AND pending=1 AND expires>unixepoch()
-             RETURNING id,label,scopes,peer,pending,expires",
-                params![digest(token), digest(bearer), peer, label, SESSION_SECONDS],
-                read_client,
+             RETURNING id,label,scopes,peer,pending,expires,session_seconds",
+                params![digest(token), digest(bearer), peer, label],
+                |row| Ok((bearer, read_client(row)?, Duration::seconds(row.get(6)?))),
             )
             .optional()
             .map_err(io::Error::other)?;
         if client.is_some() {
             self.changed();
         }
-        Ok(client.map(|client| (bearer, client)))
+        Ok(client)
     }
 }
 #[derive(Deserialize)]
@@ -385,7 +419,7 @@ pub(super) async fn exchange(
         .and_then(|s| s.to_str().ok())
         .unwrap_or("Desktop client");
     let label = agent.chars().take(120).collect::<String>();
-    let Some((bearer, client)) = state
+    let Some((bearer, client, lifetime)) = state
         .auth
         .redeem(token, &peer, &label)
         .map_err(ErrorInternalServerError)?
@@ -397,7 +431,7 @@ pub(super) async fn exchange(
         .secure(request.extensions().contains::<PublicAccess>())
         .http_only(true)
         .same_site(SameSite::Strict)
-        .max_age(Duration::hours(12))
+        .max_age(lifetime)
         .finish();
     Ok(HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
@@ -443,4 +477,70 @@ pub(super) fn unauthorized(reason: &str) -> HttpResponse {
             "reason": reason,
             "traceId": Uuid::new_v4().to_string()
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lifetime_survives_restart_and_does_not_extend_legacy_credentials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let db = Connection::open(home.path().join("sharing.sqlite3"))?;
+        db.execute_batch(
+            "CREATE TABLE credentials (
+                id TEXT PRIMARY KEY, secret BLOB UNIQUE NOT NULL, label TEXT NOT NULL, scopes TEXT NOT NULL,
+                peer TEXT NOT NULL, pending INTEGER NOT NULL, expires INTEGER NOT NULL);",
+        )?;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let old_session = Uuid::new_v4();
+        let old_link = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO credentials VALUES
+             ('old',?1,'Old','access:read','',0,?3),('link',?2,'Link','access:read','',1,?4)",
+            params![digest(old_session), digest(old_link), now + 3600, now + 600],
+        )?;
+        let auth = BrowserAuth::open(home.path(), 3820, None)?;
+        let new_token = Uuid::new_v4();
+        let link = auth.issue_for(
+            new_token,
+            "Tablet",
+            &["access:read".into()],
+            &[],
+            None,
+            SessionLifetime::SevenDays,
+        )?;
+        assert!(
+            (now + 900..=OffsetDateTime::now_utc().unix_timestamp() + 900).contains(&link.expires)
+        );
+        drop(auth);
+        // Simulate scanning near the end of the link window after a restart.
+        db.execute(
+            "UPDATE credentials SET expires=unixepoch()+60 WHERE id=?1",
+            [&link.id],
+        )?;
+        let auth = BrowserAuth::open(home.path(), 3820, None)?;
+        assert_eq!(
+            auth.lookup(old_session)?
+                .ok_or("legacy session lost")?
+                .expires,
+            now + 3600
+        );
+        let (_, _, lifetime) = auth.redeem(old_link, "", "")?.ok_or("legacy link lost")?;
+        assert_eq!(lifetime, Duration::hours(12));
+        let before = OffsetDateTime::now_utc().unix_timestamp();
+        let (bearer, client, lifetime) = auth.redeem(new_token, "", "")?.ok_or("new link lost")?;
+        let after = OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(lifetime, Duration::days(7));
+        assert!((before..=after).contains(&(client.expires - lifetime.whole_seconds())));
+        assert!(auth.redeem(new_token, "", "")?.is_none());
+        assert_eq!(
+            auth.lookup(bearer)?.ok_or("session lost")?.expires,
+            client.expires
+        );
+        auth.revoke(Some(&client.id), None, None)?;
+        assert!(auth.lookup(bearer)?.is_none());
+        Ok(())
+    }
 }

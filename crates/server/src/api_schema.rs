@@ -859,6 +859,12 @@ fn schemas(scopes: &[&str]) -> Value {
             "properties": {
                 "label": { "type": "string", "maxLength": 160, "default": "" },
                 "environmentIds": { "type":"array", "minItems":1, "uniqueItems":true, "items":{"type":"string","format":"uuid"} },
+                "sessionDays": {
+                    "type": "integer",
+                    "enum": ice::sharing::SessionLifetime::ALL.map(ice::sharing::SessionLifetime::days),
+                    "default": ice::sharing::SessionLifetime::default().days(),
+                    "description": "Fixed device access period starting at redemption. The single-use pairing link expires after 15 minutes."
+                },
                 "scopes": {
                     "type": "array",
                     "minItems": 1,

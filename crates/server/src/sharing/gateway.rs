@@ -13,7 +13,7 @@ use actix_web::{
     web,
 };
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
-use ice::{environment::EnvironmentIdentity, http};
+use ice::{environment::EnvironmentIdentity, http, sharing::SessionLifetime};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -28,7 +28,7 @@ use url::Url;
 use uuid::Uuid;
 
 type OpenSession =
-    dyn Fn(Vec<String>) -> BoxFuture<'static, io::Result<(Url, String)>> + Send + Sync;
+    dyn Fn(Vec<String>) -> BoxFuture<'static, io::Result<(Url, String, Option<i64>)>> + Send + Sync;
 
 pub struct Destination {
     identity: EnvironmentIdentity,
@@ -40,6 +40,7 @@ pub struct Destination {
 struct Session {
     origin: Url,
     cookie: String,
+    expires_at: Option<i64>,
     client: http::Client,
 }
 
@@ -48,6 +49,24 @@ impl Destination {
     where
         F: Fn(Vec<String>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = io::Result<(Url, String)>> + Send + 'static,
+    {
+        Self::with_expiring_sessions(identity, generation, move |scopes| {
+            let session = open(scopes);
+            async move {
+                let (origin, cookie) = session.await?;
+                Ok((origin, cookie, None))
+            }
+        })
+    }
+
+    pub fn with_expiring_sessions<F, Fut>(
+        identity: EnvironmentIdentity,
+        generation: u64,
+        open: F,
+    ) -> Self
+    where
+        F: Fn(Vec<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<(Url, String, Option<i64>)>> + Send + 'static,
     {
         Self {
             identity,
@@ -58,17 +77,26 @@ impl Destination {
     }
 
     async fn session(&self, client: &auth::Client) -> actix_web::Result<Arc<OnceCell<Session>>> {
-        let slot = self
-            .sessions
-            .lock()
-            .map_err(|_| ErrorInternalServerError("Session cache unavailable"))?
-            .entry(client.id.clone())
-            .or_default()
-            .clone();
+        let slot = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| ErrorInternalServerError("Session cache unavailable"))?;
+            let slot = sessions.entry(client.id.clone()).or_default();
+            // A remote may issue shorter-lived cookies than the sharing host.
+            // Replace only naturally expired sessions, never retry a denied request.
+            if let Some(expires) = slot.get().and_then(|session| session.expires_at)
+                && expires <= time::OffsetDateTime::now_utc().unix_timestamp()
+            {
+                *slot = Arc::default();
+            }
+            slot.clone()
+        };
         slot.get_or_try_init(|| async {
-            let (origin, cookie) = (self.open)(client.scopes.clone()).await.map_err(|_| {
-                ErrorServiceUnavailable("The environment could not authorize these permissions")
-            })?;
+            let (origin, cookie, expires_at) =
+                (self.open)(client.scopes.clone()).await.map_err(|_| {
+                    ErrorServiceUnavailable("The environment could not authorize these permissions")
+                })?;
             let http = http::Client::new(http::Options {
                 timeout: Some(Duration::from_secs(60)),
                 ..Default::default()
@@ -77,6 +105,7 @@ impl Destination {
             Ok::<_, Error>(Session {
                 origin,
                 cookie,
+                expires_at,
                 client: http,
             })
         })
@@ -170,17 +199,25 @@ impl Sharing {
         local: bool,
         ids: &[Uuid],
     ) -> io::Result<PairingLink> {
-        if ids.is_empty() {
-            if !local {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Select at least one environment",
-                ));
-            }
-            return self.create(label, scopes);
+        self.create_with_lifetime(label, scopes, local, ids, SessionLifetime::default())
+    }
+
+    pub fn create_with_lifetime(
+        &self,
+        label: &str,
+        scopes: &[String],
+        local: bool,
+        ids: &[Uuid],
+        lifetime: SessionLifetime,
+    ) -> io::Result<PairingLink> {
+        if ids.is_empty() && !local {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select at least one environment",
+            ));
         }
         let mut choices = Vec::new();
-        if local {
+        if local && !ids.is_empty() {
             choices.push(self.state.orchestration.environment().clone());
         }
         let online = self.state.destinations.0.borrow();
@@ -200,7 +237,7 @@ impl Sharing {
         let link = self
             .state
             .auth
-            .issue_for(token, label, scopes, &choices, selected)?;
+            .issue_for(token, label, scopes, &choices, selected, lifetime)?;
         Ok(PairingLink::new(link.id, token))
     }
 }

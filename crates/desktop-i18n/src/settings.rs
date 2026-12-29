@@ -454,6 +454,7 @@ pub struct Text {
     pub select_at_least_one_permission: &'static str,
     pub create_pairing_link_title: &'static str,
     pub create_pairing_link_desc: &'static str,
+    pub device_access_duration: &'static str,
     pub mcp_dialog_title: &'static str,
     pub mcp_dialog_desc: &'static str,
     pub mcp_config_snippet_title: &'static str,
@@ -900,7 +901,8 @@ const EN: Text = Text {
     device_name_placeholder: "Device name",
     select_at_least_one_permission: "Select at least one permission.",
     create_pairing_link_title: "Create pairing link",
-    create_pairing_link_desc: "Choose the permissions to grant when this link is used.",
+    create_pairing_link_desc: "The link and QR code can be used once within 15 minutes. Device access starts when pairing succeeds.",
+    device_access_duration: "Device access duration",
     mcp_dialog_title: "Use Ice Code in another app (MCP)",
     mcp_dialog_desc: "Connect an MCP-compatible app to this environment using the Streamable HTTP endpoint below. Pair a client first if your app requires an authorization token.",
     mcp_config_snippet_title: "MCP client configuration",
@@ -1347,7 +1349,8 @@ const ZH_CN: Text = Text {
     device_name_placeholder: "设备名称",
     select_at_least_one_permission: "请至少选择一项权限。",
     create_pairing_link_title: "创建配对链接",
-    create_pairing_link_desc: "选择使用此链接配对后授予的权限。",
+    create_pairing_link_desc: "链接和二维码仅限 15 分钟内使用一次。设备授权从配对成功时开始计时。",
+    device_access_duration: "设备授权有效期",
     mcp_dialog_title: "在其他应用中使用 Ice Code（MCP）",
     mcp_dialog_desc: "使用下方 Streamable HTTP 端点将支持 MCP 的应用连接到当前环境。若客户端需要认证，请先创建配对链接。",
     mcp_config_snippet_title: "MCP 客户端配置片段",
@@ -1476,6 +1479,34 @@ impl Locale {
             Self::En => format!("{peer} · {permissions} permissions"),
             Self::ZhCn => format!("{peer} · {permissions} 项权限"),
         }
+    }
+
+    pub fn device_access_days(self, days: u8) -> String {
+        match self {
+            Self::En if days == 1 => "1 day".into(),
+            Self::En => format!("{days} days"),
+            Self::ZhCn => format!("{days} 天"),
+        }
+    }
+
+    pub fn access_expiry(self, expires: i64) -> Option<String> {
+        use time::{OffsetDateTime, UtcOffset};
+
+        let utc = OffsetDateTime::from_unix_timestamp(expires).ok()?;
+        let (local, zone) = match UtcOffset::local_offset_at(utc) {
+            Ok(offset) => (utc.to_offset(offset), ""),
+            Err(_) => (utc, " UTC"),
+        };
+        let stamp = format!(
+            "{} {:02}:{:02}{zone}",
+            local.date(),
+            local.hour(),
+            local.minute()
+        );
+        Some(match self {
+            Self::En => format!("Expires {stamp}"),
+            Self::ZhCn => format!("{stamp} 到期"),
+        })
     }
 
     pub fn cli_shadowed_desc(self, path: &str) -> String {

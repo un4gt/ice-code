@@ -29,6 +29,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct Remote {
     origin: std::sync::Arc<Url>,
     cookie: std::sync::Arc<str>,
+    expires_at: Option<i64>,
     permissions: std::sync::Arc<[String]>,
     display_label: Option<String>,
     offline: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -199,6 +200,13 @@ impl Remote {
             body.extend_from_slice(&chunk);
         }
         let session: Value = serde_json::from_slice(&body)?;
+        let expires_at = session["expiresAt"]
+            .as_str()
+            .and_then(|expiry| {
+                time::OffsetDateTime::parse(expiry, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .map(|expiry| expiry.unix_timestamp());
         let permissions: Vec<String> = serde_json::from_value(
             session
                 .get("permissions")
@@ -208,6 +216,7 @@ impl Remote {
         Ok(Self {
             origin: origin.into(),
             cookie: cookie.into(),
+            expires_at,
             permissions: permissions.into(),
             display_label: None,
             offline: Default::default(),
@@ -219,6 +228,14 @@ impl Remote {
     /// Exchange a single-use credential for a separate session with only the
     /// permissions granted by the sharing host. Never forward our own cookie.
     pub async fn delegated_session(&self, scopes: Vec<String>) -> io::Result<(Url, String)> {
+        let (origin, cookie, _) = self.delegated_session_with_expiry(scopes).await?;
+        Ok((origin, cookie))
+    }
+
+    pub async fn delegated_session_with_expiry(
+        &self,
+        scopes: Vec<String>,
+    ) -> io::Result<(Url, String, Option<i64>)> {
         self.ensure_online()?;
         let client = Client::new(Options {
             timeout: Some(Duration::from_secs(12)),
@@ -252,7 +269,11 @@ impl Remote {
         let mut url = self.origin.join("pair").map_err(io::Error::other)?;
         url.set_fragment(Some(&format!("token={}", link.credential)));
         let guest = Self::pair(url.to_string()).await?;
-        Ok((guest.origin.as_ref().clone(), guest.cookie.to_string()))
+        Ok((
+            guest.origin.as_ref().clone(),
+            guest.cookie.to_string(),
+            guest.expires_at,
+        ))
     }
 
     /// Use a connection-specific name without changing the server's identity.

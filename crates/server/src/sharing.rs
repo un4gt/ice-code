@@ -645,7 +645,13 @@ mod tests {
     #[actix_web::test]
     async fn browser_environment_grants_survive_switches_and_never_expand()
     -> Result<(), Box<dyn std::error::Error>> {
+        use ice::sharing::SessionLifetime;
         use serde_json::{Value, json};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
         let home = tempfile::tempdir()?;
         let session = Session::open_with_config(
@@ -663,7 +669,9 @@ mod tests {
         })?;
         let scopes = vec!["orchestration:read".into(), "access:write".into()];
         let expected = scopes.clone();
-        sharing.set_destinations([Destination::new(
+        let opened = Arc::new(AtomicUsize::new(0));
+        let counter = opened.clone();
+        sharing.set_destinations([Destination::with_expiring_sessions(
             ice::environment::EnvironmentIdentity {
                 id: ubuntu,
                 name: "Ubuntu".into(),
@@ -671,23 +679,40 @@ mod tests {
             1,
             move |requested| {
                 assert_eq!(requested, expected);
-                async {
+                // The first upstream cookie reaches its deadline on the first switch.
+                let now = OffsetDateTime::now_utc().unix_timestamp();
+                let expires = if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                    now
+                } else {
+                    now + 3600
+                };
+                async move {
                     Ok((
                         url::Url::parse("http://127.0.0.1:1/").map_err(io::Error::other)?,
                         "test=1".into(),
+                        Some(expires),
                     ))
                 }
             },
         )]);
         assert!(sharing.create_for("empty", &scopes, false, &[]).is_err());
-        for (include_host, targets) in [(true, vec![]), (false, vec![ubuntu]), (true, vec![ubuntu])]
-        {
-            let link = sharing.create_for("browser", &scopes, include_host, &targets)?;
+        for (include_host, targets, lifetime) in [
+            (true, vec![], SessionLifetime::ThreeDays),
+            (false, vec![ubuntu], SessionLifetime::SevenDays),
+            (true, vec![ubuntu], SessionLifetime::ThirtyDays),
+        ] {
+            let link = sharing.create_with_lifetime(
+                "browser",
+                &scopes,
+                include_host,
+                &targets,
+                lifetime,
+            )?;
             let url = link.url(address);
             let (_, token) = url.split_once("#token=").ok_or("missing pairing token")?;
             let exchange = client
                 .request(Method::POST, format!("{origin}/api/auth/browser-session"))
-                .json(&json!({"credential": token}))
+                .json(&json!({"credential": token, "sessionDays": 1}))
                 .send()
                 .await?
                 .error_for_status()?;
@@ -696,6 +721,12 @@ mod tests {
                 .split_once(';')
                 .ok_or("missing cookie")?;
             let cookie = cookie.to_owned();
+            let set_cookie =
+                actix_web::cookie::Cookie::parse(exchange.headers()["set-cookie"].to_str()?)?;
+            assert_eq!(
+                set_cookie.max_age(),
+                Some(time::Duration::seconds(lifetime.seconds()))
+            );
             let get = |path: &str| {
                 client
                     .get(format!("{origin}{path}"))
@@ -730,6 +761,23 @@ mod tests {
             let clients = snapshot["payload"]["clientSessions"]
                 .as_array()
                 .ok_or("missing browser sessions")?;
+            let current = clients
+                .iter()
+                .find(|entry| entry["sessionId"] == client_id)
+                .ok_or("missing current session")?;
+            let issued = OffsetDateTime::parse(
+                current["issuedAt"].as_str().ok_or("missing issue time")?,
+                &Rfc3339,
+            )?;
+            let expires = OffsetDateTime::parse(
+                current["expiresAt"].as_str().ok_or("missing expiry")?,
+                &Rfc3339,
+            )?;
+            assert_eq!(
+                expires - issued,
+                time::Duration::seconds(lifetime.seconds())
+            );
+            assert_eq!(body["expiresAt"], current["expiresAt"]);
             if choices.len() == 1 {
                 assert_eq!(clients.len(), 1);
                 assert_eq!(clients[0]["sessionId"], client_id);
@@ -749,7 +797,37 @@ mod tests {
                 continue;
             }
             assert_eq!(clients.len(), 3);
+            for invalid in [0, 2, 31, -1] {
+                let rejected = post(
+                    "/api/auth/pairing-token",
+                    json!({"scopes":scopes,"sessionDays":invalid}),
+                );
+                assert_eq!(rejected.send().await?.status(), 400);
+            }
+            for (request, days) in [
+                (json!({"scopes":scopes}), 1),
+                (json!({"scopes":scopes,"sessionDays":7}), 7),
+            ] {
+                let created = post("/api/auth/pairing-token", request)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let child: Value = serde_json::from_str(&read_text(created).await?)?;
+                let response = client
+                    .request(Method::POST, format!("{origin}/api/auth/browser-session"))
+                    .json(&json!({"credential":child["credential"], "sessionDays":30}))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let cookie =
+                    actix_web::cookie::Cookie::parse(response.headers()["set-cookie"].to_str()?)?;
+                assert_eq!(cookie.max_age(), Some(time::Duration::days(days)));
+            }
             assert_eq!(switch(ubuntu).send().await?.status(), 200);
+            assert_eq!(opened.load(Ordering::Relaxed), 1);
+            assert_eq!(switch(ubuntu).send().await?.status(), 200);
+            assert_eq!(switch(ubuntu).send().await?.status(), 200);
+            assert_eq!(opened.load(Ordering::Relaxed), 2);
             assert!(!sharing.state.auth.active(client_id));
             assert!(sharing.state.auth.active_in(client_id, Some(ubuntu)));
             sharing.set_destinations([]);

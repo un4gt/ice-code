@@ -643,20 +643,21 @@ async fn remote_sandbox_image_and_files_use_the_thread_checkout()
         ice::config::ConfigFile::new(windows.path().join("config.toml")),
     )?;
     let gateway = Sharing::start(&host, windows.path())?;
-    let destination = ice_code_server::sharing::Destination::new(
+    let destination = ice_code_server::sharing::Destination::with_expiring_sessions(
         session.environment().clone(),
         1,
         move |scopes| {
             let remote = managed.clone();
-            async move { remote.delegated_session(scopes).await }
+            async move { remote.delegated_session_with_expiry(scopes).await }
         },
     );
     gateway.set_destinations([destination]);
-    let pair = gateway.create_for(
+    let pair = gateway.create_with_lifetime(
         "Ubuntu only",
         &["orchestration:read".into(), "filesystem:read".into()],
         false,
         &[session.environment().id],
+        ice::sharing::SessionLifetime::SevenDays,
     )?;
     let link = pair.url(gateway.local_address());
     let remote = Remote::pair(link.clone()).await?;
