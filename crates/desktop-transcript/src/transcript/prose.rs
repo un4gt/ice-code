@@ -70,6 +70,10 @@ fn refine_and_merge_spans(
             span.size = Some(inline_code_size);
             // Match the inline code box in Web, including its 1px border.
             span.padding = [inline_code_size.0 * 0.1, inline_code_size.0 * 0.35 + 1.0].into();
+            if span.link.is_none() && inline_web_url(&span.text) {
+                span.link = Some(span.text.to_string());
+                span.color = Some(style.link_color);
+            }
         } else if soften_strong
             && let Some(mut span_font) = span.font
             && span_font.weight == iced::font::Weight::Bold
@@ -132,6 +136,18 @@ fn refine_and_merge_spans(
         push_run(&text[start..], upright);
     }
     Arc::from(result)
+}
+
+fn inline_web_url(value: &str) -> bool {
+    // URL parsing alone also accepts shorthand like http:example and escapes
+    // spaces in command arguments. Only link a complete, standalone address.
+    let Some((scheme, address)) = value.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !address.starts_with('/')
+        && !address.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        && media::remote_url(value).is_some()
 }
 
 fn needs_upright_fallback(span: &text::Span<'_, String>) -> bool {
@@ -1132,6 +1148,30 @@ mod tests {
             code_block_font: font::mono(),
             link_color: colors.accent,
         }
+    }
+
+    #[test]
+    fn inline_code_links_only_standalone_web_urls_and_respects_markdown_targets() {
+        let style = prose_style();
+        let doc = math::Document::parse(concat!(
+            "`HTTP://localhost:3000/a%20b#view` `curl https://example.org` ",
+            "`https://example.org -v` `http://` `file:///a` `HTTP 200` ",
+            "[`https://label.test`](https://target.test)"
+        ));
+        let [markdown::Item::Paragraph(text)] = doc.content.items() else {
+            panic!("expected a paragraph");
+        };
+        let spans = refine_and_merge_spans(&text.spans(style), 14.0, &style, Font::DEFAULT, true);
+        let links: Vec<_> = spans
+            .iter()
+            .filter_map(|span| span.link.as_deref())
+            .collect();
+        assert_eq!(
+            links,
+            ["HTTP://localhost:3000/a%20b#view", "https://target.test"]
+        );
+        assert!(spans[0].highlight.is_some());
+        assert_eq!(spans[0].color, Some(style.link_color));
     }
 
     #[test]

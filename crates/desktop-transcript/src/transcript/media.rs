@@ -328,7 +328,7 @@ pub(super) fn image_name(source: &str) -> String {
         .map_or_else(|| "Image".to_owned(), str::to_owned)
 }
 
-fn remote_url(source: &str) -> Option<Url> {
+pub(super) fn remote_url(source: &str) -> Option<Url> {
     Url::parse(source)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))

@@ -1321,6 +1321,10 @@ impl Workbench {
             | Message::Agents(agents::Message::Transcript(transcript::Message::RevealFile(path))) => {
                 Task::perform(file_actions::Open::Reveal.run(path), Message::FileOpened)
             }
+            Message::Transcript(transcript::Message::OpenExternalLink(link))
+            | Message::Agents(agents::Message::Transcript(
+                transcript::Message::OpenExternalLink(link),
+            )) => self.open_transcript_link(&link, state, false),
             Message::Transcript(transcript::Message::OpenLink(link))
             | Message::Agents(agents::Message::Transcript(transcript::Message::OpenLink(link))) => {
                 self.open_transcript_link(&link, state, settings.preferences.pull_requests_in_app)
@@ -1918,6 +1922,9 @@ impl Workbench {
                 transcript::Message::OpenFileInEditor(link) => self.open_file_in_editor(link),
                 transcript::Message::RevealFile(path) => {
                     Task::perform(file_actions::Open::Reveal.run(path), Message::FileOpened)
+                }
+                transcript::Message::OpenExternalLink(link) => {
+                    self.open_transcript_link(&link, state, false)
                 }
                 transcript::Message::OpenLink(link) => self.open_transcript_link(
                     &link,

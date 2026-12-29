@@ -138,6 +138,7 @@ pub enum Message {
         point: ice::client::ForkPoint,
     },
     OpenLink(String),
+    OpenExternalLink(String),
     OpenThread(String),
     OpenFileInEditor(super::file_actions::Link),
     OpenInBrowser {
@@ -906,6 +907,7 @@ impl Transcript {
             | Message::OpenVisualization(_)
             | Message::RevealFile(_)
             | Message::OpenLink(_)
+            | Message::OpenExternalLink(_)
             | Message::OpenThread(_)
             | Message::RetryUnsent { .. }
             | Message::Fork { .. } => {}

@@ -29,9 +29,6 @@ pub(super) fn wrap<'a>(
     message: Uuid,
     activate: fn(String) -> Message,
 ) -> Element<'a, Message> {
-    if root.is_none() && remote_thread.is_none() {
-        return paragraph.map(activate);
-    }
     Element::new(Links {
         paragraph,
         root,
@@ -58,6 +55,7 @@ struct State {
 }
 
 enum Target {
+    Web(String),
     Local(Link),
     RemoteHtml {
         path: std::path::PathBuf,
@@ -76,6 +74,20 @@ fn actions(target: &Target) -> Element<'static, Message> {
             })
     };
     let target = match target {
+        Target::Web(href) => {
+            let options = menu()
+                .item(
+                    item(tt.open_in_system_browser)
+                        .icon(lucide::GLOBE)
+                        .on_select(Message::OpenExternalLink(href.clone())),
+                )
+                .item(
+                    item(i18n::settings().copy_link)
+                        .icon(lucide::COPY)
+                        .on_select(Message::Copy(href.clone())),
+                );
+            return context_menu(Space::new(), options).into();
+        }
         Target::RemoteHtml { path, thread } => {
             let options = menu().item(browser(path.clone(), Some(thread.clone())));
             return context_menu(Space::new(), options).into();
@@ -209,15 +221,21 @@ impl Widget<Message, Theme, Renderer> for Links<'_> {
                     viewport,
                 );
             }
-            let Some(href) = links.first() else {
+            let Some(mut href) = links.into_iter().next() else {
                 return;
             };
-            let target = if let Some(thread) = self.remote_thread {
+            if href.starts_with("//") {
+                href.insert_str(0, "https:");
+            }
+            // Keep the written URL intact for copying, including escapes and fragments.
+            let target = if super::media::remote_url(&href).is_some() {
+                Target::Web(href)
+            } else if let Some(thread) = self.remote_thread {
                 // A POSIX file URL from WSL is not a local Windows file URL.
                 let path = href
                     .strip_prefix("file://")
                     .filter(|value| value.starts_with('/'))
-                    .unwrap_or(href);
+                    .unwrap_or(&href);
                 let Some((path, _)) =
                     file_actions::parse_link(path).filter(|(path, _)| file_actions::is_html(path))
                 else {
@@ -228,7 +246,7 @@ impl Widget<Message, Theme, Renderer> for Links<'_> {
                     thread: thread.to_owned(),
                 }
             } else {
-                let Some(link) = self.root.and_then(|root| Link::resolve(href, root)) else {
+                let Some(link) = self.root.and_then(|root| Link::resolve(&href, root)) else {
                     return;
                 };
                 Target::Local(link)
@@ -373,6 +391,68 @@ mod tests {
             matches!(messages.as_slice(), [Message::Copy(path)] if path == "sub/second file.rs:4:2"),
             "{messages:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_link_menu_uses_the_destination_without_activating_the_label()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transcript::selection::Document;
+        use ice_ui::test_interface::Interface;
+        use iced::{
+            Pixels, Point,
+            widget::{rich_text, span},
+        };
+        use std::sync::Arc;
+
+        let root = std::env::current_dir()?;
+        let url = "https://example.org/tunnels.html?next=%2Fhome&locale=zh#setup";
+        for (directory, thread, href, expected) in [
+            (Some(root.as_path()), None, url, url),
+            (None, Some("wsl"), url, url),
+            (None, None, "//example.org/help", "https://example.org/help"),
+        ] {
+            let view = || {
+                let doc = Document::default();
+                let spans: Arc<[_]> =
+                    [span("Cloudflare Tunnels 控制台").link(href.to_owned())].into();
+                let paragraph = rich_text(spans.clone())
+                    .size(16)
+                    .on_link_click(std::convert::identity);
+                let link = wrap(
+                    paragraph.into(),
+                    directory,
+                    thread,
+                    Uuid::nil(),
+                    Message::OpenLink,
+                );
+                let body = doc.fragment(spans, Pixels(16.0), false, link);
+                doc.area("thread", body)
+            };
+            let mut ui = Interface::new(Size::new(600.0, 320.0)).await?;
+            let link = Point::new(15.0, 9.0);
+            let press = |button| Event::Mouse(mouse::Event::ButtonPressed(button));
+            let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+            ui.prepare(view(), Some((press(mouse::Button::Left), link)));
+            let (_, messages) = ui.prepare(view(), Some((release.clone(), link)));
+            assert!(matches!(messages.as_slice(), [Message::OpenLink(url)] if url == href));
+
+            let mut select = |label: &str| {
+                let (_, messages) = ui.prepare(view(), Some((press(mouse::Button::Right), link)));
+                assert!(messages.is_empty());
+                let (labels, _) = ui.prepare(view(), None);
+                assert!(labels.at(i18n::transcript().open_in_editor).is_none());
+                let point = labels.at(label).expect("missing web link menu action");
+                ui.prepare(view(), Some((press(mouse::Button::Left), point)));
+                ui.prepare(view(), Some((release.clone(), point))).1
+            };
+            let copied = select(i18n::settings().copy_link);
+            assert!(matches!(copied.as_slice(), [Message::Copy(url)] if url == expected));
+            let opened = select(i18n::transcript().open_in_system_browser);
+            assert!(
+                matches!(opened.as_slice(), [Message::OpenExternalLink(url)] if url == expected)
+            );
+        }
         Ok(())
     }
 

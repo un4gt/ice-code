@@ -335,6 +335,7 @@ impl Panel {
                 }
                 transcript::Message::Inspect(selection) => Action::Preview(Some(id), selection),
                 transcript::Message::OpenLink(_)
+                | transcript::Message::OpenExternalLink(_)
                 | transcript::Message::OpenThread(_)
                 | transcript::Message::TableCopyFailed(_)
                 | transcript::Message::OpenFileInEditor(_)

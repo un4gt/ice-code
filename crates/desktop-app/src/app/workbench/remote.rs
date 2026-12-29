@@ -346,6 +346,8 @@ impl Workspace {
                     | transcript::Message::Latest
                     | transcript::Message::ImageLoaded { .. }
                     | transcript::Message::Inspect(_)
+                    | transcript::Message::Copy(_)
+                    | transcript::Message::OpenExternalLink(_)
                     | transcript::Message::CopyTable(..)
                     | transcript::Message::TableCopied(_)
                     | transcript::Message::ClearTableCopy(..)

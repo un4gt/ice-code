@@ -51,6 +51,7 @@ pub struct Text {
     // Link menu, navigation, prose, visualization
     pub open_in_editor: &'static str,
     pub open_in_browser: &'static str,
+    pub open_in_system_browser: &'static str,
     pub show_more: &'static str,
     pub show_less: &'static str,
     pub copy_table: &'static str,
@@ -124,6 +125,7 @@ const EN: Text = Text {
 
     open_in_editor: "Open in editor",
     open_in_browser: "Open in browser",
+    open_in_system_browser: "Open in system browser",
     show_more: "Show more",
     show_less: "Show less",
     copy_table: "Copy table",
@@ -197,6 +199,7 @@ const ZH_CN: Text = Text {
 
     open_in_editor: "在编辑器中打开",
     open_in_browser: "在浏览器中打开",
+    open_in_system_browser: "在系统浏览器中打开",
     show_more: "展开更多",
     show_less: "收起",
     copy_table: "复制表格",
