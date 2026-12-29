@@ -7,88 +7,6 @@ pub(super) enum GoalAction {
     Activate(Value),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn controls_use_native_methods_and_match_the_compaction_turn() -> io::Result<()> {
-        // This process implements only control requests. A real feedback upload or model turn
-        // is impossible, and an unexpected request fails the test.
-        let script = r#"
-import json, sys
-goal = None
-for line in sys.stdin:
-    frame = json.loads(line)
-    if 'id' not in frame: continue
-    method = frame['method']
-    p = frame['params']
-    if method == 'initialize': result = {'userAgent':'fixture/1.0'}
-    elif method == 'skills/list':
-        assert len(p['cwds']) == 1
-        result = {'data':[{'skills':[{'name':'review','enabled':True,'path':'skills/review','interface':{'displayName':'Code Review'}}]}]}
-    elif method == 'thread/goal/get': result = {'goal':goal}
-    elif method == 'thread/goal/set':
-        goal = dict(goal or {}, **p)
-        result = {'goal':goal}
-    elif method == 'thread/goal/clear':
-        goal = None
-        result = {'cleared':True}
-    elif method == 'thread/compact/start':
-        print(json.dumps({'method':'turn/started','params':{'threadId':p['threadId'],'turn':{'id':'compaction'}}}),flush=True)
-        result = {}
-    elif method == 'feedback/upload':
-        assert p == {'threadId':'thread','classification':'bug','includeLogs':True,'reason':'fixture'}
-        result = {'threadId':'fixture-feedback'}
-    else: raise ValueError(method)
-    print(json.dumps({'id':frame['id'],'result':result}),flush=True)
-"#;
-        let mut command =
-            tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
-        command.args(["-I", "-u", "-c", script]);
-        let mut client = Codex::connect_command(command).await?;
-        let inventory = client.inventory(&std::env::current_dir()?).await?;
-        assert_eq!(
-            inventory
-                .slash_commands
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>(),
-            ["compact", "goal", "feedback"]
-        );
-        assert_eq!(
-            inventory.skills[0].display_name.as_deref(),
-            Some("Code Review")
-        );
-        assert!(matches!(
-            client.goal("thread", "objective").await?,
-            GoalAction::Activate(_)
-        ));
-        assert!(matches!(
-            client.goal("thread", "pause").await?,
-            GoalAction::Complete(_)
-        ));
-        assert!(client.goal("thread", &"字".repeat(4001)).await.is_err());
-        assert!(
-            matches!(client.goal("thread","edit").await?, GoalAction::Complete(value) if value.contains("objective"))
-        );
-        assert!(matches!(
-            client.goal("thread", "resume").await?,
-            GoalAction::Activate(_)
-        ));
-        client.goal("thread", "clear").await?;
-        assert!(
-            matches!(client.goal("thread","").await?, GoalAction::Complete(value) if value == "No goal is set.")
-        );
-        assert_eq!(client.compact("thread").await?.turn_id, "compaction");
-        assert_eq!(
-            client.feedback("thread", Some("fixture")).await?,
-            "fixture-feedback"
-        );
-        client.shutdown().await
-    }
-}
-
 pub(super) fn usage_limits(reply: &Value) -> Option<ice::provider::UsageLimits> {
     use ice::provider::{UsageLimits, UsageWindow};
     let mut windows = Vec::new();
@@ -264,5 +182,87 @@ impl Codex {
         })
         .await
         .map_err(io::Error::other)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn controls_use_native_methods_and_match_the_compaction_turn() -> io::Result<()> {
+        // This process implements only control requests. A real feedback upload or model turn
+        // is impossible, and an unexpected request fails the test.
+        let script = r#"
+import json, sys
+goal = None
+for line in sys.stdin:
+    frame = json.loads(line)
+    if 'id' not in frame: continue
+    method = frame['method']
+    p = frame['params']
+    if method == 'initialize': result = {'userAgent':'fixture/1.0'}
+    elif method == 'skills/list':
+        assert len(p['cwds']) == 1
+        result = {'data':[{'skills':[{'name':'review','enabled':True,'path':'skills/review','interface':{'displayName':'Code Review'}}]}]}
+    elif method == 'thread/goal/get': result = {'goal':goal}
+    elif method == 'thread/goal/set':
+        goal = dict(goal or {}, **p)
+        result = {'goal':goal}
+    elif method == 'thread/goal/clear':
+        goal = None
+        result = {'cleared':True}
+    elif method == 'thread/compact/start':
+        print(json.dumps({'method':'turn/started','params':{'threadId':p['threadId'],'turn':{'id':'compaction'}}}),flush=True)
+        result = {}
+    elif method == 'feedback/upload':
+        assert p == {'threadId':'thread','classification':'bug','includeLogs':True,'reason':'fixture'}
+        result = {'threadId':'fixture-feedback'}
+    else: raise ValueError(method)
+    print(json.dumps({'id':frame['id'],'result':result}),flush=True)
+"#;
+        let mut command =
+            tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
+        command.args(["-I", "-u", "-c", script]);
+        let mut client = Codex::connect_command(command).await?;
+        let inventory = client.inventory(&std::env::current_dir()?).await?;
+        assert_eq!(
+            inventory
+                .slash_commands
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["compact", "goal", "feedback"]
+        );
+        assert_eq!(
+            inventory.skills[0].display_name.as_deref(),
+            Some("Code Review")
+        );
+        assert!(matches!(
+            client.goal("thread", "objective").await?,
+            GoalAction::Activate(_)
+        ));
+        assert!(matches!(
+            client.goal("thread", "pause").await?,
+            GoalAction::Complete(_)
+        ));
+        assert!(client.goal("thread", &"字".repeat(4001)).await.is_err());
+        assert!(
+            matches!(client.goal("thread","edit").await?, GoalAction::Complete(value) if value.contains("objective"))
+        );
+        assert!(matches!(
+            client.goal("thread", "resume").await?,
+            GoalAction::Activate(_)
+        ));
+        client.goal("thread", "clear").await?;
+        assert!(
+            matches!(client.goal("thread","").await?, GoalAction::Complete(value) if value == "No goal is set.")
+        );
+        assert_eq!(client.compact("thread").await?.turn_id, "compaction");
+        assert_eq!(
+            client.feedback("thread", Some("fixture")).await?,
+            "fixture-feedback"
+        );
+        client.shutdown().await
     }
 }
