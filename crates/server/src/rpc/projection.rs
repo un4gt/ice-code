@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod active;
+use super::history;
 
 use crate::{
     local::{ProviderCatalog, ProviderCatalogs},
@@ -303,9 +304,11 @@ pub(super) fn directory_entry(
     catalogs: &ProviderCatalogs,
 ) -> Value {
     let mut shell = thread_shell(thread, catalogs);
-    if let Ok(count) = workspace.threads.timeline_items(thread) {
+    if let Some(count) = workspace.threads.known_timeline_items(thread) {
         shell["itemCount"] = json!(count);
         shell["visibleItemCount"] = json!(count);
+    } else {
+        shell["iceItemCountPartial"] = json!(true);
     }
     shell
 }
@@ -423,6 +426,16 @@ pub(super) fn thread_projection(
     workspace: Option<&Workspace>,
     catalogs: &ProviderCatalogs,
 ) -> Value {
+    project_thread(thread, workspace, catalogs, None)
+}
+
+pub(super) fn project_thread(
+    thread: &Thread,
+    workspace: Option<&Workspace>,
+    catalogs: &ProviderCatalogs,
+    window: Option<&history::Window<'_>>,
+) -> Value {
+    let preview = window.is_some_and(|window| window.preview);
     let mut runs = Vec::new();
     let mut turns = Vec::new();
     let mut requests = Vec::new();
@@ -430,8 +443,13 @@ pub(super) fn thread_projection(
     let mut messages = Vec::new();
     let mut subagents = Vec::new();
     let mut seen_subagents = std::collections::HashSet::new();
-    let rollback_start = crate::orchestration::rollback::first_candidate(thread);
-    let history = thread.runs.iter().enumerate().filter_map(|(index, run)| {
+    let rollback_start = window.map_or_else(
+        || crate::orchestration::rollback::first_candidate(thread),
+        |w| w.index.rollback_start,
+    );
+    let selected = window.map_or(thread.runs.as_slice(), |w| w.selected);
+    let history = selected.iter().enumerate().filter_map(|(offset, run)| {
+        let index = window.map_or(0, |w| w.raw_start) + offset;
         // Visible ordinals count inherited messages and omit hidden turns.
         // getTurnDiff instead indexes the unfiltered local slice.
         let count = index
@@ -455,6 +473,17 @@ pub(super) fn thread_projection(
     for (index, (run, message_id, queue_position, turn_count, can_rollback)) in
         history.chain(queue).enumerate()
     {
+        let index = window.map_or(0, |w| w.visible_start) + index;
+        let slice = match window {
+            Some(window) if queue_position.is_none() => {
+                let Some(slice) = window.runs.get(&run.id) else {
+                    continue;
+                };
+                Some(slice)
+            }
+            Some(window) if !window.latest => continue,
+            _ => None,
+        };
         let mut projected_run = json!({
             "id": run.id, "threadId": thread.id, "ordinal": index + 1,
             "providerInstanceId": run.model.instance_id,
@@ -490,7 +519,9 @@ pub(super) fn thread_projection(
         } else {
             run.chat_timeline()
         };
-        for entry in timeline {
+        let range = slice.cloned().unwrap_or(0..timeline.len());
+        let include_requests = range.end == timeline.len();
+        for entry in timeline.into_iter().skip(range.start).take(range.len()) {
             let (message, intent, attachments) = match entry {
                 TimelineEntry::Prompt => (MessageView { id: run.message_id.clone(), text: &run.prompt,
                     created_at:&run.requested_at, updated_at:&run.requested_at, role:"user", streaming:false },
@@ -502,13 +533,19 @@ pub(super) fn thread_projection(
                     updated_at:&m.updated_at, role:"assistant", streaming:run.status.is_active() && run.items.last().is_some_and(|i| matches!(i,ice::orchestration::RunItem::Reply(id) if *id == m.id))}, "", &[][..]),
                 TimelineEntry::Activity(activity) => {
                     let item_id = format!("{}:{}",run.id,activity.id);
-                    let mut item = activity_item(activity, &driver_kind(&run.model.instance_id, catalogs));
+                    let mut item = activity_item(activity, &driver_kind(&run.model.instance_id, catalogs), preview);
+                    if preview {
+                        history::preview_item(&mut item);
+                    }
                     let ordinal = turns.len();
                     let base = json!({"id":item_id, "threadId":thread.id,"runId":run.id,"nodeId":null,"providerThreadId":run.provider_thread_id,
                         "providerTurnId":run.provider_turn_id,"nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,
                         "status":activity.status,"title":activity.title,"startedAt":run.started_at,"completedAt":run.completed_at,
                         "updatedAt":run.completed_at.as_ref().unwrap_or(&thread.updated_at), "iceKind":activity.kind});
                     item.as_object_mut().expect("activity object").extend(base.as_object().expect("turn fields").clone());
+                    if preview {
+                        history::preview_field(&mut item, "title", history::DETAIL_LIMIT);
+                    }
                     visible.push(json!({"position":visible.len(),"visibility":"local","sourceThreadId":thread.id,"sourceItemId":item_id,"item":item}));
                     turns.push(item);
                     continue;
@@ -518,7 +555,7 @@ pub(super) fn thread_projection(
                     let subagent_id = task_id.to_string();
                     let ordinal = turns.len();
                     let task = workspace.and_then(|ws| ws.delegated_tasks.get(&task_id));
-                    let child = task.and_then(|task| workspace?.threads.get(&task.child_thread));
+                    let child = task.and_then(|task| workspace?.threads.summary(&task.child_thread));
                     let child_run = child.and_then(|child| child.runs.last());
                     let model = child_run
                         .map(|r| &r.model)
@@ -556,7 +593,7 @@ pub(super) fn thread_projection(
                     });
                     let child_thread_id = child.map(|c| c.id.as_str());
                     let title = child.map(|c| c.title.as_str());
-                    let item = json!({
+                    let mut item = json!({
                         "id": item_id, "threadId": thread.id, "runId": run.id, "nodeId": null,
                         "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id,
                         "nativeItemRef": null, "parentItemId": null, "ordinal": ordinal,
@@ -570,6 +607,9 @@ pub(super) fn thread_projection(
                         "startedAt": started_at, "completedAt": completed_at,
                         "updatedAt": updated_at,
                     });
+                    if preview {
+                        history::preview_item(&mut item);
+                    }
                     if seen_subagents.insert(task_id) {
                         subagents.push(json!({
                             "id": task_id.to_string(),
@@ -583,12 +623,12 @@ pub(super) fn thread_projection(
                             "providerThreadId": child.and_then(|c| c.native_id.as_deref()),
                             "childThreadId": child_thread_id,
                             "nativeTaskRef": null,
-                            "prompt": prompt,
+                            "prompt": item["prompt"],
                             "title": title,
                             "model": model.model,
                             "modelSelection": ice::provider::catalog_model_config(catalogs, model, &model_options),
                             "status": status,
-                            "result": result,
+                            "result": item["result"],
                             "startedAt": started_at,
                             "completedAt": completed_at,
                             "updatedAt": updated_at,
@@ -648,6 +688,9 @@ pub(super) fn thread_projection(
             if let Some(snapshot) = &context {
                 projected_message["context"] = snapshot.clone();
             }
+            if preview {
+                history::preview_field(&mut projected_message, "text", history::MESSAGE_LIMIT);
+            }
             messages.push(projected_message);
             let mut item = json!({
                 "id": item_id, "threadId": thread.id, "runId": run.id, "nodeId": null,
@@ -670,6 +713,9 @@ pub(super) fn thread_projection(
             } else {
                 item["streaming"] = json!(message.streaming);
             }
+            if preview {
+                history::preview_field(&mut item, "text", history::MESSAGE_LIMIT);
+            }
             turns.push(item.clone());
             if queue_position.is_none() {
                 visible.push(json!({
@@ -677,6 +723,9 @@ pub(super) fn thread_projection(
                     "sourceItemId": item_id, "item": item,
                 }));
             }
+        }
+        if !include_requests {
+            continue;
         }
         if queue_position.is_none() && (!run.approvals.is_empty() || !run.questions.is_empty()) {
             pending_requests(thread, run, &mut requests, &mut turns, &mut visible);
@@ -779,6 +828,15 @@ pub(super) fn thread_projection(
             turns.push(item);
         }
     }
+    if let Some(window) = window {
+        for (index, item) in turns.iter_mut().enumerate() {
+            item["ordinal"] = json!(window.offset + index);
+        }
+        for (index, row) in visible.iter_mut().enumerate() {
+            row["position"] = json!(window.offset + index);
+            row["item"]["ordinal"] = row["position"].clone();
+        }
+    }
     let mut projection = json!({
         "thread": thread_header(thread, catalogs),
         "iceInheritedRunCount": thread.runs.iter().take(thread.metadata.inherited_runs)
@@ -789,7 +847,8 @@ pub(super) fn thread_projection(
         "checkpointScopes": [], "checkpoints": [], "contextHandoffs": [], "contextTransfers": [],
         "updatedAt": thread.updated_at,
     });
-    active::project(&mut projection, thread, workspace, catalogs);
+    let usage = window.map_or_else(|| thread.context_usage(), |w| w.index.usage.clone());
+    active::project(&mut projection, thread, workspace, catalogs, usage);
     projection
 }
 
@@ -813,17 +872,21 @@ fn attachment(file: &Attachment) -> Value {
     })})
 }
 
-fn activity_item(activity: &Activity, driver: &str) -> Value {
+fn activity_item(activity: &Activity, driver: &str, preview: bool) -> Value {
+    // Limit borrowed output before json! copies it into the response.
+    let detail = activity.detail.as_deref();
+    let excerpt = detail
+        .filter(|_| preview)
+        .and_then(|text| history::excerpt(text, history::DETAIL_LIMIT));
+    let detail = excerpt.as_deref().or(detail);
     let mut item = match activity.kind {
         ActivityKind::Reasoning => {
-            json!({"type":"reasoning","text":activity.detail.as_deref().unwrap_or(""),
+            json!({"type":"reasoning","text":detail.unwrap_or(""),
             "streaming":activity.status == ActivityStatus::Running})
         }
         ActivityKind::Command => json!({"type":"command_execution","input":activity.title}),
         ActivityKind::Edit => {
-            let file_name = activity
-                .detail
-                .as_deref()
+            let file_name = detail
                 .and_then(|d| d.lines().next())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -835,10 +898,10 @@ fn activity_item(activity: &Activity, driver: &str) -> Value {
             json!({"type":"file_change","fileName":file_name})
         }
         ActivityKind::Search if activity.title == "Search the web" => {
-            json!({"type":"web_search","patterns":activity.detail.iter().collect::<Vec<_>>()})
+            json!({"type":"web_search","patterns":detail.into_iter().collect::<Vec<_>>()})
         }
         ActivityKind::Search if !activity.is_read() => {
-            json!({"type":"file_search","pattern":activity.detail.as_ref().unwrap_or(&activity.title)})
+            json!({"type":"file_search","pattern":detail.unwrap_or(&activity.title)})
         }
         ActivityKind::Compaction => {
             json!({"type":"compaction","driver":driver,"iceKind":"compaction","title":activity.title})
@@ -859,7 +922,16 @@ fn activity_item(activity: &Activity, driver: &str) -> Value {
         item["toolName"] = json!(format!("mcp__{server}__{tool}"));
         item["toolSource"] = json!({"kind":"integration","key":server,"name":server.chars().take(160).collect::<String>()});
     }
-    if let Some(detail) = &activity.detail {
+    if excerpt.is_some() {
+        item["iceTruncated"] = json!(true);
+        if matches!(
+            item["type"].as_str(),
+            Some("command_execution" | "dynamic_tool")
+        ) {
+            item["outputOmitted"] = json!(true);
+        }
+    }
+    if let Some(detail) = detail {
         match item["type"].as_str() {
             Some("command_execution" | "dynamic_tool") => item["output"] = json!(detail),
             Some("file_change") => item["iceDetail"] = json!(detail),

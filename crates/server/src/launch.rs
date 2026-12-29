@@ -365,6 +365,10 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
             web::get().to(rpc::bounded_thread_snapshot),
         )
         .route(
+            "/api/orchestration/threads/{thread_id}/history",
+            web::get().to(rpc::thread_history),
+        )
+        .route(
             "/api/orchestration/threads/{thread_id}/export.md",
             web::get().to(rpc::thread_markdown),
         )

@@ -8,9 +8,17 @@ use ice::{
 use std::{io, sync::Arc};
 
 pub(crate) fn first_candidate(thread: &Thread) -> usize {
-    let end = thread.runs.len();
+    let reversible = thread
+        .local_runs()
+        .iter()
+        .rev()
+        .take_while(|run| reversible_run(thread, run));
+    thread.runs.len() - reversible.count()
+}
+
+pub(super) fn reversible_run(thread: &Thread, run: &ice::orchestration::Run) -> bool {
     let Some(native) = thread.native_id.as_deref().filter(|id| !id.is_empty()) else {
-        return end;
+        return false;
     };
     if !thread.can_edit_history()
         || !thread.queued.is_empty()
@@ -22,19 +30,16 @@ pub(crate) fn first_candidate(thread: &Thread) -> usize {
             )
         })
     {
-        return end;
+        return false;
     }
-    let reversible = thread.local_runs().iter().rev().take_while(|run| {
-        run.has_editable_prompt()
-            && run.model.instance_id == CODEX_INSTANCE
-            && run.provider_thread_id.as_deref() == Some(native)
-            && run
-                .provider_turn_id
-                .as_deref()
-                .is_some_and(|turn| !turn.is_empty())
-            && run.restart_of.is_none()
-    });
-    end - reversible.count()
+    run.has_editable_prompt()
+        && run.model.instance_id == CODEX_INSTANCE
+        && run.provider_thread_id.as_deref() == Some(native)
+        && run
+            .provider_turn_id
+            .as_deref()
+            .is_some_and(|turn| !turn.is_empty())
+        && run.restart_of.is_none()
 }
 
 struct Plan {

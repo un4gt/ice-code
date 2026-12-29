@@ -9,6 +9,7 @@ pub(super) fn project(
     thread: &Thread,
     workspace: Option<&Workspace>,
     catalogs: &ProviderCatalogs,
+    usage: Option<ice::orchestration::ContextUsage>,
 ) {
     let (Some(native_thread), Some(catalog)) = (
         thread.native_id.as_deref(),
@@ -18,7 +19,6 @@ pub(super) fn project(
     };
     let driver = catalog.driver.driver_kind();
     let instance = &thread.model.instance_id;
-    let usage = thread.context_usage();
     let compacted = usage.is_none()
         && thread.local_runs().last().is_some_and(|run| {
             run.model == thread.model

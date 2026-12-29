@@ -66,6 +66,7 @@ mod antigravity_tests;
 pub(crate) mod assets;
 mod commands;
 mod delta;
+mod history;
 mod projection;
 mod providers;
 mod queries;
@@ -160,6 +161,58 @@ pub(super) async fn bounded_thread_snapshot(
     serve_thread_snapshot(request, &thread_id, &state, true)
 }
 
+/// Expected RPC failures have one public body, independent of transport.
+/// Internal IO errors never acquire a client code from their text or kind.
+#[derive(Debug, Serialize)]
+pub(crate) struct ClientError {
+    pub(crate) code: &'static str,
+    message: &'static str,
+    #[serde(skip)]
+    status: actix_web::http::StatusCode,
+}
+
+impl ClientError {
+    pub(crate) const INVALID_CURSOR: Self = Self {
+        code: "invalid_cursor",
+        message: "The history cursor is no longer valid. Reload the conversation.",
+        status: actix_web::http::StatusCode::CONFLICT,
+    };
+
+    fn from_io(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+#[derive(Deserialize)]
+pub(super) struct HistoryQuery {
+    cursor: String,
+}
+
+pub(super) async fn thread_history(
+    request: HttpRequest,
+    thread_id: web::Path<String>,
+    query: web::Query<HistoryQuery>,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    if let Some(error) = snapshot_access(&state, &request)? {
+        return Ok(error);
+    }
+    thread_response(history::read(
+        &state,
+        &thread_id,
+        Some(&query.cursor),
+        false,
+    ))
+}
+
 #[derive(Deserialize)]
 pub(super) struct VisualizationQuery {
     path: String,
@@ -234,22 +287,27 @@ fn serve_thread_snapshot(
     if let Some(error) = snapshot_access(state, &request)? {
         return Ok(error);
     }
-    match thread_view(state, thread_id) {
-        Ok(mut snapshot) => {
-            if bounded {
-                snapshot["historyCursor"] = Value::Null;
-                snapshot["hasMoreHistory"] = json!(false);
-                snapshot["latestLocalTurnOrdinal"] = snapshot["projection"]["turnItems"]
-                    .as_array()
-                    .and_then(|items| items.last())
-                    .map_or(Value::Null, |item| item["ordinal"].clone());
-            }
-            Ok(snapshot_response(snapshot))
-        }
+    if bounded {
+        let compact = request
+            .query_string()
+            .split('&')
+            .any(|part| part == "compactTurnItems=1");
+        thread_response(history::read(state, thread_id, None, compact))
+    } else {
+        thread_response(thread_view(state, thread_id))
+    }
+}
+
+fn thread_response(result: io::Result<Value>) -> Result<HttpResponse, Error> {
+    match result {
+        Ok(snapshot) => Ok(snapshot_response(snapshot)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Ok(HttpResponse::NotFound().finish())
         }
-        Err(error) => Err(ErrorInternalServerError(error)),
+        Err(error) => match ClientError::from_io(&error) {
+            Some(public) => Ok(HttpResponse::build(public.status).json(public)),
+            None => Err(ErrorInternalServerError(error)),
+        },
     }
 }
 
@@ -261,7 +319,7 @@ fn known_cwd_root(state: &ServerState, cwd: &str) -> io::Result<PathBuf> {
             .map(|p| &p.root)
             .chain(
                 ws.threads
-                    .values()
+                    .summaries()
                     .filter_map(|t| t.metadata.worktree_path.as_ref()),
             )
             .cloned()
@@ -576,6 +634,7 @@ enum Subscription {
 
 fn config(state: &ServerState) -> Value {
     let mut config = state.config.clone();
+    config["threadSnapshotPagination"] = json!(true);
     config["workspaceEpoch"] = json!(state.orchestration.workspace_epoch);
     for capability in ["shellDeltaV1", "threadDeltaV1", "threadTextDeltaV1"] {
         config["capabilities"][capability] = json!(true);
@@ -644,6 +703,19 @@ fn snapshot(state: &ServerState, subscription: &Subscription) -> io::Result<Valu
 
 async fn send(session: &mut Session, state: &ServerState, reply: Value) -> bool {
     let text = reply.to_string();
+    let first = &reply["values"][0];
+    if first["projection"].is_object() {
+        tracing::debug!(
+            bytes = text.len(),
+            visible_items = first["projection"]["visibleTurnItems"]
+                .as_array()
+                .map_or(0, Vec::len),
+            bounded = first["hasMoreHistory"].is_boolean(),
+            has_more = first["hasMoreHistory"] == true,
+            compact = first["turnItemsOmitLocalVisible"] == true,
+            "outbound thread snapshot"
+        );
+    }
     if state.log_websocket_events {
         tracing::info!(target: "ice_code_server::rpc::ws", bytes = text.len(), "outbound WebSocket text frame");
     }
@@ -817,6 +889,7 @@ async fn reply(
                 | "orchestration.getTurnDiff"
                 | "orchestration.getFullThreadDiff"
                 | "orchestration.getTurnItem"
+                | "orchestration.getThreadHistory"
                 | "orchestration.getThreadFamily"
                 | "orchestration.getOlderSettledThreads"
                 | "orchestration.getThreadProjection"
@@ -977,6 +1050,12 @@ async fn reply(
                 "orchestration.getTurnDiff" => queries::get_turn_diff(state, payload),
                 "orchestration.getFullThreadDiff" => queries::get_full_thread_diff(state, payload),
                 "orchestration.getTurnItem" => queries::get_turn_item(state, payload),
+                "orchestration.getThreadHistory" => {
+                    match (payload["threadId"].as_str(), payload["cursor"].as_str()) {
+                        (Some(id), Some(cursor)) => history::read(state, id, Some(cursor), false),
+                        _ => Err(commands::missing("Thread ID and history cursor")),
+                    }
+                }
                 "orchestration.getThreadFamily" => queries::get_thread_family(state, payload),
                 "orchestration.getOlderSettledThreads" => {
                     queries::get_older_settled_threads(state, payload)
@@ -1044,7 +1123,9 @@ async fn reply(
                 }
                 Err(error) => {
                     tracing::warn!(operation = %tag, elapsed_ms, kind = ?error.kind(), "RPC failed");
-                    if tag == "agentSessions.preflightMigration"
+                    if let Some(public) = ClientError::from_io(&error) {
+                        failure(id, json!({"_tag":"Fail","error":public}))
+                    } else if tag == "agentSessions.preflightMigration"
                         && error.kind() == io::ErrorKind::WouldBlock
                     {
                         failure(

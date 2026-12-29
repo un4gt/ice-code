@@ -1,5 +1,5 @@
 //! Per-subscription projection cursors. A watch wakeup may cover several commits.
-use super::{ServerState, Subscription, ThreadSignature, commands, projection};
+use super::{ServerState, Subscription, ThreadSignature, commands, history, projection};
 use crate::orchestration::{AppendTarget, StreamAppend};
 use ice::orchestration::Workspace;
 use serde_json::{Value, json};
@@ -36,16 +36,24 @@ pub(super) struct Cursor {
     sent: u64,
     delta: bool,
     text: bool,
+    bounded: bool,
+    compact: bool,
     revisions: HashMap<String, u64>,
 }
 
-fn baseline(state: &ServerState, subscription: &Subscription, ws: &Workspace) -> io::Result<Value> {
-    let catalogs = state.orchestration.catalog.borrow();
+fn baseline(
+    state: &ServerState,
+    subscription: &Subscription,
+    ws: &Workspace,
+    bounded: bool,
+    previous: Option<&Value>,
+) -> io::Result<Value> {
     let epoch = state.orchestration.workspace_epoch;
     match subscription {
         Subscription::Shell {
             guide_notifications,
         } => {
+            let catalogs = state.orchestration.catalog.borrow();
             let mut event = json!({"kind":"snapshot","epoch":epoch,"snapshot":projection::shell(ws, &catalogs)});
             if *guide_notifications {
                 let statuses = ws.pull_request_guides.iter().map(|(key, record)| {
@@ -61,11 +69,18 @@ fn baseline(state: &ServerState, subscription: &Subscription, ws: &Workspace) ->
             Ok(event)
         }
         Subscription::Thread(id) => {
+            if bounded {
+                let mut initial = history::snapshot(state, ws, id, previous)?;
+                initial["kind"] = json!("snapshot");
+                initial["epoch"] = json!(epoch);
+                return Ok(initial);
+            }
             let thread = ws
                 .threads
                 .try_get(id)?
                 .filter(|t| !t.is_side_chat() || !t.id.starts_with("side-chat-"))
                 .ok_or_else(|| commands::missing("Thread"))?;
+            let catalogs = state.orchestration.catalog.borrow();
             Ok(
                 json!({"kind":"snapshot","epoch":epoch,"snapshotSequence":ws.sequence,
                 "projection":projection::thread_projection(thread,Some(ws),&catalogs)}),
@@ -87,7 +102,10 @@ impl Cursor {
             Subscription::Thread(id) => ThreadSignature::capture(&ws, id),
             _ => None,
         };
-        let initial = baseline(state, subscription, &ws)?;
+        let bounded = matches!(subscription, Subscription::Thread(_))
+            && payload["acceptBoundedSnapshot"] == true;
+        let compact = bounded && payload["acceptCompactTurnItems"] == true;
+        let mut initial = baseline(state, subscription, &ws, bounded, None)?;
         let cursor = Self {
             baseline: if !delta && signature.is_some() {
                 Value::Null
@@ -99,8 +117,13 @@ impl Cursor {
             sent: ws.sequence,
             delta,
             text: delta && payload["acceptTextDeltaV1"] == true,
+            bounded,
+            compact,
             revisions: HashMap::new(),
         };
+        if compact {
+            history::compact(&mut initial);
+        }
         Ok((cursor, initial))
     }
 
@@ -166,19 +189,21 @@ impl Cursor {
             Next::Ready(item) => return Ok(item),
             Next::Reconcile(ws) => ws,
         };
-        let next = baseline(state, sub, &ws)?;
+        let mut next = baseline(state, sub, &ws, self.bounded, Some(&self.baseline))?;
         let changes = match sub {
             Subscription::Shell { .. }
                 if self.baseline["reviewGuideStatuses"] == next["reviewGuideStatuses"] =>
             {
                 shell_changes(&self.baseline["snapshot"], &next["snapshot"])
             }
-            Subscription::Thread(id) if self.delta => {
+            Subscription::Thread(id)
+                if self.delta && self.baseline["historyCursor"] == next["historyCursor"] =>
+            {
                 thread_changes(&self.baseline["projection"], &next["projection"], id)
             }
             _ => None,
         };
-        if let Some(changes) = changes {
+        if let Some(changes) = changes.filter(|changes| !self.bounded || history::fits(changes)) {
             if changes.is_empty() {
                 return Ok(None);
             }
@@ -210,6 +235,9 @@ impl Cursor {
         self.revisions.clear();
         if self.delta || matches!(sub, Subscription::Shell { .. }) {
             self.baseline = retained(next.clone());
+        }
+        if self.compact {
+            history::compact(&mut next);
         }
         Ok(Some(next))
     }
@@ -278,6 +306,21 @@ impl Cursor {
                 _ => return None,
             };
             let len = item[field].as_str().unwrap_or("").len();
+            if self.bounded {
+                let limit = if message.is_some() {
+                    history::MESSAGE_LIMIT
+                } else {
+                    history::DETAIL_LIMIT
+                };
+                // Pure appends cannot change an already clipped prefix. Reconcile
+                // once when crossing the limit, and again on completion or edit.
+                if body.len() > limit {
+                    if item["iceTruncated"] == true && len >= limit {
+                        continue;
+                    }
+                    return None;
+                }
+            }
             let suffix = body.get(len..)?;
             if suffix.is_empty() {
                 continue;
@@ -295,6 +338,9 @@ impl Cursor {
                 change["status"] = item["status"].clone();
             }
             changes.push(change);
+        }
+        if self.bounded && !history::fits(&changes) {
+            return None;
         }
         for change in &changes {
             let item = change["itemId"].as_str()?;

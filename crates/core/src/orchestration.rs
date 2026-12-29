@@ -763,24 +763,31 @@ impl Thread {
     }
 
     pub fn context_usage(&self) -> Option<ContextUsage> {
-        let native = self.native_id.as_deref()?;
         for run in self.local_runs().iter().rev() {
-            if run.model != self.model
-                || run
-                    .provider_thread_id
-                    .as_deref()
-                    .is_some_and(|id| id != native)
-            {
-                return None;
-            }
-            if let Some(usage) = &run.context_usage {
-                return Some(usage.clone());
-            }
-            if run.fresh_context || run.completed_compaction() {
-                return None;
+            match self.context_sample(run) {
+                std::ops::ControlFlow::Break(sample) => return sample.cloned(),
+                std::ops::ControlFlow::Continue(()) => {}
             }
         }
         None
+    }
+
+    /// Stop at a sample or session boundary, otherwise inherit the previous sample.
+    pub fn context_sample<'a>(
+        &self,
+        run: &'a Run,
+    ) -> std::ops::ControlFlow<Option<&'a ContextUsage>> {
+        use std::ops::ControlFlow::{Break, Continue};
+        if self.native_id.is_none()
+            || run.model != self.model
+            || run.provider_thread_id.is_some() && run.provider_thread_id != self.native_id
+        {
+            return Break(None);
+        }
+        if run.context_usage.is_some() || run.fresh_context || run.completed_compaction() {
+            return Break(run.context_usage.as_ref());
+        }
+        Continue(())
     }
 
     pub fn can_edit_history(&self) -> bool {

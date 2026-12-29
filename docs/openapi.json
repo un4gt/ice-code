@@ -843,6 +843,7 @@
         ],
         "operationId": "getBoundedThreadSnapshot",
         "summary": "Get bounded thread projection snapshot with history cursor metadata",
+        "description": "Recent timeline window. Fetch older items with historyCursor. A turn item marked iceTruncated is a preview. Fetch its full body with orchestration.getTurnItem.",
         "security": [
           {
             "sessionCookie": []
@@ -862,6 +863,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "compactTurnItems",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            },
+            "description": "Omit duplicate local items from turnItems. Prepend visibleTurnItems[].item when turnItemsOmitLocalVisible is true."
           }
         ],
         "responses": {
@@ -893,6 +905,85 @@
           },
           "404": {
             "description": "Thread not found"
+          }
+        }
+      }
+    },
+    "/api/orchestration/threads/{thread_id}/history": {
+      "get": {
+        "tags": [
+          "Orchestration"
+        ],
+        "operationId": "getThreadHistory",
+        "summary": "Read the preceding timeline page in chronological order",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "x-ice-required-scopes": [
+          "orchestration:read"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/orchestrationProtocol"
+          },
+          {
+            "name": "thread_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Previous timeline page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadHistoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing cursor or unsupported protocol header"
+          },
+          "401": {
+            "description": "Missing session credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing orchestration:read permission"
+          },
+          "404": {
+            "description": "Thread not found"
+          },
+          "409": {
+            "description": "Stale or invalid cursor. Fetch a new bounded snapshot for this thread only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidHistoryCursor"
+                }
+              }
+            }
           }
         }
       }
@@ -2942,6 +3033,9 @@
               "null"
             ]
           },
+          "turnItemsOmitLocalVisible": {
+            "type": "boolean"
+          },
           "hasMoreHistory": {
             "type": "boolean"
           },
@@ -2950,6 +3044,75 @@
               "integer",
               "null"
             ]
+          }
+        }
+      },
+      "InvalidHistoryCursor": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "const": "invalid_cursor"
+          },
+          "message": {
+            "type": "string",
+            "description": "For display only. Use code for recovery."
+          }
+        }
+      },
+      "ThreadHistoryPage": {
+        "type": "object",
+        "required": [
+          "snapshotSequence",
+          "items",
+          "runs",
+          "messages",
+          "subagents",
+          "nextCursor",
+          "hasMoreHistory"
+        ],
+        "properties": {
+          "snapshotSequence": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Visible rows including item. Merge by sourceThreadId and sourceItemId."
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "subagents": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hasMoreHistory": {
+            "type": "boolean"
           }
         }
       },
@@ -3287,13 +3450,31 @@
       "orchestration.subscribeThread": {
         "kind": "subscription",
         "scope": "orchestration:read",
+        "description": "When config.threadSnapshotPagination is true, request acceptBoundedSnapshot to page history. Each snapshot resets text revisions and replaces the window. Without opt-in the full projection remains available.",
         "payload": {
           "threadId": "string",
-          "requestCompletionMarker": "optional boolean"
+          "requestCompletionMarker": "optional boolean",
+          "acceptBoundedSnapshot": "optional boolean",
+          "acceptCompactTurnItems": "optional boolean",
+          "acceptDeltaV1": "optional boolean",
+          "acceptTextDeltaV1": "optional boolean"
         },
         "events": [
-          "{ kind: 'snapshot', snapshotSequence, projection }",
+          "{ kind: 'snapshot', epoch, snapshotSequence, projection, historyCursor?, hasMoreHistory?, latestLocalTurnOrdinal?, turnItemsOmitLocalVisible? }",
+          "{ kind: 'delta', epoch, threadId, prevSequence, sequence, changes }",
           "{ kind: 'synchronized' }"
+        ]
+      },
+      "orchestration.getThreadHistory": {
+        "kind": "request",
+        "scope": "orchestration:read",
+        "payload": {
+          "threadId": "string",
+          "cursor": "string"
+        },
+        "response": "ThreadHistoryPage",
+        "errors": [
+          "InvalidHistoryCursor"
         ]
       },
       "orchestration.exportCodexCopy": {

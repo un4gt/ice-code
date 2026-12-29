@@ -8,11 +8,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use super::timeline::Timeline;
 use ice::orchestration::{
     HistoryReader, Project, RunUsage, Thread, ThreadIndex, UsageReader, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
+mod pages;
+pub(crate) use pages::Pages;
 
 #[cfg(test)]
 mod tests;
@@ -108,10 +111,14 @@ impl WorkspaceDb {
             };
             let tx = connection.transaction().map_err(io::Error::other)?;
             tx.execute_batch(SCHEMA).map_err(io::Error::other)?;
+            tx.execute_batch(pages::SCHEMA).map_err(io::Error::other)?;
             let committed = CommittedRows::default().write(&tx, &legacy)?;
             tx.commit().map_err(io::Error::other)?;
             (committed, legacy)
         } else {
+            connection
+                .execute_batch(pages::SCHEMA)
+                .map_err(io::Error::other)?;
             let workspace = load_directory(&connection, &reader)?;
             let committed = CommittedRows {
                 projects: workspace.projects.clone(),
@@ -162,8 +169,12 @@ impl WorkspaceDb {
             for thread in settled {
                 let mut summary = thread_header(&thread);
                 summary.runs.extend(thread.runs.last().cloned());
-                self.reader
-                    .defer(&mut workspace.threads, summary, thread.runs.len());
+                self.reader.defer(
+                    &mut workspace.threads,
+                    summary,
+                    thread.runs.len(),
+                    Some(thread.timeline_items()),
+                );
             }
             self.committed.threads = workspace.threads.clone();
             self.committed.threads.trim(0, None);
@@ -279,6 +290,15 @@ impl CommittedRows {
                         .map_err(io::Error::other)?;
                 }
             }
+            // A finishing provider already has its runs in memory. Other edits
+            // must not rebuild the history index or add writes on behalf of a
+            // remote reader that may never open this thread.
+            if old_runs.last().is_some_and(|run| run.status.is_active())
+                && thread.runs.len() > 1
+                && can_defer(thread)
+            {
+                pages::store(tx, thread, &Timeline::new(thread))?;
+            }
         }
         Ok(())
     }
@@ -330,7 +350,10 @@ fn load_directory(db: &Connection, reader: &Readers) -> io::Result<Workspace> {
         .map_err(io::Error::other)?;
     let mut rows = counts.query([]).map_err(io::Error::other)?;
     let mut last = db
-        .prepare("SELECT payload FROM runs WHERE thread_id=?1 AND ordinal=?2")
+        .prepare(
+            "SELECT r.payload, t.items FROM runs r LEFT JOIN thread_timeline_v1 t
+                  ON t.thread_id=r.thread_id WHERE r.thread_id=?1 AND r.ordinal=?2",
+        )
         .map_err(io::Error::other)?;
     while let Some(row) = rows.next().map_err(io::Error::other)? {
         let id: String = row.get(0).map_err(io::Error::other)?;
@@ -342,12 +365,17 @@ fn load_directory(db: &Connection, reader: &Readers) -> io::Result<Workspace> {
         if thread.id != id || first != 0 || end != count as i64 - 1 || !thread.runs.is_empty() {
             return Err(invalid_history(&id));
         }
-        let payload: String = last
-            .query_row(params![id, end], |row| row.get(0))
+        let (payload, items): (String, Option<i64>) = last
+            .query_row(params![id, end], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(io::Error::other)?;
         thread.runs.push(serde_json::from_str(&payload)?);
         if count > 1 && can_defer(&thread) {
-            reader.defer(&mut workspace.threads, thread, count);
+            reader.defer(
+                &mut workspace.threads,
+                thread,
+                count,
+                items.and_then(|n| usize::try_from(n).ok()),
+            );
         } else {
             if count > 1 {
                 thread.runs = read_runs(db, &id, count)?.0;
@@ -390,13 +418,23 @@ struct Readers {
 }
 
 impl Readers {
-    fn defer(&self, threads: &mut ThreadIndex, summary: Thread, count: usize) {
+    fn defer(
+        &self,
+        threads: &mut ThreadIndex,
+        summary: Thread,
+        count: usize,
+        items: Option<usize>,
+    ) {
+        let summary = Arc::new(summary);
         threads.defer_with_usage(
-            Arc::new(summary),
+            summary.clone(),
             count,
             self.history.clone(),
             Some(self.usage.clone()),
         );
+        if let Some(count) = items {
+            threads.remember_timeline_items(&summary.id, count);
+        }
     }
 }
 
@@ -469,15 +507,26 @@ fn read_runs<T: DeserializeOwned>(
     id: &str,
     count: usize,
 ) -> io::Result<(Vec<T>, usize)> {
+    read_range(db, id, 0..count)
+}
+
+fn read_range<T: DeserializeOwned>(
+    db: &Connection,
+    id: &str,
+    range: std::ops::Range<usize>,
+) -> io::Result<(Vec<T>, usize)> {
+    let count = range.len();
     let mut statement = db
-        .prepare("SELECT ordinal, payload FROM runs WHERE thread_id=?1 ORDER BY ordinal")
+        .prepare("SELECT ordinal, payload FROM runs WHERE thread_id=?1 AND ordinal>=?2 AND ordinal<?3 ORDER BY ordinal")
         .map_err(io::Error::other)?;
-    let mut rows = statement.query([id]).map_err(io::Error::other)?;
+    let mut rows = statement
+        .query(params![id, range.start as i64, range.end as i64])
+        .map_err(io::Error::other)?;
     let mut runs = Vec::with_capacity(count);
     let mut bytes = count.saturating_mul(size_of::<T>());
     while let Some(row) = rows.next().map_err(io::Error::other)? {
         let ordinal: i64 = row.get(0).map_err(io::Error::other)?;
-        if ordinal != runs.len() as i64 {
+        if ordinal != (range.start + runs.len()) as i64 {
             return Err(invalid_history(id));
         }
         let payload = row

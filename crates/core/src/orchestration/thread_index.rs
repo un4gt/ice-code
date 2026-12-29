@@ -194,6 +194,51 @@ impl ThreadIndex {
         self.entries.get(id).map(|entry| &entry.summary)
     }
 
+    /// A directory must never hydrate an unopened thread just to show a badge.
+    pub fn known_timeline_items(&self, summary: &Thread) -> Option<usize> {
+        let entry = self.entries.get(&summary.id)?;
+        match &entry.history {
+            Some(history) => history.items.get().copied(),
+            None => Some(summary.timeline_items()),
+        }
+    }
+
+    pub fn remember_timeline_items(&self, id: &str, count: usize) {
+        if let Some(history) = self
+            .entries
+            .get(id)
+            .and_then(|entry| entry.history.as_ref())
+        {
+            let _ = history.items.set(count);
+        }
+    }
+
+    /// Pin a deferred revision while a storage reader selects individual runs.
+    /// The writer retires it before replacing any rows. A retired or resident
+    /// snapshot must use its own in-memory runs, never the newer database rows.
+    pub fn read_revision<T>(
+        &self,
+        id: &str,
+        read: impl FnOnce(&Thread, Option<usize>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let entry = self
+            .entries
+            .get(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Thread not found"))?;
+        let Some(history) = &entry.history else {
+            return read(&entry.summary, None);
+        };
+        let version = history
+            .version
+            .lock()
+            .map_err(|_| io::Error::other("History unavailable"))?;
+        if let Some(thread) = version.shared.upgrade() {
+            drop(version);
+            return read(&thread, None);
+        }
+        read(&entry.summary, Some(history.count))
+    }
+
     /// Use the same revision as full history, even when a newer snapshot has
     /// already replaced the durable rows. Never admit details to the cache.
     pub fn usage_runs(&self, id: &str) -> io::Result<Vec<RunUsage>> {

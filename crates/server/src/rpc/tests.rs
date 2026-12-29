@@ -1505,6 +1505,12 @@ async fn subscriptions_coalesce_streaming_text_and_keep_directory_cursors_indepe
             "orchestration.subscribeThread",
             json!({"threadId":"t0","acceptDeltaV1":true,"requestCompletionMarker":true}),
         ),
+        (
+            8,
+            "orchestration.subscribeThread",
+            json!({"threadId":"t0","acceptDeltaV1":true,"acceptTextDeltaV1":true,
+                "requestCompletionMarker":true,"acceptBoundedSnapshot":true,"acceptCompactTurnItems":true}),
+        ),
     ] {
         let result = reply(
             ClientMessage::Request {
@@ -1531,6 +1537,11 @@ async fn subscriptions_coalesce_streaming_text_and_keep_directory_cursors_indepe
         }
         assert_eq!(values[0]["epoch"], epoch);
         assert_eq!(values[1]["kind"], "synchronized");
+        if id == 8 {
+            assert_eq!(values[0]["turnItemsOmitLocalVisible"], true);
+            assert_eq!(values[0]["hasMoreHistory"], true);
+            assert_eq!(values[0]["projection"]["turnItems"], json!([]));
+        }
         if id == 1 {
             let threads = values[0]["snapshot"]["threads"]
                 .as_array()
@@ -1559,6 +1570,7 @@ async fn subscriptions_coalesce_streaming_text_and_keep_directory_cursors_indepe
     assert_eq!(entity["kind"], "delta");
     assert!(!entity.to_string().contains("text-appended"));
     let delta = advance(2)?.ok_or_else(missing_update)?;
+    assert_eq!(advance(8)?.ok_or_else(missing_update)?, delta);
     assert_eq!(delta["kind"], "delta");
     assert_eq!(delta["threadId"], "t0");
     assert_eq!(delta["prevSequence"], start);
@@ -1647,5 +1659,176 @@ async fn subscriptions_coalesce_streaming_text_and_keep_directory_cursors_indepe
         "corrected你好"
     );
     assert_eq!(completed["changes"][0]["thread"]["status"], "completed");
+    Ok(())
+}
+
+#[actix_web::test]
+async fn thread_directory_and_pages_do_not_read_unrelated_history() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let service = Orchestration::open(root.path())?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "fixture".into(),
+    };
+    service.edit(|ws| {
+        ws.add_project("p".into(), root.path().into(), "Project".into(), None)?;
+        ws.open_thread("t".into(), "p".into(), "Thread".into(), model.clone())?;
+        let thread = ws.thread_mut("t")?;
+        for i in 0..14 {
+            let mut run = Run::new(
+                model.clone(),
+                Default::default(),
+                format!("m{i}"),
+                format!("private body {i}"),
+                vec![],
+            );
+            run.finish(RunStatus::Completed, None);
+            thread.runs.push(run);
+        }
+        Ok(())
+    })?;
+    drop(service);
+    let service = Orchestration::open(root.path())?;
+    let state = launch::state_for(
+        ([127, 0, 0, 1], 3824).into(),
+        service.clone(),
+        auth::BrowserAuth::open(root.path(), 3824, None)?,
+        root.path(),
+        root.path().into(),
+        false,
+    )?;
+    let mut ws = service.read(Clone::clone)?;
+    let summary = ws
+        .threads
+        .summary("t")
+        .ok_or_else(|| io::Error::other("missing thread"))?;
+    assert_eq!(summary.runs.len(), 1);
+    assert_eq!(ws.threads.known_timeline_items(summary), None);
+    let mut other = summary.as_ref().clone();
+    other.id = "unopened".into();
+    ws.threads.defer(
+        std::sync::Arc::new(other),
+        14,
+        std::sync::Arc::new(|_, _| panic!("directory listing must never load the unopened thread")),
+    );
+    let shell = projection::shell(&ws, &Default::default());
+    assert_eq!(shell["threads"][0]["iceItemCountPartial"], true);
+    assert!(shell["threads"][1]["iceItemCountPartial"] == true);
+    let snap = history::snapshot(&state, &ws, "t", None)?;
+    assert_eq!(
+        projection::shell(&ws, &Default::default())["threads"][0]["itemCount"],
+        14
+    );
+    assert_eq!(ws.threads.cached_history_stats(), (0, 0));
+    assert_eq!(snap["projection"]["runs"][0]["ordinal"], 5);
+    assert_eq!(snap["projection"]["visibleTurnItems"][0]["position"], 4);
+    assert_eq!(
+        snap["projection"]["runs"].as_array().map(Vec::len),
+        Some(10)
+    );
+    let cursor = snap["historyCursor"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing cursor"))?;
+    let page = history::read(&state, "t", Some(cursor), false)?;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(4));
+    assert_eq!(page["hasMoreHistory"], false);
+    assert_eq!(
+        history::item(&state, "t", "message:m3")?["item"]["text"],
+        "private body 3"
+    );
+    service.edit(|ws| {
+        ws.thread_mut("t")?.runs.truncate(2);
+        Ok(())
+    })?;
+    assert!(history::read(&state, "t", Some(cursor), false).is_err());
+    // A workspace snapshot taken before truncation must still see its original runs.
+    assert_eq!(history::snapshot(&state, &ws, "t", None)?, snap);
+    Ok(())
+}
+
+#[actix_web::test]
+async fn bounded_thread_pages_cover_one_large_turn_and_fetch_original_output() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let service = Orchestration::open(root.path())?;
+    let state = launch::state_for(
+        ([127, 0, 0, 1], 3824).into(),
+        service.clone(),
+        auth::BrowserAuth::open(root.path(), 3824, None)?,
+        root.path(),
+        root.path().into(),
+        false,
+    )?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "fixture".into(),
+    };
+    let output = "中🦀\n".repeat(1300);
+    service.edit(|ws| {
+        ws.add_project("p".into(), root.path().into(), "Project".into(), None)?;
+        ws.open_thread("t".into(), "p".into(), "Thread".into(), model.clone())?;
+        let mut run = Run::new(
+            model,
+            Default::default(),
+            "q".into(),
+            "question".into(),
+            vec![],
+        );
+        run.start();
+        for i in 0..110 {
+            run.record_activity(ice::orchestration::Activity {
+                id: format!("command-{i}"),
+                kind: ice::orchestration::ActivityKind::Command,
+                status: ice::orchestration::ActivityStatus::Running,
+                title: "command".into(),
+                detail: Some(output.clone()),
+                read_paths: vec![],
+            });
+        }
+        ws.thread_mut("t")?.runs.push(run);
+        Ok(())
+    })?;
+    let snapshot = history::read(&state, "t", None, true)?;
+    assert!(history::fits(&snapshot));
+    assert_eq!(snapshot["hasMoreHistory"], true);
+    let first = &snapshot["projection"]["visibleTurnItems"][0];
+    assert_eq!(first["item"]["iceTruncated"], true);
+    assert_eq!(first["item"]["outputOmitted"], true);
+    let original = queries::get_turn_item(
+        &state,
+        json!({"threadId":"t","itemId":first["sourceItemId"]}),
+    )?;
+    assert_eq!(original["item"]["output"], output);
+    assert_eq!(original["item"]["ordinal"], first["item"]["ordinal"]);
+    let mut all = snapshot["projection"]["visibleTurnItems"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("expected timeline"))?
+        .clone();
+    let cursor = snapshot["historyCursor"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing cursor"))?;
+    let mut next = Some(cursor.to_owned());
+    while let Some(before) = next {
+        let page = history::read(&state, "t", Some(&before), false)?;
+        assert!(history::fits(&page));
+        let rows = page["items"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("missing history"))?;
+        assert!(!rows.is_empty() && all.len() + rows.len() <= 111);
+        all.splice(..0, rows.iter().cloned());
+        next = page["nextCursor"].as_str().map(str::to_owned);
+    }
+    assert_eq!(all.len(), 111);
+    for (ordinal, row) in all.iter().enumerate() {
+        assert_eq!(row["position"], ordinal);
+        assert_eq!(row["item"]["ordinal"], ordinal);
+    }
+    service.edit(|ws| {
+        ws.thread_mut("t")?.runs.clear();
+        Ok(())
+    })?;
+    assert!(
+        history::read(&state, "t", Some(cursor), false)
+            .is_err_and(|err| err.kind() == io::ErrorKind::InvalidInput)
+    );
     Ok(())
 }

@@ -144,24 +144,7 @@ struct GetTurnItemInput {
 
 pub(super) fn get_turn_item(state: &ServerState, payload: Value) -> io::Result<Value> {
     let input: GetTurnItemInput = decode(payload)?;
-    state.orchestration.read(|workspace| {
-        let thread = workspace
-            .threads
-            .get(&input.thread_id)
-            .ok_or_else(|| missing("Thread"))?;
-        let catalog = state.orchestration.catalog.borrow();
-        let projected = projection::thread_projection(thread, Some(workspace), &catalog);
-        let item = projected["turnItems"]
-            .as_array()
-            .and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| item["id"].as_str() == Some(input.item_id.as_str()))
-            })
-            .cloned()
-            .unwrap_or(Value::Null);
-        Ok(json!({ "item": item }))
-    })?
+    super::history::item(state, &input.thread_id, &input.item_id)
 }
 
 #[derive(Deserialize)]
@@ -173,7 +156,7 @@ struct ThreadFamilyInput {
 pub(super) fn get_thread_family(state: &ServerState, payload: Value) -> io::Result<Value> {
     let input: ThreadFamilyInput = decode(payload)?;
     state.orchestration.read(|workspace| {
-        let Some(target) = workspace.threads.get(&input.thread_id) else {
+        let Some(target) = workspace.threads.summary(&input.thread_id) else {
             return json!({
                 "snapshotSequence": workspace.sequence,
                 "threads": [],
@@ -183,13 +166,13 @@ pub(super) fn get_thread_family(state: &ServerState, payload: Value) -> io::Resu
         let catalog = state.orchestration.catalog.borrow();
         let threads: Vec<_> = workspace
             .threads
-            .values()
+            .summaries()
             .filter(|thread| {
                 thread.metadata.archived_at.is_none()
                     && (!thread.is_side_chat() || !thread.id.starts_with("side-chat-"))
                     && root_thread_id(workspace, thread) == target_root
             })
-            .map(|thread| projection::thread_shell(thread, &catalog))
+            .map(|thread| projection::directory_entry(workspace, thread, &catalog))
             .collect();
         json!({
             "snapshotSequence": workspace.sequence,
@@ -214,7 +197,7 @@ fn root_thread_id<'a>(workspace: &'a Workspace, thread: &'a Thread) -> &'a str {
         if !visited.insert(parent_id) {
             return current.id.as_str();
         }
-        match workspace.threads.get(parent_id) {
+        match workspace.threads.summary(parent_id) {
             Some(next) => current = next,
             None => return parent_id,
         }
@@ -254,7 +237,7 @@ pub(super) fn get_older_settled_threads(state: &ServerState, payload: Value) -> 
     state.orchestration.read(|workspace| {
         let mut eligible: Vec<(OffsetDateTime, &Thread)> = workspace
             .threads
-            .values()
+            .summaries()
             .filter(|thread| is_listed_top_level(thread))
             .filter(|thread| {
                 project_filter
@@ -303,7 +286,7 @@ pub(super) fn get_older_settled_threads(state: &ServerState, payload: Value) -> 
         let threads: Vec<_> = eligible
             .into_iter()
             .take(input.limit)
-            .map(|(_, thread)| projection::thread_shell(thread, &catalog))
+            .map(|(_, thread)| projection::directory_entry(workspace, thread, &catalog))
             .collect();
         json!({
             "snapshotSequence": workspace.sequence,

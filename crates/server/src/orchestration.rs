@@ -89,6 +89,7 @@ mod native_handoff;
 mod native_sessions;
 mod output;
 mod persistence;
+pub(crate) use persistence::Pages;
 mod provider_settings;
 mod pull_requests;
 pub(super) mod review_guides;
@@ -99,6 +100,7 @@ mod side_chat;
 #[cfg(test)]
 mod test_provider;
 mod thread_references;
+pub(crate) mod timeline;
 mod title;
 pub(super) mod transfer;
 

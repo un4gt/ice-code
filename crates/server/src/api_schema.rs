@@ -455,11 +455,13 @@ fn paths() -> Value {
                 "tags": ["Orchestration"],
                 "operationId": "getBoundedThreadSnapshot",
                 "summary": "Get bounded thread projection snapshot with history cursor metadata",
+                "description": "Recent timeline window. Fetch older items with historyCursor. A turn item marked iceTruncated is a preview. Fetch its full body with orchestration.getTurnItem.",
                 "security": [{ "sessionCookie": [] }],
                 "x-ice-required-scopes": ["orchestration:read"],
                 "parameters": [
                     { "$ref": "#/components/parameters/orchestrationProtocol" },
-                    { "name": "thread_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    { "name": "thread_id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "compactTurnItems", "in": "query", "schema": { "type": "string", "enum": ["1"] }, "description": "Omit duplicate local items from turnItems. Prepend visibleTurnItems[].item when turnItemsOmitLocalVisible is true." }
                 ],
                 "responses": {
                     "200": response_ref("Bounded thread projection snapshot", "#/components/schemas/BoundedThreadSnapshot"),
@@ -467,6 +469,31 @@ fn paths() -> Value {
                     "401": response_ref("Missing session credential", "#/components/schemas/AuthError"),
                     "403": { "description": "Missing orchestration:read permission" },
                     "404": { "description": "Thread not found" }
+                }
+            }
+        }),
+    );
+    map.insert(
+        "/api/orchestration/threads/{thread_id}/history".into(),
+        json!({
+            "get": {
+                "tags": ["Orchestration"],
+                "operationId": "getThreadHistory",
+                "summary": "Read the preceding timeline page in chronological order",
+                "security": [{ "sessionCookie": [] }],
+                "x-ice-required-scopes": ["orchestration:read"],
+                "parameters": [
+                    { "$ref": "#/components/parameters/orchestrationProtocol" },
+                    { "name": "thread_id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "cursor", "in": "query", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": response_ref("Previous timeline page", "#/components/schemas/ThreadHistoryPage"),
+                    "400": { "description": "Missing cursor or unsupported protocol header" },
+                    "401": response_ref("Missing session credential", "#/components/schemas/AuthError"),
+                    "403": { "description": "Missing orchestration:read permission" },
+                    "404": { "description": "Thread not found" },
+                    "409": response_ref("Stale or invalid cursor. Fetch a new bounded snapshot for this thread only.", "#/components/schemas/InvalidHistoryCursor")
                 }
             }
         }),
@@ -1228,8 +1255,35 @@ fn schemas(scopes: &[&str]) -> Value {
                 "snapshotSequence": { "type": "integer", "minimum": 0 },
                 "projection": { "$ref": "#/components/schemas/ThreadProjection" },
                 "historyCursor": { "type": ["string", "null"] },
+                "turnItemsOmitLocalVisible": { "type": "boolean" },
                 "hasMoreHistory": { "type": "boolean" },
                 "latestLocalTurnOrdinal": { "type": ["integer", "null"] }
+            }
+        }),
+    );
+    map.insert(
+        "InvalidHistoryCursor".into(),
+        json!({
+            "type":"object", "required":["code","message"],
+            "properties":{
+                "code":{"type":"string","const":crate::rpc::ClientError::INVALID_CURSOR.code},
+                "message":{"type":"string","description":"For display only. Use code for recovery."}
+            }
+        }),
+    );
+    map.insert(
+        "ThreadHistoryPage".into(),
+        json!({
+            "type": "object",
+            "required": ["snapshotSequence", "items", "runs", "messages", "subagents", "nextCursor", "hasMoreHistory"],
+            "properties": {
+                "snapshotSequence": { "type": "integer", "minimum": 0 },
+                "items": { "type": "array", "items": { "type": "object" }, "description": "Visible rows including item. Merge by sourceThreadId and sourceItemId." },
+                "runs": { "type": "array", "items": { "type": "object" } },
+                "messages": { "type": "array", "items": { "type": "object" } },
+                "subagents": { "type": "array", "items": { "type": "object" } },
+                "nextCursor": { "type": ["string", "null"] },
+                "hasMoreHistory": { "type": "boolean" }
             }
         }),
     );
@@ -1447,9 +1501,14 @@ fn websocket_rpc(scopes: &[&str]) -> Value {
         json!({
             "kind": "subscription",
             "scope": "orchestration:read",
-            "payload": { "threadId": "string", "requestCompletionMarker": "optional boolean" },
-            "events": ["{ kind: 'snapshot', snapshotSequence, projection }", "{ kind: 'synchronized' }"]
+            "description": "When config.threadSnapshotPagination is true, request acceptBoundedSnapshot to page history. Each snapshot resets text revisions and replaces the window. Without opt-in the full projection remains available.",
+            "payload": { "threadId": "string", "requestCompletionMarker": "optional boolean", "acceptBoundedSnapshot": "optional boolean", "acceptCompactTurnItems": "optional boolean", "acceptDeltaV1": "optional boolean", "acceptTextDeltaV1": "optional boolean" },
+            "events": ["{ kind: 'snapshot', epoch, snapshotSequence, projection, historyCursor?, hasMoreHistory?, latestLocalTurnOrdinal?, turnItemsOmitLocalVisible? }", "{ kind: 'delta', epoch, threadId, prevSequence, sequence, changes }", "{ kind: 'synchronized' }"]
         }),
+    );
+    ops.insert(
+        "orchestration.getThreadHistory".into(),
+        json!({ "kind": "request", "scope": "orchestration:read", "payload": { "threadId": "string", "cursor": "string" }, "response": "ThreadHistoryPage", "errors": ["InvalidHistoryCursor"] }),
     );
     ops.insert(
         "orchestration.exportCodexCopy".into(),
