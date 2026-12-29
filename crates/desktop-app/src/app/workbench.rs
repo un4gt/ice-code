@@ -1060,13 +1060,13 @@ impl Workbench {
                     Some(project) => self.select(project.clone(), None, state),
                     None => Task::none(),
                 },
-                sidebar::Action::InspectBranch(project_id) => {
-                    state.session.as_ref().map_or_else(Task::none, |session| {
-                        self.thread_actions
-                            .inspect_branch(session, project_id)
-                            .map(Message::ThreadActions)
-                    })
-                }
+                sidebar::Action::InspectBranch {
+                    project_id,
+                    thread_id,
+                } => self
+                    .thread_actions
+                    .inspect_branch(state, &project_id, &thread_id)
+                    .map(Message::ThreadActions),
                 sidebar::Action::DiscardDraft {
                     project_id,
                     draft_id,

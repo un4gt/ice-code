@@ -683,7 +683,7 @@ impl Sidebar {
                     let context = view.source(source);
                     let open = owner.menu_is_open(draft.id, menu::Origin::Sidebar);
                     let actions = open.then(|| {
-                        let branch = context.branches.get(&project.id).and_then(Option::as_deref);
+                        let branch = context.branches.get(&project.root).map(String::as_str);
                         menu::draft_actions(draft, project, branch)
                     });
                     let metadata = view.thread_metadata(context, project, cs);

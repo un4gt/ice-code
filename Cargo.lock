@@ -3371,6 +3371,7 @@ dependencies = [
  "ice-desktop-usage",
  "ice-session",
  "ice-ui",
+ "ice-workspace",
  "iced",
  "iced_renderer",
  "iced_runtime",

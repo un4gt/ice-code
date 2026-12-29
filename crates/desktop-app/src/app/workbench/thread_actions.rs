@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use ice::client::{ForkPoint, MAX_ATTACHMENTS, RollbackTarget, WorkspaceStrategy};
 use ice::orchestration::{Attachment, ThreadMutation};
@@ -45,7 +46,8 @@ async fn restore_file(
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Message {
     BranchLoaded {
-        project_id: String,
+        request: u64,
+        checkout: PathBuf,
         result: Result<Option<String>, String>,
     },
     MutationFinished {
@@ -80,27 +82,66 @@ pub(super) enum Action {
 
 #[derive(Default)]
 pub(super) struct ThreadActions {
-    pub(super) branches: BTreeMap<String, Option<String>>,
+    pub(super) branches: BTreeMap<PathBuf, String>,
     pub(super) regenerating: BTreeSet<String>,
     pub(super) forking: BTreeSet<String>,
-    loading_branches: BTreeSet<String>,
+    branch_request: u64,
 }
 
 impl ThreadActions {
     pub(super) fn inspect_branch(
         &mut self,
-        session: &Session,
-        project_id: String,
+        state: &backend::Backend,
+        project_id: &str,
+        thread_id: &str,
     ) -> Task<Message> {
-        if !self.loading_branches.insert(project_id.clone()) {
+        // A menu only owns the lookups it started. Another client or the
+        // agent may have switched HEAD since this same menu was last open.
+        self.branch_request += 1;
+        self.branches.clear();
+        let request = self.branch_request;
+        let Some(project) = state.workspace.projects.get(project_id) else {
+            return Task::none();
+        };
+        if let Some(remote) = &state.remote {
+            if !remote.allows("filesystem:read") {
+                return Task::none();
+            }
+        } else if state.session.is_none() {
             return Task::none();
         }
-        let session = session.clone();
-        let lookup = project_id.clone();
-        Task::perform(
-            backend::blocking(move || session.project_branch(&lookup)),
-            move |result| Message::BranchLoaded { project_id, result },
-        )
+        let mut checkouts = vec![project.root.clone()];
+        if let Some(thread) = state.workspace.threads.summary(thread_id)
+            && thread.project_id == project_id
+            && let Some(path) = &thread.metadata.worktree_path
+            && path != &project.root
+        {
+            checkouts.push(path.clone());
+        }
+        Task::batch(checkouts.into_iter().map(|checkout| {
+            let path = checkout.clone();
+            let loaded = move |result| Message::BranchLoaded {
+                request,
+                checkout,
+                result,
+            };
+            if let Some(remote) = state.remote.clone() {
+                Task::perform(
+                    async move {
+                        remote
+                            .current_branch(&path)
+                            .await
+                            .map_err(|error| error.to_string())
+                    },
+                    loaded,
+                )
+            } else {
+                Task::perform(
+                    backend::blocking(move || Ok(ice_workspace::repository::current_branch(&path))),
+                    loaded,
+                )
+            }
+        }))
     }
 
     pub(super) fn mutate(
@@ -256,9 +297,16 @@ impl ThreadActions {
     pub(super) fn update(&mut self, message: Message) -> Option<Action> {
         let wt = i18n::workbench();
         match message {
-            Message::BranchLoaded { project_id, result } => {
-                self.loading_branches.remove(&project_id);
-                self.branches.insert(project_id, result.unwrap_or_default());
+            Message::BranchLoaded {
+                request,
+                checkout,
+                result,
+            } => {
+                if request == self.branch_request
+                    && let Ok(Some(branch)) = result
+                {
+                    self.branches.insert(checkout, branch);
+                }
             }
             Message::MutationFinished {
                 thread_id,

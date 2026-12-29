@@ -1,3 +1,6 @@
+use std::{collections::BTreeMap, path::PathBuf};
+
+use ice::environment::EnvironmentIdentity;
 use ice::orchestration::{Project, RunStatus, Thread, ThreadMutation, ThreadSection};
 use ice_ui::Element;
 use ice_ui::menu::{Kind, Menu, item, menu};
@@ -192,7 +195,9 @@ pub(super) fn actions<'a>(
     let settled = section == ThreadSection::Settled || thread.metadata.settled_at.is_some();
     let archived = section == ThreadSection::Archived;
     let active = thread.runs.last().filter(|run| run.status.is_active());
-    let branch = view.branches.get(&project.id).and_then(Option::as_deref);
+    // NewThread opens a draft at the project root. A fork may run in its
+    // own checkout, so its copy actions must use that checkout instead.
+    let branch = view.branches.get(&project.root).map(String::as_str);
     let title = branch.map_or_else(
         || wt.menu_new_thread_in_project.to_owned(),
         |branch| locale.new_thread_on_branch(branch),
@@ -330,7 +335,7 @@ pub(super) fn actions<'a>(
         .sub_with_icon(
             lucide::COPY,
             wt.menu_copy,
-            copy_items(thread, project, view, branch),
+            copy_items(thread, project, view.branches, view.environment),
         );
     let exports = super::thread_exports(thread, view.providers, view.export_access);
     if view.can_handoff_native
@@ -393,26 +398,31 @@ pub(super) fn actions<'a>(
 fn copy_items<'a>(
     thread: &Thread,
     project: &Project,
-    view: &View<'_>,
-    branch: Option<&str>,
+    branches: &BTreeMap<PathBuf, String>,
+    environment: Option<&EnvironmentIdentity>,
 ) -> Menu<'a, SidebarMessage> {
     let wt = i18n::workbench();
     let copy = |value| SidebarMessage::Menu(Message::Copy(value));
-    let branch = thread.branch.as_deref().or(branch);
+    let checkout = thread
+        .metadata
+        .worktree_path
+        .as_ref()
+        .unwrap_or(&project.root);
+    let branch = branches.get(checkout);
     let branch_item = item(wt.menu_branch).icon(lucide::GIT_BRANCH);
     let thread_item = item(wt.menu_thread).icon(lucide::MESSAGE_SQUARE);
     menu()
         .item(
             item(wt.menu_path)
                 .icon(lucide::FOLDER)
-                .on_select(copy(project.root.to_string_lossy().into_owned())),
+                .on_select(copy(checkout.to_string_lossy().into_owned())),
         )
         .item(if let Some(branch) = branch {
             branch_item.on_select(copy(branch.to_owned()))
         } else {
             branch_item
         })
-        .item(if let Some(environment) = view.environment {
+        .item(if let Some(environment) = environment {
             thread_item.on_select(copy(environment.thread_reference(&thread.id)))
         } else {
             thread_item
@@ -422,4 +432,57 @@ fn copy_items<'a>(
                 .icon(lucide::HASH)
                 .on_select(copy(thread.id.clone())),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ice::orchestration::{ModelSelection, Workspace};
+    use ice_ui::test_interface::Interface;
+    use iced::{Event, Size, mouse};
+
+    #[tokio::test]
+    async fn copy_branch_uses_only_the_live_checkout() -> Result<(), Box<dyn std::error::Error>> {
+        let mut workspace = Workspace::default();
+        let project = workspace.add_project("p".into(), "repo".into(), "Project".into(), None)?;
+        workspace.open_thread(
+            "t".into(),
+            project.id.clone(),
+            "Thread".into(),
+            ModelSelection {
+                instance_id: "codex".into(),
+                model: "test".into(),
+            },
+        )?;
+        let thread = workspace.thread_mut("t")?;
+        thread.branch = Some("old".into());
+        let mut branches = BTreeMap::from([(project.root.clone(), "current".to_owned())]);
+        let mut ui = Interface::new(Size::new(300.0, 240.0)).await?;
+        let mut click_branch = |thread: &Thread, branches: &BTreeMap<PathBuf, String>| {
+            let menu = || copy_items(thread, &project, branches, None).into();
+            let (labels, _) = ui.prepare(menu(), None);
+            let point = labels
+                .at(i18n::workbench().menu_branch)
+                .ok_or("missing branch item")?;
+            let mut copied = None;
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                let (_, messages) = ui.prepare(menu(), Some((Event::Mouse(event), point)));
+                for message in messages {
+                    if let SidebarMessage::Menu(Message::Copy(value)) = message {
+                        copied = Some(value);
+                    }
+                }
+            }
+            Ok::<_, &'static str>(copied)
+        };
+        assert_eq!(click_branch(thread, &branches)?.as_deref(), Some("current"));
+        thread.metadata.worktree_path = Some("linked".into());
+        assert_eq!(click_branch(thread, &branches)?, None);
+        branches.insert("linked".into(), "feature".into());
+        assert_eq!(click_branch(thread, &branches)?.as_deref(), Some("feature"));
+        Ok(())
+    }
 }

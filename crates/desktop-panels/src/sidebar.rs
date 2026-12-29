@@ -123,7 +123,10 @@ pub enum Action {
     },
     RegenerateTitle(String),
     Export(uuid::Uuid, String, Export),
-    InspectBranch(String),
+    InspectBranch {
+        project_id: String,
+        thread_id: String,
+    },
 }
 
 pub struct View<'a> {
@@ -153,7 +156,7 @@ pub struct View<'a> {
     pub confirm_delete: bool,
     pub environment: Option<&'a EnvironmentIdentity>,
     pub auto_settle: bool,
-    pub branches: &'a BTreeMap<String, Option<String>>,
+    pub branches: &'a BTreeMap<std::path::PathBuf, String>,
     pub regenerating: &'a BTreeSet<String>,
 }
 
@@ -716,11 +719,14 @@ impl Sidebar {
                 project_id,
                 origin,
             } => {
-                self.menu = Some((thread_id, origin));
+                self.menu = Some((thread_id.clone(), origin));
                 self.migration_links.take();
                 self.menu_presence.restart_open();
                 if origin != menu::Origin::Snooze {
-                    return Action::InspectBranch(project_id);
+                    return Action::InspectBranch {
+                        project_id,
+                        thread_id,
+                    };
                 }
             }
             menu::Message::Close { thread_id, origin } => {

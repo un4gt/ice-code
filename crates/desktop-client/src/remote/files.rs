@@ -6,6 +6,24 @@ use serde_json::json;
 use super::Remote;
 
 impl Remote {
+    pub async fn current_branch(&self, checkout: &std::path::Path) -> io::Result<Option<String>> {
+        // The refs API orders the current local branch first. A detached
+        // checkout can still return a row, so always check its current flag.
+        let refs = self
+            .request(
+                "vcs.listRefs",
+                json!({
+                    "cwd": checkout, "refKind": "local", "limit": 1
+                }),
+            )
+            .await?;
+        let first = &refs["refs"][0];
+        Ok(first["name"]
+            .as_str()
+            .filter(|_| first["current"] == true)
+            .map(str::to_owned))
+    }
+
     pub fn same_workspace(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.offline, &other.offline)
     }

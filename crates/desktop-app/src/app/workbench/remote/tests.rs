@@ -486,6 +486,49 @@ async fn remote_fork_keeps_the_selected_turn_and_isolates_git_changes()
     assert_eq!(saved.threads["t"].runs.len(), 2);
     assert_eq!(saved.threads[&same].branch.as_deref(), Some("main"));
     assert!(saved.threads[&same].metadata.worktree_path.is_none());
+
+    // Switching outside Ice leaves both thread headers pointing at old branches.
+    // The menu must target each live checkout, including on the remote host.
+    git(&["switch", "-c", "new-root"])?;
+    let checkout_arg = checkout.to_str().ok_or("invalid checkout path")?;
+    git(&["-C", checkout_arg, "switch", "-c", "new-linked"])?;
+    let mut local = Backend::default();
+    local.session = Some(session.clone());
+    local.workspace = saved.clone();
+    state.workspace = saved;
+    assert!(
+        iced_runtime::task::into_stream(actions.inspect_branch(&state, "p", &target)).is_none()
+    );
+    state.remote = Some(owner.clone());
+    let mut previous = None;
+    for expected in [Some("new-linked"), None] {
+        if expected.is_none() {
+            git(&["-C", checkout_arg, "switch", "--detach"])?;
+        }
+        for backend in [&local, &state] {
+            let task = actions.inspect_branch(backend, "p", &target);
+            assert!(actions.branches.is_empty());
+            let mut updates =
+                iced_runtime::task::into_stream(task).ok_or("missing branch lookup")?;
+            let mut current = Vec::new();
+            while let Some(event) = updates.next().await {
+                if let iced_runtime::Action::Output(message) = event {
+                    current.push(message.clone());
+                    actions.update(message);
+                }
+            }
+            if let Some(late) = previous.replace(current) {
+                for message in late {
+                    actions.update(message);
+                }
+            }
+            assert_eq!(actions.branches[&root], "new-root");
+            assert_eq!(
+                actions.branches.get(&checkout).map(String::as_str),
+                expected
+            );
+        }
+    }
     drop(projections);
     drop(snapshots);
     drop(sharing);
