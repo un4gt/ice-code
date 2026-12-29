@@ -195,6 +195,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_turn_only_offers_copy_for_text_after_the_last_steer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice::orchestration::SteeredMessage;
+
+        let mut ui = Interface::new(Size::new(520.0, 720.0)).await?;
+        for (answer, expected) in [(None, ""), (Some("  "), ""), (Some("partial"), "partial")] {
+            let mut workspace = history()?;
+            let thread = workspace.thread_mut("t")?;
+            thread.begin("prompt".into(), "Question".into(), None)?;
+            let run = thread.runs.last_mut().ok_or("missing run")?;
+            run.update_reply("progress".into(), "Earlier progress", true);
+            run.record_steering(SteeredMessage {
+                id: "follow-up".into(),
+                text: "Follow up".into(),
+                attachments: vec![],
+                created_at: run.requested_at.clone(),
+            });
+            if let Some(text) = answer {
+                run.update_reply("response".into(), text, true);
+            }
+            run.finish(RunStatus::Interrupted, None);
+            assert_eq!(crate::transcript::turn_reply_text(run), expected);
+            let id = run.id;
+            let thread = &workspace.threads["t"];
+            let mut transcript = Transcript::default();
+            let _ = transcript.sync(Some(thread), None, None);
+            let view = transcript.view(
+                Conversation {
+                    workspace: &workspace,
+                    thread: Some(thread),
+                    providers: None,
+                    pending: None,
+                    cached_skills: Vec::new(),
+                    citation: None,
+                    side_chat_embedded: false,
+                },
+                None,
+                Appearance::Light.colors(),
+                Default::default(),
+                MessageColumn {
+                    left: 0.0,
+                    width: 480.0,
+                },
+                ForkButton::Ready,
+            );
+            let (labels, _) = ui.prepare(view, None);
+            let prompt = labels.containers[&navigation::message_id("t", "follow-up")];
+            let actions = labels
+                .focusable
+                .iter()
+                .filter(|p| p.y > prompt.y + prompt.height);
+            assert_eq!(actions.count(), usize::from(!expected.is_empty()));
+            let copy = transcript.update(Message::CopyTurn(id), Some(thread), None);
+            assert_eq!(copy.units(), usize::from(!expected.is_empty()));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn rail_scrolls_independently_and_jumps_to_the_last_marker()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut workspace = history()?;

@@ -890,13 +890,7 @@ impl Transcript {
                         .iter()
                         .find(|run| run.id == id && !run.status.is_active())
                 }) {
-                    let reply = run
-                        .replies
-                        .iter()
-                        .map(|reply| reply.text.as_str())
-                        .filter(|text| !text.trim().is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
+                    let reply = turn_reply_text(run);
                     if !reply.is_empty() {
                         return clipboard::write(reply);
                     }
@@ -1246,11 +1240,19 @@ impl Transcript {
             }
 
             let entries = build_run_items(run, workspace);
+            // A trailing steer leaves the assistant segment empty until a new reply arrives.
             let assistant_start = entries
                 .iter()
                 .rposition(|entry| matches!(entry, RunItemView::Steer(_, _)))
-                .filter(|&idx| idx + 1 < entries.len())
                 .map_or(0, |idx| idx + 1);
+            let last_reply =
+                entries[assistant_start..]
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match entry {
+                        RunItemView::Reply(reply) if !reply.text.trim().is_empty() => Some(*reply),
+                        _ => None,
+                    });
             let mut assistant = column![].spacing(gap).width(Fill);
             let mut assistant_has_items = false;
             let has_active_subagent = entries.iter().any(|entry| {
@@ -1259,6 +1261,7 @@ impl Transcript {
             let final_reply_index = find_final_reply(&entries);
             let can_collapse_turn = !run.status.is_active()
                 && !has_active_subagent
+                && assistant_start == 0
                 && final_reply_index.is_some_and(|idx| {
                     idx > 0
                         && entries[..idx].iter().any(|entry| {
@@ -1272,9 +1275,6 @@ impl Transcript {
                                     })
                             )
                         })
-                        && !entries[..idx]
-                            .iter()
-                            .any(|entry| matches!(entry, RunItemView::Steer(_, _)))
                 });
 
             let mut group = 0;
@@ -1511,20 +1511,18 @@ impl Transcript {
                 );
                 assistant_has_items = true;
             }
-            if let Some(footer) =
-                cards::turn_footer(run, thread_id, fork, preferences.time_format, cs)
+            if !run.status.is_active()
+                && let Some(reply) = last_reply
             {
-                if assistant_has_items {
-                    content = content.push(
-                        hover_reveal::HoverReveal::new(assistant, footer)
-                            .width(Fill)
-                            .align(iced::alignment::Horizontal::Left)
-                            .spacing(gap)
-                            .always_visible(fork == ForkButton::Pending),
-                    );
-                } else {
-                    content = content.push(footer);
-                }
+                let footer =
+                    cards::turn_footer(run, reply, thread_id, fork, preferences.time_format, cs);
+                content = content.push(
+                    hover_reveal::HoverReveal::new(assistant, footer)
+                        .width(Fill)
+                        .align(iced::alignment::Horizontal::Left)
+                        .spacing(gap)
+                        .always_visible(fork == ForkButton::Pending),
+                );
             } else if assistant_has_items {
                 content = content.push(assistant);
             }
@@ -1821,6 +1819,20 @@ fn latest(thread: &str) -> Task<Message> {
         navigation::transcript_id(thread),
         scrollable::RelativeOffset::END,
     )
+}
+
+fn turn_reply_text(run: &Run) -> String {
+    let mut replies = Vec::new();
+    for entry in run.chat_timeline() {
+        match entry {
+            TimelineEntry::Steer(_) => replies.clear(),
+            TimelineEntry::Reply(reply) if !reply.text.trim().is_empty() => {
+                replies.push(reply.text.as_str());
+            }
+            _ => {}
+        }
+    }
+    replies.join("\n\n")
 }
 
 enum RunItemView<'a> {

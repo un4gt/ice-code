@@ -2,8 +2,8 @@ use ice_desktop_client::preferences::{Preferences, TimeFormat};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ice::orchestration::{
-    Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, DelegatedTask,
-    ModelSelection, ModelSpeed, Run, RunStatus, Thread,
+    Activity, ActivityKind, ActivityStatus, AssistantMessage, Attachment, AttachmentKind,
+    DelegatedTask, ModelSelection, ModelSpeed, Run, RunStatus, Thread,
 };
 use ice::provider::ProviderCatalogs;
 use ice_ui::Element;
@@ -843,41 +843,27 @@ fn stats<'a>(added: usize, removed: usize, size: f32, cs: Colors) -> Element<'a,
 
 pub(super) fn turn_footer<'a>(
     run: &'a Run,
+    reply: &'a AssistantMessage,
     thread: &str,
     fork: ForkButton,
     time_format: TimeFormat,
     cs: Colors,
-) -> Option<Element<'a, Message>> {
-    if run.status.is_active() {
-        return None;
-    }
-    let has_reply = run
-        .replies
-        .iter()
-        .any(|reply| !reply.text.trim().is_empty());
+) -> Element<'a, Message> {
     let at = run
         .completed_at
         .as_deref()
         .into_iter()
-        .chain(run.replies.last().map(|reply| reply.created_at.as_str()))
-        .chain([run.requested_at.as_str()])
+        .chain([reply.created_at.as_str(), run.requested_at.as_str()])
         .find(|at| !at.is_empty());
-    if !has_reply && at.is_none() {
-        return None;
-    }
     let tt = i18n::transcript();
-    let copy = has_reply.then(|| {
-        style::icon_button(
-            lucide::COPY,
-            tt.copy_turn,
-            ButtonStyle::Quiet,
-            Some(Message::CopyTurn(run.id)),
-        )
-    });
-    let fork_button = (has_reply
-        && run.status == RunStatus::Completed
-        && fork != ForkButton::Hidden)
-        .then(|| {
+    let copy = style::icon_button(
+        lucide::COPY,
+        tt.copy_turn,
+        ButtonStyle::Quiet,
+        Some(Message::CopyTurn(run.id)),
+    );
+    let fork_button =
+        (run.status == RunStatus::Completed && fork != ForkButton::Hidden).then(|| {
             style::icon_button(
                 lucide::GIT_FORK,
                 if fork == ForkButton::Pending {
@@ -894,16 +880,14 @@ pub(super) fn turn_footer<'a>(
                 }),
             )
         });
-    Some(
-        row![
-            copy,
-            fork_button,
-            at.map(|at| time_label(at, time_format, cs))
-        ]
-        .spacing(4)
-        .align_y(Center)
-        .into(),
-    )
+    row![
+        copy,
+        fork_button,
+        at.map(|at| time_label(at, time_format, cs))
+    ]
+    .spacing(4)
+    .align_y(Center)
+    .into()
 }
 
 fn copy<'a>(value: &str, label: &'a str) -> Element<'a, Message> {
