@@ -8,9 +8,9 @@ use super::{
     forge,
     tools::{self, Context, Error, Result},
 };
-use crate::local::pull_request::{Repository, github::Github};
+use crate::local::pull_request::Repository;
+pub(super) use ice_server_mcp::github::identity;
 
-mod ci;
 mod github;
 mod guides;
 pub(crate) use guides::guide_for_client;
@@ -137,10 +137,6 @@ fn same(left: &Value, right: &Value) -> bool {
     left["host"] == right["host"]
         && left["repository"] == right["repository"]
         && left["number"] == right["number"]
-}
-
-pub(super) fn identity(repo: &Repository, number: u64) -> Value {
-    json!({"host":"github.com","repository":repo.to_string(),"number":number,"url":format!("https://github.com/{repo}/pull/{number}")})
 }
 
 fn insert(links: &mut Vec<Value>, target: &Value, source: &str) -> bool {

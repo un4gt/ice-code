@@ -1,6 +1,6 @@
-use super::{Context, Error, Github, Repository, Result, forge};
-use crate::local::pull_request::Error as GithubError;
+use super::{Error, Github, Host, Repository, Result, forge};
 use ice::http::{Client, Options, header};
+use ice_workspace::pull_request::Error as GithubError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -108,7 +108,7 @@ async fn logs(
 }
 
 async fn rerun(
-    context: &Context<'_>,
+    host: &dyn Host,
     client: &Github,
     repo: &Repository,
     selected: &[Value],
@@ -182,9 +182,7 @@ async fn rerun(
         } else {
             format!("/repos/{repo}/actions/jobs/{first}/rerun")
         };
-        context
-            .service
-            .read(|workspace| context.active_caller(workspace).map(|_| ()))??;
+        host.authorize_rerun()?;
         let result = forge::request(client, "POST", &path, None).await;
         let detail = result.err().map(Error::into_message);
         for (index, job) in jobs {
@@ -201,14 +199,14 @@ async fn rerun(
 }
 
 pub(super) async fn call(
-    context: &Context<'_>,
+    host: &dyn Host,
     client: &Github,
     repo: &Repository,
     sha: &str,
     name: &str,
     args: &Value,
 ) -> Result<Vec<Value>> {
-    let (checks, incomplete) = super::github::checks(client, repo, sha).await;
+    let (checks, incomplete) = super::checks(client, repo, sha).await;
     if incomplete {
         return Err(Error::code(
             "orchestration_error",
@@ -232,7 +230,7 @@ pub(super) async fn call(
         ));
     }
     if name == "ci_rerun" {
-        return rerun(context, client, repo, &selected, sha).await;
+        return rerun(host, client, repo, &selected, sha).await;
     }
     let tail = args["tailLines"].as_u64().unwrap_or(200);
     if !(1..=2000).contains(&tail) {
@@ -252,6 +250,3 @@ pub(super) async fn call(
     }
     Ok(rows)
 }
-
-#[cfg(test)]
-mod tests;

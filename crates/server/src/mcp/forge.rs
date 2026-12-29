@@ -1,10 +1,10 @@
 use std::{io, path::PathBuf};
 
-use serde_json::{Value, json};
+pub(super) use ice_server_mcp::forge::{client, object_with, page, query, request, strings};
 use url::Url;
 
 use super::tools::{self, Context, Error, Result};
-use crate::local::pull_request::{Repository, github::Github, repositories};
+use crate::local::pull_request::{Repository, repositories};
 
 pub(super) struct ProjectScope {
     pub(super) project_id: String,
@@ -91,64 +91,4 @@ pub(super) fn configured_repo(scope: &ProjectScope, name: Option<&str>) -> Resul
         })
         .cloned()
         .ok_or_else(|| Error::denied("The project does not have a matching GitHub remote."))
-}
-
-pub(super) fn client() -> Result<Github> {
-    Github::new().map_err(host_error)
-}
-
-pub(super) async fn request(
-    client: &Github,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> Result<(Value, bool)> {
-    if !path.starts_with('/') || path.starts_with("//") {
-        return Err(Error::invalid("Invalid GitHub API route."));
-    }
-    client.api(method, path, body).await.map_err(host_error)
-}
-
-fn host_error(error: crate::local::pull_request::Error) -> Error {
-    Error::code("orchestration_error", error.to_string())
-}
-
-pub(super) fn query(route: &str, params: &[(&str, &str)]) -> String {
-    let mut query = url::form_urlencoded::Serializer::new(String::new());
-    query.extend_pairs(params);
-    format!("{route}?{}", query.finish())
-}
-
-pub(super) fn strings(list: &Value, key: &str) -> Vec<String> {
-    list.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|value| value[key].as_str().map(str::to_owned))
-        .collect()
-}
-
-pub(super) fn page(cursor: Option<&str>) -> Result<u64> {
-    cursor
-        .map(|cursor| {
-            cursor
-                .parse::<u64>()
-                .ok()
-                .filter(|page| *page > 0)
-                .ok_or_else(|| Error::invalid("Invalid page cursor."))
-        })
-        .transpose()
-        .map(|page| page.unwrap_or(1))
-}
-
-pub(super) fn body(value: &Value, name: &str, max: usize) -> Result<String> {
-    let value = value
-        .as_str()
-        .ok_or_else(|| Error::invalid(format!("{name} is required")))?;
-    Ok(tools::text(value, name, max)?.to_owned())
-}
-
-pub(super) fn object_with(base: Value, extra: Value) -> Value {
-    let mut object = base.as_object().cloned().unwrap_or_default();
-    object.extend(extra.as_object().cloned().unwrap_or_default());
-    json!(object)
 }

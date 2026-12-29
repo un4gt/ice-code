@@ -32,6 +32,7 @@ Ordinary coding tasks need no Ice Code tools.
 - Never use `preview_*` unasked to verify your own edits; use them when the current request asks for browser work or names a page or tab.";
 
 pub(super) use ice_code_mcp::{Error, Result};
+pub(super) use ice_server_mcp::text;
 
 pub(super) struct Context<'a> {
     pub(super) service: &'a Arc<Orchestration>,
@@ -202,16 +203,6 @@ where
 
 fn hidden_from_child(name: &str) -> bool {
     matches!(name, "watch_pull_request" | "unwatch_pull_request")
-}
-
-pub(super) fn text<'a>(value: &'a str, name: &str, max: usize) -> Result<&'a str> {
-    let value = value.trim();
-    if value.is_empty() || value.encode_utf16().count() > max {
-        return Err(Error::invalid(format!(
-            "{name} must be nonempty and at most {max} characters"
-        )));
-    }
-    Ok(value)
 }
 
 pub(super) fn page_limit(limit: Option<usize>, default: usize, max: usize) -> Result<usize> {

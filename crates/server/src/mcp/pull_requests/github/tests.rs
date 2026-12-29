@@ -1,5 +1,6 @@
 use super::*;
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, web};
+use ice_workspace::pull_request::{Repository, github::Github};
 use std::{io, net::TcpListener, sync::Mutex};
 
 #[actix_web::test]
@@ -26,6 +27,7 @@ async fn reruns_only_selected_failed_jobs_at_the_current_head() -> io::Result<()
                 return HttpResponse::Created().finish();
             }
             let data = match path {
+                "pulls/1" => json!({"head":{"sha":"abc123"}}),
                 "commits/abc123/check-runs" => {
                     let checks: Vec<_> = (1..=3).map(|id| json!({
                         "name":format!("check-{id}"),"status":"completed","conclusion":"failure",
@@ -50,37 +52,45 @@ async fn reruns_only_selected_failed_jobs_at_the_current_head() -> io::Result<()
     actix_web::rt::spawn(server);
     let client = Github::build(&base, None).map_err(io::Error::other)?;
     let repo = Repository::parse("example/repo").expect("fixture repo");
-    let results = call(&context, &client, &repo, "abc123", "ci_rerun", &json!({}))
+    let invoke = |name, args| github::call(&context, &client, &repo, home.path(), name, args);
+    let result = invoke("ci_rerun", json!({"number":1}))
         .await
         .expect("rerun");
+    let results = result["checks"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing checks"))?;
     assert_eq!(
         results.iter().map(|r| &r["rerun"]).collect::<Vec<_>>(),
         vec![&json!(true), &json!(true), &json!(false)]
     );
-    let named = call(
-        &context,
-        &client,
-        &repo,
-        "abc123",
-        "ci_rerun",
-        &json!({"check":"check-2"}),
-    )
-    .await
-    .expect("named rerun");
-    assert_eq!(named[0]["rerun"], true);
-    let logs = call(
-        &context,
-        &client,
-        &repo,
-        "abc123",
-        "ci_logs",
-        &json!({"check":"external"}),
-    )
-    .await
-    .expect("external check");
+    let named = invoke("ci_rerun", json!({"number":1,"check":"check-2"}))
+        .await
+        .expect("named rerun");
+    assert_eq!(named["checks"][0]["rerun"], true);
+    let reply = invoke("ci_logs", json!({"number":1,"check":"external"}))
+        .await
+        .expect("external check");
+    let logs = &reply["checks"];
     assert_eq!(logs[0]["name"], "external");
     assert!(logs[0]["log"].is_null());
     assert!(logs[0]["detail"].is_string());
+    let mut stale = caller.clone();
+    stale.run_id = uuid::Uuid::new_v4();
+    let stale_context = Context {
+        caller: &stale,
+        ..context
+    };
+    let error = github::call(
+        &stale_context,
+        &client,
+        &repo,
+        home.path(),
+        "ci_rerun",
+        json!({"number":1}),
+    )
+    .await
+    .expect_err("a stale caller must not submit a rerun");
+    assert_eq!(error.error_code(), "capability_denied");
     assert_eq!(
         writes.lock().expect("write audit").as_slice(),
         ["actions/runs/9/rerun-failed-jobs", "actions/jobs/2/rerun"]
