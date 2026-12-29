@@ -28,7 +28,12 @@ impl std::fmt::Display for Target {
 
 fn command() -> Command {
     let mut cmd = Command::new("wsl.exe");
-    cmd.creation_flags(0x08000000).kill_on_drop(true);
+    // Velopack starts Desktop in its replaceable "current" directory.
+    // wslhost retains the Windows working directory even after Linux changes
+    // directory or the server exits, blocking the next install.
+    cmd.current_dir(std::env::home_dir().unwrap_or_else(std::env::temp_dir))
+        .creation_flags(0x08000000)
+        .kill_on_drop(true);
     cmd
 }
 pub(super) async fn distributions() -> io::Result<Vec<Target>> {
