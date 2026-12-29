@@ -44,10 +44,12 @@ fn main() -> ExitCode {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    ice_desktop_updater::initialize(
+    let restarted = ice_desktop_updater::initialize(
         #[cfg(windows)]
         app::cleanup_cli_on_uninstall,
     );
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let restarted = false;
 
     #[cfg(all(windows, not(debug_assertions)))]
     if !has_standard_handle(STD_OUTPUT_HANDLE) && !has_standard_handle(STD_ERROR_HANDLE) {
@@ -55,7 +57,7 @@ fn main() -> ExitCode {
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
 
-    match start(Options::parse()) {
+    match start(Options::parse(), restarted) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report_startup_error(error.as_ref());
@@ -85,7 +87,7 @@ fn report_startup_error(error: &dyn Error) {
     eprintln!("ice code desktop: {error}");
 }
 
-fn start(options: Options) -> Result<(), Box<dyn Error>> {
+fn start(options: Options, restarted: bool) -> Result<(), Box<dyn Error>> {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     if options.check_grammars {
         return Ok(app::check_grammars()?);
@@ -100,6 +102,14 @@ fn start(options: Options) -> Result<(), Box<dyn Error>> {
             format!("Workspace must be a directory: {}", path.display()),
         )
         .into());
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if !restarted {
+        match ice_desktop_updater::apply_pending(&paths.userdata_dir()) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => eprintln!("Could not apply the pending desktop update: {error}"),
+        }
     }
     launch(paths, workspace, options.log_level)
 }

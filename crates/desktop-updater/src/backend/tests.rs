@@ -1,4 +1,7 @@
 use super::*;
+use crate::{Event, Updater};
+use ice::orchestration::{ModelSelection, Workspace};
+use ice_desktop_platform::updates::{Command, Phase};
 
 #[test]
 fn validates_release_repository_identifiers() {
@@ -22,8 +25,6 @@ fn formats_semver_release_notes_url() {
 
 #[tokio::test]
 async fn stalled_feed_body_releases_the_connection_and_allows_retry() -> io::Result<()> {
-    use crate::{Event, Updater};
-    use ice_desktop_platform::updates::{Command, Phase};
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -57,9 +58,10 @@ async fn stalled_feed_body_releases_the_connection_and_allows_retry() -> io::Res
         }
     });
 
+    let workspace = Workspace::default();
     let mut state = Updater::new(Channel::Nightly);
     state.enabled = true;
-    let _ = state.update(Event::Command(Command::Check));
+    let _ = state.update(Event::Command(Command::Check), &workspace);
     let id = state.generation;
     let client = Client::new(Options::default())?;
     let request = feed::json::<serde_json::Value>(&client, &url);
@@ -67,26 +69,23 @@ async fn stalled_feed_body_releases_the_connection_and_allows_retry() -> io::Res
         .await
         .expect_err("partial body");
     assert_eq!(failure, i18n::updates().check_timed_out);
-    let _ = state.update(Event::Checked(id, Err(failure)));
+    let _ = state.update(Event::Checked(id, Err(failure)), &workspace);
     assert_eq!(state.phase, Phase::Idle);
     assert_eq!(state.status().action(), Some(Command::Check));
     assert_eq!(
         state.status().description(),
         i18n::updates().check_timed_out
     );
-    let _ = state.update(Event::Command(Command::Check));
+    let _ = state.update(Event::Command(Command::Check), &workspace);
     assert!(state.status().error.is_none());
-    let _ = state.update(Event::Checked(id, Ok(None)));
+    let _ = state.update(Event::Checked(id, Ok(None)), &workspace);
     assert_eq!(state.phase, Phase::Checking);
     let closed = tokio::time::timeout(Duration::from_secs(2), server).await?;
     closed?
 }
 
-#[test]
-fn downloaded_update_stays_ready_after_cancelling_restart() {
-    use crate::{Event, Updater};
-    use ice_desktop_platform::updates::{Command, Phase};
-
+// Deliver responses directly, without running a network or installer task.
+fn available_update(workspace: &Workspace, downgrade: bool) -> (Updater, Download) {
     let mut updater = Updater::new(Channel::Stable);
     updater.enabled = true;
     let notes = notes_url_for("owner/project", "1.0.0");
@@ -95,28 +94,114 @@ fn downloaded_update_stays_ready_after_cancelling_restart() {
         notes_url: notes.clone(),
         channel: Channel::Stable,
         source: Source::Cnb("owner/mirror"),
-        info: Box::default(),
+        info: Box::new(UpdateInfo {
+            IsDowngrade: downgrade,
+            ..Default::default()
+        }),
     };
-    // Deliver the responses directly without running the network tasks.
-    let _ = updater.update(Event::Poll);
-    let _ = updater.update(Event::Checked(updater.generation, Ok(Some(release))));
-    assert_eq!(updater.status().action(), Some(Command::Download));
-    let _ = updater.update(Event::Command(Command::Download));
-    assert_eq!(updater.status().phase, Phase::Downloading(0));
+    let _ = updater.update(Event::Poll, workspace);
+    let _ = updater.update(
+        Event::Checked(updater.generation, Ok(Some(release))),
+        workspace,
+    );
     let download = Download {
         version: "1.0.0".into(),
-        notes_url: notes.clone(),
+        notes_url: notes,
+        apply_on_startup: !downgrade,
         channel: Channel::Stable,
         asset: VelopackAsset::default(),
     };
-    let _ = updater.update(Event::Downloaded(Ok(download)));
-    let status = updater.status();
-    assert_eq!(status.action(), Some(Command::Restart));
-    assert_eq!(status.notes_url(), Some(notes.as_str()));
+    (updater, download)
+}
 
-    let _ = updater.update(Event::Command(Command::Restart));
+#[test]
+fn upgrade_downloads_in_background_and_stays_available_after_deferral() {
+    let workspace = Workspace::default();
+    let (mut updater, download) = available_update(&workspace, false);
+    assert_eq!(updater.phase, Phase::Downloading(0));
+    let _ = updater.update(Event::Downloaded(Err("Disconnected".into())), &workspace);
+    assert_eq!(updater.status().action(), Some(Command::Download));
+    let _ = updater.update(Event::Command(Command::Download), &workspace);
+    assert!(updater.status().error.is_none());
+    let _ = updater.update(Event::Downloaded(Ok(download)), &workspace);
+    let status = updater.status();
+    assert_eq!(status.phase, Phase::Ready);
+    assert_eq!(status.action(), Some(Command::Restart));
+    assert_eq!(
+        status.notes_url(),
+        Some("https://github.com/owner/project/releases/tag/v1.0.0")
+    );
+    let _ = updater.update(Event::Command(Command::Later), &workspace);
+    let _ = updater.update(Event::Poll, &workspace);
+    let _ = updater.update(Event::ChangeChannel(Channel::Nightly), &workspace);
+    let _ = updater.update(Event::Command(Command::RestartNow), &workspace);
+    assert_eq!(updater.phase, Phase::Idle);
+    assert_eq!(updater.channel, Channel::Stable);
+    assert!(!updater.status().can_change_channel());
+    let _ = updater.update(Event::Command(Command::Restart), &workspace);
     assert!(updater.status().confirming());
     assert_eq!(updater.status().action(), None);
-    let _ = updater.update(Event::Confirmed(false));
+    let _ = updater.update(Event::Confirmed(false), &workspace);
     assert_eq!(updater.status().action(), Some(Command::Restart));
+}
+
+#[test]
+fn restart_now_requires_confirmation_if_a_local_task_started_after_download() -> io::Result<()> {
+    let mut workspace = Workspace::default();
+    let (mut updater, download) = available_update(&workspace, false);
+    let _ = updater.update(Event::Downloaded(Ok(download)), &workspace);
+    workspace.add_project("p".into(), Default::default(), "Project".into(), None)?;
+    workspace.open_thread(
+        "t".into(),
+        "p".into(),
+        "Title".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    workspace
+        .thread_mut("t")?
+        .begin("first".into(), "prompt".into(), None)?;
+    let _ = updater.update(Event::Command(Command::RestartNow), &workspace);
+    assert_eq!(updater.phase, Phase::Confirming);
+    assert_eq!(
+        updater.confirmation_message(&workspace),
+        Some(i18n::current().update_confirm_message("1.0.0", true))
+    );
+    let _ = updater.update(Event::Confirmed(true), &workspace);
+    assert!(updater.installing());
+    Ok(())
+}
+
+#[test]
+fn explicit_restart_while_idle_allows_retry_when_installer_fails() {
+    let workspace = Workspace::default();
+    let (mut updater, download) = available_update(&workspace, false);
+    let _ = updater.update(Event::Downloaded(Ok(download)), &workspace);
+    let _ = updater.update(Event::Command(Command::RestartNow), &workspace);
+    assert!(updater.installing());
+    let _ = updater.update(
+        Event::InstallerStarted(Err("Failed to launch".into())),
+        &workspace,
+    );
+    assert_eq!(updater.status().action(), Some(Command::Restart));
+    assert_eq!(updater.status().error.as_deref(), Some("Failed to launch"));
+}
+
+#[test]
+fn channel_downgrade_still_requires_manual_download_and_restart() {
+    let workspace = Workspace::default();
+    let (mut updater, download) = available_update(&workspace, true);
+    assert_eq!(updater.status().action(), Some(Command::Download));
+    let _ = updater.update(Event::Command(Command::Download), &workspace);
+    let _ = updater.update(Event::Downloaded(Ok(download)), &workspace);
+    assert_eq!(updater.phase, Phase::Idle);
+    assert!(updater.status().can_change_channel());
+    assert_eq!(
+        updater.status().description(),
+        i18n::current().update_ready_to_install("1.0.0")
+    );
+    let _ = updater.update(Event::Command(Command::RestartNow), &workspace);
+    assert!(!updater.installing());
 }

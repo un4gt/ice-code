@@ -69,8 +69,8 @@ fn update_confirmation(message: String) -> Element<'static, bool> {
         .on_close(false)
         .footer_buttons(|fill| {
             [
-                (locale.common().cancel, ButtonStyle::Plain, false),
-                (t.restart_to_update, ButtonStyle::Primary, true),
+                (t.update_later, ButtonStyle::Plain, false),
+                (t.restart_now, ButtonStyle::Primary, true),
             ]
             .map(|(label, variant, confirmed)| {
                 let button = style::control(label, variant)
@@ -755,7 +755,7 @@ impl Desktop {
         if matches!(event, updates::Event::InstallerStarted(Ok(()))) && self.updater.installing() {
             return self.shutdown().chain(iced::exit());
         }
-        let task = self.updater.update(event);
+        let task = self.updater.update(event, &self.backend.workspace);
         let status = self.updater.status();
         if let Some(error) = &status.error
             && self.settings.desktop_updates.error.as_ref() != Some(error)

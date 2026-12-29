@@ -36,6 +36,20 @@ fn filename() -> String {
     format!("releases.{DEFAULT_CHANNEL_NAME}.json")
 }
 
+pub(super) fn is_desktop_package(asset: &VelopackAsset) -> bool {
+    let platform = if cfg!(windows) { "" } else { "-linux" };
+    asset.PackageId == "IceCode"
+        && asset.Type == "Full"
+        && asset.FileName == format!("IceCode-{}{platform}-full.nupkg", asset.Version)
+        && asset.Size > 0
+}
+
+pub(super) fn valid_full_package(asset: &VelopackAsset) -> bool {
+    is_desktop_package(asset)
+        && asset.SHA256.len() == 64
+        && asset.SHA256.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 struct Candidate {
     version: Version,
     index: String,
@@ -107,6 +121,7 @@ pub(super) async fn github(
         feed.metadata.Assets.retain(|asset| {
             asset.PackageId == "IceCode"
                 && asset.Version == version
+                && (asset.Type != "Full" || valid_full_package(asset))
                 && feed
                     .downloads
                     .iter()

@@ -1,13 +1,15 @@
 use std::{
     fmt::{self, Display},
+    fs::OpenOptions,
     io,
+    path::Path,
     sync::{OnceLock, mpsc},
     time::Duration,
 };
 
 use ice::http::{Client, Options};
 use ice_desktop_i18n::{self as i18n, updates::Channel};
-use iced_futures::futures::channel::mpsc::UnboundedSender;
+use iced_futures::futures::channel::{mpsc::UnboundedSender, oneshot};
 use semver::Version;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackAsset, sources};
 
@@ -77,7 +79,7 @@ pub struct Release {
     pub(super) notes_url: String,
     channel: Channel,
     source: Source,
-    info: Box<UpdateInfo>,
+    pub(super) info: Box<UpdateInfo>,
 }
 
 impl fmt::Debug for Release {
@@ -95,6 +97,7 @@ impl fmt::Debug for Release {
 pub struct Download {
     pub(super) version: String,
     pub(super) notes_url: String,
+    pub(super) apply_on_startup: bool,
     channel: Channel,
     asset: VelopackAsset,
 }
@@ -173,9 +176,27 @@ pub(super) async fn download(
     progress: UnboundedSender<u8>,
 ) -> Result<Download, String> {
     let repo = repository().ok_or("This build has no configured release repository.")?;
-    tokio::task::spawn_blocking(move || {
-        let (tx, rx) = mpsc::channel::<i16>();
-        let forward = std::thread::spawn(move || {
+    // Tokio waits for blocking workers on shutdown. A slow automatic download
+    // must not keep the desktop alive. Velopack stages unfinished files as .partial.
+    let (done, result) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("desktop-update-download".into())
+        .spawn(move || {
+            let _ = done.send(download_package(repo, release, progress));
+        })
+        .map_err(error)?;
+    result.await.map_err(error)?
+}
+
+fn download_package(
+    repo: &str,
+    release: Release,
+    progress: UnboundedSender<u8>,
+) -> Result<Download, String> {
+    let (tx, rx) = mpsc::channel::<i16>();
+    let forward = std::thread::Builder::new()
+        .name("desktop-update-progress".into())
+        .spawn(move || {
             for value in rx {
                 // The package is not ready until Velopack verifies the bytes.
                 let percent = value.clamp(0, 99) as u8;
@@ -183,30 +204,69 @@ pub(super) async fn download(
                     break;
                 }
             }
-        });
-        let result = match release.source {
-            Source::Cnb(mirror) => cnb::download(mirror, repo, &release.info, tx),
-            Source::Github(manager) => manager.download_updates(&release.info, Some(tx)),
-        }
-        .map_err(error);
-        let _ = forward.join();
-        result?;
-        Ok(Download {
-            version: release.version,
-            notes_url: release.notes_url,
-            channel: release.channel,
-            asset: release.info.TargetFullRelease,
         })
+        .map_err(error)?;
+    let result = match release.source {
+        Source::Cnb(mirror) => cnb::download(mirror, repo, &release.info, tx),
+        Source::Github(manager) => manager.download_updates(&release.info, Some(tx)),
+    };
+    let _ = forward.join();
+    result.map_err(error)?;
+    Ok(Download {
+        version: release.version,
+        notes_url: release.notes_url,
+        apply_on_startup: !release.info.IsDowngrade,
+        channel: release.channel,
+        asset: release.info.TargetFullRelease,
     })
-    .await
-    .map_err(error)?
 }
 
 pub(super) fn install(download: &Download) -> Result<(), String> {
     let manager = local_manager(download.channel)?;
+    apply(&manager, &download.asset)
+}
+
+fn apply(manager: &UpdateManager, asset: &VelopackAsset) -> Result<(), String> {
+    let silent = true;
+    let restart = true;
     manager
-        .wait_exit_then_apply_updates(&download.asset, false, true, Vec::<String>::new())
+        .wait_exit_then_apply_updates(asset, silent, restart, std::env::args_os().skip(1))
         .map_err(error)
+}
+
+/// Called on a normal desktop launch before the server opens the workspace.
+/// Return true only when Velopack is waiting for this process to exit.
+pub fn apply_pending(userdata: &Path) -> Result<bool, String> {
+    if !configured() {
+        return Ok(false);
+    }
+    let manager = local_manager(build_channel())?;
+    let Some(asset) = manager.get_update_pending_restart() else {
+        return Ok(false);
+    };
+    // The local package scan selects by version, without checking the app or platform.
+    if !feed::is_desktop_package(&asset) {
+        return Ok(false);
+    }
+    // Opening a project in an already running desktop must not interrupt its agents.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(userdata.join("workspace.lock"));
+    let _guard = match lock {
+        Ok(file) => {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+                Err(e) => return Err(error(e)),
+            }
+            Some(file)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(error(e)),
+    };
+    apply(&manager, &asset)?;
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -24,10 +24,19 @@ Desktop 和独立 Server 首次打开旧工作区时，会将 `userdata/workspac
 
 所有 Desktop 版本均附带外部语法动态库（15 种内置语法）、同版本 `ice` CLI 和外置浏览器 Web 前端资源（`web-dist/`）。在 **Settings → About** 可以安装或移除当前用户的 `ice` 命令。运行 `ice-desktop --check-grammars` 可验证语法配置。
 
-- **Windows**：下载并双击 `IceCode-win-Setup.exe` 安装（默认安装至当前用户目录 `%LocalAppData%\IceCode` 或自动回填已有安装位置，安装向导支持直接编辑或浏览修改目录，无需提权即可保留桌面/开始菜单快捷方式、卸载入口与应用内增量自更新；命令行同样支持 `--silent` 与 `--installto <DIR>`；包内随附精简版 Linux `wsl/ice-server` 供 WSL 后端使用）。更新元数据仅发布 `IceCode-<version>-full.nupkg` 与 `releases.win.json`（不冗余发布 Portable 压缩包与旧版 Squirrel `RELEASES`）。
+- **Windows** 下载并双击 `IceCode-win-Setup.exe` 安装。向导默认使用 `%LocalAppData%\IceCode` 或已有安装位置，可编辑或浏览修改目录。当前用户安装无需提权，支持桌面和开始菜单快捷方式、卸载和应用内更新。命令行支持 `--silent` 与 `--installto <DIR>`。包内随附精简版 Linux `wsl/ice-server` 供 WSL 后端使用。应用内更新使用 `IceCode-<version>-full.nupkg` 与 `releases.win.json`。
 - **Linux AppImage** 下载 `IceCode.AppImage`，执行 `chmod +x IceCode.AppImage` 后直接运行。更新使用 `IceCode-<version>-linux-full.nupkg` 与 `releases.linux.json`。
 
-Windows 安装版和 AppImage 支持应用内更新。启动约 15 秒后自动检查，之后每 4 小时检查一次。单次检查包含重定向、读取清单和镜像回退，合计最多 20 秒，其中 CNB 最多占用 8 秒。超时后可以手动重试。安装包下载有独立的超时限制。确认重启后，Velopack 替换应用并重启。
+### 应用内静默更新
+
+Windows 安装版和 Linux AppImage 在启动约 15 秒后自动检查，之后每 4 小时检查一次。单次检查包含重定向、读取清单和镜像回退，合计最多 20 秒，其中 CNB 最多占用 8 秒。发现更高版本后，Ice 在后台下载完整更新包，由 Velopack 校验大小和 SHA-256。下载有独立的超时限制。检查或下载失败后，可以在侧栏或「设置 → 关于」重试。
+
+更新就绪后，展开的侧栏和「设置 → 关于」提供两种选择。
+
+- **立即重启**　如有本地智能体任务正在运行，Ice 会先提示中断风险并等待确认。Ice 正常退出后，Velopack 静默替换应用并重新启动。
+- **稍后更新**　收起提示，当前会话继续运行。可以通过侧栏更新图标再次打开确认框，也可以在下次正常启动时自动应用更新。已下载的新版等待应用期间，更新频道暂时锁定。
+
+切换频道涉及降级或同版本替换时，需要手动下载并确认重启。Linux 原生安装包由系统包管理器更新。
 
 ### Linux 原生安装包
 

@@ -1054,30 +1054,48 @@ impl Sidebar {
             Some(Message::Usage),
             body_cs,
         );
-        let update: Option<Element<'a, Message>> = view.updates.enabled().then(|| {
-            let action = view.updates.action();
-            let trigger: Element<_> = match action {
+        let ready = view.updates.phase == updates::Phase::Ready;
+        let prompt: Option<Element<'a, Message>> = ready.then(|| {
+            let t = i18n::updates();
+            let actions = row![
+                style::control(t.update_later, ButtonStyle::Quiet)
+                    .size(Size::Xs)
+                    .on_press(Message::Update(updates::Command::Later)),
+                style::control(t.restart_now, ButtonStyle::Primary)
+                    .size(Size::Xs)
+                    .on_press(Message::Update(updates::Command::RestartNow)),
+            ]
+            .spacing(6);
+            column![
+                tooltip(
+                    style::ui_text(t.update_ready)
+                        .size(style::text_xs())
+                        .font(style::ui_font_medium()),
+                    view.updates.description(),
+                )
+                .side(Side::Top),
+                actions,
+            ]
+            .padding([6, 12])
+            .spacing(4)
+            .into()
+        });
+        let update: Option<Element<'a, Message>> = (view.updates.enabled() && !ready).then(|| {
+            let trigger: Element<_> = match view.updates.action() {
                 None if let Some(label) = view.updates.sidebar_label() => {
                     style::control(label, ButtonStyle::Quiet)
                         .size(Size::Sm)
                         .disabled(true)
                         .into()
                 }
-                Some(command @ (updates::Command::Download | updates::Command::Restart)) => {
-                    let icon = match command {
-                        updates::Command::Download => lucide::DOWNLOAD,
-                        updates::Command::Restart => lucide::ROTATE_CW,
-                        updates::Command::Check => lucide::REFRESH_CW,
-                    };
-                    footer_update_badge_button(icon, Message::Update(command), body_cs)
+                Some(command @ updates::Command::Download) => {
+                    footer_update_badge_button(lucide::DOWNLOAD, Message::Update(command), body_cs)
+                }
+                Some(command @ updates::Command::Restart) => {
+                    footer_update_badge_button(lucide::ROTATE_CW, Message::Update(command), body_cs)
                 }
                 other => {
-                    let icon = match other {
-                        Some(updates::Command::Download) => lucide::DOWNLOAD,
-                        Some(updates::Command::Restart) => lucide::ROTATE_CW,
-                        _ => lucide::REFRESH_CW,
-                    };
-                    footer_icon_button_raw(icon, other.map(Message::Update), body_cs)
+                    footer_icon_button_raw(lucide::REFRESH_CW, other.map(Message::Update), body_cs)
                 }
             };
             tooltip(trigger, view.updates.description())
@@ -1110,6 +1128,7 @@ impl Sidebar {
             scrolling::vertical(self.list(view, now, body_cs).padding([0, 8]), |scroll| {
                 scroll.id("thread-list").width(Fill).height(Fill)
             }),
+            prompt,
             style::hairline_h(body_cs.sidebar_divider, 10.0),
             footer,
         ]

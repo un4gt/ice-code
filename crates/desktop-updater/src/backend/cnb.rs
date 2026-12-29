@@ -100,15 +100,9 @@ fn valid_package(asset: &VelopackAsset) -> bool {
     let Ok(version) = Version::parse(&asset.Version) else {
         return false;
     };
-    let platform = if cfg!(windows) { "" } else { "-linux" };
-    asset.PackageId == "IceCode"
-        && asset.Type == "Full"
-        && version.pre.as_str().starts_with("nightly.")
+    version.pre.as_str().starts_with("nightly.")
         && version.build.is_empty()
-        && asset.FileName == format!("IceCode-{version}{platform}-full.nupkg")
-        && asset.Size > 0
-        && asset.SHA256.len() == 64
-        && asset.SHA256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && feed::valid_full_package(asset)
 }
 
 #[cfg(test)]

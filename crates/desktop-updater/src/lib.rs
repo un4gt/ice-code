@@ -11,17 +11,19 @@ use ice_desktop_platform::updates::{Command, Phase, ReleaseInfo, Status};
 use iced_futures::{Subscription, backend::default::time, futures::channel::mpsc};
 use iced_runtime::Task;
 
-pub use backend::build_channel;
 use backend::{Download, Release};
+pub use backend::{apply_pending, build_channel};
 
-/// Register Velopack lifecycle hooks before parsing desktop arguments.
-pub fn initialize(#[cfg(windows)] on_uninstall: fn()) {
+/// Run lifecycle hooks before parsing arguments. A Velopack relaunch must never
+/// try to apply the same package again, even if the previous apply failed.
+pub fn initialize(#[cfg(windows)] on_uninstall: fn()) -> bool {
+    let mut restarted = false;
+    // Velopack's built-in startup apply always launches the updater with UI.
+    let app = velopack::VelopackApp::build().set_auto_apply_on_startup(false);
     #[cfg(windows)]
-    velopack::VelopackApp::build()
-        .on_before_uninstall_fast_callback(move |_| on_uninstall())
-        .run();
-    #[cfg(target_os = "linux")]
-    velopack::VelopackApp::build().run();
+    let app = app.on_before_uninstall_fast_callback(move |_| on_uninstall());
+    app.on_restarted(|_| restarted = true).run();
+    restarted
 }
 
 #[derive(Debug)]
@@ -65,11 +67,13 @@ impl Updater {
                 version: download.version.clone(),
                 notes_url: download.notes_url.clone(),
                 downloaded: true,
+                apply_on_startup: download.apply_on_startup,
             }),
             (_, Some(release)) => Some(ReleaseInfo {
                 version: release.version.clone(),
                 notes_url: release.notes_url.clone(),
                 downloaded: false,
+                apply_on_startup: false,
             }),
             _ => None,
         };
@@ -83,7 +87,7 @@ impl Updater {
     }
 
     fn change_channel(&mut self, channel: Channel) -> Task<Event> {
-        if !self.enabled || !self.phase.can_change_channel() || self.channel == channel {
+        if self.channel == channel || !self.status().can_change_channel() {
             return Task::none();
         }
         self.channel = channel;
@@ -112,7 +116,7 @@ impl Updater {
     }
 
     fn command(&mut self, command: Command) -> Task<Event> {
-        if !self.enabled || !matches!(self.phase, Phase::Idle | Phase::Current) {
+        if !self.enabled || !matches!(self.phase, Phase::Idle | Phase::Current | Phase::Ready) {
             return Task::none();
         }
         match command {
@@ -144,12 +148,22 @@ impl Updater {
                 self.error = None;
                 Task::none()
             }
+            Command::Later if self.phase == Phase::Ready => {
+                self.phase = Phase::Idle;
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
 
-    pub fn update(&mut self, event: Event) -> Task<Event> {
+    pub fn update(&mut self, event: Event, workspace: &Workspace) -> Task<Event> {
         match event {
+            Event::Command(Command::RestartNow) if self.phase == Phase::Ready => {
+                if Self::has_active_tasks(workspace) {
+                    return self.command(Command::Restart);
+                }
+                return self.install();
+            }
             Event::Command(command) => return self.command(command),
             Event::ChangeChannel(channel) => return self.change_channel(channel),
             Event::Poll => return self.command(Command::Check),
@@ -158,11 +172,16 @@ impl Updater {
             {
                 self.phase = Phase::Idle;
                 match result {
-                    Ok(release) => {
-                        self.release = release;
-                        if self.release.is_none() {
-                            self.phase = Phase::Current;
+                    Ok(Some(release)) => {
+                        let upgrade = !release.info.IsDowngrade;
+                        self.release = Some(release);
+                        if upgrade {
+                            return self.command(Command::Download);
                         }
+                    }
+                    Ok(None) => {
+                        self.release = None;
+                        self.phase = Phase::Current;
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -176,7 +195,14 @@ impl Updater {
             Event::Downloaded(result) if matches!(self.phase, Phase::Downloading(_)) => {
                 self.phase = Phase::Idle;
                 match result {
-                    Ok(download) => self.download = Some(download),
+                    Ok(download) => {
+                        // Velopack only discovers newer versions at the next launch.
+                        if download.apply_on_startup {
+                            self.phase = Phase::Ready;
+                        }
+                        self.release = None;
+                        self.download = Some(download);
+                    }
                     Err(error) => self.error = Some(error),
                 }
             }
@@ -195,16 +221,22 @@ impl Updater {
         self.phase == Phase::Installing
     }
 
+    fn has_active_tasks(workspace: &Workspace) -> bool {
+        workspace
+            .threads
+            .summaries()
+            .any(|thread| thread.runs.iter().any(|run| run.status.is_active()))
+    }
+
     pub fn confirmation_message(&self, workspace: &Workspace) -> Option<String> {
         if self.phase != Phase::Confirming {
             return None;
         }
         let download = self.download.as_ref()?;
-        let has_active = workspace
-            .threads
-            .values()
-            .any(|thread| thread.runs.iter().any(|run| run.status.is_active()));
-        Some(i18n::current().update_confirm_message(&download.version, has_active))
+        Some(
+            i18n::current()
+                .update_confirm_message(&download.version, Self::has_active_tasks(workspace)),
+        )
     }
 
     fn install(&mut self) -> Task<Event> {
@@ -230,41 +262,46 @@ mod tests {
 
     #[test]
     fn switching_back_to_a_channel_ignores_older_responses_for_it() {
+        let workspace = Workspace::default();
         let mut state = Updater::new(Channel::Nightly);
         state.enabled = true;
-        let _ = state.update(Event::Poll);
+        let _ = state.update(Event::Poll, &workspace);
         let initial = state.generation;
-        let _ = state.update(Event::ChangeChannel(Channel::Stable));
-        let _ = state.update(Event::ChangeChannel(Channel::Nightly));
+        let _ = state.update(Event::ChangeChannel(Channel::Stable), &workspace);
+        let _ = state.update(Event::ChangeChannel(Channel::Nightly), &workspace);
         let latest = state.generation;
 
-        let _ = state.update(Event::Checked(initial, Err("Stale response".into())));
+        let _ = state.update(
+            Event::Checked(initial, Err("Stale response".into())),
+            &workspace,
+        );
         assert_eq!(state.phase, Phase::Checking);
         assert!(state.status().error.is_none());
-        let _ = state.update(Event::Checked(latest, Ok(None)));
+        let _ = state.update(Event::Checked(latest, Ok(None)), &workspace);
         assert_eq!(state.phase, Phase::Current);
         assert_eq!(state.status().action(), Some(Command::Check));
     }
 
     #[test]
     fn a_background_check_and_delayed_progress_cannot_replace_a_download() {
+        let workspace = Workspace::default();
         let mut state = Updater::new(Channel::Stable);
         state.enabled = true;
         state.phase = Phase::Downloading(40);
-        let _ = state.update(Event::Poll);
-        let _ = state.update(Event::ChangeChannel(Channel::Nightly));
-        let _ = state.update(Event::Progress(10));
+        let _ = state.update(Event::Poll, &workspace);
+        let _ = state.update(Event::ChangeChannel(Channel::Nightly), &workspace);
+        let _ = state.update(Event::Progress(10), &workspace);
         assert_eq!(state.status().channel(), Channel::Stable);
         assert_eq!(state.phase, Phase::Downloading(40));
         assert_eq!(state.status().action(), None);
         assert_eq!(state.status().sidebar_label().as_deref(), Some("40%"));
 
-        let _ = state.update(Event::Progress(0));
-        let _ = state.update(Event::Progress(5));
+        let _ = state.update(Event::Progress(0), &workspace);
+        let _ = state.update(Event::Progress(5), &workspace);
         assert_eq!(state.phase, Phase::Downloading(5));
 
-        let _ = state.update(Event::Downloaded(Err("Disconnected".into())));
-        let _ = state.update(Event::Progress(90));
+        let _ = state.update(Event::Downloaded(Err("Disconnected".into())), &workspace);
+        let _ = state.update(Event::Progress(90), &workspace);
         assert_eq!(state.phase, Phase::Idle);
         assert_eq!(state.status().error.as_deref(), Some("Disconnected"));
     }

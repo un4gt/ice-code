@@ -1,4 +1,5 @@
 use ice::environment::WritingStyleMode;
+use ice_desktop_platform::updates::{Command, Phase};
 use ice_ui::Element;
 use ice_ui::{input::input, select::select};
 use iced::{
@@ -499,7 +500,39 @@ fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
     let locale = i18n::current();
     let t = locale.settings();
     let updates = &settings.desktop_updates;
-    let action = updates.action().map(Message::DesktopUpdate);
+    let notes = updates.notes_url().map(|_| {
+        style::control(t.release_notes, ButtonStyle::Quiet)
+            .size(ButtonSize::Sm)
+            .on_press(Message::OpenReleaseNotes)
+    });
+    let controls: Element<'_, Message> = if updates.phase == Phase::Ready {
+        column![
+            row![
+                style::control(locale.updates().update_later, ButtonStyle::Quiet)
+                    .size(ButtonSize::Sm)
+                    .on_press(Message::DesktopUpdate(Command::Later)),
+                style::control(locale.updates().restart_now, ButtonStyle::Primary)
+                    .size(ButtonSize::Sm)
+                    .on_press(Message::DesktopUpdate(Command::RestartNow)),
+            ]
+            .spacing(6),
+            notes,
+        ]
+        .align_x(iced::Right)
+        .spacing(4)
+        .into()
+    } else {
+        let action = updates.action().map(Message::DesktopUpdate);
+        row![
+            notes,
+            style::control(updates.label(), ButtonStyle::Quiet)
+                .size(ButtonSize::Sm)
+                .disabled(action.is_none())
+                .on_press_maybe(action),
+        ]
+        .spacing(6)
+        .into()
+    };
     column![
         group(
             t.app_group,
@@ -533,19 +566,7 @@ fn about(settings: &Settings, cs: Colors) -> Element<'_, Message> {
                     "Desktop updates",
                     t.desktop_updates_title,
                     updates.description(),
-                    row![
-                        updates.notes_url().map(|_| style::control(
-                            t.release_notes,
-                            ButtonStyle::Quiet
-                        )
-                        .size(ButtonSize::Sm)
-                        .on_press(Message::OpenReleaseNotes)),
-                        style::control(updates.label(), ButtonStyle::Quiet)
-                            .size(ButtonSize::Sm)
-                            .disabled(action.is_none())
-                            .on_press_maybe(action),
-                    ]
-                    .spacing(6),
+                    controls,
                 )
             ],
         ),

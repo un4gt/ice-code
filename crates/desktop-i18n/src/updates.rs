@@ -26,6 +26,9 @@ pub struct Text {
     pub confirm_restart: &'static str,
     pub restarting: &'static str,
     pub restart_to_update: &'static str,
+    pub restart_now: &'static str,
+    pub update_later: &'static str,
+    pub update_ready: &'static str,
     pub download_update: &'static str,
     pub check_for_updates: &'static str,
     pub unavailable_for_build: &'static str,
@@ -65,6 +68,9 @@ const EN: Text = Text {
     confirm_restart: "Confirm restart",
     restarting: "Restarting…",
     restart_to_update: "Restart to update",
+    restart_now: "Restart now",
+    update_later: "Later",
+    update_ready: "Update ready",
     download_update: "Download update",
     check_for_updates: "Check for updates",
     unavailable_for_build: if cfg!(target_os = "linux") {
@@ -106,6 +112,9 @@ const ZH_CN: Text = Text {
     confirm_restart: "确认重启",
     restarting: "正在重启…",
     restart_to_update: "重启以更新",
+    restart_now: "立即重启",
+    update_later: "稍后更新",
+    update_ready: "更新已就绪",
     download_update: "下载更新",
     check_for_updates: "检查更新",
     unavailable_for_build: if cfg!(target_os = "linux") {
@@ -173,6 +182,17 @@ impl Locale {
         match self {
             Self::En => format!("Version {version} is ready to install."),
             Self::ZhCn => format!("版本 {version} 已就绪，可重启安装。"),
+        }
+    }
+
+    pub fn update_ready_on_startup(self, version: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Version {version} is ready. Restart now or update the next time you open Ice Code."
+            ),
+            Self::ZhCn => {
+                format!("版本 {version} 已就绪。可立即重启，或下次打开 Ice Code 时自动更新。")
+            }
         }
     }
 

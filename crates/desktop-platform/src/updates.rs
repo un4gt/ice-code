@@ -7,7 +7,10 @@ use ice_desktop_i18n::{self as i18n, updates::Channel};
 pub enum Command {
     Check,
     Download,
+    /// Open the confirmation dialog from an icon or a deferred update.
     Restart,
+    RestartNow,
+    Later,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +19,7 @@ pub enum Phase {
     Checking,
     Current,
     Downloading(u8),
+    Ready,
     Confirming,
     Installing,
 }
@@ -30,6 +34,7 @@ pub struct ReleaseInfo {
     pub version: String,
     pub notes_url: String,
     pub downloaded: bool,
+    pub apply_on_startup: bool,
 }
 
 pub struct Status {
@@ -64,11 +69,22 @@ impl Status {
     }
 
     pub fn can_change_channel(&self) -> bool {
-        self.enabled && self.phase.can_change_channel()
+        self.enabled
+            && self.phase.can_change_channel()
+            && !self
+                .available
+                .as_ref()
+                .is_some_and(|release| release.apply_on_startup)
+    }
+
+    fn has_download(&self) -> bool {
+        self.available
+            .as_ref()
+            .is_some_and(|release| release.downloaded)
     }
 
     pub fn action(&self) -> Option<Command> {
-        if !self.enabled || !matches!(self.phase, Phase::Idle | Phase::Current) {
+        if !self.enabled || !matches!(self.phase, Phase::Idle | Phase::Current | Phase::Ready) {
             return None;
         }
         Some(match &self.available {
@@ -83,9 +99,10 @@ impl Status {
         match self.phase {
             Phase::Checking => t.checking,
             Phase::Downloading(_) => t.downloading,
+            Phase::Ready => t.restart_now,
             Phase::Confirming => t.confirm_restart,
             Phase::Installing => t.restarting,
-            _ if self.available.as_ref().is_some_and(|v| v.downloaded) => t.restart_to_update,
+            _ if self.has_download() => t.restart_to_update,
             _ if self.available.is_some() => t.download_update,
             _ => t.check_for_updates,
         }
@@ -119,7 +136,9 @@ impl Status {
             Phase::Downloading(percent) => locale.update_downloading_percent(percent),
             Phase::Installing => t.preparing_restart.to_owned(),
             _ if let Some(release) = &self.available => {
-                if release.downloaded {
+                if release.apply_on_startup {
+                    locale.update_ready_on_startup(&release.version)
+                } else if release.downloaded {
                     locale.update_ready_to_install(&release.version)
                 } else {
                     locale.update_available(&release.version)
