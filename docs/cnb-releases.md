@@ -1,13 +1,13 @@
 # Ice Code Nightly 的 CNB 镜像
 
-[GitHub](https://github.com/un4gt/ice-code/releases) 负责构建和首次发布。[CNB](https://cnb.cool/code-with-magic/ice-code-releases/-/releases) 存放相同版本的说明、安装程序、更新包、服务端文件和校验清单。同步只调用 [CNB Releases API](https://api.cnb.cool/)，不会复制 GitHub 的源码或提交历史。
+[GitHub](https://github.com/un4gt/ice-code/releases) 负责构建和首次发布。发布成功后，`notify-cnb` 调用一次 [StartBuild](https://api.cnb.cool/#/operations/StartBuild)，把完整标签作为 `ICE_RELEASE_TAG` 传给 [CNB](https://cnb.cool/code-with-magic/ice-code-releases/-/releases)。GitHub 收到构建号就结束任务。CNB 负责下载、校验和上传附件，保留同版本的发布说明。没有定时轮询，也不复制源码或提交历史。
 
 ## 首次启用
 
-1. 在 CNB 仓库网页上创建 `README.md`，提交到 `main`。已有 `main` 提交时跳过这步。CNB 为版本创建标签时需要一个本仓库的提交。
-2. 为该仓库创建有 `repo-release:rw` 权限的 CNB 访问令牌，限制令牌和仓库的写入权限。保持发布附件公开可读。
-3. 在 [GitHub Actions Secrets](https://github.com/un4gt/ice-code/settings/secrets/actions) 新建仓库密钥 `CNB_RELEASE_TOKEN`，值填 CNB 令牌。不要放入客户端、仓库变量、远程 URL 或 Git 配置。
-4. 从官方仓库运行 Nightly Release。GitHub 先发布，随后 `Mirror published release to CNB` 下载该标签的附件并核对 `SHA256SUMS`。未配置密钥时，构建和更新都只使用 GitHub。已有旧客户端需要先升级到包含镜像配置的构建。
+1. 把 [单文件配置](../packaging/cnb/.cnb.yml) 复制到 [CNB 发布仓库](https://cnb.cool/code-with-magic/ice-code-releases) 的 `main` 分支根目录，文件名为 `.cnb.yml`。提交文件不会触发同步。只有 `api_trigger_ice_nightly` 事件会执行。以后修改此模板时也要同步到 CNB。
+2. 已有仓库密钥 `CNB_RELEASE_TOKEN` 时，只要令牌有效、有 `repo-cnb-trigger:rw` 权限，且持有人在发布仓库有开发者或更高权限，就可以直接沿用，无需改名。CNB 用平台注入的[临时令牌](https://docs.cnb.cool/zh/build/build-in-env.html#cnb_token)写入 Release。保持发布附件公开可读。
+3. 如需单独配置触发凭据，创建仅限该仓库且有 `repo-cnb-trigger:rw` 权限的访问令牌，在 [GitHub Actions Secrets](https://github.com/un4gt/ice-code/settings/secrets/actions) 保存为仓库密钥 `CNB_TRIGGER_TOKEN`。工作流优先使用该密钥，仅在其为空时选用 `CNB_RELEASE_TOKEN`。两者都为空时只发布 GitHub 版本，客户端也只使用 GitHub。
+4. 从包含[通知任务](../.github/workflows/release.yml)的分支运行 Nightly Release。检查 GitHub 任务中的构建号和 [CNB 构建日志](https://cnb.cool/code-with-magic/ice-code-releases/-/build/logs)。GitHub 任务成功只表示通知已受理。若出现 HTTP 401 或 403，检查令牌有效期、触发权限和仓库角色，修正后仅重跑 `notify-cnb`。
 
 首次提交直接用 CNB 网页即可，GitHub 的提交署名不受影响。如果以后单独克隆了发布仓库，在它的工作目录里设置本地署名即可。
 
@@ -24,7 +24,7 @@ git config --show-origin --get user.email
 - 新版本先上传至同名版本标签。确认附件和大小后，才更新 `ice-nightly` 标签下的两个 Velopack 清单。公开客户端无需访问需要令牌的 CNB 版本列表。补传旧版本不会将渠道退回旧版。
 - Windows 读取系统国家或地区，Linux 按 `LC_ALL`、`LC_ADDRESS`、`LANG` 的顺序读取首个非空值。地区为 `CN` 的 Desktop Nightly 优先使用 CNB，不调用 IP 定位。可以在进程启动前设置 `ICE_UPDATE_SOURCE=github` 或 `ICE_UPDATE_SOURCE=cnb` 覆盖地区选择。Stable 保留 GitHub。
 - 客户端从选中的清单取得版本、包名、大小和 SHA-256。CNB 清单读取失败时改查 GitHub。下载错误或校验失败时，客户端从 GitHub 重试同一版本，仍须通过原清单校验。CNB 清单属于受信任的发布数据，哈希能检测损坏，无法防御拥有写权限的人同时替换清单和安装包。
-- 同步失败时可以单独重跑失败任务。同步恢复前，内容有效但落后的 CNB 清单可能仍指向上一版。需要立即检查时可临时指定 GitHub。
+- 通知失败时，单独重跑 GitHub 的 `notify-cnb`。收到构建号后若同步失败，在 CNB 构建日志中重跑该次构建。重复通知会核对附件大小、校验文件和清单，已同步的版本不会重复下载大包。同步恢复前，内容有效但落后的 CNB 清单可能仍指向上一版。需要立即检查时可临时指定 GitHub。
 - 独立 Linux 服务端没有自动更新器。运行对应版本的 `ice-server-installer.sh` 时，可用已有的 `ICE_SERVER_DOWNLOAD_BASE` 指定 `https://cnb.cool/code-with-magic/ice-code-releases/-/releases/download/<完整版本标签>`。
 
 首次同步后，可在未登录的环境下检查 [Windows 清单](https://cnb.cool/code-with-magic/ice-code-releases/-/releases/download/ice-nightly/releases.win.json) 和 [Linux 清单](https://cnb.cool/code-with-magic/ice-code-releases/-/releases/download/ice-nightly/releases.linux.json)。两份清单中的 `Version` 应与 GitHub 标签去掉开头的 `v` 后一致，`FileName` 和 `SHA256` 应与该版本的 `SHA256SUMS` 一致。

@@ -40,12 +40,12 @@ jobs:
         id: mirror
         if: github.repository == 'un4gt/ice-code'
         env:
-          CNB_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
+          CNB_CONFIGURED: ${{ secrets.CNB_TRIGGER_TOKEN != '' || secrets.CNB_RELEASE_TOKEN != '' }}
         run: |
-          if [[ -n "$CNB_TOKEN" ]]; then
+          if [[ "$CNB_CONFIGURED" == "true" ]]; then
             echo "repository=code-with-magic/ice-code-releases" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::CNB_RELEASE_TOKEN is unset. Publishing GitHub-only builds."
+            echo "::notice::Neither CNB_TRIGGER_TOKEN nor CNB_RELEASE_TOKEN is set. Publishing GitHub-only builds."
           fi
 
   linux:
@@ -331,38 +331,50 @@ jobs:
             gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id"
           done
 
-  mirror-cnb:
-    name: Mirror published release to CNB
+  notify-cnb:
+    name: Notify CNB of the published nightly
     needs: [prepare, publish]
     if: needs.prepare.outputs.cnb_repository != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    concurrency:
-      group: ice-code-cnb-nightly
-      cancel-in-progress: false
-    env:
-      TAG: ${{ needs.prepare.outputs.tag }}
+    permissions: {}
+    timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Fetch the published assets and release notes
+      - name: Start the mirror pipeline without waiting for the transfer
+        shell: python
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh release view "$TAG" --json tagName,name,body,url,isPrerelease,isDraft > metadata.json
-          gh release download "$TAG" --dir release
-          (cd release && sha256sum --check --strict SHA256SUMS)
-          latest=$(gh release list --exclude-drafts --limit 100 --json tagName,isPrerelease \
-            --jq '[.[] | select(.isPrerelease and (.tagName | contains("-nightly.")))][0].tagName')
-          echo "LATEST_NIGHTLY=$latest" >> "$GITHUB_ENV"
-      - name: Publish CNB attachments and refresh the nightly update feed
-        env:
-          CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
+          CNB_TRIGGER_TOKEN: ${{ secrets.CNB_TRIGGER_TOKEN || secrets.CNB_RELEASE_TOKEN }}
           ICE_CNB_REPOSITORY: ${{ needs.prepare.outputs.cnb_repository }}
-        run: python scripts/ci/mirror_cnb.py release metadata.json
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          import json
+          import os
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          repo = os.environ["ICE_CNB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          request = Request(
+              f"https://api.cnb.cool/{repo}/-/build/start",
+              data=json.dumps({
+                  "branch": "main",
+                  "event": "api_trigger_ice_nightly",
+                  "env": {"ICE_RELEASE_TAG": tag},
+                  "sync": "false",
+                  "title": f"Mirror Ice Code {tag}",
+              }).encode(),
+              headers={"Content-Type": "application/json", "Accept": "application/vnd.cnb.api+json"},
+          )
+          request.add_unredirected_header("Authorization", "Bearer " + os.environ["CNB_TRIGGER_TOKEN"])
+          try:
+              with urlopen(request, timeout=30) as response:
+                  result = json.load(response)
+          except HTTPError as error:
+              if error.code in (401, 403):
+                  raise SystemExit(
+                      f"CNB rejected the trigger (HTTP {error.code}). Check token expiry, "
+                      f"repo-cnb-trigger:rw and developer access to {repo}."
+                  ) from None
+              raise
+          if result.get("success") is not True or not result.get("sn"):
+              raise SystemExit("CNB did not accept the build. Check the trigger permission and .cnb.yml.")
+          print(f"CNB accepted {tag} as build {result['sn']}. Follow the transfer at {result.get('buildLogUrl')}")

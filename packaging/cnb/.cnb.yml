@@ -1,0 +1,299 @@
+# 放在 code-with-magic/ice-code-releases 的 main 分支根目录。
+# GitHub 发布成功后通过 StartBuild 传入 ICE_RELEASE_TAG。
+# 只使用 CNB 自动注入的临时令牌，无需填写密钥。
+main:
+  api_trigger_ice_nightly:
+    - name: mirror-nightly
+      lock:
+        key: ice-code-nightly
+        expires: 3600
+        wait: true
+        timeout: 3600
+      stages:
+        - name: 核对并同步 Ice Code Nightly
+          image: python:3.12-slim
+          timeout: 50m
+          script: |
+            python -u - <<'PY'
+            import hashlib
+            from http.client import HTTPException
+            import json
+            import os
+            from pathlib import Path
+            import re
+            from tempfile import TemporaryDirectory
+            from time import sleep
+            from urllib.error import HTTPError, URLError
+            from urllib.parse import urljoin, urlsplit
+            from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+            REPO = "code-with-magic/ice-code-releases"
+            GITHUB = "https://api.github.com/repos/un4gt/ice-code"
+            DOWNLOAD = f"https://cnb.cool/{REPO}/-/releases/download"
+            NIGHTLY = re.compile(r"v(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)\.(\d+)")
+
+            # 客户端随配置一同审核。只有 CNB API 请求携带流水线令牌。
+            API = "https://api.cnb.cool"
+            FEEDS = ("releases.win.json", "releases.linux.json")
+
+
+            class NoRedirect(HTTPRedirectHandler):
+                # Neither the bearer token nor the presigned upload may follow redirects.
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+
+            class Cnb:
+                def __init__(self, repository, token):
+                    if not token or not re.fullmatch(r"[\w-]+/[\w-]+", repository):
+                        raise ValueError("Missing token or invalid CNB release repository")
+                    self.base = f"{API}/{repository}/-/releases"
+                    self.token = token
+                    self.http = build_opener(NoRedirect)
+
+                def api(self, method, url, form=None, *, expect_json=True):
+                    if not url.startswith(self.base + "/") and url != self.base:
+                        raise ValueError("Unexpected CNB API URL")
+                    headers = {
+                        "Authorization": f"Bearer {self.token}",
+                        "Accept": "application/vnd.cnb.api+json",
+                    }
+                    body = None
+                    if form is not None:
+                        headers["Content-Type"] = "application/json"
+                        body = json.dumps(form).encode()
+                    request = Request(url, data=body, headers=headers, method=method)
+                    with self.http.open(request, timeout=60) as response:
+                        data = response.read()
+                        return json.loads(data) if expect_json else None
+
+                def upload(self, release_url, path):
+                    size = path.stat().st_size
+                    print(f"Uploading {path.name} ({size} bytes)", flush=True)
+                    ticket = self.api(
+                        "POST",
+                        f"{release_url}/asset-upload-url",
+                        {
+                            "asset_name": path.name,
+                            "size": size,
+                            "overwrite": True,
+                            "ttl": 0,
+                        },
+                    )
+                    upload_url = ticket["upload_url"]
+                    verify_url = urljoin(API, ticket["verify_url"])
+                    if urlsplit(upload_url).scheme != "https" or not verify_url.startswith(
+                        f"{release_url}/asset-upload-confirmation/"
+                    ):
+                        raise ValueError("Unexpected CNB upload or verification URL")
+                    with path.open("rb") as data:
+                        request = Request(
+                            upload_url,
+                            data=data,
+                            method="PUT",
+                            headers={
+                                "Content-Length": str(size),
+                                "Content-Type": "application/octet-stream",
+                            },
+                        )
+                        with self.http.open(request, timeout=600) as response:
+                            response.read()
+                    separator = "&" if "?" in verify_url else "?"
+                    self.api("POST", f"{verify_url}{separator}ttl=0", expect_json=False)
+
+                def publish(self, tag, name, body, paths):
+                    fields = {"name": name, "body": body, "prerelease": True, "make_latest": "false"}
+                    try:
+                        release = self.api("GET", f"{self.base}/tags/{tag}")
+                    except HTTPError as error:
+                        if error.code != 404:
+                            raise
+                        # CNB tags point to the mirror's own main, not to a GitHub-only SHA.
+                        release = self.api(
+                            "POST",
+                            self.base,
+                            {
+                                **fields,
+                                "tag_name": tag,
+                                "target_commitish": "main",
+                                "draft": True,
+                            },
+                        )
+                    release_url = f"{self.base}/{release['id']}"
+                    for path in paths:
+                        self.upload(release_url, path)
+                    result = self.api("GET", release_url)
+                    sizes = {asset["name"]: asset["size"] for asset in result["assets"]}
+                    for path in paths:
+                        if sizes.get(path.name) != path.stat().st_size:
+                            raise ValueError(f"Missing or incomplete CNB asset: {path.name}")
+                    self.api("PATCH", release_url, {**fields, "draft": False}, expect_json=False)
+                    print(f"Published CNB release {tag}")
+
+
+            def version(tag):
+                match = NIGHTLY.fullmatch(tag)
+                if not match:
+                    raise ValueError(f"Invalid nightly tag: {tag}")
+                return tuple(map(int, match.groups()))
+
+
+            def public(url, path=None, fallback=None):
+                # 公开下载不带 CNB_TOKEN，包括 GitHub 跳转到的附件地址。
+                for delay in (2, 5, 10, None):
+                    headers = {"User-Agent": "IceCode-Nightly-Mirror"}
+                    if url.startswith(GITHUB + "/releases/assets/"):
+                        headers["Accept"] = "application/octet-stream"
+                    try:
+                        with urlopen(Request(url, headers=headers), timeout=60) as response:
+                            if path is None:
+                                return response.read()
+                            digest = hashlib.sha256()
+                            with path.open("wb") as out:
+                                while block := response.read(1024 * 1024):
+                                    out.write(block)
+                                    digest.update(block)
+                            return "sha256:" + digest.hexdigest()
+                    except HTTPError as error:
+                        # 刚发布的 GitHub 标签和附件可能尚未在所有节点可见。
+                        pending = error.code == 404 and not url.startswith(DOWNLOAD)
+                        if delay is None or not (pending or error.code in (429, 500, 502, 503, 504)):
+                            raise
+                    except (URLError, TimeoutError, ConnectionError, HTTPException):
+                        if delay is None:
+                            raise
+                    if fallback:
+                        url, fallback = fallback, url
+                    print(f"Transient read failure. Retrying in {delay}s.")
+                    sleep(delay)
+
+
+            def github(path):
+                return json.loads(public(GITHUB + path))
+
+
+            def latest():
+                releases = github("/releases?per_page=30")
+                candidates = [
+                    r for r in releases if r["prerelease"] and not r["draft"]
+                    and NIGHTLY.fullmatch(r["tag_name"])
+                ]
+                if not candidates:
+                    raise RuntimeError("No published Ice Code nightly found")
+                return max(candidates, key=lambda r: version(r["tag_name"]))
+
+
+            def download(asset, path=None):
+                print(f"Downloading {asset['name']}")
+                url = f"{GITHUB}/releases/assets/{int(asset['id'])}"
+                data = public(url, path, asset["browser_download_url"])
+                size = path.stat().st_size if path else len(data)
+                digest = data if path else "sha256:" + hashlib.sha256(data).hexdigest()
+                if size != asset["size"] or digest != asset["digest"]:
+                    raise ValueError(f"Download verification failed: {asset['name']}")
+                return data
+
+
+            def source_files(release):
+                tag = release["tag_name"]
+                root = f"https://github.com/un4gt/ice-code/releases/download/{tag}/"
+                files = {}
+                for asset in release["assets"]:
+                    name = asset["name"]
+                    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name)
+                            or name in files or asset["state"] != "uploaded" or asset["size"] <= 0
+                            or asset["browser_download_url"] != root + name):
+                        raise ValueError(f"Invalid GitHub asset: {name}")
+                    files[name] = asset
+                data = download(files["SHA256SUMS"])
+                lines = [line.split() for line in data.decode().splitlines()]
+                expected = {name: "sha256:" + digest for digest, name in lines}
+                if len(expected) != len(lines) or expected != {
+                    n: a["digest"] for n, a in files.items() if n != "SHA256SUMS"
+                }:
+                    raise ValueError("SHA256SUMS does not match GitHub release assets")
+                return files, data
+
+
+            def current_feeds(tag, files):
+                matches = True
+                for name in FEEDS:
+                    try:
+                        data = public(f"{DOWNLOAD}/ice-nightly/{name}")
+                    except HTTPError as error:
+                        if error.code != 404:
+                            raise
+                        matches = False
+                        continue
+                    item, = json.loads(data)["Assets"]
+                    current = "v" + item["Version"]
+                    print(f"CNB {name}: {current}")
+                    if version(current) > version(tag):
+                        raise RuntimeError("Refusing to roll back a newer CNB feed")
+                    if "sha256:" + hashlib.sha256(data).hexdigest() != files[name]["digest"]:
+                        matches = False
+                return matches
+
+
+            def complete(cnb, tag, files):
+                try:
+                    release = cnb.api("GET", f"{cnb.base}/tags/{tag}")
+                except HTTPError as error:
+                    if error.code != 404:
+                        raise
+                    return False
+                sizes = {a["name"]: a["size"] for a in release["assets"]}
+                if release.get("draft") or any(sizes.get(n) != a["size"] for n, a in files.items()):
+                    return False
+                try:
+                    data = public(f"{DOWNLOAD}/{tag}/SHA256SUMS")
+                except HTTPError as error:
+                    if error.code != 404:
+                        raise
+                    return False
+                return "sha256:" + hashlib.sha256(data).hexdigest() == files["SHA256SUMS"]["digest"]
+
+
+            def main():
+                if os.environ["CNB_REPO_SLUG"] != REPO or os.environ["CNB_BRANCH"] != "main":
+                    raise RuntimeError("Unexpected CNB repository or branch")
+                tag = os.environ["ICE_RELEASE_TAG"]
+                if not NIGHTLY.fullmatch(tag):
+                    raise ValueError("Expected an Ice Code nightly tag")
+                release = github(f"/releases/tags/{tag}")
+                if release["draft"] or not release["prerelease"] or release["tag_name"] != tag:
+                    raise ValueError("Expected the published GitHub nightly for this event")
+                print(f"GitHub: {tag}")
+                cnb = Cnb(REPO, os.environ["CNB_TOKEN"])
+                files, sums = source_files(release)
+                ready = complete(cnb, tag, files)
+                if ready and (latest()["id"] != release["id"] or current_feeds(tag, files)):
+                    print("Already synchronized. No package downloads.")
+                    return
+
+                with TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    feeds = [root / name for name in FEEDS]
+                    for path in feeds:
+                        download(files[path.name], path)
+                        item, = json.loads(path.read_bytes())["Assets"]
+                        package = files[item["FileName"]]
+                        if (item["Version"] != tag[1:] or item["Size"] != package["size"]
+                                or "sha256:" + item["SHA256"].lower() != package["digest"]):
+                            raise ValueError(f"Inconsistent package in {path.name}")
+                    if not ready:
+                        (root / "SHA256SUMS").write_bytes(sums)
+                        for name, asset in files.items():
+                            if name not in FEEDS and name != "SHA256SUMS":
+                                download(asset, root / name)
+                        cnb.publish(tag, release["name"] or tag, release["body"] or "", sorted(root.iterdir()))
+
+                    # 先确认版本附件，再更新两个固定入口。长时间传输后重新确认最新版本。
+                    if latest()["id"] != release["id"]:
+                        print("A newer nightly exists. Keeping the current update feeds.")
+                    elif not current_feeds(tag, files):
+                        cnb.publish("ice-nightly", "Ice Code Nightly · Update feeds", release["html_url"], feeds)
+
+
+            main()
+            PY
