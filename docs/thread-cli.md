@@ -1,14 +1,14 @@
-# 用 Ice CLI 和其他会话协作
+# 用 ICE Code CLI 和其他会话协作
 
-在目标项目所在的环境里运行 `ice thread`。运行中的 Ice Desktop 或 `ice serve` 和 CLI 都需要支持这组命令，并使用同一个系统用户及数据目录。目录按 `--base-dir`、`ICE_HOME`、`~/.ice` 的顺序选取。
+在目标项目所在的环境里运行 `ice thread`。运行中的 ICE Code Desktop 或 `ice serve` 和 CLI 都需要支持这组命令，并使用同一个系统用户及数据目录。目录按 `--base-dir`、`ICE_HOME`、`~/.ice` 的顺序选取。
 
 ## 找到会话，再发送
 
-以下 PowerShell 示例先查项目，再用上一步返回的 Ice 会话 ID 核对消息。请勿填入底层 Codex 或其他提供方的原生会话 ID。
+以下 PowerShell 示例先查项目，再用上一步返回的 ICE Code 会话 ID 核对消息。请勿填入底层 Codex 或其他提供方的原生会话 ID。
 
 ```powershell
 ice thread list --project 'E:\IceCode\ice-code-mobile'
-$threadId = Read-Host '输入目标 Ice 会话 ID'
+$threadId = Read-Host '输入目标 ICE Code 会话 ID'
 ice thread show $threadId --messages 3
 ```
 
@@ -31,11 +31,11 @@ ice thread send $threadId '请汇报当前进度和遇到的阻塞。' --wait --
 | 等待结果 | 退出码 | 操作 |
 |---|---:|---|
 | 本轮完成 | 0 | 从标准输出或 JSON 的 `reply` 读取回复 |
-| 需要输入、审批或恢复队列 | 2 | 返回 Ice 处理阻塞，已入队的消息无需再发 |
+| 需要输入、审批或恢复队列 | 2 | 返回 ICE Code 处理阻塞，已入队的消息无需再发 |
 | 运行失败、中断、等待超时或连接中断 | 1 | 用 `show` 核对会话。若发送后连接断开，先确认是否送达，避免重复发送 |
 
 ## 本机访问范围
 
 Windows 使用仅限本机的命名管道和当前用户的 DPAPI 保护。Linux 使用仅属于当前用户的 Unix 套接字。该入口不依赖网页分享，不新增网络端口。同一系统用户下能访问该通道的进程可读写本环境的会话，请仅运行可信脚本。
 
-Desktop 切换到 WSL 或远端时，本机 CLI 仍连接本机服务。要操作另一个环境，请在目标环境里运行匹配版本的 CLI，并指向该环境的 Ice 数据目录。
+Desktop 切换到 WSL 或远端时，本机 CLI 仍连接本机服务。要操作另一个环境，请在目标环境里运行匹配版本的 CLI，并指向该环境的 ICE Code 数据目录。

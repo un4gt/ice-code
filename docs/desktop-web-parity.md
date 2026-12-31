@@ -1,4 +1,4 @@
-# Ice Code Desktop 与 Web 同步审查
+# ICE Code Desktop 与 Web 同步审查
 
 2026-12-18 · Windows · 以当前 Rust Desktop 的交互和界面为基准
 
@@ -57,7 +57,7 @@
 
 ![Web 输入 @demo 没有返回实际存在的文件](desktop-web-parity/web-mention.png)
 
-Web 的文件候选复用 `projects.searchEntries`，Ice 客户端允许的方法中只有前述引用查询。应先让引用使用现有接口。按项目和线程选择根目录，丢弃迟到的上次查询，保留其他类型的候选。权限不足、能力缺失和确实没有匹配项应分开显示。
+Web 的文件候选复用 `projects.searchEntries`，ICE Code 客户端允许的方法中只有前述引用查询。应先让引用使用现有接口。按项目和线程选择根目录，丢弃迟到的上次查询，保留其他类型的候选。权限不足、能力缺失和确实没有匹配项应分开显示。
 
 **验收**　根项目和已有 worktree 里各放一个同名文件，快速输入、退格、切线程后选中候选，实际引用必须指向当前工作区。定位见 D `desktop-composer/src/suggestions.rs:467–513`，W `state/queries.ts:307–374`，C `state/projectCommands.ts:147–156`、`rpc/client.ts:33–86,136–139`，R `rpc/commands.rs:46–72`。
 
@@ -125,7 +125,7 @@ Desktop 输入区将用户队列显示为编号和摘要，过滤系统消息。
 | 操作 | 差异与证据 | 验收 |
 |---|---|---|
 | 14　从旧线程新建 | **源码。** Desktop 常驻项目内新建入口，显示项目当前分支，动作只带项目 ID。Web 在存在历史分支时才生成此项，会把线程的分支、worktree 和环境模式传进草稿。Rust 的 `launchThread` 在本次接口探测中拒绝非 root 策略。最终首发目录待验证。 | 项目在 main、旧线程在 feature，另测分支未知的线程。从侧栏和标题菜单新建，文案和实际首发的目录、分支一致。不能承诺自动切到历史分支。 |
-| 15　分支不一致时继续 | **源码及现有测试。** Desktop 本地详情有切换动作。Web 可查分支、订阅和刷新，有恢复提示。当前 Ice Web 允许的方法只覆盖这些读取能力及线程元数据更新，不能用改记录迁移工作树。 | 让代理在当前目录切换分支，再发送消息。显示当前 checkout 与线程记录的差别。同一路径只更新分支，过期预期值或跨目录更新应明确报错，草稿还在。没有写权限时不承诺能恢复。 |
+| 15　分支不一致时继续 | **源码及现有测试。** Desktop 本地详情有切换动作。Web 可查分支、订阅和刷新，有恢复提示。当前 ICE Code Web 允许的方法只覆盖这些读取能力及线程元数据更新，不能用改记录迁移工作树。 | 让代理在当前目录切换分支，再发送消息。显示当前 checkout 与线程记录的差别。同一路径只更新分支，过期预期值或跨目录更新应明确报错，草稿还在。没有写权限时不承诺能恢复。 |
 | 16　标记未读后反向操作 | **源码。** Desktop 在同一菜单切换已读和未读。Web 共享菜单有标未读，配置就绪时直接提交且关闭自动报错，存在只读时看似生效的风险。 | 在非当前线程标未读，不打开即可改回已读，刷新后状态一致。只读连接说明限制。若复用 `thread.visit`，注意同时更新访问时间，且空的访问时间不一定代表手动未读。 |
 | 17　侧聊首发与删除 | **源码。** Desktop 本地先激活右侧标签再发送。Web 等待线程同步、权限同步和首条消息成功后才显示标签。显式删除空侧聊时，开启确认的 Web 也会询问，Desktop 会区分是否使用过。 | 用 `/side` 或 `/btw` 加正文，模拟慢响应、失败和切回主对话。等待可见，失败能重试，主输入不丢失。关闭标签和显式删除分别验证，清理空会话由服务端 `onlyIfUnused` 再核对。 |
 
@@ -164,11 +164,11 @@ Desktop 输入区将用户队列显示为编号和摘要，过滤系统消息。
 | 场景 | Desktop 基准 | Web 当前工作树 |
 |---|---|---|
 | 浅色、无项目 | [![Desktop 空项目](desktop-web-parity/desktop-empty.png)](desktop-web-parity/desktop-empty.png) | [![Web 空项目](desktop-web-parity/web-empty.png)](desktop-web-parity/web-empty.png) |
-| Ice Code 深色、外观设置 | [![Desktop 外观](desktop-web-parity/desktop-appearance.png)](desktop-web-parity/desktop-appearance.png) | [![Web 外观](desktop-web-parity/web-appearance.png)](desktop-web-parity/web-appearance.png) |
+| ICE Code 深色、外观设置 | [![Desktop 外观](desktop-web-parity/desktop-appearance.png)](desktop-web-parity/desktop-appearance.png) | [![Web 外观](desktop-web-parity/web-appearance.png)](desktop-web-parity/web-appearance.png) |
 
 | 范围 | Desktop 基准 | Web 当前表现与验收重点 |
 |---|---|---|
-| 24　侧栏和空项目页 | 侧栏约 208 px，顶栏搜索图标，Projects 行放添加项目与新建，底部设置和 Usage。中央小图标、短标题和紧凑按钮。 | 侧栏约 256 px，独立搜索行，底部多 Pull requests。中央标题、副标题和按钮明显更大。统一可用宽度、控件顺序、图标尺寸、命中区域和空态，不改原 Ice Code 应用图标。 |
+| 24　侧栏和空项目页 | 侧栏约 208 px，顶栏搜索图标，Projects 行放添加项目与新建，底部设置和 Usage。中央小图标、短标题和紧凑按钮。 | 侧栏约 256 px，独立搜索行，底部多 Pull requests。中央标题、副标题和按钮明显更大。统一可用宽度、控件顺序、图标尺寸、命中区域和空态，不改原 ICE Code 应用图标。 |
 | 25　色彩与字号 | 空项目主画布像素 (625, 70) 为 `#F7FAFC`，深色外观面板空白处 (680, 77) 为 `#111921`，使用青色强调。 | 两处分别为 `#FCFCFC` 和 `#000000`，强调偏蓝。同名主题应逐项对齐画布、侧栏、卡片、描边、选中、悬停、禁用、焦点环及正文行高。避免直接从抗锯齿文字边缘取色。 |
 | 26　设置框与导航 | 约 1280 × 836，左侧导航约 212 px，列表密度较高。 | 约 1280 × 820，导航约 240 px。相同可视高度展示的项目数不同。搜索、键盘导航、标题和关闭按钮一起验收。 |
 | 27　外观选择 | 浅色、深色、系统的紧凑分段按钮。六套主题各显示两张小界面预览，创建和添加在下方。 | 系统、浅色、深色三张大卡片。六套主题名称一致，预览为明暗色球，操作在标题右侧。统一点击范围、选中态与顺序，保留现有自定义主题。 |

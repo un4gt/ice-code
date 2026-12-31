@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ice Code · Desktop 与 Web 界面对照</title>
+<title>ICE Code · Desktop 与 Web 界面对照</title>
 <style>
   :root { color-scheme: dark; font: 15px/1.6 "Segoe UI", "Microsoft YaHei UI", sans-serif; color: #e2edf1; background: #0c131a; }
   * { box-sizing: border-box; }
@@ -28,7 +28,7 @@
   .controls span { font-size: 13px; color: #acd1df; }
 </style>
 <header>
-  <h1>Ice Code · 界面对照</h1>
+  <h1>ICE Code · 界面对照</h1>
   <nav aria-label="场景">
     <button id="empty" aria-pressed="true">浅色 · 空项目</button>
     <button id="appearance" aria-pressed="false">深色 · 外观设置</button>
@@ -57,7 +57,7 @@
   const byId = id => document.getElementById(id);
   const notes = {
     empty: "观察侧栏宽度、搜索入口、底部图标和添加项目按钮。Desktop 侧栏约 208 px，Web 约 256 px。",
-    appearance: "观察导航行高、颜色模式顺序、主题预览、创建和添加按钮。两端均选用 Ice Code 深色主题。"
+    appearance: "观察导航行高、颜色模式顺序、主题预览、创建和添加按钮。两端均选用 ICE Code 深色主题。"
   };
   function changeScene(name) {
     for (const key of Object.keys(notes)) {

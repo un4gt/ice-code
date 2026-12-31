@@ -1,4 +1,4 @@
-# Ice Code Nightly 的 CNB 镜像
+# ICE Code Nightly 的 CNB 镜像
 
 [GitHub](https://github.com/un4gt/ice-code/releases) 负责构建和首次发布。发布成功后，`notify-cnb` 调用一次 [StartBuild](https://api.cnb.cool/#/operations/StartBuild)，把完整标签作为 `ICE_RELEASE_TAG` 传给 [CNB](https://cnb.cool/code-with-magic/ice-code-releases/-/releases)。GitHub 收到构建号就结束任务。CNB 负责下载、校验和上传附件，保留同版本的发布说明。没有定时轮询，也不复制源码或提交历史。
 

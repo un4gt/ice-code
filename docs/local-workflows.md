@@ -1,12 +1,12 @@
-# Ice 本地工作流
+# ICE Code 本地工作流
 
-Ice 将运行记录、已完成的步骤、等待中的问题和键值数据保存在服务端的 `userdata/workflows.sqlite`。服务重启后会继续处理未结束的运行。工作流定义默认放在与 `userdata` 同级的 `workflows` 目录，也可在启动服务前用 `ICE_WORKFLOWS` 指定绝对路径。
+ICE Code 将运行记录、已完成的步骤、等待中的问题和键值数据保存在服务端的 `userdata/workflows.sqlite`。服务重启后会继续处理未结束的运行。工作流定义默认放在与 `userdata` 同级的 `workflows` 目录，也可在启动服务前用 `ICE_WORKFLOWS` 指定绝对路径。
 
 ## 运行第一个工作流
 
-1. 在服务所在机器安装 Node.js 24，并确认 Ice 服务进程的 `PATH` 能找到 `node`。
+1. 在服务所在机器安装 Node.js 24，并确认 ICE Code 服务进程的 `PATH` 能找到 `node`。
 2. 在工作流目录运行 `npm install --save-exact effect@4.1.6`。
-3. 将以下内容保存为该目录下的 `review.mjs`。Ice 会加载顶层的 `.ts`、`.mts` 和 `.mjs` 定义。定义以服务进程的权限运行。
+3. 将以下内容保存为该目录下的 `review.mjs`。ICE Code 会加载顶层的 `.ts`、`.mts` 和 `.mjs` 定义。定义以服务进程的权限运行。
 
 ```js
 export default Ice.workflow(
@@ -19,7 +19,7 @@ export default Ice.workflow(
 );
 ```
 
-使用已有的 Ice 客户端凭证连接服务的 `/mcp`，调用 `ice_workflow`。读取运行需要 `orchestration:read`，启动、回答问题、修改存储和获取 webhook 地址还需要 `environment:maintain` 与 `terminal:operate`。
+使用已有的 ICE Code 客户端凭证连接服务的 `/mcp`，调用 `ice_workflow`。读取运行需要 `orchestration:read`，启动、回答问题、修改存储和获取 webhook 地址还需要 `environment:maintain` 与 `terminal:operate`。
 
 | 操作 | 工具参数 |
 | --- | --- |
