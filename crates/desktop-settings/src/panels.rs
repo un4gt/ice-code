@@ -44,7 +44,7 @@ pub(super) fn view<'a>(
         Page::Labs => labs(settings),
         Page::About => about(settings, cs),
         Page::Licenses => group(
-            "T3 Code",
+            t.legal_group,
             container(
                 text(include_str!("../../../LICENSE.t3code"))
                     .size(style::scaled(12.0))
