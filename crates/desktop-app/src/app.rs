@@ -545,6 +545,11 @@ impl Desktop {
                 backend::Action::Connected(events) => {
                     self.settings.sharing.sync_clients(&self.backend.clients);
                     self.sync_shared_environments();
+                    let restore = self.backend.environment().map_or_else(Task::none, |local| {
+                        self.settings
+                            .restore_connections(&self.userdata, local.id)
+                            .map(|m| Message::Workbench(workbench::Message::Settings(m)))
+                    });
                     let notices = self.notifications.local(
                         &self.backend.workspace,
                         self.settings.preferences.notification_mode,
@@ -569,6 +574,7 @@ impl Desktop {
                         self.workbench.sync(&self.backend).map(Message::Workbench)
                     };
                     Task::batch([
+                        restore,
                         self.sync_usage(),
                         #[cfg(windows)]
                         pending_activation.map_or_else(Task::none, |open| {
@@ -1184,7 +1190,14 @@ impl Desktop {
             .is_open()
             .then(|| self.overview())
             .flatten()
-            .and_then(|overview| overview.picker(self.windows.main_size, colors));
+            .and_then(|overview| {
+                let viewport = self.windows.main_size;
+                let workbench = self
+                    .active_remote()
+                    .map_or(&self.workbench, |remote| &remote.workbench);
+                let list = workbench.sidebar.thread_list_span(viewport.width);
+                overview.picker(viewport, list, colors)
+            });
         let usage_mounted = self.usage.is_mounted() && self.windows.is_main(id);
         let sessions = self.sessions.as_ref().filter(|_| self.windows.is_main(id));
         let mut layers = iced::widget::Stack::new().push(motion::inert(

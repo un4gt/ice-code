@@ -24,6 +24,11 @@ pub const SCOPES: &[(&str, &str)] = &[
     ("relay:configure", "Configure relay (admin)"),
 ];
 
+/// The listener port namespaces device sessions on the same browser host.
+pub fn session_cookie_name(port: u16) -> String {
+    format!("ice_session_{port}")
+}
+
 pub fn standard_scopes() -> Vec<String> {
     SCOPES
         .iter()

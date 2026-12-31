@@ -232,6 +232,73 @@ async fn run_server(options: LaunchOptions, state_dir: PathBuf) -> io::Result<()
     result
 }
 
+/// The protected local CLI socket serves both Desktop and standalone instances.
+/// A weak reference prevents the CLI from extending the HTTP listener's lifetime.
+pub(super) struct PairingEndpoint {
+    port: u16,
+    auth: std::sync::Weak<auth::BrowserAuth>,
+}
+
+impl PairingEndpoint {
+    pub(super) fn describe(&self, id: Uuid, probe: bool) -> io::Result<serde_json::Value> {
+        let auth = self
+            .auth
+            .upgrade()
+            .ok_or_else(|| io::Error::other("ICE Code is shutting down"))?;
+        let mut info = json!({
+            "running": true, "environmentId": id, "port": self.port,
+            "serverVersion": env!("CARGO_PKG_VERSION"),
+        });
+        if !probe {
+            let credential = Uuid::new_v4();
+            auth.issue_for(
+                credential,
+                "ICE Code CLI",
+                &auth::standard_scopes(),
+                &[],
+                None,
+                ice::sharing::SessionLifetime::default(),
+            )?;
+            info["credential"] = json!(credential);
+        }
+        Ok(info)
+    }
+}
+
+/// Print a one-use link only to the invoking user's stdout. Probes never mint a token.
+pub fn pair(base_dir: Option<PathBuf>, probe: bool, json: bool) -> io::Result<()> {
+    let directory = RuntimePaths::resolve(base_dir)?.userdata_dir();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(crate::thread_cli::request(
+        &directory,
+        crate::thread_cli::Request::Pair { probe },
+    ));
+    let info = match result {
+        Ok(info) => info,
+        Err(error)
+            if json
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            json!({"running":false})
+        }
+        Err(error) => return Err(error),
+    };
+    if json || probe {
+        println!("{info}");
+    } else {
+        let credential = info["credential"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("Missing pairing credential"))?;
+        println!("http://127.0.0.1:{}/pair#token={credential}", info["port"]);
+    }
+    Ok(())
+}
+
 pub(crate) fn state_for(
     address: SocketAddr,
     orchestration: Arc<Orchestration>,
@@ -240,6 +307,12 @@ pub(crate) fn state_for(
     cwd: PathBuf,
     log_websocket_events: bool,
 ) -> io::Result<ServerState> {
+    if address.is_ipv4() && (address.ip().is_loopback() || address.ip().is_unspecified()) {
+        orchestration.pairing.get_or_init(|| PairingEndpoint {
+            port: address.port(),
+            auth: Arc::downgrade(&auth),
+        });
+    }
     let identity = orchestration.environment();
     let environment = json!({
         "environmentId": identity.id.to_string(),

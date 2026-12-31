@@ -469,8 +469,15 @@ impl Settings {
         self.recording_binding = None;
         self.select_project(project);
         if self.project.is_some() {
-            self.page = Page::Projects;
+            self.set_page(Page::Projects);
         }
+    }
+
+    fn set_page(&mut self, page: Page) {
+        if page != Page::Environments {
+            self.provider_editor.ssh = Default::default();
+        }
+        self.page = page;
     }
 
     fn select_project(&mut self, project: Option<&Project>) {
@@ -516,6 +523,9 @@ impl Settings {
     }
 
     pub fn dismiss(&mut self) -> Action {
+        if self.page == Page::Environments && self.provider_editor.ssh.dismiss_prompt() {
+            return Action::None;
+        }
         if self.page == Page::Access && self.sharing.dismiss() {
             return Action::None;
         }
@@ -792,6 +802,7 @@ impl Settings {
             }
             Message::Dismiss => self.dismiss(),
             Message::Close => {
+                self.provider_editor.ssh = Default::default();
                 self.presence.hide();
                 self.sharing.hide_share();
                 self.delete_thread = None;
@@ -807,7 +818,7 @@ impl Settings {
                 if page != Page::Access {
                     self.sharing.hide_share();
                 }
-                self.page = page;
+                self.set_page(page);
                 self.query.clear();
                 self.delete_thread = None;
                 self.recording_binding = None;
@@ -849,7 +860,7 @@ impl Settings {
             }
             Message::SubmitSearch => {
                 if let Some(result) = navigation::search(&self.query).next() {
-                    self.page = result.page;
+                    self.set_page(result.page);
                     self.query.clear();
                     let reveal = navigation::reveal(result.key);
                     if result.page == Page::About {
@@ -862,7 +873,7 @@ impl Settings {
                 }
             }
             Message::Reveal(page, key) => {
-                self.page = page;
+                self.set_page(page);
                 self.query.clear();
                 let reveal = navigation::reveal(key);
                 if page == Page::About {
@@ -1770,6 +1781,7 @@ impl Settings {
             Page::ScheduledTasks => self.scheduled.overlay(view, backend, cs, size.height),
             Page::Appearance => self.theme_editor.overlay(view, cs, size.height),
             Page::Providers => self.provider_editor.overlay(view),
+            Page::Environments => self.provider_editor.ssh.overlay(view),
             Page::Access => self.sharing.overlay(view, backend, cs, size.height),
             _ => view,
         }

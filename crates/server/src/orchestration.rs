@@ -158,6 +158,7 @@ pub(super) struct Orchestration {
     pub(super) workflows: Arc<crate::workflows::Workflows>,
     pub(super) mcp_launch: tokio::sync::Mutex<()>,
     pub(super) guide_start: tokio::sync::Mutex<()>,
+    pub(super) pairing: std::sync::OnceLock<crate::launch::PairingEndpoint>,
     pub(super) usage: crate::usage::Service,
     pub(crate) session_candidates: crate::agent_sessions::Selections,
 }
@@ -377,6 +378,7 @@ impl Orchestration {
             mcp_launch: tokio::sync::Mutex::new(()),
             guide_start: tokio::sync::Mutex::new(()),
             usage: crate::usage::Service::default(),
+            pairing: Default::default(),
             session_candidates: Default::default(),
         });
         result.start_scheduler();

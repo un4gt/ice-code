@@ -47,6 +47,7 @@ pub use list::{draft_heading, recent_project};
 pub const SEARCH: &str = "sidebar-search";
 
 const COLLAPSED_WIDTH: f32 = 46.0;
+const LIST_INSET: f32 = 8.0;
 // Matches T3 Code's `SIDEBAR_WIDTH` (`16rem` = 204.8px logical / 256px at 125% DPI).
 const MIN_EXPANDED_WIDTH: f32 = style::rem(16.0);
 const MAX_EXPANDED_WIDTH: f32 = style::rem(16.5);
@@ -429,6 +430,11 @@ impl Sidebar {
         let expanded = self.expanded_width(window_width);
         self.last_expanded_width.set(expanded);
         motion::lerp(COLLAPSED_WIDTH, expanded, self.expand_progress())
+    }
+
+    pub fn thread_list_span(&self, window_width: f32) -> std::ops::Range<f32> {
+        // The sidebar reserves one logical pixel for its right divider.
+        LIST_INSET..self.expanded_width(window_width) - 1.0 - LIST_INSET
     }
 
     pub fn hold_jump_modifier(&mut self, held: bool) {
@@ -1104,14 +1110,7 @@ impl Sidebar {
         });
 
         let projects = self.project_accordion(view, now, body_cs);
-        let actions = container(projects)
-            .padding(Padding {
-                top: 4.0,
-                right: 8.0,
-                bottom: 4.0,
-                left: 8.0,
-            })
-            .width(Fill);
+        let actions = container(projects).padding([4.0, LIST_INSET]).width(Fill);
         let strip = view.environments.as_ref().map(|overview| {
             overview
                 .strip(self.last_expanded_width.get(), body_cs)
@@ -1125,9 +1124,10 @@ impl Sidebar {
         column![
             strip,
             actions,
-            scrolling::vertical(self.list(view, now, body_cs).padding([0, 8]), |scroll| {
-                scroll.id("thread-list").width(Fill).height(Fill)
-            }),
+            scrolling::vertical(
+                self.list(view, now, body_cs).padding([0.0, LIST_INSET]),
+                |scroll| scroll.id("thread-list").width(Fill).height(Fill)
+            ),
             prompt,
             style::hairline_h(body_cs.sidebar_divider, 10.0),
             footer,

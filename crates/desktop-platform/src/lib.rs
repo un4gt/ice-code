@@ -12,6 +12,8 @@ pub mod memory;
 #[cfg(windows)]
 pub mod native;
 pub mod notifications;
+#[cfg(windows)]
+pub mod private_data;
 pub mod updates;
 
 #[derive(Clone, Debug)]

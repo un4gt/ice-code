@@ -72,6 +72,11 @@ fn main() -> ExitCode {
             .and_then(launch::run),
         Some(Commands::Desktop(args)) => args.run(log_level),
         Some(Commands::App(args)) => args.run(log_level),
+        Some(Commands::Pair {
+            base_dir,
+            probe,
+            json,
+        }) => launch::pair(base_dir, probe, json),
         Some(Commands::Thread(args)) => match args.run() {
             Ok(code) => return code,
             Err(error) => Err(error),

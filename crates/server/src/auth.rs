@@ -115,7 +115,7 @@ impl BrowserAuth {
         }
         migration.commit().map_err(io::Error::other)?;
         let auth = Arc::new(Self {
-            cookie_name: format!("ice_session_{port}"),
+            cookie_name: ice::sharing::session_cookie_name(port),
             db: Mutex::new(db),
             remote_reachable: AtomicBool::new(false),
             public_origin: watch::Sender::new(None),

@@ -1,4 +1,4 @@
-use super::{Client, Duration, Method, Options, Remote, header};
+use super::{Duration, Method, Remote, header};
 use ice::client::{
     AgentScan, ImportedSession, MigrationPreview, MigrationProbe, MigrationTarget, SessionMigration,
 };
@@ -111,18 +111,14 @@ impl ice_session::SessionService for Remote {
             .origin
             .join("/api/orchestration/session-migrations")
             .map_err(io::Error::other)?;
-        let response = Client::new(Options {
-            use_env_proxy: true,
-            follow_redirects: false,
-            timeout: Some(Duration::from_secs(60)),
-            ..Default::default()
-        })?
-        .request(Method::POST, url)
-        .header(header::COOKIE, self.cookie.as_ref())
-        .header("x-t3-orchestration-protocol", "2")
-        .json(&body)
-        .send()
-        .await?;
+        let response = self
+            .http(Duration::from_secs(60))?
+            .request(Method::POST, url)
+            .header(header::COOKIE, self.cookie.as_ref())
+            .header("x-t3-orchestration-protocol", "2")
+            .json(&body)
+            .send()
+            .await?;
         let status = response.status();
         let bytes = self.download_bytes(response, 8192).await?;
         if !status.is_success() {

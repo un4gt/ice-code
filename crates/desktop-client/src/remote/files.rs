@@ -1,6 +1,5 @@
 use std::{io, time::Duration};
 
-use ice::http::{Client, Options};
 use serde_json::json;
 
 use super::Remote;
@@ -90,12 +89,7 @@ impl Remote {
         self.ensure_online()?;
         // A shared host needs its own session cookie to route the grant.
         // Only send it to the validated origin, with redirects disabled.
-        let client = Client::new(Options {
-            use_env_proxy: true,
-            follow_redirects: false,
-            timeout: Some(Duration::from_secs(30)),
-            ..Options::default()
-        })?;
+        let client = self.http(Duration::from_secs(30))?;
         let unavailable = || io::Error::other("Could not read the file from this environment");
         let response = client
             .get(url)
@@ -116,17 +110,13 @@ impl Remote {
             .map_err(|_| io::Error::other("Invalid server URL"))?
             .clear()
             .extend(["api", "orchestration", "threads", thread_id, "export.md"]);
-        let response = Client::new(Options {
-            use_env_proxy: true,
-            follow_redirects: false,
-            timeout: Some(Duration::from_secs(60)),
-            ..Options::default()
-        })?
-        .get(url)
-        .header(ice::http::header::COOKIE, self.cookie.as_ref())
-        .header("x-t3-orchestration-protocol", "2")
-        .send()
-        .await?;
+        let response = self
+            .http(Duration::from_secs(60))?
+            .get(url)
+            .header(ice::http::header::COOKIE, self.cookie.as_ref())
+            .header("x-t3-orchestration-protocol", "2")
+            .send()
+            .await?;
         let content_type = response
             .headers()
             .get(ice::http::header::CONTENT_TYPE)

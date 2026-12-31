@@ -2,8 +2,11 @@ use std::time::Duration;
 
 use ice::orchestration::{RunStatus, Thread};
 use ice::provider::ProviderCatalogs;
-use iced::Element;
-use shadcn_iced::sonner::{Kind, Position, Toast, toaster};
+use iced::{Element, widget::Space};
+use shadcn_iced::{
+    primitive::{Layer, layer::Animation},
+    sonner::{Kind, Position, Toast, toaster},
+};
 use uuid::Uuid;
 
 use super::{Message, composer::Notice, i18n, transcript};
@@ -123,9 +126,15 @@ impl Notifications {
     }
 
     pub(super) fn overlay<'a>(&self, base: Element<'a, Message>) -> Element<'a, Message> {
-        toaster(base, &self.toasts, Message::DismissNotification)
+        // Sonner's non-modal layer sorts below modal siblings. Nest it so iced
+        // paints it last and routes clicks to it before the dialog backdrop.
+        let notices = toaster(Space::new(), &self.toasts, Message::DismissNotification)
             .position(Position::BottomRight)
-            .close_button(true)
+            .close_button(true);
+        Layer::new(base, notices, !self.toasts.is_empty())
+            .modal(false)
+            .backdrop(None)
+            .animation(Animation::None)
             .into()
     }
 }

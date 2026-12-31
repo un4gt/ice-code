@@ -7,6 +7,7 @@ mod launch;
 mod models;
 mod quota;
 pub mod remote;
+mod ssh;
 
 use std::io;
 
@@ -99,6 +100,14 @@ pub enum Message {
     Antigravity(antigravity::Message),
     Select(String),
     Pairing(String),
+    ToggleSsh,
+    SshHosts(Vec<String>),
+    SshTarget(String),
+    ConnectSsh,
+    InstallSsh(uuid::Uuid),
+    SshPaired(uuid::Uuid, Result<ice_ssh::Pairing<remote::Remote>, String>),
+    CancelSsh,
+    TunnelReady(u64, Result<remote::Remote, std::sync::Arc<io::Error>>),
     Connect,
     Disconnect(u64),
     Remote(Option<u64>),
@@ -107,7 +116,11 @@ pub enum Message {
     Managed(remote::Remote),
     RefreshRemote,
     Paired(Result<remote::Remote, String>),
-    RemoteSnapshot(u64, Result<Box<remote::Snapshot>, String>),
+    Restored(Result<Vec<(uuid::Uuid, remote::Remote)>, String>),
+    RemoteSnapshot(
+        u64,
+        Result<Box<remote::Snapshot>, std::sync::Arc<io::Error>>,
+    ),
     Project(Option<String>),
     Inherit(String),
     ModelFilter(String),
@@ -186,6 +199,10 @@ pub(super) struct Editor {
     held_groups: std::collections::BTreeMap<String, models::Group>,
     accent_open: bool,
     pairing: String,
+    ssh_open: bool,
+    ssh_target: String,
+    ssh_hosts: Vec<String>,
+    pub(super) ssh: ssh::State,
     connecting: bool,
     connections: connections::Connections,
     selected: Option<String>,
@@ -262,14 +279,24 @@ impl Editor {
         let t = i18n::providers();
         let mut rows = column![];
         for (&id, connection) in &self.connections.entries {
-            let label = connection
-                .snapshot
-                .as_ref()
-                .map_or(t.connecting, |s| &s.label);
+            let label = if let Some(reason) = &connection.ssh_error {
+                format!("{} · {reason}", connection.remote.host())
+            } else {
+                match &connection.snapshot {
+                    Some(snapshot) if connection.remote.ssh_target().is_some() => {
+                        format!("{} · {}", snapshot.label, connection.remote.host())
+                    }
+                    Some(snapshot) => snapshot.label.clone(),
+                    None if connection.retries > 0 => {
+                        format!("{} · {}", connection.remote.host(), t.retrying_connection)
+                    }
+                    None => format!("{} · {}", connection.remote.host(), t.connecting),
+                }
+            };
             rows = rows
                 .push(setting(
                     t.remote_environment,
-                    label.to_owned(),
+                    label,
                     style::control(t.disconnect, ButtonStyle::Quiet).on_press_maybe(
                         self.pending
                             .is_empty()
@@ -278,30 +305,92 @@ impl Editor {
                 ))
                 .push(separator());
         }
-        rows.push(setting(
-            t.remote_environment,
-            t.connect_pairing_desc,
-            row![
-                input(t.pairing_url_placeholder, &self.pairing)
-                    .secure(true)
-                    .on_input(|value| message(Message::Pairing(value)))
-                    .width(210),
-                style::control(
-                    if self.connecting {
-                        t.connecting
-                    } else {
-                        t.connect
-                    },
-                    ButtonStyle::Quiet
-                )
+
+        let ssh_busy = self.ssh.busy();
+        let mode = |label: &'static str, ssh: bool| {
+            let selected = self.ssh_open == ssh;
+            let variant = if selected {
+                ButtonStyle::Plain
+            } else {
+                ButtonStyle::Quiet
+            };
+            let button = style::control(label, variant)
+                .size(Size::Xs)
+                .text_size(text_xs())
+                .height(rem(1.5))
                 .on_press_maybe(
-                    (!self.connecting && !self.pairing.is_empty())
-                        .then(|| message(Message::Connect))
-                )
-            ]
-            .spacing(6),
-        ))
-        .into()
+                    (!selected && !ssh_busy && !self.connecting)
+                        .then(|| message(Message::ToggleSsh)),
+                );
+            container(button).style(move |theme| ice_ui::segmented_item(theme, selected, false))
+        };
+        rows = rows.push(setting(
+            t.remote_environment,
+            if self.ssh_open {
+                t.ssh_desc
+            } else {
+                t.connect_pairing_desc
+            },
+            container(row![mode(t.pairing_url_placeholder, false), mode("SSH", true)].spacing(2))
+                .padding(2)
+                .style(ice_ui::segmented_track),
+        ));
+
+        // Match the small host selector. The input has a fixed 20 px line box.
+        let height = rem(1.75).max(22.0);
+        let action = |label: &'static str| {
+            style::control(label, ButtonStyle::Outline)
+                .size(Size::Xs)
+                .text_size(text_sm())
+                .height(height)
+        };
+        let mut controls = row![].spacing(rem(0.5)).align_y(Center);
+        let field = if self.ssh_open {
+            if !self.ssh_hosts.is_empty() {
+                controls = controls.push(
+                    select(None, |value: String| message(Message::SshTarget(value)))
+                        .options(self.ssh_hosts.clone())
+                        .placeholder(t.ssh_aliases)
+                        .width(rem(8.0))
+                        .disabled(ssh_busy),
+                );
+            }
+            input(t.ssh_target, &self.ssh_target)
+                .on_input(|value| message(Message::SshTarget(value)))
+                .on_submit(message(Message::ConnectSsh))
+        } else {
+            input(t.pairing_url_placeholder, &self.pairing)
+                .secure(true)
+                .on_input(|value| message(Message::Pairing(value)))
+        };
+        controls = controls.push(
+            field
+                .width(Fill)
+                .padding([(height - 20.0) / 2.0, rem(0.625)]),
+        );
+        if ssh_busy {
+            controls = controls
+                .push(ui_text(self.ssh.status()).size(text_xs()))
+                .push(action(i18n::common().cancel).on_press(message(Message::CancelSsh)));
+        } else {
+            let connect = if self.ssh_open {
+                (!self.ssh_target.trim().is_empty()).then(|| message(Message::ConnectSsh))
+            } else {
+                (!self.connecting && !self.pairing.is_empty()).then(|| message(Message::Connect))
+            };
+            let label = if self.connecting {
+                t.connecting
+            } else {
+                t.connect
+            };
+            controls = controls.push(
+                action(label)
+                    .disabled(connect.is_none())
+                    .on_press_maybe(connect),
+            );
+        }
+        rows.push(container(controls).padding(Padding::from([0.0, rem(1.0)]).bottom(rem(0.75))))
+            .into()
     }
 
     fn select_environment(&mut self, remote: Option<u64>) {
@@ -511,9 +600,9 @@ impl Settings {
         }
     }
 
-    pub(super) fn update_provider(&mut self, message: Message) -> Action {
+    pub(super) fn update_provider(&mut self, event: Message) -> Action {
         let editor = &mut self.provider_editor;
-        match message {
+        match event {
             Message::Antigravity(event) => {
                 return match editor.antigravity.update(
                     event,
@@ -532,6 +621,63 @@ impl Settings {
                 Err(error) => self.set_error(error),
             },
             Message::Reconnect(id) => return editor.reconnect(id),
+            Message::TunnelReady(id, result) => match editor.tunnel_ready(id, result) {
+                Ok(action) => return action,
+                Err(error) => self.set_error(error),
+            },
+            Message::ToggleSsh if editor.ssh.busy() || editor.connecting => {}
+            Message::ToggleSsh => {
+                editor.ssh_open = !editor.ssh_open;
+                if editor.ssh_open {
+                    return Action::Task(iced::Task::perform(
+                        async { tokio::task::spawn_blocking(ice_ssh::discover).await },
+                        |hosts| message(Message::SshHosts(hosts.unwrap_or_default())),
+                    ));
+                }
+            }
+            Message::SshHosts(mut hosts) => {
+                let connected = editor
+                    .connections
+                    .entries
+                    .values()
+                    .filter(|connection| connection.online)
+                    .filter_map(|connection| connection.remote.ssh_target())
+                    .map(ToString::to_string)
+                    .collect::<std::collections::BTreeSet<_>>();
+                hosts.retain(|host| !connected.contains(host));
+                editor.ssh_hosts = hosts;
+            }
+            Message::SshTarget(value) => {
+                if !editor.ssh.busy() {
+                    editor.ssh_target = value;
+                }
+            }
+            Message::CancelSsh => {
+                editor.ssh = ssh::State::Idle;
+            }
+            Message::InstallSsh(id) => return editor.ssh.confirm(id),
+            Message::ConnectSsh if editor.ssh_open && !editor.ssh.busy() && !editor.connecting => {
+                let target = match editor.ssh_target.parse::<ice_ssh::Target>() {
+                    Ok(target) => target,
+                    Err(error) => {
+                        self.set_error(error.to_string());
+                        return Action::None;
+                    }
+                };
+                if let Some((&id, _)) = editor.connections.entries.iter().find(|(_, connection)| {
+                    connection.online && connection.remote.ssh_target() == Some(&target)
+                }) {
+                    self.select_connection(Some(id));
+                    return Action::None;
+                }
+                return editor.ssh.start(target);
+            }
+            Message::ConnectSsh => {}
+            Message::SshPaired(attempt, result) => {
+                if let Some(result) = editor.ssh.finish(attempt, result) {
+                    return self.update_provider(Message::Paired(result));
+                }
+            }
             #[cfg(windows)]
             Message::Managed(remote) => {
                 if self
@@ -540,16 +686,34 @@ impl Settings {
                     .as_ref()
                     .is_some_and(|current| current.same_session(&remote))
                 {
-                    return editor.attach(remote, true, false);
+                    return Action::Task(editor.attach(remote, connections::Source::Managed));
                 }
             }
             Message::Paired(result) => {
                 editor.connecting = false;
                 match result {
-                    Ok(remote) => return editor.attach(remote, false, true),
+                    Ok(remote) => {
+                        if remote.ssh_target().is_some() {
+                            editor.ssh_open = false;
+                            editor.ssh_target.clear();
+                        }
+                        return Action::Task(editor.attach(remote, connections::Source::Manual));
+                    }
                     Err(error) => self.set_error(error),
                 }
             }
+            Message::Restored(result) => match result {
+                Ok(remotes) => {
+                    let local = editor.connections.local;
+                    return Action::Task(iced::Task::batch(remotes.into_iter().filter_map(
+                        |(id, remote)| {
+                            (Some(id) != local)
+                                .then(|| editor.attach(remote, connections::Source::Restored(id)))
+                        },
+                    )));
+                }
+                Err(error) => self.set_error(error),
+            },
             Message::Saved(ticket, result) => {
                 let pending = ticket.and_then(|ticket| editor.pending.remove(&ticket));
                 match (pending, result) {
@@ -610,7 +774,14 @@ impl Settings {
             }
             Message::Connect => {}
             Message::Pairing(value) => editor.pairing = value,
-            Message::Disconnect(id) => editor.remove_connection(id),
+            Message::Disconnect(id) => {
+                if let Err(error) = editor.disconnect(id) {
+                    self.set_error(format!(
+                        "{} ({error})",
+                        i18n::providers().forget_connection_failed
+                    ));
+                }
+            }
             Message::Remote(remote) => {
                 self.select_connection(remote);
             }

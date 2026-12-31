@@ -1,7 +1,10 @@
 mod chat;
 mod delta;
 mod files;
+mod saved;
 mod sessions;
+mod ssh;
+pub use saved::SavedConnections;
 pub mod terminal;
 pub mod usage;
 
@@ -28,6 +31,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[derive(Clone)]
 pub struct Remote {
     origin: std::sync::Arc<Url>,
+    ssh: Option<ssh::Route>,
     cookie: std::sync::Arc<str>,
     expires_at: Option<i64>,
     permissions: std::sync::Arc<[String]>,
@@ -115,6 +119,9 @@ impl Remote {
     }
 
     pub fn host(&self) -> String {
+        if let Some(route) = &self.ssh {
+            return format!("SSH · {}", route.target);
+        }
         self.origin.authority().to_owned()
     }
 
@@ -134,7 +141,9 @@ impl Remote {
     }
 
     fn ensure_online(&self) -> io::Result<()> {
-        if self.offline.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.offline.load(std::sync::atomic::Ordering::Relaxed)
+            || self.ssh.as_ref().is_some_and(|route| !route.alive())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "Remote environment is offline",
@@ -144,7 +153,9 @@ impl Remote {
     }
 
     pub fn same_session(&self, other: &Self) -> bool {
-        self.origin == other.origin && self.cookie == other.cookie
+        self.origin == other.origin
+            && self.cookie == other.cookie
+            && self.ssh_target() == other.ssh_target()
     }
 
     pub async fn pair(link: String) -> io::Result<Self> {
@@ -168,11 +179,11 @@ impl Remote {
         origin.set_fragment(None);
         origin.set_query(None);
         origin.set_path("/");
-        let client = Client::new(Options {
-            use_env_proxy: true,
-            timeout: Some(Duration::from_secs(12)),
-            ..Options::default()
-        })?;
+        Self::exchange(origin, &token, None).await
+    }
+
+    async fn exchange(origin: Url, token: &str, ssh: Option<ssh::Route>) -> io::Result<Self> {
+        let client = ssh::http(ssh.as_ref(), Duration::from_secs(12))?;
         let mut res = client
             .request(
                 Method::POST,
@@ -213,8 +224,20 @@ impl Remote {
                 .unwrap_or(&session["scopes"])
                 .clone(),
         )?;
-        Ok(Self {
+        let mut remote = Self::session(origin, cookie, expires_at, permissions);
+        remote.ssh = ssh;
+        Ok(remote)
+    }
+
+    fn session(
+        origin: Url,
+        cookie: String,
+        expires_at: Option<i64>,
+        permissions: Vec<String>,
+    ) -> Self {
+        Self {
             origin: origin.into(),
+            ssh: None,
             cookie: cookie.into(),
             expires_at,
             permissions: permissions.into(),
@@ -222,7 +245,7 @@ impl Remote {
             offline: Default::default(),
             project_edits: Default::default(),
             browser_previews: Default::default(),
-        })
+        }
     }
 
     /// Exchange a single-use credential for a separate session with only the
@@ -237,10 +260,13 @@ impl Remote {
         scopes: Vec<String>,
     ) -> io::Result<(Url, String, Option<i64>)> {
         self.ensure_online()?;
-        let client = Client::new(Options {
-            timeout: Some(Duration::from_secs(12)),
-            ..Options::default()
-        })?;
+        let client = match self.forwarded_port() {
+            Some(port) => Client::loopback(Duration::from_secs(12), port)?,
+            None => Client::new(Options {
+                timeout: Some(Duration::from_secs(12)),
+                ..Options::default()
+            })?,
+        };
         let url = self
             .origin
             .join("api/auth/pairing-token")
@@ -266,9 +292,12 @@ impl Remote {
         let link: Credential = serde_json::from_slice(&body)
             .map_err(|_| io::Error::other("The server did not issue a browser pairing link"))?;
         self.ensure_online()?;
-        let mut url = self.origin.join("pair").map_err(io::Error::other)?;
-        url.set_fragment(Some(&format!("token={}", link.credential)));
-        let guest = Self::pair(url.to_string()).await?;
+        let guest = Self::exchange(
+            self.origin.as_ref().clone(),
+            &link.credential.to_string(),
+            self.ssh.clone(),
+        )
+        .await?;
         Ok((
             guest.origin.as_ref().clone(),
             guest.cookie.to_string(),
@@ -302,11 +331,7 @@ impl Remote {
                 &reply.to_string(),
             ]);
         url.query_pairs_mut().append_pair("path", path);
-        let client = Client::new(Options {
-            use_env_proxy: true,
-            timeout: Some(Duration::from_secs(15)),
-            ..Options::default()
-        })?;
+        let client = self.http(Duration::from_secs(15))?;
         let mut response = client
             .get(url)
             .header(header::COOKIE, self.cookie.as_ref())
@@ -340,6 +365,14 @@ impl Remote {
             .as_str()
             .into_client_request()
             .map_err(io::Error::other)?;
+        if let Some(port) = self.forwarded_port() {
+            request.headers_mut().insert(
+                "host",
+                format!("127.0.0.1:{port}")
+                    .parse()
+                    .map_err(io::Error::other)?,
+            );
+        }
         request
             .headers_mut()
             .insert("Cookie", self.cookie.parse().map_err(io::Error::other)?);
@@ -422,8 +455,19 @@ impl Remote {
     }
 
     pub fn watch(self) -> impl Stream<Item = Result<Snapshot, String>> {
+        self.watch_environment(None)
+            .map(|result| result.map_err(|error| error.to_string()))
+    }
+
+    pub fn watch_environment(
+        self,
+        expected: Option<uuid::Uuid>,
+    ) -> impl Stream<Item = io::Result<Snapshot>> {
         iced::stream::channel(4, async move |mut output| {
             let result: io::Result<()> = async {
+                if let Some(id) = expected {
+                    self.verify_environment(id).await?;
+                }
                 let mut socket = self.socket().await?;
                 request(&mut socket, 1, "subscribeServerConfig", json!({})).await?;
                 request(
@@ -435,8 +479,17 @@ impl Remote {
                 .await?;
                 let mut state = Snapshot::default();
                 let mut shell = delta::Model::default();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
                 loop {
-                    let received = receive(&mut socket).await?;
+                    let awaiting_restore = expected.is_some()
+                        && (state.label.is_empty() || state.notification_threads.is_none());
+                    let received = if awaiting_restore {
+                        tokio::time::timeout_at(deadline, receive(&mut socket))
+                            .await
+                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Remote snapshot timed out"))??
+                    } else {
+                        receive(&mut socket).await?
+                    };
                     let values = received["values"]
                         .as_array()
                         .ok_or_else(|| io::Error::other("Remote subscription ended"))?;
@@ -494,7 +547,7 @@ impl Remote {
             }
             .await;
             if let Err(error) = result {
-                let _ = output.send(Err(error.to_string())).await;
+                let _ = output.send(Err(error)).await;
             }
         })
     }

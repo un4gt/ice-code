@@ -3810,6 +3810,146 @@ async fn draft_menu_and_settings_keep_their_layout_when_resized()
         "project".into(),
         "Last conversation".into(),
         ModelSelection {
+#[tokio::test]
+#[ignore = "requires ICE_TEST_SSH_INSTALL_TARGET with an empty, disposable Linux home and a bundled server"]
+async fn ssh_installation_waits_for_consent_then_connects() -> Result<(), Box<dyn std::error::Error>>
+{
+    use ice_desktop_settings::{
+        Action, Message as SettingsMessage, Page, providers::Message as Provider,
+    };
+    use iced::futures::StreamExt;
+
+    async fn next(action: Action) -> Result<SettingsMessage, Box<dyn std::error::Error>> {
+        let Action::Task(task) = action else {
+            return Err("missing SSH task".into());
+        };
+        let mut stream = iced_runtime::task::into_stream(task).ok_or("missing SSH stream")?;
+        let event = tokio::time::timeout(std::time::Duration::from_secs(90), stream.next()).await?;
+        let Some(iced_runtime::Action::Output(message)) = event else {
+            return Err("missing SSH result".into());
+        };
+        Ok(message)
+    }
+
+    let target = std::env::var("ICE_TEST_SSH_INSTALL_TARGET")?;
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let state = Backend::default();
+    let workbench = Workbench::default();
+    let mut ui = Interface::new(Size::new(1100.0, 720.0)).await?;
+    settings.show(None);
+    settings.update(SettingsMessage::Page(Page::Environments));
+    let provider = SettingsMessage::Provider;
+    settings.update(provider(Provider::ToggleSsh));
+    settings.update(provider(Provider::SshTarget(target)));
+    for cancel in [true, false] {
+        let event = next(settings.update(provider(Provider::ConnectSsh))).await?;
+        let SettingsMessage::Provider(Provider::SshPaired(attempt, _)) = &event else {
+            return Err("expected SSH response".into());
+        };
+        let confirm = provider(Provider::InstallSsh(*attempt));
+        assert!(matches!(settings.update(event), Action::None));
+        assert_eq!(settings.take_error(), None);
+        let (labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+        assert!(labels.at(i18n::providers().ssh_install_connect).is_some());
+        assert!(settings.connections().is_empty());
+        if cancel {
+            settings.dismiss();
+            assert!(settings.is_open());
+            assert!(matches!(settings.update(confirm), Action::None));
+            continue;
+        }
+        let install = settings.update(confirm.clone());
+        assert!(matches!(settings.update(confirm), Action::None));
+        let paired = next(install).await?;
+        let subscribe = settings.update(paired);
+        assert_eq!(settings.take_error(), None);
+        settings.update(next(subscribe).await?);
+        assert_eq!(settings.take_error(), None);
+        assert!(settings.active_connection().is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_error_is_visible_and_dismissible_above_the_dialog()
+-> Result<(), Box<dyn std::error::Error>> {
+    use iced::advanced::Renderer as _;
+
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let state = Backend::default();
+    let mut workbench = Workbench::default();
+    let mut ui = Interface::new(Size::new(1350.0, 720.0)).await?;
+    settings.show(None);
+    settings.update(crate::app::settings::Message::Page(
+        crate::app::settings::Page::Environments,
+    ));
+    let frame = |ui: &mut Interface, workbench: &Workbench| {
+        ui.renderer.reset(Rectangle::with_size(ui.viewport));
+        let (labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+        let pixels = ui.renderer.screenshot(
+            Size::new(ui.viewport.width as u32, ui.viewport.height as u32),
+            1.0,
+            settings.app_theme.colors().background,
+        );
+        (labels, pixels)
+    };
+    let (_, before) = frame(&mut ui, &workbench);
+    let detail = "Could not connect to the Linux server";
+    workbench.show_settings_error(detail.into());
+    ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let (labels, after) = frame(&mut ui, &workbench);
+    let dialog = labels.containers[&Id::from("settings-dialog")];
+    let text = labels.text_bounds(detail).ok_or("missing error details")?;
+    let overlap = dialog
+        .intersection(&text)
+        .ok_or("expected overlap with settings")?;
+    let changed = (overlap.y as usize..(overlap.y + overlap.height) as usize).any(|y| {
+        let offset = (y * ui.viewport.width as usize + overlap.x as usize) * 4;
+        let row = offset..offset + overlap.width as usize * 4;
+        before[row.clone()] != after[row]
+    });
+    assert!(changed, "settings obscured the notification text");
+    let close = labels
+        .focusable
+        .into_iter()
+        .find(|point| point.x > ui.viewport.width - 85.0 && point.y > ui.viewport.height - 150.0)
+        .ok_or("missing notification close button")?;
+    assert!(!dialog.contains(close));
+    for event in [
+        mouse::Event::CursorMoved { position: close },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        let (_, messages) = ui.prepare(
+            workbench.view(&state, &settings, ui.viewport, false),
+            Some((Event::Mouse(event), close)),
+        );
+        for message in messages {
+            assert!(!matches!(
+                message,
+                Message::Settings(crate::app::settings::Message::Dismiss)
+            ));
+            let _ = workbench.update(message, &state, &mut settings);
+        }
+    }
+    let redraw = Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now() + std::time::Duration::from_millis(250),
+    ));
+    let (_, messages) = ui.prepare(
+        workbench.view(&state, &settings, ui.viewport, false),
+        Some((redraw, close)),
+    );
+    for message in messages {
+        let _ = workbench.update(message, &state, &mut settings);
+    }
+    assert!(settings.is_open());
+    assert!(workbench.notifications.last_toast().is_none());
+    Ok(())
+}
+
             instance_id: "codex".into(),
             model: "test".into(),
         },
@@ -5169,7 +5309,6 @@ fn render_workbench_frame(
 
     let cs = settings.app_theme.colors();
     let theme = settings.app_theme.theme();
-    let mut element = workbench.view(state, settings, ui.viewport, false);
     ui.tree.diff(element.as_widget());
     let widget = element.as_widget_mut();
     let viewport = Rectangle::with_size(ui.viewport);
@@ -5188,7 +5327,7 @@ fn render_workbench_frame(
             text_color: cs.text,
         },
         layout,
-        mouse::Cursor::Unavailable,
+        cursor,
         &viewport,
     );
     let width = ui.viewport.width.round() as u32;
@@ -5253,6 +5392,16 @@ async fn remote_workspace_uses_the_local_desktop_theme_across_snapshot_and_mode_
         ..Default::default()
     };
     let refreshed = render_workbench_frame(&mut ui, wb, backend, &settings)?;
+) -> Result<image::RgbaImage, Box<dyn std::error::Error>> {
+    let element = workbench.view(state, settings, ui.viewport, false);
+    render_frame(ui, settings, element, mouse::Cursor::Unavailable)
+}
+
+fn render_frame<M>(
+    ui: &mut Interface,
+    settings: &Settings,
+    mut element: Element<'_, M>,
+    cursor: mouse::Cursor,
     assert!(
         light == refreshed,
         "remote preferences changed the desktop palette"
@@ -6278,6 +6427,95 @@ async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
         };
         let first = label(&labels, "app", "Windows").ok_or("missing Windows")?;
         let long = label(&labels, long_project, "Windows").ok_or("missing long project")?;
+#[tokio::test]
+async fn environment_popup_follows_sidebar_and_highlights_through_pin()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice_desktop_environments::{Event as Env, Item, Kind, Mode, Overview, State};
+    use uuid::Uuid;
+
+    load_desktop_fonts()?;
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    settings.preferences.appearance = style::Appearance::Forest;
+    settings.sync_theme(&Default::default());
+    let mut state = State::default();
+    state.open(Mode::More);
+    let item = |kind, name: &str, host: &str, thread: &str| Item {
+        id: Uuid::new_v4(),
+        kind,
+        name: name.into(),
+        host: host.into(),
+        last_thread: thread.into(),
+        running: 0,
+        waiting: 0,
+        online: true,
+    };
+    let wsl = item(Kind::Wsl, "WSL", "Ubuntu-24.04", "测试环境切换");
+    let active = wsl.id;
+    let overview = Overview {
+        items: vec![
+            item(Kind::Local, "Windows", "WORKSTATION", "整理本地变更"),
+            wsl,
+            item(
+                Kind::Remote,
+                "Build server",
+                "SSH · linux",
+                "Review changes",
+            ),
+        ],
+        active,
+        pins: &[],
+        state: &state,
+    };
+    let viewport = Size::new(980.0, 470.0);
+    let mut ui = Interface::new(viewport).await?;
+    let mut wb = Workbench::default();
+    for width in [244.0, 304.0, 420.0] {
+        wb.sidebar.environment_width = Some(width);
+        let span = wb.sidebar.thread_list_span(viewport.width);
+        let picker = || {
+            overview
+                .picker(viewport, span.clone(), settings.app_theme.colors())
+                .ok_or("missing picker")
+        };
+        let (layout, _) = ui.prepare(picker()?, None);
+        let position = layout.at("WSL").ok_or("missing WSL")?;
+        let pin = layout
+            .focusable
+            .iter()
+            .copied()
+            .filter(|point| (point.y - position.y).abs() < 15.0)
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .ok_or("missing pin")?;
+        ui.prepare(
+            picker()?,
+            Some((
+                Event::Mouse(mouse::Event::CursorMoved { position }),
+                position,
+            )),
+        );
+        let image = render_frame(
+            &mut ui,
+            &settings,
+            picker()?,
+            mouse::Cursor::Available(position),
+        )?;
+        // Sample the top padding of the hovered row, clear of text and icons.
+        let y = (pin.y - style::scaled(16.0)) as u32;
+        let margin = image.get_pixel(span.start as u32 + 2, y);
+        assert_eq!(margin, image.get_pixel(span.end as u32 - 3, y));
+        let row = image.get_pixel(position.x as u32, y);
+        assert_ne!(row, margin);
+        assert_eq!(row, image.get_pixel(pin.x as u32, y));
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        ui.prepare(picker()?, Some((press, pin)));
+        let (_, events) = ui.prepare(picker()?, Some((release, pin)));
+        assert!(matches!(events.as_slice(), [Env::Pin(id)] if *id == active));
+    }
+    Ok(())
+}
+
         let second = label(&labels, "tools", "WSL").ok_or("missing WSL")?;
         let capped = label(&labels, "server", long_environment).ok_or("missing remote name")?;
         let project = label(&labels, "server", "server").ok_or("missing remote project")?;

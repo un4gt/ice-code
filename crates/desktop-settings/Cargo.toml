@@ -9,6 +9,7 @@ ice-desktop-client = { path = "../desktop-client" }
 ice-desktop-i18n = { path = "../desktop-i18n" }
 ice-desktop-platform = { path = "../desktop-platform" }
 ice-desktop-syntax = { path = "../desktop-syntax", default-features = false }
+ice-ssh.workspace = true
 ice-ui = { path = "../ui" }
 iced = { workspace = true, features = ["tokio", "advanced-shaping", "image", "qr_code"] }
 iced_renderer = { version = "=0.14.0", features = ["cpui"] }
@@ -21,6 +22,7 @@ shadcn-iced.workspace = true
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tracing.workspace = true
 url.workspace = true
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 

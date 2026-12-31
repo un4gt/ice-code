@@ -3399,6 +3399,7 @@ dependencies = [
  "ice-desktop-i18n",
  "ice-desktop-platform",
  "ice-session",
+ "ice-ssh",
  "ice-ui",
  "iced",
  "image",
@@ -3409,9 +3410,11 @@ dependencies = [
  "serde",
  "serde_json",
  "shadcn-iced",
+ "tempfile",
  "time",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
  "url",
  "uuid",
 ]
@@ -3515,6 +3518,7 @@ dependencies = [
  "url",
  "uuid",
  "windows 0.62.2",
+ "windows-sys 0.61.2",
  "winreg 0.56.0",
  "zbus",
 ]
@@ -3528,6 +3532,7 @@ dependencies = [
  "ice-desktop-i18n",
  "ice-desktop-platform",
  "ice-desktop-syntax",
+ "ice-ssh",
  "ice-ui",
  "iced",
  "iced_renderer",
@@ -3540,6 +3545,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tracing",
  "url",
  "uuid",
 ]
@@ -3862,6 +3868,21 @@ dependencies = [
  "tempfile",
  "windows 0.62.2",
  "winreg 0.56.0",
+]
+
+[[package]]
+name = "ice-ssh"
+version = "0.8.4"
+dependencies = [
+ "glob",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shell-words",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

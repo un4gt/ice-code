@@ -5,9 +5,20 @@ pub struct Text {
     // Environment & scope
     pub remote_environment: &'static str,
     pub connecting: &'static str,
+    pub retrying_connection: &'static str,
     pub disconnect: &'static str,
     pub connect_pairing_desc: &'static str,
+    pub pair_again: &'static str,
+    pub save_connection_failed: &'static str,
+    pub forget_connection_failed: &'static str,
     pub pairing_url_placeholder: &'static str,
+    pub ssh_desc: &'static str,
+    pub ssh_aliases: &'static str,
+    pub ssh_target: &'static str,
+    pub ssh_install_title: &'static str,
+    pub ssh_install_connect: &'static str,
+    pub ssh_installing: &'static str,
+    pub ssh_reconnect: &'static str,
     pub connect: &'static str,
     pub applying_settings_for: &'static str,
     pub scope_on: &'static str,
@@ -183,9 +194,20 @@ pub struct Text {
 const EN: Text = Text {
     remote_environment: "Remote environment",
     connecting: "Connecting…",
+    retrying_connection: "Offline, retrying…",
     disconnect: "Disconnect",
-    connect_pairing_desc: "Connect with the pairing URL printed by ice-server.",
+    connect_pairing_desc: "Paste a pairing link. Desktop reconnects on startup until access expires or you disconnect.",
+    pair_again: "Access expired, was revoked, or the environment changed. Create a new pairing link to reconnect.",
+    save_connection_failed: "Connected, but Desktop could not save this session for the next startup.",
+    forget_connection_failed: "Disconnected, but the saved session could not be removed. Revoke access on the remote device.",
     pairing_url_placeholder: "Pairing URL",
+    ssh_desc: "Connect to Linux with an SSH key. ICE Code asks before installing its server. Disconnecting leaves the server running.",
+    ssh_aliases: "SSH config",
+    ssh_target: "Enter an alias or user@host:port",
+    ssh_install_title: "Install ICE Code Server on the remote host?",
+    ssh_install_connect: "Install and connect",
+    ssh_installing: "Installing…",
+    ssh_reconnect: "Access expired, was revoked, or the SSH destination changed. Verify the host and connect again.",
     connect: "Connect",
     applying_settings_for: "Applying settings for",
     scope_on: "on",
@@ -234,7 +256,7 @@ const EN: Text = Text {
 
     usage_group: "Usage",
     include_other_usage_title: "Include other provider usage",
-    include_other_usage_desc: "By default, Ice counts all native history for providers used in Ice. Turn this on to include unused or disabled providers and other local CLI directories.",
+    include_other_usage_desc: "By default, ICE Code counts the full native history of providers you have used here. Turn this on to include unused or disabled providers and other local CLI directories.",
     compact_idle_title: "Compact idle threads",
     compact_idle_env_desc: "Default idle compaction behavior for Claude instances.",
     compact_idle_instance_desc: "When to compact an idle thread over 200,000 tokens.",
@@ -354,9 +376,20 @@ const EN: Text = Text {
 const ZH_CN: Text = Text {
     remote_environment: "远端运行环境",
     connecting: "连接中…",
+    retrying_connection: "离线，正在重试…",
     disconnect: "断开连接",
-    connect_pairing_desc: "使用 ice-server 输出的配对链接进行连接。",
+    connect_pairing_desc: "粘贴配对链接。授权有效期内，桌面端启动时会自动重连，手动断开后不再恢复。",
+    pair_again: "授权已过期、被撤销或远端环境已更换。请创建新的配对链接重新连接。",
+    save_connection_failed: "已连接，但无法保存本次授权，重启后需要重新配对。",
+    forget_connection_failed: "已断开，但无法删除本机保存的授权。请在远端设备上撤销访问权限。",
     pairing_url_placeholder: "配对链接",
+    ssh_desc: "用 SSH 密钥连接 Linux。需要安装服务端时会先询问，断开后远端服务会继续运行。",
+    ssh_aliases: "SSH 配置",
+    ssh_target: "输入别名或 user@主机:端口",
+    ssh_install_title: "在远端安装 ICE Code Server？",
+    ssh_install_connect: "安装并连接",
+    ssh_installing: "正在安装…",
+    ssh_reconnect: "授权已过期、被撤销或 SSH 目标已更换。请核对主机后重新连接。",
     connect: "连接",
     applying_settings_for: "当前配置范围：",
     scope_on: "位于",
@@ -405,7 +438,7 @@ const ZH_CN: Text = Text {
 
     usage_group: "用量",
     include_other_usage_title: "包含其他 Provider 用量",
-    include_other_usage_desc: "默认统计在 Ice 中用过的 Provider 的全部原生历史。开启后也会统计未使用或已停用的 Provider 及其他本地 CLI 目录。",
+    include_other_usage_desc: "默认统计在 ICE Code 中用过的 Provider 的全部原生历史。开启后也会统计未使用或已停用的 Provider 及其他本地 CLI 目录。",
     compact_idle_title: "压缩空闲会话",
     compact_idle_env_desc: "Claude 实例默认的空闲会话压缩策略。",
     compact_idle_instance_desc: "当空闲会话超过 200,000 tokens 时何时自动压缩。",
@@ -535,6 +568,17 @@ pub struct QuotaResetText {
 }
 
 impl Locale {
+    pub fn ssh_install_description(self, host: &str, arch: &str, path: &str) -> String {
+        match self {
+            Self::En => format!(
+                "No compatible ICE Code Server was found on {host} (Linux {arch}). ICE Code Desktop will copy the bundled server over SSH to {path} and connect automatically. The server listens only on localhost and keeps running after you disconnect."
+            ),
+            Self::ZhCn => format!(
+                "在 {host}（Linux {arch}）上未找到兼容的 ICE Code Server。桌面端会通过 SSH 将随附的服务端复制到 {path}，然后自动连接。服务只监听远端本机，断开连接后仍会运行。"
+            ),
+        }
+    }
+
     pub fn quota_checked_at(self, checked_at: &str, now: time::OffsetDateTime) -> Option<String> {
         use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
         let checked = OffsetDateTime::parse(checked_at, &Rfc3339).ok()?;

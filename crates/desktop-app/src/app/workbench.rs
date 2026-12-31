@@ -2679,13 +2679,14 @@ impl Workbench {
                 }
                 _ => None,
             });
-        gallery::Gallery::overlay(
+        let base = gallery::Gallery::overlay(
             self.gallery.as_ref(),
-            self.notifications.overlay(base),
+            base,
             markdown,
             viewport,
             Message::Gallery,
-        )
+        );
+        self.notifications.overlay(base)
     }
 
     #[allow(clippy::too_many_arguments)]

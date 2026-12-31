@@ -8,8 +8,16 @@ use ice_code_server::{
 use url::Url;
 
 #[derive(Parser)]
-#[command(name = "ice-server", version, about = "Run the local ice code server.")]
+#[command(name = "ice-server", version, about = "Run ICE Code Server locally.")]
 struct Options {
+    /// Return the running environment and a one-time pairing credential over local IPC.
+    #[arg(long)]
+    pair_json: bool,
+
+    /// Inspect the running environment without creating a credential.
+    #[arg(long, requires = "pair_json")]
+    probe: bool,
+
     /// Show how to update ice-server.
     #[arg(long, exclusive = true)]
     update: bool,
@@ -30,7 +38,7 @@ struct Options {
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
 
-    /// ice code data directory. Defaults to ICE_HOME or ~/.ice.
+    /// ICE Code data directory. Defaults to ICE_HOME or ~/.ice.
     #[arg(long)]
     base_dir: Option<PathBuf>,
 
@@ -52,6 +60,9 @@ struct Options {
 
 fn main() -> io::Result<()> {
     let options = Options::parse();
+    if options.pair_json {
+        return ice_code_server::launch::pair(options.base_dir, options.probe, true);
+    }
     if options.update {
         return ice::update::run(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     }

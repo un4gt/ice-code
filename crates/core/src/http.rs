@@ -88,6 +88,7 @@ pub struct Client {
     options: Options,
     pool: HttpPool,
     proxies: Option<Arc<Matcher>>,
+    forwarded_host: Option<String>,
 }
 
 impl Client {
@@ -110,13 +111,28 @@ impl Client {
             pool,
             proxies,
             options,
+            forwarded_host: None,
         })
     }
 
+    /// Keep the listener's authority while dialing the local end of an SSH tunnel.
+    pub fn loopback(timeout: Duration, remote_port: u16) -> io::Result<Self> {
+        let mut client = Self::new(Options {
+            timeout: Some(timeout),
+            ..Options::default()
+        })?;
+        client.forwarded_host = Some(format!("127.0.0.1:{remote_port}"));
+        Ok(client)
+    }
+
     pub fn request(&self, method: Method, url: impl AsRef<str>) -> Request<'_> {
+        let mut builder = hyper::Request::builder().method(method);
+        if let Some(host) = &self.forwarded_host {
+            builder = builder.header(header::HOST, host);
+        }
         Request {
             client: self,
-            builder: hyper::Request::builder().method(method),
+            builder,
             url: Url::parse(url.as_ref()).map_err(io::Error::other),
             body: Ok(Bytes::new()),
             timeout: self.options.timeout,
@@ -201,6 +217,11 @@ impl Request<'_> {
         let options = &self.client.options;
         let deadline = self.timeout.map(|duration| Instant::now() + duration);
         let mut url = self.url?;
+        if self.client.forwarded_host.is_some()
+            && (url.scheme() != "http" || url.host_str() != Some("127.0.0.1"))
+        {
+            return Err(io::Error::other("Expected a loopback tunnel URL"));
+        }
         let mut request = self
             .builder
             .body(Full::new(self.body?))

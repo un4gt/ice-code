@@ -32,6 +32,7 @@ type OpenSession =
 
 pub struct Destination {
     identity: EnvironmentIdentity,
+    forwarded_port: Option<u16>,
     generation: u64,
     open: Box<OpenSession>,
     sessions: Mutex<HashMap<String, Arc<OnceCell<Session>>>>,
@@ -39,6 +40,7 @@ pub struct Destination {
 
 struct Session {
     origin: Url,
+    forwarded_port: Option<u16>,
     cookie: String,
     expires_at: Option<i64>,
     client: http::Client,
@@ -70,10 +72,16 @@ impl Destination {
     {
         Self {
             identity,
+            forwarded_port: None,
             generation,
             open: Box::new(move |scopes| Box::pin(open(scopes))),
             sessions: Default::default(),
         }
+    }
+
+    pub fn with_forwarded_port(mut self, port: Option<u16>) -> Self {
+        self.forwarded_port = port;
+        self
     }
 
     async fn session(&self, client: &auth::Client) -> actix_web::Result<Arc<OnceCell<Session>>> {
@@ -97,13 +105,18 @@ impl Destination {
                 (self.open)(client.scopes.clone()).await.map_err(|_| {
                     ErrorServiceUnavailable("The environment could not authorize these permissions")
                 })?;
-            let http = http::Client::new(http::Options {
-                timeout: Some(Duration::from_secs(60)),
-                ..Default::default()
-            })
+            let timeout = Duration::from_secs(60);
+            let http = match self.forwarded_port {
+                Some(port) => http::Client::loopback(timeout, port),
+                None => http::Client::new(http::Options {
+                    timeout: Some(timeout),
+                    ..Default::default()
+                }),
+            }
             .map_err(ErrorInternalServerError)?;
             Ok::<_, Error>(Session {
                 origin,
+                forwarded_port: self.forwarded_port,
                 cookie,
                 expires_at,
                 client: http,
@@ -628,6 +641,12 @@ async fn websocket(
     })
     .map_err(|_| offline())?;
     let mut upstream = url.as_str().into_client_request().map_err(|_| offline())?;
+    if let Some(port) = session.forwarded_port {
+        upstream.headers_mut().insert(
+            "host",
+            format!("127.0.0.1:{port}").parse().map_err(|_| offline())?,
+        );
+    }
     upstream
         .headers_mut()
         .insert("cookie", session.cookie.parse().map_err(|_| offline())?);

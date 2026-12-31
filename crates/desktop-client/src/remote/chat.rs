@@ -404,7 +404,7 @@ impl Remote {
     }
 
     async fn upload_attachment(&self, path: &std::path::Path) -> io::Result<Value> {
-        use ice::http::{Client, Method, Options, header};
+        use ice::http::{Method, header};
         use tokio::io::AsyncReadExt;
         let name = path
             .file_name()
@@ -439,11 +439,7 @@ impl Remote {
             .append_pair("type", kind)
             .append_pair("mimeType", mime.essence_str())
             .append_pair("sizeBytes", &data.len().to_string());
-        let client = Client::new(Options {
-            use_env_proxy: true,
-            timeout: Some(std::time::Duration::from_secs(120)),
-            ..Default::default()
-        })?;
+        let client = self.http(std::time::Duration::from_secs(120))?;
         let mut response = client
             .request(Method::POST, url)
             .header(header::COOKIE, self.cookie.as_ref())

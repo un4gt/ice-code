@@ -301,8 +301,18 @@ pub(crate) enum Commands {
     Desktop(DesktopArgs),
     /// Open a project in the running ICE Code Desktop app.
     App(AppArgs),
-    /// Mint a pairing token for a running ice code server and print it as a QR code.
-    Pair,
+    /// Print a one-time pairing link for the running Desktop or server.
+    Pair {
+        /// Return machine-readable connection details.
+        #[arg(long)]
+        json: bool,
+        /// Inspect the environment without minting a credential.
+        #[arg(long)]
+        probe: bool,
+        /// Use the same ICE Code data directory as the running server.
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        base_dir: Option<PathBuf>,
+    },
     /// Manage local authentication for headless deployments.
     Auth,
     /// Link other ICE Code environments so agents here can work there.

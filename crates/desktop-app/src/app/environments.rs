@@ -237,6 +237,7 @@ impl Desktop {
                     name: snapshot.label.clone(),
                 };
                 let remote = connection.remote.clone();
+                let forwarded_port = remote.forwarded_port();
                 Some(
                     ice_code_server::sharing::Destination::with_expiring_sessions(
                         identity,
@@ -245,7 +246,8 @@ impl Desktop {
                             let remote = remote.clone();
                             async move { remote.delegated_session_with_expiry(scopes).await }
                         },
-                    ),
+                    )
+                    .with_forwarded_port(forwarded_port),
                 )
             },
         ));

@@ -42,6 +42,10 @@ pub struct Project {
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
+    /// Same-user IPC only. Never expose this operation as a provider tool.
+    Pair {
+        probe: bool,
+    },
     List {
         project: Project,
     },
@@ -307,6 +311,12 @@ async fn execute(service: &Arc<Orchestration>, command: Request) -> Result<Value
     };
     let call = |name: &'static str, args| tools::call(service, &caller, "", name, args);
     match command {
+        Request::Pair { probe } => {
+            let endpoint = service.pairing.get().ok_or_else(|| {
+                Error::invalid("ICE Code is running but its local HTTP listener is not ready")
+            })?;
+            Ok(endpoint.describe(service.environment().id, probe)?)
+        }
         Request::List { project } => {
             let project_id = resolve_project(service, project).await?;
             list(&context, &project_id)

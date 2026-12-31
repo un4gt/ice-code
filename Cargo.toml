@@ -36,6 +36,7 @@ members = [
     "crates/server",
     "crates/server-mcp",
     "crates/session",
+    "crates/ssh",
     "crates/ui",
     "crates/workspace",
 ]
@@ -52,6 +53,7 @@ edition = "2024"
 
 [workspace.dependencies]
 ice-session = { path = "crates/session" }
+ice-ssh = { path = "crates/ssh" }
 iced-virtual-list = { path = "crates/iced-virtual-list" }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 bytes = "1"

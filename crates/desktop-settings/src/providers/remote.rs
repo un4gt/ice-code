@@ -86,7 +86,7 @@ pub(super) fn patch(snapshot: &Snapshot, change: super::Change) -> io::Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{Change, Editor, ProviderState};
+    use crate::providers::{Change, Editor, ProviderState, connections::Source};
     use iced::futures::StreamExt;
     use std::{env, fs, path::Path, process::Stdio};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -139,7 +139,10 @@ mod tests {
                     .next_line()
                     .await?
                     .ok_or_else(|| io::Error::other("Server stopped during startup"))?;
-                if let Some(address) = line.strip_prefix("ice code listening on ") {
+                if let Some(address) = line
+                    .strip_prefix("ICE Code listening on ")
+                    .or_else(|| line.strip_prefix("ice code listening on "))
+                {
                     origin = Some(address.to_owned());
                 }
                 if let Some((_, token)) = line
@@ -164,7 +167,7 @@ mod tests {
                 .ok_or_else(|| io::Error::other("Missing snapshot"))?
                 .map_err(io::Error::other)?;
             let mut connections = Editor::default();
-            let _watch = connections.attach(remote.clone(), true, false);
+            let _watch = connections.attach(remote.clone(), Source::Managed);
             let generation = *connections
                 .connections
                 .entries
@@ -175,11 +178,11 @@ mod tests {
                 .receive(generation, Ok(Box::new(first.clone())))
                 .map_err(io::Error::other)?;
             assert!(connections.connections.active.is_none());
-            let _open = connections.attach(remote.clone(), false, true);
+            let _open = connections.attach(remote.clone(), Source::Manual);
             assert_eq!(connections.connections.active, Some(generation));
             assert_eq!(connections.connections.entries.len(), 1);
             let _retry = connections
-                .receive(generation, Err("offline".into()))
+                .receive(generation, Err(io::Error::other("offline").into()))
                 .map_err(io::Error::other)?;
             assert!(connections.connections.remote().is_none());
             assert!(connections.connections.snapshot().is_some());

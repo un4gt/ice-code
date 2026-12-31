@@ -2,6 +2,7 @@ use super::{Event, Item, Kind, Mode, Overview};
 use ice_desktop_i18n::{self as i18n, Locale};
 use ice_ui::{
     Element,
+    button::{self, Variant},
     ellipsized::sized_label,
     input::input,
     style::{self, ButtonStyle, Colors},
@@ -11,7 +12,7 @@ use iced::{
     Center, Fill, Padding,
     widget::{Column, Space, column, container, mouse_area, opaque, row, scrollable, stack, text},
 };
-use shadcn_iced::{button::Size, icon::lucide};
+use shadcn_iced::{button::Size, icon::lucide, primitive::Pressable};
 
 const ROW_HEIGHT: f32 = 42.0;
 const ROW_GAP: f32 = 2.0;
@@ -350,13 +351,15 @@ impl Overview<'_> {
         } else {
             Some(Event::Select(item.id))
         };
+        let enabled = target.is_some();
         let open = style::control_with(content, ButtonStyle::Plain)
+            .without_background()
             .width(Fill)
             .height(style::scaled(ROW_HEIGHT))
             .padding_x(style::scaled(7.0))
-            .disabled(target.is_none())
+            .disabled(!enabled)
             .on_press_maybe(target);
-        let mut line = row![open].align_y(Center);
+        let mut line = row![open].align_y(Center).width(Fill);
         if mode != Mode::New {
             let (variant, hint) = if self.pins.contains(&item.id) {
                 (ButtonStyle::Selected, label("Unpin", "取消固定"))
@@ -371,21 +374,41 @@ impl Overview<'_> {
                 ))
                 .padding(Padding::ZERO.right(5));
         }
-        let fill = if selected {
+        let selection = selected.then(|| {
             style::mix(
                 cs.accent,
                 cs.surface_overlay,
                 if cs.dark { 0.14 } else { 0.065 },
             )
-        } else {
-            iced::Color::TRANSPARENT
-        };
-        style::surface(line, fill, style::Radius::MD).into()
+        });
+        // The row owns the highlight. Open and Pin keep separate click targets.
+        Pressable::new(line)
+            .width(Fill)
+            .clip_background(true)
+            .style(move |theme, status| {
+                let mut appearance = button::style(theme, status, Variant::Ghost);
+                appearance.border.radius = style::Radius::MD.into();
+                if let Some(fill) = selection {
+                    appearance.background = Some(fill.into());
+                } else if !enabled {
+                    appearance.background = None;
+                }
+                appearance
+            })
+            .into()
     }
 
-    fn picker_header(&self, mode: Mode, match_count: usize, cs: Colors) -> Element<'static, Event> {
+    fn picker_header(
+        &self,
+        mode: Mode,
+        match_count: usize,
+        compact: bool,
+        cs: Colors,
+    ) -> Element<'static, Event> {
         let placeholder = if mode == Mode::New {
             label("New thread in…", "选择新会话的运行环境")
+        } else if mode == Mode::More && (compact || self.items.len() > VISIBLE_ROWS) {
+            label("Search…", "搜索环境")
         } else {
             label("Find by name, host or thread", "搜索环境、主机或上次会话")
         };
@@ -427,14 +450,23 @@ impl Overview<'_> {
             .into()
     }
 
-    pub fn picker(&self, viewport: iced::Size, cs: Colors) -> Option<Element<'static, Event>> {
+    pub fn picker(
+        &self,
+        viewport: iced::Size,
+        thread_list: std::ops::Range<f32>,
+        cs: Colors,
+    ) -> Option<Element<'static, Event>> {
         let mode = self.state.mode?;
         let new = mode == Mode::New;
         let popup = mode == Mode::More;
-        let width =
-            style::scaled(if popup { 344.0 } else { 372.0 }).min((viewport.width - 20.0).max(1.0));
+        let width = if popup {
+            (thread_list.end.min(viewport.width - thread_list.start) - thread_list.start).max(1.0)
+        } else {
+            style::scaled(372.0).min((viewport.width - 20.0).max(1.0))
+        };
         let matches = self.matches();
-        let header = self.picker_header(mode, matches.len(), cs);
+        let compact = width < style::scaled(276.0);
+        let header = self.picker_header(mode, matches.len(), compact, cs);
 
         let mut list = Column::new().spacing(style::scaled(ROW_GAP));
         if matches.is_empty() {
@@ -496,7 +528,7 @@ impl Overview<'_> {
         .spacing(style::scaled(12.0))
         .padding([0, 12])
         .height(style::scaled(32.0));
-        if !new && width >= style::scaled(300.0) && self.previous().is_some() {
+        if !new && !compact && self.previous().is_some() {
             footer = footer.push(Space::new().width(Fill)).push(shortcut(
                 "Ctrl+`",
                 label("Previous", "快速往返"),
@@ -522,7 +554,7 @@ impl Overview<'_> {
             .width(width),
         );
         let position = if popup {
-            container(panel).padding(Padding::ZERO.left(10.0).top(top))
+            container(panel).padding(Padding::ZERO.left(thread_list.start).top(top))
         } else {
             container(panel).center(Fill)
         };

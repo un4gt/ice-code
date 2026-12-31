@@ -1042,3 +1042,108 @@ async fn usage_button_loads_the_remote_cache_then_scans_with_diagnostics_permiss
     local.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn manual_remote_survives_restart_until_disconnect_or_revocation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice_code_server::{local::Session, sharing::Sharing};
+    use ice_desktop_settings::{Action, Message, providers::Message as Provider};
+    use iced::futures::StreamExt;
+
+    async fn next(task: Task<Message>) -> Result<Message, Box<dyn std::error::Error>> {
+        let mut stream = iced_runtime::task::into_stream(task).ok_or("missing connection task")?;
+        let event = tokio::time::timeout(std::time::Duration::from_secs(15), stream.next()).await?;
+        let Some(iced_runtime::Action::Output(message)) = event else {
+            return Err("expected connection message".into());
+        };
+        Ok(message)
+    }
+
+    let host = tempfile::tempdir()?;
+    let client = tempfile::tempdir()?;
+    let session = Session::open_with_config(
+        host.path(),
+        ice::config::ConfigFile::new(host.path().join("config.toml")),
+    )?;
+    let sharing = Sharing::start(&session, host.path())?;
+    let local = Uuid::new_v4();
+    let load = || Settings::load_for_test(client.path());
+    let mut settings = load();
+    let restored = next(settings.restore_connections(client.path(), local)).await?;
+    let _ = settings.update(restored);
+    assert!(settings.connections().is_empty());
+
+    for revoke in [false, true] {
+        let link = sharing.create("Desktop", &["orchestration:read".to_owned()])?;
+        let remote = Remote::pair(link.url(sharing.local_address())).await?;
+        let mut wrong_host = Box::pin(remote.clone().watch_environment(Some(local)));
+        let mismatch = wrong_host.next().await.ok_or("missing identity check")?;
+        assert_eq!(
+            mismatch.expect_err("wrong environment").kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let Action::Task(task) = settings.update(Message::Provider(Provider::Paired(Ok(remote))))
+        else {
+            return Err("pairing did not start a subscription".into());
+        };
+        let _ = settings.update(next(task).await?);
+        assert!(settings.active_connection().is_some());
+        assert_eq!(settings.take_error(), None);
+        drop(settings);
+        if revoke {
+            sharing.revoke(Some(&link.id))?;
+        }
+
+        settings = load();
+        let restored = next(settings.restore_connections(client.path(), local)).await?;
+        let Action::Task(task) = settings.update(restored) else {
+            return Err("restart did not restore the saved session".into());
+        };
+        let task = if revoke {
+            task
+        } else {
+            // Simulate no route at startup, then bring the network back before retry.
+            drop(task);
+            let id = *settings
+                .connections()
+                .keys()
+                .next()
+                .ok_or("missing retry target")?;
+            let failed = Provider::RemoteSnapshot(id, Err(std::io::Error::other("offline").into()));
+            let Action::Task(_delay) = settings.update(Message::Provider(failed)) else {
+                return Err("offline environment was not scheduled for retry".into());
+            };
+            let Action::Task(retry) = settings.update(Message::Provider(Provider::Reconnect(id)))
+            else {
+                return Err("offline environment lost its pairing".into());
+            };
+            retry
+        };
+        let _ = settings.update(next(task).await?);
+        assert!(settings.active_connection().is_none(), "restore took focus");
+        if revoke {
+            assert!(settings.take_error().is_some());
+        } else {
+            let (&id, connection) = settings
+                .connections()
+                .first_key_value()
+                .ok_or("missing remote")?;
+            assert!(connection.online);
+            assert_eq!(
+                connection.snapshot.as_ref().and_then(|s| s.environment_id),
+                Some(session.environment().id)
+            );
+            assert!(connection.remote.allows("orchestration:read"));
+            assert!(!connection.remote.allows("orchestration:operate"));
+            let _ = settings.update(Message::Provider(Provider::Disconnect(id)));
+        }
+        assert!(settings.connections().is_empty());
+        settings = load();
+        let restored = next(settings.restore_connections(client.path(), local)).await?;
+        let _ = settings.update(restored);
+        assert!(settings.connections().is_empty());
+    }
+    drop(sharing);
+    session.shutdown().await;
+    Ok(())
+}
