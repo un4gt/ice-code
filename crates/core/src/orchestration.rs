@@ -265,6 +265,9 @@ pub struct Run {
     pub activities: Vec<Activity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steering: Vec<SteeredMessage>,
+    /// Live diagnostic only. An old wait must not survive a server restart.
+    #[serde(skip)]
+    pub provider_wait: Option<ProviderWait>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<RunItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -402,6 +405,33 @@ pub struct SteeredMessage {
     pub text: String,
     pub attachments: Vec<Attachment>,
     pub created_at: String,
+    /// Older histories did not distinguish submission from a native input event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<SteerReceipt>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerReceipt {
+    Submitted,
+    /// The provider recorded the exact input in the active conversation.
+    /// This does not prove the model has answered it.
+    Included,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderWait {
+    pub stage: WaitStage,
+    pub idle_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitStage {
+    Starting,
+    Response,
+    Tool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -815,6 +845,27 @@ impl Thread {
         &self.runs[self.metadata.inherited_runs.min(self.runs.len())..]
     }
 
+    /// Only restore a complete local follow-up into a draft. An absent receipt
+    /// on an older message gives us no reliable information about delivery.
+    pub fn recoverable_follow_up(&self, run_id: Uuid, message_id: &str) -> Option<&SteeredMessage> {
+        if !self.can_edit_history() {
+            return None;
+        }
+        let run = self
+            .local_runs()
+            .iter()
+            .rev()
+            .find(|run| run.id == run_id)?;
+        if run.is_system_delivery() || run.status.is_active() || run.remote_edit_blocked {
+            return None;
+        }
+        run.steering.iter().find(|input| {
+            input.id == message_id
+                && input.receipt == Some(SteerReceipt::Submitted)
+                && (!input.text.is_empty() || !input.attachments.is_empty())
+        })
+    }
+
     /// Only a user's latest, unsubmitted message can be retried in place.
     pub fn retryable_unsent(&self) -> Option<&Run> {
         let run = self.local_runs().last()?;
@@ -1031,6 +1082,7 @@ impl Run {
             replies: Vec::new(),
             activities: Vec::new(),
             steering: Vec::new(),
+            provider_wait: None,
             items: Vec::new(),
             diff: None,
             remote_diff_turn_count: None,
@@ -1174,6 +1226,7 @@ impl Run {
             }
         }
         self.status = status;
+        self.provider_wait = None;
         self.error = error;
         self.provider_failure = None;
         self.completed_at = Some(timestamp());

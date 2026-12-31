@@ -660,6 +660,7 @@ mod tests {
                 .ok_or_else(|| io::Error::other("missing run 2"))?;
             run2.fresh_context = true;
             run2.record_steering(ice::orchestration::SteeredMessage {
+                receipt: None,
                 id: "s2".into(),
                 text: "Steer note".into(),
                 attachments: Vec::new(),

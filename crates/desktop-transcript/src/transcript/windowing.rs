@@ -207,6 +207,7 @@ mod tests {
             let run = thread.runs.last_mut().ok_or("missing run")?;
             run.update_reply("progress".into(), "Earlier progress", true);
             run.record_steering(SteeredMessage {
+                receipt: None,
                 id: "follow-up".into(),
                 text: "Follow up".into(),
                 attachments: vec![],

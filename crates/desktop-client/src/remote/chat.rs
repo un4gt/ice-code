@@ -92,6 +92,10 @@ fn projection(value: &Value) -> io::Result<Thread> {
                 serde_json::from_value(entry["interactionMode"].clone())?;
         }
         run.error = entry["error"].as_str().map(str::to_owned);
+        run.stop_requested = entry["iceStopRequested"] == true;
+        run.provider_wait = entry
+            .get("iceProviderWait")
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
         run.remote_edit_blocked = entry["iceEditablePrompt"] == false;
         run.remote_diff_turn_count = entry["iceDiffTurnCount"]
             .as_u64()
@@ -156,17 +160,20 @@ fn projection(value: &Value) -> io::Result<Thread> {
                         .ok()
                     })
                     .collect();
-                if message["id"] == entry["userMessageId"] {
-                    // A projection can contain an attachment type this client cannot restore.
-                    // Never offer a destructive edit of a partial prompt.
-                    run.remote_edit_blocked |= message["attachments"]
+                // Never restore a truncated prompt or silently omit an attachment.
+                run.remote_edit_blocked |= message["iceTruncated"] == true
+                    || message["attachments"]
                         .as_array()
                         .is_some_and(|files| files.len() != attachments.len());
+                if message["id"] == entry["userMessageId"] {
                     run.prompt = text;
                     run.attachments = attachments;
                 } else if let Some(id) = message["id"].as_str() {
                     run.record_steering(SteeredMessage {
                         id: id.into(),
+                        receipt: message
+                            .get("iceSteerReceipt")
+                            .and_then(|value| serde_json::from_value(value.clone()).ok()),
                         text,
                         attachments,
                         created_at: message["createdAt"].as_str().unwrap_or_default().into(),
@@ -268,6 +275,51 @@ fn remote_shell_and_thread_projection_preserve_migration_origin_and_sidebar_orde
         .expect("test header")
         .remove("nativeHandoffId");
     thread_header(&header)?.ensure_native_writable()?;
+    Ok(())
+}
+
+#[test]
+fn remote_follow_up_preserves_wait_and_only_restores_complete_input() -> io::Result<()> {
+    let run_id = Uuid::new_v4();
+    let model = json!({"instanceId":"codex","model":"fixture"});
+    let mut snapshot = json!({
+        "thread":{"id":"t","projectId":"p","title":"Test","modelSelection":model,
+            "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"},
+        "runs":[{"id":run_id,"modelSelection":model,"userMessageId":"m",
+            "requestedAt":"2026-01-01T00:00:00Z","status":"running",
+            "iceProviderWait":{"stage":"response","idleSeconds":120}}],
+        "messages":[{"id":"f","role":"user","runId":run_id,"text":"follow-up",
+            "iceSteerReceipt":"submitted","attachments":[]}]
+    });
+    let thread = projection(&snapshot)?;
+    assert_eq!(
+        thread.runs[0].provider_wait.map(|wait| wait.idle_seconds),
+        Some(120)
+    );
+    assert!(thread.recoverable_follow_up(run_id, "f").is_none());
+    assert!(!thread.runs[0].stop_requested);
+    snapshot["runs"][0]["iceStopRequested"] = json!(true);
+    assert!(projection(&snapshot)?.runs[0].stop_requested);
+    snapshot["runs"][0]["status"] = json!("interrupted");
+    snapshot["runs"][0]["iceProviderWait"] = Value::Null;
+    assert!(
+        projection(&snapshot)?
+            .recoverable_follow_up(run_id, "f")
+            .is_some()
+    );
+    snapshot["messages"][0]["iceTruncated"] = json!(true);
+    assert!(
+        projection(&snapshot)?
+            .recoverable_follow_up(run_id, "f")
+            .is_none()
+    );
+    snapshot["messages"][0]["iceTruncated"] = json!(false);
+    snapshot["messages"][0]["iceSteerReceipt"] = json!("included");
+    assert!(
+        projection(&snapshot)?
+            .recoverable_follow_up(run_id, "f")
+            .is_none()
+    );
     Ok(())
 }
 

@@ -21,6 +21,31 @@ pub(in crate::app) struct EditDraft {
     pub files: Vec<DraftFile>,
 }
 
+pub(super) async fn prepare_draft(
+    project: String,
+    prompt: String,
+    attachments: Vec<Attachment>,
+    session: Option<&Session>,
+    remote: Option<&Remote>,
+) -> Result<EditDraft, String> {
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(i18n::current().max_attachments_error(MAX_ATTACHMENTS));
+    }
+    let mut files = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let name = attachment.name.clone();
+        let file = restore_file(attachment, session, remote)
+            .await
+            .map_err(|error| format!("{name} — {error}"))?;
+        files.push(file);
+    }
+    Ok(EditDraft {
+        project,
+        prompt,
+        files,
+    })
+}
+
 async fn restore_file(
     attachment: Attachment,
     session: Option<&Session>,
@@ -242,22 +267,16 @@ impl ThreadActions {
             async move {
                 // Prepare every attachment before creating either the thread or a checkout.
                 let draft = if let Some((project, prompt, attachments)) = edit {
-                    if attachments.len() > MAX_ATTACHMENTS {
-                        return Err(i18n::current().max_attachments_error(MAX_ATTACHMENTS));
-                    }
-                    let mut files = Vec::with_capacity(attachments.len());
-                    for attachment in attachments {
-                        let name = attachment.name.clone();
-                        let file = restore_file(attachment, session.as_ref(), remote.as_ref())
-                            .await
-                            .map_err(|error| format!("{name} — {error}"))?;
-                        files.push(file);
-                    }
-                    Some(EditDraft {
-                        project,
-                        prompt,
-                        files,
-                    })
+                    Some(
+                        prepare_draft(
+                            project,
+                            prompt,
+                            attachments,
+                            session.as_ref(),
+                            remote.as_ref(),
+                        )
+                        .await?,
+                    )
                 } else {
                     None
                 };

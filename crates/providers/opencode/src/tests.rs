@@ -776,6 +776,44 @@ async fn recover_a_lost_admission_and_sse_terminal_from_history() -> io::Result<
 }
 
 #[actix_web::test]
+async fn delivered_inbox_confirms_only_the_matching_ice_follow_up() -> io::Result<()> {
+    let fixture = Fixture::start().await?;
+    let (mut provider, session_id) = fixture.connect(&fixture.cwd).await?;
+    let options = TurnOptions::default();
+    let turn = provider
+        .start_turn(turn_request(&session_id, &options, &[]))
+        .await?;
+    fixture.begin(&turn);
+    provider
+        .steer_turn(&turn, "ice-follow", "Keep working", &[])
+        .await?;
+    let native_id = {
+        let mut state = fixture.state();
+        let session = state.sessions.get_mut(&session_id).expect("session");
+        session.inbox.pop().expect("pending follow-up")["id"].clone()
+    };
+    for session in ["other", &session_id, &session_id] {
+        fixture.emit(
+            "session.inbox.delivered",
+            json!({"sessionID":session, "inboxID":native_id}),
+        );
+    }
+    fixture.complete(&turn, "succeeded", true);
+    let (status, events) = settle(&mut provider).await?;
+    assert_eq!(status, TurnStatus::Completed);
+    let receipts: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            ProviderEvent::InputIncluded { turn, message_id } => Some((turn, message_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts, [(turn, "ice-follow".to_owned())]);
+    provider.shutdown().await?;
+    fixture.shutdown().await
+}
+
+#[actix_web::test]
 async fn interrupt_is_bound_to_one_session_and_resumes_only_same_checkout() -> io::Result<()> {
     let fixture = Fixture::start().await?;
     let (mut first, first_id) = fixture.connect(&fixture.cwd).await?;

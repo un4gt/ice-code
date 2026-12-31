@@ -127,6 +127,12 @@ pub struct Turn {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProviderEvent {
+    /// An input entered native history. Never synthesize this from an RPC
+    /// acknowledgement, unrelated output or successful turn completion.
+    InputIncluded {
+        turn: Turn,
+        message_id: String,
+    },
     TextDelta {
         turn: Turn,
         item_id: String,

@@ -66,6 +66,7 @@ fn prepare(service: &Arc<Orchestration>, dir: &Path) -> io::Result<Fixture> {
     service.lock()?.active.insert(
         origin,
         ActiveRun {
+            progress: Default::default(),
             stop,
             control,
             sending_queued: None,

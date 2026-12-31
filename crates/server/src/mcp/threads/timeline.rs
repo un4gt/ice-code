@@ -100,6 +100,9 @@ pub(super) fn read(context: &Context<'_>, input: Read) -> Result<Value> {
         let mut detail = summary(context, thread, OffsetDateTime::now_utc());
         detail["runCount"] = json!(thread.local_runs().iter().filter(|run| run.chat_message_id().is_some()).count());
         detail["activeRunId"] = json!(thread.runs.last().filter(|run| run.status.is_active()).map(|run| run.id));
+        if let Some(wait) = thread.runs.last().and_then(|run| run.provider_wait) {
+            detail["providerWait"] = json!(wait);
+        }
         detail["archived"] = json!(thread.metadata.archived_at.is_some());
         detail["branch"] = json!(thread.branch);
         detail["worktreePath"] = json!(thread.metadata.worktree_path);
@@ -239,14 +242,20 @@ fn project_item(
         Entry::Reply(_) => (Some("agent"), Some("provider")),
         Entry::Activity(_) | Entry::Subagent(_) => (None, None),
     };
-    json!({"position":item.position,"visibility":if item.inherited {"inherited"} else {"local"},
+    let mut projected = json!({"position":item.position,"visibility":if item.inherited {"inherited"} else {"local"},
         "sourceThreadId":if item.inherited {thread.metadata.parent_thread.as_deref().unwrap_or(&thread.id)} else {&thread.id},
         "itemId":item.id(),"runId":item.run.id,"messageId":message,"createdBy":author,
         "creationSource":source,
         "type":kind,"status":if item.run.status.is_active() && kind != "user_message" {"running"} else {"completed"},
         "title":area_title(title),"text":sliced.map(|(text, _)| text),
         "textTruncated":sliced.is_some_and(|(_, next)| next.is_some()),
-        "nextTextOffset":sliced.and_then(|(_, next)| next),"updatedAt":updated})
+        "nextTextOffset":sliced.and_then(|(_, next)| next),"updatedAt":updated});
+    if let Entry::Steer(input) = item.entry
+        && let Some(receipt) = input.receipt
+    {
+        projected["steerReceipt"] = json!(receipt);
+    }
+    projected
 }
 
 fn area_title(title: Option<&str>) -> Option<String> {

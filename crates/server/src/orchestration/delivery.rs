@@ -33,6 +33,16 @@ pub(crate) enum QueueChange {
     },
 }
 
+// Consuming a single paused message must not release the rest. Once the
+// queue drains, the hold no longer applies to future follow-ups.
+fn take_queued(thread: &mut Thread, position: usize) -> QueuedRun {
+    let queued = thread.queued.remove(position);
+    if thread.queued.is_empty() {
+        thread.metadata.queue_held = false;
+    }
+    queued
+}
+
 impl Delivery {
     pub(super) fn started(run: &Run) -> Self {
         let status = match run.status {
@@ -203,6 +213,7 @@ impl Orchestration {
                 let id = run.id;
                 let message = SteeredMessage {
                     id: prompt.id,
+                    receipt: None,
                     text: prompt.text,
                     attachments: prompt.attachments,
                     created_at: timestamp(),
@@ -241,6 +252,8 @@ impl Orchestration {
                     thread.queued.insert(0, queued);
                     thread.metadata.queue_held = false;
                 } else {
+                    // A queue request can arrive after Stop but before the worker exits.
+                    thread.metadata.queue_held |= active.stop_requested;
                     thread.queued.push(queued);
                 }
                 self.commit(&mut store, draft)?;
@@ -315,7 +328,7 @@ impl Orchestration {
                 }
             }
             QueueChange::Cancel => {
-                let queued = thread.queued.remove(index);
+                let queued = take_queued(thread, index);
                 thread
                     .cancelled_queue
                     .insert(queued_id, queued.run.message_id);
@@ -388,6 +401,7 @@ impl Orchestration {
         }
         Ok(SteeredMessage {
             id: queued.run.message_id.clone(),
+            receipt: None,
             text: queued.run.prompt.clone(),
             attachments: queued.run.attachments.clone(),
             created_at: timestamp(),
@@ -433,7 +447,7 @@ impl Orchestration {
         provider: &mut dyn Provider,
         turn: &crate::provider::Turn,
         job: &Job,
-        message: SteeredMessage,
+        mut message: SteeredMessage,
         queued_run: Option<Uuid>,
     ) -> io::Result<u64> {
         let files = file_inputs(&self.attachment_root(), &message.attachments)?;
@@ -473,24 +487,44 @@ impl Orchestration {
             active.sending_queued = queued_run;
         }
         let text = thread_references::for_provider(&message.text, self.environment());
+        let started = Instant::now();
+        tracing::debug!(
+            from_queue = queued_run.is_some(),
+            "submitting provider follow-up"
+        );
         let sent = provider.steer_turn(turn, &message.id, &text, &files).await;
         let mut store = self.lock()?;
         if let Some(active) = store.active.get_mut(&job.id) {
             active.sending_queued = None;
         }
-        sent?;
+        if let Err(error) = sent {
+            tracing::warn!(kind = ?error.kind(), elapsed_ms = started.elapsed().as_millis(),
+                from_queue = queued_run.is_some(), "provider follow-up submission failed");
+            return Err(error);
+        }
         let mut draft = store.workspace.clone();
         let thread = draft.thread_mut(&job.thread_id)?;
-        if let Some(id) = queued_run {
-            thread.queued.retain(|queued| queued.run.id != id);
+        if let Some(id) = queued_run
+            && let Some(position) = thread.queued.iter().position(|queued| queued.run.id == id)
+        {
+            take_queued(thread, position);
         }
         let run = thread
             .runs
             .last_mut()
             .filter(|run| run.id == job.id)
             .ok_or_else(|| invalid("The target run already ended."))?;
+        message.receipt = Some(SteerReceipt::Submitted);
+        let ordinal = run.steering.len() + 1;
         run.record_steering(message);
-        self.commit(&mut store, draft)
+        let sequence = self.commit(&mut store, draft)?;
+        tracing::info!(
+            ordinal,
+            from_queue = queued_run.is_some(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "provider follow-up submitted"
+        );
+        Ok(sequence)
     }
 
     pub(super) fn advance_queue(
@@ -558,7 +592,7 @@ impl Orchestration {
     ) -> io::Result<()> {
         let mut draft = store.workspace.clone();
         let thread = draft.thread_mut(thread_id)?;
-        let mut queued = thread.queued.remove(position);
+        let mut queued = take_queued(thread, position);
         queued.run.steer_when_ready_run_id = None;
         self.prepare_provider_switch(
             &mut draft,
@@ -681,6 +715,9 @@ impl Orchestration {
                 let thread = store.workspace.thread_mut(thread_id)?;
                 if let Some(run) = thread.runs.iter_mut().rev().find(|run| run.id == run_id) {
                     run.questions.retain(|item| item.id != request);
+                }
+                if let Some(active) = store.active.get_mut(&run_id) {
+                    active.progress.mark("question_answered");
                 }
                 store.workspace.sequence += 1;
                 self.changes.send_replace(store.workspace.sequence);
@@ -877,6 +914,7 @@ mod tests {
         service.lock()?.active.insert(
             id,
             ActiveRun {
+                progress: Progress::default(),
                 stop,
                 control,
                 sending_queued: None,
@@ -964,6 +1002,244 @@ mod tests {
         })?;
         service.interrupt("t", id)?;
         assert!(*stopped.borrow());
+        service.lock()?.active.remove(&id);
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_stop_keeps_ordinary_follow_ups_queued_after_settlement() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread { id, stopped, .. } = start_active(&service, dir.path())?;
+        let enqueue =
+            |text: &str| service.deliver("t", prompt(text), DeliveryMode::Queue, false, |_| Ok(()));
+        let first = enqueue("one").await?;
+        service.interrupt("t", Uuid::new_v4())?;
+        assert!(!*stopped.borrow());
+        assert!(!service.read(|ws| ws.threads["t"].metadata.queue_held)?);
+
+        let sequence = service.interrupt("t", id)?;
+        assert!(*stopped.borrow());
+        assert_eq!(service.interrupt("t", id)?, sequence);
+        assert!(service.read(|ws| ws.threads["t"].metadata.queue_held)?);
+        assert!(
+            service
+                .promote_to_steer("t", first.run_id, id, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        // A follow-up already in flight can arrive while the provider stops.
+        let second = enqueue("two").await?;
+        service.lock()?.active.remove(&id);
+        service.edit(|ws| {
+            let thread = ws.thread_mut("t")?;
+            assert!(thread.runs[0].stop_requested);
+            thread.runs[0].finish(RunStatus::Interrupted, None);
+            Ok(())
+        })?;
+        service.resume_provider_queues();
+        service.read(|ws| {
+            let thread = &ws.threads["t"];
+            assert_eq!(thread.runs.len(), 1);
+            assert_eq!(thread.queued.len(), 2);
+            assert_eq!(thread.queued[0].run.id, first.run_id);
+            assert_eq!(thread.queued[1].run.id, second.run_id);
+        })?;
+        service.change_queued("t", second.run_id, QueueChange::Cancel, |_| Ok(()))?;
+        assert!(service.read(|ws| ws.threads["t"].metadata.queue_held)?);
+        service.change_queued("t", first.run_id, QueueChange::Cancel, |_| Ok(()))?;
+        assert!(!service.read(|ws| ws.threads["t"].metadata.queue_held)?);
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_queue_request_arriving_during_stop_is_held() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread { id, .. } = start_active(&service, dir.path())?;
+        service.interrupt("t", id)?;
+        assert!(!service.read(|ws| ws.threads["t"].metadata.queue_held)?);
+        service
+            .deliver("t", prompt("late"), DeliveryMode::Queue, false, |_| Ok(()))
+            .await?;
+        assert!(service.read(|ws| ws.threads["t"].metadata.queue_held)?);
+        service.lock()?.active.remove(&id);
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quiet_turn_warns_once_and_manual_stop_holds_the_queue() -> io::Result<()> {
+        use ice::orchestration::{Activity, ApprovalKind, ApprovalPrompt, WaitStage};
+        use tokio::time::advance;
+
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        tokio::time::pause();
+        let ActiveThread {
+            id,
+            stopped,
+            mut requests,
+        } = start_active(&service, dir.path())?;
+        let job = service.read(|ws| Job::new(ws, &ws.threads["t"], &ws.threads["t"].runs[0]))?;
+        let wait = || service.read(|ws| ws.threads["t"].runs[0].provider_wait);
+        let approval_id = Uuid::new_v4();
+        service.edit(|ws| {
+            ws.thread_mut("t")?.runs[0].approvals.push(PendingApproval {
+                id: approval_id,
+                created_at: timestamp(),
+                prompt: ApprovalPrompt {
+                    kind: ApprovalKind::Command,
+                    detail: None,
+                    directory: None,
+                    reason: None,
+                    can_approve: true,
+                },
+            });
+            Ok(())
+        })?;
+        advance(Duration::from_secs(600)).await;
+        service.check_progress(&job);
+        assert!(wait()?.is_none());
+        service.respond_to_approval("t", id, approval_id, true)?;
+        assert!(matches!(
+            requests.recv().await,
+            Some(RunControl::Approval { .. })
+        ));
+        advance(Duration::from_secs(119)).await;
+        assert!(service.check_progress(&job).is_some());
+        service.edit(|ws| {
+            ws.thread_mut("t")?.runs[0].record_activity(Activity {
+                id: "tool".into(),
+                title: "command".into(),
+                kind: ActivityKind::Command,
+                status: ActivityStatus::Running,
+                detail: None,
+                read_paths: vec![],
+            });
+            Ok(())
+        })?;
+        advance(Duration::from_secs(180)).await;
+        assert!(service.check_progress(&job).is_some());
+        assert!(wait()?.is_none());
+        advance(Duration::from_secs(1)).await;
+        service.check_progress(&job);
+        assert_eq!(wait()?.map(|wait| wait.stage), Some(WaitStage::Tool));
+        let sequence = service.read(|ws| ws.sequence)?;
+        advance(Duration::from_secs(300)).await;
+        service.check_progress(&job);
+        assert_eq!(service.read(|ws| ws.sequence)?, sequence);
+        assert!(!*stopped.borrow());
+        service
+            .deliver("t", prompt("later"), DeliveryMode::Queue, false, |_| Ok(()))
+            .await?;
+        service.interrupt("t", id)?;
+        assert!(*stopped.borrow());
+        service.read(|ws| {
+            assert!(ws.threads["t"].metadata.queue_held);
+            assert_eq!(ws.threads["t"].queued.len(), 1);
+        })?;
+        service.lock()?.active.remove(&id);
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quiet_provider_keeps_reading_and_only_matching_native_inputs_confirm_follow_ups()
+    -> io::Result<()> {
+        use crate::orchestration::test_provider::TestProvider;
+        use crate::provider::Turn;
+        use ice::orchestration::{SteerReceipt, WaitStage};
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        tokio::time::pause();
+        let ActiveThread {
+            id,
+            mut stopped,
+            mut requests,
+        } = start_active(&service, dir.path())?;
+        let job = service.read(|ws| Job::new(ws, &ws.threads["t"], &ws.threads["t"].runs[0]))?;
+        let turn = Turn {
+            thread_id: "t".into(),
+            turn_id: "native".into(),
+        };
+        let included = |turn: Turn, message: &str| ProviderEvent::InputIncluded {
+            turn,
+            message_id: message.into(),
+        };
+        let mut provider = TestProvider {
+            events: [
+                included(
+                    Turn {
+                        thread_id: "t".into(),
+                        turn_id: "stale".into(),
+                    },
+                    "a",
+                ),
+                included(turn.clone(), "unknown"),
+                ProviderEvent::TextDelta {
+                    turn: turn.clone(),
+                    item_id: "reply".into(),
+                    delta: "ok".into(),
+                },
+                included(turn.clone(), "b"),
+                included(turn.clone(), "b"),
+                ProviderEvent::TurnFinished {
+                    turn: turn.clone(),
+                    status: TurnStatus::Completed,
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let work = async {
+            tokio::time::sleep(Duration::from_secs(121)).await;
+            for message in ["a", "b"] {
+                service
+                    .steer(
+                        &mut provider,
+                        &turn,
+                        &job,
+                        SteeredMessage {
+                            id: message.into(),
+                            text: message.into(),
+                            receipt: None,
+                            created_at: timestamp(),
+                            attachments: vec![],
+                        },
+                        None,
+                    )
+                    .await?;
+            }
+            service.read(|ws| {
+                let run = &ws.threads["t"].runs[0];
+                assert_eq!(
+                    run.provider_wait.map(|wait| wait.stage),
+                    Some(WaitStage::Response)
+                );
+                assert!(
+                    run.steering
+                        .iter()
+                        .all(|input| input.receipt == Some(SteerReceipt::Submitted))
+                );
+            })?;
+            service
+                .observe_turn(&mut provider, turn, &job, &mut stopped, &mut requests)
+                .await
+        };
+        assert_eq!(
+            service.with_progress(&job, work).await?,
+            TurnStatus::Completed
+        );
+        assert_eq!(provider.received, ["a", "b"]);
+        service.read(|ws| {
+            let run = &ws.threads["t"].runs[0];
+            assert!(run.provider_wait.is_none());
+            assert_eq!(run.steering[0].receipt, Some(SteerReceipt::Submitted));
+            assert_eq!(run.steering[1].receipt, Some(SteerReceipt::Included));
+        })?;
         service.lock()?.active.remove(&id);
         service.shutdown().await;
         Ok(())
@@ -1271,6 +1547,7 @@ mod tests {
         assert!(*stopped.borrow());
         service.read(|ws| {
             let thread = &ws.threads["t"];
+            assert!(!thread.metadata.queue_held);
             assert_eq!(thread.runs.len(), 1);
             assert_eq!(thread.runs[0].steering[0].text, "steer");
             assert_eq!(

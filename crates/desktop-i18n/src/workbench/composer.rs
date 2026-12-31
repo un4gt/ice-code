@@ -467,6 +467,13 @@ impl Locale {
         }
     }
 
+    pub fn paused_message(self, position: usize, preview: &str) -> String {
+        match self {
+            Self::En => format!("Paused {position} · {preview}"),
+            Self::ZhCn => format!("已暂停 {position} · {preview}"),
+        }
+    }
+
     pub fn send_now(self) -> &'static str {
         match self {
             Self::En => "Send now",

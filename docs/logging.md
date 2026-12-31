@@ -19,6 +19,25 @@
 
 同一页的「桌面端内存诊断」默认关闭。开启后，搜索桌面日志中的 `desktop memory sample` 可以查看进程、界面和缓存计数。详见[内存采样与休眠复测](desktop-memory-diagnostics.md)。
 
+## Provider 长时间没有进展
+
+在运行该会话的环境里查看日志。本地内嵌服务写入 Desktop 日志，WSL 和远端的独立服务写入各自的 Server 日志。默认「信息」级别即可排查。先按 `thread_id` 和时间找到 `provider run started`，再按同一 `run_id` 串起事件。一次运行内的第几条追问由 `ordinal` 区分，从 1 开始。
+
+| 事件 | 含义 |
+| --- | --- |
+| `provider progress quiet` | 连续一段时间没有新进展。查看 `stage`、`idle_seconds`、`last_event`、最近活动 `last_activity`、运行中的工具类别 `tool_kind` 和未确认追问数 `unconfirmed` |
+| `provider follow-up submitted` | 提供方已接受提交。可查看是否来自队列及提交耗时 |
+| `provider included follow-up in conversation` | 收到了本轮对应消息的原生回执。指令是否执行成功还需核对结果 |
+| `provider progress resumed` | 出现新进展，等待提示解除。普通回复可以解除等待提示，但不会确认某条追问 |
+| `provider interrupt requested` | 运行中的提供方收到停止请求，最终状态以结束事件为准 |
+| `provider turn settled with outstanding wait or follow-ups` | 本轮结束时仍有等待提示或未确认的追问，记录状态和数量 |
+
+启动和等待回复的提示阈值为 2 分钟，工具执行中为 5 分钟。每段静默只提示一次。等待审批、阻塞式问题或密钥输入时暂停计时。排队、提交追问及刷新用量不会重置计时。等待提示只描述 ICE Code 观察到的进展，无法据此确定网络、模型或工具故障。
+
+Codex 的原生用户消息需要匹配本轮和 `clientId`。OpenCode 需要匹配本会话的收件箱 ID。缺少可靠回执时仍显示「尚未确认」，即使本轮已经结束。停止等待后可将未确认的追问恢复到空输入框，恢复操作不会发送消息。再次发送前请先核对已执行的操作。
+
+远端协议在运行记录上提供可选的 `iceProviderWait`（`stage` 为 `starting`、`response` 或 `tool`，`idleSeconds` 为首次提示时的秒数），在追问消息和时间线条目上提供 `iceSteerReceipt`（`submitted` 或 `included`）。等待解除后省略等待字段。旧消息缺少回执字段时保留原显示，不推断是否送达。MCP 线程详情和时间线对应字段为 `providerWait` 和 `steerReceipt`。
+
 ## 启动参数和环境变量
 
 进程依次优先使用 `--log-level`、有效的 `RUST_LOG`、桌面端保存的级别或默认值。启动参数和环境变量只覆盖本次进程。存在覆盖时，设置界面会标明来源，仍可保存下次无覆盖启动时的级别。无效的过滤表达式会在标准错误中提示并回退。

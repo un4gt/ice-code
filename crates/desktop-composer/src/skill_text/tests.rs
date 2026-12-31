@@ -191,6 +191,7 @@ async fn focused_editor_browses_only_its_thread_and_keeps_edited_drafts()
     run.finish(RunStatus::Completed, None);
     run.steering.push(SteeredMessage {
         id: "steer".into(),
+        receipt: None,
         text: "后来\n补充".into(),
         attachments: vec![],
         created_at: String::new(),

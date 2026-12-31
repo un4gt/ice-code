@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     io,
     time::Duration,
 };
@@ -33,7 +33,8 @@ pub(super) struct ActiveTurn {
     pub(super) events: VecDeque<ProviderEvent>,
     stream: Option<Stream>,
     projection: Projection,
-    pending_input: HashSet<String>,
+    // Native inbox ID -> Ice follow-up ID. The initial input has no follow-up ID.
+    pending_input: HashMap<String, Option<String>>,
     command_boundary: Option<Option<String>>,
     snapshot_at: Option<Instant>,
     failed_reads: usize,
@@ -90,7 +91,7 @@ impl Api {
 
 impl ActiveTurn {
     pub(super) fn new(turn: Turn, stream: Stream, window: Option<u64>) -> Self {
-        let pending_input = HashSet::from([turn.turn_id.clone()]);
+        let pending_input = HashMap::from([(turn.turn_id.clone(), None)]);
         Self {
             turn,
             requests: Pending::default(),
@@ -131,8 +132,17 @@ impl ActiveTurn {
         !self.stopping && self.terminal.is_none() && !self.finished
     }
 
-    pub(super) fn track_input(&mut self, id: String) {
-        self.pending_input.insert(id);
+    pub(super) fn track_input(&mut self, id: String, message_id: String) {
+        self.pending_input.insert(id, Some(message_id));
+    }
+
+    fn input_delivered(&mut self, id: &str) {
+        if let Some(Some(message_id)) = self.pending_input.remove(id) {
+            self.events.push_back(ProviderEvent::InputIncluded {
+                turn: self.turn.clone(),
+                message_id,
+            });
+        }
     }
 
     pub(super) fn discard_input(&mut self, id: &str) {
@@ -243,7 +253,7 @@ impl ActiveTurn {
             }
             "session.inbox.delivered" => {
                 if let Some(id) = data["inboxID"].as_str() {
-                    self.pending_input.remove(id);
+                    self.input_delivered(id);
                     if id == self.turn.turn_id {
                         self.delivered = true;
                         if self.started && !self.stopping {
@@ -335,6 +345,11 @@ impl ActiveTurn {
             self.started = true;
             for message in messages {
                 match message["type"].as_str() {
+                    Some("user") => {
+                        if let Some(id) = message["id"].as_str() {
+                            self.input_delivered(id);
+                        }
+                    }
                     Some("assistant") => {
                         self.projection
                             .history(&self.turn, &message, &mut self.events)
@@ -422,7 +437,11 @@ impl ActiveTurn {
                 if matches!(
                     message["type"].as_str(),
                     Some("assistant" | "idle" | "compaction")
-                ) {
+                ) || (message["type"] == "user"
+                    && message["id"]
+                        .as_str()
+                        .is_some_and(|id| matches!(self.pending_input.get(id), Some(Some(_)))))
+                {
                     newer.push(message);
                 }
             }
@@ -439,7 +458,7 @@ impl ActiveTurn {
     }
 
     async fn cancel_input(&self, api: &Api) -> io::Result<()> {
-        try_join_all(self.pending_input.iter().map(|id| {
+        try_join_all(self.pending_input.keys().map(|id| {
             Api::empty(api.request(
                 Method::DELETE,
                 &["session", &self.turn.thread_id, "inbox", id],

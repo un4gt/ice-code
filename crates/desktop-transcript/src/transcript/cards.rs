@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ice::orchestration::{
     Activity, ActivityKind, ActivityStatus, AssistantMessage, Attachment, AttachmentKind,
-    DelegatedTask, ModelSelection, ModelSpeed, Run, RunStatus, Thread,
+    DelegatedTask, ModelSelection, ModelSpeed, Run, RunStatus, SteerReceipt, Thread,
 };
 use ice::provider::ProviderCatalogs;
 use ice_ui::Element;
@@ -39,6 +39,8 @@ pub(super) struct UserMessage<'a> {
     pub(super) attachments: &'a [Attachment],
     pub(super) edit_run: Option<Uuid>,
     pub(super) show_steer_marker: bool,
+    pub(super) receipt: Option<SteerReceipt>,
+    pub(super) restore_run: Option<Uuid>,
 }
 
 pub(super) struct Cards<'a> {
@@ -76,6 +78,8 @@ impl Cards<'_> {
                 attachments: &[],
                 edit_run: None,
                 show_steer_marker: false,
+                receipt: None,
+                restore_run: None,
             },
             formatted,
             None,
@@ -107,18 +111,33 @@ impl Cards<'_> {
         let typography = preferences.typography;
         let size = typography.chat_size();
         let mut card = column![].spacing(size * 0.5).align_x(Right);
-        if message.show_steer_marker {
+        if message.show_steer_marker || message.receipt.is_some() {
+            let (label, hint) = match message.receipt {
+                Some(SteerReceipt::Submitted) => (tt.steer_submitted, tt.steer_receipt_hint),
+                Some(SteerReceipt::Included) => (tt.steer_included, tt.steer_receipt_hint),
+                None => (tt.steer, tt.steered_active_turn),
+            };
             let label_size = (size * 0.85).max(8.0);
             let marker = row![
                 lucide::REDO_2.sized(label_size).color(cs.muted),
-                text(tt.steer).size(label_size).color(cs.muted),
+                text(label).size(label_size).color(cs.muted),
             ]
             .spacing(4)
             .align_y(Center);
-            card = card.push(tooltip(
-                container(marker).padding([0, 4]),
-                tt.steered_active_turn,
-            ));
+            let mut status = row![tooltip(container(marker).padding([0, 4]), hint)].align_y(Center);
+            if let Some(run_id) = message.restore_run {
+                status = status.push(tooltip(
+                    style::control(tt.restore_follow_up, ButtonStyle::Quiet)
+                        .text_size(12.0)
+                        .on_press(Message::RestoreFollowUp {
+                            thread_id: thread.to_owned(),
+                            run_id,
+                            message_id: message.id.to_owned(),
+                        }),
+                    tt.restore_hint,
+                ));
+            }
+            card = card.push(status);
         }
         if !message.attachments.is_empty() {
             enum AttachmentTile {

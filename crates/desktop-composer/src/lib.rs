@@ -231,6 +231,10 @@ struct PendingSubmission {
 }
 
 impl Draft {
+    fn is_stopping(&self, run: &Run) -> bool {
+        self.stopping == Some(run.id) || run.stop_requested
+    }
+
     fn can_steer(
         &self,
         run: &ice::orchestration::Run,
@@ -241,7 +245,8 @@ impl Draft {
         let Some((model, options)) = selection else {
             return false;
         };
-        !self.fresh_context
+        !self.is_stopping(run)
+            && !self.fresh_context
             && !run.is_compact_command()
             && !(self.files.is_empty() && compact_command(prompt))
             && model == &run.model
@@ -1069,6 +1074,7 @@ impl Composer {
                     return Action::None;
                 };
                 if self.sending_queued
+                    || active_run(Some(thread)).is_some_and(|run| self.current().is_stopping(run))
                     || self.current().queue_request.is_some()
                     || self
                         .current()
@@ -1479,7 +1485,7 @@ impl Composer {
             return Action::None;
         };
         let draft = self.drafts.entry(target.clone()).or_default();
-        if draft.stopping == Some(run.id) || run.stop_requested {
+        if draft.is_stopping(run) {
             return Action::None;
         }
         draft.stopping = Some(run.id);

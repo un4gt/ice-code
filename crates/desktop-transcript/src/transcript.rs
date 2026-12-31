@@ -10,7 +10,8 @@ use ice::provider::ProviderCatalogs;
 use ice::{
     orchestration::{
         Activity, ActivityStatus, AssistantMessage, Attachment, AttachmentKind, DelegatedTask,
-        MessagePhase, Run, SteeredMessage, Thread, TimelineEntry, Workspace,
+        MessagePhase, Run, SteerReceipt, SteeredMessage, Thread, TimelineEntry, WaitStage,
+        Workspace,
     },
     provider::inventory::Skill,
 };
@@ -132,6 +133,15 @@ pub enum Message {
     RetryUnsent {
         thread_id: String,
         run_id: Uuid,
+    },
+    StopWaiting {
+        thread_id: String,
+        run_id: Uuid,
+    },
+    RestoreFollowUp {
+        thread_id: String,
+        run_id: Uuid,
+        message_id: String,
     },
     Fork {
         thread_id: String,
@@ -904,6 +914,8 @@ impl Transcript {
             | Message::OpenExternalLink(_)
             | Message::OpenThread(_)
             | Message::RetryUnsent { .. }
+            | Message::StopWaiting { .. }
+            | Message::RestoreFollowUp { .. }
             | Message::Fork { .. } => {}
             Message::Toggle(key @ Disclosure::Prompt(_)) => {
                 if !self.expanded.remove(&key) {
@@ -1232,6 +1244,8 @@ impl Transcript {
                                 && run.has_editable_prompt())
                             .then_some(run.id),
                             show_steer_marker: false,
+                            receipt: None,
+                            restore_run: None,
                         },
                         formatted(&run.message_id, &run.prompt),
                         session,
@@ -1301,6 +1315,13 @@ impl Transcript {
                             attachments: &message.attachments,
                             edit_run: None,
                             show_steer_marker,
+                            receipt: message.receipt,
+                            restore_run: (!side_chat_embedded
+                                && message.receipt == Some(SteerReceipt::Submitted)
+                                && thread.is_some_and(|t| {
+                                    t.recoverable_follow_up(run.id, &message.id).is_some()
+                                }))
+                            .then_some(run.id),
                         },
                         formatted(&message.id, &message.text),
                         session,
@@ -1457,6 +1478,35 @@ impl Transcript {
                     preferences.typography.chat_size(),
                     cs,
                 ));
+                assistant_has_items = true;
+            }
+            if let Some(wait) = run.provider_wait.filter(|_| run.status.is_active()) {
+                let label = match wait.stage {
+                    WaitStage::Starting => tt.wait_starting,
+                    WaitStage::Response => tt.wait_response,
+                    WaitStage::Tool => tt.wait_tool,
+                }
+                .replace("{minutes}", &(wait.idle_seconds / 60).to_string());
+                let mut notice = row![text(label).size(13).color(cs.text).width(Fill)]
+                    .spacing(8)
+                    .align_y(iced::Center);
+                if !side_chat_embedded
+                    && thread.is_some_and(|t| !t.is_subagent() && !t.is_side_chat())
+                {
+                    notice = notice.push(
+                        style::control(tt.stop_waiting, ButtonStyle::Quiet)
+                            .text_size(12.0)
+                            .on_press(Message::StopWaiting {
+                                thread_id: thread_id.to_owned(),
+                                run_id: run.id,
+                            }),
+                    );
+                }
+                assistant = assistant.push(
+                    style::surface(notice, cs.muted.scale_alpha(0.10), 8.0)
+                        .padding([8, 11])
+                        .width(Fill),
+                );
                 assistant_has_items = true;
             }
             if let Some(error) = &run.error {

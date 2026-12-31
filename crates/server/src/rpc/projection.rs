@@ -502,6 +502,12 @@ pub(super) fn project_thread(
         if let Some(count) = turn_count {
             projected_run["iceDiffTurnCount"] = json!(count);
         }
+        if run.stop_requested && run.status.is_active() {
+            projected_run["iceStopRequested"] = json!(true);
+        }
+        if let Some(wait) = run.provider_wait {
+            projected_run["iceProviderWait"] = json!(wait);
+        }
         if let Some(failure) = run.provider_failure {
             projected_run["iceProviderFailure"] = json!(failure);
             projected_run["iceCanRetryUnsent"] = json!(retryable == Some(run.id));
@@ -685,6 +691,11 @@ pub(super) fn project_thread(
             if let Some(completion) = delegated_completion {
                 projected_message["delegatedCompletion"] = completion;
             }
+            if let TimelineEntry::Steer(steer) = entry
+                && let Some(receipt) = steer.receipt
+            {
+                projected_message["iceSteerReceipt"] = json!(receipt);
+            }
             if let Some(snapshot) = &context {
                 projected_message["context"] = snapshot.clone();
             }
@@ -708,6 +719,11 @@ pub(super) fn project_thread(
                     item["context"] = snapshot;
                 }
                 item["inputIntent"] = json!(intent);
+                if let TimelineEntry::Steer(steer) = entry
+                    && let Some(receipt) = steer.receipt
+                {
+                    item["iceSteerReceipt"] = json!(receipt);
+                }
                 item["createdBy"] = json!(actor);
                 item["creationSource"] = json!(source);
             } else {
@@ -1181,6 +1197,7 @@ mod tests {
         });
         run.record_steering(SteeredMessage {
             id: "follow".into(),
+            receipt: Some(ice::orchestration::SteerReceipt::Included),
             text: "Inserted".into(),
             created_at: run.requested_at.clone(),
             attachments: vec![],
@@ -1194,6 +1211,10 @@ mod tests {
             detail: None,
         });
         run.update_reply("native".into(), "Reply", false);
+        run.provider_wait = Some(ice::orchestration::ProviderWait {
+            stage: ice::orchestration::WaitStage::Tool,
+            idle_seconds: 300,
+        });
         run.provider_thread_id = Some("native-thread".into());
         run.provider_turn_id = Some("native-turn".into());
         run.context_usage = Some(ice::orchestration::ContextUsage {
@@ -1255,6 +1276,12 @@ mod tests {
             .map(Some)
         );
         assert_eq!(items[2]["item"]["inputIntent"], "steer");
+        assert_eq!(
+            active["iceProviderWait"],
+            json!({"stage":"tool","idleSeconds":300})
+        );
+        assert_eq!(items[2]["item"]["iceSteerReceipt"], "included");
+        assert_eq!(projection["messages"][1]["iceSteerReceipt"], "included");
         assert_eq!(items[3]["item"]["toolSource"]["name"], "realontext");
         assert_eq!(items[3]["item"]["status"], "running");
         assert_eq!(projection["runs"][1]["status"], "queued");
@@ -1291,8 +1318,17 @@ mod tests {
                 prompt
             );
         }
+        let thread = ws.thread_mut("t")?;
+        thread.runs[0].stop_requested = true;
+        thread.metadata.queue_held = true;
+        let stopping = thread_projection(&ws.threads["t"], Some(&ws), &catalogs);
+        assert_eq!(stopping["runs"][0]["iceStopRequested"], true);
+        assert_eq!(stopping["runs"][1]["queueHeld"], true);
+        assert!(stopping["runs"][0]["activeAttemptId"].is_null());
         ws.thread_mut("t")?.runs[0].finish(RunStatus::Completed, None);
         let idle = thread_projection(&ws.threads["t"], Some(&ws), &catalogs);
+        assert!(idle["runs"][0].get("iceStopRequested").is_none());
+        assert!(idle["runs"][0].get("iceProviderWait").is_none());
         assert_eq!(idle["providerSessions"], json!([]));
         assert_eq!(idle["providerTurns"], json!([]));
         let provider = &idle["providerThreads"][0];
@@ -1488,6 +1524,7 @@ mod tests {
         let legacy = &mut parent.runs[1];
         legacy.record_steering(SteeredMessage {
             id: "actual-input".into(),
+            receipt: None,
             text: "User follow-up".into(),
             created_at: legacy.requested_at.clone(),
             attachments: vec![],

@@ -131,8 +131,7 @@ impl Composer {
         let prompt = draft.text.text();
         let has_content =
             !draft.files.is_empty() || !prompt.trim().is_empty() || !draft.references.is_empty();
-        let stopping =
-            active.is_some_and(|run| draft.stopping == Some(run.id) || run.stop_requested);
+        let stopping = active.is_some_and(|run| draft.is_stopping(run));
         let stop_button = || {
             let label = if stopping {
                 ct.stopping

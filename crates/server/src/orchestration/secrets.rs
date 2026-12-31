@@ -344,6 +344,9 @@ impl Orchestration {
             return;
         };
         entry.secret_requests[index].status = SecretStatus::Cancelled;
+        if let Some(active) = store.active.get_mut(&run) {
+            active.progress.mark("secret_closed");
+        }
         draft.sequence = store.workspace.sequence + 1;
         if let Err(error) = store.database.save(&draft) {
             tracing::warn!(kind = ?error.kind(), "could not persist the closed secret request");
@@ -410,6 +413,9 @@ impl Orchestration {
                     .last_mut()
                     .expect("active run");
                 run.secret_requests.push(request);
+                if let Some(active) = store.active.get_mut(&run_id) {
+                    active.progress.advance(run, "secret_requested");
+                }
                 self.commit(&mut store, draft)?;
             }
             *store.secret_waiters.entry(id).or_default() += 1;
@@ -483,6 +489,7 @@ impl Orchestration {
             .position(|entry| entry.id == id)
             .ok_or_else(|| invalid("This secret request no longer exists."))?;
         let request = &run.secret_requests[index];
+        let run_id = run.id;
         if request.status != SecretStatus::Pending || !store.secret_waiters.contains_key(&id) {
             return Err(invalid("This secret request is no longer pending."));
         }
@@ -531,6 +538,9 @@ impl Orchestration {
                 .secret_requests[index]
                 .status = status;
             self.commit(&mut store, draft)?;
+            if let Some(active) = store.active.get_mut(&run_id) {
+                active.progress.mark("secret_answered");
+            }
             Ok(())
         })();
         if result.is_err() {

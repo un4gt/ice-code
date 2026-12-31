@@ -226,6 +226,7 @@ mod tests {
         let run = &mut thread.runs[1];
         run.update_reply("hidden".into(), "private system reply", true);
         run.record_steering(SteeredMessage {
+            receipt: None,
             id: "follow-up".into(),
             text: prompt_context::compose(
                 "继续",

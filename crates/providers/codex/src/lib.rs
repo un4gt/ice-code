@@ -885,6 +885,23 @@ fn turn_params(
 
 fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent>> {
     let event = match notification.method.as_str() {
+        "item/completed" if notification.params["item"]["type"] == "userMessage" => {
+            let params = &notification.params;
+            let (Some(thread), Some(turn), Some(message)) = (
+                params["threadId"].as_str(),
+                params["turnId"].as_str(),
+                params["item"]["clientId"].as_str(),
+            ) else {
+                return Ok(None);
+            };
+            ProviderEvent::InputIncluded {
+                turn: Turn {
+                    thread_id: thread.into(),
+                    turn_id: turn.into(),
+                },
+                message_id: message.into(),
+            }
+        }
         "item/agentMessage/delta" => {
             let delta: AgentTextDelta = serde_json::from_value(notification.params)?;
             ProviderEvent::TextDelta {
@@ -1275,6 +1292,24 @@ mod tests {
         assert_eq!(usage.max_tokens, Some(258400));
         assert_eq!(usage.total_processed_tokens, Some(47211));
         assert_eq!(usage.auto_compact_threshold, Some(230000));
+        Ok(())
+    }
+
+    #[test]
+    fn native_user_message_requires_a_client_id_for_a_follow_up_receipt() -> io::Result<()> {
+        let completed = |client_id: Value| {
+            provider_event(Notification {
+                method: "item/completed".into(),
+                params: json!({"threadId":"thread", "turnId":"turn",
+                "item":{"type":"userMessage", "id":"native", "clientId":client_id}}),
+            })
+        };
+        assert!(completed(Value::Null)?.is_none());
+        assert!(matches!(
+            completed(json!("ice-message"))?,
+            Some(ProviderEvent::InputIncluded { turn, message_id })
+                if turn.thread_id == "thread" && turn.turn_id == "turn" && message_id == "ice-message"
+        ));
         Ok(())
     }
 

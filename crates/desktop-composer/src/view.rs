@@ -135,7 +135,11 @@ impl Composer {
             .align_y(Center)
             .spacing((input_size * 0.35).clamp(3.0, 7.0));
 
-        let mut header = Vec::new();
+        const QUEUE_GAP: f32 = 2.0;
+        let row_height = shadcn_iced::button::Size::IconSm
+            .height()
+            .max((input_size * 1.5 + 6.0).ceil());
+        let mut queue = Vec::new();
         let last = thread
             .filter(|thread| thread.metadata.archived_at.is_none())
             .and_then(|thread| {
@@ -147,6 +151,7 @@ impl Composer {
             });
         if let Some(thread) = thread {
             let busy = self.sending_queued || draft.queue_request.is_some();
+            let stopping = active.is_some_and(|run| draft.is_stopping(run));
             for (index, queued) in thread
                 .queued
                 .iter()
@@ -162,35 +167,48 @@ impl Composer {
                 } else {
                     &queued.run.prompt
                 };
-                let preview = ice_desktop_client::short(&ice::prompt_context::readable(prompt), 72);
-                let label = if !thread.metadata.queue_held
-                    && active.is_some_and(|run| {
-                        queued.run.steer_when_ready_run_id == Some(run.id) && run.is_compacting()
-                    }) {
+                let preview =
+                    ice_desktop_client::short(&ice::prompt_context::readable(prompt), 256);
+                let label = if thread.metadata.queue_held || stopping {
+                    locale.paused_message(index + 1, &preview)
+                } else if active.is_some_and(|run| {
+                    queued.run.steer_when_ready_run_id == Some(run.id) && run.is_compacting()
+                }) {
                     locale.after_compaction(&preview)
                 } else {
                     locale.queued_message(index + 1, &preview)
                 };
-                let mut entry = row![text(label).size(input_size).color(cs.muted).width(Fill)]
-                    .align_y(Center)
-                    .spacing(6);
+                let preview =
+                    ice_ui::ellipsized::sized_label(&label, Some(cs.muted), Fill, input_size);
+                let mut entry = row![preview].height(row_height).align_y(Center).spacing(4);
                 if thread.metadata.archived_at.is_none()
+                    && !stopping
                     && active.is_none_or(|run| {
                         providers
                             .and_then(|catalogs| catalogs.get(&run.model.instance_id))
                             .is_some_and(|provider| queued.can_steer(run, provider.driver))
                     })
                 {
-                    entry = entry.push(
-                        style::control(locale.send_now(), ButtonStyle::Quiet)
-                            .size(shadcn_iced::button::Size::Sm)
-                            .text_size(input_size)
-                            .disabled(busy)
-                            .on_press_maybe((!busy).then_some(Message::SendQueued {
-                                queued: queued.run.id,
-                                target: active.map(|run| run.id),
-                            })),
-                    );
+                    let send = (!busy).then_some(Message::SendQueued {
+                        queued: id,
+                        target: active.map(|run| run.id),
+                    });
+                    entry = if viewport.width < input_size * 25.0 {
+                        entry.push(style::icon_button(
+                            lucide::ARROW_UP,
+                            locale.send_now(),
+                            ButtonStyle::Quiet,
+                            send,
+                        ))
+                    } else {
+                        entry.push(
+                            style::control(locale.send_now(), ButtonStyle::Quiet)
+                                .size(shadcn_iced::button::Size::Sm)
+                                .text_size(input_size)
+                                .disabled(busy)
+                                .on_press_maybe(send),
+                        )
+                    };
                 }
                 if thread.metadata.archived_at.is_none() {
                     if draft.queue_edit.is_none() {
@@ -212,9 +230,10 @@ impl Composer {
                         (!busy).then_some(Message::RemoveQueued(id)),
                     ));
                 }
-                header.push(entry.into());
+                queue.push(entry.into());
             }
         }
+        let mut header = Vec::new();
         if let Some(edit) = &draft.queue_edit {
             let label = if draft.sending || thread.is_some_and(|thread| edit.current(thread)) {
                 ct.editing_queued
@@ -404,14 +423,31 @@ impl Composer {
             .view(thread, prompt, self.widget_id("composer-question"))
             .map(|view| view.map(Message::Question));
 
-        if approval.is_none() && question.is_none() {
-            return layers.into();
+        // Keep the editor in the same child slot as the queue appears and drains.
+        let has_content = approval.is_some() || question.is_some() || !queue.is_empty();
+        let mut above = column![approval, question].spacing(10).width(Fill);
+        if !queue.is_empty() {
+            // Fit whole rows so the initial scroll position never clips the last preview.
+            let stride = row_height + QUEUE_GAP;
+            let visible_rows = (viewport.height * 0.22 / stride).floor().clamp(1.0, 5.0);
+            let list = column(queue).spacing(QUEUE_GAP).width(Fill);
+            let scroll = crate::scrolling::vertical(list, |scroll| {
+                scroll
+                    .id(self.widget_id("composer-queue"))
+                    .width(Fill)
+                    .height(iced::Shrink)
+            });
+            above = above.push(
+                container(scroll)
+                    .max_height(visible_rows * stride - QUEUE_GAP)
+                    .padding([0.0, input_size * 0.65]),
+            );
         }
         // Each sibling needs its own event shell. Otherwise a press captured by an
         // answer field stops Stack at the chips layer, before TextEditor can blur.
         let layers = Element::from(layers).map(std::convert::identity);
-        column![approval, question, layers]
-            .spacing(10)
+        column![above, layers]
+            .spacing(if has_content { 8 } else { 0 })
             .width(Fill)
             .into()
     }

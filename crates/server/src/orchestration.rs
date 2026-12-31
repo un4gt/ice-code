@@ -15,8 +15,8 @@ use ice::{
     environment::{EnvironmentIdentity, EnvironmentSource},
     orchestration::{
         ActivityKind, ActivityStatus, Attachment, AttachmentKind, ContextUsage, ModelSelection,
-        ModelSpeed, PendingApproval, PendingQuestion, Run, RunStatus, SteeredMessage, Subagent,
-        Thread, TurnOptions, Workspace, timestamp,
+        ModelSpeed, PendingApproval, PendingQuestion, Run, RunStatus, SteerReceipt, SteeredMessage,
+        Subagent, Thread, TurnOptions, Workspace, timestamp,
     },
     provider::failure::ProviderFailure,
     terminal::Key,
@@ -56,6 +56,9 @@ fn start_provider_turn(
         .ok_or_else(|| io::Error::other("Missing active run"))?;
     run.provider_turn_id = Some(turn.turn_id.clone());
     run.provider_thread_id = Some(turn.thread_id.clone());
+    if let Some(wait) = run.provider_wait.take() {
+        tracing::info!(?wait, event = "turn_started", "provider progress resumed");
+    }
     if let Some(usage) = provider.context_usage(&turn.thread_id) {
         record_context(thread, usage.clone());
     }
@@ -89,7 +92,9 @@ mod native_handoff;
 mod native_sessions;
 mod output;
 mod persistence;
+mod progress;
 pub(crate) use persistence::Pages;
+use progress::Progress;
 mod provider_settings;
 mod pull_requests;
 pub(super) mod review_guides;
@@ -153,12 +158,12 @@ pub(super) struct Orchestration {
     runtime: Handle,
     pub(super) mcp: Mutex<Option<mcp::Server>>,
     thread_cli: Mutex<tokio::task::JoinSet<()>>,
+    pub(super) pairing: std::sync::OnceLock<crate::launch::PairingEndpoint>,
     pub(super) uploads: mcp::Uploads,
     pub(super) previews: ice_code_mcp::preview::Previews,
     pub(super) workflows: Arc<crate::workflows::Workflows>,
     pub(super) mcp_launch: tokio::sync::Mutex<()>,
     pub(super) guide_start: tokio::sync::Mutex<()>,
-    pub(super) pairing: std::sync::OnceLock<crate::launch::PairingEndpoint>,
     pub(super) usage: crate::usage::Service,
     pub(crate) session_candidates: crate::agent_sessions::Selections,
 }
@@ -193,6 +198,7 @@ struct Store {
 }
 
 struct ActiveRun {
+    progress: Progress,
     stop: watch::Sender<bool>,
     control: mpsc::UnboundedSender<RunControl>,
     sending_queued: Option<Uuid>,
@@ -372,13 +378,13 @@ impl Orchestration {
             runtime: Handle::current(),
             mcp: Mutex::new(None),
             thread_cli: Mutex::new(tokio::task::JoinSet::new()),
+            pairing: Default::default(),
             uploads: mcp::Uploads::default(),
             previews: Default::default(),
             workflows: crate::workflows::Workflows::open(directory)?,
             mcp_launch: tokio::sync::Mutex::new(()),
             guide_start: tokio::sync::Mutex::new(()),
             usage: crate::usage::Service::default(),
-            pairing: Default::default(),
             session_candidates: Default::default(),
         });
         result.start_scheduler();
@@ -1150,6 +1156,7 @@ impl Orchestration {
         store.active.insert(
             job.id,
             ActiveRun {
+                progress: Progress::default(),
                 stop,
                 control,
                 sending_queued: None,
@@ -1161,8 +1168,31 @@ impl Orchestration {
     }
 
     pub(super) fn interrupt(&self, thread_id: &str, id: Uuid) -> io::Result<u64> {
-        let store = self.lock()?;
-        Self::interrupt_run(&store, thread_id, id)
+        let mut store = self.lock()?;
+        self.stop_turn(&mut store, thread_id, id)
+    }
+
+    // Persist the user's Stop before signalling the worker. RestartActive and
+    // internal interrupts use interrupt_run directly so they can still advance.
+    fn stop_turn(&self, store: &mut Store, thread_id: &str, id: Uuid) -> io::Result<u64> {
+        let mut draft = store.workspace.clone();
+        let thread = draft.thread_mut(thread_id)?;
+        let Some(run) = thread
+            .runs
+            .last_mut()
+            .filter(|run| run.id == id && run.status.is_active() && !run.stop_requested)
+        else {
+            return Ok(store.workspace.sequence);
+        };
+        if !store.active.contains_key(&id) {
+            return Ok(store.workspace.sequence);
+        }
+        run.stop_requested = true;
+        let queued = thread.queued.len();
+        thread.metadata.queue_held |= queued > 0;
+        self.commit(store, draft)?;
+        tracing::info!(thread_id, run_id = %id, queued, "user requested stop");
+        Self::interrupt_run(store, thread_id, id)
     }
 
     fn interrupt_run(store: &Store, thread_id: &str, id: Uuid) -> io::Result<u64> {
@@ -1220,6 +1250,9 @@ impl Orchestration {
             .send(RunControl::Approval { id, approved })
             .map_err(|_| resolved())?;
         run.approvals.remove(index);
+        if let Some(active) = store.active.get_mut(&run_id) {
+            active.progress.mark("approval_answered");
+        }
         store.workspace.sequence += 1;
         self.changes.send_replace(store.workspace.sequence);
         Ok(())
@@ -1312,7 +1345,7 @@ impl Orchestration {
             })
     }
 
-    #[tracing::instrument(name = "provider_run", skip_all, fields(run_id = %job.id))]
+    #[tracing::instrument(name = "provider_run", skip_all, fields(run_id = %job.id, thread_id = %job.thread_id, driver = tracing::field::Empty))]
     async fn execute(
         self: &Arc<Self>,
         mut job: Job,
@@ -1335,7 +1368,8 @@ impl Orchestration {
         if driver == Some(ProviderDriver::Pi) && job.options.permissions.is_none() {
             job.options.permissions = Some(ProviderDriver::Pi.default_permission());
         }
-        tracing::info!(?driver, enabled, "provider run started");
+        tracing::Span::current().record("driver", tracing::field::debug(driver));
+        tracing::info!(enabled, "provider run started");
         let outcome = if !enabled {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1345,10 +1379,15 @@ impl Orchestration {
                     "The selected provider is disabled for this project. Enable it in provider settings."
                 },
             ))
-        } else if job.instance_id == CODEX_INSTANCE {
-            self.run_codex(&job, &mut stop, &mut commands).await
         } else {
-            self.run_native(&job, &mut stop, &mut commands).await
+            self.with_progress(&job, async {
+                if job.instance_id == CODEX_INSTANCE {
+                    self.run_codex(&job, &mut stop, &mut commands).await
+                } else {
+                    self.run_native(&job, &mut stop, &mut commands).await
+                }
+            })
+            .await
         };
         let invalid_history = matches!(&outcome, Ok(TurnStatus::InvalidHistory { .. }));
         let usage_limit_reached = matches!(&outcome, Ok(TurnStatus::UsageLimit { .. }));
@@ -1407,6 +1446,11 @@ impl Orchestration {
                     .borrow()
                     .get(&job.instance_id)
                     .is_some_and(|catalog| catalog.driver == ProviderDriver::Antigravity);
+                let unconfirmed = Progress::pending(run);
+                if unconfirmed > 0 || run.provider_wait.is_some() {
+                    tracing::info!(?status, unconfirmed, wait = ?run.provider_wait,
+                        stop_requested = *stop.borrow(), "provider turn settled with outstanding wait or follow-ups");
+                }
                 run.finish_with_background_tools(status, error, background);
                 run.provider_failure = failure;
                 run.usage_limit_reached = usage_limit_reached;
@@ -1572,6 +1616,13 @@ impl Orchestration {
         stop: &mut watch::Receiver<bool>,
         commands: &mut mpsc::UnboundedReceiver<RunControl>,
     ) -> io::Result<TurnStatus> {
+        {
+            let mut store = self.lock()?;
+            if let Some(active) = store.active.get_mut(&job.id) {
+                active.progress.mark("turn_started");
+            }
+        }
+        tracing::debug!("provider turn started");
         let mut stop_deadline = None;
         let mut usage_baseline = None;
         let mut pending_approvals = HashMap::<RequestId, Uuid>::new();
@@ -1615,6 +1666,7 @@ impl Orchestration {
                 tokio::select! {
                     biased;
                     _ = stop.changed() => {
+                        tracing::info!("provider interrupt requested");
                         timeout(Duration::from_secs(5), provider.interrupt_turn(&turn)).await
                             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "The provider did not acknowledge stop"))??;
                         stop_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(8));
@@ -1672,12 +1724,20 @@ impl Orchestration {
                 }
                 continue;
             }
+            let is_receipt = matches!(event, ProviderEvent::InputIncluded { .. });
             let mut store = self.lock()?;
-            let thread = store.workspace.thread_mut(&job.thread_id)?;
-            let run = thread.runs.last_mut().expect("active run");
+            let Store {
+                workspace, active, ..
+            } = &mut *store;
+            let thread = workspace.thread_mut(&job.thread_id)?;
+            let Some(run) = thread.runs.last_mut().filter(|run| run.id == job.id) else {
+                return Err(io::Error::other("The active provider turn changed."));
+            };
+            let signal = Progress::signal(&event, run);
+            let mut changed_timeline = true;
             // The first fragment creates an entity and can change the preceding
             // item's visibility/streaming flag. Reconcile that transition normally.
-            let append = match &event {
+            let mut append = match &event {
                 ProviderEvent::TextDelta { item_id, .. } => run
                     .replies
                     .iter()
@@ -1690,11 +1750,35 @@ impl Orchestration {
                 _ => None,
             };
             match event {
+                ProviderEvent::InputIncluded {
+                    turn: current,
+                    message_id,
+                } if current == turn => {
+                    let Some((index, input)) =
+                        run.steering.iter_mut().enumerate().find(|(_, input)| {
+                            input.id == message_id && input.receipt == Some(SteerReceipt::Submitted)
+                        })
+                    else {
+                        continue;
+                    };
+                    input.receipt = Some(SteerReceipt::Included);
+                    tracing::info!(
+                        ordinal = index + 1,
+                        "provider included follow-up in conversation"
+                    );
+                }
                 event if event.timeline_turn().is_some() => {
                     let completed_compaction = matches!(&event, ProviderEvent::Activity { item, .. }
                         if item.kind == ActivityKind::Compaction && item.status == ActivityStatus::Completed);
                     let finished_compaction = completed_compaction && run.is_compacting();
-                    if !event.apply_timeline(run) {
+                    changed_timeline = event.apply_timeline(run);
+                    // The transcript caps stored tool output. Further output
+                    // still proves progress, without publishing empty patches.
+                    if !changed_timeline
+                        && !matches!(&append,
+                        Some(AppendTarget::Activity(id)) if signal.is_some()
+                            && run.activities.iter().any(|a| &a.id == id && a.status == ActivityStatus::Running))
+                    {
                         continue;
                     }
                     if completed_compaction {
@@ -1714,6 +1798,9 @@ impl Orchestration {
                     turn: current,
                     patch,
                 } if current == turn => {
+                    if run.diff.as_deref().unwrap_or_default() == patch {
+                        continue;
+                    }
                     run.diff = (!patch.is_empty()).then_some(patch.into());
                 }
                 ProviderEvent::ClaudeCache {
@@ -1839,8 +1926,31 @@ impl Orchestration {
                 } if current == turn => return Ok(status),
                 _ => continue,
             }
+            if let Some(signal) = signal
+                && let Some(active) = active.get_mut(&job.id)
+                && active
+                    .progress
+                    .advance(thread.runs.last_mut().expect("active run"), signal)
+            {
+                // A text-only patch would leave the remote warning visible.
+                append = None;
+            } else if !changed_timeline {
+                continue;
+            }
             thread.updated_at = timestamp();
             store.workspace.sequence += 1;
+            if is_receipt {
+                // Persist exact acknowledgements even when the next read never
+                // returns. A storage error must not abandon the running turn.
+                let Store {
+                    workspace,
+                    database,
+                    ..
+                } = &mut *store;
+                if let Err(error) = database.save(workspace) {
+                    tracing::warn!(kind = ?error.kind(), "could not persist provider follow-up receipt");
+                }
+            }
             let sequence = store.workspace.sequence;
             if let Some(target) = append {
                 if store.appends.len() >= 2048 {

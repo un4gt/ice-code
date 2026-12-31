@@ -101,6 +101,69 @@ async fn handoff_shows_the_original_command_and_keeps_the_unsent_draft()
 }
 
 #[tokio::test]
+async fn restoring_an_unconfirmed_follow_up_never_sends_or_overwrites_new_typing()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::orchestration::{RunStatus, SteerReceipt, SteeredMessage};
+    use iced::futures::StreamExt;
+    let dir = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(dir.path());
+    let mut state = Backend::default();
+    state
+        .workspace
+        .add_project("p".into(), dir.path().into(), "P".into(), None)?;
+    state.workspace.open_thread(
+        "t".into(),
+        "p".into(),
+        "T".into(),
+        ModelSelection {
+            instance_id: "codex".into(),
+            model: "test".into(),
+        },
+    )?;
+    let thread = state.workspace.thread_mut("t")?;
+    thread.begin("m".into(), "hello".into(), None)?;
+    let run = &mut thread.runs[0];
+    let run_id = run.id;
+    run.record_steering(SteeredMessage {
+        id: "f".into(),
+        receipt: Some(SteerReceipt::Submitted),
+        text: "check\nagain".into(),
+        attachments: vec![],
+        created_at: run.requested_at.clone(),
+    });
+    run.finish(RunStatus::Interrupted, None);
+    let mut wb = Workbench::default();
+    let _ = wb.select(
+        state.workspace.projects["p"].clone(),
+        Some("t".into()),
+        &state,
+    );
+    let Action::Task(task) = wb.update(
+        Message::Transcript(transcript::Message::RestoreFollowUp {
+            thread_id: "t".into(),
+            run_id,
+            message_id: "f".into(),
+        }),
+        &state,
+        &mut settings,
+    ) else {
+        return Err("expected a draft preparation task".into());
+    };
+    let mut actions = iced_runtime::task::into_stream(task).ok_or("no draft task")?;
+    let Some(iced_runtime::Action::Output(restored)) = actions.next().await else {
+        return Err("missing draft".into());
+    };
+    let _ = wb.composer.append_text("new typing".into());
+    let _ = wb.update(restored.clone(), &state, &mut settings);
+    assert_eq!(wb.composer.draft_prompt(), "new typing");
+    let _ = wb.composer.seed_and_send(String::new(), vec![], None);
+    let _ = wb.update(restored, &state, &mut settings);
+    assert_eq!(wb.composer.draft_prompt(), "check\nagain");
+    assert!(wb.composer.pending().is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn worktree_draft_and_delayed_fork_stay_with_their_origin()
 -> Result<(), Box<dyn std::error::Error>> {
     use checkout::Event as Choice;
@@ -871,6 +934,16 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
         .0;
     assert!(layout.containers.contains_key(&Id::from("composer-stop")));
     assert!(!layout.containers.contains_key(&Id::from("composer-send")));
+    let editor = layout.composer_editor.ok_or("composer editor")?;
+    for event in [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        ui.prepare(
+            wb.view(&state, &settings, ui.viewport, false),
+            Some((Event::Mouse(event), editor.center())),
+        );
+    }
     let thread = state.workspace.thread_mut("t")?;
     thread.start_run()?;
     let active = thread.runs.last_mut().ok_or("run")?;
@@ -901,7 +974,16 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
     let layout = ui
         .prepare(wb.view(&state, &settings, ui.viewport, false), None)
         .0;
-    assert!(layout.at("Sending after compaction · Price").is_some());
+    let queued = layout
+        .text_bounds("Sending after compaction · Price")
+        .ok_or("queued message")?;
+    let shell = layout
+        .containers
+        .get(&Id::from("composer-shell"))
+        .ok_or("composer shell")?;
+    assert!(queued.y + queued.height < shell.y);
+    assert_eq!(layout.composer_editor, Some(editor));
+    assert!(layout.focused.contains(&Id::from("composer-editor")));
     let mut click = |point| {
         let mut emitted = Vec::new();
         for event in [
@@ -933,18 +1015,18 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
         Message::Composer(composer::Message::SendQueued { queued, target: Some(target) })
             if *queued == queued_id && *target == target_id
     )));
-    state.workspace.thread_mut("t")?.queued.clear();
-    let run = state
-        .workspace
-        .thread_mut("t")?
-        .runs
-        .last_mut()
-        .ok_or("run")?;
+    // Stop wins over a pending compaction follow-up, even if the provider
+    // subsequently reports completion. Keep the item for explicit sending.
+    let thread = state.workspace.thread_mut("t")?;
+    thread.metadata.queue_held = true;
+    let run = thread.runs.last_mut().ok_or("run")?;
+    run.stop_requested = true;
     run.activities.last_mut().ok_or("compaction")?.status = ActivityStatus::Completed;
     for (id, text) in [("s1", "先看桌面端"), ("s2", "再看网页端")] {
         run.record_steering(ice::orchestration::SteeredMessage {
             id: id.into(),
             text: text.into(),
+            receipt: None,
             created_at: run.requested_at.clone(),
             attachments: vec![],
         });
@@ -954,6 +1036,8 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
     let layout = ui
         .prepare(wb.view(&state, &settings, ui.viewport, false), None)
         .0;
+    assert!(layout.at("Paused 1 · Price").is_some());
+    assert!(layout.at("Send now").is_none());
     assert_eq!(
         layout
             .text
@@ -987,6 +1071,8 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
             "missing final turn summary: {label}"
         );
     }
+    assert!(layout.at("Paused 1 · Price").is_some());
+    assert!(layout.at("Send now").is_some());
     assert!(layout.containers.contains_key(&Id::from("composer-send")));
     assert!(!layout.containers.contains_key(&Id::from("composer-stop")));
     Ok(())
@@ -2649,6 +2735,7 @@ async fn delegated_history_hides_automatic_reviews_but_preserves_real_steers()
         }
         if seconds == 6 {
             wake.record_steering(SteeredMessage {
+                receipt: None,
                 id: "real-message".into(),
                 text: "Keep this follow-up".into(),
                 attachments: vec![],
@@ -3724,93 +3811,6 @@ async fn overflowing_thread_and_model_lists_keep_controls_clear_of_scrollbars()
 }
 
 #[tokio::test]
-async fn a_title_generation_error_appears_as_a_dismissible_bottom_right_notification()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let mut settings = Settings::load_for_test(directory.path());
-    let state = Backend::default();
-    let mut workbench = Workbench::default();
-    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
-        .await
-        .ok_or("tiny-skia renderer")?;
-    let mut ui = Interface {
-        tree: Tree::empty(),
-        renderer,
-        viewport: Size::new(1100.0, 720.0),
-    };
-    let initial = ui
-        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
-        .0;
-    let heading = initial
-        .at("Open a workspace")
-        .ok_or("missing workspace heading")?;
-    let _ = workbench.update(
-        Message::ThreadActions(thread_actions::Message::TitleFinished {
-            thread_id: "thread".into(),
-            result: Err("Fixture error".into()),
-        }),
-        &state,
-        &mut settings,
-    );
-    let (labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
-    let toast = labels
-        .at("Could not regenerate title")
-        .ok_or("missing title error notification")?;
-    assert!(toast.x > ui.viewport.width - 400.0 && toast.y > ui.viewport.height - 150.0);
-    assert_eq!(labels.at("Open a workspace"), Some(heading));
-    let close = labels
-        .focusable
-        .into_iter()
-        .find(|point| point.x > ui.viewport.width - 85.0 && point.y > ui.viewport.height - 150.0)
-        .ok_or("missing notification close button")?;
-    // Focus bounds are measured before the toasts finish sliding into place.
-    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-    for event in [
-        mouse::Event::CursorMoved { position: close },
-        mouse::Event::ButtonPressed(mouse::Button::Left),
-        mouse::Event::ButtonReleased(mouse::Button::Left),
-    ] {
-        let (_, messages) = ui.prepare(
-            workbench.view(&state, &settings, ui.viewport, false),
-            Some((Event::Mouse(event), close)),
-        );
-        for message in messages {
-            let _ = workbench.update(message, &state, &mut settings);
-        }
-    }
-    let redraw = Event::Window(iced::window::Event::RedrawRequested(
-        iced::time::Instant::now() + std::time::Duration::from_millis(250),
-    ));
-    let (_, messages) = ui.prepare(
-        workbench.view(&state, &settings, ui.viewport, false),
-        Some((redraw, close)),
-    );
-    for message in messages {
-        let _ = workbench.update(message, &state, &mut settings);
-    }
-    let (labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
-    assert!(labels.at("Could not regenerate title").is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn draft_menu_and_settings_keep_their_layout_when_resized()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let mut settings = Settings::load_for_test(directory.path());
-    let mut state = Backend::default();
-    state.workspace.add_project(
-        "project".into(),
-        directory.path().into(),
-        "Work".into(),
-        None,
-    )?;
-    state.workspace.open_thread(
-        "last".into(),
-        "project".into(),
-        "Last conversation".into(),
-        ModelSelection {
-#[tokio::test]
 #[ignore = "requires ICE_TEST_SSH_INSTALL_TARGET with an empty, disposable Linux home and a bundled server"]
 async fn ssh_installation_waits_for_consent_then_connects() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -3950,6 +3950,93 @@ async fn settings_error_is_visible_and_dismissible_above_the_dialog()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_title_generation_error_appears_as_a_dismissible_bottom_right_notification()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let state = Backend::default();
+    let mut workbench = Workbench::default();
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(13.0), Some("tiny-skia"))
+        .await
+        .ok_or("tiny-skia renderer")?;
+    let mut ui = Interface {
+        tree: Tree::empty(),
+        renderer,
+        viewport: Size::new(1100.0, 720.0),
+    };
+    let initial = ui
+        .prepare(workbench.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    let heading = initial
+        .at("Open a workspace")
+        .ok_or("missing workspace heading")?;
+    let _ = workbench.update(
+        Message::ThreadActions(thread_actions::Message::TitleFinished {
+            thread_id: "thread".into(),
+            result: Err("Fixture error".into()),
+        }),
+        &state,
+        &mut settings,
+    );
+    let (labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+    let toast = labels
+        .at("Could not regenerate title")
+        .ok_or("missing title error notification")?;
+    assert!(toast.x > ui.viewport.width - 400.0 && toast.y > ui.viewport.height - 150.0);
+    assert_eq!(labels.at("Open a workspace"), Some(heading));
+    let close = labels
+        .focusable
+        .into_iter()
+        .find(|point| point.x > ui.viewport.width - 85.0 && point.y > ui.viewport.height - 150.0)
+        .ok_or("missing notification close button")?;
+    // Focus bounds are measured before the toasts finish sliding into place.
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    for event in [
+        mouse::Event::CursorMoved { position: close },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        let (_, messages) = ui.prepare(
+            workbench.view(&state, &settings, ui.viewport, false),
+            Some((Event::Mouse(event), close)),
+        );
+        for message in messages {
+            let _ = workbench.update(message, &state, &mut settings);
+        }
+    }
+    let redraw = Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now() + std::time::Duration::from_millis(250),
+    ));
+    let (_, messages) = ui.prepare(
+        workbench.view(&state, &settings, ui.viewport, false),
+        Some((redraw, close)),
+    );
+    for message in messages {
+        let _ = workbench.update(message, &state, &mut settings);
+    }
+    let (labels, _) = ui.prepare(workbench.view(&state, &settings, ui.viewport, false), None);
+    assert!(labels.at("Could not regenerate title").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn draft_menu_and_settings_keep_their_layout_when_resized()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let mut settings = Settings::load_for_test(directory.path());
+    let mut state = Backend::default();
+    state.workspace.add_project(
+        "project".into(),
+        directory.path().into(),
+        "Work".into(),
+        None,
+    )?;
+    state.workspace.open_thread(
+        "last".into(),
+        "project".into(),
+        "Last conversation".into(),
+        ModelSelection {
             instance_id: "codex".into(),
             model: "test".into(),
         },
@@ -4249,6 +4336,7 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
         run.record_steering(ice::orchestration::SteeredMessage {
             id: id.into(),
             text: message.into(),
+            receipt: None,
             attachments: Vec::new(),
             created_at: run.requested_at.clone(),
         });
@@ -4358,6 +4446,7 @@ async fn steer_with_code_uses_the_message_column_instead_of_the_marker_width()
     let run = thread.runs.last_mut().ok_or("missing run")?;
     run.record_steering(ice::orchestration::SteeredMessage {
         id: "steer".into(),
+        receipt: None,
         text: message,
         attachments: Vec::new(),
         created_at: run.requested_at.clone(),
@@ -5305,6 +5394,16 @@ fn render_workbench_frame(
     state: &Backend,
     settings: &Settings,
 ) -> Result<image::RgbaImage, Box<dyn std::error::Error>> {
+    let element = workbench.view(state, settings, ui.viewport, false);
+    render_frame(ui, settings, element, mouse::Cursor::Unavailable)
+}
+
+fn render_frame<M>(
+    ui: &mut Interface,
+    settings: &Settings,
+    mut element: Element<'_, M>,
+    cursor: mouse::Cursor,
+) -> Result<image::RgbaImage, Box<dyn std::error::Error>> {
     use iced::advanced::Renderer as _;
 
     let cs = settings.app_theme.colors();
@@ -5392,16 +5491,6 @@ async fn remote_workspace_uses_the_local_desktop_theme_across_snapshot_and_mode_
         ..Default::default()
     };
     let refreshed = render_workbench_frame(&mut ui, wb, backend, &settings)?;
-) -> Result<image::RgbaImage, Box<dyn std::error::Error>> {
-    let element = workbench.view(state, settings, ui.viewport, false);
-    render_frame(ui, settings, element, mouse::Cursor::Unavailable)
-}
-
-fn render_frame<M>(
-    ui: &mut Interface,
-    settings: &Settings,
-    mut element: Element<'_, M>,
-    cursor: mouse::Cursor,
     assert!(
         light == refreshed,
         "remote preferences changed the desktop palette"
@@ -6339,95 +6428,6 @@ async fn sidebar_thread_drag_inserts_one_reference_and_keeps_the_current_draft()
 }
 
 #[tokio::test]
-async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
--> Result<(), Box<dyn std::error::Error>> {
-    use ice::environment::EnvironmentIdentity;
-    use ice_desktop_environments::{Item, Kind, Overview, State};
-    use uuid::Uuid;
-
-    load_desktop_fonts()?;
-    let directory = tempfile::tempdir()?;
-    let settings = Settings::load_for_test(directory.path());
-    let source = |kind, name: &str, projects: &[&str]| -> Result<_, Box<dyn std::error::Error>> {
-        let id = Uuid::new_v4();
-        let item = Item {
-            id,
-            kind,
-            name: name.into(),
-            host: String::new(),
-            last_thread: String::new(),
-            running: 0,
-            waiting: 0,
-            online: true,
-        };
-        let mut state = Backend::default();
-        state.remote_environment = Some(EnvironmentIdentity {
-            id,
-            name: name.into(),
-        });
-        for &project in projects {
-            state.workspace.add_project(
-                project.into(),
-                directory.path().join(project),
-                project.into(),
-                None,
-            )?;
-            state.workspace.open_thread(
-                project.into(),
-                project.into(),
-                "Conversation".into(),
-                ModelSelection {
-                    instance_id: "codex".into(),
-                    model: "test".into(),
-                },
-            )?;
-        }
-        Ok((state, item))
-    };
-    let long_project = "long-project-name-that-requires-truncation";
-    let long_environment = "remote-environment-with-a-very-long-name";
-    let (local, windows) = source(Kind::Local, "Windows", &["app", long_project])?;
-    let (remote, wsl) = source(Kind::Wsl, "WSL", &["tools"])?;
-    let (server, linux) = source(Kind::Remote, long_environment, &["server"])?;
-    let owner = Workbench::default();
-    let peer = Workbench::default();
-    let host = Workbench::default();
-    let switcher = State::default();
-    let mut view = owner.sidebar_view(&local, &settings);
-    view.peers
-        .push((&peer.sidebar, peer.sidebar_view(&remote, &settings)));
-    view.peers
-        .push((&host.sidebar, host.sidebar_view(&server, &settings)));
-    view.environments = Some(Overview {
-        active: windows.id,
-        items: vec![windows, wsl, linux],
-        pins: &[],
-        state: &switcher,
-    });
-    let cs = settings.app_theme.colors();
-    let mut ui = Interface::new(Size::new(570.0, 760.0)).await?;
-    for (width, scale) in [
-        (205.0, 1.0),
-        (244.0, 1.0),
-        (285.0, 1.0),
-        (304.0, 1.0),
-        (480.0, 1.0),
-        (288.0, 16.0 / 14.0),
-    ] {
-        ice_ui::set_thread_ui_typography(ice_ui::FontFamily::Default, scale);
-        let sidebar = || owner.sidebar.view(&view, width, cs);
-        let (labels, _) = ui.prepare(sidebar(), None);
-        let label = |labels: &Labels, id: &str, name: &str| {
-            let row = labels.containers[&Id::from(format!("thread-row/{id}"))];
-            labels
-                .text
-                .iter()
-                .find(|(text, rect)| text == name && row.contains(rect.center()))
-                .map(|(_, rect)| *rect)
-        };
-        let first = label(&labels, "app", "Windows").ok_or("missing Windows")?;
-        let long = label(&labels, long_project, "Windows").ok_or("missing long project")?;
-#[tokio::test]
 async fn environment_popup_follows_sidebar_and_highlights_through_pin()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice_desktop_environments::{Event as Env, Item, Kind, Mode, Overview, State};
@@ -6516,6 +6516,95 @@ async fn environment_popup_follows_sidebar_and_highlights_through_pin()
     Ok(())
 }
 
+#[tokio::test]
+async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ice::environment::EnvironmentIdentity;
+    use ice_desktop_environments::{Item, Kind, Overview, State};
+    use uuid::Uuid;
+
+    load_desktop_fonts()?;
+    let directory = tempfile::tempdir()?;
+    let settings = Settings::load_for_test(directory.path());
+    let source = |kind, name: &str, projects: &[&str]| -> Result<_, Box<dyn std::error::Error>> {
+        let id = Uuid::new_v4();
+        let item = Item {
+            id,
+            kind,
+            name: name.into(),
+            host: String::new(),
+            last_thread: String::new(),
+            running: 0,
+            waiting: 0,
+            online: true,
+        };
+        let mut state = Backend::default();
+        state.remote_environment = Some(EnvironmentIdentity {
+            id,
+            name: name.into(),
+        });
+        for &project in projects {
+            state.workspace.add_project(
+                project.into(),
+                directory.path().join(project),
+                project.into(),
+                None,
+            )?;
+            state.workspace.open_thread(
+                project.into(),
+                project.into(),
+                "Conversation".into(),
+                ModelSelection {
+                    instance_id: "codex".into(),
+                    model: "test".into(),
+                },
+            )?;
+        }
+        Ok((state, item))
+    };
+    let long_project = "long-project-name-that-requires-truncation";
+    let long_environment = "remote-environment-with-a-very-long-name";
+    let (local, windows) = source(Kind::Local, "Windows", &["app", long_project])?;
+    let (remote, wsl) = source(Kind::Wsl, "WSL", &["tools"])?;
+    let (server, linux) = source(Kind::Remote, long_environment, &["server"])?;
+    let owner = Workbench::default();
+    let peer = Workbench::default();
+    let host = Workbench::default();
+    let switcher = State::default();
+    let mut view = owner.sidebar_view(&local, &settings);
+    view.peers
+        .push((&peer.sidebar, peer.sidebar_view(&remote, &settings)));
+    view.peers
+        .push((&host.sidebar, host.sidebar_view(&server, &settings)));
+    view.environments = Some(Overview {
+        active: windows.id,
+        items: vec![windows, wsl, linux],
+        pins: &[],
+        state: &switcher,
+    });
+    let cs = settings.app_theme.colors();
+    let mut ui = Interface::new(Size::new(570.0, 760.0)).await?;
+    for (width, scale) in [
+        (205.0, 1.0),
+        (244.0, 1.0),
+        (285.0, 1.0),
+        (304.0, 1.0),
+        (480.0, 1.0),
+        (288.0, 16.0 / 14.0),
+    ] {
+        ice_ui::set_thread_ui_typography(ice_ui::FontFamily::Default, scale);
+        let sidebar = || owner.sidebar.view(&view, width, cs);
+        let (labels, _) = ui.prepare(sidebar(), None);
+        let label = |labels: &Labels, id: &str, name: &str| {
+            let row = labels.containers[&Id::from(format!("thread-row/{id}"))];
+            labels
+                .text
+                .iter()
+                .find(|(text, rect)| text == name && row.contains(rect.center()))
+                .map(|(_, rect)| *rect)
+        };
+        let first = label(&labels, "app", "Windows").ok_or("missing Windows")?;
+        let long = label(&labels, long_project, "Windows").ok_or("missing long project")?;
         let second = label(&labels, "tools", "WSL").ok_or("missing WSL")?;
         let capped = label(&labels, "server", long_environment).ok_or("missing remote name")?;
         let project = label(&labels, "server", "server").ok_or("missing remote project")?;

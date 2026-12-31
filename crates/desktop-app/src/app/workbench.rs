@@ -252,6 +252,13 @@ pub(super) enum Message {
     OpenSideChatInPanel(String),
     DismissNotification(u64),
     RetryFinished(String, Result<(), String>),
+    FollowUpRestored {
+        environment: Option<uuid::Uuid>,
+        thread_id: String,
+        run_id: uuid::Uuid,
+        message_id: String,
+        result: Result<thread_actions::EditDraft, String>,
+    },
     Dismiss,
     Retry,
 }
@@ -1333,6 +1340,95 @@ impl Workbench {
             | Message::Agents(agents::Message::Transcript(transcript::Message::OpenThread(id))) => {
                 self.open_thread_by_id(id, state)
             }
+            Message::Transcript(transcript::Message::StopWaiting { thread_id, run_id }) => {
+                if self.thread.as_ref() == Some(&thread_id)
+                    && !self.agents.active()
+                    && state
+                        .workspace
+                        .threads
+                        .get(&thread_id)
+                        .and_then(|thread| thread.local_runs().last())
+                        .is_some_and(|run| run.id == run_id && run.provider_wait.is_some())
+                {
+                    return self.update_composer(composer::Message::Stop(run_id), state, settings);
+                }
+                Task::none()
+            }
+            Message::Transcript(transcript::Message::RestoreFollowUp {
+                thread_id,
+                run_id,
+                message_id,
+            }) => {
+                let Some(thread) = state.workspace.threads.get(&thread_id) else {
+                    return Action::Task(Task::none());
+                };
+                let Some(input) = thread.recoverable_follow_up(run_id, &message_id) else {
+                    return Action::Task(Task::none());
+                };
+                if !self.can_restore_follow_up(&thread_id) {
+                    return Action::Task(Task::none());
+                }
+                let environment = state.environment().map(|env| env.id);
+                let project = thread.project_id.clone();
+                let prompt = input.text.clone();
+                let files = input.attachments.clone();
+                let session = state.session.clone();
+                let remote = state.remote.clone();
+                Task::future(async move {
+                    let result = thread_actions::prepare_draft(
+                        project,
+                        prompt,
+                        files,
+                        session.as_ref(),
+                        remote.as_ref(),
+                    )
+                    .await;
+                    Message::FollowUpRestored {
+                        environment,
+                        thread_id,
+                        run_id,
+                        message_id,
+                        result,
+                    }
+                })
+            }
+            Message::FollowUpRestored {
+                environment,
+                thread_id,
+                run_id,
+                message_id,
+                result,
+            } => {
+                if state.environment().map(|env| env.id) != environment
+                    || state
+                        .workspace
+                        .threads
+                        .get(&thread_id)
+                        .and_then(|thread| thread.recoverable_follow_up(run_id, &message_id))
+                        .is_none()
+                    || !self.can_restore_follow_up(&thread_id)
+                {
+                    return Action::Task(Task::none());
+                }
+                match result {
+                    Ok(draft) => {
+                        let restore = self.composer.restore_edit_draft(
+                            &state.workspace,
+                            draft.project,
+                            thread_id,
+                            &draft.prompt,
+                            draft.files,
+                        );
+                        Task::batch([restore, self.composer.focus_restored_draft()])
+                            .map(Message::Composer)
+                    }
+                    Err(error) => {
+                        self.notifications
+                            .show_error_message(i18n::transcript().restore_follow_up, error);
+                        Task::none()
+                    }
+                }
+            }
             Message::RetryFinished(thread_id, result) => {
                 if self.thread.as_ref() == Some(&thread_id)
                     && let Err(error) = result
@@ -2243,6 +2339,18 @@ impl Workbench {
                 .load_side_chat_image(thread_id, source, retry)
                 .map(Message::RightPanel),
         }
+    }
+
+    fn can_restore_follow_up(&mut self, thread_id: &str) -> bool {
+        if self.thread.as_deref() != Some(thread_id) || self.agents.active() {
+            return false;
+        }
+        if !self.composer.can_restore_in_place() {
+            self.notifications
+                .show_warning_message(i18n::transcript().draft_occupied);
+            return false;
+        }
+        true
     }
 
     fn update_composer(

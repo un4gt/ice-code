@@ -526,7 +526,7 @@ impl Provider for OpenCode {
                 format!("{}:{message_id}", turn.thread_id).as_bytes(),
             );
             let id = format!("msg_{}", id.simple());
-            active.track_input(id.clone());
+            active.track_input(id.clone(), message_id.into());
             let result = submit(&instance.api, turn, &id, text, &files, true, &skills).await;
             if let Err(error) = &result
                 && rejected(error)

@@ -218,9 +218,9 @@ impl Orchestration {
         thread_id: &str,
         run: Uuid,
     ) -> io::Result<()> {
-        let store = self.lock()?;
+        let mut store = self.lock()?;
         child_thread(&store.workspace, parent_id, thread_id)?;
-        Self::interrupt_run(&store, thread_id, run)?;
+        self.stop_turn(&mut store, thread_id, run)?;
         Ok(())
     }
 
