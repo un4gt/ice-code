@@ -1158,16 +1158,31 @@ impl<'a, Message: 'a> From<BreathingDot> for Element<'a, Message> {
 
 /// A small antialiased loading arc, even on windows without canvas MSAA.
 pub fn spinner<'a, Message: 'a>(size: f32, color: Color) -> Element<'a, Message> {
-    Element::new(Spinner { size, color })
+    Element::new(Indicator {
+        size,
+        icon: IndicatorIcon::Spinner(color),
+    })
 }
 
-struct Spinner {
+pub fn working_mark<'a, Message: 'a>(size: f32, dark: bool, opacity: f32) -> Element<'a, Message> {
+    Element::new(Indicator {
+        size,
+        icon: IndicatorIcon::PageTurn { dark, opacity },
+    })
+}
+
+enum IndicatorIcon {
+    Spinner(Color),
+    PageTurn { dark: bool, opacity: f32 },
+}
+
+struct Indicator {
     size: f32,
-    color: Color,
+    icon: IndicatorIcon,
 }
 
-impl Spinner {
-    fn frame() -> svg::Handle {
+impl Indicator {
+    fn spinner_frame() -> svg::Handle {
         // Rotate the vector before rasterization. Rotating the resulting 13px
         // texture instead would resample the thin stroke as the angle changes.
         const FRAMES: usize = 30;
@@ -1192,7 +1207,7 @@ impl Spinner {
     }
 }
 
-impl<Message> Widget<Message, Theme, Renderer> for Spinner {
+impl<Message> Widget<Message, Theme, Renderer> for Indicator {
     fn size(&self) -> Size<Length> {
         Size::new(self.size.into(), self.size.into())
     }
@@ -1229,13 +1244,20 @@ impl<Message> Widget<Message, Theme, Renderer> for Spinner {
         let Some(clip) = bounds.intersection(viewport) else {
             return;
         };
-        let arc = svg::Svg::new(Self::frame())
-            .color(Color {
-                a: 1.0,
-                ..self.color
-            })
-            .opacity(self.color.a);
-        renderer.draw_svg(arc, bounds, clip);
+        let icon = match self.icon {
+            IndicatorIcon::Spinner(color) => svg::Svg::new(Self::spinner_frame())
+                .color(Color { a: 1.0, ..color })
+                .opacity(color.a),
+            IndicatorIcon::PageTurn { dark, opacity } => {
+                let elapsed = if is_enabled() {
+                    PULSE_EPOCH.elapsed()
+                } else {
+                    Duration::ZERO
+                };
+                svg::Svg::new(super::page_turn::frame(elapsed, dark)).opacity(opacity)
+            }
+        };
+        renderer.draw_svg(icon, bounds, clip);
     }
 }
 

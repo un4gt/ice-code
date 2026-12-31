@@ -6,11 +6,13 @@ use std::{
 
 use iced::time::Instant;
 
+mod page_turn;
 mod widgets;
 
 pub use widgets::{
     DraftDockConfig, breathing_dot, clipped_width, collapse, draft_dock_stage, inert,
     modal_opacity, modal_reveal, popover_opacity, popover_reveal, reveal, spinner, tab_indicator,
+    working_mark,
 };
 
 /// Upper bound on a single frame delta so animations always advance on real wall-clock

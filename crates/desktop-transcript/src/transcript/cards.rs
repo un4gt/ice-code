@@ -366,10 +366,12 @@ impl Cards<'_> {
         let tt = i18n::transcript();
         let size = (self.preferences.typography.chat_size() * 0.88).clamp(11.5, 13.0);
         let (color, label): (iced::Color, Element<'a, Message>) = match item.status {
-            ActivityStatus::Running => (
-                cs.muted,
-                activity::animated(tt.compacting_context.into(), size, cs),
-            ),
+            ActivityStatus::Running => {
+                return timeline_divider(
+                    activity::animated(tt.compacting_context.into(), size, cs),
+                    cs,
+                );
+            }
             ActivityStatus::Completed => (
                 cs.muted,
                 text(tt.context_compacted)
@@ -402,7 +404,7 @@ impl Cards<'_> {
             .detail
             .as_deref()
             .map(str::trim)
-            .filter(|detail| !detail.is_empty() && item.status != ActivityStatus::Running);
+            .filter(|detail| !detail.is_empty());
         let mut center = row![lucide::MINIMIZE_2.sized(size).color(color), label]
             .align_y(Center)
             .spacing(6);

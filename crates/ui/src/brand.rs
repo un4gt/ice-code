@@ -233,19 +233,18 @@ pub fn antigravity_icon<M: 'static>(size: u32, opacity: f32) -> Element<'static,
     )
 }
 
+pub(crate) const MARK_TOP: &str = "M83 26H168.37L194 51.63 62 87V47Z";
+pub(crate) const MARK_BODY: &str = "M62 115 194 79.63V194L158 230H86L62 206Z";
+
 pub fn titlebar_icon(dark: bool) -> image::Image<image::Handle> {
-    static DARK: LazyLock<image::Handle> = LazyLock::new(|| {
-        svg_rgba(
-            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><path fill="#67e8f9" d="M83 26H168.37L194 51.63 62 87V47Z"/><path fill="#eaf4fa" d="M62 115 194 79.63V194L158 230H86L62 206Z"/></svg>"##,
-            36,
-        )
-    });
-    static LIGHT: LazyLock<image::Handle> = LazyLock::new(|| {
-        svg_rgba(
-            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><path fill="#0ea5c6" d="M83 26H168.37L194 51.63 62 87V47Z"/><path fill="#0f2434" d="M62 115 194 79.63V194L158 230H86L62 206Z"/></svg>"##,
-            36,
-        )
-    });
+    fn icon(top: &str, body: &str) -> image::Handle {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><path fill="{top}" d="{MARK_TOP}"/><path fill="{body}" d="{MARK_BODY}"/></svg>"#,
+        );
+        svg_rgba(svg.as_bytes(), 36)
+    }
+    static DARK: LazyLock<image::Handle> = LazyLock::new(|| icon("#67e8f9", "#eaf4fa"));
+    static LIGHT: LazyLock<image::Handle> = LazyLock::new(|| icon("#0ea5c6", "#0f2434"));
     let handle = if dark { DARK.clone() } else { LIGHT.clone() };
     image::Image::new(handle).width(17).height(17)
 }

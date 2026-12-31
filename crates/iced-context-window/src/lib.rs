@@ -11,7 +11,6 @@ use meter::Meter;
 use shadcn_iced::{
     icon::lucide,
     primitive::{Align, Anchored, Side},
-    spinner::spinner,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +64,7 @@ impl<'a> ContextWindow<'a> {
             style.muted.scale_alpha(0.72)
         };
         let indicator: Element<'a, Event> = if self.compacting {
-            container(spinner().size(16.0)).center(20).into()
+            Meter::spinner(style.muted)
         } else if let Some(fraction) = fraction {
             Meter::ring(fraction, style.muted.scale_alpha(0.24), fill)
         } else {

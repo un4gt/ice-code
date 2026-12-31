@@ -1,15 +1,14 @@
 use super::*;
 use crate::i18n::workbench::transcript::{ActivityAction, ActivitySummary};
 use iced::{
-    Event, Length, Rectangle, Renderer, Theme,
+    Length, Rectangle, Renderer, Theme,
     advanced::{
-        Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer,
+        Layout, Renderer as _, Widget, layout, mouse, renderer,
         widget::{Operation, Tree, tree},
     },
     widget::column,
-    window,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(super) fn thought_preview(item: &Activity) -> Option<String> {
     use pulldown_cmark::{Event, Parser};
@@ -347,10 +346,20 @@ pub(super) fn entry<'a>(
 }
 
 pub(super) fn animated(label: String, size: f32, colors: Colors) -> Element<'static, Message> {
-    Element::new(LiveLabel {
+    // The mark drives redraws for both itself and the label's highlight.
+    let mark = motion::working_mark(
+        (size * 1.3).round().clamp(16.0, 24.0),
+        colors.dark,
+        colors.opacity,
+    );
+    let label = Element::new(LiveLabel {
         text: text(label).size(size).wrapping(text::Wrapping::None).into(),
         colors,
-    })
+    });
+    row![mark, label]
+        .align_y(Center)
+        .spacing(size * 0.35)
+        .into()
 }
 
 struct LiveLabel {
@@ -387,23 +396,6 @@ impl Widget<Message, Theme, Renderer> for LiveLabel {
             .as_widget_mut()
             .operate(tree, layout, renderer, op);
     }
-    fn update(
-        &mut self,
-        _: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        _: mouse::Cursor,
-        _: &Renderer,
-        _: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        if let Event::Window(window::Event::RedrawRequested(now)) = event
-            && viewport.intersects(&layout.bounds())
-        {
-            shell.request_redraw_at(*now + Duration::from_millis(40));
-        }
-    }
     fn draw(
         &self,
         tree: &Tree,
@@ -430,6 +422,9 @@ impl Widget<Message, Theme, Renderer> for LiveLabel {
             )
         };
         draw(renderer, self.colors.muted);
+        if !motion::is_enabled() {
+            return;
+        }
         static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
         let phase = (START.elapsed().as_millis() % 1800) as f32 / 1800.0;
         let width = 32.0;
