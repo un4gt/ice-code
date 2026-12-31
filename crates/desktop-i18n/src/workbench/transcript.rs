@@ -871,24 +871,24 @@ impl Locale {
                 mcp_copy("正在渲染 HTML…", "已渲染 HTML", "渲染 HTML")
             }
             (Self::En, McpToolKind::ToolSearch) => mcp_copy(
-                "Searching Ice Code tools…",
-                "Searched Ice Code tools",
-                "searched Ice Code tools",
+                "Searching ICE Code tools…",
+                "Searched ICE Code tools",
+                "searched ICE Code tools",
             ),
             (Self::ZhCn, McpToolKind::ToolSearch) => mcp_copy(
-                "正在搜索 Ice Code 工具…",
-                "已搜索 Ice Code 工具",
-                "搜索 Ice Code 工具",
+                "正在搜索 ICE Code 工具…",
+                "已搜索 ICE Code 工具",
+                "搜索 ICE Code 工具",
             ),
             (Self::En, McpToolKind::ToolCall) => mcp_copy(
-                "Running Ice Code tool…",
-                "Ran Ice Code tool",
-                "ran Ice Code tool",
+                "Running ICE Code tool…",
+                "Ran ICE Code tool",
+                "ran ICE Code tool",
             ),
             (Self::ZhCn, McpToolKind::ToolCall) => mcp_copy(
-                "正在运行 Ice Code 工具…",
-                "已运行 Ice Code 工具",
-                "运行 Ice Code 工具",
+                "正在运行 ICE Code 工具…",
+                "已运行 ICE Code 工具",
+                "运行 ICE Code 工具",
             ),
             (Self::En, McpToolKind::Issues) => mcp_copy(
                 "Working with issues…",

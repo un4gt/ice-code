@@ -64,7 +64,7 @@ async fn handle_client(
                 // Keep the connection open until the window responds. A disconnect cancels queued work.
                 _ = stream.read_u8() => return,
                 result = timeout_at(deadline, dispatch(&request, output)) => result.unwrap_or_else(|_| {
-                    request.reject(FailureCode::RequestTimeout, "The ice code window did not open the workspace in time")
+                    request.reject(FailureCode::RequestTimeout, "The ICE Code window did not open the workspace in time")
                 }),
             }
         }
@@ -122,6 +122,6 @@ async fn dispatch(request: &Request, output: &mut Sender<OpenWorkspace>) -> Resp
     }
     request.reject(
         FailureCode::WindowUnavailable,
-        "The ice code window is no longer available",
+        "The ICE Code window is no longer available",
     )
 }

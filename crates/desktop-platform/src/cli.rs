@@ -8,10 +8,11 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+// Existing releases use this exact marker to recognize and remove our launchers.
 const MARKER: &str = "Written by Ice Code: runs the desktop app's bundled ice CLI.";
 const MAX_SHIM_BYTES: u64 = 16 * 1024;
 const MOVED_MESSAGE: &str =
-    "Ice Code has moved or been removed. Open the app once to update this command.";
+    "ICE Code Desktop has moved or been removed. Open the app once to update this command.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathSetup {

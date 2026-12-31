@@ -51,7 +51,7 @@ impl Codex {
         }
         if turns.is_empty() || !self.verify_turn_suffix(native, turns).await? {
             return Err(io::Error::other(
-                "Codex contains earlier turns that Ice cannot verify. Export Markdown instead.",
+                "Codex contains earlier turns that ICE Code cannot verify. Export Markdown instead.",
             ));
         }
         Ok(())

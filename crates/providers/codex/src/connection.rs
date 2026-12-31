@@ -135,7 +135,7 @@ impl Connection {
                 "initialize",
                 json!({"clientInfo": {
                     "name": "ice_code",
-                    "title": "ice code",
+                    "title": "ICE Code",
                     "version": env!("CARGO_PKG_VERSION")
                 }, "capabilities": {"experimentalApi": true}}),
             )

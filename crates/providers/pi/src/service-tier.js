@@ -2,7 +2,7 @@
 export default function serviceTier(pi) {
   let selection;
   pi.registerCommand("ice-service-tier", {
-    description: "Set the service tier for Ice Code requests",
+    description: "Set the service tier for ICE Code requests",
     handler: async (args, ctx) => {
       const tier = args.trim();
       const model = ctx.model;

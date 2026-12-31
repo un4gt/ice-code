@@ -88,7 +88,7 @@ fn read_metadata_from_file(file: &mut File) -> io::Result<PayloadMeta> {
     if &trailer[0..8] != MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Installer binary does not contain an embedded Ice Code payload",
+            "Installer binary does not contain an embedded ICE Code payload",
         ));
     }
     let format_version = read_u32_le(&trailer[8..12])?;

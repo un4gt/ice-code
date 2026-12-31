@@ -24,7 +24,7 @@ impl LocalEnvironment {
                 .and_then(|name| name.into_string().ok())
                 .map(|name| name.trim().to_owned())
                 .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| "ice code".into())
+                .unwrap_or_else(|| "ICE Code".into())
         };
         Ok(Self(EnvironmentIdentity { id, name }))
     }

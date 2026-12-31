@@ -189,7 +189,7 @@ static MIST: LazyLock<ThemeFile> = LazyLock::new(|| {
 });
 
 pub const BUILT_IN_THEMES: &[(&str, &str)] = &[
-    (DEFAULT_THEME_ID, "Ice Code"),
+    (DEFAULT_THEME_ID, "ICE Code"),
     ("berry", "Berry"),
     ("grove", "Grove"),
     ("ocean", "Ocean"),

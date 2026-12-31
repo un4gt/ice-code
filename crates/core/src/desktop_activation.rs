@@ -226,7 +226,7 @@ pub async fn open_workspace(paths: &RuntimePaths, workspace_root: &Path) -> io::
     .map_err(|_| {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            "The ice code desktop did not respond in time",
+            "The ICE Code Desktop did not respond in time",
         )
     })?
 }
@@ -296,7 +296,7 @@ impl fmt::Display for DesktopUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Could not reach the ice code desktop. Start it with the same --base-dir or ICE_HOME and try again: {}",
+            "Could not reach the ICE Code Desktop. Start it with the same --base-dir or ICE_HOME and try again: {}",
             self.0
         )
     }

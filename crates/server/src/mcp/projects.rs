@@ -128,7 +128,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
         }
         "ice_project_delete" => delete(context, tools::decode(arguments)?).await,
         "ice_project_clone" => clone_repository(context, tools::decode(arguments)?).await,
-        _ => Err(Error::invalid("Unknown Ice Code project tool")),
+        _ => Err(Error::invalid("Unknown ICE Code project tool")),
     }
 }
 

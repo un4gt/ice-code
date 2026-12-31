@@ -40,9 +40,9 @@ pub async fn markdown_path(title: &str) -> Result<Option<PathBuf>, String> {
         .collect();
     let name = name.trim().trim_end_matches('.');
     let filename = if name.is_empty() {
-        "Ice.md".to_owned()
+        "ICE Code.md".to_owned()
     } else {
-        format!("Ice - {name}.md")
+        format!("ICE Code - {name}.md")
     };
     let label = crate::i18n::workbench().export_markdown;
     ice_desktop_platform::blocking(move || {

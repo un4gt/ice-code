@@ -183,7 +183,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
                 .map_err(task_error)?;
             Ok(json!({"taskId":input.task_id,"status":status}))
         }
-        _ => Err(Error::invalid("Unknown Ice Code orchestration tool.")),
+        _ => Err(Error::invalid("Unknown ICE Code orchestration tool.")),
     }
 }
 

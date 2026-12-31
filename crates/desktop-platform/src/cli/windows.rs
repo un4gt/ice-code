@@ -187,7 +187,7 @@ fn render_cmd_shim(
 
 fn ensure_shim(paths: &Paths) -> Result<PathBuf, String> {
     let Some(bundled_cli) = paths.bundled_cli.as_deref() else {
-        return Err("No bundled `ice.exe` was found beside Ice Code Desktop.".into());
+        return Err("No bundled `ice.exe` was found beside ICE Code Desktop.".into());
     };
     let shim = shim_path(paths);
     let content = render_cmd_shim(

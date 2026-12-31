@@ -360,7 +360,7 @@ jobs:
                   "event": "api_trigger_ice_nightly",
                   "env": {"ICE_RELEASE_TAG": tag},
                   "sync": "false",
-                  "title": f"Mirror Ice Code {tag}",
+                  "title": f"Mirror ICE Code {tag}",
               }).encode(),
               headers={"Content-Type": "application/json", "Accept": "application/vnd.cnb.api+json"},
           )

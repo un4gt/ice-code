@@ -36,7 +36,7 @@ pub(super) async fn show(
         .call(
             "Notify",
             &(
-                "Ice Code",
+                "ICE Code",
                 0u32,
                 "",
                 title,

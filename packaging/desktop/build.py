@@ -1,4 +1,4 @@
-"""Build Ice Code release binaries under the desktop-packaging profile."""
+"""Build ICE Code release binaries under the desktop-packaging profile."""
 import argparse
 import os
 from pathlib import Path
@@ -212,7 +212,7 @@ def build(target, out_dir, web_dist=None, include_web=True, standalone_server=No
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description="Build Ice Code release binaries.")
+    parser = argparse.ArgumentParser(description="Build ICE Code release binaries.")
     parser.add_argument("target", nargs="?", default=os.environ.get("CARGO_BUILD_TARGET"))
     parser.add_argument("out_dir", nargs="?", type=Path, default=ROOT / "target/desktop-dist")
     parser.add_argument("web_dist", nargs="?", type=Path, default=None)

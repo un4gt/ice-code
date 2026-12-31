@@ -12,19 +12,19 @@ use super::{
 use crate::orchestration::Orchestration;
 
 pub(super) const INSTRUCTIONS: &str = "\
-## Ice Code orchestration
+## ICE Code orchestration
 
-Ordinary coding tasks need no Ice Code tools.
+Ordinary coding tasks need no ICE Code tools.
 
 - Use `delegate_task` for subagents when delegating to another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), background work, or when asked for `delegate_task` by name. Call `orchestrator_capabilities` once per thread before the first `delegate_task`, and again only after an error or a user-named provider change. Settings go in `target.options`. If a provider or model is unavailable, say so; never switch unasked or fall back to CLIs. Never make a child's checkout in the shell or in `task`.
 - Every new delegate review or re-check is a new `delegate_task`, never an `ice_thread_send`. Follow a running delegate's `next`; do not poll `task_status` in a loop. Stop a delegate run you replace or no longer need with `task_cancel`, never `ice_thread_interrupt` on a `childThreadId`.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.
 
 - `ice_thread_launch` and `create_threads` make new top-level threads only when the user asks for a new thread; \"subagent\", \"delegate\", and \"parallel\" never mean one. Given a thread id, call `ice_thread_read` before answering about it. Asked to settle or organize a thread, call `ice_thread_organize`.
-- Another machine: `ice_environment_links` lists linked environments. Pass its `environmentId` and that machine's `threadId` to Ice Code tools. Continuing this thread there uses `ice_thread_handoff`, not a delegate. Unlinked machine: call `ice_environment_link` with a `hint` from the user's words.
+- Another machine: `ice_environment_links` lists linked environments. Pass its `environmentId` and that machine's `threadId` to ICE Code tools. Continuing this thread there uses `ice_thread_handoff`, not a delegate. Unlinked machine: call `ice_environment_link` with a `hint` from the user's words.
 - In your reply, mention a thread by the `link` returned by a tool verbatim, never a plain title or bare id. Reuse `clientRequestId` when retrying a mutation.
-- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret` instead of asking in chat. Asked only to schedule: call `schedule_task` without running its prompt. Adding or changing an MCP server for Ice Code's agents: call `ice_mcp_server_update`.
-- Ice Code tools may load late via `tool_search`. Try the name once before calling it absent.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret` instead of asking in chat. Asked only to schedule: call `schedule_task` without running its prompt. Adding or changing an MCP server for ICE Code's agents: call `ice_mcp_server_update`.
+- ICE Code tools may load late via `tool_search`. Try the name once before calling it absent.
 
 ### Visuals and preview
 

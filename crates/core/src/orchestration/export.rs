@@ -71,7 +71,7 @@ pub fn markdown(thread: &Thread) -> io::Result<String> {
         document.push_str(&format!("- Branch · {}\n", label(branch)));
     }
     document.push_str(
-        "\n> This Ice Code transcript excludes unsynced external history, active turns, queued messages, tool output and attachment contents.\n",
+        "\n> This ICE Code transcript excludes unsynced external history, active turns, queued messages, tool output and attachment contents.\n",
     );
 
     let mut last_message = None;

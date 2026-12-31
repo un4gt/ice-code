@@ -12,7 +12,7 @@ pub fn configured(executable: &OsStr) -> io::Result<Command> {
 
 fn configured_path(executable: &OsStr) -> io::Result<PathBuf> {
     let path = Path::new(executable);
-    // An explicit relative path is relative to ice code, even if the caller sets a child cwd.
+    // An explicit relative path is relative to ICE Code, even if the caller sets a child cwd.
     if path.is_absolute() || path.components().count() <= 1 {
         Ok(path.to_owned())
     } else {

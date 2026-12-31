@@ -150,7 +150,7 @@ impl<M> Scene<M> {
         }
         let mut nodes = Vec::new();
         let mut root = Node::new(Role::Window);
-        root.set_label("Ice Code");
+        root.set_label("ICE Code");
         root.set_children(children.remove(&ROOT).unwrap_or_default());
         nodes.push((ROOT, root));
         for e in &self.entries {

@@ -805,7 +805,7 @@ impl Thread {
         if self.metadata.native_handoff_id.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "This conversation is open in the native client. Close it there and sync back to Ice before sending.",
+                "This conversation is open in the native client. Close it there and sync back to ICE Code before sending.",
             ));
         }
         Ok(())

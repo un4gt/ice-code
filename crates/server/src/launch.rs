@@ -203,7 +203,7 @@ async fn run_server(options: LaunchOptions, state_dir: PathBuf) -> io::Result<()
         loopback = address.ip().is_loopback(),
         "server listening"
     );
-    println!("ice code listening on http://{address}");
+    println!("ICE Code listening on http://{address}");
     if address.ip().is_unspecified()
         && let Some(lan_ip) = crate::sharing::preferred_lan_ip()
     {
@@ -268,7 +268,7 @@ pub(crate) fn state_for(
     let project_name = cwd
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("ice code");
+        .unwrap_or("ICE Code");
     let now = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(io::Error::other)?;
@@ -541,7 +541,7 @@ pub(crate) async fn check_origin(
         }
     }
     Err(actix_web::error::ErrorForbidden(
-        "Only the local ice code origin is allowed",
+        "Only the local ICE Code origin is allowed",
     ))
 }
 

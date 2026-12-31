@@ -234,9 +234,9 @@ export default async function iceMcp(pi) {
       });
       if (approved === true && !ctx.signal?.aborted) return;
     } catch {
-      return { block: true, reason: `Could not obtain approval for ${name} from Ice Code.` };
+      return { block: true, reason: `Could not obtain approval for ${name} from ICE Code.` };
     }
-    return { block: true, reason: `${name} was declined in Ice Code.` };
+    return { block: true, reason: `${name} was declined in ICE Code.` };
   });
   serviceTier(pi);
 

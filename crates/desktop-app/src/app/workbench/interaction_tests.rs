@@ -1372,8 +1372,8 @@ async fn collapsed_sidebar_keeps_the_icon_rail_actions() -> Result<(), Box<dyn s
     let mut ui = Interface::new(Size::new(1440.0, 860.0)).await?;
     let (expanded_labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
     let brand_bounds = expanded_labels
-        .text_bounds("Ice")
-        .ok_or("missing expanded Ice label")?;
+        .text_bounds("ICE")
+        .ok_or("missing expanded ICE label")?;
     let code_bounds = expanded_labels
         .text_bounds("Code")
         .ok_or("missing expanded Code label")?;
@@ -1392,7 +1392,7 @@ async fn collapsed_sidebar_keeps_the_icon_rail_actions() -> Result<(), Box<dyn s
     assert_eq!(wb.sidebar.width(1440.0), 46.0);
 
     let (labels, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
-    assert!(labels.at("Ice").is_none());
+    assert!(labels.at("ICE").is_none());
     assert!(labels.at("Code").is_none());
 
     let mut rail_buttons: Vec<Point> = labels
@@ -4102,7 +4102,7 @@ async fn chat_and_input_font_limits_reflow_independently() -> Result<(), Box<dyn
         },
     )?;
     let thread = state.workspace.thread_mut("thread")?;
-    let message = "请读一下这句 Ice Code。";
+    let message = "请读一下这句 ICE Code。";
     thread.begin("prompt".into(), message.into(), None)?;
     let run = thread.runs.last_mut().ok_or("missing run")?;
     for id in ["steer", "continued-steer"] {

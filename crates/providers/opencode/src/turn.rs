@@ -194,7 +194,7 @@ impl ActiveTurn {
                     api,
                     &self.turn.thread_id,
                     &id,
-                    Some("Ice Code supports OpenCode question forms with text or choice fields."),
+                    Some("ICE Code supports OpenCode question forms with text or choice fields."),
                 )
                 .await
                 {

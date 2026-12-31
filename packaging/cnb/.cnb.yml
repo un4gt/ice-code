@@ -10,7 +10,7 @@ main:
         wait: true
         timeout: 3600
       stages:
-        - name: 核对并同步 Ice Code Nightly
+        - name: 核对并同步 ICE Code Nightly
           image: python:3.12-slim
           timeout: 50m
           script: |
@@ -179,7 +179,7 @@ main:
                     and NIGHTLY.fullmatch(r["tag_name"])
                 ]
                 if not candidates:
-                    raise RuntimeError("No published Ice Code nightly found")
+                    raise RuntimeError("No published ICE Code nightly found")
                 return max(candidates, key=lambda r: version(r["tag_name"]))
 
 
@@ -259,7 +259,7 @@ main:
                     raise RuntimeError("Unexpected CNB repository or branch")
                 tag = os.environ["ICE_RELEASE_TAG"]
                 if not NIGHTLY.fullmatch(tag):
-                    raise ValueError("Expected an Ice Code nightly tag")
+                    raise ValueError("Expected an ICE Code nightly tag")
                 release = github(f"/releases/tags/{tag}")
                 if release["draft"] or not release["prerelease"] or release["tag_name"] != tag:
                     raise ValueError("Expected the published GitHub nightly for this event")
@@ -292,7 +292,7 @@ main:
                     if latest()["id"] != release["id"]:
                         print("A newer nightly exists. Keeping the current update feeds.")
                     elif not current_feeds(tag, files):
-                        cnb.publish("ice-nightly", "Ice Code Nightly · Update feeds", release["html_url"], feeds)
+                        cnb.publish("ice-nightly", "ICE Code Nightly · Update feeds", release["html_url"], feeds)
 
 
             main()

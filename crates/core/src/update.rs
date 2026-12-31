@@ -2,11 +2,11 @@ use std::io;
 
 const REPOSITORY: Option<&str> = option_env!("ICE_RELEASE_REPOSITORY");
 
-/// Explain how to update the invoking Ice Code binary.
+/// Explain how to update the invoking ICE Code binary.
 pub fn run(package: &str, version: &str) -> io::Result<()> {
     let message = match package {
         "ice-code-cli" => format!(
-            "CLI v{version} is bundled with Ice Code Desktop. Open Settings -> About in Ice Code Desktop to check for and install updates."
+            "ICE Code CLI v{version} is bundled with ICE Code Desktop. Open Settings -> About in the desktop app to check for and install updates."
         ),
         _ => match repository() {
             Some(repo) => format!(

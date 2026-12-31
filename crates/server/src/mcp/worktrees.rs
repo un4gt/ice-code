@@ -319,7 +319,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
                 json!({"attached":path.is_some(),"worktreePath":path,"branch":branch,"projectWorkspaceRoot":root,"defaultStartFromOrigin":origin}),
             )
         }
-        _ => Err(Error::invalid("Unknown Ice Code worktree tool")),
+        _ => Err(Error::invalid("Unknown ICE Code worktree tool")),
     }
 }
 

@@ -14,7 +14,7 @@ pub fn openapi() -> Value {
     doc.insert(
         "info".into(),
         json!({
-            "title": "Ice Code Server API",
+            "title": "ICE Code Server API",
             "version": env!("CARGO_PKG_VERSION"),
             "description": "HTTP and WebSocket API implemented by ice-code-server. No account or cloud relay service is included; authentication uses local one-time pairing tokens exchanged for HttpOnly session cookies (or Bearer tokens for MCP/attachments)."
         }),
@@ -82,7 +82,7 @@ pub fn openapi() -> Value {
     doc.insert(
         "x-ice-compatibility-notes".into(),
         json!({
-            "noAccounts": "Ice Code does not include user accounts, sign-in flows, Clerk, or cloud relay / T3 Connect services.",
+            "noAccounts": "ICE Code does not include user accounts, sign-in flows, or a cloud relay.",
             "originCheck": "All HTTP and WebSocket requests must use an allowed Host matching the bound listener (or localhost/127.0.0.1/::1 on loopback) and a matching same-origin Origin header when present.",
             "pairingLinkFormat": "http://<host>:<port>/pair#token=<uuid>",
             "unsupportedOrStubbed": [

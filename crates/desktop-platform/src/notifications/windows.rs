@@ -148,7 +148,7 @@ fn register() -> io::Result<Option<PathBuf>> {
         .map(|()| icon_path);
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))?;
-    key.set_value("DisplayName", &"Ice Code")?;
+    key.set_value("DisplayName", &"ICE Code")?;
     if let Some(path) = &icon {
         key.set_value("IconUri", &path.to_string_lossy().as_ref())?;
         key.set_value("IconBackgroundColor", &"0")?;
@@ -227,7 +227,7 @@ fn show_on_worker(
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Allow notifications for Ice Code in Windows Settings.",
+                "Allow notifications for ICE Code in Windows Settings.",
             ));
         }
     }
@@ -327,7 +327,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let icon_path = dir
             .path()
-            .join("Ice Code & Co")
+            .join("ICE Code & Co")
             .join("notification-icon.png");
         ensure_notification_icon(&icon_path)?;
         assert_eq!(std::fs::read(&icon_path)?, APP_ICON_PNG);
@@ -355,7 +355,7 @@ mod tests {
         let id = tag.clone();
         let mut task = tokio::spawn(async move {
             show(
-                "Ice Code notification test",
+                "ICE Code notification test",
                 "Checking system notifications",
                 &id,
                 false,

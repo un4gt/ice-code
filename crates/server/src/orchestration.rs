@@ -291,7 +291,7 @@ impl Orchestration {
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "The ice code data directory is already in use",
+                "The ICE Code data directory is already in use",
             ),
             TryLockError::Error(error) => error,
         })?;

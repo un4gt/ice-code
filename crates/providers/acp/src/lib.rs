@@ -373,7 +373,7 @@ impl Acp {
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "clientCapabilities": if self.profile.elicitation { json!({"elicitation":{"form":{}}}) } else { json!({}) },
-                "clientInfo": {"name": "ice_code", "title": "Ice Code", "version": env!("CARGO_PKG_VERSION")},
+                "clientInfo": {"name": "ice_code", "title": "ICE Code", "version": env!("CARGO_PKG_VERSION")},
             }),
             self.profile.init_timeout,
             None,
@@ -385,7 +385,7 @@ impl Acp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "ACP agent negotiated protocol {}, Ice Code supports {PROTOCOL_VERSION}",
+                    "ACP agent negotiated protocol {}, ICE Code supports {PROTOCOL_VERSION}",
                     initialized.protocol_version
                 ),
             ));
@@ -763,7 +763,7 @@ impl Acp {
         if request.output_instructions.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "ACP does not support Ice Code structured outputs",
+                "ACP does not support ICE Code structured outputs",
             ));
         }
         if !self.profile.allow_context && !request.context.is_empty() {

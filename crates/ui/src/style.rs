@@ -572,7 +572,7 @@ fn resolve_theme(
         .map(|theme| theme.name.as_str())
         .filter(|name| !name.is_empty())
         .or_else(|| (!prefs.default_theme.is_empty()).then_some(theme_id))
-        .unwrap_or("ice code");
+        .unwrap_or("ICE Code");
     let theme = appearance.build_palette(colors, base_name);
     (appearance, colors, theme)
 }
@@ -605,7 +605,7 @@ impl Appearance {
     }
 
     fn build_theme(self) -> Theme {
-        self.build_palette(self.colors(), &format!("ice code {self}"))
+        self.build_palette(self.colors(), &format!("ICE Code {self}"))
     }
 
     pub fn environment(

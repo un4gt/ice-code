@@ -1,4 +1,4 @@
-# Ice Code 发布
+# ICE Code 发布
 
 GitHub Actions 为 Windows x64（MSVC）和 Linux x86-64（glibc 2.35 及以上）发布 Desktop（内置同版本 `ice` CLI）以及 Linux 独立 `ice-server`。CI 与发版职责分离，所有发布产物统一使用 `[profile.desktop-packaging]`（`opt-level = "z"`、`lto = "thin"`、`codegen-units = 1`、`panic = "abort"`、`strip = "symbols"`）编译，并配合 `sccache`（Windows 使用 Rust 自带 `rust-lld.exe` 与静态 CRT）。
 
@@ -29,11 +29,11 @@ Desktop 和独立 Server 首次打开旧工作区时，会将 `userdata/workspac
 
 ### 应用内静默更新
 
-Windows 安装版和 Linux AppImage 在启动约 15 秒后自动检查，之后每 4 小时检查一次。单次检查包含重定向、读取清单和镜像回退，合计最多 20 秒，其中 CNB 最多占用 8 秒。发现更高版本后，Ice 在后台下载完整更新包，由 Velopack 校验大小和 SHA-256。下载有独立的超时限制。检查或下载失败后，可以在侧栏或「设置 → 关于」重试。
+Windows 安装版和 Linux AppImage 在启动约 15 秒后自动检查，之后每 4 小时检查一次。单次检查包含重定向、读取清单和镜像回退，合计最多 20 秒，其中 CNB 最多占用 8 秒。发现更高版本后，ICE Code 在后台下载完整更新包，由 Velopack 校验大小和 SHA-256。下载有独立的超时限制。检查或下载失败后，可以在侧栏或「设置 → 关于」重试。
 
 更新就绪后，展开的侧栏和「设置 → 关于」提供两种选择。
 
-- **立即重启**　如有本地智能体任务正在运行，Ice 会先提示中断风险并等待确认。Ice 正常退出后，Velopack 静默替换应用并重新启动。
+- **立即重启**　如有本地智能体任务正在运行，ICE Code 会先提示中断风险并等待确认。ICE Code 正常退出后，Velopack 静默替换应用并重新启动。
 - **稍后更新**　收起提示，当前会话继续运行。可以通过侧栏更新图标再次打开确认框，也可以在下次正常启动时自动应用更新。已下载的新版等待应用期间，更新频道暂时锁定。
 
 切换频道涉及降级或同版本替换时，需要手动下载并确认重启。Linux 原生安装包由系统包管理器更新。
@@ -48,7 +48,7 @@ Windows 安装版和 Linux AppImage 在启动约 15 秒后自动检查，之后�
 | Fedora 等兼容系统 | RPM | `sudo dnf install ./ice-code-版本.x86_64.rpm` | `sudo dnf remove ice-code` |
 | Arch Linux 及兼容系统 | pacman | `sudo pacman -U ./ice-code-版本-x86_64.pkg.tar.zst` | `sudo pacman -R ice-code` |
 
-安装后从应用菜单打开 **Ice Code**，或执行 `ice-desktop`。程序位于 `/usr/lib/ice-code/`，安装包提供 `/usr/bin/ice-desktop`，保留用户对 `ice` 命令的选择。升级前退出应用，下载同格式新版并再次安装。当前仅分发本地安装包，未配置 APT、DNF 或 pacman 软件源，也未发布到 AUR。卸载保留用户的 `~/.ice` 目录。
+安装后从应用菜单打开 **ICE Code**，或执行 `ice-desktop`。程序位于 `/usr/lib/ice-code/`，安装包提供 `/usr/bin/ice-desktop`，保留用户对 `ice` 命令的选择。升级前退出应用，下载同格式新版并再次安装。当前仅分发本地安装包，未配置 APT、DNF 或 pacman 软件源，也未发布到 AUR。卸载保留用户的 `~/.ice` 目录。
 
 `scripts/ci/linux_packages.py` 和 [Velopack 的 Linux 打包流程](https://docs.velopack.io/packaging/operating-systems/linux) 复用同一次编译的产物。构建机使用固定版本、校验 SHA-256 的 [nFPM](https://nfpm.goreleaser.com/docs/configuration/)。DEB 和 RPM 的 Nightly 修订号为 `0.nightly.日期.运行号.重试号`，Arch 将 `nightly.日期.运行号.重试号` 紧接在基础版本后并保留数字修订号。三种格式都将同版本的正式版排在 Nightly 之后。
 

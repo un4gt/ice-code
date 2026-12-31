@@ -308,11 +308,11 @@ impl Desktop {
         if let Some(remote) = self.active_remote()
             && let Some(environment) = remote.backend.environment()
         {
-            return format!("ice code - {}", environment.name);
+            return format!("ICE Code Desktop - {}", environment.name);
         }
         match self.workbench.current_path() {
-            Some(path) => format!("ice code - {}", path.display()),
-            None => "ice code".to_owned(),
+            Some(path) => format!("ICE Code Desktop - {}", path.display()),
+            None => "ICE Code Desktop".to_owned(),
         }
     }
 

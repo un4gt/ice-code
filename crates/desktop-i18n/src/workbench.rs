@@ -279,7 +279,7 @@ const EN: Text = Text {
     project_actions: "Project actions",
     import_session: "Import agent session…",
     import_title: "Import agent session",
-    import_hint: "Select a session in this project. Ice continues the original session when supported. Already linked sessions open directly.",
+    import_hint: "Select a session in this project. ICE Code continues the original session when supported. Already linked sessions open directly.",
     import_scanning: "Looking for sessions in this project…",
     import_empty: "No sessions found for this project. Check the folder and the built-in providers in this environment.",
     import_linked: "Already linked",
@@ -323,16 +323,16 @@ const EN: Text = Text {
     codex_copy_usage: "In this environment, open the folder below and run the command with the same Codex configuration.",
     codex_copy_invalid: "Codex returned an invalid session ID.",
     native_handoff: "Continue in Codex…",
-    handoff_hint: "Continue the same session in the Codex CLI. Ice will stay read-only until you close the CLI and sync the new turns back here.",
+    handoff_hint: "Continue the same session in the Codex CLI. ICE Code will stay read-only until you close the CLI and sync the new turns back here.",
     handoff_action: "Hand off and show command",
     handoff_busy: "Releasing session…",
     handoff_ready: "Continue in the Codex CLI",
-    handoff_usage: "Run this command in the folder and environment below with the same Codex configuration. Exit the CLI before syncing back to Ice.",
-    handoff_read_only: "This session is read-only in Ice. Exit the Codex CLI before syncing.",
+    handoff_usage: "Run this command in the folder and environment below with the same Codex configuration. Exit the CLI before syncing back to ICE Code.",
+    handoff_read_only: "This session is read-only in ICE Code. Exit the Codex CLI before syncing.",
     handoff_command: "Show command",
-    handoff_reclaim: "Sync and return to Ice",
+    handoff_reclaim: "Sync and return to ICE Code",
     handoff_syncing: "Syncing…",
-    handoff_synced: "Back in Ice · New turns",
+    handoff_synced: "Back in ICE Code · New turns",
     handoff_failed: "Could not transfer the Codex session",
     copy_directory: "Copy folder path",
     copy_codex_id: "Copy ID",
@@ -464,7 +464,7 @@ const ZH_CN: Text = Text {
     project_actions: "项目操作",
     import_session: "导入外部会话…",
     import_title: "导入外部会话",
-    import_hint: "选择此项目中的会话。提供方支持时，Ice 会接续原生会话。已关联的会话可以直接打开。",
+    import_hint: "选择此项目中的会话。提供方支持时，ICE Code 会接续原生会话。已关联的会话可以直接打开。",
     import_scanning: "正在查找此项目的会话…",
     import_empty: "此项目下未找到会话。请检查项目目录和当前环境中的内置提供方。",
     import_linked: "已关联",
@@ -508,16 +508,16 @@ const ZH_CN: Text = Text {
     codex_copy_usage: "在此环境中打开下方目录，使用相同的 Codex 配置执行命令。",
     codex_copy_invalid: "Codex 返回的会话 ID 无效。",
     native_handoff: "在 Codex 中继续…",
-    handoff_hint: "在 Codex CLI 中继续同一条会话。交接期间 Ice 只读，退出 CLI 后可在这里同步新增对话并继续。",
+    handoff_hint: "在 Codex CLI 中继续同一条会话。交接期间 ICE Code 只读，退出 CLI 后可在这里同步新增对话并继续。",
     handoff_action: "移交并查看命令",
     handoff_busy: "正在移交…",
     handoff_ready: "在 Codex CLI 中继续",
-    handoff_usage: "请在下方环境和目录中，使用相同的 Codex 配置执行命令。回到 Ice 同步前，请先退出 CLI。",
-    handoff_read_only: "此会话已交给 Codex，Ice 只读。请先退出 CLI 再同步。",
+    handoff_usage: "请在下方环境和目录中，使用相同的 Codex 配置执行命令。回到 ICE Code 同步前，请先退出 CLI。",
+    handoff_read_only: "此会话已交给 Codex，ICE Code 只读。请先退出 CLI 再同步。",
     handoff_command: "查看命令",
-    handoff_reclaim: "同步并返回 Ice",
+    handoff_reclaim: "同步并返回 ICE Code",
     handoff_syncing: "正在同步…",
-    handoff_synced: "已返回 Ice · 新增轮数",
+    handoff_synced: "已返回 ICE Code · 新增轮数",
     handoff_failed: "Codex 会话交接失败",
     copy_directory: "复制目录路径",
     copy_codex_id: "复制 ID",
@@ -574,9 +574,11 @@ impl Locale {
     pub fn session_omissions(self, count: usize) -> String {
         match self {
             Self::En => {
-                format!("Ice hides {count} earlier turns. The provider retains the full session.")
+                format!(
+                    "ICE Code hides {count} earlier turns. The provider retains the full session."
+                )
             }
-            Self::ZhCn => format!("Ice 省略了较早的 {count} 轮问答，原生会话仍保留完整历史。"),
+            Self::ZhCn => format!("ICE Code 省略了较早的 {count} 轮问答，原生会话仍保留完整历史。"),
         }
     }
 

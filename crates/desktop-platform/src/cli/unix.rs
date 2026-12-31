@@ -117,7 +117,7 @@ fn copy_executable_atomic(source: &Path, target: &Path) -> io::Result<()> {
 
 fn ensure_shim(paths: &Paths) -> Result<PathBuf, String> {
     let Some(bundled_cli) = paths.bundled_cli.as_deref() else {
-        return Err("No bundled `ice` executable was found beside Ice Code Desktop.".into());
+        return Err("No bundled `ice` executable was found beside ICE Code Desktop.".into());
     };
     let shim = shim_path(paths);
     let appimage = env::var_os("APPIMAGE")
@@ -412,7 +412,7 @@ pub(super) fn add_to_path(paths: &Paths) -> Result<Snapshot, String> {
             .map_err(|error| format!("Could not open {}: {error}", profile.display_file))?;
         io::Write::write_all(
             &mut file,
-            format!("\n# Added by Ice Code\n{}\n", profile.line).as_bytes(),
+            format!("\n# Added by ICE Code\n{}\n", profile.line).as_bytes(),
         )
         .map_err(|error| format!("Could not update {}: {error}", profile.display_file))?;
     }

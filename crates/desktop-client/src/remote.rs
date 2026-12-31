@@ -248,7 +248,7 @@ impl Remote {
         let mut response = client
             .request(Method::POST, url)
             .header(header::COOKIE, self.cookie.as_ref())
-            .json(&json!({"label":"Ice Code · Web","scopes":scopes}))
+            .json(&json!({"label":"ICE Code Web","scopes":scopes}))
             .send()
             .await?
             .error_for_status()?;

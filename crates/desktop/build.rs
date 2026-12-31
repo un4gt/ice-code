@@ -4,6 +4,6 @@ fn main() {
         println!("cargo:rerun-if-changed=../../assets/brand/public/favicon.ico");
         embed_resource::compile_for("ice-desktop.rc", ["ice-desktop"], embed_resource::NONE)
             .manifest_optional()
-            .expect("failed to embed the ice code icon in ice-desktop.exe");
+            .expect("failed to embed the ICE Code icon in ice-desktop.exe");
     }
 }

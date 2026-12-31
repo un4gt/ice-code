@@ -52,7 +52,7 @@ pub(super) fn bind(path: PathBuf) -> io::Result<(desktop_ipc::Listener, Socket)>
     lock.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::AddrInUse,
-            "The ice code desktop is already running for this data directory",
+            "The ICE Code Desktop is already running for this data directory",
         ),
         TryLockError::Error(error) => error,
     })?;

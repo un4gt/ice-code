@@ -5,12 +5,12 @@ version_schema: none
 version: ${PACKAGE_VERSION}
 release: ${PACKAGE_RELEASE}
 section: devel
-maintainer: Ice Code
+maintainer: ICE Code
 homepage: https://github.com/un4gt/ice-code
-description: Ice Code desktop and bundled CLI for working with coding agents
+description: ICE Code Desktop and bundled CLI for working with coding agents
 license: LicenseRef-Ice-Code
 archlinux:
-  packager: Ice Code
+  packager: ICE Code
 
 contents:
   - src: pack

@@ -112,14 +112,14 @@ pub async fn resolve(custom: Option<&str>, userdata: &Path) -> io::Result<Execut
                 ));
             }
             let mut executable = discovery::resolve(&program, None, &["exe"]).await?;
-            executable.source = "Ice managed".into();
+            executable.source = "Managed by ICE Code".into();
             Ok(executable)
         }
         Ok(mut executable) => {
             if let Ok(root) = directory(userdata).canonicalize()
                 && executable.program.canonicalize()?.starts_with(root)
             {
-                executable.source = "Ice managed".into();
+                executable.source = "Managed by ICE Code".into();
             }
             Ok(executable)
         }

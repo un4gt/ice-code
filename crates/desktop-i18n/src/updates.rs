@@ -78,7 +78,7 @@ const EN: Text = Text {
     } else {
         "Desktop updates are unavailable for this build."
     },
-    preparing_restart: "Preparing to restart Ice Code Desktop…",
+    preparing_restart: "Preparing to restart ICE Code Desktop…",
 
     notif_mode_off: "Off",
     notif_mode_alerts: "Notifications only",
@@ -122,7 +122,7 @@ const ZH_CN: Text = Text {
     } else {
         "当前构建不支持桌面端自动更新。"
     },
-    preparing_restart: "正在准备重启 Ice Code 桌面端…",
+    preparing_restart: "正在准备重启 ICE Code 桌面端…",
 
     notif_mode_off: "关闭",
     notif_mode_alerts: "仅系统通知",
@@ -188,10 +188,10 @@ impl Locale {
     pub fn update_ready_on_startup(self, version: &str) -> String {
         match self {
             Self::En => format!(
-                "Version {version} is ready. Restart now or update the next time you open Ice Code."
+                "Version {version} is ready. Restart now or update the next time you open ICE Code."
             ),
             Self::ZhCn => {
-                format!("版本 {version} 已就绪。可立即重启，或下次打开 Ice Code 时自动更新。")
+                format!("版本 {version} 已就绪。可立即重启，或下次打开 ICE Code 时自动更新。")
             }
         }
     }
@@ -236,14 +236,14 @@ impl Locale {
     pub fn update_confirm_message(self, version: &str, has_active_tasks: bool) -> String {
         match self {
             Self::En => {
-                let mut msg = format!("Restart Ice Code Desktop to install version {version}?");
+                let mut msg = format!("Restart ICE Code Desktop to install version {version}?");
                 if has_active_tasks {
                     msg.push_str(" Running local agent tasks will be interrupted.");
                 }
                 msg
             }
             Self::ZhCn => {
-                let mut msg = format!("重启 Ice Code 桌面端以安装版本 {version}？");
+                let mut msg = format!("重启 ICE Code 桌面端以安装版本 {version}？");
                 if has_active_tasks {
                     msg.push_str("正在运行的本地智能体任务将被中断。");
                 }

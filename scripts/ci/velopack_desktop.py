@@ -1,4 +1,4 @@
-"""Package Ice Code Desktop with Velopack and run end-to-end smoke checks."""
+"""Package ICE Code Desktop with Velopack and run end-to-end smoke checks."""
 import argparse
 import gzip
 import hashlib
@@ -20,8 +20,8 @@ except ModuleNotFoundError:
 
 ROOT = Path(__file__).resolve().parents[2]
 PACK_ID = "IceCode"
-PACK_TITLE = "Ice Code"
-PACK_AUTHORS = "Ice Code"
+PACK_TITLE = "ICE Code"
+PACK_AUTHORS = "ICE Code"
 WINDOWS_AUMID = "IceCode.Desktop"
 SPLASH_PROGRESS_COLOR = "#6FEFD3"
 SETUP_MAGIC = b"ICESETUP"
@@ -194,7 +194,7 @@ def run_vpk(pack_dir, output_dir, target, version):
 
 
 def wrap_windows_setup(setup_path, bootstrapper_path, version):
-    """Wrap Velopack's one-click Setup.exe in the Ice Code directory-picker bootstrapper."""
+    """Wrap Velopack's one-click Setup.exe in the ICE Code directory-picker bootstrapper."""
     if not bootstrapper_path.is_file():
         raise FileNotFoundError(f"Missing Windows setup bootstrapper: {bootstrapper_path}")
     version_bytes = version.encode("utf8")
@@ -378,7 +378,7 @@ def package(
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description="Package Ice Code Desktop with Velopack.")
+    parser = argparse.ArgumentParser(description="Package ICE Code Desktop with Velopack.")
     parser.add_argument("desktop_dir", type=Path, help="Directory with built Desktop binaries.")
     parser.add_argument("output_dir", type=Path, help="Destination directory for Velopack outputs.")
     parser.add_argument("target", help="Rust target triple.")

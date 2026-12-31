@@ -59,8 +59,8 @@ fn rewrite_ice_text(text: &str) -> String {
     let text = text
         .replace("t3-thread://", "ice-thread://")
         .replace("t3_", "ice_")
-        .replace("T3 Code", "Ice Code")
-        .replace("T3 Connect", "Ice Code");
+        .replace("T3 Code", "ICE Code")
+        .replace("T3 Connect", "ICE Code");
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -69,7 +69,7 @@ fn rewrite_ice_text(text: &str) -> String {
             let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
             let next_ok = i + 2 == bytes.len() || !bytes[i + 2].is_ascii_alphanumeric();
             if prev_ok && next_ok {
-                out.push_str("Ice Code");
+                out.push_str("ICE Code");
                 i += 2;
                 continue;
             }

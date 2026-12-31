@@ -290,7 +290,7 @@ async fn probe_url(origin: &str, expected_env_id: &str) -> std::result::Result<(
         body.extend_from_slice(&chunk);
     }
     let payload: Value = serde_json::from_slice(&body)
-        .map_err(|_| format!("{origin} did not answer as a valid Ice Code environment."))?;
+        .map_err(|_| format!("{origin} did not answer as a valid ICE Code environment."))?;
     let reported = payload["environmentId"].as_str().unwrap_or_default();
     if reported != expected_env_id {
         return Err(format!(
@@ -320,7 +320,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
         "ice_environment_link" => request_link(context, tools::decode(arguments)?),
         "ice_environment_unlink" => unlink(context, tools::decode(arguments)?).await,
         "ice_thread_handoff" => propose_handoff(context, tools::decode(arguments)?),
-        _ => Err(Error::invalid("Unknown Ice Code peer tool.")),
+        _ => Err(Error::invalid("Unknown ICE Code peer tool.")),
     }
 }
 
@@ -899,7 +899,7 @@ pub(super) async fn invoke_peer_tool(
     let auth_header = format!("Bearer {}", link.token);
     let endpoint = format!("{}/mcp", verified_url.trim_end_matches('/'));
 
-    // 1. MCP Streamable HTTP session handshake (supports both stateful and stateless Ice Code peers).
+    // 1. MCP Streamable HTTP session handshake (supports both stateful and stateless ICE Code peers).
     let handshake_client = Client::new(Options {
         timeout: Some(probe_timeout(&verified_url)),
         ..Options::default()
@@ -1170,7 +1170,7 @@ async fn fetch_descriptor(origin: &str) -> io::Result<(String, String)> {
         .await
         .map_err(io::Error::other)?;
     let payload: Value = serde_json::from_slice(&body)
-        .map_err(|_| io::Error::other(format!("{origin} is not a valid Ice Code environment.")))?;
+        .map_err(|_| io::Error::other(format!("{origin} is not a valid ICE Code environment.")))?;
     let env_id = payload["environmentId"]
         .as_str()
         .map(str::trim)
@@ -1417,7 +1417,7 @@ pub(crate) async fn resolve_link_request(
                 thread_id,
                 format!("link-result:{request_id}:linked"),
                 format!(
-                    "Linked environment \"{label}\" (environmentId: {env_id}) with {granted_access} access. You can continue using Ice Code tools with this environmentId."
+                    "Linked environment \"{label}\" (environmentId: {env_id}) with {granted_access} access. You can continue using ICE Code tools with this environmentId."
                 ),
             )
             .await;
@@ -1469,9 +1469,9 @@ fn build_handoff_bundle(checkout: &Path, handoff_id: &str) -> io::Result<Option<
         let tree = run_with_index(&["write-tree"])?.trim().to_owned();
         let commit_output = std::process::Command::new("git")
             .current_dir(checkout)
-            .env("GIT_AUTHOR_NAME", "Ice Code")
+            .env("GIT_AUTHOR_NAME", "ICE Code")
             .env("GIT_AUTHOR_EMAIL", "handoff@icecode.local")
-            .env("GIT_COMMITTER_NAME", "Ice Code")
+            .env("GIT_COMMITTER_NAME", "ICE Code")
             .env("GIT_COMMITTER_EMAIL", "handoff@icecode.local")
             .args([
                 "commit-tree",
@@ -1479,7 +1479,7 @@ fn build_handoff_bundle(checkout: &Path, handoff_id: &str) -> io::Result<Option<
                 "-p",
                 &tip,
                 "-m",
-                "Ice Code handoff snapshot",
+                "ICE Code handoff snapshot",
             ])
             .output()?;
         if !commit_output.status.success() {

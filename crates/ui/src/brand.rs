@@ -255,7 +255,7 @@ pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/public/ico
 pub fn window_icon() -> window::Icon {
     static ICON: LazyLock<window::Icon> = LazyLock::new(|| {
         window::icon::from_file_data(APP_ICON_PNG, None)
-            .expect("the embedded ice code icon must be a valid PNG")
+            .expect("the embedded ICE Code icon must be a valid PNG")
     });
     ICON.clone()
 }

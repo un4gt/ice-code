@@ -377,7 +377,7 @@ pub(crate) fn built_in_palette(theme_id: &str, dark: bool) -> ThemePalette {
 // Built-in palettes — exact parity with `refrence/t3code`
 // ============================================================================
 
-/// Stock light (`Ice Code` Light) — mirrors `index.css` `:root`, `[data-app-sidebar]`,
+/// Stock light (`ICE Code` Light) — mirrors `index.css` `:root`, `[data-app-sidebar]`,
 /// `T3_CODE_LIGHT_THEME_COLORS`, and `STANDARD_WEB_PAINTED_COLORS.light`.
 const ICE_CODE_LIGHT: RawPalette = RawPalette {
     dark: false,
@@ -445,7 +445,7 @@ const ICE_CODE_LIGHT: RawPalette = RawPalette {
     terminal_scrollbar_hover: "#bdbdbd",
 };
 
-/// Stock dark (`Ice Code` Dark / `Appearance::Graphite`) — true pure-black OLED canvas & sidebar
+/// Stock dark (`ICE Code` Dark / `Appearance::Graphite`) — true pure-black OLED canvas & sidebar
 /// matching `index.css` `@variant dark`, `[data-app-sidebar] @variant dark`,
 /// `T3_CODE_DARK_THEME_COLORS`, and `STANDARD_WEB_PAINTED_COLORS.dark`.
 const ICE_CODE_DARK: RawPalette = RawPalette {

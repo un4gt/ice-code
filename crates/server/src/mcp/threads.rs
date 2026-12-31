@@ -187,7 +187,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
             )?;
             Ok(json!({"runId":id}))
         }
-        _ => Err(Error::invalid("Unknown Ice Code tool")),
+        _ => Err(Error::invalid("Unknown ICE Code tool")),
     }
 }
 

@@ -811,7 +811,7 @@ impl Sidebar {
             let compact_brand = (can_go_back || can_go_forward) && width < style::scaled(248.0);
             let brand = row![
                 brand::titlebar_icon(dark).opacity(brand_alpha),
-                (!compact_brand).then(|| text("Ice")
+                (!compact_brand).then(|| text("ICE")
                     .size(style::text_sm())
                     .font(shadcn_iced::font::semibold())
                     .color(cs.text.scale_alpha(brand_alpha))

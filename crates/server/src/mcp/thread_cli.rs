@@ -75,7 +75,7 @@ type Reply = std::result::Result<Value, String>;
 pub async fn request(userdata: &Path, command: Request) -> io::Result<Value> {
     let mut stream = timeout(HANDSHAKE, connect_thread_cli(userdata)).await?
         .map_err(|e| io::Error::new(e.kind(), format!(
-            "Cannot reach Ice at {}. Start a matching Desktop or server with the same --base-dir or ICE_HOME ({e})", userdata.display()
+            "Cannot reach ICE Code at {}. Start a matching Desktop or server with the same --base-dir or ICE_HOME ({e})", userdata.display()
         )))?;
     let nonce: Uuid = timeout(HANDSHAKE, read_private(&mut stream, 1024)).await??;
     let write = matches!(command, Request::Send { .. } | Request::Start { .. });
@@ -90,7 +90,7 @@ pub async fn request(userdata: &Path, command: Request) -> io::Result<Value> {
             .unwrap_or_else(|_| {
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Ice did not reply within 60 seconds",
+                    "ICE Code did not reply within 60 seconds",
                 ))
             });
     let (received, reply) = result.map_err(|e| {
@@ -106,7 +106,7 @@ pub async fn request(userdata: &Path, command: Request) -> io::Result<Value> {
     if received != nonce {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Unexpected Ice thread reply",
+            "Unexpected ICE Code thread reply",
         ));
     }
     reply.map_err(io::Error::other)
@@ -190,7 +190,7 @@ async fn resolve_project(service: &Orchestration, project: Project) -> Result<St
     };
     let missing = || {
         Error::invalid(format!(
-            "No Ice project matches '{}'. Open the project in Ice first or use its project ID.",
+            "No project matches '{}'. Open the project in ICE Code first or use its project ID.",
             project.selector
         ))
     };
@@ -222,7 +222,7 @@ async fn resolve_project(service: &Orchestration, project: Project) -> Result<St
 fn snapshot(service: &Orchestration, id: &str) -> Result<Arc<Thread>> {
     service
         .read(|ws| ws.threads.read_once(id))??
-        .ok_or_else(|| Error::invalid("Thread not found in this Ice environment."))
+        .ok_or_else(|| Error::invalid("Thread not found in this ICE Code environment."))
 }
 
 fn list(context: &Context<'_>, project: &str) -> Result<Value> {

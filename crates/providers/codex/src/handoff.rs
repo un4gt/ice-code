@@ -6,7 +6,7 @@ use std::{collections::HashSet, io, path::Path};
 fn changed() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "Codex history no longer matches Ice. Check the original session and checkout. Ice kept its history unchanged.",
+        "Codex history no longer matches ICE Code. Check the original session and checkout. ICE Code kept its history unchanged.",
     )
 }
 
@@ -69,7 +69,7 @@ impl Codex {
                 }
                 if additions.len() >= 2_000 {
                     return Err(io::Error::other(
-                        "More than 2,000 external turns need synchronization. Ice kept its history unchanged.",
+                        "More than 2,000 external turns need synchronization. ICE Code kept its history unchanged.",
                     ));
                 }
                 additions.push(id.to_owned());
@@ -122,7 +122,7 @@ impl Codex {
                 }
                 remaining = remaining.checked_sub(turn.prompt.len() + turn.response.len())
                     .ok_or_else(|| io::Error::other(
-                        "External messages exceed the 4 MiB sync limit. Ice kept its history unchanged.",
+                        "External messages exceed the 4 MiB sync limit. ICE Code kept its history unchanged.",
                     ))?;
                 turns.push(turn);
             }

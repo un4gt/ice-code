@@ -1,4 +1,4 @@
-"""Run end-to-end HTTP smoke checks for Ice Code CLI and standalone Server binaries."""
+"""Run end-to-end HTTP smoke checks for ICE Code CLI and standalone Server binaries."""
 import os
 import re
 import subprocess
@@ -42,7 +42,7 @@ def smoke(exe, args, directory, version):
             deadline = time.monotonic() + 45
             while True:
                 match = re.search(
-                    rb"ice code listening on (http://127\.0\.0\.1:\d+)",
+                    rb"(?i:ICE Code) listening on (http://127\.0\.0\.1:\d+)",
                     log_path.read_bytes(),
                 )
                 if match:

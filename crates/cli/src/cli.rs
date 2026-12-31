@@ -20,7 +20,7 @@ use url::Url;
 #[command(
     name = "ice",
     bin_name = "ice",
-    about = "Run ice code in this terminal and open it in your browser. To use it from your other devices, run `ice up`.",
+    about = "Run ICE Code in this terminal and open it in your browser. To use it from your other devices, run `ice up`.",
     override_usage = "ice [OPTIONS] [CWD]\n       ice [GLOBAL OPTIONS] <COMMAND>",
     subcommand_precedence_over_arg = true
 )]
@@ -177,7 +177,7 @@ fn parse_host(host: &str) -> io::Result<IpAddr> {
 
 #[derive(Args)]
 struct DataArgs {
-    /// ice code data directory. Runtime state lives under userdata.
+    /// ICE Code data directory. Runtime state lives under userdata.
     #[arg(long, value_hint = ValueHint::DirPath)]
     base_dir: Option<PathBuf>,
 }
@@ -205,7 +205,7 @@ impl AppArgs {
                 |error| tracing::error!(kind = ?error.kind(), "desktop activation failed"),
             )?;
         tracing::info!("desktop workspace activation sent");
-        println!("Opened {} in ice code.", workspace.display());
+        println!("Opened {} in ICE Code Desktop.", workspace.display());
         Ok(())
     }
 }
@@ -295,17 +295,17 @@ impl DesktopArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
-    /// Run ice code in this terminal without opening a browser.
+    /// Run ICE Code in this terminal without opening a browser.
     Serve(ServerArgs),
-    /// Start the ice code desktop app.
+    /// Start ICE Code Desktop.
     Desktop(DesktopArgs),
-    /// Open a project in the running ice code desktop app.
+    /// Open a project in the running ICE Code Desktop app.
     App(AppArgs),
     /// Mint a pairing token for a running ice code server and print it as a QR code.
     Pair,
     /// Manage local authentication for headless deployments.
     Auth,
-    /// Link other ice code environments so agents here can work there.
+    /// Link other ICE Code environments so agents here can work there.
     Environment,
     /// Manage the headless browser on this host.
     Browser,
@@ -313,11 +313,11 @@ pub(crate) enum Commands {
     Project,
     /// Start, message, and read threads on the running server.
     Thread(crate::thread::Args),
-    /// Set up remote access and the ice code background service.
+    /// Set up remote access and the ICE Code background service.
     Up,
     /// Show service setup and remote access settings.
     Status,
-    /// Manage the ice code background service.
+    /// Manage the ICE Code background service.
     Service,
     /// Show how to update ice.
     Update,
@@ -332,9 +332,9 @@ pub(crate) enum Commands {
     Theme,
     /// Inspect the local server trace file.
     Trace,
-    /// Inspect and repair the ice code data directory.
+    /// Inspect and repair the ICE Code data directory.
     #[command(
-        long_about = "Inspect and repair the ice code data directory. Pause and restart the background service as needed."
+        long_about = "Inspect and repair the ICE Code data directory. Pause and restart the background service as needed."
     )]
     Doctor,
 }

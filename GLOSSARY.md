@@ -1,4 +1,4 @@
-# Ice Code 的 provider
+# ICE Code 的 provider
 
 ## 术语
 
@@ -8,7 +8,7 @@
 
 **Provider 驱动**
 
-Ice 与一种 agent 交互的方式。Codex、Claude、Pi 和 OpenCode 各自对应一种驱动。
+ICE Code 与一种 agent 交互的方式。Codex、Claude、Pi 和 OpenCode 各自对应一种驱动。
 
 **Provider 标识**
 

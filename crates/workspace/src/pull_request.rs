@@ -165,9 +165,9 @@ impl fmt::Display for Error {
             Self::Checkout(message) => formatter.write_str(message),
             Self::CheckoutChanged => formatter.write_str("The Git checkout changed. Refresh to find its pull request."),
             Self::PullChanged => formatter.write_str("The pull request changed on GitHub. Refresh to load its current revision."),
-            Self::Credentials => formatter.write_str("Could not configure the Ice GitHub client. Check the service's ICE_GITHUB_TOKEN setting."),
+            Self::Credentials => formatter.write_str("Could not configure the ICE Code GitHub client. Check the service's ICE_GITHUB_TOKEN setting."),
             Self::Permission(404) => formatter.write_str("GitHub could not find the resource or grant access (HTTP 404)."),
-            Self::Permission(code) => write!(formatter, "GitHub denied access (HTTP {code}). Check the Ice service's GitHub credentials and repository permissions."),
+            Self::Permission(code) => write!(formatter, "GitHub denied access (HTTP {code}). Check the ICE Code service's GitHub credentials and repository permissions."),
             Self::RateLimited { retry_after: Some(seconds), .. } => write!(formatter, "GitHub rate limit reached. Try again in {seconds}s."),
             Self::RateLimited { reset: Some(reset), .. } => {
                 let time = i64::try_from(*reset)

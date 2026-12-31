@@ -294,7 +294,7 @@ impl Pi {
             })
         }) {
             return Err(invalid(
-                "Pi did not load the Ice Code permissions extension",
+                "Pi did not load the ICE Code permissions extension",
             ));
         }
         if !change_tier {
@@ -312,7 +312,9 @@ impl Pi {
             .data("prompt")?;
         if reply["disposition"] != "handled" {
             self.rpc.close();
-            return Err(invalid("Pi did not handle the Ice service tier command"));
+            return Err(invalid(
+                "Pi did not handle the ICE Code service tier command",
+            ));
         }
         self.tier_may_be_set = tier.is_some();
         Ok(())

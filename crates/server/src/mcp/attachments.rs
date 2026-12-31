@@ -103,7 +103,7 @@ pub(super) async fn call(context: &Context<'_>, name: &str, arguments: Value) ->
             Ok(json!({}))
         }
         "ice_thread_send_attachments" => send(context, tools::decode(arguments)?).await,
-        _ => Err(Error::invalid("Unknown Ice Code attachment tool")),
+        _ => Err(Error::invalid("Unknown ICE Code attachment tool")),
     }
 }
 

@@ -6,7 +6,7 @@
     name="IceCode.Setup"
     type="win32"
   />
-  <description>Ice Code Setup</description>
+  <description>ICE Code Setup</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

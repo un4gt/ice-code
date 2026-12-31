@@ -154,7 +154,7 @@ impl Orchestration {
         thread.updated_at = timestamp();
         // Do not touch the checkout, native thread ID, sibling forks or attachment files.
         self.commit(&mut store, workspace).map_err(|error| {
-            io::Error::other(format!("Codex reverted the conversation but Ice could not save its updated history. Do not send another message until it is synchronized. {error}"))
+            io::Error::other(format!("Codex reverted the conversation but ICE Code could not save its updated history. Do not send another message until it is synchronized. {error}"))
         })
     }
 }

@@ -1,4 +1,4 @@
-//! Application components for the ice code server.
+//! Application components for the ICE Code Server.
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 

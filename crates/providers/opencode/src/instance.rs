@@ -333,7 +333,7 @@ fn supported_version(line: &str) -> io::Result<String> {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "Detected OpenCode {version}. Ice Code requires OpenCode 2.x with the v2 session API."
+                "Detected OpenCode {version}. ICE Code requires OpenCode 2.x with the v2 session API."
             ),
         ));
     }

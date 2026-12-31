@@ -1,4 +1,4 @@
-//! Semantic labels and icons for Ice Code's built-in MCP tools.
+//! Semantic labels and icons for ICE Code's built-in MCP tools.
 
 use ice::orchestration::{Activity, ActivityStatus};
 use serde_json::Value;

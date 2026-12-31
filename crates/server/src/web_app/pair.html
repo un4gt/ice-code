@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pair with Ice Code</title>
+<title>Pair with ICE Code</title>
 <style>
   :root { color-scheme: light dark; }
   body {
@@ -54,15 +54,15 @@
 </head>
 <body>
 <main>
-  <h1>Pair with Ice Code</h1>
+  <h1>Pair with ICE Code</h1>
   <p id="status">Authorize this browser to access the environment.</p>
   <div id="manual" class="field" hidden>
     <label for="token-input">Pairing link or token</label>
-    <input id="token-input" type="text" autocomplete="off" spellcheck="false" placeholder="Paste the pairing link from Ice Code Desktop">
+    <input id="token-input" type="text" autocomplete="off" spellcheck="false" placeholder="Paste the pairing link from ICE Code Desktop">
   </div>
   <div class="actions">
     <button id="pair" type="button">Authorize browser</button>
-    <a id="open-home" class="btn" href="/" hidden>Open Ice Code</a>
+    <a id="open-home" class="btn" href="/" hidden>Open ICE Code</a>
   </div>
 </main>
 <script>
@@ -90,7 +90,7 @@ const input = document.getElementById("token-input");
 const openHome = document.getElementById("open-home");
 if (!token) {
   manual.hidden = false;
-  statusText.textContent = "Create a pairing link in Ice Code Desktop (Settings → Sharing & access → Create link), then open it or paste it below.";
+  statusText.textContent = "Create a pairing link in ICE Code Desktop (Settings → Sharing & access → Create link), then open it or paste it below.";
 }
 button.disabled = !token;
 input.addEventListener("input", () => {

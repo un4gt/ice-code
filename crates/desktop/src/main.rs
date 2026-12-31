@@ -17,9 +17,9 @@ use windows_sys::Win32::{
 use ice_desktop_app as app;
 
 #[derive(Parser)]
-#[command(version, about = "Open the ice code desktop.")]
+#[command(version, about = "Open ICE Code Desktop.")]
 struct Options {
-    /// ice code data directory. Defaults to ICE_HOME or ~/.ice.
+    /// ICE Code data directory. Defaults to ICE_HOME or ~/.ice.
     #[arg(long, value_hint = ValueHint::DirPath)]
     base_dir: Option<PathBuf>,
 
@@ -77,14 +77,14 @@ fn report_startup_error(error: &dyn Error) {
     #[cfg(all(windows, not(debug_assertions)))]
     if !has_standard_handle(STD_ERROR_HANDLE) {
         rfd::MessageDialog::new()
-            .set_title("ice code")
+            .set_title("ICE Code Desktop")
             .set_description(error.to_string())
             .set_level(rfd::MessageLevel::Error)
             .show();
         return;
     }
 
-    eprintln!("ice code desktop: {error}");
+    eprintln!("ICE Code Desktop: {error}");
 }
 
 fn start(options: Options, restarted: bool) -> Result<(), Box<dyn Error>> {

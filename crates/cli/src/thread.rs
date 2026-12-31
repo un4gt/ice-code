@@ -1,4 +1,4 @@
-//! Commands for the running local Ice workspace.
+//! Commands for the running local ICE Code workspace.
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
@@ -18,7 +18,7 @@ const MAX_SCHEMA_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Data directory used by the running Ice instance.
+    /// Data directory used by the running ICE Code instance.
     // A global flag also reaches the root matches. Keep its ID distinct from
     // the server startup flag checked for conflicts in main.
     #[arg(id = "thread_base_dir", long = "base-dir", global = true)]
@@ -242,7 +242,7 @@ impl Args {
 fn field<'a>(object: &'a Value, key: &str) -> io::Result<&'a str> {
     object[key]
         .as_str()
-        .ok_or_else(|| invalid(format!("Ice response omitted {key}")))
+        .ok_or_else(|| invalid(format!("ICE Code response omitted {key}")))
 }
 
 fn print_result(value: &Value, start: bool) -> io::Result<()> {
@@ -348,9 +348,9 @@ async fn wait_for_run(
         "completed" => Ok(ExitCode::SUCCESS),
         "waiting" => {
             if result["reason"] == "queue-held" {
-                eprintln!("Thread {thread_id} has a paused queue. Resume it in Ice.");
+                eprintln!("Thread {thread_id} has a paused queue. Resume it in ICE Code.");
             } else {
-                eprintln!("Thread {thread_id} needs an answer in Ice.");
+                eprintln!("Thread {thread_id} needs an answer in ICE Code.");
             }
             Ok(ExitCode::from(2))
         }

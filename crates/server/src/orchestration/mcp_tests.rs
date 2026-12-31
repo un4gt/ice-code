@@ -5,8 +5,8 @@ use super::*;
 async fn real_codex_sol_high_calls_ice_tools() -> io::Result<()> {
     let (_, workspace) = smoke(
         |project, thread| format!(
-            "This is a smoke test of Ice Code tools in a temporary workspace. \
-             Use only these Ice Code tools. Run ice_project_list and ice_project_read for project {project}; \
+            "This is a smoke test of ICE Code tools in a temporary workspace. \
+             Use only these ICE Code tools. Run ice_project_list and ice_project_read for project {project}; \
              ice_thread_list and ice_thread_read for the calling thread {thread}; ice_thread_configure \
              with no modelSelection to read the current model. Then use ice_thread_launch to make an \
              idle thread titled Ice MCP temporary thread without a message, ice_thread_wait on the new \
@@ -31,7 +31,7 @@ async fn real_codex_sol_high_calls_ice_tools() -> io::Result<()> {
 #[ignore = "Uses the local Codex account and creates temporary child threads"]
 async fn real_codex_sol_high_returns_output_and_delegated_result() -> io::Result<()> {
     let (_, workspace) = smoke(
-        |_, _| "Use only the indicated Ice Code tools in this temporary workspace. \
+        |_, _| "Use only the indicated ICE Code tools in this temporary workspace. \
                  Call orchestrator_capabilities with search gpt-6.2-sol. Call create_threads to create one idle thread with the title Output fixture. \
                  Use ice_thread_send to ask that thread to use ice_submit_output to return {\"value\":17}. \
                  Include outputSchema {\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}. \
@@ -69,7 +69,7 @@ async fn real_codex_sol_high_returns_output_and_delegated_result() -> io::Result
 #[ignore = "Uses Codex gpt-6.2-sol high with a temporary Git repository and local scheduler"]
 async fn real_codex_sol_high_creates_worktree_and_saves_schedule() -> io::Result<()> {
     let (_, workspace) = smoke(
-        |_, _| "Use only the named Ice Code tools in this temporary workspace. \
+        |_, _| "Use only the named ICE Code tools in this temporary workspace. \
                 Call ice_worktree_status and ice_worktree_list. Then use ice_thread_launch with title Worktree fixture, \
                 no message, and workspaceStrategy {\"type\":\"worktree\",\"baseRef\":\"main\",\"branch\":\"ice-mcp-fixture\",\"startFromOrigin\":false}. \
                 Use ice_thread_organize to pin that thread, and look it up with ice_thread_search. \
@@ -98,7 +98,7 @@ async fn real_codex_sol_high_requests_private_input() -> io::Result<()> {
     use ice::orchestration::SecretStatus;
 
     let (_, workspace) = smoke(
-        |_, _| r#"Use only these named Ice Code tools in this temporary workspace.
+        |_, _| r#"Use only these named ICE Code tools in this temporary workspace.
 Call request_secret with label "Ice private fixture", reason "Test a scheduled task",
 clientRequestId "private-fixture", and timeoutMs 60000. The test user will enter a fixture secret.
 After receiving a secretRef, call schedule_task with clientRequestId "private-schedule",
@@ -218,7 +218,7 @@ async fn smoke(
                      Then use ice_thread_transfer with action fork and title 'Ice fork fixture' to fork it from the latest stable run. \
                      Use ice_thread_send to ask the forked thread to call ice_thread_read for its own thread ID, then reply ICE_FORK_OK. \
                      Use ice_thread_wait on the returned runId until it completes. \
-                     When all calls succeed, answer ICE_MCP_RESUME_OK. Use only the named Ice Code tools. \
+                     When all calls succeed, answer ICE_MCP_RESUME_OK. Use only the named ICE Code tools. \
                      If any call fails, give its name and error."
                 ),
             })?;
