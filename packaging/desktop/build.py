@@ -9,28 +9,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = "desktop-packaging"
-FORBIDDEN_WEB_SEGMENTS = frozenset(
-    {
-        "node_modules",
-        "@anthropic-ai",
-        "claude",
-        "claude-agent-sdk",
-        "node.exe",
-        "claude.exe",
-        "sidecar.mjs",
-    }
-)
-
-
-def validate_web_dist(source: Path):
-    if not (source / "index.html").is_file():
-        raise FileNotFoundError(f"Missing index.html in Web frontend directory: {source}")
-    for path in source.rglob("*"):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(source)
-        if any(part.lower() in FORBIDDEN_WEB_SEGMENTS for part in relative.parts):
-            raise ValueError(f"Unexpected runtime dependency in the Web build: {relative.as_posix()}")
+sys.path.insert(0, str(ROOT / "scripts/ci"))
+from web_bundle import validate_web_dist
 
 
 def resolve_web_dist(explicit=None, required=False):

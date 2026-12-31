@@ -10,6 +10,7 @@ import tempfile
 
 from release import BASE_VERSION, NIGHTLY_VERSION
 from velopack_desktop import PACK_ID, ROOT, smoke_server, stage_pack_dir
+from web_bundle import validate_web_dist
 
 
 CONFIG = ROOT / "packaging/desktop/linux"
@@ -66,10 +67,10 @@ def smoke_package(package, packager, version, expected):
         for path in (
             root / f"usr/share/icons/hicolor/512x512/apps/{PACK_ID}.png",
             app / "LICENSE.t3code",
-            app / "web-dist/index.html",
         ):
             if not path.is_file() or not path.stat().st_size:
                 raise ValueError(f"Missing or empty {path.name} in {package.name}")
+        validate_web_dist(app / "web-dist")
         entry = root / f"usr/share/applications/{PACK_ID}.desktop"
         subprocess.run(["desktop-file-validate", entry], check=True)
         if subprocess.check_output([desktop, "--version"], text=True).strip() != f"ice-desktop {version}":

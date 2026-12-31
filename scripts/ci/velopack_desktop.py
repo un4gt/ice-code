@@ -13,10 +13,12 @@ import tarfile
 import tempfile
 import zipfile
 
-try:
-    from scripts.ci.smoke import smoke as smoke_server
-except ModuleNotFoundError:
+if __package__:
+    from .smoke import smoke as smoke_server
+    from .web_bundle import validate_web_dist
+else:
     from smoke import smoke as smoke_server
+    from web_bundle import validate_web_dist
 
 ROOT = Path(__file__).resolve().parents[2]
 PACK_ID = "IceCode"
@@ -28,26 +30,6 @@ SETUP_MAGIC = b"ICESETUP"
 SETUP_FORMAT_VERSION = 1
 SETUP_TRAILER = struct.Struct("<8sIQQHH32s")
 ELF_MAGIC = b"\x7fELF"
-FORBIDDEN_WEB_SEGMENTS = frozenset({
-    "node_modules",
-    "@anthropic-ai",
-    "claude",
-    "claude-agent-sdk",
-    "node.exe",
-    "claude.exe",
-    "sidecar.mjs",
-})
-
-
-def validate_web_dist(web_dir):
-    if not (web_dir / "index.html").is_file():
-        raise ValueError(f"Web bundle is missing index.html: {web_dir}")
-    for path in web_dir.rglob("*"):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(web_dir)
-        if any(part.lower() in FORBIDDEN_WEB_SEGMENTS for part in relative.parts):
-            raise ValueError(f"Unexpected runtime dependency in web-dist: {relative.as_posix()}")
 
 
 def stage_cli(desktop_dir, target, dest_dir):
@@ -117,22 +99,18 @@ def stage_pack_dir(
     shutil.copy2(ROOT / "LICENSE.t3code", pack_dir / "LICENSE.t3code")
     stage_cli(desktop_dir, target, pack_dir)
 
-    staged_web = desktop_dir / "web-dist"
-    has_web = False
-    if web_dir is not None and (web_dir / "index.html").is_file():
-        validate_web_dist(web_dir)
-        shutil.copytree(web_dir, pack_dir / "web-dist")
-        has_web = True
-    elif (staged_web / "index.html").is_file():
-        validate_web_dist(staged_web)
-        shutil.copytree(staged_web, pack_dir / "web-dist")
-        has_web = True
-    elif web_tar is not None:
+    if web_tar is not None and web_dir is not None:
+        raise ValueError("Specify either --web-tar or --web-dir")
+    if web_tar is not None:
         extract_web_dist(web_tar, pack_dir)
-        has_web = True
+    else:
+        source = web_dir if web_dir is not None else desktop_dir / "web-dist"
+        if web_dir is not None or source.exists():
+            validate_web_dist(source)
+            shutil.copytree(source, pack_dir / "web-dist")
     if windows:
         stage_wsl_server(wsl_server, pack_dir)
-    return has_web
+    return (pack_dir / "web-dist").is_dir()
 
 
 def run_vpk(pack_dir, output_dir, target, version):
@@ -290,8 +268,8 @@ def smoke_windows(output_dir, version, expect_web):
             if not required.is_file():
                 raise ValueError(f"Windows package is missing {required.relative_to(app_dir)}")
         verify_elf_binary(wsl_server)
-        if expect_web and not (app_dir / "web-dist/index.html").is_file():
-            raise ValueError("Windows package is missing web-dist/index.html")
+        if expect_web:
+            validate_web_dist(app_dir / "web-dist")
         if subprocess.check_output([exe, "--version"], cwd=app_dir, text=True).strip() != f"ice-desktop {version}":
             raise ValueError("Incorrect packaged Desktop version")
         if subprocess.check_output([cli, "--version"], cwd=app_dir, text=True).strip() != f"ice {version}":
@@ -335,8 +313,8 @@ def smoke_linux(output_dir, version, expect_web):
         library = bin_dir / "libice_grammars.so"
         if not cli.is_file():
             raise ValueError("AppImage is missing usr/bin/ice")
-        if expect_web and not (bin_dir / "web-dist/index.html").is_file():
-            raise ValueError("AppImage is missing usr/bin/web-dist/index.html")
+        if expect_web:
+            validate_web_dist(bin_dir / "web-dist")
         if subprocess.check_output([cli, "--version"], cwd=work, text=True).strip() != f"ice {version}":
             raise ValueError("Incorrect AppImage CLI version")
         if expect_web:

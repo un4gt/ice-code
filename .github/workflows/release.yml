@@ -8,6 +8,10 @@ on:
         description: Rebuild and replace assets even if this commit was already published
         type: boolean
         default: false
+      web_ref:
+        description: Verified ice-code-web commit SHA or branch
+        type: string
+        default: main
 
 permissions:
   contents: read
@@ -78,9 +82,10 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
+        id: web
         with:
           repository: un4gt/ice-code-web
-          ref: main
+          ref: ${{ inputs.web_ref || 'main' }}
           path: web-source
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -102,11 +107,13 @@ jobs:
             VP_GIT_HOOKS=0 bun install --frozen-lockfile
             bun run build
           )
-          test -s web-source/apps/web/dist/index.html
+          python scripts/ci/web_bundle.py web-source/apps/web/dist --nightly
+          echo "ICE Code Web commit: $WEB_COMMIT" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p windows-resources
           tar -C web-source/apps/web/dist -czf windows-resources/web.tar.gz .
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
+          WEB_COMMIT: ${{ steps.web.outputs.commit }}
           VITE_RELEASE_CHANNEL: nightly
           T3CODE_WEB_SOURCEMAP: 'false'
       - uses: ./.github/actions/rust

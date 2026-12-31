@@ -6,21 +6,13 @@ import sys
 import tarfile
 import tempfile
 import time
-from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
-
-class Scripts(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.sources = []
-
-    def handle_starttag(self, tag, attrs):
-        src = dict(attrs).get("src")
-        if tag == "script" and src:
-            self.sources.append(src)
+if __package__:
+    from .web_bundle import validate_brand_assets, validate_index
+else:
+    from web_bundle import validate_brand_assets, validate_index
 
 
 def smoke(exe, args, directory, version):
@@ -52,13 +44,15 @@ def smoke(exe, args, directory, version):
                     raise RuntimeError(f"{exe.name} did not start (stdout={tail!r})")
                 time.sleep(0.1)
             origin = match[1].decode()
-            with urlopen(origin, timeout=10) as response:
-                html = response.read()
-            scripts = Scripts()
-            scripts.feed(html.decode("utf8"))
-            if not scripts.sources:
-                raise ValueError("No script in the bundled web index")
-            with urlopen(urljoin(origin, scripts.sources[0]), timeout=10) as response:
+
+            def read(name):
+                with urlopen(f"{origin}/{name}", timeout=10) as response:
+                    return response.read()
+
+            html = read("")
+            entry = validate_index(html)
+            validate_brand_assets(read)
+            with urlopen(origin + entry, timeout=10) as response:
                 if not response.read(1) or "javascript" not in response.headers["Content-Type"]:
                     raise ValueError("Missing bundled JavaScript")
             with urlopen(

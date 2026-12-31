@@ -14,6 +14,14 @@ Linux 发布任务在 Ubuntu 24.04 运行器上启动 Ubuntu 22.04 容器，在�
 
 手动触发使用所选分支或提交，不启用定时任务。工作流在首阶段检查当前提交是否已经发布过 Nightly：若已发布且未勾选 `force`，会直接跳过整轮编译与打包。每次发版在临时检出中写入版本和仓库地址，验证独立 `ice-server` 内嵌 Web 资源、双平台 Desktop 安装包（含外置 `web-dist/`、`ice serve` 与 15 种语法库加载）后，生成 `ice-server-installer.sh` 与全量 `SHA256SUMS`。所有资产上传到草稿后才公开。
 
+### 核对 Web 版本
+
+先把已验证的 Web 提交推送到 `un4gt/ice-code-web`，再触发 Nightly。将该提交的完整 SHA 填入 `web_ref` 可以复用验收过的版本，保留默认值则使用构建时的 `main`。实际提交号会写入 Actions 运行摘要。
+
+构建前用 `node scripts/sync-web-icons.mjs web-source/apps/web/public` 同步图标。构建后用 `python scripts/ci/web_bundle.py web-source/apps/web/dist --nightly` 检查标题、启动画面、安装名称、图标与编译后的侧栏标识。各平台共用这份 Web 资源，打包后还会通过临时服务验证首页、配对页及浏览器收到的图标和安装清单。
+
+本地打包可通过 `ICE_WEB_DIST` 指向独立 Web 仓库的构建目录。若检查发现旧页面，请重新构建 Web 并指定新目录。仅替换图标会保留旧版脚本。
+
 ## 工作区升级与备份
 
 Desktop 和独立 Server 首次打开旧工作区时，会将 `userdata/workspace.json` 一次性导入 `userdata/workspace.sqlite3`。原 JSON 保留在原处，之后只更新 SQLite。回退到使用 JSON 的旧版只能看到迁移前的数据，旧版之后写入的内容也不会自动合并到新库。
