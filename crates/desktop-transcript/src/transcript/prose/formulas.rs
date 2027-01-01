@@ -142,13 +142,12 @@ impl<'a> Viewer<'a> {
         size: Pixels,
         continuation: bool,
     ) -> Element<'a, Message> {
-        let has_links = spans.iter().any(|span| span.link.is_some());
         let view = rich_text(display_spans(&spans))
             .size(size)
             .line_height(LINE_HEIGHT)
             .wrapping(Wrapping::WordOrGlyph)
             .on_link_click(std::convert::identity);
-        let body = self.links(view.into(), has_links);
+        let body = self.links(view.into(), &spans);
         // Inline code and skill highlights are separate fragments in this flow.
         let body = if spans.iter().any(|span| span.highlight.is_some()) {
             body

@@ -545,6 +545,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
         ("first.png", AttachmentKind::Image),
         ("notes.txt", AttachmentKind::File),
         ("second.png", AttachmentKind::Image),
+        ("third.png", AttachmentKind::Image),
     ] {
         let file = Attachment {
             id: uuid::Uuid::new_v4(),
@@ -606,12 +607,14 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
     let notes = layout
         .at("notes.txt")
         .ok_or("missing non-image attachment")?;
-    let second = layout
+    let mut thumbnails = layout
         .focusable
         .iter()
-        .find(|point| point.y > notes.y + 30.0)
-        .copied()
-        .ok_or("missing second thumbnail")?;
+        .filter(|point| point.y > notes.y + 30.0)
+        .copied();
+    let second = thumbnails.next().ok_or("missing second thumbnail")?;
+    let third = thumbnails.next().ok_or("missing third thumbnail")?;
+    assert!(second.x < third.x && (second.y - third.y).abs() < 1.0);
     let clicked: Vec<_> = [
         mouse::Event::ButtonPressed(mouse::Button::Left),
         mouse::Event::ButtonReleased(mouse::Button::Left),
@@ -630,14 +633,16 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
     let _ = wb.open_gallery(selection, gallery::Origin::Main);
     for (event, name) in [
         (None, "second.png"),
+        (Some(true), "third.png"),
         (Some(true), "first.png"),
+        (Some(false), "third.png"),
         (Some(false), "second.png"),
     ] {
         if let Some(forward) = event {
             let _ = wb.update_gallery(gallery::Event::Step(forward));
         }
         let selection = &wb.gallery.as_ref().ok_or("closed gallery")?.selection;
-        assert_eq!(selection.items.len(), 2);
+        assert_eq!(selection.items.len(), 3);
         let item = selection.current().ok_or("missing image")?;
         assert_eq!(item.name, name);
         assert!(matches!(&item.source, gallery::Source::Attachment(path) if path.ends_with(name)));
@@ -660,7 +665,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
     let settings = Settings::load_for_test(directory.path());
     let state = Backend::default();
     let (layout, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
-    assert!(layout.at("second.png (2/2)").is_some());
+    assert!(layout.at("second.png (2/3)").is_some());
     let rendered = ui
         .renderer
         .screenshot(Size::new(800, 700), 1.0, iced::Color::WHITE);
@@ -688,7 +693,7 @@ async fn sent_image_gallery_opens_the_clicked_original_and_skips_other_files()
         }
     }
     let (layout, _) = ui.prepare(wb.view(&state, &settings, ui.viewport, false), None);
-    assert!(layout.at("first.png (1/2)").is_some());
+    assert!(layout.at("third.png (3/3)").is_some());
     let back = layout.at("Back").ok_or("missing back button")?;
     let events: Vec<_> = [
         mouse::Event::ButtonPressed(mouse::Button::Left),

@@ -146,8 +146,9 @@ impl Cards<'_> {
                 Card,
             }
 
-            let max_width = (width * 0.78).min(322.0);
-            let mut files = column![].align_x(Right).spacing(size * 0.5);
+            let available = (width * 0.78).max(1.0);
+            let gap = size * 0.5;
+            let mut files = column![].align_x(Right).spacing(gap);
             let mut images = Vec::new();
             let previews: Vec<_> = message
                 .attachments
@@ -195,15 +196,27 @@ impl Cards<'_> {
                 })
                 .collect();
             let images: std::sync::Arc<[_]> = images.into();
+            // Fit consecutive pictures across the message, keeping a usable size
+            // on narrow panels. Loading tiles occupy the same space as previews.
+            let count = previews
+                .iter()
+                .filter(|tile| !matches!(tile, AttachmentTile::Card))
+                .count();
+            let columns = (((available + gap) / (112.0 + gap)).floor() as usize)
+                .min(count)
+                .max(1);
+            let tile_width = ((available + gap) / columns as f32 - gap).min(240.0);
+            let tile_height = tile_width.min(144.0);
+            let mut thumbnails = Vec::new();
             for (file, preview) in message.attachments.iter().zip(previews) {
                 match preview {
                     AttachmentTile::Ready { index, handle } => {
                         let thumb = image(handle)
-                            .width(max_width.min(240.0))
-                            .height(144.0)
+                            .width(tile_width)
+                            .height(tile_height)
                             .content_fit(ContentFit::Contain)
                             .border_radius(10.0);
-                        files = files.push(gallery::thumbnail(
+                        thumbnails.push(gallery::thumbnail(
                             thumb,
                             Message::Inspect(gallery::Selection {
                                 items: images.clone(),
@@ -212,16 +225,26 @@ impl Cards<'_> {
                         ));
                     }
                     AttachmentTile::Loading => {
-                        files = files.push(
+                        thumbnails.push(
                             style::surface(Space::new(), cs.selected, 10.0)
-                                .width(max_width.min(240.0))
-                                .height(144.0),
+                                .width(tile_width)
+                                .height(tile_height)
+                                .into(),
                         );
                     }
                     AttachmentTile::Card => {
-                        files = files.push(attachment_card(file, session, max_width));
+                        if !thumbnails.is_empty() {
+                            files = files.push(row(std::mem::take(&mut thumbnails)).spacing(gap));
+                        }
+                        files = files.push(attachment_card(file, session, available));
                     }
                 }
+                if thumbnails.len() == columns {
+                    files = files.push(row(std::mem::take(&mut thumbnails)).spacing(gap));
+                }
+            }
+            if !thumbnails.is_empty() {
+                files = files.push(row(thumbnails).spacing(gap));
             }
             card = card.push(files);
         }

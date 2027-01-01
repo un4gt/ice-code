@@ -1712,6 +1712,7 @@ impl Transcript {
         environment_id: Option<Uuid>,
     ) -> Element<'a, Message> {
         let tables = table::Controls::new(&reply.text, self.copied_table.map(|(key, _)| key));
+        let gallery = Rc::new(prose::MessageGallery::default());
         let body = match self.replies.get(&reply.id) {
             Some(cached) if !cached.blocks.is_empty() => column(
                 cached
@@ -1719,7 +1720,7 @@ impl Transcript {
                     .iter()
                     .enumerate()
                     .map(|(i, block)| match block {
-                        Block::Markdown(document) => prose::view(
+                        Block::Markdown(document) => prose::block(
                             document.content.items(),
                             reply.id,
                             prose::Context {
@@ -1735,6 +1736,7 @@ impl Transcript {
                                 streaming_source: cached.streaming_source.as_deref(),
                                 tables: tables.clone(),
                             },
+                            &gallery,
                         ),
                         Block::Chart {
                             reference,
@@ -1762,7 +1764,7 @@ impl Transcript {
                 ),
             ),
         };
-        container(body)
+        container(gallery.wrap(body))
             .id(selection.reply_id(thread, reply.id))
             .width(Fill)
             .into()

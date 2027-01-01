@@ -229,6 +229,69 @@ pub(super) fn view<'a>(
     message: Uuid,
     ctx: Context<'a, '_>,
 ) -> Element<'a, Message> {
+    let gallery = Rc::new(MessageGallery::default());
+    let body = block(items, message, ctx, &gallery);
+    gallery.wrap(body)
+}
+
+// A reply can have several Markdown blocks separated by charts. Collect the
+// targets in display order without fetching linked images while laying out text.
+#[derive(Default)]
+pub(super) struct MessageGallery {
+    items: RefCell<Vec<gallery::Item>>,
+    links: RefCell<HashMap<String, usize>>,
+}
+
+impl MessageGallery {
+    fn add(&self, item: gallery::Item) -> usize {
+        let mut items = self.items.borrow_mut();
+        let index = items.len();
+        items.push(item);
+        index
+    }
+
+    fn register_link(&self, url: &str) {
+        let mut links = self.links.borrow_mut();
+        if links.contains_key(url) || !media::image_link(url) {
+            return;
+        }
+        let index = self.add(gallery::Item {
+            name: media::image_name(url),
+            source: gallery::Source::Markdown(url.to_owned()),
+        });
+        links.insert(url.to_owned(), index);
+    }
+
+    pub(super) fn wrap<'a>(&self, view: Element<'a, Message>) -> Element<'a, Message> {
+        let items = self.items.take();
+        if items.is_empty() {
+            return view;
+        }
+        let items: Arc<[_]> = items.into();
+        let links = self.links.take();
+        view.map(move |msg| {
+            let index = match msg {
+                Message::InlineImage(index) => index,
+                Message::OpenLink(ref url) => match links.get(url) {
+                    Some(&index) => index,
+                    None => return msg,
+                },
+                other => return other,
+            };
+            Message::Inspect(gallery::Selection {
+                items: items.clone(),
+                index,
+            })
+        })
+    }
+}
+
+pub(super) fn block<'a>(
+    items: &'a [markdown::Item],
+    message: Uuid,
+    ctx: Context<'a, '_>,
+    gallery: &Rc<MessageGallery>,
+) -> Element<'a, Message> {
     let Context {
         colors,
         typography,
@@ -275,7 +338,6 @@ pub(super) fn view<'a>(
         spacing: Pixels(size * BLOCK_SPACING_EM),
         ..markdown::Settings::with_text_size(Pixels(size), prose)
     };
-    let gallery_items = Rc::new(RefCell::new(Vec::new()));
     let viewer = Viewer {
         message,
         colors,
@@ -291,14 +353,14 @@ pub(super) fn view<'a>(
         images,
         streaming_source,
         tables,
-        gallery_items: gallery_items.clone(),
+        gallery: gallery.clone(),
         prompt: prompt_skills.map(|skills| Prompt {
             skills,
             threads: RefCell::default(),
         }),
         in_table: false,
     };
-    let view = if let Some(prompt) = &viewer.prompt {
+    if let Some(prompt) = &viewer.prompt {
         // Collect references across paragraphs before placing the first block.
         let blocks: Vec<_> = items
             .iter()
@@ -322,18 +384,7 @@ pub(super) fn view<'a>(
         }
     } else {
         markdown::view_with(items, settings, &viewer)
-    };
-    if gallery_items.borrow().is_empty() {
-        return view;
     }
-    let items: Arc<[_]> = gallery_items.take().into();
-    view.map(move |msg| match msg {
-        Message::InlineImage(index) => Message::Inspect(gallery::Selection {
-            items: items.clone(),
-            index,
-        }),
-        other => other,
-    })
 }
 
 struct Prompt<'a> {
@@ -343,7 +394,7 @@ struct Prompt<'a> {
 
 struct Viewer<'a> {
     selection: super::selection::Document,
-    gallery_items: Rc<RefCell<Vec<gallery::Item>>>,
+    gallery: Rc<MessageGallery>,
     message: Uuid,
     colors: Colors,
     chat_font: Font,
@@ -364,15 +415,13 @@ struct Viewer<'a> {
 impl<'a> Viewer<'a> {
     fn diagram(&self, key: mermaid::Key, code: &'a str, label: &str) -> Element<'a, Message> {
         if let Some(mermaid::State::Ready(handle)) = self.images.diagrams.get(key) {
-            let mut items = self.gallery_items.borrow_mut();
-            let inspect = Message::InlineImage(items.len());
-            items.push(gallery::Item {
+            let index = self.gallery.add(gallery::Item {
                 name: label.to_owned(),
                 source: gallery::Source::Diagram(handle.clone()),
             });
             return container(gallery::thumbnail(
                 media::picture(handle, 560.0, 360.0),
-                inspect,
+                Message::InlineImage(index),
             ))
             .center_x(Fill)
             .into();
@@ -388,28 +437,31 @@ impl<'a> Viewer<'a> {
         .into()
     }
 
-    fn links(&self, paragraph: Element<'a, String>, has_links: bool) -> Element<'a, Message> {
+    fn links(
+        &self,
+        paragraph: Element<'a, String>,
+        spans: &[text::Span<'_, String>],
+    ) -> Element<'a, Message> {
+        let mut links = spans
+            .iter()
+            .filter_map(|span| span.link.as_deref())
+            .peekable();
+        if links.peek().is_none() {
+            return paragraph.map(Message::OpenLink);
+        }
         let remote = self.images.remote_thread();
-        let activate: fn(String) -> Message = if remote.is_some() {
-            |url| {
-                if url.starts_with("sandbox:/mnt/data/") {
-                    Message::OpenLink(url)
-                } else {
-                    <Self as markdown::Viewer<Message>>::on_link_click(url)
-                }
+        for url in links {
+            if remote.is_some() && url.starts_with("sandbox:/mnt/data/") {
+                continue;
             }
-        } else {
-            <Self as markdown::Viewer<Message>>::on_link_click
-        };
-        if !has_links {
-            return paragraph.map(activate);
+            self.gallery.register_link(url);
         }
         super::link_menu::wrap(
             paragraph,
             self.images.directory.as_deref(),
             remote,
             self.message,
-            activate,
+            Message::OpenLink,
         )
     }
 
@@ -781,17 +833,7 @@ fn prompt_without_thread_links(
 
 impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     fn on_link_click(url: markdown::Uri) -> Message {
-        if media::image_link(&url) {
-            Message::Inspect(gallery::Selection {
-                items: Arc::from([gallery::Item {
-                    name: media::image_name(&url),
-                    source: gallery::Source::Markdown(url),
-                }]),
-                index: 0,
-            })
-        } else {
-            Message::OpenLink(url)
-        }
+        Message::OpenLink(url)
     }
 
     fn paragraph(
@@ -916,17 +958,12 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         let title = if self.contains_math(&spans) || spans.iter().any(|s| s.highlight.is_some()) {
             self.paragraph_content(spans, size)
         } else {
-            let has_links = spans.iter().any(|span| span.link.is_some());
             let title = rich_text(display_spans(&spans))
                 .size(size)
                 .on_link_click(std::convert::identity);
-            self.selection.rich(
-                spans,
-                size,
-                Default::default(),
-                Default::default(),
-                self.links(title.into(), has_links),
-            )
+            let title = self.links(title.into(), &spans);
+            self.selection
+                .rich(spans, size, Default::default(), Default::default(), title)
         };
         container(title)
             .padding(iced::Padding::ZERO.top(if index > 0 {
@@ -1108,12 +1145,11 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         } else {
             media::image_name(url)
         };
-        let mut items = self.gallery_items.borrow_mut();
-        let inspect = Message::InlineImage(items.len());
-        items.push(gallery::Item {
+        let index = self.gallery.add(gallery::Item {
             name: title.clone(),
             source: gallery::Source::Markdown(url.clone()),
         });
+        let inspect = Message::InlineImage(index);
         let tt = i18n::transcript();
         let status = match self.images.get(url) {
             Some(media::ImageState::Ready(preview)) => {
@@ -1144,9 +1180,9 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     ) -> Element<'a, Message> {
         let cell_viewer = Self {
             in_table: true,
+            gallery: self.gallery.clone(),
             tables: self.tables.clone(),
             selection: self.selection.clone(),
-            gallery_items: self.gallery_items.clone(),
             prompt: None,
             ..*self
         };
@@ -1178,6 +1214,84 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
 mod tests {
     use super::*;
     use crate::style::Appearance;
+
+    #[tokio::test]
+    async fn image_links_open_the_clicked_picture_in_message_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice_ui::test_interface::Interface;
+        use iced::{Event, Point, Size, mouse};
+
+        let source = "[Compare](compare.png) · [Wide](wide.png) · [Tall](tall.png)\n\n\
+                      [Wide again](wide.png) · [Notes](notes.md)";
+        let document = markdown::Content::parse(source);
+        let images = media::Images::default();
+        let workspace = Workspace::default();
+        let code = HashSet::new();
+        let view = || {
+            super::view(
+                document.items(),
+                Uuid::nil(),
+                Context {
+                    colors: Appearance::Light.colors(),
+                    typography: Default::default(),
+                    wrap_overrides: &code,
+                    images: &images,
+                    selection: &Default::default(),
+                    workspace: &workspace,
+                    environment_id: None,
+                    prompt_skills: None,
+                    formulas: &[],
+                    streaming_source: None,
+                    tables: Default::default(),
+                },
+            )
+        };
+        let mut ui = Interface::new(Size::new(600.0, 200.0)).await?;
+        let mut click = |point: Point| {
+            ui.prepare(
+                view(),
+                Some((
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    point,
+                )),
+            );
+            ui.prepare(
+                view(),
+                Some((
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    point,
+                )),
+            )
+            .1
+        };
+        let messages = click(Point::new(6.0, 8.0));
+        let [Message::Inspect(first)] = messages.as_slice() else {
+            return Err("image link did not open the gallery".into());
+        };
+        assert_eq!(first.index, 0);
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            ["compare.png", "wide.png", "tall.png"]
+        );
+        let messages = click(Point::new(6.0, 44.0));
+        let [Message::Inspect(second)] = messages.as_slice() else {
+            return Err("second paragraph did not open the gallery".into());
+        };
+        assert_eq!(second.index, 1);
+        let mut selection = second.clone();
+        selection.step(true);
+        assert_eq!(
+            selection.current().map(|item| item.name.as_str()),
+            Some("tall.png")
+        );
+        selection.step(false);
+        assert_eq!(selection.index, 1);
+        Ok(())
+    }
 
     fn test_skill(name: &str, display_name: Option<&str>) -> Result<Skill, serde_json::Error> {
         serde_json::from_value(serde_json::json!({
