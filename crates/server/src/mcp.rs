@@ -38,6 +38,7 @@ mod threads;
 mod tools;
 pub(crate) mod worktrees;
 pub(super) use attachments::Uploads;
+pub(crate) use threads::ThreadPages;
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const AUTH_SCHEME: &str = "Bearer ";

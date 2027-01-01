@@ -18,12 +18,14 @@ use crate::orchestration::transfer::thread_permissions as permissions;
 use crate::orchestration::{DeliveryMode, NewThread, Prompt, validate_output_request};
 
 mod import;
+mod pages;
+pub(crate) use pages::ThreadPages;
 mod questions;
 mod queue;
 mod timeline;
 mod transfer;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct List {
     project_id: Option<String>,
@@ -35,7 +37,7 @@ struct List {
     snoozed: Option<bool>,
     #[serde(default, deserialize_with = "crate::mcp::tools::default_on_null")]
     include_subagents: bool,
-    cursor: Option<usize>,
+    cursor: Option<u64>,
     limit: Option<usize>,
 }
 
@@ -240,9 +242,9 @@ pub(super) fn target_interaction(
     Ok(selected)
 }
 
-fn list(context: &Context<'_>, input: List) -> Result<Value> {
-    let cursor = input.cursor.unwrap_or(0);
-    let limit = tools::page_limit(input.limit, 20, 100)?;
+fn list(context: &Context<'_>, mut input: List) -> Result<Value> {
+    let cursor = input.cursor.take().unwrap_or(0);
+    let limit = tools::page_limit(input.limit.take(), 20, 100)?;
     let title = input
         .title_contains
         .as_deref()
@@ -257,57 +259,77 @@ fn list(context: &Context<'_>, input: List) -> Result<Value> {
         return Err(Error::invalid("statuses accepts at most 10 values"));
     }
     let now = OffsetDateTime::now_utc();
-    Ok(context.service.read(|workspace| -> io::Result<_> {
+    context.service.read(|workspace| -> Result<_> {
         let caller = context.optional_caller(workspace)?;
-        let project = input
-            .project_id
-            .as_deref()
-            .or((!input.all_projects)
-                .then(|| caller.map(|c| c.project_id.as_str()))
-                .flatten());
-        if project.is_some_and(|id| !workspace.projects.contains_key(id)) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "The project was not found.",
-            ));
+        if !input.all_projects && input.project_id.is_none() {
+            input.project_id = caller.map(|thread| thread.project_id.clone());
         }
-        let mut threads: Vec<_> = workspace
-            .threads
-            .values()
-            .filter(|thread| {
-                !thread.is_side_chat()
-                    && thread.metadata.archived_at.is_none()
-                    && (input.include_subagents || thread.metadata.delegated_task.is_none())
-                    && project.is_none_or(|id| thread.project_id == id)
-                    && input
-                        .statuses
-                        .as_ref()
-                        .is_none_or(|statuses| statuses.iter().any(|s| s == status(thread)))
-                    && title
-                        .as_ref()
-                        .is_none_or(|title| thread.title.to_lowercase().contains(title))
-                    && input
-                        .settled
-                        .is_none_or(|settled| settled == thread.metadata.settled_at.is_some())
-                    && input
-                        .snoozed
-                        .is_none_or(|expected| expected == snoozed(thread, now))
-            })
-            .collect();
-        threads.sort_by_key(|thread| Reverse((&thread.updated_at, &thread.id)));
-        let total = threads.len();
-        let threads: Vec<_> = threads
-            .into_iter()
-            .skip(cursor)
-            .take(limit)
-            .map(|thread| summary(context, thread, now))
-            .collect();
-        let next = cursor.saturating_add(threads.len());
-        Ok(
-            json!({"projectId": project, "currentThreadId": caller.map(|c| c.id.as_str()), "threads": threads,
-                  "nextCursor": (next < total).then_some(next), "total": total}),
-        )
-    })??)
+        let project = input.project_id.as_deref();
+        if project.is_some_and(|id| !workspace.projects.contains_key(id)) {
+            return Err(Error::invalid("The project was not found."));
+        }
+        let matches = |thread: &Thread| {
+            !thread.is_side_chat()
+                && thread.metadata.archived_at.is_none()
+                && (input.include_subagents || thread.metadata.delegated_task.is_none())
+                && project.is_none_or(|id| thread.project_id == id)
+                && input
+                    .statuses
+                    .as_ref()
+                    .is_none_or(|statuses| statuses.iter().any(|s| s == status(thread)))
+                && title
+                    .as_ref()
+                    .is_none_or(|title| thread.title.to_lowercase().contains(title))
+                && input
+                    .settled
+                    .is_none_or(|settled| settled == thread.metadata.settled_at.is_some())
+                && input
+                    .snoozed
+                    .is_none_or(|expected| expected == snoozed(thread, now))
+        };
+        let pages = &context.service.thread_pages;
+        let (order, offset) = if cursor >= pages::FIRST_TOKEN {
+            pages.resume(context.caller, &input, cursor)?
+        } else {
+            let mut threads: Vec<_> = workspace
+                .threads
+                .summaries()
+                .filter(|thread| matches(thread))
+                .collect();
+            threads.sort_by_key(|thread| Reverse((&thread.updated_at, &thread.id)));
+            let ids = threads
+                .into_iter()
+                .map(|thread| thread.id.clone())
+                .collect();
+            let offset =
+                usize::try_from(cursor).map_err(|_| Error::invalid("Invalid thread offset"))?;
+            (ids, offset)
+        };
+        let mut remaining = order.iter().enumerate().skip(offset).filter(|(_, id)| {
+            workspace
+                .threads
+                .summary(id)
+                .is_some_and(|thread| matches(thread))
+        });
+        let mut threads = Vec::new();
+        for (_, id) in remaining.by_ref().take(limit) {
+            if let Some(thread) = workspace.threads.try_get(id)? {
+                threads.push(summary(context, thread, now));
+            }
+        }
+        let total = order.len();
+        let next = match remaining.next() {
+            Some((index, _)) => Some(pages.remember(context.caller, &input, order, index)?),
+            None => None,
+        };
+        Ok(json!({
+            "projectId": project,
+            "currentThreadId": caller.map(|c| c.id.as_str()),
+            "threads": threads,
+            "nextCursor": next,
+            "total": total,
+        }))
+    })?
 }
 
 fn snoozed(thread: &Thread, now: OffsetDateTime) -> bool {

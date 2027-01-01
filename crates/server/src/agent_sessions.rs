@@ -196,8 +196,20 @@ fn project_roots(root: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn linked<'a>(ws: &'a Workspace, item: &Selection) -> Option<&'a Thread> {
-    ws.threads.values().map(Arc::as_ref).find(|t| {
+    // Prefer a live binding if an older build already created a second copy.
+    if let Some(thread) = ws.threads.summaries().find(|t| {
         t.model.instance_id == item.instance && t.native_id.as_deref() == Some(&item.native)
+    }) {
+        return Some(thread);
+    }
+    // Threads with inherited runs retain the prefix in directory summaries.
+    ws.threads.summaries().map(Arc::as_ref).find(|thread| {
+        thread
+            .metadata
+            .native_import
+            .as_ref()
+            .is_some_and(|import| import.driver == item.config.driver)
+            && thread.native_import_source() == Some((&item.instance, &item.native))
     })
 }
 

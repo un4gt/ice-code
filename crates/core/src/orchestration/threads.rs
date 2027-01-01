@@ -304,12 +304,21 @@ impl Workspace {
 }
 
 impl Thread {
+    /// The imported prefix keeps its source even when the next turn starts
+    /// a fresh native session or switches to another provider.
+    pub fn native_import_source(&self) -> Option<(&str, &str)> {
+        self.metadata.native_import.as_ref()?;
+        let first = self.runs.first()?;
+        Some((
+            &first.model.instance_id,
+            first.provider_thread_id.as_deref()?,
+        ))
+    }
+
     pub fn has_original_binding(&self) -> bool {
-        self.metadata.native_import.is_some()
-            && self.native_id.is_some()
-            && self.runs.first().is_some_and(|run| {
-                run.provider_thread_id == self.native_id
-                    && run.model.instance_id == self.model.instance_id
+        self.native_import_source()
+            .is_some_and(|(instance, native)| {
+                instance == self.model.instance_id && self.native_id.as_deref() == Some(native)
             })
     }
 

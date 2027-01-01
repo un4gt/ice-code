@@ -82,6 +82,74 @@ macro_rules! call {
 mod local_services;
 
 #[actix_web::test]
+async fn thread_list_pages_keep_the_original_order_when_an_unseen_thread_moves() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (service, grant) = fixture(home.path())?;
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::from(grant.endpoint.clone()))
+            .configure(routes),
+    )
+    .await;
+    service.edit(|workspace| {
+        let model = workspace.threads["caller"].model.clone();
+        for (id, day) in [("a", 3), ("b", 2), ("c", 1)] {
+            workspace.open_thread(
+                id.into(),
+                "project".into(),
+                format!("page {id}"),
+                model.clone(),
+            )?;
+            workspace.thread_mut(id)?.updated_at = format!("2027-01-0{day}T00:00:00Z");
+        }
+        Ok(())
+    })?;
+    let mut args = json!({"limit":2,"titleContains":"page"});
+    let first = call!(&app, &grant, "ice_thread_list", args.clone());
+    assert_eq!(first["threads"][0]["threadId"], "a");
+    assert_eq!(first["threads"][1]["threadId"], "b");
+    assert!(
+        first["nextCursor"]
+            .as_u64()
+            .is_some_and(|value| value < (1_u64 << 53))
+    );
+    args["cursor"] = first["nextCursor"].clone();
+    service.edit(|workspace| {
+        workspace.thread_mut("c")?.updated_at = "2027-01-04T00:00:00Z".into();
+        Ok(())
+    })?;
+    let last = call!(&app, &grant, "ice_thread_list", args.clone());
+    assert_eq!(last["threads"][0]["threadId"], "c");
+    assert!(last["nextCursor"].is_null());
+    let retry = call!(&app, &grant, "ice_thread_list", args.clone());
+    assert_eq!(retry, last);
+    service.edit(|workspace| {
+        workspace.thread_mut("c")?.metadata.archived_at = Some("2027-01-05T00:00:00Z".into());
+        Ok(())
+    })?;
+    let hidden = call!(&app, &grant, "ice_thread_list", args.clone());
+    assert_eq!(hidden["threads"], json!([]));
+    tokio::time::pause();
+    for filter in ["other", "page"] {
+        if filter == "page" {
+            tokio::time::advance(std::time::Duration::from_secs(301)).await;
+        }
+        args["titleContains"] = json!(filter);
+        let invalid = request(
+            &grant,
+            "tools/call",
+            json!({"name":"ice_thread_list","arguments":args}),
+        );
+        let result: Value = test::call_and_read_body_json(&app, invalid.to_request()).await;
+        assert_eq!(result["result"]["isError"], true);
+        assert!(result.to_string().contains("invalid_cursor"));
+    }
+    tokio::time::resume();
+    service.shutdown().await;
+    Ok(())
+}
+
+#[actix_web::test]
 async fn secret_answers_stay_private_and_references_are_spent_by_schedule_save() -> io::Result<()> {
     use crate::orchestration::SecretAnswer;
     use ice::orchestration::SecretStatus;

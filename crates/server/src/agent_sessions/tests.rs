@@ -25,6 +25,100 @@ fn environment(dir: &Path) -> io::Result<Session> {
 }
 
 #[tokio::test]
+async fn import_origin_survives_a_context_reset_and_instance_change() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = environment(dir.path())?;
+    let root = session.0.read(|ws| ws.projects["project"].root.clone())?;
+    let item = Selection {
+        key: "scan".into(),
+        scanned: Instant::now(),
+        project: "project".into(),
+        project_root: root.clone(),
+        cwd: root,
+        instance: "codex".into(),
+        config: Arc::new(ProviderInstanceConfig::builtin(ProviderDriver::Codex)),
+        native: "native-session".into(),
+        title: "Example".into(),
+        updated_at: timestamp(),
+    };
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "fixture".into(),
+    };
+    session.0.edit(|ws| {
+        ws.open_thread(
+            "original".into(),
+            "project".into(),
+            item.title.clone(),
+            model.clone(),
+        )?;
+        let thread = ws.thread_mut("original")?;
+        thread.native_id = Some(item.native.clone());
+        thread.metadata.native_import = Some(ice::orchestration::NativeImport {
+            driver: ProviderDriver::Codex,
+            omitted: 3,
+        });
+        thread.runs = history::native_runs(
+            vec![HistoryTurn {
+                id: Some("one".into()),
+                prompt: "prompt".into(),
+                response: "reply".into(),
+                created_at: timestamp(),
+            }],
+            &model,
+            &TurnOptions::default(),
+            "original",
+            &item.native,
+        );
+        thread.metadata.inherited_runs = 1;
+        Ok(())
+    })?;
+    session.0.session_candidates.remember(vec![item.clone()])?;
+    let existing = session.import_agent_session("project", "scan").await?;
+    assert!(existing.already_imported);
+    session.0.edit(|ws| {
+        session
+            .0
+            .prepare_provider_switch(ws, "original", &model, true)?;
+        let thread = ws.thread_mut("original")?;
+        assert!(thread.native_id.is_none());
+        thread.model.instance_id = "other".into();
+        thread.native_id = Some("later-session".into());
+        thread.begin("local".into(), "after reset".into(), None)?;
+        thread.runs[1].provider_thread_id = thread.native_id.clone();
+        thread.runs[1].finish(RunStatus::Completed, None);
+        Ok(())
+    })?;
+    session.0.shutdown().await;
+    drop(session);
+    let session = Session(Orchestration::open(dir.path())?);
+    session.0.read(|ws| {
+        assert_eq!(
+            linked(ws, &item).map(|thread| thread.id.as_str()),
+            Some("original")
+        );
+        let mut other = item.clone();
+        other.instance = "different".into();
+        assert!(linked(ws, &other).is_none());
+    })?;
+    session.0.session_candidates.remember(vec![item])?;
+    let again = session.import_agent_session("project", "scan").await?;
+    assert!(again.already_imported);
+    assert_eq!(again.thread_id, existing.thread_id);
+    assert_eq!(again.omitted, 3);
+    session.0.read(|ws| {
+        assert_eq!(ws.threads.len(), 1);
+        assert!(!ws.threads["original"].has_original_binding());
+        assert_eq!(
+            ws.threads["original"].native_id.as_deref(),
+            Some("later-session")
+        );
+    })?;
+    session.0.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn moving_visible_history_preserves_the_reset_boundary_and_retries_once() -> io::Result<()> {
     let origin = tempfile::tempdir()?;
     let destination = tempfile::tempdir()?;

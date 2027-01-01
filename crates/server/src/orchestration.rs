@@ -167,6 +167,7 @@ pub(super) struct Orchestration {
     pub(super) guide_start: tokio::sync::Mutex<()>,
     pub(super) usage: crate::usage::Service,
     pub(crate) session_candidates: crate::agent_sessions::Selections,
+    pub(crate) thread_pages: mcp::ThreadPages,
 }
 
 /// A bounded index of append-only mutations. The body stays in the workspace.
@@ -397,6 +398,7 @@ impl Orchestration {
             guide_start: tokio::sync::Mutex::new(()),
             usage: crate::usage::Service::default(),
             session_candidates: Default::default(),
+            thread_pages: Default::default(),
         });
         result.recover_rollbacks(pending_rollbacks);
         result.start_scheduler();
