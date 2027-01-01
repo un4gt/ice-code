@@ -19,6 +19,9 @@ use crate::{
     style::{self, ButtonStyle},
 };
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Debug)]
 pub enum Message {
     Edit {
@@ -41,7 +44,25 @@ pub enum Message {
 }
 
 #[derive(Clone)]
-pub struct AnswerText(String);
+pub enum AnswerText {
+    Input(String),
+    Choice(String),
+}
+
+impl AnswerText {
+    fn value(&self) -> &str {
+        match self {
+            Self::Input(text) | Self::Choice(text) => text,
+        }
+    }
+
+    fn input(&self) -> &str {
+        match self {
+            Self::Input(text) => text,
+            Self::Choice(_) => "",
+        }
+    }
+}
 
 impl fmt::Debug for AnswerText {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -82,7 +103,7 @@ impl CachedRequest {
 
 pub(super) struct Panel {
     request: Option<Uuid>,
-    answers: BTreeMap<String, String>,
+    answers: BTreeMap<String, AnswerText>,
     choices: BTreeMap<String, Vec<String>>,
     sending: bool,
     error: Option<String>,
@@ -125,15 +146,18 @@ impl Panel {
                 match next {
                     Request::Link(link) => {
                         if let Some(url) = &link.url {
-                            self.answers.insert("address".into(), url.clone());
+                            self.answers
+                                .insert("address".into(), AnswerText::Input(url.clone()));
                         }
                     }
                     Request::Handoff(handoff) => {
                         if let Some(env_id) = &handoff.environment_id {
-                            self.answers.insert("environmentId".into(), env_id.clone());
+                            self.answers
+                                .insert("environmentId".into(), AnswerText::Input(env_id.clone()));
                         }
                         if let Some(project_id) = &handoff.project_id {
-                            self.answers.insert("projectId".into(), project_id.clone());
+                            self.answers
+                                .insert("projectId".into(), AnswerText::Input(project_id.clone()));
                         }
                     }
                     _ => {}
@@ -176,18 +200,18 @@ impl Panel {
                 question,
                 answer,
             } if self.request == Some(request) && !self.sending => {
-                self.answers.insert(question, answer.0);
+                self.answers.insert(question, answer);
             }
             Message::Toggle {
                 request,
                 question,
-                answer,
+                answer: AnswerText::Choice(answer),
             } if self.request == Some(request) && !self.sending => {
                 let selected = self.choices.entry(question).or_default();
-                if selected.contains(&answer.0) {
-                    selected.retain(|value| value != &answer.0);
+                if selected.contains(&answer) {
+                    selected.retain(|value| value != &answer);
                 } else {
-                    selected.push(answer.0);
+                    selected.push(answer);
                 }
             }
             Message::OpenUrl(id) if self.request == Some(id) => {
@@ -218,8 +242,8 @@ impl Panel {
                 let answers: BTreeMap<_, _> = self
                     .answers
                     .iter()
-                    .filter(|(_, answer)| !answer.trim().is_empty())
-                    .map(|(id, answer)| (id.clone(), answer.clone()))
+                    .filter(|(_, answer)| !answer.value().trim().is_empty())
+                    .map(|(id, answer)| (id.clone(), answer.value().to_owned()))
                     .collect();
                 let decline = matches!(action, Message::Decline(_));
                 self.sending = true;
@@ -462,11 +486,11 @@ impl Panel {
             let Some(id) = question["id"].as_str() else {
                 continue;
             };
-            let value = self.answers.get(id).map_or("", String::as_str);
+            let response = self.answers.get(id);
             let multiple = question["multiSelect"] == true || question["multiple"] == true;
             let selected = self.choices.get(id).map_or(&[][..], Vec::as_slice);
             valid &= question["optional"] == true
-                || !value.trim().is_empty()
+                || response.is_some_and(|answer| !answer.value().trim().is_empty())
                 || multiple && !selected.is_empty();
             let header = question["header"]
                 .as_str()
@@ -490,8 +514,11 @@ impl Panel {
                     continue;
                 };
                 let answer = option["value"].as_str().unwrap_or(label);
-                let is_selected =
-                    (!multiple && answer == value) || selected.iter().any(|s| s == answer);
+                let is_selected = if multiple {
+                    selected.iter().any(|s| s == answer)
+                } else {
+                    matches!(response, Some(AnswerText::Choice(value)) if value == answer)
+                };
                 let description = option["description"]
                     .as_str()
                     .filter(|text| !text.is_empty());
@@ -537,13 +564,13 @@ impl Panel {
                             Message::Toggle {
                                 request: pending.id,
                                 question: id.to_owned(),
-                                answer: AnswerText(answer.to_owned()),
+                                answer: AnswerText::Choice(answer.to_owned()),
                             }
                         } else {
                             Message::Edit {
                                 request: pending.id,
                                 question: id.to_owned(),
-                                answer: AnswerText(answer.to_owned()),
+                                answer: AnswerText::Choice(answer.to_owned()),
                             }
                         }
                     })),
@@ -596,7 +623,7 @@ impl Panel {
         placeholder: &str,
         secure: bool,
     ) -> Element<'a, Message> {
-        let value = self.answers.get(name).map_or("", String::as_str);
+        let value = self.answers.get(name).map_or("", AnswerText::input);
         let question = name.to_owned();
         layout.field(
             placeholder,
@@ -605,7 +632,7 @@ impl Panel {
             (!self.sending).then_some(move |answer| Message::Edit {
                 request,
                 question: question.clone(),
-                answer: AnswerText(answer),
+                answer: AnswerText::Input(answer),
             }),
         )
     }
@@ -651,7 +678,7 @@ impl Panel {
             valid &= self
                 .answers
                 .get(name)
-                .is_some_and(|value| !value.trim().is_empty());
+                .is_some_and(|value| !value.input().trim().is_empty());
             let placeholder = placeholder.unwrap_or(if secret {
                 ct.secret_placeholder
             } else {
@@ -677,8 +704,8 @@ impl Panel {
         let locale = i18n::current();
         let ct = locale.composer();
         let id = Request::Link(request).id();
-        let address = self.answers.get("address").map_or("", String::as_str);
-        let credential = self.answers.get("credential").map_or("", String::as_str);
+        let address = self.answers.get("address").map_or("", AnswerText::input);
+        let credential = self.answers.get("credential").map_or("", AnswerText::input);
         let has_embedded_token = address.contains("token=");
         let valid =
             !address.trim().is_empty() && (!credential.trim().is_empty() || has_embedded_token);
