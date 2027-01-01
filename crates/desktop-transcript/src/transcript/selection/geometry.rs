@@ -128,10 +128,28 @@ impl Geometry {
         let id = uuid::Uuid::parse_str(&citation.message).ok()?;
         let (_, range) = self.replies.iter().find(|(key, _)| *key == id)?;
         let source = self.text.get(range.clone())?;
+        let first = citation.text.chars().next()?;
+        let selection = |index: usize| {
+            let start = range.start + index;
+            start..start + citation.text.len()
+        };
+        // Links use UTF-16 offsets relative to the reply. An unchanged reply
+        // can resolve directly without scanning every occurrence on each layout.
+        let before = ice::prompt_context::bounded(source, citation.start);
+        if before.ends_with(&citation.prefix)
+            && let Some(after) = source[before.len()..].strip_prefix(&citation.text)
+            && after.starts_with(&citation.suffix)
+        {
+            return Some(selection(before.len()));
+        }
+
+        // Matching the whole quote with match_indices skips overlapping hits.
+        // Check each possible first character and rank by context, then distance.
         let mut units = 0;
         let mut previous = 0;
         let index = source
-            .match_indices(&citation.text)
+            .match_indices(first)
+            .filter(|(i, _)| source[*i..].starts_with(&citation.text))
             .min_by_key(|(i, _)| {
                 units += source[previous..*i].encode_utf16().count();
                 previous = *i;
@@ -143,8 +161,7 @@ impl Geometry {
                 )
             })?
             .0;
-        let start = range.start + index;
-        Some(start..start + citation.text.len())
+        Some(selection(index))
     }
 
     pub(super) fn formula_at(&self, position: Point) -> Option<Range<usize>> {
@@ -405,5 +422,48 @@ impl Operation for Collect<'_> {
         code.next = bytes.end;
         let source = code.source.clone();
         self.part(bounds, bytes, source);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Geometry;
+    use ice::prompt_context::Citation;
+
+    #[test]
+    fn overlapping_citations_round_trip_and_follow_the_original_context() -> Result<(), &'static str>
+    {
+        let message = uuid::Uuid::new_v4();
+        let previous = "哈哈哈\n\n";
+        let reply = |body: &str| Geometry {
+            text: format!("{previous}{body}"),
+            replies: vec![(message, previous.len()..previous.len() + body.len())],
+            ..Geometry::default()
+        };
+        let original = reply("🦀哈哈哈！");
+        let start = previous.len() + "🦀哈".len();
+        let selected = start..start + "哈哈".len();
+        let mut quote = original
+            .citation("thread", selected.clone())
+            .ok_or("missing citation")?;
+        assert_eq!(quote.start, 3);
+        assert_eq!(quote.text, "哈哈");
+        quote.environment = "env".into();
+        let mut quote = Citation::parse(&quote.url()).ok_or("invalid citation URL")?;
+        assert_eq!(original.locate(&quote), Some(selected.clone()));
+
+        // The saved position still contains the quote, but only the later
+        // occurrence has both the original prefix and suffix.
+        let shifted = reply("🦀哈哈哈？🦀哈哈哈！");
+        let shifted_start = previous.len() + "🦀哈哈哈？🦀哈".len();
+        assert_eq!(
+            shifted.locate(&quote),
+            Some(shifted_start..shifted_start + "哈哈".len())
+        );
+        quote.prefix.clear();
+        quote.suffix.clear();
+        assert_eq!(original.locate(&quote), Some(selected));
+        assert_eq!(reply("哈").locate(&quote), None);
+        Ok(())
     }
 }

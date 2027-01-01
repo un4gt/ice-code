@@ -169,29 +169,65 @@ fn link_plain_web_urls(
         };
         // Linkify accepts Unicode paths, including adjacent CJK punctuation.
         // Bound the search without stripping punctuation from the visible text.
-        let delimiter = |c: char| "。，、；：！？（）【】《》「」『』“”‘’".contains(c);
+        let delimiter = |c: char| "。，、；：！？【】《》「」『』“”‘’".contains(c);
         let mut offset = 0;
         let mut copied = 0;
         for part in text.split_inclusive(delimiter) {
-            for link in finder.links(part.trim_end_matches(delimiter)) {
-                let url = link.as_str();
+            let next_part = offset + part.len();
+            let mut rest = part.trim_end_matches(delimiter);
+            while let Some(link) = finder.links(rest).next() {
+                let start = offset + link.start();
+                let url = trim_fullwidth_parentheses(link.as_str());
+                // Linkify can consume adjacent links in separate CJK parentheses.
+                // Resume at the boundary we used, not at the end of its match.
+                let consumed = link.start() + url.len();
+                rest = &rest[consumed..];
+                offset += consumed;
                 if !inline_web_url(url) {
                     continue;
                 }
-                let start = offset + link.start();
                 if copied < start {
                     result.push(fragment(&text[copied..start]));
                 }
                 result.push(fragment(url).link(url.to_owned()).color(color));
-                copied = offset + link.end();
+                copied = offset;
             }
-            offset += part.len();
+            offset = next_part;
         }
         if copied < text.len() {
             result.push(fragment(&text[copied..]));
         }
     }
     result
+}
+
+// A closing parenthesis can belong to the surrounding sentence. Keep paired
+// parentheses in a path, including nested pairs, without changing the label.
+fn trim_fullwidth_parentheses(url: &str) -> &str {
+    let Some((_, address)) = url.split_once("://") else {
+        return url;
+    };
+    let host_end = address
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |index| url.len() - address.len() + index);
+    let mut depth = 0;
+    let mut open = 0;
+    for (index, ch) in url.match_indices(['（', '）']) {
+        if ch == "（" {
+            if depth == 0 {
+                if index < host_end {
+                    return &url[..index];
+                }
+                open = index;
+            }
+            depth += 1;
+        } else if depth == 0 {
+            return &url[..index];
+        } else {
+            depth -= 1;
+        }
+    }
+    if depth == 0 { url } else { &url[..open] }
 }
 
 fn inline_web_url(value: &str) -> bool {
@@ -1325,6 +1361,18 @@ mod tests {
         let style = prose_style();
         for (source, expected) in [
             ("👉 http://127.0.0.1:4321/", vec!["http://127.0.0.1:4321/"]),
+            ("https://example.org（示例）", vec!["https://example.org"]),
+            (
+                "（https://example.org/a）（https://example.org/b）",
+                vec!["https://example.org/a", "https://example.org/b"],
+            ),
+            (
+                "见（https://example.org/图（旧）.html），另见 https://example.org/图（新版）。",
+                vec![
+                    "https://example.org/图（旧）.html",
+                    "https://example.org/图（新版）",
+                ],
+            ),
             (
                 "访问（http://localhost:3000/），或 https://example.org/文档?a=1&b=2#标题。接着看",
                 vec![
@@ -1356,6 +1404,22 @@ mod tests {
             }
             assert_eq!(links, expected, "{source}");
         }
+    }
+
+    #[test]
+    fn bare_and_markdown_links_keep_the_same_fullwidth_path() {
+        let style = prose_style();
+        let url = "https://example.org/图（旧）.html";
+        let doc = math::Document::parse(&format!("{url} 和 [原文]({url})"));
+        let [markdown::Item::Paragraph(text)] = doc.content.items() else {
+            panic!("expected a paragraph");
+        };
+        let spans = refine_and_merge_spans(&text.spans(style), 14.0, &style, Font::DEFAULT, true);
+        let links: Vec<_> = spans
+            .iter()
+            .filter_map(|span| span.link.as_deref())
+            .collect();
+        assert_eq!(links, [url, url]);
     }
 
     #[test]

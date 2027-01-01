@@ -153,9 +153,20 @@ impl Panel {
         self.selected_path = None;
         self.files = Load::Idle;
         self.patches.latest.fetch_add(1, Ordering::Relaxed);
-        self.patch = Load::Idle;
+        self.set_patch(Load::Idle);
         self.list_scroll.offset = Default::default();
         self.patch_scroll.offset = Default::default();
+    }
+
+    fn set_patch(&mut self, patch: Load<FilePatch>) {
+        // An incremental checkout refresh can reuse the exact patch on screen.
+        if let (Load::Ready(current), Load::Ready(next)) = (&self.patch, &patch)
+            && Arc::ptr_eq(current, next)
+        {
+            return;
+        }
+        self.review.clear_selection();
+        self.patch = patch;
     }
 
     pub fn update(
@@ -225,17 +236,20 @@ impl Panel {
                                 && let Some(result) = &snapshot.patch
                             {
                                 self.patches.latest.fetch_add(1, Ordering::Relaxed);
-                                self.patch = result.clone().into();
+                                self.set_patch(result.clone().into());
                             } else {
                                 patch = self.load_patch(session, project_id, index);
                             }
                         } else {
                             self.selected_path = None;
                             self.patches.latest.fetch_add(1, Ordering::Relaxed);
-                            self.patch = Load::Idle;
+                            self.set_patch(Load::Idle);
                         }
                     }
-                    Err(error) => self.files = Load::Failed(error),
+                    Err(error) => {
+                        self.review.clear_selection();
+                        self.files = Load::Failed(error);
+                    }
                 }
                 if std::mem::take(&mut self.refresh_again) {
                     return Action::Task(Task::batch([patch, self.reload(session, project_id)]));
@@ -243,7 +257,7 @@ impl Panel {
                 return Action::Task(patch);
             }
             Message::PatchLoaded { request, result } if self.patches.is_latest(request) => {
-                self.patch = result.into();
+                self.set_patch(result.into());
                 return Action::Task(self.patch_scroll.restore());
             }
             _ => {}
@@ -329,9 +343,8 @@ impl Panel {
         };
         self.selected_path = file.new_path().or(file.old_path()).map(<[u8]>::to_vec);
         self.selected = Some(index);
-        self.review.lines = None;
-        self.patch = Load::Loading;
         let list = list.clone();
+        self.set_patch(Load::Loading);
         let session = session.to_owned_service();
         let project_id = project_id.to_owned();
         let checkout = self.checkout.clone();

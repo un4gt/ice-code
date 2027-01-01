@@ -119,16 +119,6 @@ impl Panel {
         if self.project.as_deref() != Some(project) {
             return Action::None;
         }
-        if !matches!(
-            message,
-            Message::Scrolled(..)
-                | Message::SelectLine(..)
-                | Message::Comment
-                | Message::CheckoutChanged(_)
-        ) {
-            self.review.lines = None;
-            self.review.anchor = None;
-        }
         match message {
             Message::SelectLine(line, pressed) => {
                 if pressed {
@@ -179,7 +169,7 @@ impl Panel {
             }
             Message::ReviewFile(index) => {
                 if self.review.matches.contains(&index) {
-                    self.review.selected = Some(index);
+                    self.review.select_file(Some(index));
                     return Action::Task(self.review.show_match());
                 }
                 return Action::None;
@@ -324,9 +314,22 @@ impl Browser {
         self.remote.is_some() || self.mode != Mode::Checkout || !self.query.trim().is_empty()
     }
 
-    pub(super) fn clear(&mut self) {
+    // Invalidate both endpoints with the displayed patch, never on receipt
+    // of a message that might belong to an older request.
+    pub(super) fn clear_selection(&mut self) {
         self.lines = None;
         self.anchor = None;
+    }
+
+    fn select_file(&mut self, index: Option<usize>) {
+        if self.selected != index {
+            self.clear_selection();
+            self.selected = index;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.clear_selection();
         self.request = self.request.wrapping_add(1);
         self.data = Load::Idle;
         self.choices.clear();
@@ -344,6 +347,15 @@ impl Browser {
             .and_then(|previous| choices.iter().position(|choice| choice == previous))
             .unwrap_or(0);
         self.choices = choices;
+    }
+
+    fn begin_load(&mut self) -> u64 {
+        self.clear_selection();
+        self.request = self.request.wrapping_add(1);
+        self.data = Load::Loading;
+        self.matches.clear();
+        self.selected = None;
+        self.request
     }
 
     fn refresh(&mut self, scope: Scope, thread: Option<&Thread>) -> Task<Message> {
@@ -378,9 +390,7 @@ impl Browser {
                 self.load(scope)
             }
             Mode::Commit => {
-                self.request = self.request.wrapping_add(1);
-                let request = self.request;
-                self.data = Load::Loading;
+                let request = self.begin_load();
                 let root = self.root.clone();
                 let remote = self.remote.clone();
                 Task::perform(
@@ -418,11 +428,7 @@ impl Browser {
     }
 
     fn load(&mut self, scope: Scope) -> Task<Message> {
-        self.request = self.request.wrapping_add(1);
-        let request = self.request;
-        self.data = Load::Loading;
-        self.matches.clear();
-        self.selected = None;
+        let request = self.begin_load();
         let revision = self.choices.get(self.current).map(|c| c.revision.clone());
         if self.mode != Mode::Checkout && revision.is_none() {
             self.data = Load::Idle;
@@ -519,7 +525,7 @@ impl Browser {
             .selected
             .is_some_and(|index| self.matches.contains(&index))
         {
-            self.selected = self.matches.first().copied();
+            self.select_file(self.matches.first().copied());
         }
     }
 
@@ -529,11 +535,12 @@ impl Browser {
             .iter()
             .position(|number| Some(*number) == self.selected)
         {
-            self.selected = self
+            let next = self
                 .matches
                 .get(index + 1)
                 .or_else(|| self.matches.first())
                 .copied();
+            self.select_file(next);
         }
     }
 
@@ -680,6 +687,116 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn late_diff_results_preserve_the_drag_and_comment_on_the_current_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice::prompt_context::Reference;
+        use ice_code_server::local::Session;
+        use ice_workspace::diff::{FilePatch, TurnFile};
+
+        let dir = tempfile::tempdir()?;
+        let session = Session::open_with_config(
+            &dir.path().join("state"),
+            ice::config::ConfigFile::new(dir.path().join("config.toml")),
+        )?;
+        let send = |panel: &mut Panel, message| {
+            panel.update_workspace(message, Source::Local(&session), "p", None)
+        };
+        let file = |name: &str| TurnFile {
+            path: name.into(),
+            patch: FilePatch {
+                kind: PatchKind::Text {
+                    added: 2,
+                    removed: 1,
+                },
+                contents: format!("@@ -1 +1,2 @@\n-old\n+first {name}\n+last"),
+                truncated: false,
+                project_path: None,
+            },
+        };
+        let line = |number: usize| patch::Line {
+            index: number + 1,
+            number: number as u64,
+            old: false,
+            split: true,
+        };
+        let mut panel = Panel {
+            project: Some("p".into()),
+            ..Panel::default()
+        };
+        panel.review.query = "first".into();
+        send(&mut panel, Message::Refresh);
+        let old = panel.review.request;
+        send(&mut panel, Message::Refresh);
+        let current = panel.review.request;
+        let review = Review {
+            files: vec![file("a.rs"), file("b.rs")],
+            ..Review::default()
+        };
+        send(
+            &mut panel,
+            Message::ReviewLoaded(current, Ok(Arc::new(review))),
+        );
+        send(&mut panel, Message::ReviewFile(1));
+        send(&mut panel, Message::SelectLine(line(2), true));
+        send(
+            &mut panel,
+            Message::ReviewLoaded(old, Ok(Arc::new(Review::default()))),
+        );
+        send(&mut panel, Message::SelectLine(line(1), false));
+        send(
+            &mut panel,
+            Message::HistoryLoaded(old, Err("late history".into())),
+        );
+        let Some(Reference::Snapshot(comment)) = panel.take_comment() else {
+            return Err("late response discarded the selected lines".into());
+        };
+        assert_eq!(comment["filePath"], "b.rs");
+        assert_eq!(comment["rangeLabel"], "+1 to +2");
+        assert_eq!(comment["diff"], "@@ -1 +1,2 @@\n+first b.rs\n+last");
+
+        send(&mut panel, Message::SelectLine(line(1), true));
+        send(&mut panel, Message::ReviewFile(0));
+        send(&mut panel, Message::SelectLine(line(2), false));
+        assert!(panel.take_comment().is_none());
+
+        // Checkout uses independent request counters for its file list and patch.
+        panel.release_cache();
+        panel.review.query.clear();
+        panel.selected_path = Some(b"b.rs".to_vec());
+        let patch = Arc::new(file("b.rs").patch);
+        panel.set_patch(Load::Ready(patch.clone()));
+        send(&mut panel, Message::SelectLine(line(1), true));
+        send(
+            &mut panel,
+            Message::FilesLoaded {
+                request: 0,
+                result: Err("superseded list".into()),
+            },
+        );
+        send(&mut panel, Message::SelectLine(line(2), false));
+        send(
+            &mut panel,
+            Message::PatchLoaded {
+                request: 0,
+                result: Ok(Arc::new(file("a.rs").patch)),
+            },
+        );
+        panel.set_patch(Load::Ready(patch));
+        let Some(Reference::Snapshot(comment)) = panel.take_comment() else {
+            return Err("late checkout response discarded the selected lines".into());
+        };
+        assert_eq!(comment["filePath"], "b.rs");
+        assert_eq!(comment["diff"], "@@ -1 +1,2 @@\n+first b.rs\n+last");
+
+        send(&mut panel, Message::SelectLine(line(1), true));
+        panel.set_patch(Load::Ready(Arc::new(file("a.rs").patch)));
+        send(&mut panel, Message::SelectLine(line(2), false));
+        assert!(panel.take_comment().is_none());
+        session.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn dragging_across_patch_rows_emits_both_endpoints()
