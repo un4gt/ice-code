@@ -6552,7 +6552,7 @@ async fn environment_popup_follows_sidebar_and_highlights_through_pin()
 }
 
 #[tokio::test]
-async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
+async fn sidebar_thread_rows_keep_project_space_across_environments_and_hover()
 -> Result<(), Box<dyn std::error::Error>> {
     use ice::environment::EnvironmentIdentity;
     use ice_desktop_environments::{Item, Kind, Overview, State};
@@ -6628,8 +6628,6 @@ async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
         (288.0, 16.0 / 14.0),
     ] {
         ice_ui::set_thread_ui_typography(ice_ui::FontFamily::Default, scale);
-        let sidebar = || owner.sidebar.view(&view, width, cs);
-        let (labels, _) = ui.prepare(sidebar(), None);
         let label = |labels: &Labels, id: &str, name: &str| {
             let row = labels.containers[&Id::from(format!("thread-row/{id}"))];
             labels
@@ -6638,18 +6636,31 @@ async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
                 .find(|(text, rect)| text == name && row.contains(rect.center()))
                 .map(|(_, rect)| *rect)
         };
-        let first = label(&labels, "app", "Windows").ok_or("missing Windows")?;
-        let long = label(&labels, long_project, "Windows").ok_or("missing long project")?;
-        let second = label(&labels, "tools", "WSL").ok_or("missing WSL")?;
-        let capped = label(&labels, "server", long_environment).ok_or("missing remote name")?;
-        let project = label(&labels, "server", "server").ok_or("missing remote project")?;
-        let right = |bounds: Rectangle| bounds.x + bounds.width;
-        for other in [long, second, capped] {
-            assert!((first.x - other.x).abs() < 0.01);
-            assert!((first.width - other.width).abs() < 0.01);
-        }
-        assert!(project.width > capped.width);
-        assert!(right(project) < capped.x);
+        let check_projects = |labels: &Labels| {
+            for (project, environment) in [
+                ("app", "Windows"),
+                (long_project, "Windows"),
+                ("tools", "WSL"),
+                ("server", long_environment),
+            ] {
+                assert!(
+                    label(labels, project, project).is_some(),
+                    "missing {project}"
+                );
+                assert!(label(labels, project, environment).is_none());
+            }
+        };
+        let single = owner.sidebar_view(&local, &settings);
+        let (single_labels, _) = ui.prepare(owner.sidebar.view(&single, width, cs), None);
+        let sidebar = || owner.sidebar.view(&view, width, cs);
+        let (labels, _) = ui.prepare(sidebar(), None);
+        check_projects(&labels);
+        let first = label(&labels, "app", "app").ok_or("missing project")?;
+        let long = label(&labels, long_project, long_project).ok_or("missing long project")?;
+        assert_eq!(
+            label(&single_labels, long_project, long_project).map(|r| r.width),
+            Some(long.width)
+        );
         let position = first.center();
         ui.prepare(
             sidebar(),
@@ -6660,11 +6671,11 @@ async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
         );
         let (hovered, _) = ui.prepare(sidebar(), None);
         let settle = hovered.containers[&Id::from("thread-settle/app")];
-        assert_eq!(label(&hovered, "app", "Windows"), Some(first));
-        assert_eq!(label(&hovered, "tools", "WSL"), Some(second));
-        // Leave room for the other action, without an extra empty slot.
-        let gap = settle.x - right(first) - settle.width;
-        assert!((0.0..2.0).contains(&gap), "unexpected gap of {gap} px");
+        check_projects(&hovered);
+        let project = label(&hovered, "app", "app").ok_or("missing hovered project")?;
+        assert_eq!(project.x, first.x);
+        assert!(project.x + project.width < settle.x);
+        assert_eq!(label(&hovered, long_project, long_project), Some(long));
         ui.prepare(
             sidebar(),
             Some((Event::Mouse(mouse::Event::CursorLeft), position)),
@@ -6677,9 +6688,8 @@ async fn sidebar_environment_labels_share_a_start_across_projects_and_hover()
                 item.online = item.kind == Kind::Local || online;
             }
             let (updated, _) = ui.prepare(owner.sidebar.view(&view, width, cs), None);
-            assert_eq!(label(&updated, "app", "Windows"), Some(first));
-            assert_eq!(label(&updated, "tools", "WSL"), Some(second));
-            assert_eq!(label(&updated, "server", long_environment), Some(capped));
+            check_projects(&updated);
+            assert_eq!(label(&updated, long_project, long_project), Some(long));
         }
     }
     Ok(())

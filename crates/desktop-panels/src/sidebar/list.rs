@@ -686,8 +686,7 @@ impl Sidebar {
                         let branch = context.branches.get(&project.root).map(String::as_str);
                         menu::draft_actions(draft, project, branch)
                     });
-                    let metadata = view.thread_metadata(context, project, cs);
-                    let row = thread_row::draft(draft, project, metadata, open, next_hint(), cs);
+                    let row = thread_row::draft(draft, project, context, open, next_hint(), cs);
                     let row = menu::anchor(
                         row,
                         draft.id,
@@ -750,7 +749,6 @@ impl Sidebar {
         let row = thread_row::view(
             entry,
             context,
-            view.thread_metadata(context, project, cs),
             now,
             thread_row::RowState {
                 menu_open: open,

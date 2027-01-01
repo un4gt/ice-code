@@ -37,8 +37,6 @@ const CARD_PADDING: Padding = Padding {
 const ITEM_GAP: f32 = style::rem(0.375);
 const LINE_GAP: f32 = style::rem(0.1875);
 const ACTION_ICON_SIZE: f32 = style::rem(0.9375);
-const COMPACT_ACTION_PADDING_X: f32 = 2.5;
-const COMPACT_ACTION_INSET: f32 = 3.0;
 const ACTION_GAP: f32 = 1.0;
 const TITLE_LINE_HEIGHT: f32 = 1.25 / 0.875;
 const META_LINE_HEIGHT: f32 = 1.0 / 0.75;
@@ -51,7 +49,6 @@ struct EllipsizedText {
     size: f32,
     line_height: advanced_text::LineHeight,
     font: Font,
-    column_share: Option<f32>,
 }
 
 #[derive(Default)]
@@ -71,14 +68,7 @@ impl<M> Widget<M, Theme, Renderer> for EllipsizedText {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(
-            if self.column_share.is_some() {
-                Shrink
-            } else {
-                Fill
-            },
-            Shrink,
-        )
+        Size::new(Fill, Shrink)
     }
 
     fn layout(
@@ -88,15 +78,7 @@ impl<M> Widget<M, Theme, Renderer> for EllipsizedText {
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<EllipsizedState>();
-        let available = limits.max().width;
-        // Reserve the same column for every environment. Leave enough room for
-        // "Windows" at the narrow end and give wide rows back to the project.
-        let width = match self.column_share {
-            Some(share) => (available * share)
-                .clamp(self.size * 4.6, self.size * 8.0)
-                .min(available),
-            None => available,
-        };
+        let width = limits.max().width;
         let format = advanced_text::Text {
             content: self.value.as_str(),
             bounds: Size::INFINITE,
@@ -115,13 +97,7 @@ impl<M> Widget<M, Theme, Renderer> for EllipsizedText {
             });
             state.width = Some(width);
         }
-        let mut size = state.full.min_bounds();
-        if self.column_share.is_some() {
-            size.width = width;
-            layout::Node::new(limits.resolve(Shrink, Shrink, size))
-        } else {
-            layout::Node::new(limits.resolve(Fill, Shrink, size))
-        }
+        layout::Node::new(limits.resolve(Fill, Shrink, state.full.min_bounds()))
     }
 
     fn draw(
@@ -175,18 +151,13 @@ fn ellipsize_to_width(format: advanced_text::Text<&str>, width: f32) -> String {
         .map_or_else(String::new, |i| format!("{}…", &format.content[..ends[i]]))
 }
 
-fn metadata_label(
-    value: &str,
-    color: Color,
-    column_share: Option<f32>,
-) -> Element<'static, Message> {
+fn metadata_label(value: &str, color: Color) -> Element<'static, Message> {
     Element::new(EllipsizedText {
         value: value.split_whitespace().collect::<Vec<_>>().join(" "),
         color,
         size: style::text_xs(),
         line_height: advanced_text::LineHeight::Relative(META_LINE_HEIGHT),
         font: style::ui_font(),
-        column_share,
     })
 }
 
@@ -203,7 +174,6 @@ fn thread_title(value: &str, color: Color, emphasized: bool) -> Element<'static,
             } else {
                 style::ui_font()
             },
-            column_share: None,
         }),
         clean,
     )
@@ -234,7 +204,6 @@ struct CardContent<'a, Message> {
     active_trailing: Option<Element<'a, Message>>,
     padding: Padding,
     min_meta_height: f32,
-    has_environment: bool,
     pin_actions: bool,
 }
 
@@ -317,19 +286,8 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
 
         let idle_size = idle_node.size();
         let active_size = active_node.as_ref().map_or(idle_size, layout::Node::size);
-        let (trailing_width, action_outset) = if self.has_environment {
-            // Let the buttons use part of the card padding. Reserve both slots
-            // regardless of hover, including drafts and rows with one action.
-            let button = style::scaled(ACTION_ICON_SIZE + 2.0 * COMPACT_ACTION_PADDING_X);
-            let outset = (self.padding.right - style::scaled(COMPACT_ACTION_INSET)).max(0.0);
-            let pair = 2.0 * button + ACTION_GAP;
-            let actions = pair.max(active_size.width) - outset;
-            (actions.max(idle_size.width + ITEM_GAP), outset)
-        } else {
-            let visible = if show_actions { active_size } else { idle_size };
-            (visible.width + ITEM_GAP, 0.0)
-        };
-        let left_width = (content_width - trailing_width).max(0.0);
+        let visible = if show_actions { active_size } else { idle_size };
+        let left_width = (content_width - visible.width - ITEM_GAP).max(0.0);
         let left_limits = layout::Limits::new(
             Size::new(left_width, 0.0),
             Size::new(left_width, f32::INFINITY),
@@ -360,13 +318,13 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
             center_y(meta_node.size().height),
         ));
 
-        let right_align = |node: &mut layout::Node, outset: f32| {
-            let x = self.padding.left + (content_width + outset - node.size().width).max(0.0);
+        let right_align = |node: &mut layout::Node| {
+            let x = self.padding.left + (content_width - node.size().width).max(0.0);
             node.move_to_mut(Point::new(x, center_y(node.size().height)));
         };
-        right_align(&mut idle_node, 0.0);
+        right_align(&mut idle_node);
         if let Some(node) = &mut active_node {
-            right_align(node, action_outset);
+            right_align(node);
         }
 
         let total_height = meta_top + meta_height + self.padding.bottom;
@@ -754,54 +712,20 @@ impl<Message> Widget<Message, Theme, Renderer> for CardContent<'_, Message> {
     }
 }
 
-pub(super) struct Metadata {
-    line: Element<'static, Message>,
-    has_environment: bool,
-}
-
-impl View<'_> {
-    pub(super) fn thread_metadata(
-        &self,
-        context: &View<'_>,
-        project: &Project,
-        cs: Colors,
-    ) -> Metadata {
-        let directory = project
-            .root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&project.title);
-        let environment = self.environments.as_ref().and_then(|overview| {
-            let id = context.environment?.id;
-            if overview.state.filter.is_some() || self.peers.is_empty() {
-                return None;
-            }
-            // All includes cached rows from offline peers. Label every source consistently.
-            overview.items.iter().find(|item| item.id == id)
-        });
-        let color = cs.sidebar_muted;
-        let line = row![
-            context.project_icon(project),
-            metadata_label(directory, color, None)
-        ]
-        .align_y(Center)
-        .spacing(ITEM_GAP)
-        .width(Fill);
-        let Some(item) = environment else {
-            return Metadata {
-                line: line.into(),
-                has_environment: false,
-            };
-        };
-
-        let line = line
-            .push(item.glyph().sized(style::scaled(11.0)).color(color))
-            .push(metadata_label(&item.name, color, Some(0.4)));
-        Metadata {
-            line: tooltip(line, format!("{directory} · {}", item.full_name())).into(),
-            has_environment: true,
-        }
-    }
+fn project_line(context: &View<'_>, project: &Project, cs: Colors) -> Element<'static, Message> {
+    let directory = project
+        .root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&project.title);
+    row![
+        context.project_icon(project),
+        metadata_label(directory, cs.sidebar_muted)
+    ]
+    .align_y(Center)
+    .spacing(ITEM_GAP)
+    .width(Fill)
+    .into()
 }
 
 pub(super) struct RowState {
@@ -813,7 +737,6 @@ pub(super) struct RowState {
 pub(super) fn view<'a>(
     entry: &super::list::Entry<'a>,
     context: &View<'a>,
-    metadata: Metadata,
     now: OffsetDateTime,
     row_state: RowState,
     shortcut: Option<String>,
@@ -896,11 +819,6 @@ pub(super) fn view<'a>(
 
     let active_trailing = (!archived && !has_shortcut).then(|| {
         let action_icon_size = style::scaled(ACTION_ICON_SIZE);
-        let padding_x = style::scaled(if metadata.has_environment {
-            COMPACT_ACTION_PADDING_X
-        } else {
-            4.0
-        });
         let snooze_blocked = active
             .is_some_and(|run| run.status == RunStatus::Starting || !run.approvals.is_empty());
         let snooze_button: Option<Element<'a, Message>> = if section == ThreadSection::Snoozed {
@@ -908,7 +826,6 @@ pub(super) fn view<'a>(
                 lucide::ALARM_CLOCK_OFF.sized(action_icon_size).into(),
                 wt.menu_wake_thread,
                 false,
-                padding_x,
                 cs,
                 Message::Menu(menu::Message::Mutate {
                     thread_id: thread.id.clone(),
@@ -920,7 +837,6 @@ pub(super) fn view<'a>(
                 lucide::ALARM_CLOCK.sized(action_icon_size).into(),
                 wt.menu_snooze,
                 row_state.snooze_open,
-                padding_x,
                 cs,
                 menu::open(&thread.id, &project.id, menu::Origin::Snooze),
             );
@@ -951,7 +867,6 @@ pub(super) fn view<'a>(
             settle_icon.sized(action_icon_size).into(),
             settle_tip,
             false,
-            padding_x,
             cs,
             Message::Menu(menu::Message::Mutate {
                 thread_id: thread.id.clone(),
@@ -989,7 +904,7 @@ pub(super) fn view<'a>(
         entry
             .hit
             .as_ref()
-            .map(|hit| metadata_label(&hit.snippet, cs.sidebar_muted, None)),
+            .map(|hit| metadata_label(&hit.snippet, cs.sidebar_muted)),
     ]
     .spacing(LINE_GAP)
     .width(Fill)
@@ -997,8 +912,7 @@ pub(super) fn view<'a>(
 
     let content = Element::new(CardContent {
         drag_source: Some((context.pressed_thread, &thread.id)),
-        metadata: metadata.line,
-        has_environment: metadata.has_environment,
+        metadata: project_line(context, project, cs),
         idle_trailing,
         heading,
         active_trailing,
@@ -1022,7 +936,7 @@ pub(super) fn view<'a>(
 pub(super) fn draft<'a>(
     draft: &DraftRow<'_>,
     project: &Project,
-    metadata: Metadata,
+    context: &View<'_>,
     menu_open: bool,
     shortcut: Option<String>,
     cs: Colors,
@@ -1048,8 +962,7 @@ pub(super) fn draft<'a>(
 
     let content = Element::new(CardContent {
         drag_source: None,
-        metadata: metadata.line,
-        has_environment: metadata.has_environment,
+        metadata: project_line(context, project, cs),
         idle_trailing: lucide::SQUARE_PEN
             .sized(style::scaled(style::rem(0.875)))
             .color(cs.sidebar_muted)
@@ -1074,7 +987,6 @@ fn inline_action_button<'a>(
     content: Element<'a, Message>,
     label: &'a str,
     active: bool,
-    padding_x: f32,
     cs: Colors,
     message: Message,
 ) -> Element<'a, Message> {
@@ -1092,7 +1004,7 @@ fn inline_action_button<'a>(
     tooltip(
         ice_ui::blur_pointer_focus(
             Pressable::new(content)
-                .padding([style::scaled(3.0), padding_x])
+                .padding([style::scaled(3.0), style::scaled(4.0)])
                 .focusable(false)
                 .style(move |_theme, status| {
                     let (background, text_color) = match status {
@@ -1222,7 +1134,6 @@ mod tests {
             active_trailing: Some(Space::new().width(64.0).height(26.0).into()),
             padding: Padding::new(8.0),
             min_meta_height: 16.0,
-            has_environment: false,
             pin_actions: false,
         })
     }

@@ -1082,6 +1082,8 @@ impl Sidebar {
                 .side(Side::Top),
                 actions,
             ]
+            .width(Fill)
+            .align_x(Center)
             .padding([6, 12])
             .spacing(4)
             .into()

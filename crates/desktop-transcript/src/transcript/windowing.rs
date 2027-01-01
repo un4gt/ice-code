@@ -269,8 +269,9 @@ mod tests {
         }
         let mut transcript = Transcript::default();
         let _ = transcript.sync(Some(thread), None, None);
-        let mut ui = Interface::new(Size::new(30., 200.)).await?;
-        let cursor = Point::new(8., 195.);
+        let mut ui = Interface::new(Size::new(navigation::WIDTH, 200.)).await?;
+        // Overflow must leave the right edge clickable instead of reserving a scrollbar.
+        let cursor = Point::new(navigation::WIDTH - 2., 195.);
         let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
         for event in [
             redraw(),

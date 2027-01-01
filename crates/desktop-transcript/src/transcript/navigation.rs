@@ -10,7 +10,7 @@ use iced::{
         widget::{Tree, operation::scrollable::AbsoluteOffset, tree},
     },
     border,
-    widget::{self, column, container, tooltip},
+    widget::{self, column, container, scrollable, tooltip},
     window,
 };
 use iced_virtual_list::{Row, Window};
@@ -188,7 +188,12 @@ pub(super) fn rail<'a>(
         .into()
     };
     container(scrolling::vertical(rows, |scroll| {
-        scroll.height(Length::Shrink).width(WIDTH)
+        scroll
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::hidden(),
+            ))
+            .height(Length::Shrink)
+            .width(WIDTH)
     }))
     .height(Fill)
     .align_y(iced::Center)
