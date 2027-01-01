@@ -442,6 +442,77 @@ mod tests {
     use iced::{Event, Size, mouse};
 
     #[tokio::test]
+    async fn copy_and_export_submenus_never_overlap() -> Result<(), Box<dyn std::error::Error>> {
+        use iced::time::{Duration, Instant};
+
+        let mut ui = Interface::new(Size::new(620.0, 340.0)).await?;
+        let panel = || {
+            let copy = menu()
+                .item(item("Path").on_select("path"))
+                .item(item("Thread ID").on_select("id"));
+            let export = menu().item(item("Markdown").on_select("markdown"));
+            menu()
+                .kind(Kind::Context)
+                .width(260.0)
+                .sub_with_icon(lucide::COPY, "Copy", copy)
+                .sub_with_icon(lucide::DOWNLOAD, "Export", export)
+                .into()
+        };
+        let (rows, _) = ui.prepare(panel(), None);
+        let copy = rows.at("Copy").ok_or("copy trigger")?;
+        let export = rows.at("Export").ok_or("export trigger")?;
+        let start = Instant::now();
+        let mut hover = |point, ms| {
+            let event = Event::Window(iced::window::Event::RedrawRequested(
+                start + Duration::from_millis(ms),
+            ));
+            ui.prepare(panel(), Some((event, point)));
+            ui.prepare(panel(), None).0
+        };
+        hover(copy, 0);
+        let opened = hover(copy, 70);
+        assert!(opened.at("Path").is_some());
+        hover(export, 75);
+        let left = export - Vector::new(16.0, 0.0);
+        hover(left, 80);
+        let switched = hover(left, 150);
+        assert!(switched.at("Markdown").is_some());
+        assert!(switched.at("Path").is_none(), "Copy still covers Export");
+        hover(copy, 155);
+        let back = hover(copy, 225);
+        assert!(back.at("Path").is_some());
+        assert!(back.at("Markdown").is_none(), "Export still covers Copy");
+
+        // Crossing Export diagonally towards Copy's second item must keep Copy open.
+        let target = back.at("Thread ID").ok_or("copy target")?;
+        let crossing = iced::Point::new((copy.x + target.x) / 2.0, export.y);
+        hover(crossing, 230);
+        let diagonal = hover(crossing, 305);
+        assert!(diagonal.at("Path").is_some());
+        assert!(diagonal.at("Markdown").is_none());
+        let inside = hover(target, 315);
+        assert!(inside.at("Thread ID").is_some());
+        let returned = hover(copy, 325);
+        assert!(returned.at("Thread ID").is_some());
+
+        // Release over the area previously occupied by Copy's second item.
+        hover(export, 330);
+        hover(left, 335);
+        let markdown = hover(left, 405).at("Markdown").ok_or("export target")?;
+        let mut selected = Vec::new();
+        for event in [
+            mouse::Event::CursorMoved { position: markdown },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            let (_, messages) = ui.prepare(panel(), Some((Event::Mouse(event), markdown)));
+            selected.extend(messages);
+        }
+        assert_eq!(selected, ["markdown"]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn copy_branch_uses_only_the_live_checkout() -> Result<(), Box<dyn std::error::Error>> {
         let mut workspace = Workspace::default();
         let project = workspace.add_project("p".into(), "repo".into(), "Project".into(), None)?;

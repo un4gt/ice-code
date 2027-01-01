@@ -23,6 +23,10 @@ const ITEM_PADDING: Padding = Padding {
     left: 8.0,
 };
 
+// A sibling should finish closing when the next submenu opens. Anchored's
+// pointer grace area already protects diagonal movement into the popup.
+const SUBMENU_SWITCH_DELAY: Duration = Duration::from_millis(60);
+
 /// An item in a compact [`Menu`].
 pub struct Item<Message> {
     label: String,
@@ -601,7 +605,7 @@ impl<'a, Message: Clone + 'a> From<Menu<'a, Message>> for Element<'a, Message> {
                             }),
                             menu,
                         )
-                        .hover(Duration::from_millis(60), Duration::from_millis(150))
+                        .hover(SUBMENU_SWITCH_DELAY, SUBMENU_SWITCH_DELAY)
                         .touch_open(TouchOpen::Tap)
                         .menu_keys(true)
                         .side(Side::Right)

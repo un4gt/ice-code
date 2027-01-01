@@ -323,7 +323,7 @@ impl Workbench {
                 match result {
                     Ok(added) => self
                         .notifications
-                        .show_information_message(&format!("{} {added}", wt.handoff_synced)),
+                        .show_information_message(&i18n::current().handoff_synced(added)),
                     Err(detail) => self
                         .notifications
                         .show_error_message(wt.handoff_failed, detail),

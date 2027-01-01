@@ -2,14 +2,22 @@ use std::time::Duration;
 
 use ice::orchestration::{RunStatus, Thread};
 use ice::provider::ProviderCatalogs;
-use iced::{Element, widget::Space};
+use ice_ui::{ui_font_medium, ui_text, ui_text_size};
+use iced::{
+    Center, Element, Fill, Padding,
+    alignment::{Horizontal, Vertical},
+    keyboard::{Key, Modifiers},
+    widget::{Space, container, row, stack, text},
+};
 use shadcn_iced::{
-    primitive::{Layer, layer::Animation},
-    sonner::{Kind, Position, Toast, toaster},
+    button::{Size, Variant, icon_button},
+    icon::lucide,
+    primitive::{Layer, layer::Animation, toaster as toast_stack},
+    sonner::{Kind, Toast, toaster},
 };
 use uuid::Uuid;
 
-use super::{Message, composer::Notice, i18n, transcript};
+use super::{Message, composer::Notice, i18n, titlebar, transcript};
 
 #[derive(Default)]
 pub(super) struct Notifications {
@@ -125,16 +133,76 @@ impl Notifications {
         }
     }
 
-    pub(super) fn overlay<'a>(&self, base: Element<'a, Message>) -> Element<'a, Message> {
-        // Sonner's non-modal layer sorts below modal siblings. Nest it so iced
-        // paints it last and routes clicks to it before the dialog backdrop.
-        let notices = toaster(Space::new(), &self.toasts, Message::DismissNotification)
-            .position(Position::BottomRight)
-            .close_button(true);
-        Layer::new(base, notices, !self.toasts.is_empty())
+    pub(super) fn overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
+        // Keep the outer layer stable so showing a notice leaves the workbench
+        // widget tree intact. Nest the toasters above open dialogs.
+        let open = !self.toasts.is_empty();
+        let notices = if open {
+            self.notices()
+        } else {
+            Space::new().into()
+        };
+        Layer::new(base, notices, open)
             .modal(false)
             .backdrop(None)
             .animation(Animation::None)
             .into()
     }
+
+    fn notices(&self) -> Element<'_, Message> {
+        let mut info = Vec::new();
+        let mut alerts = Vec::new();
+        for toast in &self.toasts {
+            if toast.kind == Kind::Info {
+                info.push(information(toast));
+            } else {
+                alerts.push(toast.clone());
+            }
+        }
+        let show_info = !info.is_empty();
+        let info = toast_stack::Toaster::new(info, Message::DismissNotification)
+            .edge(toast_stack::Edge::Top)
+            .swipe_directions([toast_stack::Direction::Up])
+            .hotkey(
+                alerts
+                    .is_empty()
+                    .then(|| toast_stack::Hotkey::new(Key::Character("t".into()), Modifiers::ALT)),
+            )
+            .surface(ice_ui::floating_panel);
+        let alerts =
+            toaster(Space::new(), &alerts, Message::DismissNotification).close_button(true);
+        Layer::new(alerts, info, show_info)
+            .modal(false)
+            .backdrop(None)
+            .animation(Animation::None)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Top)
+            .padding(Padding::new(12.0).top(titlebar::HEIGHT + 10.0))
+            .into()
+    }
+}
+
+fn information(toast: &Toast<Message>) -> toast_stack::Toast<'_, Message> {
+    // Let the title size the surface, reserving equal space for both controls.
+    let title = container(
+        ui_text(toast.title.as_str())
+            .font(ui_font_medium())
+            .size(ui_text_size())
+            .align_x(Center)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    )
+    .padding([10, 38])
+    .max_width(420);
+    let controls = row![
+        container(lucide::INFO.sized(15)).center_x(24),
+        Space::new().width(Fill),
+        icon_button(lucide::X)
+            .variant(Variant::Ghost)
+            .size(Size::IconXs)
+            .on_press(toast_stack::Action::Dismiss)
+    ]
+    .padding([0, 7])
+    .height(Fill)
+    .align_y(Center);
+    toast_stack::Toast::new(toast.id, stack![title, controls]).duration(Some(toast.duration))
 }

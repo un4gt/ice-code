@@ -148,7 +148,6 @@ pub struct Text {
     pub handoff_command: &'static str,
     pub handoff_reclaim: &'static str,
     pub handoff_syncing: &'static str,
-    pub handoff_synced: &'static str,
     pub handoff_failed: &'static str,
     pub copy_directory: &'static str,
     pub copy_codex_id: &'static str,
@@ -334,7 +333,6 @@ const EN: Text = Text {
     handoff_command: "Show command",
     handoff_reclaim: "Sync and return to ICE Code",
     handoff_syncing: "Syncing…",
-    handoff_synced: "Back in ICE Code · New turns",
     handoff_failed: "Could not transfer the Codex session",
     copy_directory: "Copy folder path",
     copy_codex_id: "Copy ID",
@@ -520,7 +518,6 @@ const ZH_CN: Text = Text {
     handoff_command: "查看命令",
     handoff_reclaim: "同步并返回 ICE Code",
     handoff_syncing: "正在同步…",
-    handoff_synced: "已返回 ICE Code · 新增轮数",
     handoff_failed: "Codex 会话交接失败",
     copy_directory: "复制目录路径",
     copy_codex_id: "复制 ID",
@@ -574,6 +571,14 @@ pub(super) const fn text(locale: Locale) -> &'static Text {
 }
 
 impl Locale {
+    pub fn handoff_synced(self, count: usize) -> String {
+        match self {
+            Self::En if count == 1 => "Back in ICE Code · 1 new turn".into(),
+            Self::En => format!("Back in ICE Code · {count} new turns"),
+            Self::ZhCn => format!("已返回 ICE Code · 新增 {count} 轮"),
+        }
+    }
+
     pub fn session_omissions(self, count: usize) -> String {
         match self {
             Self::En => {

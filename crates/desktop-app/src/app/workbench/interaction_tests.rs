@@ -3932,6 +3932,42 @@ async fn ssh_installation_waits_for_consent_then_connects() -> Result<(), Box<dy
 }
 
 #[tokio::test]
+async fn information_notification_fits_its_text_below_the_titlebar()
+-> Result<(), Box<dyn std::error::Error>> {
+    load_desktop_fonts()?;
+    let mut ui = Interface::new(Size::new(1100.0, 720.0)).await?;
+    let mut wb = Workbench::default();
+    let handoff = uuid::Uuid::new_v4();
+    wb.reclaiming.insert(handoff);
+    let _ = wb.update_export(
+        export::Event::Reclaimed(handoff, Ok(0)),
+        &Backend::default(),
+    );
+    let title = i18n::current().handoff_synced(0);
+    let (labels, _) = ui.prepare(wb.notifications.overlay(Space::new().into()), None);
+    let text = labels
+        .text_bounds(&title)
+        .ok_or("missing notification title")?;
+    let close = *labels.focusable.first().ok_or("missing close button")?;
+    assert!(
+        text.y >= titlebar::HEIGHT && text.y < titlebar::HEIGHT + 48.0,
+        "{text:?}"
+    );
+    assert!((text.center_x() - ui.viewport.width / 2.0).abs() < 1.0);
+    assert!((close.y - text.center_y()).abs() < 1.0);
+    assert!((12.0..32.0).contains(&(close.x - text.x - text.width)));
+
+    ui.viewport.width = 240.0;
+    let (labels, _) = ui.prepare(wb.notifications.overlay(Space::new().into()), None);
+    let wrapped = labels.text_bounds(&title).ok_or("missing wrapped title")?;
+    let close = *labels.focusable.first().ok_or("missing close button")?;
+    assert!(wrapped.height > text.height);
+    assert!(wrapped.x + wrapped.width < close.x - 10.0);
+    assert!(close.x < ui.viewport.width - 12.0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn settings_error_is_visible_and_dismissible_above_the_dialog()
 -> Result<(), Box<dyn std::error::Error>> {
     use iced::advanced::Renderer as _;
@@ -6455,6 +6491,14 @@ async fn sidebar_thread_drag_inserts_one_reference_and_keeps_the_current_draft()
         .ok_or("row")?
         .center();
     let end = labels.composer_editor.ok_or("editor")?.center();
+    let viewport = ui.viewport;
+    let idle = render_frame(
+        &mut ui,
+        &settings,
+        wb.view(&state, &settings, viewport, false),
+        mouse::Cursor::Available(end),
+    )?;
+    let mut preview = None;
     let mut gesture = |wb: &mut Workbench, to: Point, release: Point| {
         for (event, point) in [
             (mouse::Event::CursorMoved { position: start }, start),
@@ -6468,6 +6512,16 @@ async fn sidebar_thread_drag_inserts_one_reference_and_keeps_the_current_draft()
             );
             for message in messages {
                 let _ = wb.update(message, &state, &mut settings);
+            }
+            if preview.is_none()
+                && matches!(event, mouse::Event::CursorMoved { position } if position == end)
+            {
+                preview = Some(render_frame(
+                    &mut ui,
+                    &settings,
+                    wb.view(&state, &settings, viewport, false),
+                    mouse::Cursor::Available(end),
+                ));
             }
         }
     };
@@ -6484,6 +6538,17 @@ async fn sidebar_thread_drag_inserts_one_reference_and_keeps_the_current_draft()
     gesture(&mut wb, start, start);
     assert_eq!(wb.thread.as_deref(), Some("source"));
     assert!(wb.composer.draft_prompt().is_empty());
+
+    // The drop tint alone must not pass for the floating title. Sample the
+    // empty center of the editor, clear of both draft text and toolbar icons.
+    let preview = preview.ok_or("missing drag frame")??;
+    let (x, y) = (end.x as u32, end.y as u32);
+    let tint = preview.get_pixel(x, y);
+    assert_ne!(tint, idle.get_pixel(x, y), "missing drop highlight");
+    let title_visible = (y + 12..y + 48).any(|row| {
+        (x + 44..x + 110).any(|col| preview.get_pixel(col, row)[1].abs_diff(tint[1]) > 80)
+    });
+    assert!(title_visible, "thread title hidden behind composer");
     Ok(())
 }
 

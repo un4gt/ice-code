@@ -320,36 +320,40 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
         let Some(badge) = gesture.badge.as_ref() else {
             return;
         };
-        let cs = self.colors;
-        if let Some(targets) = &gesture.targets {
-            for bounds in [targets.main, targets.side].into_iter().flatten() {
-                if cursor.is_over(bounds) {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds,
-                            border: border::rounded(16)
-                                .color(cs.accent.scale_alpha(0.75))
-                                .width(1.0),
-                            ..Default::default()
-                        },
-                        cs.accent.scale_alpha(0.09),
-                    );
+        // The composer can paint in nested layers above the base layer.
+        // Put both the drop highlight and the badge above those layers.
+        renderer.with_layer(*viewport, |renderer| {
+            let cs = self.colors;
+            if let Some(targets) = &gesture.targets {
+                for bounds in [targets.main, targets.side].into_iter().flatten() {
+                    if cursor.is_over(bounds) {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds,
+                                border: border::rounded(16)
+                                    .color(cs.accent.scale_alpha(0.75))
+                                    .width(1.0),
+                                ..Default::default()
+                            },
+                            cs.accent.scale_alpha(0.09),
+                        );
+                    }
                 }
             }
-        }
-        let offset = Vector::new(
-            (point.x + 12.0).min(viewport.x + viewport.width - badge.node.size().width),
-            (point.y + 12.0).min(viewport.y + viewport.height - badge.node.size().height),
-        );
-        badge.element.as_widget().draw(
-            &badge.tree,
-            renderer,
-            theme,
-            defaults,
-            Layout::with_offset(offset, &badge.node),
-            mouse::Cursor::Unavailable,
-            viewport,
-        );
+            let offset = Vector::new(
+                (point.x + 12.0).min(viewport.x + viewport.width - badge.node.size().width),
+                (point.y + 12.0).min(viewport.y + viewport.height - badge.node.size().height),
+            );
+            badge.element.as_widget().draw(
+                &badge.tree,
+                renderer,
+                theme,
+                defaults,
+                Layout::with_offset(offset, &badge.node),
+                mouse::Cursor::Unavailable,
+                viewport,
+            );
+        });
     }
 
     fn mouse_interaction(
