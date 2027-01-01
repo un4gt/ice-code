@@ -70,6 +70,11 @@ pub trait Extension: Send + Sync {
 
     fn spawn_command(&self) -> io::Result<Command>;
 
+    /// Build session request metadata from the agent's advertised capability metadata.
+    fn session_meta(&self, _capability_meta: &Value) -> Option<Value> {
+        None
+    }
+
     fn auth_error(&self, error: RpcError, _auth_method_id: Option<&str>) -> io::Error {
         error.for_method("authenticate")
     }

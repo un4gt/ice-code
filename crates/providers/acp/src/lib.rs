@@ -77,6 +77,7 @@ pub struct Acp {
     cwd: PathBuf,
     agent_name: Option<String>,
     capabilities: Capabilities,
+    session_meta: Option<Value>,
     auth_methods: Vec<AuthMethod>,
     auth_method_id: Option<String>,
     auth_attempted: bool,
@@ -208,6 +209,7 @@ impl Acp {
             agent_name: None,
             cwd,
             capabilities: Capabilities::default(),
+            session_meta: None,
             servers: Vec::new(),
             auth_methods: Vec::new(),
             auth_method_id: config.auth_method_id.clone(),
@@ -379,6 +381,10 @@ impl Acp {
             None,
         ).await?.map_err(|error| error.for_method(method))?;
         self.agent_name = reply["agentInfo"]["name"].as_str().map(str::to_owned);
+        self.session_meta = self
+            .extension
+            .as_ref()
+            .and_then(|extension| extension.session_meta(&reply["agentCapabilities"]["_meta"]));
         let initialized: Initialize =
             serde_json::from_value(reply).map_err(|_| invalid("malformed initialize response"))?;
         if initialized.protocol_version != PROTOCOL_VERSION {
@@ -498,6 +504,11 @@ impl Acp {
             })
             .collect();
         let mut params = json!({"cwd": cwd_text(&session.cwd)?, "mcpServers": mcp_servers});
+        if session.history.is_none()
+            && let Some(meta) = &self.session_meta
+        {
+            params["_meta"] = meta.clone();
+        }
         if method != "session/new" {
             params["sessionId"] = json!(session.id);
         }

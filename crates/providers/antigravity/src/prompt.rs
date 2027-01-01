@@ -5,6 +5,13 @@ use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::AsyncReadExt;
 
+// A prose introduction can end the response before the tool call (antigravity-cli#1696).
+pub(crate) const QUESTION_GUIDANCE: &str = "\
+When you need the user's input in an interactive conversation, call ask_question directly \
+without an introductory message. Put brief context and the complete question in the form, \
+including any choices. If ask_question is unavailable, write the complete question and any \
+choices in the same reply. Never end a reply with only an announcement of upcoming questions.";
+
 pub(crate) async fn wait_for_mcp(profile: &Path, app_data: &Path, started: std::time::SystemTime) {
     let Ok(bytes) = tokio::fs::read(profile.join("config/mcp_config.json")).await else {
         return;

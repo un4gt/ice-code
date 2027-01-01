@@ -407,6 +407,13 @@ impl acp::Extension for Launch {
         self.acp_command()
     }
 
+    fn session_meta(&self, capability_meta: &Value) -> Option<Value> {
+        if capability_meta["antigravity"]["systemPrompt"]["append"] != true {
+            return None;
+        }
+        Some(json!({"antigravity": {"systemPrompt": {"append": prompt::QUESTION_GUIDANCE}}}))
+    }
+
     fn auth_error(&self, error: acp::RpcError, auth_method_id: Option<&str>) -> io::Error {
         auth_error(
             error,

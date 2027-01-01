@@ -301,8 +301,12 @@ async fn gateway_is_used_only_for_prompts_in_new_and_resumed_sessions() -> io::R
     );
     assert!(runtime.usage_limits.is_none());
     assert_ne!(runtime.auth, AuthStatus::Authenticated);
+    let capabilities = launch.app_data().join("fixture-capabilities.json");
     let mut id = String::new();
-    for text in ["first", "reject", "recovered"] {
+    for (text, append) in [("first", true), ("reject", true), ("recovered", false)] {
+        // Capabilities can change when a different CLI resumes the same session.
+        let meta = json!({"antigravity": {"systemPrompt": {"append": append}, "turnUsage": true}});
+        fs::write(&capabilities, meta.to_string())?;
         let mut agent = acp::Acp::connect(&launch.config(), root, root, "gateway").await?;
         let request = if id.is_empty() {
             ThreadRequest::New {

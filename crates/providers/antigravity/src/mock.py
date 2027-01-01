@@ -52,6 +52,8 @@ if args[-1] == "--login":
 
 session_id = "fixture-native"
 authenticated = False
+capability_file = directory / "fixture-capabilities.json"
+capability_meta = json.loads(capability_file.read_text()) if capability_file.exists() else {}
 
 def options(model):
     levels = ["low", "high"] if model == "fixture-model" else ["medium"]
@@ -75,6 +77,8 @@ for line in sys.stdin:
     result = {}
     if call == "initialize":
         result = {"protocolVersion":1,"agentCapabilities":{"loadSession":True,"auth":{"logout":{}},"sessionCapabilities":{"resume":{}}}}
+        if capability_meta:
+            result["agentCapabilities"]["_meta"] = capability_meta
     elif call == "authenticate":
         assert not environment_login, "environment login must not start an authentication flow"
         assert params["methodId"] == method
@@ -83,6 +87,12 @@ for line in sys.stdin:
             emit({"id":message["id"],"error":{"code":-32603,"message":"No browser is available here (no graphical display is available to open a browser). Run `agy acp --login` in a terminal on this machine, then retry; or use a Gemini API key."}})
             continue
     elif call in ("session/new","session/resume"):
+        if capability_meta.get("antigravity", {}).get("systemPrompt", {}).get("append") is True:
+            guidance = params["_meta"]["antigravity"]["systemPrompt"]["append"]
+            assert "ask_question" in guidance
+            assert params["_meta"] == {"antigravity": {"systemPrompt": {"append": guidance}}}
+        else:
+            assert "_meta" not in params
         if environment_login and not token.exists():
             emit({"id":message["id"],"error":{"code":-32000,"message":"Authentication required"}})
             continue
@@ -94,6 +104,8 @@ for line in sys.stdin:
         assert params["configId"] == "model" and params["value"] in ["alternate","fixture-model"]
         result = {"configOptions":options(params["value"])}
     elif call == "session/prompt":
+        assert "_meta" not in params
+        assert "ask_question" not in json.dumps(params["prompt"])
         text = params["prompt"][-1]["text"]
         if text == "ordinary":
             update("agent_message_chunk", content={"type":"text","text":"done"})
